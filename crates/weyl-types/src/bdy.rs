@@ -313,7 +313,7 @@ pub fn compute_conserved<T: AnyonTheory>(
             }
             RowTerm {
                 name: term.name,
-                grade: &term.op.grade,
+                grade: &term.op.reps.pauli,
                 rows,
             }
         })
@@ -986,18 +986,8 @@ pub fn check_boundary_charge_absorption<T: AnyonTheory>(
     op: &OpTy,
     span: Span,
 ) -> Result<(), Diagnostic> {
-    let nets = op.charge.net_charges(theory).map_err(|e| {
-        Diagnostic::error(
-            DiagCode::E0311,
-            format!("the net topological charge of term `{term_name}` is undetermined: {e}"),
-        )
-        .with_primary_label(span, "charge absorption cannot be checked")
-        .with_reasoning(
-            "T-Ham",
-            Some(span),
-            "absorption by the boundary condensate needs a single net anyon".to_string(),
-        )
-    })?;
+    // A non-abelian charge is a direct sum of channels: every channel must be absorbed.
+    let nets = op.reps.anyon.net_charges(theory);
     if let Some(condensed) = catalog.condensed_boundaries.get(&op.supp.region) {
         for q in nets {
             if !condensed.contains(q) {
@@ -1376,7 +1366,8 @@ mod tests {
             &theory,
             &GradeSet::Single(p_grade.clone()),
             RegionClassId(1),
-        ).unwrap();
+        )
+        .unwrap();
         assert!(p_charge.is_trivial());
 
         // X_{d_i} excites P_(-1,0) and P_(0,0) with m, net charge 1
@@ -1386,8 +1377,9 @@ mod tests {
             &theory,
             &GradeSet::Single(xd.clone()),
             RegionClassId(1),
-        ).unwrap();
-        assert_eq!(xd_charge.net_charges(&theory).unwrap().as_slice(), &[AnyonId(0)]);
+        )
+        .unwrap();
+        assert_eq!(xd_charge.net_charges(&theory).as_slice(), &[AnyonId(0)]);
         let ChargeSet::Single(xd_c) = &xd_charge else {
             unreachable!()
         };
@@ -1396,13 +1388,15 @@ mod tests {
 
         // Z_{d_i} excites ONLY A_(0,0) with e, net charge e
         let zd = PauliGrade::single(CellOffset::new(0, 0), "d", PauliAxis::Z);
-        let zd_charge = synth_syndrome(&catalog, &theory, &GradeSet::Single(zd), RegionClassId(1)).unwrap();
-        assert_eq!(zd_charge.net_charges(&theory).unwrap().as_slice(), &[e]);
+        let zd_charge =
+            synth_syndrome(&catalog, &theory, &GradeSet::Single(zd), RegionClassId(1)).unwrap();
+        assert_eq!(zd_charge.net_charges(&theory).as_slice(), &[e]);
 
         // Z_{h_i} excites A_(0,0) and A_(1,0) with e, net charge 1
         let zh = PauliGrade::single(CellOffset::new(0, 0), "h", PauliAxis::Z);
-        let zh_charge = synth_syndrome(&catalog, &theory, &GradeSet::Single(zh), RegionClassId(1)).unwrap();
-        assert_eq!(zh_charge.net_charges(&theory).unwrap().as_slice(), &[AnyonId(0)]);
+        let zh_charge =
+            synth_syndrome(&catalog, &theory, &GradeSet::Single(zh), RegionClassId(1)).unwrap();
+        assert_eq!(zh_charge.net_charges(&theory).as_slice(), &[AnyonId(0)]);
 
         // T-Braid: [P_i, X_{d_i}]_+ = 0 matches M(e, m)^1 = -1; inconsistent annotation triggers E0340
         assert!(
@@ -1541,19 +1535,22 @@ mod tests {
             .insert(RegionClassId(1), AnyonSubgroup::new(vec![one, e]));
 
         let make_op = |grade: PauliGrade, reg: RegionClassId| -> OpTy {
-            let charge = synth_syndrome(&catalog, &theory, &GradeSet::Single(grade.clone()), reg).unwrap();
+            let charge =
+                synth_syndrome(&catalog, &theory, &GradeSet::Single(grade.clone()), reg).unwrap();
             OpTy {
                 alg: AlgId(0),
-                grade: GradeSet::Single(grade),
-                charge,
                 herm: Herm::Herm,
                 supp: SuppTemplate {
                     region: reg,
                     sites: Default::default(),
                 },
-                strict: StrictIndices::default(),
-                fermion_grade: weyl_canonical::Grade::Even,
-                modes: false,
+                reps: crate::reps::Reps {
+                    pauli: GradeSet::Single(grade),
+                    modes: false,
+                    parity: weyl_canonical::Grade::Even,
+                    anyon: charge,
+                    spacetime: StrictIndices::default(),
+                },
             }
         };
 
@@ -1569,13 +1566,15 @@ mod tests {
         // Uncompensated net charge `e` in bulk (RegionClassId(0)) is rejected with E0311
         let op_single_e_bulk = OpTy {
             alg: AlgId(0),
-            grade: GradeSet::identity(),
-            charge: ChargeSet::Single(AnyonCharge::single("A_v@(0,1)", e)),
             herm: Herm::Herm,
             supp: SuppTemplate::single(RegionClassId(0), CellOffset::new(0, 0), "u"),
-            strict: StrictIndices::default(),
-            fermion_grade: weyl_canonical::Grade::Even,
-            modes: false,
+            reps: crate::reps::Reps {
+                pauli: GradeSet::identity(),
+                modes: false,
+                parity: weyl_canonical::Grade::Even,
+                anyon: ChargeSet::Single(AnyonCharge::single("A_v@(0,1)", e)),
+                spacetime: StrictIndices::default(),
+            },
         };
         let bulk_err = check_boundary_charge_absorption(
             &catalog,
@@ -1590,13 +1589,15 @@ mod tests {
         // Uncompensated `m` on rough boundary {1, e} is rejected with E0311
         let op_single_m = OpTy {
             alg: AlgId(0),
-            grade: GradeSet::identity(),
-            charge: ChargeSet::Single(AnyonCharge::single("B_p@(0,0)", m)),
             herm: Herm::Herm,
             supp: SuppTemplate::single(RegionClassId(1), CellOffset::new(0, 0), "h"),
-            strict: StrictIndices::default(),
-            fermion_grade: weyl_canonical::Grade::Even,
-            modes: false,
+            reps: crate::reps::Reps {
+                pauli: GradeSet::identity(),
+                modes: false,
+                parity: weyl_canonical::Grade::Even,
+                anyon: ChargeSet::Single(AnyonCharge::single("B_p@(0,0)", m)),
+                spacetime: StrictIndices::default(),
+            },
         };
         let bdy_m_err = check_boundary_charge_absorption(
             &catalog,

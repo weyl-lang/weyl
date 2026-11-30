@@ -15,9 +15,9 @@ use weyl_num::Rational;
 use weyl_syntax::{DiagCode, Diagnostic, Span};
 use weyl_topo::{AnyonId, AnyonTheory};
 use weyl_types::{
-    AbelianTopoTheory, AnyonCharge, ChargeSet, ConservedSet, GradeSet, OpTyId, PauliGrade,
-    RegionClassId, RowTerm, StabilizerCatalog, StabilizerFamilySpec, Ty, Typed, YDomain,
-    NonUniqueFusion, compute_conserved_rows, synth_syndrome, syndrome_hits,
+    AbelianTopoTheory, AnyonCharge, ChargeSet, ConservedSet, GradeSet, NonUniqueFusion, OpTyId,
+    PauliGrade, RegionClassId, RowTerm, StabilizerCatalog, StabilizerFamilySpec, Ty, Typed,
+    YDomain, compute_conserved_rows, syndrome_hits, synth_syndrome,
 };
 
 use crate::elaborate::get_op_ty;
@@ -411,7 +411,7 @@ pub fn term_instances(
 
     // A bare edge variable (`Σ_{l ∈ edges(Λ)} σᶻ_l`) ranges over every edge sublattice.
     let mut unknown: Vec<SmolStr> = Vec::new();
-    for g in grade_elems(&op.grade) {
+    for g in grade_elems(&op.reps.pauli) {
         for (_, label) in g.factors.keys() {
             if !geom.is_sublattice(label) && !unknown.contains(label) {
                 unknown.push(label.clone());
@@ -419,11 +419,11 @@ pub fn term_instances(
         }
     }
     let variants: Vec<GradeSet> = match unknown.as_slice() {
-        [] => vec![op.grade.clone()],
+        [] => vec![op.reps.pauli.clone()],
         [var] if matches!(term.domain, Some(DomainExpr::Edges(_))) => geom
             .edge_sublattices()
             .into_iter()
-            .map(|sub| relabel(&op.grade, var, &sub))
+            .map(|sub| relabel(&op.reps.pauli, var, &sub))
             .collect(),
         [var, ..] => {
             return Err(format!(
@@ -763,7 +763,7 @@ pub fn delta_q_table<T: AnyonTheory>(
                 _ => None,
             }
             .or(op.as_ref().map(|o| o.supp.region).filter(|r| *r != BULK));
-            match (op.and_then(|o| o.grade.as_single().cloned()), region) {
+            match (op.and_then(|o| o.reps.pauli.as_single().cloned()), region) {
                 (Some(grade), Some(region)) => Some(StabilizerFamilySpec {
                     family: term.name.clone(),
                     templates_by_region: BTreeMap::from([(region, grade)]),
@@ -929,7 +929,7 @@ impl<'a> TypeDb<'a> {
         if let Some(hit) = self.syndrome_cache.borrow().get(&(op, region)) {
             return Ok(hit.clone());
         }
-        let grade = &self.hir.interner.get_op(op).grade;
+        let grade = &self.hir.interner.get_op(op).reps.pauli;
         let charge = match synth_syndrome(&self.hir.catalog, &self.theory, grade, region)? {
             ChargeSet::Single(c) => c,
             // A mixed operator has no single charge; report the fusion of its branches.

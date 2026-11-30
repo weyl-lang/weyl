@@ -8,10 +8,11 @@ use indexmap::IndexSet;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
-use weyl_canonical::{Grade, PauliAxis};
+use weyl_canonical::PauliAxis;
 use weyl_topo::{AnyonId, AnyonTheory};
 
 use crate::err::{Err, Valuation, VarSet};
+use crate::reps::Reps;
 
 /// Identifier for a registered operator algebra family.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -305,6 +306,14 @@ impl GradeSet {
         }
     }
 
+    /// The direct summands: one grade when homogeneous, each component when mixed.
+    pub fn elems(&self) -> impl Iterator<Item = &PauliGrade> {
+        match self {
+            Self::Single(g) => std::slice::from_ref(g).iter(),
+            Self::Mixed(gs) => gs.iter(),
+        }
+    }
+
     pub fn union(&self, other: &Self) -> Self {
         let mut items: SmallVec<[PauliGrade; 2]> = SmallVec::new();
         let mut push_unique = |g: &PauliGrade| {
@@ -393,6 +402,66 @@ impl AnyonCharge {
         Self::from_terms(theory, self.terms.iter().chain(&other.terms).cloned())
     }
 
+    /// Every fusion channel of the product of two charges, position by position: the
+    /// charge of a product is the tensor product in the fusion ring, a direct sum when
+    /// some fusion has several channels.
+    pub fn fuse_channels<T: AnyonTheory>(&self, theory: &T, other: &Self) -> SmallVec<[Self; 2]> {
+        let mut branches: Vec<BTreeMap<SmolStr, AnyonId>> = vec![BTreeMap::new()];
+        for (pos, id) in self.terms.iter().chain(&other.terms) {
+            if id.0 == 0 {
+                continue;
+            }
+            let mut next = Vec::with_capacity(branches.len());
+            for branch in branches {
+                match branch.get(pos).copied() {
+                    None => {
+                        let mut b = branch;
+                        b.insert(pos.clone(), *id);
+                        next.push(b);
+                    }
+                    Some(prev) => {
+                        for (c, _) in theory.fuse(prev, *id).channels {
+                            let mut b = branch.clone();
+                            if c.0 == 0 {
+                                b.remove(pos);
+                            } else {
+                                b.insert(pos.clone(), c);
+                            }
+                            if !next.contains(&b) {
+                                next.push(b);
+                            }
+                        }
+                    }
+                }
+            }
+            branches = next;
+        }
+        branches
+            .into_iter()
+            .map(|b| Self {
+                terms: b.into_iter().collect(),
+            })
+            .collect()
+    }
+
+    /// Every channel of the total bulk charge (all positions fused, positions ignored).
+    pub fn net_channels<T: AnyonTheory>(&self, theory: &T) -> SmallVec<[AnyonId; 2]> {
+        let mut acc: SmallVec<[AnyonId; 2]> = SmallVec::new();
+        acc.push(AnyonId(0));
+        for &(_, id) in &self.terms {
+            let mut next: SmallVec<[AnyonId; 2]> = SmallVec::new();
+            for a in &acc {
+                for (c, _) in theory.fuse(*a, id).channels {
+                    if !next.contains(&c) {
+                        next.push(c);
+                    }
+                }
+            }
+            acc = next;
+        }
+        acc
+    }
+
     /// Total fused bulk charge across all positions in `theory` (ignoring stabilizer
     /// position). Fails when some fusion along the way has no unique channel.
     pub fn net_charge<T: AnyonTheory>(&self, theory: &T) -> Result<AnyonId, NonUniqueFusion> {
@@ -467,19 +536,17 @@ impl ChargeSet {
         }
     }
 
-    /// Distinct net charges across all branches of this `ChargeSet`.
-    pub fn net_charges<T: AnyonTheory>(
-        &self,
-        theory: &T,
-    ) -> Result<SmallVec<[AnyonId; 2]>, NonUniqueFusion> {
+    /// Distinct net charges across all branches and fusion channels of this `ChargeSet`.
+    pub fn net_charges<T: AnyonTheory>(&self, theory: &T) -> SmallVec<[AnyonId; 2]> {
         let mut out: SmallVec<[AnyonId; 2]> = SmallVec::new();
         for c in self.branches() {
-            let net = c.net_charge(theory)?;
-            if !out.contains(&net) {
-                out.push(net);
+            for net in c.net_channels(theory) {
+                if !out.contains(&net) {
+                    out.push(net);
+                }
             }
         }
-        Ok(out)
+        out
     }
 
     /// The branches of this set (one for `Single`).
@@ -490,27 +557,25 @@ impl ChargeSet {
         }
     }
 
-    /// Charge set of a product `a · b`: every branch of `self` fused with every branch of
-    /// `other`, deduplicated. (A sum combines branches by [`Self::union`] instead.)
-    pub fn fuse_pairwise<T: AnyonTheory>(
-        &self,
-        theory: &T,
-        other: &Self,
-    ) -> Result<Self, NonUniqueFusion> {
+    /// Charge set of a product `a · b`: the tensor product in the fusion ring. Every branch
+    /// of `self` is fused with every branch of `other` in every channel, deduplicated. (A
+    /// sum combines branches by [`Self::union`] instead.)
+    pub fn fuse_pairwise<T: AnyonTheory>(&self, theory: &T, other: &Self) -> Self {
         let mut items: SmallVec<[AnyonCharge; 2]> = SmallVec::new();
         for ca in self.branches() {
             for cb in other.branches() {
-                let fused = ca.fuse_in(theory, cb)?;
-                if !items.contains(&fused) {
-                    items.push(fused);
+                for fused in ca.fuse_channels(theory, cb) {
+                    if !items.contains(&fused) {
+                        items.push(fused);
+                    }
                 }
             }
         }
-        Ok(match items.len() {
+        match items.len() {
             0 => Self::trivial(),
             1 => Self::Single(items.pop().unwrap()),
             _ => Self::Mixed(items),
-        })
+        }
     }
 
     pub fn union(&self, other: &Self) -> Self {
@@ -536,23 +601,14 @@ impl ChargeSet {
     }
 }
 
-/// Five-tuple operator type.
+/// Operator type: the algebra it lives in, where it is supported, its Hermiticity, and
+/// its representation content under every symmetry it is graded by ([`Reps`]).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct OpTy {
     pub alg: AlgId,
-    pub grade: GradeSet,
-    pub charge: ChargeSet,
-    pub herm: Herm,
     pub supp: SuppTemplate,
-    pub strict: StrictIndices,
-    pub fermion_grade: Grade,
-    /// The operator contains a fermion, boson or Majorana mode factor. The Pauli `grade`
-    /// then describes only the Pauli (spin) factor and says nothing about how the mode
-    /// factors commute: a missing grade means "unknown", never "commutes". Bosons are
-    /// parity-even with identity grade, so `fermion_grade` alone cannot tell them from
-    /// Pauli operators.
-    #[serde(default)]
-    pub modes: bool,
+    pub herm: Herm,
+    pub reps: Reps,
 }
 
 /// Topological-order index of a model: the theory and the conditions under which the model

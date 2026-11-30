@@ -23,6 +23,7 @@ use crate::hir::{
     UnitsDecl,
 };
 
+mod action;
 mod fermi;
 mod global;
 mod strict;
@@ -76,6 +77,8 @@ fn elaborate_core(root: &SyntaxNode, file: FileId) -> ElaborateResult {
         units: UnitContext::new(),
         symmetries: Vec::new(),
         verified_symmetries: Vec::new(),
+        symmetry_actions: Vec::new(),
+        spin_rotations: Vec::new(),
         spin_groups: Vec::new(),
         symmetric_states: Vec::new(),
         tensor_quantities: Vec::new(),
@@ -118,6 +121,10 @@ struct Elaborator {
     /// Declared symmetry groups, and those a `claim … : invariant under …` has verified.
     symmetries: Vec<SymmetrySpec>,
     verified_symmetries: Vec<SymmetrySpec>,
+    /// Symmetry groups whose `with` clause gives each generator's action on the modes.
+    symmetry_actions: Vec<action::RawAction>,
+    /// `given 𝒮 : spin rotations of (c↑, c↓)`: the group and its `(up, down)` fields.
+    spin_rotations: Vec<(SmolStr, SmolStr, SmolStr)>,
     /// Declared spin groups, with spin and space fibers resolved.
     spin_groups: Vec<weyl_types::SpinGroup>,
     /// `(state, group)` for every `given ρ : equilibrium state invariant under 𝒢`.
@@ -424,7 +431,7 @@ impl Elaborator {
             return typed.clone();
         };
         let mut op = self.module.interner.get_op(op_id).clone();
-        op.strict = f(&op.strict);
+        op.reps.spacetime = f(&op.reps.spacetime);
         let id = self.module.interner.intern_op(op);
         Typed::new(Ty::Op(id), typed.err.clone())
     }
@@ -482,7 +489,10 @@ impl Elaborator {
             self.collect_symmetry_given(&names, &format!("{type_desc} {with_desc}"));
         // A finite cluster (`open chain of 2 sites`, `ring of 6 sites`, `dimer`) is a lattice.
         let is_cluster = lower.split(|c: char| !c.is_alphanumeric()).any(|w| {
-            matches!(w, "chain" | "ring" | "dimer" | "trimer" | "tetramer" | "cluster")
+            matches!(
+                w,
+                "chain" | "ring" | "dimer" | "trimer" | "tetramer" | "cluster"
+            )
         });
         let (kind, identity) = if is_symmetry_given {
             (Kind::Real, GivenIdentity::Other(type_desc.clone()))
@@ -545,6 +555,39 @@ impl Elaborator {
                     identity: strict::parse_physical_identity(&format!("{type_desc} {with_desc}")),
                 },
             )
+        } else if lower.contains("spin rotations of") {
+            // SU(2) acting on a pair of fermion fields as a doublet.
+            let name = names.first().cloned().unwrap_or_default();
+            let fields: Vec<SmolStr> = type_desc
+                .split_once(" of ")
+                .map(|(_, rest)| rest.trim().trim_start_matches('(').trim_end_matches(')'))
+                .unwrap_or("")
+                .split(',')
+                .map(|f| SmolStr::new(f.split_whitespace().collect::<String>()))
+                .filter(|f| !f.is_empty())
+                .collect();
+            if let [up, down] = &fields[..] {
+                self.spin_rotations
+                    .push((name.clone(), up.clone(), down.clone()));
+            } else {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        DiagCode::E0520,
+                        format!(
+                            "`{name}`: spin rotations act on exactly two fields, an up and a down"
+                        ),
+                    )
+                    .with_primary_label(stmt.span(self.file), "not a doublet")
+                    .with_help("write `given 𝒮 : spin rotations of (c↑, c↓)`"),
+                );
+            }
+            (
+                Kind::Group,
+                GivenIdentity::Symmetry(weyl_types::SymmetrySpec {
+                    name,
+                    ..Default::default()
+                }),
+            )
         } else if lower.contains("spin group") {
             // A spin group acts separately on the spin and space fibers. The
             // declaration is validated here; the coarse 𝒫/𝒯 rules see its pull-back.
@@ -578,6 +621,20 @@ impl Elaborator {
             .first()
             .and_then(|n| strict::parse_symmetry(n, &format!("{type_desc} {with_desc}")))
         {
+            match action::parse_action(&spec.name, &with_desc) {
+                Some(Ok(raw)) => self.symmetry_actions.push(raw),
+                Some(Err(err)) => self.diagnostics.push(
+                    Diagnostic::error(
+                        DiagCode::E0520,
+                        format!("the action of `{}` is not well formed: {err}", spec.name),
+                    )
+                    .with_primary_label(stmt.span(self.file), "invalid generator action")
+                    .with_help(
+                        "write each generator as `P : (c↑_i, c↓_i) ↦ (c↑_{3−i}, c↓_{3−i})`, separated by commas",
+                    ),
+                ),
+                None => {}
+            }
             (Kind::Group, GivenIdentity::Symmetry(spec))
         } else if lower.contains("positive integer") {
             (Kind::Nat, GivenIdentity::PositiveInteger)
@@ -865,7 +922,11 @@ impl Elaborator {
         let mut repeated: Vec<SmolStr> = self
             .free_indices
             .iter()
-            .filter(|(var, count)| **count >= 2 && !self.bound_indices.contains(var))
+            .filter(|(var, count)| {
+                **count >= 2
+                    && !self.bound_indices.contains(var)
+                    && !var.chars().all(|c| c.is_ascii_digit())
+            })
             .map(|(var, _)| var.clone())
             .collect();
         repeated.sort();
@@ -906,7 +967,9 @@ impl Elaborator {
             }
             // A function of a continuous argument (`ε(k) ≔ cos(k_x a) …`) is real-valued,
             // whatever integer literals its body starts with.
-            if decl_clone.is_function && matches!(typed.ty, Ty::Scalar(ScalarTy::Int | ScalarTy::Nat)) {
+            if decl_clone.is_function
+                && matches!(typed.ty, Ty::Scalar(ScalarTy::Int | ScalarTy::Nat))
+            {
                 typed = Typed::new(Ty::Scalar(ScalarTy::Real), typed.err.clone());
             }
             self.module
@@ -1569,7 +1632,7 @@ impl Elaborator {
     /// constructions) the conservative type from `T-Comm` stands.
     fn refine_mode_bracket(&mut self, id: ExprId, lt: &Typed, rt: &Typed, ty: Typed) -> Typed {
         let has_modes = |t: &Typed, interner: &weyl_types::TypeInterner| match t.ty {
-            Ty::Op(op) => interner.get_op(op).modes,
+            Ty::Op(op) => interner.get_op(op).reps.modes,
             _ => false,
         };
         let interner = &self.module.interner;
@@ -1711,13 +1774,15 @@ impl Elaborator {
 
     fn combine_mul(&mut self, lt: &Typed, rt: &Typed, span: Span) -> Typed {
         match (&lt.ty, &rt.ty) {
-            (Ty::Op(_), Ty::Op(_)) => match synth_mul_in(&mut self.module.interner, &self.topo, lt, rt, span) {
-                Ok(t) => t,
-                Err(d) => {
-                    self.diagnostics.push(d);
-                    lt.clone()
+            (Ty::Op(_), Ty::Op(_)) => {
+                match synth_mul_in(&mut self.module.interner, &self.topo, lt, rt, span) {
+                    Ok(t) => t,
+                    Err(d) => {
+                        self.diagnostics.push(d);
+                        lt.clone()
+                    }
                 }
-            },
+            }
             _ => {
                 let err = weyl_types::mul_err(
                     &ValueInfo::with_err(lt.err.clone(), Valuation::constant()),
@@ -1944,7 +2009,7 @@ impl Elaborator {
                 let (a, b, anti) = (*a, *b, *anti);
                 let odd = |id: ExprId| {
                     get_op_ty(&self.module, id)
-                        .is_some_and(|op| op.fermion_grade == weyl_canonical::Grade::Odd)
+                        .is_some_and(|op| op.reps.parity == weyl_canonical::Grade::Odd)
                 };
                 if odd(a) && odd(b) {
                     if !anti {
@@ -2000,8 +2065,16 @@ impl Elaborator {
                 && let Some(zero) = self.mode_bracket_equals(*a, *b, *anti, *value)
             {
                 if !zero {
-                    let kind = if *anti { "anticommutator" } else { "commutator" };
-                    let claimed = if *value == 0 { "zero".to_string() } else { value.to_string() };
+                    let kind = if *anti {
+                        "anticommutator"
+                    } else {
+                        "commutator"
+                    };
+                    let claimed = if *value == 0 {
+                        "zero".to_string()
+                    } else {
+                        value.to_string()
+                    };
                     self.diagnostics.push(
                         Diagnostic::error(
                             DiagCode::E0340,

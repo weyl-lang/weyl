@@ -162,7 +162,7 @@ impl Elaborator {
         let Some(op) = super::get_op_ty(&self.module, body) else {
             return;
         };
-        let GradeSet::Single(grade) = &op.grade else {
+        let GradeSet::Single(grade) = &op.reps.pauli else {
             return;
         };
 
@@ -390,7 +390,7 @@ impl Elaborator {
         for target in targets {
             for term in query::ham_terms(&self.module, target) {
                 if let Some(op) = super::get_op_ty(&self.module, term.body) {
-                    let (dx, dy) = extents(grade_elems(&op.grade).into_iter());
+                    let (dx, dy) = extents(grade_elems(&op.reps.pauli).into_iter());
                     r = r.max(dx).max(dy);
                 }
             }
@@ -656,16 +656,18 @@ impl Elaborator {
                 };
                 let op = OpTy {
                     alg: AlgId(0),
-                    grade: grade.clone(),
-                    charge,
                     herm: Herm::Herm,
                     supp: SuppTemplate {
                         region,
                         sites: Default::default(),
                     },
-                    strict: StrictIndices::default(),
-                    fermion_grade: Grade::Even,
-                    modes: false,
+                    reps: weyl_types::Reps {
+                        pauli: grade.clone(),
+                        modes: false,
+                        parity: Grade::Even,
+                        anyon: charge,
+                        spacetime: StrictIndices::default(),
+                    },
                 };
                 if !reported
                     && let Err(d) = check_boundary_charge_absorption(
@@ -941,7 +943,7 @@ impl Elaborator {
 
             // A bare Pauli term that survives at θ must itself be a stabilizer on a boundary row.
             let op = super::get_op_ty(&self.module, term.body);
-            let single = op.as_ref().and_then(|o| o.grade.as_single().cloned());
+            let single = op.as_ref().and_then(|o| o.reps.pauli.as_single().cloned());
             let row_region = match &term.domain {
                 Some(DomainExpr::Cells(b)) => self.geom.region_of(b),
                 _ => None,

@@ -1863,6 +1863,7 @@ dependencies = [
  "smol_str",
  "weyl-canonical",
  "weyl-num",
+ "weyl-rep",
  "weyl-syntax",
  "weyl-topo",
  "weyl-types",
@@ -1959,6 +1960,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "weyl-rep"
+version = "0.1.0"
+dependencies = [
+ "weyl-canonical",
+ "weyl-num",
+ "weyl-topo",
+]
+
+[[package]]
 name = "weyl-series"
 version = "0.1.0"
 dependencies = [
@@ -2051,6 +2061,7 @@ dependencies = [
  "weyl-mlir",
  "weyl-num",
  "weyl-oracle",
+ "weyl-rep",
  "weyl-series",
  "weyl-syntax",
  "weyl-tir",

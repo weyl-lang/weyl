@@ -6,6 +6,7 @@ pub mod combinators;
 pub mod err;
 pub mod fiber;
 pub mod irrep;
+pub mod reps;
 pub mod rules;
 pub mod traits;
 pub mod ty;
@@ -14,16 +15,12 @@ pub use algebra::{
     AlgebraKind, LocalOp, LocalScalar, Refinements, check_hermitian_normal_form, check_refinement,
     commutator_vanishes, herm_of, refine_by_normal_form, refine_herm_grade,
 };
-pub use fiber::{Quantity, Slot, SpinGroup, SpinGroupElem, SpinGroupError, TensorTy};
-pub use irrep::{
-    LatticeHarmonic, RepTy, check_irrep_claim, expectation_forbidden, matrix_element_forbidden,
-};
 pub use bdy::{
     ActivePatchTerm, BoundaryPatchSpec, ConservedFamily, ConservedLayerMask, ConservedSet, RowTerm,
     StabilizerCatalog, StabilizerFamilySpec, StringAnnotation, TermCheckEntry, YDomain,
     check_boundary_charge_absorption, check_braid_consistency, check_conserves,
     check_syndrome_braiding, compute_conserved, compute_conserved_rows, diagnose_conserves,
-    synth_syndrome, synth_syndrome_at_row, syndrome_hits, verify_boundary_condensation,
+    syndrome_hits, synth_syndrome, synth_syndrome_at_row, verify_boundary_condensation,
 };
 pub use combinators::{
     AbelianTheory, CondenseError, check_admissible, erase_model_to_op, hermitian_op_skeleton,
@@ -33,21 +30,26 @@ pub use err::{
     EpiKind, EpiMethod, EpiSource, Err, ErrLattice, ExponentVector, RuntimeUncertainty, Trunc,
     Valuation, ValueInfo, VarSet, add_err, mul_err,
 };
+pub use fiber::{Quantity, Slot, SpinGroup, SpinGroupElem, SpinGroupError, TensorTy};
+pub use irrep::{
+    LatticeHarmonic, RepTy, check_irrep_claim, expectation_forbidden, matrix_element_forbidden,
+};
+pub use reps::{Exchange, Reps};
 pub use rules::{
     PcutTermInfo, ScalarClass, SymmetrySpec, UnitContext, check_div_operand, check_hermitian_local,
     check_pcut, check_require_epistemic, check_require_trunc, check_scalar_add, check_strict_add,
     check_symmetry_invariance, check_transcendental_arg, synth_add, synth_add_in_units, synth_comm,
-    synth_comm_in, synth_fermion_gen, synth_gen, synth_mul, synth_mul_in, synth_scale, synth_select_braket,
-    synth_select_expectation,
+    synth_comm_in, synth_fermion_gen, synth_gen, synth_mul, synth_mul_in, synth_scale,
+    synth_select_braket, synth_select_expectation,
 };
 pub use traits::{
     AbelianTopoTheory, AlgebraFamily, ChargeTheory, DoubleTopoTheory, GenSpec, GradingGroup,
     ModularTheory, PauliAlgebraFamily, PauliGrading, Relation, SpaceKind, TopoTheory,
 };
 pub use ty::{
-    AlgId, AnyonCharge, CellOffset, ChargeSet, GradeSet, Herm, Kind, ModelTy, NonUniqueFusion, OpTy,
-    OpTyId, Parity, PauliGrade, RegionClassId, ScalarTy, StrictIndices, SuppTemplate, TopoIndex, Ty, TypeInterner,
-    Typed, VectorKind, fuse_unique,
+    AlgId, AnyonCharge, CellOffset, ChargeSet, GradeSet, Herm, Kind, ModelTy, NonUniqueFusion,
+    OpTy, OpTyId, Parity, PauliGrade, RegionClassId, ScalarTy, StrictIndices, SuppTemplate,
+    TopoIndex, Ty, TypeInterner, Typed, VectorKind, fuse_unique,
 };
 
 #[cfg(test)]
@@ -290,13 +292,15 @@ mod tests {
         let mut interner = TypeInterner::new();
         let op_t_even = interner.intern_op(OpTy {
             alg: AlgId(0),
-            grade: GradeSet::identity(),
-            charge: ChargeSet::trivial(),
             herm: Herm::Herm,
             supp: SuppTemplate::default(),
-            strict: StrictIndices::scalar_even([0, 0, 0, 0]),
-            fermion_grade: weyl_canonical::Grade::Even,
-            modes: false,
+            reps: crate::reps::Reps {
+                pauli: GradeSet::identity(),
+                modes: false,
+                parity: weyl_canonical::Grade::Even,
+                anyon: ChargeSet::trivial(),
+                spacetime: StrictIndices::scalar_even([0, 0, 0, 0]),
+            },
         });
         let scaled_i = synth_scale(
             &mut interner,
@@ -308,7 +312,7 @@ mod tests {
             unreachable!()
         };
         assert_eq!(
-            interner.get_op(scaled_id).strict.t_parity,
+            interner.get_op(scaled_id).reps.spacetime.t_parity,
             Some(Parity::Odd)
         );
 

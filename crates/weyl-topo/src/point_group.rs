@@ -357,16 +357,31 @@ fn mulliken_labels(group: &FinGroup, mats: &[Mat3], table: &CharacterTable) -> V
             }
         }
         if let Some(inv) = inversion {
-            label.push(if sign_at(i, inv) == Some(-1) { 'u' } else { 'g' });
+            label.push(if sign_at(i, inv) == Some(-1) {
+                'u'
+            } else {
+                'g'
+            });
         } else if mirror_only {
-            label.push(if sign_at(i, 1) == Some(-1) { '″' } else { '′' });
+            label.push(if sign_at(i, 1) == Some(-1) {
+                '″'
+            } else {
+                '′'
+            });
         }
         labels.push(label);
     }
     // Drop subscripts that distinguish nothing (a lone `A1` is `A`).
     for i in 0..labels.len() {
-        let stripped: String = labels[i].chars().filter(|c| !matches!(c, '1' | '2')).collect();
-        let base = |l: &str| l.chars().filter(|c| !matches!(c, '1' | '2')).collect::<String>();
+        let stripped: String = labels[i]
+            .chars()
+            .filter(|c| !matches!(c, '1' | '2'))
+            .collect();
+        let base = |l: &str| {
+            l.chars()
+                .filter(|c| !matches!(c, '1' | '2'))
+                .collect::<String>()
+        };
         if !three_axes && labels.iter().filter(|l| base(l) == stripped).count() == 1 {
             labels[i] = stripped;
         }
@@ -391,26 +406,59 @@ mod tests {
     #[test]
     fn standard_groups_have_their_orders_and_mulliken_labels() {
         for (symbol, order) in [
-            ("1", 1), ("-1", 2), ("2", 2), ("m", 2), ("2/m", 4), ("222", 4), ("mm2", 4),
-            ("mmm", 8), ("4", 4), ("-4", 4), ("4/m", 8), ("422", 8), ("4mm", 8), ("-42m", 8),
-            ("4/mmm", 16), ("23", 12), ("m-3", 24), ("432", 24), ("-43m", 24), ("m-3m", 48),
+            ("1", 1),
+            ("-1", 2),
+            ("2", 2),
+            ("m", 2),
+            ("2/m", 4),
+            ("222", 4),
+            ("mm2", 4),
+            ("mmm", 8),
+            ("4", 4),
+            ("-4", 4),
+            ("4/m", 8),
+            ("422", 8),
+            ("4mm", 8),
+            ("-42m", 8),
+            ("4/mmm", 16),
+            ("23", 12),
+            ("m-3", 24),
+            ("432", 24),
+            ("-43m", 24),
+            ("m-3m", 48),
         ] {
             let g = PointGroup::named(symbol).unwrap();
             assert_eq!(g.order(), order, "{symbol}");
             let distinct: BTreeSet<&String> = g.labels.iter().collect();
-            assert_eq!(distinct.len(), g.table.n_irreps(), "{symbol}: {:?}", g.labels);
-            assert!(g.labels.iter().all(|l| !l.starts_with('Γ')), "{symbol}: {:?}", g.labels);
+            assert_eq!(
+                distinct.len(),
+                g.table.n_irreps(),
+                "{symbol}: {:?}",
+                g.labels
+            );
+            assert!(
+                g.labels.iter().all(|l| !l.starts_with('Γ')),
+                "{symbol}: {:?}",
+                g.labels
+            );
         }
         assert_eq!(label_set("4mm"), ["A1", "A2", "B1", "B2", "E"]);
         assert_eq!(
             label_set("D4h"),
-            ["A1g", "A1u", "A2g", "A2u", "B1g", "B1u", "B2g", "B2u", "Eg", "Eu"]
+            [
+                "A1g", "A1u", "A2g", "A2u", "B1g", "B1u", "B2g", "B2u", "Eg", "Eu"
+            ]
         );
-        assert_eq!(label_set("mmm"), ["Ag", "Au", "B1g", "B1u", "B2g", "B2u", "B3g", "B3u"]);
+        assert_eq!(
+            label_set("mmm"),
+            ["Ag", "Au", "B1g", "B1u", "B2g", "B2u", "B3g", "B3u"]
+        );
         assert_eq!(label_set("mm2"), ["A1", "A2", "B1", "B2"]);
         assert_eq!(
             label_set("Oh"),
-            ["A1g", "A1u", "A2g", "A2u", "Eg", "Eu", "T1g", "T1u", "T2g", "T2u"]
+            [
+                "A1g", "A1u", "A2g", "A2u", "Eg", "Eu", "T1g", "T1u", "T2g", "T2u"
+            ]
         );
         assert_eq!(label_set("Td"), ["A1", "A2", "E", "T1", "T2"]);
         assert_eq!(label_set("m"), ["A′", "A″"]);
@@ -443,7 +491,10 @@ mod tests {
         let g = PointGroup::named("4/mmm").unwrap();
         let rep = |label: &str| g.irrep_rep(g.irrep(label).unwrap());
         let t = &g.table;
-        assert_eq!(g.format_rep(&t.tensor(&rep("Eg"), &rep("Eg"))), "A1g ⊕ A2g ⊕ B1g ⊕ B2g");
+        assert_eq!(
+            g.format_rep(&t.tensor(&rep("Eg"), &rep("Eg"))),
+            "A1g ⊕ A2g ⊕ B1g ⊕ B2g"
+        );
         assert_eq!(g.format_rep(&t.tensor(&rep("B₁g"), &rep("B2g"))), "A2g");
         assert_eq!(g.format_rep(&t.tensor(&rep("Eu"), &rep("B1g"))), "Eu");
         assert_eq!(t.dual(&rep("Eu")), rep("Eu"));

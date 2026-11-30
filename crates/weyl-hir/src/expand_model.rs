@@ -1703,13 +1703,13 @@ impl Expansion {
                     let base = fam.split('_').next().unwrap_or(fam);
                     let body =
                         query::define_body(hir, fam).or_else(|| query::define_body(hir, base))?;
-                    get_op_ty(hir, body).map(|op| op.grade)
+                    get_op_ty(hir, body).map(|op| op.reps.pauli)
                 })
                 .collect();
             if let Some(grades) = family_grades
                 && let Some((first, rest)) = grades.split_first()
             {
-                predicted.grade = rest.iter().fold(first.clone(), |acc, g| acc.union(g));
+                predicted.reps.pauli = rest.iter().fold(first.clone(), |acc, g| acc.union(g));
             }
             let mut ty = model.ty.clone();
             ty.op = predicted;

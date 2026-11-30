@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
-use weyl_canonical::PauliAxis;
+use weyl_canonical::{CRational, FermiPoly, FermiWord, OperatorAlgebra, PauliAxis};
 use weyl_num::Rational;
 use weyl_types::{CellOffset, Err, Herm, OpTy, RegionClassId};
 
@@ -164,13 +164,169 @@ pub struct FermiSwModel {
     pub perturbations: Vec<(SmolStr, Vec<FermiTerm>)>,
     /// Highest total degree in the small parameters that is kept.
     pub order: u32,
+    /// A symmetry group of `H₀` and of every `V_j`, declared with explicit generator
+    /// actions: `H_eff` is then reduced onto the invariant operators of the group.
+    #[serde(default)]
+    pub symmetry: Option<ClusterSymmetry>,
+    /// Spin rotations of `H₀` and of every `V_j`, as `(up, down)` mode pairs.
+    #[serde(default)]
+    pub spin: Option<SpinRotations>,
+}
+
+/// SU(2) acting on the cluster through spin doublets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpinRotations {
+    pub group: SmolStr,
+    pub doublets: Vec<(u32, u32)>,
+}
+
+/// One generator of a [`ClusterSymmetry`]: the images of the annihilators it moves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SymmetryGenerator {
+    pub name: SmolStr,
+    pub antilinear: bool,
+    pub images: Vec<(u32, Vec<FermiTerm>)>,
+}
+
+/// A finite symmetry group acting on the modes of a cluster, as plain data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterSymmetry {
+    pub group: SmolStr,
+    pub generators: Vec<SymmetryGenerator>,
+}
+
+impl ClusterSymmetry {
+    /// Close the generators into the group they generate.
+    pub fn group(&self) -> Result<weyl_rep::SymmetryGroup<FermiWord>, String> {
+        let gens = self
+            .generators
+            .iter()
+            .map(|g| {
+                let images = g.images.iter().map(|(m, img)| (*m, fermi_poly(img)));
+                weyl_rep::Auto::new(images, g.antilinear).map(|a| (g.name.to_string(), a))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        weyl_rep::SymmetryGroup::generate(self.group.to_string(), gens)
+    }
+}
+
+/// One order of `H_eff` in a reduced basis: `(basis index, coefficient)` pairs.
+pub type ReducedRow = Vec<(usize, Rational)>;
+
+/// `H_eff` written in a basis of operators of definite symmetry:
+/// `terms[e] = Σ_k c_{e,k} · basis[k]`. Each basis element transforms by a one-dimensional
+/// representation; when every perturbation is invariant, all of them are invariants.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReducedForm {
+    pub group: SmolStr,
+    pub group_order: usize,
+    /// Hermitian operators, each transforming by a one-dimensional representation,
+    /// linearly independent over ℚ.
+    pub basis: Vec<Vec<FermiTerm>>,
+    /// The representation of each basis element, `χ(P)=−1, …`; empty for invariants.
+    #[serde(default)]
+    pub labels: Vec<String>,
+    /// `(exponent vector, [(basis index, coefficient)])`, in the order of `terms`.
+    pub coefficients: Vec<(Vec<u8>, ReducedRow)>,
+    /// The couplings on the ground space `P₀` of `H₀`, when `H₀` is diagonal in the
+    /// occupation basis.
+    #[serde(default)]
+    pub ground_space: Option<GroundSpaceCouplings>,
+    /// When the expansion ran on orbit representatives of the group: the largest number
+    /// of terms it stored for one operator.
+    #[serde(default)]
+    pub seed_peak: Option<usize>,
+}
+
+/// Couplings of `H_eff` on the ground space `P₀` of `H₀`. `allowed` comes from the
+/// character of the group on `P₀` before any expansion is done; `used ≤ allowed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroundSpaceCouplings {
+    pub states: usize,
+    /// `dim End_G(P₀) = |G|⁻¹ Σ_g |χ_{P₀}(g)|²`.
+    pub allowed: u64,
+    /// The real rank of the invariants `H_eff` uses, restricted to `P₀`.
+    pub used: usize,
+    /// With spin rotations: their group and the multiplets of `P₀` (`2·0 ⊕ 2·½ ⊕ 1`);
+    /// `allowed` is then `dim End_{SU(2) × H}(P₀)`.
+    #[serde(default)]
+    pub spin: Option<(SmolStr, String)>,
+    /// The non-trivial representations orders of `H_eff` transform by.
+    #[serde(default)]
+    pub covariant: Vec<CovariantCouplings>,
+}
+
+/// The couplings on `P₀` that transform by one non-trivial one-dimensional representation
+/// `ψ`: at most `allowed = |G|⁻¹ Σ_g ψ(g)* |χ_{P₀}(g)|²` of them. With `allowed = 0` every
+/// order in `orders` vanishes on `P₀` (a selection rule).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CovariantCouplings {
+    pub label: String,
+    pub allowed: u64,
+    pub used: usize,
+    /// The orders of `H_eff` that transform by `ψ`.
+    pub orders: Vec<Vec<u8>>,
+}
+
+/// The operator a list of normal-ordered terms denotes.
+pub fn fermi_poly(terms: &[FermiTerm]) -> FermiPoly {
+    let mut out = FermiPoly::zero();
+    for term in terms {
+        let mut op = FermiPoly::scalar(CRational::new(term.re.clone(), term.im.clone()));
+        for &m in &term.create {
+            op = op.mul(&FermiPoly::create(m));
+        }
+        for &m in &term.annihilate {
+            op = op.mul(&FermiPoly::annihilate(m));
+        }
+        out = out.add(&op);
+    }
+    out
+}
+
+/// The normal-ordered terms of an operator.
+pub fn fermi_terms(poly: &FermiPoly) -> Vec<FermiTerm> {
+    poly.terms()
+        .map(|(word, c): (&FermiWord, &CRational)| FermiTerm {
+            re: c.re.clone(),
+            im: c.im.clone(),
+            create: word.creators().to_vec(),
+            annihilate: word.annihilators().to_vec(),
+        })
+        .collect()
+}
+
+/// `t c↑†_1 c↑_2 − n↑_1 …` with the modes named; `0` for no terms.
+pub fn format_fermi_terms(terms: &[FermiTerm], modes: &[SmolStr]) -> String {
+    if terms.is_empty() {
+        return "0".to_string();
+    }
+    let body: Vec<String> = terms
+        .iter()
+        .map(|t| {
+            let op = t.format_operator(modes);
+            match (t.format_coeff().as_str(), op.as_str()) {
+                (c, "1") => c.to_string(),
+                ("1", _) => op,
+                ("-1", _) => format!("−{op}"),
+                (c, _) => format!("{c} {op}"),
+            }
+        })
+        .collect();
+    let line = body.join(" + ").replace("+ −", "− ").replace("+ -", "− ");
+    match line.strip_prefix('-') {
+        Some(rest) => format!("−{rest}"),
+        None => line,
+    }
 }
 
 impl FermiTerm {
     /// `c†_a c†_b c_c` with the modes named, e.g. `c↑†_1 c↑_2`.
     pub fn format_operator(&self, modes: &[SmolStr]) -> String {
         let name = |m: &u32, dagger: bool| {
-            let full = modes.get(*m as usize).map_or_else(|| format!("c_{m}"), |n| n.to_string());
+            let full = modes
+                .get(*m as usize)
+                .map_or_else(|| format!("c_{m}"), |n| n.to_string());
             match (dagger, full.split_once('_')) {
                 (true, Some((field, site))) => format!("{field}†_{site}"),
                 (true, None) => format!("{full}†"),
@@ -211,6 +367,9 @@ pub struct EffectiveHamiltonian {
     pub terms: Vec<(Vec<u8>, Vec<FermiTerm>)>,
     /// The energy transfers of each perturbation under `H₀`, as text.
     pub transfers: Vec<Vec<String>>,
+    /// `terms` in a basis of operators invariant under the model's symmetry group.
+    #[serde(default)]
+    pub reduced: Option<ReducedForm>,
 }
 
 impl EffectiveHamiltonian {
@@ -226,8 +385,11 @@ impl EffectiveHamiltonian {
                 if *k == 1 {
                     v.to_string()
                 } else {
-                    let digits: String =
-                        k.to_string().chars().map(|c| SUP[c as usize - '0' as usize]).collect();
+                    let digits: String = k
+                        .to_string()
+                        .chars()
+                        .map(|c| SUP[c as usize - '0' as usize])
+                        .collect();
                     format!("{v}{digits}")
                 }
             })
@@ -333,7 +495,11 @@ pub fn dump_sir(model: &SirModel, graph: &DeriveGraph) -> String {
             "  fermion cluster for `{}`: {} mode(s) [{}], H₀ {} term(s), order {}",
             f.name,
             f.modes.len(),
-            f.modes.iter().map(SmolStr::as_str).collect::<Vec<_>>().join(", "),
+            f.modes
+                .iter()
+                .map(SmolStr::as_str)
+                .collect::<Vec<_>>()
+                .join(", "),
             f.h0.len(),
             f.order
         );

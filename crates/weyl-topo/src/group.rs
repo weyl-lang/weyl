@@ -280,7 +280,11 @@ impl FinGroup {
         if n <= 2 {
             // Degenerate polygons: Z₂ and Z₂ × Z₂.
             let z2 = Self::cyclic(2);
-            let mut g = if n == 1 { z2 } else { Self::direct_product(&z2, &z2) };
+            let mut g = if n == 1 {
+                z2
+            } else {
+                Self::direct_product(&z2, &z2)
+            };
             g.name = format!("D_{n}");
             return g;
         }
@@ -388,15 +392,25 @@ impl FinGroup {
     /// The subgroup on the sorted element list `elements` as a group of its own; element
     /// `i` of the result is `elements[i]`.
     pub fn subgroup(&self, elements: &[u32]) -> Self {
-        assert_eq!(elements.first(), Some(&0), "a subgroup contains the identity");
+        assert_eq!(
+            elements.first(),
+            Some(&0),
+            "a subgroup contains the identity"
+        );
         let index = |g: u32| {
             elements
                 .binary_search(&g)
-                .unwrap_or_else(|_| panic!("{elements:?} is not closed under products")) as u32
+                .unwrap_or_else(|_| panic!("{elements:?} is not closed under products"))
+                as u32
         };
         let table: Vec<Vec<u32>> = elements
             .iter()
-            .map(|a| elements.iter().map(|b| index(self.multiply(*a, *b))).collect())
+            .map(|a| {
+                elements
+                    .iter()
+                    .map(|b| index(self.multiply(*a, *b)))
+                    .collect()
+            })
             .collect();
         Self::from_table(format!("{} ≥ {elements:?}", self.name), &table)
             .expect("a subset closed under products")
@@ -415,9 +429,7 @@ impl FinGroup {
         let mut reps: Vec<Vec<u32>> = self
             .subgroups()
             .into_iter()
-            .filter(|h| {
-                (0..self.order).all(|x| self.conjugate_subgroup(h, x) >= *h)
-            })
+            .filter(|h| (0..self.order).all(|x| self.conjugate_subgroup(h, x) >= *h))
             .collect();
         reps.sort_by(|a, b| (a.len(), a).cmp(&(b.len(), b)));
         reps
@@ -540,7 +552,10 @@ mod tests {
     fn subgroups_cosets_and_double_cosets() {
         let s3 = FinGroup::symmetric(3);
         let classes = s3.subgroup_classes();
-        assert_eq!(classes.iter().map(Vec::len).collect::<Vec<_>>(), [1, 2, 3, 6]);
+        assert_eq!(
+            classes.iter().map(Vec::len).collect::<Vec<_>>(),
+            [1, 2, 3, 6]
+        );
         let (z2, z3) = (&classes[1], &classes[2]);
         assert!(s3.subgroup(z2).is_abelian());
         assert_eq!(s3.subgroup(z3).order, 3);

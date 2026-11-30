@@ -269,7 +269,7 @@ pub fn refine_herm_grade(
     let mut op = interner.get_op(id).clone();
     op.herm = herm;
     // A parity-mixed operator is treated as odd: it cannot be a Hamiltonian term.
-    op.fermion_grade = grade.unwrap_or(Grade::Odd);
+    op.reps.parity = grade.unwrap_or(Grade::Odd);
     Typed::new(Ty::Op(interner.intern_op(op)), typed.err.clone())
 }
 
@@ -277,7 +277,11 @@ pub fn refine_herm_grade(
 /// zero, `Some(false)` if it is exactly nonzero, `None` if the operands are in
 /// different algebras.
 pub fn commutator_vanishes(a: &LocalOp, b: &LocalOp, anti: bool) -> Option<bool> {
-    let bracket = if anti { a.anticommutator(b) } else { a.commutator(b) };
+    let bracket = if anti {
+        a.anticommutator(b)
+    } else {
+        a.commutator(b)
+    };
     bracket.map(|x| x.is_zero())
 }
 
@@ -290,7 +294,10 @@ pub fn check_hermitian_normal_form(name: &str, nf: &LocalOp, span: Span) -> Resu
         let residue = nf.sub(&nf.adjoint()).map_or(0, |d| d.n_terms());
         return Err(Diagnostic::error(
             DiagCode::E0301,
-            format!("`{name}` is not Hermitian: its {} normal form is {herm}", nf.kind()),
+            format!(
+                "`{name}` is not Hermitian: its {} normal form is {herm}",
+                nf.kind()
+            ),
         )
         .with_primary_label(span, "differs from its adjoint")
         .with_reasoning(
@@ -374,7 +381,9 @@ mod tests {
         let odd = c(0).add(&cd(0)).unwrap();
         assert_eq!(odd.herm(), Herm::Herm);
         assert_eq!(
-            check_hermitian_normal_form("H", &odd, Span::dummy()).unwrap_err().code,
+            check_hermitian_normal_form("H", &odd, Span::dummy())
+                .unwrap_err()
+                .code,
             DiagCode::E0305
         );
 
@@ -406,7 +415,9 @@ mod tests {
         let s = hop.sub(&hop.adjoint()).unwrap();
         assert!(check_refinement("S", &s, "anti-Hermitian", Span::dummy()).is_ok());
         assert_eq!(
-            check_refinement("S", &h, "anti-Hermitian", Span::dummy()).unwrap_err().code,
+            check_refinement("S", &h, "anti-Hermitian", Span::dummy())
+                .unwrap_err()
+                .code,
             DiagCode::E0302
         );
     }
@@ -424,10 +435,12 @@ mod tests {
         // The generator type says "general, odd"; the normal form of c†c says more.
         let n = LocalOp::Fermi(FermiPoly::number(0));
         let refined = refine_by_normal_form(&mut interner, &typed, &n);
-        let Ty::Op(id) = refined.ty else { unreachable!() };
+        let Ty::Op(id) = refined.ty else {
+            unreachable!()
+        };
         let op = interner.get_op(id);
         assert_eq!(op.herm, Herm::Herm);
-        assert_eq!(op.fermion_grade, Grade::Even);
+        assert_eq!(op.reps.parity, Grade::Even);
     }
 
     #[test]
@@ -441,7 +454,10 @@ mod tests {
         assert_eq!(a.sub(&ad).unwrap().herm(), Herm::AntiHerm);
         assert_eq!(commutator_vanishes(&a, &ad, false), Some(false));
         assert_eq!(a.grade(), Some(Grade::Even));
-        assert_eq!(AlgebraKind::of_space(SpaceKind::Boson(4)), Some(AlgebraKind::Ccr));
+        assert_eq!(
+            AlgebraKind::of_space(SpaceKind::Boson(4)),
+            Some(AlgebraKind::Ccr)
+        );
 
         // Majorana: iγ₀γ₁ is Hermitian, γ₀γ₁ anti-Hermitian; a single γ is unitary.
         let g = |i| MajoranaPoly::monomial(MajoranaWord::single(i), CRational::one());
@@ -469,7 +485,10 @@ mod tests {
         assert!(shift.refinements().unitary);
         assert!(delta.refinements().projector);
         assert_eq!(commutator_vanishes(&shift, &delta, false), Some(false));
-        assert_eq!(commutator_vanishes(&shift, &wrap(QuditOp::delta(n, 1, 2)), false), Some(true));
+        assert_eq!(
+            commutator_vanishes(&shift, &wrap(QuditOp::delta(n, 1, 2)), false),
+            Some(true)
+        );
         assert_eq!(shift.kind().to_string(), "Qudit<S_3>");
         assert!(!shift.kind().has_pure_phase_exchange());
         // Operators of different algebras do not multiply without a tensor product.

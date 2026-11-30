@@ -8,11 +8,12 @@ use weyl_syntax::{DiagCode, Diagnostic, Span};
 use weyl_topo::AnyonTheory;
 
 use crate::err::{Err, Trunc, Valuation, ValueInfo, add_err, mul_err};
+use crate::irrep::RepTy;
+use crate::reps::{Exchange, Reps};
 use crate::traits::{AbelianTopoTheory, GradingGroup, PauliGrading};
 use crate::ty::{
-    AlgId, AnyonCharge, CellOffset, ChargeSet, GradeSet, Herm, NonUniqueFusion, OpTy, OpTyId,
-    Parity, PauliGrade, RegionClassId, StrictIndices, SuppTemplate, Ty, TypeInterner, Typed,
-    VectorKind,
+    AlgId, AnyonCharge, CellOffset, GradeSet, Herm, OpTy, OpTyId, Parity, PauliGrade,
+    RegionClassId, StrictIndices, SuppTemplate, Ty, TypeInterner, Typed, VectorKind,
 };
 
 /// The toric-code theory `D(ℤ₂)`, the charge theory of [`synth_mul`] and [`synth_comm`].
@@ -42,13 +43,9 @@ pub fn synth_fermion_gen(
 ) -> Typed {
     let op = OpTy {
         alg,
-        grade: GradeSet::identity(),
-        charge: ChargeSet::trivial(),
-        herm: Herm::Gen,
         supp: SuppTemplate::single(region, offset, site_label.into()),
-        strict: StrictIndices::default(),
-        fermion_grade: Grade::Odd,
-        modes: true,
+        herm: Herm::Gen,
+        reps: Reps::fermion_mode(),
     };
     let id = interner.intern_op(op);
     Typed::exact(Ty::Op(id))
@@ -67,13 +64,9 @@ pub fn synth_gen(
     let label: SmolStr = site_label.into();
     let op = OpTy {
         alg,
-        grade: GradeSet::Single(PauliGrade::single(offset, label.clone(), axis)),
-        charge: ChargeSet::Single(charge),
+        supp: SuppTemplate::single(region, offset, label.clone()),
         herm: Herm::Herm,
-        supp: SuppTemplate::single(region, offset, label),
-        strict: StrictIndices::default(),
-        fermion_grade: Grade::Even,
-        modes: false,
+        reps: Reps::pauli(PauliGrade::single(offset, label, axis), charge),
     };
     let id = interner.intern_op(op);
     Typed::exact(Ty::Op(id))
@@ -131,73 +124,15 @@ pub fn synth_mul_in<T: AnyonTheory>(
         .with_primary_label(span, "algebra mismatch"));
     }
 
-    let (grade, herm) = match (&a.grade, &b.grade) {
-        (GradeSet::Single(ga), GradeSet::Single(gb)) => {
-            let eps = PauliGrading::comm_factor(ga, gb);
-            let h = herm_product(a.herm, b.herm, eps);
-            (GradeSet::Single(PauliGrading::add(ga, gb)), h)
-        }
-        _ => {
-            // Pairwise grade sums for mixed operands; hermiticity conservatively Gen
-            // unless every pair shares the exact same bicharacter phase.
-            let gs_a = grade_elems(&a.grade);
-            let gs_b = grade_elems(&b.grade);
-            let mut combined: Option<GradeSet> = None;
-            let mut common_eps: Option<Phase> = None;
-            let mut uniform_eps = true;
-            for ga in &gs_a {
-                for gb in &gs_b {
-                    let eps = PauliGrading::comm_factor(ga, gb);
-                    match common_eps {
-                        None => common_eps = Some(eps),
-                        Some(prev) if prev != eps => uniform_eps = false,
-                        Some(_) => {}
-                    }
-                    let sum = GradeSet::Single(PauliGrading::add(ga, gb));
-                    combined = Some(match combined {
-                        None => sum,
-                        Some(acc) => acc.union(&sum),
-                    });
-                }
-            }
-            let h = if uniform_eps {
-                common_eps.map_or(Herm::Gen, |eps| herm_product(a.herm, b.herm, eps))
-            } else {
-                Herm::Gen
-            };
-            (combined.unwrap_or_else(GradeSet::identity), h)
-        }
+    let herm = match a.reps.exchange(&b.reps) {
+        Exchange::Uniform(eps) => herm_product(a.herm, b.herm, eps),
+        Exchange::Mixed | Exchange::Unknown => Herm::Gen,
     };
-    // Two mode factors: the bicharacter cannot see their exchange sign.
-    let herm = if a.modes && b.modes { Herm::Gen } else { herm };
-
-    let charge = a
-        .charge
-        .fuse_pairwise(theory, &b.charge)
-        .map_err(|e| non_unique_fusion_diag(&e, span))?;
-
-    let mut dim = [0i8; 4];
-    for i in 0..4 {
-        dim[i] = a.strict.dim[i].saturating_add(b.strict.dim[i]);
-    }
-    let vector_kind = a.strict.vector_kind.mul(b.strict.vector_kind);
-    let t_parity = combine_opt_parity(a.strict.t_parity, b.strict.t_parity);
-    let p_parity = combine_opt_parity(a.strict.p_parity, b.strict.p_parity);
-
     let op = OpTy {
         alg: a.alg,
-        grade,
-        charge,
-        herm,
         supp: a.supp.union(&b.supp),
-        strict: StrictIndices {
-            dim,
-            vector_kind,
-            t_parity,
-            p_parity,
-        },
-        fermion_grade: a.fermion_grade.combine(b.fermion_grade),
-        modes: a.modes || b.modes,
+        herm,
+        reps: a.reps.tensor(&b.reps, theory),
     };
     let id = interner.intern_op(op);
     let err = mul_err(
@@ -237,21 +172,11 @@ pub fn synth_add_in_units(
     let a = interner.get_op(*lhs_id).clone();
     let b = interner.get_op(*rhs_id).clone();
 
-    let strict = check_strict_add(units, &a.strict, &b.strict, span)?;
-
     let op = OpTy {
         alg: a.alg,
-        grade: a.grade.union(&b.grade),
-        charge: a.charge.union(&b.charge),
-        herm: a.herm.intersect(b.herm),
         supp: a.supp.union(&b.supp),
-        strict,
-        fermion_grade: if a.fermion_grade == b.fermion_grade {
-            a.fermion_grade
-        } else {
-            Grade::Odd
-        },
-        modes: a.modes || b.modes,
+        herm: a.herm.intersect(b.herm),
+        reps: a.reps.direct_sum(&b.reps, units, span)?,
     };
     let id = interner.intern_op(op);
     let err = add_err(
@@ -282,9 +207,9 @@ pub fn synth_scale(
         ScalarClass::Complex => Herm::Gen,
     };
     if coeff_class == ScalarClass::PureImaginary {
-        op.strict.t_parity = op.strict.t_parity.map(Parity::flip);
+        op.reps.spacetime.t_parity = op.reps.spacetime.t_parity.map(Parity::flip);
     } else if coeff_class == ScalarClass::Complex {
-        op.strict.t_parity = None;
+        op.reps.spacetime.t_parity = None;
     }
     let id = interner.intern_op(op);
     let err = mul_err(
@@ -336,35 +261,7 @@ pub fn synth_comm_in<T: AnyonTheory>(
     let a = interner.get_op(*lhs_id).clone();
     let b = interner.get_op(*rhs_id).clone();
 
-    let is_zero = match (&a.grade, &b.grade) {
-        (GradeSet::Single(ga), GradeSet::Single(gb)) => {
-            let eps = PauliGrading::comm_factor(ga, gb);
-            if anti {
-                Some(eps == Phase::MinusOne)
-            } else {
-                Some(eps == Phase::One)
-            }
-        }
-        _ => {
-            // Sufficient condition: if all pairs commute (for [A,B]) or all anticommute (for [A,B]_+).
-            let gs_a = grade_elems(&a.grade);
-            let gs_b = grade_elems(&b.grade);
-            let target = if anti { Phase::MinusOne } else { Phase::One };
-            if gs_a.iter().all(|ga| {
-                gs_b.iter()
-                    .all(|gb| PauliGrading::comm_factor(ga, gb) == target)
-            }) {
-                Some(true)
-            } else {
-                None
-            }
-        }
-    };
-    let is_zero = match (a.modes, b.modes) {
-        (false, false) => is_zero,
-        (true, true) => None,
-        _ => is_zero.filter(|&z| z),
-    };
+    let is_zero = a.reps.bracket_vanishes(&b.reps, anti);
 
     if is_zero == Some(true) {
         let err = mul_err(
@@ -420,7 +317,7 @@ pub fn check_hermitian_local(
         diags.push(d);
     }
 
-    if op.fermion_grade != Grade::Even {
+    if op.reps.parity != Grade::Even {
         diags.push(
             Diagnostic::error(
                 DiagCode::E0305,
@@ -504,7 +401,7 @@ pub fn check_pcut(
             let tj = &h0_terms[j];
             let op_i = interner.get_op(ti.op_ty);
             let op_j = interner.get_op(tj.op_ty);
-            if op_i.modes && op_j.modes {
+            if op_i.reps.modes && op_j.reps.modes {
                 diags.push(
                     Diagnostic::error(DiagCode::E0413, "the terms of H₀ are not shown to commute")
                         .with_primary_label(
@@ -524,7 +421,7 @@ pub fn check_pcut(
                         )
                         .with_help("keep non-commuting terms in the perturbation V rather than H₀"),
                 );
-            } else if !grades_all_commute(&op_i.grade, &op_j.grade) {
+            } else if !grades_all_commute(&op_i.reps.pauli, &op_j.reps.pauli) {
                 diags.push(
                     Diagnostic::error(DiagCode::E0413, "the terms of H₀ do not commute")
                         .with_primary_label(
@@ -886,29 +783,24 @@ pub fn synth_select_expectation(
 /// `T-Select` for general matrix elements `⟨f | O | i⟩`: returns `true` when trivial irrep
 /// is absent from `ρ_f* ⊗ ρ_O ⊗ ρ_i` or conserved charge / parity selection forbids the transition.
 pub fn synth_select_braket(
-    bra_irrep: Option<&str>,
-    op_irrep: Option<&str>,
-    ket_irrep: Option<&str>,
+    bra: Option<&RepTy>,
+    op: Option<&RepTy>,
+    ket: Option<&RepTy>,
     op_strict: &StrictIndices,
     op_charge_trivial: bool,
     same_state_eq_sym: Option<&SymmetrySpec>,
 ) -> bool {
     if let Some(sym) = same_state_eq_sym {
-        let irrep_triv = op_irrep.is_none_or(|r| r == "1" || r == "A1" || r == "A1g");
-        return synth_select_expectation(op_strict, op_charge_trivial, irrep_triv, sym);
+        let op_invariant = op.is_none_or(RepTy::contains_trivial);
+        return synth_select_expectation(op_strict, op_charge_trivial, op_invariant, sym);
     }
-    if !op_charge_trivial && bra_irrep == ket_irrep {
+    if !op_charge_trivial && bra.is_some() && bra == ket {
         return true;
     }
-    if let (Some(b), Some(o), Some(k)) = (bra_irrep, op_irrep, ket_irrep)
-        && b == k
-        && o != "1"
-        && o != "A1"
-        && o != "A1g"
-    {
-        return true;
+    match (bra, op, ket) {
+        (Some(b), Some(o), Some(k)) => crate::irrep::matrix_element_forbidden(b, o, k),
+        _ => false,
     }
-    false
 }
 
 /// Static truncation check for `require <expr> known to O(...)` (`E0331`).
@@ -972,22 +864,6 @@ pub fn check_require_epistemic(target: &str, actual: &Err, span: Span) -> Result
     Ok(())
 }
 
-fn non_unique_fusion_diag(e: &NonUniqueFusion, span: Span) -> Diagnostic {
-    Diagnostic::error(
-        DiagCode::E0370,
-        format!("operator charge is not a single anyon: {e}"),
-    )
-    .with_primary_label(span, "non-unique fusion")
-    .with_help("abelian charge arithmetic applies only when every fusion has one channel")
-}
-
-fn combine_opt_parity(a: Option<Parity>, b: Option<Parity>) -> Option<Parity> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(x.combine(y)),
-        _ => None,
-    }
-}
-
 fn herm_product(h1: Herm, h2: Herm, eps: Phase) -> Herm {
     if !eps.is_real() {
         return Herm::Gen;
@@ -1022,14 +898,22 @@ mod tests {
     use smallvec::smallvec;
     use weyl_canonical::{Grade, PauliAxis};
     use weyl_syntax::{DiagCode, Span};
-    use weyl_topo::{AbelianDouble, AnyonId, AnyonSubgroup, AnyonTheory, FinGroup, FusionResult, RootOfUnity};
+    use weyl_topo::{
+        AbelianDouble, AnyonId, AnyonSubgroup, AnyonTheory, FinGroup, FusionResult, RootOfUnity,
+    };
 
     use super::*;
     use crate::algebra::refine_herm_grade;
     use crate::bdy::{StabilizerCatalog, check_boundary_charge_absorption};
 
     fn mode(interner: &mut TypeInterner, site: &str) -> Typed {
-        synth_fermion_gen(interner, AlgId(0), CellOffset::new(0, 0), site, RegionClassId(0))
+        synth_fermion_gen(
+            interner,
+            AlgId(0),
+            CellOffset::new(0, 0),
+            site,
+            RegionClassId(0),
+        )
     }
 
     fn pauli(interner: &mut TypeInterner, axis: PauliAxis, site: &str) -> Typed {
@@ -1045,13 +929,19 @@ mod tests {
     }
 
     fn op<'a>(interner: &'a TypeInterner, t: &Typed) -> &'a OpTy {
-        let Ty::Op(id) = t.ty else { panic!("not an operator: {:?}", t.ty) };
+        let Ty::Op(id) = t.ty else {
+            panic!("not an operator: {:?}", t.ty)
+        };
         interner.get_op(id)
     }
 
-    fn with_charge(interner: &mut TypeInterner, base: &Typed, charge: ChargeSet) -> Typed {
+    fn with_charge(
+        interner: &mut TypeInterner,
+        base: &Typed,
+        charge: crate::ty::ChargeSet,
+    ) -> Typed {
         let mut o = op(interner, base).clone();
-        o.charge = charge;
+        o.reps.anyon = charge;
         let id = interner.intern_op(o);
         Typed::exact(Ty::Op(id))
     }
@@ -1062,11 +952,14 @@ mod tests {
     fn mode_generators_are_marked_and_refinement_keeps_the_mark() {
         let mut interner = TypeInterner::default();
         let c = mode(&mut interner, "i");
-        assert!(op(&interner, &c).modes);
+        assert!(op(&interner, &c).reps.modes);
         let boson = refine_herm_grade(&mut interner, &c, Herm::Gen, Some(Grade::Even));
-        assert!(op(&interner, &boson).modes, "a boson is even with identity grade but still a mode");
+        assert!(
+            op(&interner, &boson).reps.modes,
+            "a boson is even with identity grade but still a mode"
+        );
         let x = pauli(&mut interner, PauliAxis::X, "l");
-        assert!(!op(&interner, &x).modes);
+        assert!(!op(&interner, &x).reps.modes);
     }
 
     #[test]
@@ -1078,7 +971,10 @@ mod tests {
             for anti in [false, true] {
                 let (ty, verdict) = synth_comm(&mut interner, x, x, anti, Span::dummy()).unwrap();
                 assert_eq!(verdict, None, "anti = {anti}");
-                assert!(matches!(ty.ty, Ty::Op(_)), "[a, a†]-like bracket must not be Zero");
+                assert!(
+                    matches!(ty.ty, Ty::Op(_)),
+                    "[a, a†]-like bracket must not be Zero"
+                );
             }
         }
     }
@@ -1093,8 +989,8 @@ mod tests {
         // γ_i γ_j is anti-Hermitian; the bicharacter (ε = +1) would have said Hermitian.
         let p = synth_mul(&mut interner, &g1, &g2, Span::dummy()).unwrap();
         assert_eq!(op(&interner, &p).herm, Herm::Gen);
-        assert!(op(&interner, &p).modes);
-        assert_eq!(op(&interner, &p).fermion_grade, Grade::Even);
+        assert!(op(&interner, &p).reps.modes);
+        assert_eq!(op(&interner, &p).reps.parity, Grade::Even);
     }
 
     #[test]
@@ -1145,6 +1041,8 @@ mod tests {
 
     // ---- PROBLEMS.md entry 4: a product fuses charges pairwise, a sum unions them ----
 
+    use crate::ty::ChargeSet;
+
     #[test]
     fn mixed_charges_fuse_pairwise_under_multiplication() {
         let theory = AbelianTopoTheory::z2();
@@ -1154,24 +1052,35 @@ mod tests {
         let x = pauli(&mut interner, PauliAxis::X, "l");
         let at_p = AnyonCharge::single("A@(0,0)", e);
         let at_q = AnyonCharge::single("B@(0,0)", m);
-        let lhs = with_charge(&mut interner, &x, ChargeSet::Mixed(smallvec![at_p.clone(), at_q.clone()]));
+        let lhs = with_charge(
+            &mut interner,
+            &x,
+            ChargeSet::Mixed(smallvec![at_p.clone(), at_q.clone()]),
+        );
         let rhs = with_charge(&mut interner, &x, ChargeSet::Single(at_p.clone()));
         let p = synth_mul(&mut interner, &lhs, &rhs, Span::dummy()).unwrap();
         // (e_p + m_q) · e_p has branches e_p e_p = 1 and m_q e_p; the union would have kept
         // e_p and m_q, neither of which the product carries.
         let both = at_q.fuse_in(&theory, &at_p).unwrap();
         assert_eq!(
-            op(&interner, &p).charge,
+            op(&interner, &p).reps.anyon,
             ChargeSet::Mixed(smallvec![AnyonCharge::trivial(), both])
         );
         // One surviving branch collapses to `Single`.
-        let lhs = with_charge(&mut interner, &x, ChargeSet::Mixed(smallvec![at_p.clone(), at_p.clone()]));
+        let lhs = with_charge(
+            &mut interner,
+            &x,
+            ChargeSet::Mixed(smallvec![at_p.clone(), at_p.clone()]),
+        );
         let p = synth_mul(&mut interner, &lhs, &rhs, Span::dummy()).unwrap();
-        assert_eq!(op(&interner, &p).charge, ChargeSet::trivial());
+        assert_eq!(op(&interner, &p).reps.anyon, ChargeSet::trivial());
         // A sum still takes the union.
         let lhs = with_charge(&mut interner, &x, ChargeSet::Single(at_q.clone()));
         let s = synth_add(&mut interner, &lhs, &rhs, Span::dummy()).unwrap();
-        assert_eq!(op(&interner, &s).charge, ChargeSet::Mixed(smallvec![at_q, at_p]));
+        assert_eq!(
+            op(&interner, &s).reps.anyon,
+            ChargeSet::Mixed(smallvec![at_q, at_p])
+        );
     }
 
     #[test]
@@ -1187,17 +1096,21 @@ mod tests {
             .expect("D(Z3) has an anyon of order 3");
         let mut interner = TypeInterner::default();
         let x = pauli(&mut interner, PauliAxis::X, "l");
-        let q = with_charge(&mut interner, &x, ChargeSet::Single(AnyonCharge::single("A@(0,0)", a)));
+        let q = with_charge(
+            &mut interner,
+            &x,
+            ChargeSet::Single(AnyonCharge::single("A@(0,0)", a)),
+        );
         let p = synth_mul_in(&mut interner, &theory, &q, &q, Span::dummy()).unwrap();
         let aa = theory.inner().fuse_abelian(a, a);
         assert_eq!(
-            op(&interner, &p).charge,
+            op(&interner, &p).reps.anyon,
             ChargeSet::Single(AnyonCharge::single("A@(0,0)", aa)),
             "a × a in D(ℤ₃) is a², not the vacuum that XOR gives"
         );
     }
 
-    // ---- PROBLEMS.md entry 5: non-unique fusion is an error, never identifier arithmetic ----
+    // ---- Non-abelian charges: the tensor product in the fusion ring is a direct sum ----
 
     /// Ising fusion rules `{1, σ, ψ}` with `σ × σ = 1 + ψ`; braiding data is irrelevant here.
     struct Ising {
@@ -1209,7 +1122,9 @@ mod tests {
         const SIGMA: AnyonId = AnyonId(1);
         const PSI: AnyonId = AnyonId(2);
         fn new() -> Self {
-            Self { anyons: [Self::ONE, Self::SIGMA, Self::PSI] }
+            Self {
+                anyons: [Self::ONE, Self::SIGMA, Self::PSI],
+            }
         }
     }
 
@@ -1242,36 +1157,52 @@ mod tests {
     }
 
     #[test]
-    fn non_unique_fusion_is_an_error_everywhere() {
+    fn non_abelian_charges_are_direct_sums_of_channels() {
         let ising = Ising::new();
         let s = Ising::SIGMA;
-        // XOR of the ids would have produced 1 ^ 1 = 0, the vacuum.
+        let at_p = AnyonCharge::single("p", s);
+        // A single definite charge still refuses to pick a channel.
         let err = AnyonCharge::from_terms(&ising, [("p".into(), s), ("p".into(), s)]).unwrap_err();
         assert_eq!((err.a, err.b, err.channels), (s, s, 2));
-        let at_p = AnyonCharge::single("p", s);
         assert!(at_p.fuse_in(&ising, &at_p).is_err());
+        // The ring product keeps every channel: σ_p × σ_p = 1 ⊕ ψ_p.
+        let psi_p = AnyonCharge::single("p", Ising::PSI);
+        let channels = at_p.fuse_channels(&ising, &at_p);
+        assert_eq!(
+            channels.as_slice(),
+            &[AnyonCharge::trivial(), psi_p.clone()]
+        );
         let two = AnyonCharge::from_terms(&ising, [("p".into(), s), ("q".into(), s)]).unwrap();
-        assert!(two.net_charge(&ising).is_err());
-        assert!(ChargeSet::Single(two.clone()).net_charges(&ising).is_err());
-        assert!(ChargeSet::Single(at_p.clone()).fuse_pairwise(&ising, &ChargeSet::Single(at_p.clone())).is_err());
-        // Unique channels still fuse: σ × ψ = σ, ψ × ψ = 1.
-        let psi = AnyonCharge::single("p", Ising::PSI);
-        assert_eq!(at_p.fuse_in(&ising, &psi).unwrap(), at_p);
-        assert!(psi.fuse_in(&ising, &psi).unwrap().is_trivial());
-        assert_eq!(AnyonCharge::single("q", Ising::PSI).net_charge(&ising).unwrap(), Ising::PSI);
+        assert_eq!(
+            two.net_channels(&ising).as_slice(),
+            &[Ising::ONE, Ising::PSI]
+        );
+        assert_eq!(
+            ChargeSet::Single(two.clone())
+                .net_charges(&ising)
+                .as_slice(),
+            &[Ising::ONE, Ising::PSI]
+        );
+        // Unique channels fuse as before: σ × ψ = σ, ψ × ψ = 1.
+        assert_eq!(at_p.fuse_in(&ising, &psi_p).unwrap(), at_p);
+        assert!(psi_p.fuse_in(&ising, &psi_p).unwrap().is_trivial());
 
-        // The type rules report it instead of guessing a channel.
+        // T-Mul: σ · σ carries the direct sum 1 ⊕ ψ.
         let mut interner = TypeInterner::default();
         let x = pauli(&mut interner, PauliAxis::X, "l");
         let q = with_charge(&mut interner, &x, ChargeSet::Single(at_p));
-        let d = synth_mul_in(&mut interner, &ising, &q, &q, Span::dummy()).unwrap_err();
-        assert_eq!(d.code, DiagCode::E0370);
+        let p = synth_mul_in(&mut interner, &ising, &q, &q, Span::dummy()).unwrap();
+        assert_eq!(
+            op(&interner, &p).reps.anyon,
+            ChargeSet::Mixed(smallvec![AnyonCharge::trivial(), psi_p])
+        );
 
-        // T-Ham absorption fails closed.
+        // T-Ham absorption: the ψ channel of σ_p σ_q is not absorbed in the bulk.
         let catalog = StabilizerCatalog::new(3);
         let mut o = op(&interner, &x).clone();
-        o.charge = ChargeSet::Single(two);
-        let d = check_boundary_charge_absorption(&catalog, &ising, "t", &o, Span::dummy()).unwrap_err();
+        o.reps.anyon = ChargeSet::Single(two);
+        let d =
+            check_boundary_charge_absorption(&catalog, &ising, "t", &o, Span::dummy()).unwrap_err();
         assert_eq!(d.code, DiagCode::E0311);
     }
 }
