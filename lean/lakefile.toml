@@ -1,0 +1,18 @@
+name = "weyl"
+defaultTargets = ["WeylLib"]
+
+# Mathlib is pinned to one commit (its v4.36.0 release); lean-toolchain names the Lean
+# version that commit uses. Versions are fixed, every proof is
+# re-checked nightly, and an upgrade is a task of its own. Change both together.
+[[require]]
+name = "mathlib"
+git = "https://github.com/leanprover-community/mathlib4"
+rev = "fc4f59e577feb1a4956671bc04ac18aaaf8cd842"
+
+# The formal library Weyl statements are translated into.
+[[lean_lib]]
+name = "WeylLib"
+
+[lean_lib.leanOptions]
+autoImplicit = false
+relaxedAutoImplicit = false
