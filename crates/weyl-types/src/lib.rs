@@ -1,0 +1,363 @@
+//! Type system core (`λ_Weyl`) and tripartite error lattice `Err = Trunc × EpiKind`.
+
+pub mod algebra;
+pub mod bdy;
+pub mod combinators;
+pub mod err;
+pub mod fiber;
+pub mod irrep;
+pub mod rules;
+pub mod traits;
+pub mod ty;
+
+pub use algebra::{
+    AlgebraKind, LocalOp, LocalScalar, Refinements, check_hermitian_normal_form, check_refinement,
+    commutator_vanishes, herm_of, refine_by_normal_form, refine_herm_grade,
+};
+pub use fiber::{Quantity, Slot, SpinGroup, SpinGroupElem, SpinGroupError, TensorTy};
+pub use irrep::{
+    LatticeHarmonic, RepTy, check_irrep_claim, expectation_forbidden, matrix_element_forbidden,
+};
+pub use bdy::{
+    ActivePatchTerm, BoundaryPatchSpec, ConservedFamily, ConservedLayerMask, ConservedSet, RowTerm,
+    StabilizerCatalog, StabilizerFamilySpec, StringAnnotation, TermCheckEntry, YDomain,
+    check_boundary_charge_absorption, check_braid_consistency, check_conserves,
+    check_syndrome_braiding, compute_conserved, compute_conserved_rows, diagnose_conserves,
+    synth_syndrome, synth_syndrome_at_row, verify_boundary_condensation,
+};
+pub use combinators::{
+    AbelianTheory, CondenseError, check_admissible, erase_model_to_op, hermitian_op_skeleton,
+    rule_boundary_terms, rule_couple, rule_dual, rule_gauge, rule_stack,
+};
+pub use err::{
+    EpiKind, EpiMethod, EpiSource, Err, ErrLattice, ExponentVector, RuntimeUncertainty, Trunc,
+    Valuation, ValueInfo, VarSet, add_err, mul_err,
+};
+pub use rules::{
+    PcutTermInfo, ScalarClass, SymmetrySpec, UnitContext, check_div_operand, check_hermitian_local,
+    check_pcut, check_require_epistemic, check_require_trunc, check_scalar_add, check_strict_add,
+    check_symmetry_invariance, check_transcendental_arg, synth_add, synth_add_in_units, synth_comm,
+    synth_fermion_gen, synth_gen, synth_mul, synth_scale, synth_select_braket,
+    synth_select_expectation,
+};
+pub use traits::{
+    AbelianTopoTheory, AlgebraFamily, ChargeTheory, DoubleTopoTheory, GenSpec, GradingGroup,
+    ModularTheory, PauliAlgebraFamily, PauliGrading, Relation, SpaceKind, TopoTheory,
+};
+pub use ty::{
+    AlgId, AnyonCharge, CellOffset, ChargeSet, GradeSet, Herm, Kind, ModelTy, OpTy, OpTyId, Parity,
+    PauliGrade, RegionClassId, ScalarTy, StrictIndices, SuppTemplate, TopoIndex, Ty, TypeInterner,
+    Typed, VectorKind,
+};
+
+#[cfg(test)]
+mod tests {
+    use weyl_canonical::PauliAxis;
+    use weyl_syntax::{DiagCode, Span};
+
+    use super::*;
+
+    #[test]
+    fn trunc_monomial_ideal_lattice_axioms() {
+        let exact = Trunc::exact();
+        let a = Trunc::box_trunc(&[("x", 4), ("k", 3)]);
+        let b = Trunc::total_trunc(&["x", "k"], 5);
+        let c = Trunc::box_trunc(&[("x", 6)]);
+
+        // Bottom element: exact <= anything
+        assert!(exact.leq(&a));
+        assert!(exact.leq(&b));
+        assert!(!a.leq(&exact));
+
+        // Commutativity
+        assert_eq!(a.join(&b), b.join(&a));
+        assert_eq!(a.meet(&b), b.meet(&a));
+
+        // Associativity
+        assert_eq!(a.join(&b).join(&c), a.join(&b.join(&c)));
+        assert_eq!(a.meet(&b).meet(&c), a.meet(&b.meet(&c)));
+
+        // Absorption laws: a ∨ (a ∧ b) = a and a ∧ (a ∨ b) = a
+        assert_eq!(a.join(&a.meet(&b)), a);
+        assert_eq!(a.meet(&a.join(&b)), a);
+
+        // Distributivity: a ∧ (b ∨ c) = (a ∧ b) ∨ (a ∧ c)
+        assert_eq!(a.meet(&b.join(&c)), a.meet(&b).join(&a.meet(&c)));
+
+        // Substitution κ = 0 on Total{(x, κ₁, κ₂): 11} -> Box{x: 11}
+        let stage_b = Trunc::total_trunc(&["x", "κ₁", "κ₂"], 11);
+        let projected = stage_b.substitute_zero("κ₁").substitute_zero("κ₂");
+        assert_eq!(projected, Trunc::box_trunc(&[("x", 11)]));
+
+        // Derivative drops order by 1 (Box{x: 15} -> Box{x: 14})
+        let box15 = Trunc::box_trunc(&[("x", 15)]);
+        assert_eq!(box15.derivative("x"), Trunc::box_trunc(&[("x", 14)]));
+    }
+
+    #[test]
+    fn add_err_and_mul_err_monotonicity_and_valuation() {
+        // Univariate rule: n(ab) = min(n(a) + v(b), n(b) + v(a))
+        // a = O(1) + O(x^5) (v=0), b = x^2 + O(x^6) (v=2) => ab has remainder O(x^6)
+        let a = ValueInfo::with_err(
+            Err::perturbative(Trunc::box_trunc(&[("x", 5)])),
+            Valuation::constant(),
+        );
+        let b = ValueInfo::with_err(
+            Err::perturbative(Trunc::box_trunc(&[("x", 6)])),
+            Valuation::of_var("x", 2),
+        );
+        let prod = mul_err(&a, &b);
+        assert_eq!(prod.trunc, Trunc::box_trunc(&[("x", 6)]));
+
+        // Monotonicity: larger remainder ideal yields larger or equal output error
+        let a_weaker = ValueInfo::with_err(
+            Err::perturbative(Trunc::box_trunc(&[("x", 3)])),
+            Valuation::constant(),
+        );
+        assert!(a.err.leq(&a_weaker.err));
+        assert!(add_err(&a, &b).leq(&add_err(&a_weaker, &b)));
+        assert!(mul_err(&a, &b).leq(&mul_err(&a_weaker, &b)));
+
+        // IJ must be kept when known parts are zero: (0 + O(x^3)) * (0 + O(x^4)) = O(x^7)
+        let z1 = ValueInfo::with_err(
+            Err::perturbative(Trunc::box_trunc(&[("x", 3)])),
+            Valuation::zero(),
+        );
+        let z2 = ValueInfo::with_err(
+            Err::perturbative(Trunc::box_trunc(&[("x", 4)])),
+            Valuation::zero(),
+        );
+        assert_eq!(mul_err(&z1, &z2).trunc, Trunc::box_trunc(&[("x", 7)]));
+    }
+
+    #[test]
+    fn type_rules_hermiticity_and_pcut_diagnostics() {
+        let mut interner = TypeInterner::new();
+        let x0 = synth_gen(
+            &mut interner,
+            AlgId(0),
+            PauliAxis::X,
+            CellOffset::new(0, 0),
+            "d_i",
+            RegionClassId(0),
+            AnyonCharge::trivial(),
+        );
+        let z0 = synth_gen(
+            &mut interner,
+            AlgId(0),
+            PauliAxis::Z,
+            CellOffset::new(0, 0),
+            "d_i",
+            RegionClassId(0),
+            AnyonCharge::trivial(),
+        );
+
+        // X * Z on the same site anticommute -> AntiHerm!
+        let xz = synth_mul(&mut interner, &x0, &z0, Span::dummy()).unwrap();
+        let err_ham =
+            check_hermitian_local(&interner, "V", &xz, 4, Span::dummy(), None).unwrap_err();
+        assert_eq!(err_ham[0].code, DiagCode::E0301);
+
+        // Multiplying by pure imaginary i restores Hermiticity!
+        let i_xz = synth_scale(
+            &mut interner,
+            ScalarClass::PureImaginary,
+            &ValueInfo::exact_nonzero(),
+            &xz,
+        );
+        assert!(check_hermitian_local(&interner, "V", &i_xz, 4, Span::dummy(), None).is_ok());
+
+        // [X, Z]_+ = 0 (anticommutator is Zero)
+        let (_, is_zero) = synth_comm(&mut interner, &x0, &z0, true, Span::dummy()).unwrap();
+        assert_eq!(is_zero, Some(true));
+
+        // T-Pcut: non-integer coupling -> E0412; anticommuting H0 terms -> E0413
+        let Ty::Op(x0_id) = x0.ty else { unreachable!() };
+        let Ty::Op(z0_id) = z0.ty else { unreachable!() };
+        let diags = check_pcut(
+            &interner,
+            &[
+                PcutTermInfo {
+                    name: "A_v".into(),
+                    op_ty: x0_id,
+                    coeff_is_integer: false,
+                    coeff_desc: "J (real)".into(),
+                    span: Span::dummy(),
+                },
+                PcutTermInfo {
+                    name: "P_i".into(),
+                    op_ty: z0_id,
+                    coeff_is_integer: true,
+                    coeff_desc: "1".into(),
+                    span: Span::dummy(),
+                },
+            ],
+            Span::dummy(),
+        )
+        .unwrap_err();
+        assert!(diags.iter().any(|d| d.code == DiagCode::E0412));
+        assert!(diags.iter().any(|d| d.code == DiagCode::E0413));
+    }
+
+    #[test]
+    fn b6_units_parities_vector_kinds_transcendentals_select_and_require() {
+        // 1. UnitContext: `units ℏ = 1` equates frequency [0,0,-1,0] with energy [1,0,0,0]
+        let mut units = UnitContext::new();
+        let energy = StrictIndices::scalar_even([1, 0, 0, 0]);
+        let freq = StrictIndices::scalar_even([0, 0, -1, 0]);
+        let length = StrictIndices::scalar_even([0, 1, 0, 0]);
+        let wavevec = StrictIndices::scalar_even([0, -1, 0, 0]);
+
+        assert_eq!(
+            check_scalar_add(&units, &energy, &freq, Span::dummy())
+                .unwrap_err()
+                .code,
+            DiagCode::E0510
+        );
+        units.add_unit_one("ℏ");
+        assert!(check_scalar_add(&units, &energy, &freq, Span::dummy()).is_ok());
+        assert_eq!(
+            check_scalar_add(&units, &energy, &length, Span::dummy())
+                .unwrap_err()
+                .code,
+            DiagCode::E0510
+        );
+
+        // 2. Transcendentals: cos(k * a) ok; cos(k) -> E0510; log(Zero) -> E0530; 1/Zero -> E0530
+        let ka = StrictIndices::scalar_even([0, 0, 0, 0]);
+        assert!(
+            check_transcendental_arg(
+                &units,
+                "cos",
+                &Ty::Scalar(ScalarTy::Real),
+                &ka,
+                Span::dummy()
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            check_transcendental_arg(
+                &units,
+                "cos",
+                &Ty::Scalar(ScalarTy::Real),
+                &wavevec,
+                Span::dummy()
+            )
+            .unwrap_err()
+            .code,
+            DiagCode::E0510
+        );
+        assert_eq!(
+            check_transcendental_arg(&units, "log", &Ty::Zero, &ka, Span::dummy())
+                .unwrap_err()
+                .code,
+            DiagCode::E0530
+        );
+        assert_eq!(
+            check_div_operand(&Ty::Zero, Span::dummy())
+                .unwrap_err()
+                .code,
+            DiagCode::E0530
+        );
+
+        // 3. VectorKind multiplication table & T/P parities & T-Scale i-flip
+        assert_eq!(
+            VectorKind::PseudoScalar.mul(VectorKind::Polar),
+            VectorKind::Axial
+        );
+        assert_eq!(
+            VectorKind::PseudoScalar.mul(VectorKind::Axial),
+            VectorKind::Polar
+        );
+        assert_eq!(
+            VectorKind::PseudoScalar.mul(VectorKind::PseudoScalar),
+            VectorKind::Scalar
+        );
+        assert_eq!(
+            VectorKind::Polar.mul(VectorKind::Axial),
+            VectorKind::PseudoScalar
+        );
+
+        let polar = StrictIndices::default().with_vector_kind(VectorKind::Polar);
+        let axial = StrictIndices::default().with_vector_kind(VectorKind::Axial);
+        assert_eq!(
+            check_scalar_add(&units, &polar, &axial, Span::dummy())
+                .unwrap_err()
+                .code,
+            DiagCode::E0521
+        );
+
+        let mut interner = TypeInterner::new();
+        let op_t_even = interner.intern_op(OpTy {
+            alg: AlgId(0),
+            grade: GradeSet::identity(),
+            charge: ChargeSet::trivial(),
+            herm: Herm::Herm,
+            supp: SuppTemplate::default(),
+            strict: StrictIndices::scalar_even([0, 0, 0, 0]),
+            fermion_grade: weyl_canonical::Grade::Even,
+        });
+        let scaled_i = synth_scale(
+            &mut interner,
+            ScalarClass::PureImaginary,
+            &ValueInfo::exact_nonzero(),
+            &Typed::exact(Ty::Op(op_t_even)),
+        );
+        let Ty::Op(scaled_id) = scaled_i.ty else {
+            unreachable!()
+        };
+        assert_eq!(
+            interner.get_op(scaled_id).strict.t_parity,
+            Some(Parity::Odd)
+        );
+
+        // 4. Symmetry invariance (E0520) and T-Select (Zero)
+        let sym = SymmetrySpec {
+            name: "𝒢".into(),
+            has_inversion: true,
+            has_time_reversal: true,
+            generators: vec![],
+        };
+        let t_odd_axial = StrictIndices::default()
+            .with_vector_kind(VectorKind::Axial)
+            .with_parities(Some(Parity::Odd), Some(Parity::Even));
+        assert_eq!(
+            check_symmetry_invariance("Mᶻ", &t_odd_axial, true, &sym, Span::dummy())
+                .unwrap_err()
+                .code,
+            DiagCode::E0520
+        );
+        assert!(synth_select_expectation(&t_odd_axial, true, true, &sym));
+        assert!(!synth_select_expectation(
+            &StrictIndices::scalar_even([0, 0, 0, 0]),
+            true,
+            true,
+            &sym
+        ));
+
+        // 5. Require truncation (E0331) and epistemic checks
+        let box15 = Err::perturbative(Trunc::box_trunc(&[("x", 15)]));
+        let box11 = Trunc::box_trunc(&[("x", 11)]);
+        let box9 = Err::perturbative(Trunc::box_trunc(&[("x", 9)]));
+        assert!(check_require_trunc("Δ", &box15, &box11, Span::dummy()).is_ok());
+        assert_eq!(
+            check_require_trunc("Δ", &box9, &box11, Span::dummy())
+                .unwrap_err()
+                .code,
+            DiagCode::E0331
+        );
+        assert_eq!(
+            check_require_epistemic("Δ", &box15, Span::dummy())
+                .unwrap_err()
+                .code,
+            DiagCode::E0331
+        );
+        let epi = Err::epistemic(EpiKind::from_source(
+            EpiSource::PadeSpread {
+                family: "dlog-Padé".into(),
+            },
+            EpiMethod::JointEnsemble,
+        ));
+        assert!(check_require_epistemic("x_c", &epi, Span::dummy()).is_ok());
+    }
+}

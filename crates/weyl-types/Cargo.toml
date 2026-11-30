@@ -1,0 +1,16 @@
+[package]
+name = "weyl-types"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+indexmap.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+smallvec.workspace = true
+smol_str.workspace = true
+weyl-canonical = { path = "../weyl-canonical" }
+weyl-num = { path = "../weyl-num" }
+weyl-syntax = { path = "../weyl-syntax" }
+weyl-topo = { path = "../weyl-topo" }
