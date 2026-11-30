@@ -1,0 +1,15 @@
+[package]
+name = "weyl-syntax"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+smol_str.workspace = true
+unicode-ident.workspace = true
+
+[dev-dependencies]
+insta.workspace = true
+proptest.workspace = true
