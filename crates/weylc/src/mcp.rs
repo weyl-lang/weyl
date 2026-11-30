@@ -144,7 +144,8 @@ fn result_document(run_id: &str, outcome: &Result<PipelineReport, Vec<Diagnostic
             })).collect::<Vec<_>>(),
             "estimates": report.estimates.iter().map(|e| json!({
                 "name": e.name,
-                "exact": e.exact.as_ref().map(ToString::to_string),
+                "agreed_rational": e.agreed_rational.as_ref().map(ToString::to_string),
+                "certified_bound": e.certified_bound.as_ref().map(|b| json!({ "bound": b.bound, "source": b.source })),
                 "value": e.value,
                 "spread": e.spread,
                 "family_size": e.family_size,

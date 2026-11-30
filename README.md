@@ -47,7 +47,9 @@ Version 0.1.0 is a preview. These workflows run end to end and are covered by te
 - **Toric-code boundaries.** Static checks of commutation, Hermiticity, locality and
   anyon condensation; pCUT series to 14th order by linked-cluster expansion; comparison
   with the exact free-fermion solution and with exact diagonalization; dlog-Padé
-  extrapolation with tracked uncertainty (`examples/toric_boundary.weyl`).
+  extrapolation with the approximant spread reported as a diagnostic, not an error
+  bound, so `require uncertainty of … < ε` is not satisfied by approximant agreement
+  (`examples/toric_boundary.weyl`).
 - **Gauge models and quantum doubles.** `stack`, `couple`, `gauge` and `dual`
   combinators; boundaries of non-abelian `D(G)` from Lagrangian algebras
   (`examples/toric_gauge_combinators.weyl`, `examples/quantum_double_boundary.weyl`).
