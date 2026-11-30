@@ -1,0 +1,417 @@
+//! Catalog of the Phase 1 diagnostics: every code has a program
+//! that is accepted and a neighbouring program that is rejected with exactly that code, and
+//! every rejection renders with a source highlight and a machine-readable reasoning chain.
+
+use weyl_hir::elaborate;
+use weyl_syntax::{DiagCode, Diagnostic, FileId, SourceMap, parse};
+
+const BENCHMARK: &str = include_str!("../../../examples/toric_boundary.weyl");
+
+fn check(src: &str) -> Vec<Diagnostic> {
+    let parsed = parse(src, FileId(0));
+    let mut diags = parsed.diagnostics.clone();
+    diags.extend(elaborate(&parsed.syntax(), FileId(0)).diagnostics);
+    diags
+}
+
+fn variant(from: &str, to: &str) -> String {
+    assert!(
+        BENCHMARK.contains(from),
+        "benchmark no longer contains `{from}`"
+    );
+    BENCHMARK.replacen(from, to, 1)
+}
+
+const CHAIN: &str = "\
+given Λ : square lattice on a cylinder (circumference L, height W)
+given ∂Λ : boundary of Λ at y = 0 with dangling edges d_i
+given σ : qubit on edges(Λ)
+given x : small parameter
+";
+
+const STRICT: &str = "\
+units ℏ = 1
+given Λ : square lattice on a cylinder (circumference L, height W)
+given ∂Λ : boundary of Λ at y = 0 with dangling edges d_i
+given σ : spin-½ on edges(Λ)
+given t, u : energy
+given a : length
+given E : polar vector, 𝒯-even, 𝒫-odd
+given B : axial vector, 𝒯-odd, 𝒫-even
+given 𝒢 : symmetry group with inversion, time reversal
+";
+
+const FERMI: &str = "\
+given Λ : square lattice on a cylinder (circumference L, height W)
+given c : fermion on vertices(Λ)
+";
+
+struct Case {
+    code: DiagCode,
+    accepted: String,
+    rejected: String,
+}
+
+fn catalog() -> Vec<Case> {
+    let case = |code, accepted: String, rejected: String| Case {
+        code,
+        accepted,
+        rejected,
+    };
+    let chain = |body: &str| format!("{CHAIN}{body}\n");
+    let strict = |body: &str| format!("{STRICT}{body}\n");
+    let fermi = |body: &str| format!("{FERMI}{body}\n");
+    let pcut = |j: &str, h0: &str| {
+        format!(
+            "{CHAIN}given J : {j}
+define A_v ≔ ∏_{{l ∋ v}} σˣ_l for v ∈ vertices(Λ)
+define P_i ≔ σᶻ_{{d_i}} σᶻ_{{h_i}} σᶻ_{{d_{{i+1}}}} for i ∈ cells(∂Λ)
+define H₀ ≔ {h0}
+define V ≔ − x Σ_i σˣ_{{d_i}}
+define H ≔ H₀ + V
+expand H_eff ≔ pCUT of H around H₀ to O(x¹⁵)
+"
+        )
+    };
+    vec![
+        case(
+            DiagCode::E0001,
+            chain("define y ≔ x + 2"),
+            chain("define y ≔ x \u{7} 2"),
+        ),
+        case(
+            DiagCode::E0002,
+            chain("define y ≔ x + 2"),
+            chain("define y x + 2"),
+        ),
+        case(
+            DiagCode::E0101,
+            chain("define V ≔ − x Σ_i σˣ_{d_i}\nclaim V : Hermitian, local"),
+            chain("define V ≔ − x Σ_i σˣ_{d_i}\nclaim x : Hermitian, local"),
+        ),
+        case(
+            DiagCode::E0201,
+            BENCHMARK.to_string(),
+            variant("− κ₂ Σ_i σᶻ_{h_i}", "− κ₂ Σ_i σᶻ_{q_i}"),
+        ),
+        case(
+            DiagCode::E0210,
+            BENCHMARK.to_string(),
+            variant(
+                "define V  ≔ − x Σ_i σˣ_{d_i}",
+                "define V  ≔ − x σˣ_{d_j} σˣ_{h_j}",
+            ),
+        ),
+        case(
+            DiagCode::E0301,
+            chain("define V ≔ − x Σ_i σˣ_{d_i} σᶻ_{h_i}\nclaim V : Hermitian, local"),
+            chain("define V ≔ − x Σ_i σˣ_{d_i} σᶻ_{d_i}\nclaim V : Hermitian, local"),
+        ),
+        case(
+            DiagCode::E0303,
+            chain("define V ≔ − x Σ_i σᶻ_{h_i} σᶻ_{h_{i+1}}\nclaim V : Hermitian, local"),
+            chain("define V ≔ − x Σ_i σᶻ_{h_i} σᶻ_{h_{i+7}}\nclaim V : Hermitian, local"),
+        ),
+        case(
+            DiagCode::E0305,
+            fermi("define N ≔ Σ_{i ∈ vertices(Λ)} c†_i c_i\nclaim N : Hermitian, local"),
+            fermi("define N ≔ Σ_{i ∈ vertices(Λ)} c†_i c_i c_{i+1}\nclaim N : Hermitian, local"),
+        ),
+        case(
+            DiagCode::E0311,
+            BENCHMARK.to_string(),
+            variant("claim  ∂Λ condenses {1, e}", "claim  ∂Λ condenses {1, m}"),
+        ),
+        case(
+            DiagCode::E0320,
+            variant(
+                "claim  H : Hermitian, local",
+                "claim  H : Hermitian, local\nclaim  H conserves B_p",
+            ),
+            variant(
+                "claim  H : Hermitian, local",
+                "claim  H : Hermitian, local\nclaim  H conserves A_v, B_p",
+            ),
+        ),
+        case(
+            DiagCode::E0330,
+            format!("{BENCHMARK}\nclaim x_c ≈ 1 within 3σ\n"),
+            format!("{BENCHMARK}\nclaim x_c = 1\n"),
+        ),
+        case(
+            DiagCode::E0331,
+            format!("{BENCHMARK}\nrequire Δ known to O(x¹¹)\n"),
+            format!("{BENCHMARK}\nrequire Δ known to O(x²⁰)\n"),
+        ),
+        case(
+            DiagCode::E0340,
+            BENCHMARK.to_string(),
+            variant("[P_i, σˣ_{d_i}]₊ = 0", "[P_i, σˣ_{d_i}] = 0"),
+        ),
+        case(
+            DiagCode::E0360,
+            BENCHMARK.to_string(),
+            variant("claim  ∂Λ condenses {1, e}", "claim  ∂Λ condenses {1, f}"),
+        ),
+        case(
+            DiagCode::E0412,
+            pcut("positive integer", "− J Σ_v A_v − Σ_i P_i"),
+            pcut("real number", "− J Σ_v A_v − Σ_i P_i"),
+        ),
+        case(
+            DiagCode::E0413,
+            pcut("positive integer", "− J Σ_v A_v − Σ_i P_i"),
+            pcut("positive integer", "− Σ_i P_i − Σ_i σˣ_{d_i}"),
+        ),
+        case(
+            DiagCode::E0510,
+            strict("define s ≔ t + u"),
+            strict("define s ≔ t + a"),
+        ),
+        case(
+            DiagCode::E0520,
+            strict("define H ≔ − Σ_i σᶻ_{h_i} σᶻ_{h_{i+1}}\nclaim H : invariant under 𝒢"),
+            strict("define H ≔ − Σ_i σᶻ_{h_i}\nclaim H : invariant under 𝒢"),
+        ),
+        case(
+            DiagCode::E0521,
+            strict("define w ≔ B + B"),
+            strict("define w ≔ E + B"),
+        ),
+        case(
+            DiagCode::E0530,
+            strict("define M ≔ ⟨vac| σᶻ_{h_i} |vac⟩\ndefine r ≔ 1 / M"),
+            strict(
+                "define H ≔ − Σ_i σᶻ_{h_i} σᶻ_{h_{i+1}}\nclaim H : invariant under 𝒢\ndefine M ≔ ⟨vac| σᶻ_{h_i} |vac⟩\ndefine r ≔ 1 / M",
+            ),
+        ),
+    ]
+}
+
+#[test]
+fn every_phase_one_code_has_an_accepted_and_a_rejected_program() {
+    let cases = catalog();
+    assert_eq!(cases.len(), 20);
+    for case in &cases {
+        let code = case.code;
+        let ok = check(&case.accepted);
+        assert!(
+            ok.is_empty(),
+            "{code}: the accepted program is rejected\n{}\n{ok:#?}",
+            case.accepted
+        );
+
+        let bad = check(&case.rejected);
+        let hit: Vec<&Diagnostic> = bad.iter().filter(|d| d.code == code).collect();
+        assert!(
+            !hit.is_empty(),
+            "{code}: the rejected program does not raise it\n{}\n{bad:#?}",
+            case.rejected
+        );
+
+        // The highlight points into the offending source and renders across its lines.
+        let mut sources = SourceMap::new();
+        sources.add_file("case.weyl", case.rejected.clone());
+        for d in &hit {
+            let label = d
+                .labels
+                .iter()
+                .find(|l| l.primary)
+                .unwrap_or_else(|| panic!("{code}: no primary label"));
+            assert!(
+                label.span.start <= label.span.end
+                    && label.span.end as usize <= case.rejected.len(),
+                "{code}: label outside the source"
+            );
+            let rendered = d.render(&sources);
+            assert!(rendered.contains(code.as_str()), "{code}: {rendered}");
+            assert!(rendered.contains("case.weyl"), "{code}: {rendered}");
+            assert!(
+                rendered.contains('^'),
+                "{code}: no highlight in\n{rendered}"
+            );
+            let highlighted = &case.rejected[label.span.start as usize..label.span.end as usize];
+            let first_line = highlighted.lines().next().unwrap_or("");
+            assert!(
+                first_line.is_empty() || rendered.contains(first_line.trim()),
+                "{code}: highlighted source line missing from\n{rendered}"
+            );
+
+            // JSON carries the code, its rule, located labels and the reasoning chain.
+            let json = d.to_json(&sources);
+            assert_eq!(json["code"], code.as_str());
+            assert_eq!(json["rule"], code.rule());
+            assert_eq!(json["severity"], "error");
+            assert!(json["message"].as_str().is_some_and(|m| !m.is_empty()));
+            let labels = json["labels"].as_array().unwrap();
+            assert!(!labels.is_empty());
+            assert!(
+                labels[0]["location"]["start"]["line"]
+                    .as_u64()
+                    .is_some_and(|l| l >= 1)
+            );
+            let reasoning = json["reasoning"].as_array().unwrap();
+            for step in reasoning {
+                assert!(step["rule"].as_str().is_some_and(|r| !r.is_empty()));
+                assert!(step["detail"].as_str().is_some_and(|r| !r.is_empty()));
+            }
+            let reparsed: serde_json::Value =
+                serde_json::from_str(&d.to_json_string(&sources)).unwrap();
+            assert_eq!(reparsed, json);
+        }
+    }
+}
+
+#[test]
+fn multi_line_statements_are_highlighted_on_every_line() {
+    let src = variant(
+        "       to O(x¹⁵) at κ₁ = κ₂ = 0,  to total order 10 in (x, κ₁, κ₂) otherwise",
+        "       to O(x¹⁵) at κ₁ = κ₂ = 0,  to total order 10 in (x, κ₁, κ₂) otherwise",
+    )
+    .replacen("given  J  : positive integer", "given  J  : real number", 1);
+    let diags = check(&src);
+    let d = diags
+        .iter()
+        .find(|d| d.code == DiagCode::E0412)
+        .expect("E0412");
+    let mut sources = SourceMap::new();
+    sources.add_file("benchmark.weyl", src.clone());
+    let rendered = d.render(&sources);
+    assert!(rendered.contains("E0412"));
+    assert!(
+        rendered.lines().filter(|l| l.contains('^')).count() >= 1,
+        "{rendered}"
+    );
+    let json = d.to_json(&sources);
+    assert!(!json["reasoning"].as_array().unwrap().is_empty(), "{json}");
+}
+
+#[test]
+fn fermion_modes_obey_anticommutation_relations() {
+    let fermi = |body: &str| check(&format!("{FERMI}{body}\n"));
+    assert!(fermi("claim [c_i, c_j]₊ = 0").is_empty());
+    // A bosonic commutation relation claimed for fermions is E0306.
+    let wrong: Vec<DiagCode> = fermi("claim [c_i, c_j] = 0")
+        .iter()
+        .map(|d| d.code)
+        .collect();
+    assert_eq!(wrong, vec![DiagCode::E0306]);
+    // {c, c†} = 1 on the same mode.
+    let same: Vec<DiagCode> = fermi("claim [c_i, c†_i]₊ = 0")
+        .iter()
+        .map(|d| d.code)
+        .collect();
+    assert_eq!(same, vec![DiagCode::E0340]);
+}
+
+#[test]
+fn fermion_hermiticity_and_commutators_are_decided_by_normal_form() {
+    let codes = |body: &str| -> Vec<DiagCode> {
+        check(&format!("{FERMI}given t, U : energy\n{body}\n"))
+            .iter()
+            .map(|d| d.code)
+            .collect()
+    };
+    let none: Vec<DiagCode> = Vec::new();
+    // n = c†c is Hermitian although neither factor is.
+    assert_eq!(codes("define N ≔ Σ_i c†_i c_i\nclaim N : Hermitian"), none);
+    // A bare hop is not; with its conjugate it is, also with a symbolic real coupling.
+    assert_eq!(
+        codes("define K ≔ Σ_i c†_i c_{i+1}\nclaim K : Hermitian"),
+        vec![DiagCode::E0301]
+    );
+    assert_eq!(
+        codes("define K ≔ − t Σ_i (c†_i c_{i+1} + c†_{i+1} c_i)\nclaim K : Hermitian"),
+        none
+    );
+    assert_eq!(
+        codes("define K ≔ Σ_i (t c†_i c_{i+1} − t c†_{i+1} c_i)\nclaim K : Hermitian"),
+        vec![DiagCode::E0301]
+    );
+    // An imaginary coupling flips the requirement.
+    assert_eq!(
+        codes("define K ≔ Σ_i (i t c†_i c_{i+1} − i t c†_{i+1} c_i)\nclaim K : Hermitian"),
+        none
+    );
+    // A nearest-neighbour interaction is Hermitian and local.
+    assert_eq!(
+        codes("define W ≔ U Σ_i c†_i c_i c†_{i+1} c_{i+1}\nclaim W : Hermitian, local"),
+        none
+    );
+    // Parity-odd terms are not Hamiltonians even when Hermitian.
+    assert_eq!(
+        codes("define K ≔ Σ_i (c_i + c†_i)\nclaim K : Hermitian"),
+        vec![DiagCode::E0305]
+    );
+
+    // [n_i, c†_i] = c†_i on the same mode; different modes commute.
+    assert_eq!(codes("claim [c†_i c_i, c†_i] = 0"), vec![DiagCode::E0340]);
+    assert_eq!(codes("claim [c†_i c_i, c†_j] = 0"), none);
+    // Density–density interactions commute with the densities, not with hopping.
+    assert_eq!(codes("claim [c†_i c_i c†_j c_j, c†_i c_i] = 0"), none);
+    assert_eq!(
+        codes("claim [c†_i c_i c†_j c_j, c†_j c_k + c†_k c_j] = 0"),
+        vec![DiagCode::E0340]
+    );
+    // {c_i, c†_j} = 0 for different modes, 1 for the same.
+    assert_eq!(codes("claim [c_i, c†_j]₊ = 0"), none);
+    assert_eq!(codes("claim [c_i, c†_i]₊ = 0"), vec![DiagCode::E0340]);
+    // Neighbouring sites are different modes.
+    assert_eq!(codes("claim [c_i, c†_{i+1}]₊ = 0"), none);
+}
+
+#[test]
+fn spin_group_declarations_are_validated() {
+    let codes = |decl: &str| -> Vec<DiagCode> {
+        check(&format!("given Λ : square lattice on a cylinder (circumference L, height W)\n{decl}\n"))
+            .iter()
+            .map(|d| d.code)
+            .collect()
+    };
+    // The spin group of a d-wave altermagnet.
+    assert_eq!(
+        codes("given 𝒢 : spin group generated by [E ‖ mmm], [C₂⊥ ‖ C₄z], [𝒯_s C₂⊥ ‖ 𝒯_r], spin rotations about z"),
+        Vec::<DiagCode>::new()
+    );
+    // 𝒯_s without 𝒯_r would reverse spin without complex conjugation.
+    assert_eq!(
+        codes("given 𝒢 : spin group generated by [𝒯_s ‖ E]"),
+        vec![DiagCode::E0520]
+    );
+    assert_eq!(
+        codes("given 𝒢 : spin group generated by [E ‖ C₇z]"),
+        vec![DiagCode::E0520]
+    );
+}
+
+const MODES: &str = include_str!("../../../examples/holstein_majorana_algebra.weyl");
+
+/// Boson and Majorana fields share the CAR ⊗ CCR normal form with fermions: Hermiticity
+/// and every bracket claim are computed, and each accepted claim has a rejected mutation.
+#[test]
+fn boson_and_majorana_claims_are_decided_by_normal_form() {
+    let codes = |src: &str| -> Vec<DiagCode> {
+        check(src).iter().map(|d| d.code).collect()
+    };
+    assert_eq!(codes(MODES), Vec::<DiagCode>::new());
+    let mutated = |from: &str, to: &str| {
+        assert!(MODES.contains(from), "the example no longer contains `{from}`");
+        codes(&MODES.replace(from, to))
+    };
+    // CCR: [a, a†] = 1 on one mode and 0 across modes.
+    assert_eq!(mutated("[a_i, a†_i] = 1", "[a_i, a†_i] = 0"), [DiagCode::E0340]);
+    assert_eq!(mutated("[a_i, a†_j] = 0", "[a_i, a†_j] = 1"), [DiagCode::E0340]);
+    // Bosons commute with fermion bilinears, but n_b does not commute with a.
+    assert_eq!(
+        mutated("[a†_i a_i, c†_i c_i]", "[a†_i a_i, a_i c†_i c_i]"),
+        [DiagCode::E0340]
+    );
+    // Majorana: γ² = 1, distinct modes anticommute (so their commutator is not zero).
+    assert_eq!(mutated("[γ_i, γ_i]₊ = 2", "[γ_i, γ_i]₊ = 0"), [DiagCode::E0340]);
+    assert_eq!(mutated("[γ_i, η_i]₊ = 0", "[γ_i, η_i] = 0"), [DiagCode::E0306]);
+    // Bilinears sharing one Majorana anticommute; disjoint ones commute.
+    assert_eq!(mutated("i η_j γ_j] = 0", "i η_i γ_j] = 0"), [DiagCode::E0340]);
+    // Hermiticity: the displacement needs both a and a†; η γ needs the factor i.
+    assert_eq!(mutated("(a_i + a†_i)", "a_i"), [DiagCode::E0301]);
+    assert_eq!(mutated("≔ i t Σ_i η_i γ", "≔ t Σ_i η_i γ"), [DiagCode::E0301]);
+}

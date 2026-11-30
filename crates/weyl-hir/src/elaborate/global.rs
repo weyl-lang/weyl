@@ -1,0 +1,1014 @@
+//! Structure expansion and global rules of the type checker: strip geometry, the anyon-labelled stabilizer catalog, syndrome synthesis
+//! for `T-Gen`, `T-Bdy` at the declared parameter point, `T-Ham` charge absorption,
+//! automatic `T-Braid` cross-checks and `Cons(H)`.
+
+use std::collections::BTreeMap;
+
+use rustc_hash::FxHashMap;
+use smol_str::SmolStr;
+use weyl_canonical::{Grade, PauliAxis};
+use weyl_syntax::{DiagCode, Diagnostic, Span};
+use weyl_topo::{AnyonId, AnyonSubgroup, AnyonTheory};
+use weyl_types::{
+    ActivePatchTerm, AlgId, AnyonCharge, BoundaryPatchSpec, CellOffset, ChargeSet,
+    ConservedLayerMask, ConservedSet, GradeSet, Herm, Kind, OpTy, PauliGrade, RegionClassId,
+    StabilizerCatalog, StabilizerFamilySpec, StrictIndices, SuppTemplate, YDomain,
+    check_boundary_charge_absorption, check_syndrome_braiding, diagnose_conserves, synth_syndrome,
+    synth_syndrome_at_row, verify_boundary_condensation,
+};
+
+use super::Elaborator;
+use crate::hir::{
+    CompIdx, ConservedSummary, DefineDecl, DomainExpr, Expr, ExprId, FamilyTemplates,
+    GivenIdentity, Item, ScalarExpr,
+};
+use crate::lattice::{BOTTOM, BULK, Lattice, TOP, extents};
+use crate::query::{self, grade_elems};
+
+/// Per-region templates of an indexed operator family (`A_v`, `B_p`, `P_i`).
+pub(super) type FamilyDef = FamilyTemplates;
+
+#[derive(Debug, Clone)]
+pub(super) struct DeferredCondense {
+    pub boundary: SmolStr,
+    pub anyons: Vec<SmolStr>,
+    pub at_point: String,
+    pub span: Span,
+}
+
+/// Value of a coefficient at a declared parameter point.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CoeffAt {
+    Zero,
+    NonZero,
+    /// Depends on a parameter the point does not fix.
+    Unknown(SmolStr),
+}
+
+impl CoeffAt {
+    fn mul(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Zero, _) | (_, Self::Zero) => Self::Zero,
+            (Self::Unknown(n), _) | (_, Self::Unknown(n)) => Self::Unknown(n),
+            (Self::NonZero, Self::NonZero) => Self::NonZero,
+        }
+    }
+}
+
+/// Parse `at x = 0, κ₁ = κ₂ = 0` into `parameter -> is zero`. Values that are not numbers
+/// leave their parameters unpinned.
+fn parse_point(at_point: &str) -> FxHashMap<SmolStr, bool> {
+    let mut point = FxHashMap::default();
+    let body = at_point.trim();
+    let body = body.strip_prefix("at").unwrap_or(body);
+    for part in body.split(',') {
+        let pieces: Vec<&str> = part.split('=').map(str::trim).collect();
+        let Some((value, names)) = pieces.split_last() else {
+            continue;
+        };
+        if names.is_empty() {
+            continue;
+        }
+        let unsigned = value.trim_start_matches(['-', '−', '+']).trim();
+        let is_zero = if let Some((num, den)) = unsigned.split_once('/') {
+            match (num.trim().parse::<f64>(), den.trim().parse::<f64>()) {
+                (Ok(n), Ok(d)) if d != 0.0 => Some(n == 0.0),
+                _ => None,
+            }
+        } else {
+            unsigned.parse::<f64>().ok().map(|v| v == 0.0)
+        };
+        if let Some(is_zero) = is_zero {
+            for name in names {
+                if !name.is_empty() {
+                    point.insert(SmolStr::new(name), is_zero);
+                }
+            }
+        }
+    }
+    point
+}
+
+impl Elaborator {
+    // =========================================================================
+    // Stage 2: structure expansion
+    // =========================================================================
+
+    /// Fix the anyon theory from `given 𝒞 : topological order D(G)`.
+    pub(super) fn init_topological_order(&mut self) {
+        let declared: Vec<(crate::hir::ItemId, SmolStr)> = self
+            .module
+            .items
+            .iter()
+            .filter_map(|(id, item)| match item {
+                Item::Given(decl) => match &decl.identity {
+                    crate::hir::GivenIdentity::TopoOrder { group_name, .. } => {
+                        Some((id, group_name.clone()))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        for (id, group) in declared {
+            if crate::expand_model::parse_abelian_group(&group).is_none() {
+                let span = self
+                    .module
+                    .spans
+                    .items
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(Span::dummy());
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        DiagCode::E0101,
+                        "unknown topological order: expected the quantum double `D(G)` of a finite abelian group",
+                    )
+                    .with_primary_label(span, "not a theory the type checker can compute with")
+                    .with_help("write e.g. `topological order D(ℤ₂)` or `D(ℤ₂ × ℤ₂)`"),
+                );
+            }
+        }
+        self.topo = query::theory_of(&self.module);
+    }
+
+    pub(super) fn init_geometry(&mut self) {
+        self.geom = Lattice::from_items(self.module.items.iter().map(|(_, item)| item));
+        if !self.geom.open_y() {
+            for end in [self.geom.bottom.clone(), self.geom.top.clone()]
+                .into_iter()
+                .flatten()
+            {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        DiagCode::E0201,
+                        format!(
+                            "boundary `{}` is declared on a lattice with no open end",
+                            end.name
+                        ),
+                    )
+                    .with_primary_label(Span::dummy(), "a torus has no boundary rows"),
+                );
+            }
+        }
+        self.module.lattice = self.geom.clone();
+    }
+
+    /// Record the per-region templates of an indexed family definition.
+    pub(super) fn register_family(&mut self, decl: &DefineDecl, body: ExprId) {
+        let (Some(idx), Some(domain)) = (&decl.index_param, &decl.domain) else {
+            return;
+        };
+        let Some(op) = super::get_op_ty(&self.module, body) else {
+            return;
+        };
+        let GradeSet::Single(grade) = &op.grade else {
+            return;
+        };
+
+        let product_axis = |body: ExprId| match &self.module.exprs[body] {
+            Expr::Gen {
+                comp: CompIdx::Pauli(ax),
+                ..
+            } => Some(*ax),
+            _ => None,
+        };
+        let geometric = match &self.module.exprs[body] {
+            Expr::Prod {
+                domain: DomainExpr::IncidentEdges { .. },
+                body: inner,
+                ..
+            } => product_axis(*inner).map(|ax| (self.geom.star(ax), YDomain::VertexRows)),
+            Expr::Prod {
+                domain: DomainExpr::BoundaryEdges { .. },
+                body: inner,
+                ..
+            } => product_axis(*inner).map(|ax| (self.geom.plaquette(ax), YDomain::PlaquetteRows)),
+            _ => None,
+        };
+        let (templates, y_domain) = match geometric {
+            Some(found) => found,
+            None => match domain {
+                DomainExpr::Cells(boundary) => match self.geom.region_of(boundary) {
+                    Some(region) => (
+                        BTreeMap::from([(region, grade.clone())]),
+                        YDomain::SingleRow {
+                            at_top: region == TOP,
+                        },
+                    ),
+                    None => return,
+                },
+                DomainExpr::Plaquettes(_) => (
+                    BTreeMap::from([(BULK, grade.clone())]),
+                    YDomain::PlaquetteRows,
+                ),
+                _ => (BTreeMap::from([(BULK, grade.clone())]), YDomain::VertexRows),
+            },
+        };
+
+        let def = FamilyDef {
+            base: decl.name.clone(),
+            name: SmolStr::new(format!("{}_{idx}", decl.name)),
+            templates,
+            y_domain,
+        };
+        // Stage 3: every placement of the family must stay inside the open ends.
+        let w = self.geom.ref_height(self.r_max);
+        let rows = if self.geom.open_y() {
+            def.y_domain.y_rows(w)
+        } else {
+            Vec::new()
+        };
+        for y in rows {
+            let region = self.geom.region_of_row(y, w, self.r_max);
+            let tmpl = def.templates.get(&region).or_else(|| match def.y_domain {
+                YDomain::VertexRows | YDomain::PlaquetteRows => def.templates.get(&BULK),
+                YDomain::SingleRow { .. } | YDomain::ExplicitY(_) => def.templates.values().next(),
+            });
+            if let Some(t) = tmpl
+                && let Err(e) = self.geom.check_placement(t, y, w)
+            {
+                let span = self
+                    .define_spans
+                    .get(&decl.name)
+                    .copied()
+                    .unwrap_or(Span::dummy());
+                self.diagnostics.push(
+                    Diagnostic::error(DiagCode::E0201, format!("{e} in `{}`", def.name))
+                        .with_primary_label(span, "index leaves the lattice")
+                        .with_help("restrict the definition to rows where all of its sites exist"),
+                );
+                return;
+            }
+        }
+
+        match self.module.families.iter_mut().find(|f| f.base == def.base) {
+            Some(slot) => *slot = def,
+            None => self.module.families.push(def),
+        }
+    }
+
+    fn family_by_name(&self, name: &str) -> Option<&FamilyDef> {
+        query::family(&self.module, name)
+    }
+
+    /// Build the anyon-labelled stabilizer catalog from `with α ↔ S = −1 or …` clauses.
+    pub(super) fn rebuild_catalog(&mut self) {
+        let mut labelled: Vec<(SmolStr, SmolStr, Span)> = Vec::new();
+        for (id, item) in self.module.items.iter() {
+            let Item::Given(decl) = item else { continue };
+            let GivenIdentity::TopoOrder { excitations, .. } = &decl.identity else {
+                continue;
+            };
+            let span = self
+                .module
+                .spans
+                .items
+                .get(&id)
+                .copied()
+                .unwrap_or(Span::dummy());
+            for (anyon, rhs) in excitations {
+                let words: Vec<&str> = rhs.split_whitespace().collect();
+                for alt in words.split(|w| *w == "or") {
+                    let joined: String = alt.concat();
+                    let fam = joined.split('=').next().unwrap_or("").trim();
+                    if !fam.is_empty() {
+                        labelled.push((anyon.clone(), SmolStr::new(fam), span));
+                    }
+                }
+            }
+        }
+
+        let mut catalog = StabilizerCatalog::default();
+        for (anyon, fam_name, span) in labelled {
+            let Some(excitation) = self.topo.inner().anyon_by_name(&anyon) else {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        DiagCode::E0360,
+                        format!("unknown anyon `{anyon}` in the excitation map"),
+                    )
+                    .with_primary_label(span, "unknown anyon label"),
+                );
+                continue;
+            };
+            let Some(fam) = self.family_by_name(&fam_name) else {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        DiagCode::E0101,
+                        format!(
+                            "`{anyon} ↔ {fam_name} = −1` refers to `{fam_name}`, which is not a defined stabilizer family"
+                        ),
+                    )
+                    .with_primary_label(span, "unknown stabilizer family"),
+                );
+                continue;
+            };
+            catalog.families.push(StabilizerFamilySpec {
+                family: fam.name.clone(),
+                templates_by_region: fam.templates.clone(),
+                y_domain: fam.y_domain,
+                excitation,
+                dual_probe: None,
+            });
+        }
+
+        // Region classes for the support radius of the registered stabilizers (stage 2).
+        let (dx, dy) = extents(
+            catalog
+                .families
+                .iter()
+                .flat_map(|f| f.templates_by_region.values()),
+        );
+        self.r_max = self.r_max.max(dx).max(dy).max(1);
+        self.apply_region_classes(&mut catalog);
+
+        // A stabilizer is a closed string of the anyon that its own single-site factors create,
+        // which is the anyon it winds around the excitation it detects (used by `T-Braid`).
+        let mut probes: Vec<Option<AnyonId>> = Vec::with_capacity(catalog.families.len());
+        for fam in &catalog.families {
+            let mut created: Vec<AnyonId> = Vec::new();
+            for (region, tmpl) in &fam.templates_by_region {
+                for ((off, sub), &ax) in &tmpl.factors {
+                    let single = GradeSet::Single(PauliGrade::single(*off, sub.clone(), ax));
+                    let ChargeSet::Single(charge) =
+                        synth_syndrome(&catalog, &self.topo, &single, *region)
+                    else {
+                        continue;
+                    };
+                    for (_, id) in &charge.terms {
+                        if !created.contains(id) {
+                            created.push(*id);
+                        }
+                    }
+                }
+            }
+            probes.push(if created.len() == 1 {
+                Some(created[0])
+            } else {
+                None
+            });
+        }
+        for (fam, probe) in catalog.families.iter_mut().zip(probes) {
+            fam.dual_probe = probe;
+        }
+
+        self.catalog = catalog;
+    }
+
+    /// Lay out the reference strip and its region classes for the current `r_max`.
+    fn apply_region_classes(&self, catalog: &mut StabilizerCatalog) {
+        let r = self.r_max.max(1);
+        catalog.ref_height_w = self.geom.ref_height(r);
+        catalog.region_rep_y = self
+            .geom
+            .region_classes(r)
+            .into_iter()
+            .map(|(class, rep)| (class.id, rep))
+            .collect();
+        if self.geom.open_y() {
+            catalog.bottom_region = Some(BOTTOM);
+            catalog.top_region = Some(TOP);
+        } else {
+            catalog.bottom_region = None;
+            catalog.top_region = None;
+        }
+    }
+
+    fn bulk_row(&self) -> i32 {
+        self.catalog.region_rep_y.get(&BULK).copied().unwrap_or(1)
+    }
+
+    /// Grow the support radius to cover every term of the Hamiltonians under check, so that
+    /// rows closer than `R_max` to an open end are their own region classes.
+    fn settle_support_radius(&mut self, targets: &[SmolStr], span: Span) {
+        let mut r = self.r_max;
+        for target in targets {
+            for term in query::ham_terms(&self.module, target) {
+                if let Some(op) = super::get_op_ty(&self.module, term.body) {
+                    let (dx, dy) = extents(grade_elems(&op.grade).into_iter());
+                    r = r.max(dx).max(dy);
+                }
+            }
+        }
+        if r != self.r_max {
+            self.r_max = r;
+            let mut catalog = std::mem::take(&mut self.catalog);
+            self.apply_region_classes(&mut catalog);
+            self.catalog = catalog;
+        }
+        if let Err(e) = self.geom.check_self_overlap(self.r_max) {
+            self.diagnostics.push(
+                Diagnostic::error(DiagCode::E0201, e.to_string())
+                    .with_primary_label(span, "lattice too small for the support radius")
+                    .with_help(format!(
+                        "use a periodic size of at least {}",
+                        2 * self.r_max
+                    )),
+            );
+        }
+    }
+
+    /// Region class a generator sits in: the enclosing binder's class if it is fixed, else the
+    /// boundary that owns its sublattice, else the bulk.
+    pub(super) fn gen_region(&self, label: &str) -> RegionClassId {
+        self.region_ctx
+            .iter()
+            .rev()
+            .find_map(|r| *r)
+            .or_else(|| self.geom.region_of_label(label))
+            .unwrap_or(BULK)
+    }
+
+    /// `T-Gen` charge: the local syndrome of the generator against the catalog.
+    pub(super) fn gen_charge(
+        &self,
+        axis: PauliAxis,
+        offset: CellOffset,
+        label: &SmolStr,
+        region: RegionClassId,
+    ) -> AnyonCharge {
+        if self.catalog.families.is_empty() {
+            return AnyonCharge::trivial();
+        }
+        let grade = GradeSet::Single(PauliGrade::single(offset, label.clone(), axis));
+        match synth_syndrome(&self.catalog, &self.topo, &grade, region) {
+            ChargeSet::Single(c) => c,
+            ChargeSet::Mixed(_) => AnyonCharge::trivial(),
+        }
+    }
+
+    // =========================================================================
+    // Hamiltonian term decomposition
+    // =========================================================================
+
+    fn unresolved_site(&mut self, msg: String, span: Span) {
+        if self.diagnostics.iter().any(|d| d.message == msg) {
+            return;
+        }
+        self.diagnostics.push(
+            Diagnostic::error(DiagCode::E0201, msg)
+                .with_primary_label(span, "cannot place this term on the lattice")
+                .with_help("index sites by sublattice and cell, e.g. `σᶻ_{h_i}`"),
+        );
+    }
+
+    // =========================================================================
+    // Stage 6: global rules
+    // =========================================================================
+
+    pub(super) fn run_global_rules(&mut self) {
+        let mut targets: Vec<SmolStr> = vec![
+            self.hamiltonian
+                .clone()
+                .unwrap_or_else(|| SmolStr::new("H")),
+        ];
+        targets.extend(self.deferred_ham.iter().map(|(t, _)| t.clone()));
+        targets.extend(self.deferred_conserves.iter().map(|(t, _, _)| t.clone()));
+        let span = self
+            .deferred_ham
+            .first()
+            .map(|(_, s)| *s)
+            .unwrap_or(Span::dummy());
+        if !self.catalog.families.is_empty() {
+            self.settle_support_radius(&targets, span);
+        }
+
+        for claim in std::mem::take(&mut self.deferred_condenses) {
+            self.check_condenses(&claim);
+        }
+        for (target, span) in std::mem::take(&mut self.deferred_ham) {
+            self.check_ham_charges(&target, span);
+        }
+
+        // Cons(H) for every Hamiltonian that a claim or an expansion refers to.
+        let mut wanted: Vec<(SmolStr, Span)> = Vec::new();
+        let conserves = std::mem::take(&mut self.deferred_conserves);
+        for (target, _, span) in &conserves {
+            wanted.push((target.clone(), *span));
+        }
+        let mut sectors: Vec<(SmolStr, String, Span)> = Vec::new();
+        for (id, item) in self.module.items.iter() {
+            let Item::Expand(decl) = item else { continue };
+            let Expr::Ref { name, .. } = &self.module.exprs[decl.target] else {
+                continue;
+            };
+            let span = self
+                .module
+                .spans
+                .items
+                .get(&id)
+                .copied()
+                .unwrap_or(Span::dummy());
+            wanted.push((name.clone(), span));
+            if let Some(sector) = &decl.sector {
+                sectors.push((name.clone(), sector.clone(), span));
+            }
+        }
+        if let Some(h) = self.hamiltonian.clone() {
+            wanted.push((h, Span::dummy()));
+        }
+
+        let mut computed: FxHashMap<SmolStr, ConservedSet> = FxHashMap::default();
+        for (target, span) in wanted {
+            if computed.contains_key(&target) || self.module.families.is_empty() {
+                continue;
+            }
+            let cons = self.conserved_of(&target, span);
+            for entry in &cons.entries {
+                let rows = query::family(&self.module, &entry.family)
+                    .map(|f| f.y_domain.y_rows(self.catalog.ref_height_w))
+                    .unwrap_or_default();
+                let (conserved_rows, broken_rows) = match &entry.mask {
+                    ConservedLayerMask::All => (rows, Vec::new()),
+                    ConservedLayerMask::None => (Vec::new(), rows),
+                    ConservedLayerMask::InteriorOnly {
+                        conserved_y,
+                        broken_y,
+                    } => (conserved_y.clone(), broken_y.clone()),
+                };
+                self.module.conserved.push(ConservedSummary {
+                    hamiltonian: target.clone(),
+                    family: entry.family.clone(),
+                    conserved_rows,
+                    broken_rows,
+                    broken_by: entry.broken_by.clone(),
+                });
+            }
+            computed.insert(target, cons);
+        }
+
+        self.check_operator_equations();
+
+        // `claim H conserves S₁, S₂, …` (E0320).
+        for (target, declared, span) in conserves {
+            match computed.get(&target) {
+                Some(cons) => {
+                    if let Err(diags) = diagnose_conserves(cons, &declared, span) {
+                        self.diagnostics.extend(diags);
+                    }
+                }
+                None => self.diagnostics.push(
+                    Diagnostic::error(
+                        DiagCode::E0320,
+                        format!(
+                            "cannot compute Cons({target}): no stabilizers are labelled with anyons"
+                        ),
+                    )
+                    .with_primary_label(span, "no registered stabilizers")
+                    .with_help("declare the excitation map, e.g. `with e ↔ A_v = −1`"),
+                ),
+            }
+        }
+
+        // `in the sector where every conserved S₁, S₂ equals +1` must name known stabilizers;
+        // which of their rows are constrained follows Cons(H) automatically.
+        for (target, sector, span) in sectors {
+            let Some(rest) = sector.split_once("conserved").map(|(_, r)| r) else {
+                continue;
+            };
+            let list = rest.split("equals").next().unwrap_or(rest);
+            for name in list.split(',') {
+                let name: String = name.split_whitespace().collect();
+                if name.is_empty() {
+                    continue;
+                }
+                let known = computed
+                    .get(&target)
+                    .is_some_and(|c| c.entries.iter().any(|e| e.family == name))
+                    || self.family_by_name(&name).is_some();
+                if !known {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            DiagCode::E0320,
+                            format!("sector refers to conserved `{name}`, which is not a defined stabilizer family"),
+                        )
+                        .with_primary_label(span, format!("unknown conserved charge `{name}`")),
+                    );
+                }
+            }
+        }
+    }
+
+    fn conserved_of(&mut self, target: &str, span: Span) -> ConservedSet {
+        let (cons, unresolved) = query::conserved(&self.module, &self.catalog, &self.topo, target);
+        for msg in unresolved {
+            self.unresolved_site(msg, span);
+        }
+        cons
+    }
+
+    /// `T-Ham` charge part: bulk terms have trivial net charge, boundary terms leave only
+    /// charge that the proven boundary condensate absorbs; plus the automatic `T-Braid`
+    /// cross-check of every syndrome against the excitation map.
+    fn check_ham_charges(&mut self, target: &str, span: Span) {
+        if self.catalog.families.is_empty() {
+            return;
+        }
+        for term in query::ham_terms(&self.module, target) {
+            let insts = match query::term_instances(&self.module, &self.catalog, &term) {
+                Ok(insts) => insts,
+                Err(msg) => {
+                    self.unresolved_site(msg, span);
+                    continue;
+                }
+            };
+            let mut reported = false;
+            for (row, grade) in insts {
+                let region = self.catalog.region_for_y(row);
+                let charge = synth_syndrome_at_row(&self.catalog, &self.topo, &grade, row);
+                let op = OpTy {
+                    alg: AlgId(0),
+                    grade: grade.clone(),
+                    charge,
+                    herm: Herm::Herm,
+                    supp: SuppTemplate {
+                        region,
+                        sites: Default::default(),
+                    },
+                    strict: StrictIndices::default(),
+                    fermion_grade: Grade::Even,
+                };
+                if !reported
+                    && let Err(d) = check_boundary_charge_absorption(
+                        &self.catalog,
+                        &self.topo,
+                        &term.name,
+                        &op,
+                        span,
+                    )
+                {
+                    self.diagnostics.push(d);
+                    reported = true;
+                }
+                for fam in &self.catalog.families {
+                    for g in grade_elems(&grade) {
+                        if let Err(d) =
+                            check_syndrome_braiding(&self.catalog, &self.topo, fam, g, region, span)
+                            && !self.diagnostics.iter().any(|p| p.message == d.message)
+                        {
+                            self.diagnostics.push(d);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn eval_scalar(&self, s: &ScalarExpr, point: &FxHashMap<SmolStr, bool>) -> CoeffAt {
+        match s {
+            ScalarExpr::Int(n) => {
+                if *n == 0 {
+                    CoeffAt::Zero
+                } else {
+                    CoeffAt::NonZero
+                }
+            }
+            ScalarExpr::Neg(inner) => self.eval_scalar(inner, point),
+            ScalarExpr::ImagUnit => CoeffAt::NonZero,
+            ScalarExpr::Var(name) => self.eval_param(name, point),
+            ScalarExpr::Expr(id) => self.eval_scalar_expr(*id, point, 0),
+        }
+    }
+
+    fn eval_param(&self, name: &SmolStr, point: &FxHashMap<SmolStr, bool>) -> CoeffAt {
+        match point.get(name) {
+            Some(true) => CoeffAt::Zero,
+            Some(false) => CoeffAt::NonZero,
+            // A positive integer is non-zero wherever the point lies.
+            None if self
+                .module
+                .symbols
+                .get(name)
+                .is_some_and(|s| s.kind == Kind::Nat) =>
+            {
+                CoeffAt::NonZero
+            }
+            None => CoeffAt::Unknown(name.clone()),
+        }
+    }
+
+    fn eval_scalar_expr(
+        &self,
+        id: ExprId,
+        point: &FxHashMap<SmolStr, bool>,
+        depth: u32,
+    ) -> CoeffAt {
+        if depth > 64 {
+            return CoeffAt::Unknown(SmolStr::new("<expression>"));
+        }
+        match &self.module.exprs[id] {
+            Expr::Number(n) => {
+                if *n == 0 {
+                    CoeffAt::Zero
+                } else {
+                    CoeffAt::NonZero
+                }
+            }
+            Expr::ScalarRef(name) if name == "i" && self.module.symbols.get("i").is_none() => {
+                CoeffAt::NonZero
+            }
+            Expr::ScalarRef(name) => self.eval_param(name, point),
+            Expr::Neg(inner) | Expr::Pow { base: inner, .. } => {
+                self.eval_scalar_expr(*inner, point, depth + 1)
+            }
+            Expr::Mul(a, b) => self
+                .eval_scalar_expr(*a, point, depth + 1)
+                .mul(self.eval_scalar_expr(*b, point, depth + 1)),
+            Expr::Div(a, _) => self.eval_scalar_expr(*a, point, depth + 1),
+            Expr::Add(a, b) | Expr::Sub(a, b) => {
+                match (
+                    self.eval_scalar_expr(*a, point, depth + 1),
+                    self.eval_scalar_expr(*b, point, depth + 1),
+                ) {
+                    (CoeffAt::Zero, other) | (other, CoeffAt::Zero) => other,
+                    (CoeffAt::Unknown(n), _) | (_, CoeffAt::Unknown(n)) => CoeffAt::Unknown(n),
+                    // Two non-zero values may cancel.
+                    _ => CoeffAt::Unknown(SmolStr::new("<sum>")),
+                }
+            }
+            _ => CoeffAt::Unknown(SmolStr::new("<expression>")),
+        }
+    }
+
+    /// `ClaimEq` for operators: both sides are expanded to core Pauli words on the reference
+    /// strip and their normal forms must be identical.
+    fn check_operator_equations(&mut self) {
+        for (lhs, rhs, span) in std::mem::take(&mut self.deferred_equations) {
+            let (Ok(l), Ok(r)) = (
+                query::operator_normal_form(&self.module, &self.catalog, lhs),
+                query::operator_normal_form(&self.module, &self.catalog, rhs),
+            ) else {
+                // Not reducible to core words (e.g. a product of sums): left to later stages.
+                continue;
+            };
+            let differing = l
+                .keys()
+                .chain(r.keys())
+                .find(|k| l.get(*k) != r.get(*k))
+                .cloned();
+            let Some(word) = differing else { continue };
+            let show = |nf: &query::OperatorNormalForm| {
+                nf.get(&word)
+                    .map(|c| c.format_human())
+                    .unwrap_or_else(|| "0".to_string())
+            };
+            self.diagnostics.push(
+                Diagnostic::error(
+                    DiagCode::E0340,
+                    "claimed operator identity does not hold: the two sides have different normal forms",
+                )
+                .with_primary_label(span, "the sides differ as operators")
+                .with_reasoning(
+                    "ClaimEq",
+                    Some(span),
+                    format!(
+                        "coefficient of {}: left side {}, right side {}",
+                        query::describe_normal_word(&word),
+                        show(&l),
+                        show(&r)
+                    ),
+                ),
+            );
+        }
+    }
+
+    /// `T-Bdy`: evaluate the Hamiltonian at the declared point, keep the terms that survive,
+    /// and derive the condensed anyons from their stabilizer centralizer quotient.
+    fn check_condenses(&mut self, claim: &DeferredCondense) {
+        let span = claim.span;
+        let boundary = claim.boundary.as_str();
+        let reject = |code: DiagCode, msg: String, label: &str| {
+            Diagnostic::error(code, msg).with_primary_label(span, label.to_string())
+        };
+
+        // Declared subgroup.
+        let mut ids: Vec<AnyonId> = Vec::new();
+        for name in &claim.anyons {
+            match self.topo.inner().anyon_by_name(name) {
+                Some(id) => ids.push(id),
+                None => {
+                    self.diagnostics.push(reject(
+                        DiagCode::E0360,
+                        format!("unknown anyon `{name}` in condensation claim"),
+                        "unknown anyon label",
+                    ));
+                    return;
+                }
+            }
+        }
+        let declared = AnyonSubgroup::new(ids);
+        if let Err(diag) = self.topo.inner().verify_lagrangian(&declared, span) {
+            self.diagnostics.push(diag);
+            return;
+        }
+
+        // The boundary must be a declared end of the strip.
+        let Some(region) = self.geom.region_of(boundary) else {
+            self.diagnostics.push(
+                reject(
+                    DiagCode::E0311,
+                    format!("`{boundary}` is not a declared boundary, so its condensation cannot be derived"),
+                    "unknown boundary",
+                )
+                .with_help("declare it, e.g. `given ∂Λ : boundary of Λ at y = 0 with dangling edges d_i`"),
+            );
+            return;
+        };
+        let is_top = region == TOP;
+
+        if self.catalog.families.is_empty() {
+            self.diagnostics.push(
+                reject(
+                    DiagCode::E0311,
+                    format!("cannot derive the condensate of `{boundary}`: no stabilizers are labelled with anyons"),
+                    "no excitation map",
+                )
+                .with_help("declare the excitation map, e.g. `with e ↔ A_v = −1, m ↔ B_p = −1`"),
+            );
+            return;
+        }
+
+        // `at <point> in K` / `at fixed point of K` state the claim about Hamiltonian `K`.
+        let default_ham = self
+            .hamiltonian
+            .clone()
+            .unwrap_or_else(|| SmolStr::new("H"));
+        let at_text = claim.at_point.trim();
+        let at_text = at_text.strip_prefix("at").map(str::trim).unwrap_or(at_text);
+        let (point_text, scoped) = if let Some(name) = at_text.strip_prefix("fixed point of ") {
+            (String::new(), Some(SmolStr::new(name.trim())))
+        } else if let Some((point, name)) = at_text.rsplit_once(" in ") {
+            (point.to_string(), Some(SmolStr::new(name.trim())))
+        } else {
+            (at_text.to_string(), None)
+        };
+        let ham = scoped.clone().unwrap_or_else(|| default_ham.clone());
+        // Only a statement about the model's own Hamiltonian refines later charge checks.
+        let records = ham == default_ham;
+        let terms = query::ham_terms(&self.module, &ham);
+        if terms.is_empty() {
+            self.diagnostics.push(
+                reject(
+                    DiagCode::E0311,
+                    format!("cannot derive the condensate of `{boundary}`: no Hamiltonian `{ham}` is defined"),
+                    "no Hamiltonian to evaluate at the fixed point",
+                )
+                .with_help("define `H` (or claim an operator Hermitian) before claiming a boundary condensation"),
+            );
+            return;
+        }
+
+        // Evaluate each coefficient at θ and keep the surviving terms.
+        let point = parse_point(&point_text);
+        let mut active_terms: Vec<ActivePatchTerm> = Vec::new();
+        for term in &terms {
+            let value = term.coeffs.iter().fold(CoeffAt::NonZero, |acc, c| {
+                acc.mul(self.eval_scalar(c, &point))
+            });
+            match value {
+                CoeffAt::Zero => continue,
+                CoeffAt::Unknown(param) => {
+                    self.diagnostics.push(
+                        reject(
+                            DiagCode::E0311,
+                            format!(
+                                "the condensation claim for `{boundary}` does not fix `{param}`, so the coefficient of `{}` is undetermined",
+                                term.name
+                            ),
+                            "parameter point is not fully specified",
+                        )
+                        .with_reasoning(
+                            "T-Bdy",
+                            Some(span),
+                            format!("`{}` may or may not be present in {ham} at the claimed point", term.name),
+                        )
+                        .with_help(format!("pin it in the claim, e.g. `at {param} = 0`")),
+                    );
+                    return;
+                }
+                CoeffAt::NonZero => {}
+            }
+
+            if let Expr::Ref { name, .. } = &self.module.exprs[term.body]
+                && let Some(fam) = self.family_by_name(name)
+            {
+                active_terms.push(ActivePatchTerm {
+                    family: fam.name.clone(),
+                    templates_by_region: fam.templates.clone(),
+                    y_domain: fam.y_domain,
+                });
+                continue;
+            }
+
+            // A bare Pauli term that survives at θ must itself be a stabilizer on a boundary row.
+            let op = super::get_op_ty(&self.module, term.body);
+            let single = op.as_ref().and_then(|o| o.grade.as_single().cloned());
+            let row_region = match &term.domain {
+                Some(DomainExpr::Cells(b)) => self.geom.region_of(b),
+                _ => None,
+            }
+            .or(op.as_ref().map(|o| o.supp.region).filter(|r| *r != BULK));
+            let unplaced = match &single {
+                Some(g) => g
+                    .factors
+                    .keys()
+                    .any(|(_, label)| !self.geom.is_sublattice(label)),
+                None => true,
+            };
+            let (Some(grade), Some(row_region), false) = (single, row_region, unplaced) else {
+                self.diagnostics.push(
+                    reject(
+                        DiagCode::E0311,
+                        format!(
+                            "term `{}` is present at the claimed point but is not a stabilizer the compiler can place on the lattice",
+                            term.name
+                        ),
+                        "not a solvable stabilizer fixed point",
+                    )
+                    .with_help("T-Bdy only decides gapped fixed points whose terms are commuting Pauli stabilizers"),
+                );
+                return;
+            };
+            active_terms.push(ActivePatchTerm {
+                family: term.name.clone(),
+                templates_by_region: BTreeMap::from([(row_region, grade)]),
+                y_domain: YDomain::SingleRow {
+                    at_top: row_region == TOP,
+                },
+            });
+        }
+
+        // Bulk anchors: one bulk stabilizer per anyon-labelled family, on the bulk row.
+        let anchor_row = self.bulk_row();
+        let mut anchors: Vec<(PauliGrade, AnyonId)> = Vec::new();
+        for fam in &self.catalog.families {
+            if !matches!(fam.y_domain, YDomain::VertexRows | YDomain::PlaquetteRows) {
+                continue;
+            }
+            if let Some(tmpl) = fam.templates_by_region.get(&BULK) {
+                let shifted = PauliGrade {
+                    factors: tmpl
+                        .factors
+                        .iter()
+                        .map(|((off, sub), &ax)| {
+                            (
+                                (
+                                    CellOffset::new(off.0[0], off.0[1] + anchor_row),
+                                    sub.clone(),
+                                ),
+                                ax,
+                            )
+                        })
+                        .collect(),
+                };
+                anchors.push((shifted, fam.excitation));
+            }
+        }
+
+        // Patch size from the support radius: circumference above twice the
+        // horizontal extent, and the reference height shared with syndrome synthesis.
+        let (dx, _) = extents(
+            active_terms
+                .iter()
+                .flat_map(|t| t.templates_by_region.values())
+                .chain(anchors.iter().map(|(g, _)| g)),
+        );
+        let nx = (2 * dx + 2).max(4);
+        let w = self.catalog.ref_height_w;
+
+        let patch = BoundaryPatchSpec {
+            boundary_name: claim.boundary.clone(),
+            is_top,
+            n_cells_x: nx,
+            height_w: w,
+            bottom_region: BOTTOM,
+            top_region: TOP,
+            bulk_region: BULK,
+            active_terms,
+            anchor_stabilizers: anchors,
+            excluded_opposite_sites: self.geom.boundary_line_sites(!is_top, nx, w),
+        };
+
+        match verify_boundary_condensation(&self.topo, &patch, &declared, span) {
+            Ok(derived) => {
+                let names: Vec<SmolStr> = derived
+                    .elements
+                    .iter()
+                    .map(|&a| SmolStr::new(self.topo.anyon_name(a)))
+                    .collect();
+                self.module.verified_condensates.push((
+                    ham.clone(),
+                    claim.boundary.clone(),
+                    names.clone(),
+                ));
+                if records {
+                    self.module
+                        .condensates
+                        .push((claim.boundary.clone(), names));
+                    self.catalog.condensed_boundaries.insert(region, derived);
+                }
+            }
+            Err(diags) => self.diagnostics.extend(diags),
+        }
+    }
+}

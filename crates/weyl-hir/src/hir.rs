@@ -1,0 +1,599 @@
+//! High-Level Intermediate Representation (HIR) corresponding 1-to-1 with typed surface declarations
+//!.
+
+use std::fmt::Write as _;
+
+use indexmap::IndexMap;
+use rustc_hash::FxHashMap;
+use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
+use smol_str::SmolStr;
+use weyl_canonical::PauliAxis;
+use weyl_syntax::Span;
+use weyl_types::{Kind, Trunc, TypeInterner, Typed};
+
+use crate::arena::{Arena, Idx};
+
+pub type ItemId = Idx<Item>;
+pub type ExprId = Idx<Expr>;
+
+/// Variable identifier in HIR scopes.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct VarId(pub u32);
+
+/// Symbol table entry collected in Pass 1 of elaboration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SymbolInfo {
+    pub name: SmolStr,
+    pub kind: Kind,
+    pub item: ItemId,
+    pub span: Span,
+    pub is_generator: bool,
+    pub is_function: bool,
+    pub is_indexed_family: bool,
+    pub is_small_param: bool,
+    pub is_integer_param: bool,
+    pub is_real_param: bool,
+    pub boundary_termination: Option<BoundaryTermination>,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BoundaryTermination {
+    Rough,
+    Smooth,
+}
+
+/// Collected symbol environment produced by Pass 1.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct SymbolTable {
+    pub entries: IndexMap<SmolStr, SymbolInfo>,
+}
+
+impl SymbolTable {
+    pub fn insert(&mut self, info: SymbolInfo) {
+        self.entries.insert(info.name.clone(), info);
+    }
+
+    pub fn get(&self, name: &str) -> Option<&SymbolInfo> {
+        self.entries.get(name)
+    }
+}
+
+/// Maps HIR items and expressions to their inferred types and error grades.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct TypeTable {
+    pub expr_types: FxHashMap<ExprId, Typed>,
+    pub item_types: FxHashMap<ItemId, Typed>,
+    pub named_types: IndexMap<SmolStr, Typed>,
+    /// Strict physical indices of scalar expressions and named quantities.
+    pub strict: FxHashMap<ExprId, weyl_types::StrictIndices>,
+    pub named_strict: IndexMap<SmolStr, weyl_types::StrictIndices>,
+}
+
+impl TypeTable {
+    pub fn set_expr(&mut self, id: ExprId, typed: Typed) {
+        self.expr_types.insert(id, typed);
+    }
+
+    pub fn get_expr(&self, id: ExprId) -> Option<&Typed> {
+        self.expr_types.get(&id)
+    }
+
+    pub fn set_item(&mut self, id: ItemId, name: impl Into<SmolStr>, typed: Typed) {
+        self.item_types.insert(id, typed.clone());
+        self.named_types.insert(name.into(), typed);
+    }
+
+    pub fn get_item(&self, id: ItemId) -> Option<&Typed> {
+        self.item_types.get(&id)
+    }
+}
+
+/// Maps HIR items and expressions back to source spans for diagnostics.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct SpanMap {
+    pub items: FxHashMap<ItemId, Span>,
+    pub exprs: FxHashMap<ExprId, Span>,
+}
+
+/// Complete typed HIR module.
+#[derive(Debug, Default, Clone)]
+pub struct HirModule {
+    pub model_title: Option<String>,
+    pub items: Arena<Item>,
+    pub exprs: Arena<Expr>,
+    pub types: TypeTable,
+    pub spans: SpanMap,
+    pub interner: TypeInterner,
+    pub symbols: SymbolTable,
+    /// `Cons(H)` per checked Hamiltonian: which rows of each stabilizer family commute with
+    /// every term.
+    pub conserved: Vec<ConservedSummary>,
+    /// Boundary condensations proven by `T-Bdy`: `(boundary, condensed anyons)`.
+    pub condensates: Vec<(SmolStr, Vec<SmolStr>)>,
+    /// Every condensation `T-Bdy` verified: `(Hamiltonian, boundary, condensed anyons)`.
+    pub verified_condensates: Vec<(SmolStr, SmolStr, Vec<SmolStr>)>,
+    /// Model types of the definitions built from high-level constructions.
+    pub models: Vec<crate::expand_model::ModelInfo>,
+    /// The high-level constructions of the source with their microscopic expansions.
+    pub constructs: Vec<crate::expand_model::Construct>,
+    /// Topological orders defined by `condense … in …` and `⊠`.
+    pub topo_defs: Vec<crate::expand_model::TopoDef>,
+    /// The core program the constructions expand to, when the source uses any.
+    pub expanded_source: Option<String>,
+    /// Lattice geometry produced by structure expansion.
+    pub lattice: crate::lattice::Lattice,
+    /// Per-region templates of every indexed operator family.
+    pub families: Vec<FamilyTemplates>,
+    /// Anyon-labelled stabilizer catalog on the reference strip, with proven condensates.
+    pub catalog: weyl_types::StabilizerCatalog,
+    /// Fermion cluster models built for `expand … ≔ SW of H around H₀`.
+    pub sw_models: Vec<crate::sir::FermiSwModel>,
+}
+
+/// An indexed operator family (`A_v`, `B_p`, `P_i`) reduced to one template per region class.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FamilyTemplates {
+    /// Full name as written in the definition (`A_v`).
+    pub name: SmolStr,
+    /// Base name as referenced in expressions (`A`).
+    pub base: SmolStr,
+    pub templates: std::collections::BTreeMap<weyl_types::RegionClassId, weyl_types::PauliGrade>,
+    pub y_domain: weyl_types::YDomain,
+}
+
+/// One stabilizer family's entry in `Cons(H)`, on the reference strip.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConservedSummary {
+    pub hamiltonian: SmolStr,
+    pub family: SmolStr,
+    pub conserved_rows: Vec<i32>,
+    pub broken_rows: Vec<i32>,
+    /// `(row, term)` pairs that break the family.
+    pub broken_by: Vec<(i32, SmolStr)>,
+}
+
+impl HirModule {
+    /// Human-readable dump of the HIR module (`weylc dump-ir --emit hir`).
+    pub fn dump(&self) -> String {
+        let mut out = String::new();
+        if let Some(title) = &self.model_title {
+            let _ = writeln!(out, "HirModule: {title}");
+        } else {
+            let _ = writeln!(out, "HirModule:");
+        }
+        for (id, item) in self.items.iter() {
+            let ty_str = self
+                .types
+                .get_item(id)
+                .map(|t| format!("  :: {}", t.explain(&self.interner)))
+                .unwrap_or_default();
+            let _ = writeln!(out, "  [{id:?}] {}{ty_str}", format_item(item, self));
+        }
+        out
+    }
+}
+
+/// All 11 top-level HIR item variants.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Item {
+    Units(UnitsDecl),
+    Given(GivenDecl),
+    Define(DefineDecl),
+    Claim(ClaimDecl),
+    Check(CheckDecl),
+    Require(RequireDecl),
+    Expand(ExpandDecl),
+    Solve(SolveDecl),
+    Estimate(EstimateDecl),
+    Compare(CompareDecl),
+    Theorem(TheoremDecl),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnitsDecl {
+    pub raw: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GivenIdentity {
+    Lattice {
+        description: String,
+    },
+    Boundary {
+        host: SmolStr,
+        termination: BoundaryTermination,
+        dangling_edge_prefix: Option<SmolStr>,
+        description: String,
+    },
+    /// Fermion modes `c_i`, `c†_i` (`c : fermion on vertices(Λ)`).
+    FermionField {
+        on_sites: SmolStr,
+    },
+    /// Boson modes `a_i`, `a†_i` (`a : boson on vertices(Λ)`).
+    BosonField {
+        on_sites: SmolStr,
+    },
+    /// Majorana modes `γ_i = γ†_i` (`γ : Majorana on vertices(Λ)`).
+    MajoranaField {
+        on_sites: SmolStr,
+    },
+    QubitField {
+        on_sites: SmolStr,
+        /// Physical identity of the field (e.g. a spin: axial, 𝒯-odd, 𝒫-even), if declared.
+        identity: Option<weyl_types::StrictIndices>,
+    },
+    /// A scalar or vector quantity with declared strict indices (`t : energy`).
+    Physical {
+        strict: weyl_types::StrictIndices,
+        description: String,
+    },
+    /// A symmetry group (`𝒢 : symmetry group with inversion, time reversal`).
+    Symmetry(weyl_types::SymmetrySpec),
+    PositiveInteger,
+    Integer,
+    RealNumber,
+    SmallParameter,
+    TopoOrder {
+        group_name: SmolStr,
+        excitations: Vec<(SmolStr, String)>,
+    },
+    Other(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GivenDecl {
+    pub names: Vec<SmolStr>,
+    pub kind: Kind,
+    pub identity: GivenIdentity,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DefineDecl {
+    pub name: SmolStr,
+    pub index_param: Option<SmolStr>,
+    pub domain: Option<DomainExpr>,
+    pub is_function: bool,
+    pub fn_params: Vec<SmolStr>,
+    pub body: ExprId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClaimKind {
+    Property {
+        target: SmolStr,
+        properties: Vec<SmolStr>,
+    },
+    Equation {
+        lhs: ExprId,
+        rhs: ExprId,
+        approx: bool,
+    },
+    Condenses {
+        boundary: SmolStr,
+        anyons: Vec<SmolStr>,
+        at_point: String,
+    },
+    Conserves {
+        target: SmolStr,
+        charges: Vec<SmolStr>,
+    },
+    Raw(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimDecl {
+    pub clauses: Vec<ClaimKind>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckDecl {
+    pub raw: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequireDecl {
+    pub raw: String,
+    pub kind: RequireKind,
+}
+
+/// The two gate forms of `require`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RequireKind {
+    /// `require Δ known to O(x¹¹)`: decided statically on the truncation lattice.
+    Known {
+        target: SmolStr,
+        trunc: Trunc,
+    },
+    /// `require uncertainty of x_c < 10⁻³ [otherwise …]`: a runtime threshold gate.
+    Uncertainty {
+        target: SmolStr,
+        threshold: String,
+        otherwise: Option<String>,
+    },
+    Raw,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExpandDecl {
+    pub name: SmolStr,
+    pub method: SmolStr,
+    pub target: ExprId,
+    pub around: ExprId,
+    pub primary_trunc: Trunc,
+    pub alt_trunc: Option<Trunc>,
+    pub sector: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SolveDecl {
+    pub raw: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EstimateDecl {
+    pub targets: Vec<SmolStr>,
+    pub source: SmolStr,
+    pub method: String,
+    pub var: SmolStr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompareDecl {
+    pub target: SmolStr,
+    pub reference: String,
+    pub raw: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TheoremDecl {
+    pub raw: String,
+}
+
+/// Symbolic site/index expression (kept symbolic in HIR).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SiteExpr {
+    Var(SmolStr),
+    Indexed {
+        prefix: SmolStr,
+        var: SmolStr,
+        delta: i32,
+    },
+    Raw(SmolStr),
+}
+
+impl SiteExpr {
+    pub fn display_str(&self) -> String {
+        match self {
+            Self::Var(v) => v.to_string(),
+            Self::Indexed { prefix, var, delta } => {
+                if *delta == 0 {
+                    format!("{prefix}_{var}")
+                } else if *delta > 0 {
+                    format!("{prefix}_{{{var}+{delta}}}")
+                } else {
+                    format!("{prefix}_{{{var}{delta}}}")
+                }
+            }
+            Self::Raw(s) => s.to_string(),
+        }
+    }
+}
+
+/// Symbolic summation / product domain expression.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DomainExpr {
+    Vertices(SmolStr),
+    Edges(SmolStr),
+    Plaquettes(SmolStr),
+    Cells(SmolStr),
+    IncidentEdges { vertex: SmolStr },
+    BoundaryEdges { plaquette: SmolStr },
+    Named(SmolStr),
+}
+
+/// Component index for a generator (e.g. Pauli `X`, `Y`, `Z`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CompIdx {
+    Pauli(PauliAxis),
+    Named(SmolStr),
+}
+
+impl std::fmt::Display for CompIdx {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Pauli(ax) => write!(f, "{ax}"),
+            Self::Named(s) => write!(f, "{s}"),
+        }
+    }
+}
+
+/// Scalar expression used in [`Expr::Scale`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ScalarExpr {
+    Int(i64),
+    Var(SmolStr),
+    Neg(Box<ScalarExpr>),
+    ImagUnit,
+    Expr(ExprId),
+}
+
+/// Physical expression AST in HIR.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Expr {
+    Sum {
+        binder: SmolStr,
+        domain: DomainExpr,
+        body: ExprId,
+    },
+    Prod {
+        binder: SmolStr,
+        domain: DomainExpr,
+        body: ExprId,
+    },
+    Mul(ExprId, ExprId),
+    Add(ExprId, ExprId),
+    Sub(ExprId, ExprId),
+    Div(ExprId, ExprId),
+    Neg(ExprId),
+    Scale(ScalarExpr, ExprId),
+    Comm {
+        lhs: ExprId,
+        rhs: ExprId,
+        anti: bool,
+    },
+    Adjoint(ExprId),
+    Act {
+        sym: SmolStr,
+        on: ExprId,
+    },
+    Gen {
+        generator: SmolStr,
+        comp: CompIdx,
+        site: SiteExpr,
+    },
+    Ref {
+        item: Option<ItemId>,
+        name: SmolStr,
+        indices: SmallVec<[SiteExpr; 2]>,
+    },
+    Call {
+        callee: SmolStr,
+        args: SmallVec<[ExprId; 2]>,
+    },
+    Pow {
+        base: ExprId,
+        exp: i32,
+    },
+    Braket {
+        bra: Option<SmolStr>,
+        op: Option<ExprId>,
+        ket: Option<SmolStr>,
+    },
+    Number(i64),
+    ScalarRef(SmolStr),
+    Phrase(String),
+}
+
+fn format_item(item: &Item, hir: &HirModule) -> String {
+    match item {
+        Item::Units(u) => format!("units {}", u.raw),
+        Item::Given(g) => format!(
+            "given {} : {:?} ({:?})",
+            g.names
+                .iter()
+                .map(SmolStr::as_str)
+                .collect::<Vec<_>>()
+                .join(", "),
+            g.kind,
+            g.identity
+        ),
+        Item::Define(d) => {
+            let idx = d
+                .index_param
+                .as_ref()
+                .map(|i| format!("_{i}"))
+                .unwrap_or_default();
+            let fnp = if d.is_function {
+                format!(
+                    "({})",
+                    d.fn_params
+                        .iter()
+                        .map(SmolStr::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            } else {
+                String::new()
+            };
+            format!("define {}{idx}{fnp} ≔ {}", d.name, format_expr(d.body, hir))
+        }
+        Item::Claim(c) => format!("claim {:?}", c.clauses),
+        Item::Check(c) => format!("check {}", c.raw),
+        Item::Require(r) => format!("require {}", r.raw),
+        Item::Expand(e) => format!(
+            "expand {} ≔ {} of {} around {} to {}",
+            e.name,
+            e.method,
+            format_expr(e.target, hir),
+            format_expr(e.around, hir),
+            e.primary_trunc
+        ),
+        Item::Solve(s) => format!("solve {}", s.raw),
+        Item::Estimate(e) => format!(
+            "estimate ({}) from {} by {} in {}",
+            e.targets
+                .iter()
+                .map(SmolStr::as_str)
+                .collect::<Vec<_>>()
+                .join(", "),
+            e.source,
+            e.method,
+            e.var
+        ),
+        Item::Compare(c) => format!("compare {} with {}", c.target, c.reference),
+        Item::Theorem(t) => format!("theorem {}", t.raw),
+    }
+}
+
+pub fn format_expr(id: ExprId, hir: &HirModule) -> String {
+    match &hir.exprs[id] {
+        Expr::Sum {
+            binder,
+            domain,
+            body,
+        } => format!("Σ_{{{binder} ∈ {domain:?}}} ({})", format_expr(*body, hir)),
+        Expr::Prod {
+            binder,
+            domain,
+            body,
+        } => format!("∏_{{{binder} ∈ {domain:?}}} ({})", format_expr(*body, hir)),
+        Expr::Mul(a, b) => format!("({} * {})", format_expr(*a, hir), format_expr(*b, hir)),
+        Expr::Add(a, b) => format!("({} + {})", format_expr(*a, hir), format_expr(*b, hir)),
+        Expr::Sub(a, b) => format!("({} − {})", format_expr(*a, hir), format_expr(*b, hir)),
+        Expr::Div(a, b) => format!("({} / {})", format_expr(*a, hir), format_expr(*b, hir)),
+        Expr::Neg(a) => format!("(−{})", format_expr(*a, hir)),
+        Expr::Scale(s, e) => format!("({s:?} · {})", format_expr(*e, hir)),
+        Expr::Comm { lhs, rhs, anti } => {
+            let close = if *anti { "]₊" } else { "]" };
+            format!(
+                "[{}, {}{close}",
+                format_expr(*lhs, hir),
+                format_expr(*rhs, hir)
+            )
+        }
+        Expr::Adjoint(a) => format!("({})†", format_expr(*a, hir)),
+        Expr::Act { sym, on } => format!("({sym} ▷ {})", format_expr(*on, hir)),
+        Expr::Gen {
+            generator,
+            comp,
+            site,
+        } => format!("{generator}^{comp}_{{{}}}", site.display_str()),
+        Expr::Ref { name, indices, .. } => {
+            if indices.is_empty() {
+                name.to_string()
+            } else {
+                let idx = indices
+                    .iter()
+                    .map(SiteExpr::display_str)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("{name}_{{{idx}}}")
+            }
+        }
+        Expr::Call { callee, args } => {
+            let a: Vec<String> = args.iter().map(|&x| format_expr(x, hir)).collect();
+            format!("{callee}({})", a.join(", "))
+        }
+        Expr::Pow { base, exp } => format!("{}^{exp}", format_expr(*base, hir)),
+        Expr::Braket { bra, op, ket } => {
+            let b = bra.as_deref().unwrap_or("");
+            let o = op.map(|x| format_expr(x, hir)).unwrap_or_default();
+            let k = ket.as_deref().unwrap_or("");
+            format!("⟨{b}|{o}|{k}⟩")
+        }
+        Expr::Number(n) => n.to_string(),
+        Expr::ScalarRef(s) => s.to_string(),
+        Expr::Phrase(p) => format!("<{p}>"),
+    }
+}
