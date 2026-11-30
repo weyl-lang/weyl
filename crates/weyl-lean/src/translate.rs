@@ -1,0 +1,434 @@
+//! Translation of theorem declarations into Lean.
+//!
+//! The translation is **not trusted**. Its safeguard is the two-sided instance
+//! comparison: [`instance_source`] writes the translated statement for a concrete group,
+//! given to Lean by the Weyl kernel's own multiplication table, and asks Lean's kernel to
+//! decide it; the answer must agree with the Weyl kernel's evaluation of the original
+//! claim, case by case. Every translated statement also comes with a correspondence
+//! table for human review.
+
+use weyl_topo::FinGroup;
+
+use crate::eval::Case;
+use crate::ir::{Claim, GroupTerm, Kind, Prop, Sort, SumTerm, Term, Theorem};
+
+/// A Lean theorem statement without its proof.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeanStatement {
+    pub name: String,
+    pub binders: String,
+    pub prop: String,
+}
+
+impl LeanStatement {
+    /// `theorem name binders : prop`.
+    pub fn signature(&self) -> String {
+        format!("theorem {} {} :\n    {}", self.name, self.binders, self.prop)
+    }
+}
+
+/// A translated claim with its correspondence table (Weyl text, Lean text).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Translation {
+    pub statement: LeanStatement,
+    pub table: Vec<(String, String)>,
+}
+
+fn group_term(t: &GroupTerm) -> String {
+    match t {
+        GroupTerm::Var(v) => v.clone(),
+        GroupTerm::One => "1".to_string(),
+        GroupTerm::Mul(a, b) => format!("({} * {})", group_term(a), group_term(b)),
+        GroupTerm::Inv(a) => format!("({})⁻¹", group_term(a)),
+    }
+}
+
+/// How the parameters appear in the Lean text.
+struct Names<'a> {
+    /// The group parameter as the theorem names it.
+    declared_group: &'a str,
+    /// The Lean type standing for it.
+    group: &'a str,
+    field: &'a str,
+    subgroup: &'a dyn Fn(&str) -> String,
+    /// The Lean function standing for a cocycle parameter, with values in the units of
+    /// the field.
+    cocycle: &'a dyn Fn(&str) -> String,
+}
+
+/// `alt_μ` as a function into the field: `μ(g, h)/μ(h, g)`.
+fn alt_function(mu: &str, names: &Names<'_>) -> String {
+    let mu = (names.cocycle)(mu);
+    format!("(fun g h => (({mu} g h / {mu} h g : {0}ˣ) : {0}))", names.field)
+}
+
+/// `1/|H| Σ_{h₁, h₂ ∈ H} alt_μ(h₁, h₂) F[h₁, h₂]`: the subgroup and the cocycle, if the
+/// sum has this form. The library calls it `Ribbon.twisted`.
+fn twisted(sum: &SumTerm) -> Option<(&str, &str)> {
+    let (mu, GroupTerm::Var(x), GroupTerm::Var(y)) = sum.alt.as_ref()? else { return None };
+    match sum.binders.as_slice() {
+        [(a, d1), (b, d2)] if d1 == d2 && sum.inv_card.as_ref() == Some(d1) && a != b => {
+            let straight = sum.g == GroupTerm::Var(a.clone()) && sum.h == GroupTerm::Var(b.clone()) && x == a && y == b;
+            straight.then_some((d1.as_str(), mu.as_str()))
+        }
+        _ => None,
+    }
+}
+
+/// The library element a written-out sum denotes, when it is one of the two the library
+/// knows: `1/|H| Σ_{h₁, h₂ ∈ H} F[h₁, h₂]` is `A_H`, and `1/|G| Σ_{h ∈ G} F[1, h]` is `Ω`.
+/// This is part of the (untrusted) translation: the Weyl kernel evaluates the sum as
+/// written, and the two-sided instance check compares the two.
+pub fn recognize(sum: &SumTerm, group: &str) -> Option<Term> {
+    fn var(t: &GroupTerm) -> Option<&str> {
+        match t {
+            GroupTerm::Var(v) => Some(v.as_str()),
+            _ => None,
+        }
+    }
+    if sum.alt.is_some() {
+        return None;
+    }
+    match sum.binders.as_slice() {
+        [(a, d1), (b, d2)] if d1 == d2 && sum.inv_card.as_ref() == Some(d1) && d1 != group && a != b => {
+            let (g, h) = (var(&sum.g)?, var(&sum.h)?);
+            ((g == a && h == b) || (g == b && h == a)).then(|| Term::Boundary(d1.clone()))
+        }
+        [(a, d)] if d == group && sum.inv_card.as_deref() == Some(group) => {
+            (sum.g == GroupTerm::One && var(&sum.h) == Some(a.as_str())).then_some(Term::Vacuum)
+        }
+        _ => None,
+    }
+}
+
+/// A sum the library has no name for, as a function on labels.
+fn generic_sum(sum: &SumTerm, names: &Names<'_>) -> String {
+    let card = |name: &str| {
+        if name == names.declared_group {
+            format!("(Fintype.card {} : {})⁻¹", names.group, names.field)
+        } else {
+            format!("(Fintype.card {} : {})⁻¹", (names.subgroup)(name), names.field)
+        }
+    };
+    let mut coefficient = sum.inv_card.as_deref().map_or_else(|| format!("(1 : {})", names.field), card);
+    if let Some((mu, a, b)) = &sum.alt {
+        coefficient = format!("{} {} {} * {coefficient}", alt_function(mu, names), group_term(a), group_term(b));
+    }
+    let mut conditions: Vec<String> = sum
+        .binders
+        .iter()
+        .filter(|(_, d)| d != names.declared_group)
+        .map(|(v, d)| format!("{v} ∈ {}", (names.subgroup)(d)))
+        .collect();
+    conditions.push(format!("p = ({}, {})", group_term(&sum.g), group_term(&sum.h)));
+    let mut out = format!("(fun p : {0} × {0} => ", names.group);
+    for (v, _) in &sum.binders {
+        out.push_str(&format!("∑ {v} : {}, ", names.group));
+    }
+    out.push_str(&format!("if {} then {coefficient} else 0)", conditions.join(" ∧ ")));
+    out
+}
+
+fn term(t: &Term, names: &Names<'_>) -> String {
+    let label = t.sort() == Ok(Sort::Label);
+    match t {
+        Term::Sum(sum) => match (twisted(sum), recognize(sum, names.declared_group)) {
+            (Some((subgroup, mu)), _) => format!(
+                "(Ribbon.twisted (k := {}) {} {})",
+                names.field,
+                (names.subgroup)(subgroup),
+                alt_function(mu, names)
+            ),
+            (None, Some(known)) => term(&known, names),
+            (None, None) => generic_sum(sum, names),
+        },
+        Term::Unknown(name) => name.clone(),
+        Term::Label(g, h) => format!("(({}, {}) : {} × {})", group_term(g), group_term(h), names.group, names.group),
+        Term::Boundary(h) => format!("(Ribbon.boundary (k := {}) {})", names.field, (names.subgroup)(h)),
+        Term::Vacuum => format!("(Ribbon.vacuum : Ribbon {} {})", names.group, names.field),
+        Term::S(a) if label => format!("(labelS {})", term(a, names)),
+        Term::T(a) if label => format!("(labelT {})", term(a, names)),
+        Term::S(a) => format!("(Ribbon.S {})", term(a, names)),
+        Term::T(a) => format!("(Ribbon.T {})", term(a, names)),
+        Term::Mul(a, b) => format!("(Ribbon.mul {} {})", term(a, names), term(b, names)),
+    }
+}
+
+fn prop(p: &Prop, names: &Names<'_>) -> String {
+    match p {
+        Prop::GroupEq(a, b) => format!("{} = {}", group_term(a), group_term(b)),
+        Prop::Eq(a, b) => format!("{} = {}", term(a, names), term(b, names)),
+    }
+}
+
+fn uses_algebra(claim: &Claim) -> bool {
+    claim
+        .hypotheses
+        .iter()
+        .chain([&claim.conclusion])
+        .any(|p| matches!(p, Prop::Eq(a, _) if a.sort() == Ok(Sort::Element)))
+}
+
+/// The Lean identifier of a claim.
+pub fn lean_name(theorem: &Theorem, claim: &Claim) -> String {
+    format!("{}_{}", theorem.name, claim.name)
+}
+
+/// The general statement of a claim: for every group, coefficient field and subgroup.
+pub fn translate_claim(theorem: &Theorem, claim: &Claim) -> Result<Translation, String> {
+    theorem.validate()?;
+    let group = theorem.group()?;
+    let algebra = uses_algebra(claim);
+    let mut table = Vec::new();
+    let mut binders = format!("{{{group} : Type*}} [Group {group}]");
+    table.push((format!("{group} : finite group"), format!("{group} : Type*, [Group {group}]")));
+    if algebra {
+        binders.push_str(&format!(" [Fintype {group}] [DecidableEq {group}] {{k : Type*}} [Field k] [CharZero k]"));
+        table.push((
+            format!("Ribbon({group}), coefficients exact"),
+            format!("Ribbon {group} k, [Fintype {group}], k any field of characteristic 0"),
+        ));
+    } else {
+        table.push((
+            format!("{group} finite"),
+            "(not used: the statement holds for every group)".to_string(),
+        ));
+    }
+    let props = || claim.hypotheses.iter().chain([&claim.conclusion]);
+    for p in &theorem.params {
+        match &p.kind {
+            Kind::SubgroupOf(of) | Kind::AbelianSubgroupOf(of) => {
+                // A subgroup is used by a term or by a cocycle that is used.
+                let through_cocycle =
+                    theorem.cocycles().any(|(mu, on)| on == p.name && props().any(|q| mentions_cocycle(q, mu)));
+                if !props().any(|q| mentions(q, &p.name)) && !through_cocycle {
+                    continue;
+                }
+                binders.push_str(&format!(" ({0} : Subgroup {of}) [DecidablePred (· ∈ {0})] [Fintype {0}]", p.name));
+                table.push((format!("{} : subgroup of {of}", p.name), format!("{} : Subgroup {of}", p.name)));
+                if matches!(p.kind, Kind::AbelianSubgroupOf(_)) {
+                    let lean = format!("∀ a ∈ {0}, ∀ b ∈ {0}, a * b = b * a", p.name);
+                    binders.push_str(&format!(" (comm{} : {lean})", p.name));
+                    table.push((format!("{} abelian", p.name), lean));
+                }
+            }
+            Kind::Cocycle(on) => {
+                if !props().any(|q| mentions_cocycle(q, &p.name)) {
+                    continue;
+                }
+                let mu = &p.name;
+                let lean = format!(
+                    "∀ a ∈ {on}, ∀ b ∈ {on}, ∀ c ∈ {on}, {mu} a b * {mu} (a * b) c = {mu} b c * {mu} a (b * c)"
+                );
+                binders.push_str(&format!(" ({mu} : {group} → {group} → kˣ) (cocycle{mu} : {lean})"));
+                table.push((
+                    format!("{mu} : 2-cocycle on {on} valued in U(1)"),
+                    format!("{mu} : {group} → {group} → kˣ with {lean}"),
+                ));
+            }
+            Kind::FiniteGroup => {}
+        }
+    }
+    if !claim.elements.is_empty() {
+        binders.push_str(&format!(" ({} : {group})", claim.elements.join(" ")));
+        table.push((
+            format!("for all {} ∈ {group}", claim.elements.join(", ")),
+            format!("({} : {group})", claim.elements.join(" ")),
+        ));
+    }
+    let subgroup = |name: &str| name.to_string();
+    let names = Names {
+        declared_group: group,
+        group,
+        field: "k",
+        subgroup: &subgroup,
+        cocycle: &subgroup,
+    };
+    for (i, h) in claim.hypotheses.iter().enumerate() {
+        let lean = prop(h, &names);
+        binders.push_str(&format!(" (hyp{i} : {lean})"));
+        table.push((format!("with {h}"), format!("hyp{i} : {lean}")));
+    }
+    let conclusion = prop(&claim.conclusion, &names);
+    table.push((claim.conclusion.to_string(), conclusion.clone()));
+    Ok(Translation {
+        statement: LeanStatement {
+            name: lean_name(theorem, claim),
+            binders,
+            prop: conclusion,
+        },
+        table,
+    })
+}
+
+fn mentions_cocycle(p: &Prop, mu: &str) -> bool {
+    fn in_term(t: &Term, mu: &str) -> bool {
+        match t {
+            Term::Sum(sum) => sum.alt.as_ref().is_some_and(|(name, _, _)| name == mu),
+            Term::S(a) | Term::T(a) => in_term(a, mu),
+            Term::Mul(a, b) => in_term(a, mu) || in_term(b, mu),
+            Term::Label(..) | Term::Vacuum | Term::Boundary(_) | Term::Unknown(_) => false,
+        }
+    }
+    match p {
+        Prop::Eq(a, b) => in_term(a, mu) || in_term(b, mu),
+        Prop::GroupEq(..) => false,
+    }
+}
+
+fn mentions(p: &Prop, subgroup: &str) -> bool {
+    fn in_term(t: &Term, name: &str) -> bool {
+        match t {
+            Term::Boundary(h) => h == name,
+            Term::Sum(sum) => {
+                sum.inv_card.as_deref() == Some(name) || sum.binders.iter().any(|(_, d)| d == name)
+            }
+            Term::Unknown(_) => false,
+            Term::S(a) | Term::T(a) => in_term(a, name),
+            Term::Mul(a, b) => in_term(a, name) || in_term(b, name),
+            Term::Label(..) | Term::Vacuum => false,
+        }
+    }
+    match p {
+        Prop::Eq(a, b) => in_term(a, subgroup) || in_term(b, subgroup),
+        Prop::GroupEq(..) => false,
+    }
+}
+
+/// The Lean definition of a finite group by its multiplication table: a type `Elem`
+/// whose element `⟨i⟩` is element `i` of the Weyl kernel's group.
+pub fn group_source(group: &FinGroup) -> String {
+    let n = group.order;
+    let row = |a: u32| {
+        let cells: Vec<String> = (0..n).map(|b| group.multiply(a, b).to_string()).collect();
+        format!("![{}]", cells.join(", "))
+    };
+    let rows: Vec<String> = (0..n).map(row).collect();
+    let inverses: Vec<String> = (0..n).map(|a| group.inverse(a).to_string()).collect();
+    format!(
+        "/-- {name}, by the multiplication table of the Weyl kernel. -/\n\
+         def mulTable : Fin {n} → Fin {n} → Fin {n} :=\n  ![{rows}]\n\n\
+         def invTable : Fin {n} → Fin {n} := ![{inverses}]\n\n\
+         structure Elem where\n  val : Fin {n}\nderiving DecidableEq, Fintype\n\n\
+         instance : Group Elem where\n  mul a b := ⟨mulTable a.val b.val⟩\n  one := ⟨0⟩\n  \
+         inv a := ⟨invTable a.val⟩\n  mul_assoc := by decide +kernel\n  one_mul := by decide +kernel\n  \
+         mul_one := by decide +kernel\n  inv_mul_cancel := by decide +kernel\n",
+        name = group.name,
+        rows = rows.join(",\n    "),
+        inverses = inverses.join(", "),
+    )
+}
+
+/// Whether Lean can decide a case over `ℚ`: every cocycle of it has values ±1.
+pub fn instance_decidable(case: &Case) -> bool {
+    case.cocycles.iter().all(|(_, c)| c.den <= 2)
+}
+
+/// A Lean file that decides the translated claim on `group`, one theorem per case, each
+/// asserting what the Weyl kernel found: the statement where the case holds, its negation
+/// where it fails. Returns the source and the names of the theorems in it.
+pub fn instance_source(
+    theorem: &Theorem,
+    claim: &Claim,
+    group: &FinGroup,
+    cases: &[Case],
+) -> Result<(String, Vec<String>), String> {
+    theorem.validate()?;
+    let mut out = String::from("import WeylLib\nopen WeylLib\n\nnamespace WeylInstance\n\n");
+    out.push_str(&group_source(group));
+    // Every distinct subgroup that occurs, defined once by its membership table. A table
+    // of Booleans keeps membership a one-step computation for Lean.
+    let mut defined: Vec<Vec<u32>> = Vec::new();
+    for case in cases {
+        for (_, elements) in &case.subgroups {
+            if defined.contains(elements) {
+                continue;
+            }
+            let i = defined.len();
+            let n = group.order;
+            let table: Vec<&str> = (0..n)
+                .map(|g| if elements.binary_search(&g).is_ok() { "true" } else { "false" })
+                .collect();
+            out.push_str(&format!(
+                "\n/-- The subgroup with elements {elements:?}. -/\n\
+                 def inSub{i} : Fin {n} → Bool := ![{table}]\n\n\
+                 def sub{i} : Subgroup Elem where\n  carrier := {{x | inSub{i} x.val = true}}\n  \
+                 mul_mem' := by decide +kernel\n  one_mem' := by decide +kernel\n  inv_mem' := by decide +kernel\n\n\
+                 instance : DecidablePred (· ∈ sub{i}) :=\n  fun x => inferInstanceAs (Decidable (inSub{i} x.val = true))\n",
+                table = table.join(", "),
+            ));
+            defined.push(elements.clone());
+        }
+    }
+    // Every cocycle that occurs, as a table of signs on the group: `ℚ` holds its values
+    // when they are ±1. A cocycle is trivial outside its subgroup.
+    let mut tables: Vec<Vec<bool>> = Vec::new();
+    let sign_table = |case: &Case, name: &str| -> Option<Vec<bool>> {
+        let (_, cocycle) = case.cocycles.iter().find(|(n, _)| n == name)?;
+        let (_, on) = theorem.cocycles().find(|(n, _)| *n == name)?;
+        let elements = &case.subgroups.iter().find(|(n, _)| n == on)?.1;
+        let n = group.order as usize;
+        let mut table = vec![false; n * n];
+        for (i, a) in elements.iter().enumerate() {
+            for (j, b) in elements.iter().enumerate() {
+                table[*a as usize * n + *b as usize] = cocycle.value(i as u32, j as u32) * 2 == cocycle.den;
+            }
+        }
+        Some(table)
+    };
+    for case in cases.iter().filter(|c| instance_decidable(c)) {
+        for (name, _) in &case.cocycles {
+            let table = sign_table(case, name).ok_or("a cocycle without its subgroup")?;
+            if tables.contains(&table) {
+                continue;
+            }
+            let (i, n) = (tables.len(), group.order as usize);
+            let rows: Vec<String> = table
+                .chunks(n)
+                .map(|row| format!("![{}]", row.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(", ")))
+                .collect();
+            out.push_str(&format!(
+                "\n/-- A cocycle with values ±1: `true` where it is −1. -/\n\
+                 def muSign{i} : Fin {n} → Fin {n} → Bool :=\n  ![{}]\n\n\
+                 def mu{i} : Elem → Elem → ℚˣ := fun x y => if muSign{i} x.val y.val then -1 else 1\n",
+                rows.join(",\n    "),
+            ));
+            tables.push(table);
+        }
+    }
+    let mut names = Vec::new();
+    for (i, case) in cases.iter().enumerate() {
+        if !instance_decidable(case) {
+            continue;
+        }
+        let subgroup = |name: &str| {
+            let elements = &case.subgroups.iter().find(|(n, _)| n == name).expect("validated: bound").1;
+            format!("sub{}", defined.iter().position(|d| d == elements).expect("defined above"))
+        };
+        let cocycle = |name: &str| {
+            let table = sign_table(case, name).expect("checked above");
+            format!("mu{}", tables.iter().position(|t| *t == table).expect("defined above"))
+        };
+        let lean = Names {
+            declared_group: theorem.group()?,
+            group: "Elem",
+            field: "ℚ",
+            subgroup: &subgroup,
+            cocycle: &cocycle,
+        };
+        let mut statement = String::new();
+        if !claim.elements.is_empty() {
+            statement.push_str(&format!("∀ {} : Elem, ", claim.elements.join(" ")));
+        }
+        for h in &claim.hypotheses {
+            statement.push_str(&format!("{} → ", prop(h, &lean)));
+        }
+        statement.push_str(&prop(&claim.conclusion, &lean));
+        let name = format!("case{i}");
+        let asserted = if case.holds { statement } else { format!("¬ ({statement})") };
+        out.push_str(&format!("\ntheorem {name} :\n    {asserted} := by\n  decide +kernel\n"));
+        names.push(format!("WeylInstance.{name}"));
+    }
+    out.push_str("\nend WeylInstance\n");
+    Ok((out, names))
+}
