@@ -1,0 +1,2716 @@
+//! Vacuum-energy cluster evaluation of a pCUT effective Hamiltonian on a finite periodic
+//! strip.
+//!
+//! The SIR templates are placed on a ring of `L_c` unit cells and `W_c + 1` rows, chosen
+//! large enough that no sequence of at most `k_max` perturbation operators can wrap
+//! around the ring or reach the opposite end. On this strip the pCUT vacuum energy
+//!
+//! $$E_0 = E_{\mathrm{ref}} + \sum_{k\ge 1} x^k \sum_{|m|=k,\,M(m)=0}
+//!       C(m)\,\varepsilon_0^{1-k}\,\langle 0|T_{m_1}\cdots T_{m_k}|0\rangle$$
+//!
+//! is exactly `L_c` times the per-cell vacuum energy order by order (linked-cluster
+//! theorem). Operators act on stabilizer basis states $|s,\ell\rangle$ through the
+//! canonical tableau of $H_0$ ([`DeltaQRule`]); $T_n$ keeps exactly the transitions whose
+//! dynamic $\Delta Q$ equals $n$, so no static assumption about the selection rule enters.
+//!
+//! Evaluation runs over a trie of the reversed sequences of the order-`k` coefficient
+//! table, so the operator action on a shared suffix (the operators applied first) is
+//! computed once. The first operator is pinned to cell `0` (translation invariance divides
+//! the ring sum by `L_c`), and states that cannot return to the vacuum within the remaining
+//! steps are pruned with exact breadth-first distances. The order-`k` output is recovered
+//! from its residues modulo the primes fixed a priori by [`PriorBound`].
+
+mod kir_eval;
+pub use kir_eval::{KirVacuum, vacuum_energy_by_kir};
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Instant;
+
+use num_bigint::BigInt;
+use num_traits::{One, ToPrimitive};
+use rustc_hash::FxHashMap;
+use serde::{Deserialize, Serialize};
+use smallvec::{SmallVec, smallvec};
+use smol_str::SmolStr;
+use weyl_canonical::{PauliWord, Phase};
+use weyl_hir::lattice::{BULK, Lattice, Topology};
+use weyl_hir::{ParamPoly, SirModel, TermTemplate};
+use weyl_num::{
+    BoundInputs, NumError, PrimePlan, PriorBound, Rational, mod_inv_u64,
+    reconstruct_with_denominator,
+};
+use weyl_topo::{DeltaQRule, HamiltonianTerm};
+
+use crate::PcutExpansion;
+
+/// Why a model could not be evaluated on a finite strip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClusterError {
+    /// The lattice or a template lies outside what strip instantiation supports.
+    Unsupported(String),
+    /// A template coefficient is not of the form the expansion requires.
+    Coefficient {
+        template: SmolStr,
+        reason: String,
+    },
+    /// The unperturbed Hamiltonian is not a commuting, frustration-free stabilizer sum.
+    Stabilizer(String),
+    /// The model's dynamics depend on a symbolic integer parameter.
+    ParameterDependence(String),
+    /// A transition changes `Q` by an amount the coefficient tables do not cover.
+    SelectionRule {
+        delta_q: i64,
+        allowed: Vec<i32>,
+    },
+    /// The perturbation mixes degenerate vacua of the finite strip.
+    Degenerate(String),
+    /// Exact arithmetic overflowed a bound fixed before the expansion.
+    Overflow(String),
+    /// The search needs more memory than the evaluation was given.
+    Memory {
+        needed_bytes: u64,
+        limit_bytes: u64,
+    },
+    /// The term-stream kernel failed (malformed stream or spill I/O).
+    Stream(String),
+    Num(NumError),
+}
+
+impl fmt::Display for ClusterError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unsupported(s) => write!(f, "strip instantiation unsupported: {s}"),
+            Self::Memory {
+                needed_bytes,
+                limit_bytes,
+            } => write!(
+                f,
+                "the state search needs about {} MiB, more than the {} MiB it was given",
+                needed_bytes >> 20,
+                limit_bytes >> 20
+            ),
+            Self::Stream(s) => write!(f, "term stream: {s}"),
+            Self::Coefficient { template, reason } => {
+                write!(f, "coefficient of template `{template}`: {reason}")
+            }
+            Self::Stabilizer(s) => write!(f, "unperturbed Hamiltonian: {s}"),
+            Self::ParameterDependence(s) => write!(f, "parameter dependence: {s}"),
+            Self::SelectionRule { delta_q, allowed } => write!(
+                f,
+                "a perturbation step changes Q by {delta_q}, outside the coefficient tables' rule {allowed:?}"
+            ),
+            Self::Degenerate(s) => write!(f, "degenerate vacuum: {s}"),
+            Self::Overflow(s) => write!(f, "exact arithmetic bound exceeded: {s}"),
+            Self::Num(e) => write!(f, "reconstruction: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ClusterError {}
+
+impl From<NumError> for ClusterError {
+    fn from(e: NumError) -> Self {
+        Self::Num(e)
+    }
+}
+
+/// How each symbolic parameter of the model enters the expansion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParamRoles {
+    /// The expansion variables (`x`, or `x, κ₁, κ₂`); every perturbation term must be
+    /// linear in exactly one of them.
+    pub vars: Vec<SmolStr>,
+    /// Small parameters set to zero for this expansion (`κ₁ = κ₂ = 0`).
+    pub zeroed: Vec<SmolStr>,
+    /// Positive-integer parameters (`J`).
+    pub integers: Vec<SmolStr>,
+    /// The values the integer parameters are fixed at. `None`: the series must not depend
+    /// on them, which is proven before anything is expanded.
+    #[serde(default)]
+    pub fixed: Option<BTreeMap<SmolStr, i64>>,
+}
+
+impl ParamRoles {
+    /// A single expansion variable with every integer parameter left symbolic.
+    pub fn single(var: &str, zeroed: &[&str], integers: &[&str]) -> Self {
+        Self {
+            vars: vec![SmolStr::new(var)],
+            zeroed: zeroed.iter().map(SmolStr::new).collect(),
+            integers: integers.iter().map(SmolStr::new).collect(),
+            fixed: None,
+        }
+    }
+
+    fn describe_vars(&self) -> String {
+        self.vars
+            .iter()
+            .map(SmolStr::as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// One perturbation operator `coeff · phase · word` anchored at unit cell `cell`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StripOp {
+    pub template: SmolStr,
+    /// Index into [`ParamRoles::vars`] of the variable this operator is linear in.
+    pub var: usize,
+    pub cell: i32,
+    pub coeff: Rational,
+    pub phase: Phase,
+    pub word: PauliWord,
+}
+
+/// The model on a ring of `lc` cells with rows `0..=wc` at one parameter assignment.
+#[derive(Debug, Clone)]
+pub struct StripModel {
+    pub lc: i32,
+    pub wc: i32,
+    pub n_qubits: usize,
+    pub h0: Vec<HamiltonianTerm>,
+    /// Template of each `h0` term, for diagnostics.
+    pub h0_templates: Vec<SmolStr>,
+    /// Unit cell and row at which each `h0` term is anchored.
+    pub h0_cells: Vec<(i32, i32)>,
+    pub v: Vec<StripOp>,
+}
+
+/// Strip dimensions sufficient for an expansion through `max_order`.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StripSize {
+    pub lc: i32,
+    pub wc: i32,
+}
+
+fn x_extent(t: &TermTemplate) -> (i32, i32) {
+    let xs = t.local.factors.iter().map(|f| f.offset.0[0]);
+    (xs.clone().min().unwrap_or(0), xs.max().unwrap_or(0))
+}
+
+fn y_extent(t: &TermTemplate) -> (i32, i32) {
+    let ys = t.local.factors.iter().map(|f| f.offset.0[1]);
+    (ys.clone().min().unwrap_or(0), ys.max().unwrap_or(0))
+}
+
+/// Distance of a region class from the bottom (`Ok(Some(d))`), the top (`Err(d)`), or bulk.
+fn region_distance(class: u32) -> Option<Result<i32, i32>> {
+    if class == BULK.0 {
+        None
+    } else if class % 2 == 1 {
+        Some(Ok(((class - 1) / 2) as i32))
+    } else {
+        Some(Err(((class - 2) / 2) as i32))
+    }
+}
+
+/// Horizontal and vertical reach of the model's templates, in unit cells.
+struct Reach {
+    /// Cells spanned by one perturbation operator.
+    s_v: i32,
+    /// Rows spanned by one perturbation operator, minus one.
+    h_v: i32,
+    /// Cells an `H₀` term reaches to the left and to the right of its anchor.
+    e_lo: i32,
+    e_hi: i32,
+    /// Rows an `H₀` term spans, minus one.
+    e_hy: i32,
+    d_bot: i32,
+    d_top: i32,
+}
+
+impl Reach {
+    fn of(sir: &SirModel, roles: &ParamRoles) -> Self {
+        let mut r = Self {
+            s_v: 1,
+            h_v: 0,
+            e_lo: 0,
+            e_hi: 0,
+            e_hy: 0,
+            d_bot: 0,
+            d_top: 0,
+        };
+        for t in &sir.terms {
+            let (x0, x1) = x_extent(t);
+            let (y0, y1) = y_extent(t);
+            if t.tags.is_unperturbed {
+                r.e_lo = r.e_lo.max(-x0);
+                r.e_hi = r.e_hi.max(x1);
+                r.e_hy = r.e_hy.max(y1 - y0);
+            } else if mentions(&t.coeff, &roles.vars) {
+                r.s_v = r.s_v.max(x1 - x0 + 1);
+                r.h_v = r.h_v.max(y1 - y0);
+                match region_distance(t.orbit.region_class.0) {
+                    Some(Ok(d)) => r.d_bot = r.d_bot.max(d + y1.max(0)),
+                    Some(Err(d)) => r.d_top = r.d_top.max(d - y0.min(0)),
+                    None => {}
+                }
+            }
+        }
+        r
+    }
+
+    /// Cells between the anchors of the outermost `H₀` terms one operator can toggle.
+    fn e_hx(&self) -> i32 {
+        self.e_lo + self.e_hi
+    }
+
+    /// Cells one perturbation operator can move an excitation.
+    fn hop(&self) -> i32 {
+        self.s_v - 1 + self.e_hx()
+    }
+
+    fn rows(&self, k: i32) -> i32 {
+        (self.d_bot + self.d_top + k * self.h_v + 2 * self.e_hy + 2).max(3)
+    }
+}
+
+impl StripSize {
+    /// Smallest strip on which order-`max_order` vacuum energies equal the infinite-ring ones.
+    ///
+    /// A product of `k` perturbation operators that each span `s_V` cells covers at most
+    /// `k · s_V` cells, and an `H₀` term it excites reaches `e_H` cells further: with
+    /// `L_c > k · s_V + e_H` no cluster meets its own periodic image. Vertically, the strip
+    /// keeps the perturbed rows of each end `k · h_V + 2 e_H + 2` rows apart.
+    pub fn for_order(sir: &SirModel, roles: &ParamRoles, max_order: u32) -> Self {
+        let k = max_order.max(1) as i32;
+        let r = Reach::of(sir, roles);
+        Self {
+            lc: (k * r.s_v + r.e_hx() + 1).max(3),
+            wc: r.rows(k),
+        }
+    }
+}
+
+fn mentions(p: &ParamPoly, vars: &[SmolStr]) -> bool {
+    p.terms
+        .iter()
+        .any(|(m, _)| vars.iter().any(|v| m.contains_key(v)))
+}
+
+/// Value of `coeff` at `assign`, split by the exponents of the expansion variables.
+///
+/// Monomials containing a zeroed parameter vanish. Unless the integer parameters are fixed,
+/// they may enter each monomial at most linearly, which makes every evaluated quantity
+/// affine in each of them.
+fn evaluate_poly(
+    template: &SmolStr,
+    coeff: &ParamPoly,
+    roles: &ParamRoles,
+    assign: &BTreeMap<SmolStr, i64>,
+) -> Result<BTreeMap<Vec<u32>, Rational>, ClusterError> {
+    let mut out: BTreeMap<Vec<u32>, Rational> = BTreeMap::new();
+    'mono: for (mono, c) in &coeff.terms {
+        let mut exps = vec![0u32; roles.vars.len()];
+        let mut int_degree = 0u32;
+        let mut value = c.clone();
+        for (v, &e) in mono {
+            if let Some(i) = roles.vars.iter().position(|x| x == v) {
+                exps[i] = e;
+            } else if roles.zeroed.contains(v) {
+                continue 'mono;
+            } else if roles.integers.contains(v) {
+                int_degree += e;
+                let n = assign.get(v).copied().unwrap_or(1);
+                for _ in 0..e {
+                    value = &value * &Rational::from_i64(n);
+                }
+            } else {
+                return Err(ClusterError::Coefficient {
+                    template: template.clone(),
+                    reason: format!(
+                        "parameter `{v}` is neither an expansion variable, a zeroed small parameter, nor a positive integer"
+                    ),
+                });
+            }
+        }
+        if int_degree > 1 && roles.fixed.is_none() {
+            return Err(ClusterError::Coefficient {
+                template: template.clone(),
+                reason: "integer parameters enter a monomial nonlinearly".to_string(),
+            });
+        }
+        let slot = out.entry(exps).or_insert_with(Rational::zero);
+        *slot = slot.clone() + value;
+    }
+    out.retain(|_, c| !c.is_zero());
+    Ok(out)
+}
+
+fn neg_phase(p: Phase) -> Phase {
+    p * Phase::MinusOne
+}
+
+impl StripModel {
+    /// Place every SIR template on the strip at the parameter assignment `assign`.
+    ///
+    /// A region-specific template sits on its own row; a bulk template sits on every row
+    /// where all its sites exist and no same-named region template already sits.
+    pub fn instantiate(
+        sir: &SirModel,
+        lattice: &Lattice,
+        roles: &ParamRoles,
+        assign: &BTreeMap<SmolStr, i64>,
+        size: StripSize,
+    ) -> Result<Self, ClusterError> {
+        if lattice.topology != Topology::Cylinder {
+            return Err(ClusterError::Unsupported(format!(
+                "{:?} lattices (only cylinders are instantiated)",
+                lattice.topology
+            )));
+        }
+        let StripSize { lc, wc } = size;
+        let labels = lattice.edge_sublattices();
+        let mut index: BTreeMap<(i32, i32, SmolStr), u32> = BTreeMap::new();
+        for x in 0..lc {
+            for y in 0..=wc {
+                for l in &labels {
+                    if lattice.site_exists(l, y, wc) {
+                        let id = index.len() as u32;
+                        index.insert((x, y, l.clone()), id);
+                    }
+                }
+            }
+        }
+
+        let row_of = |class: u32| -> Option<i32> {
+            region_distance(class).map(|r| match r {
+                Ok(d) => d,
+                Err(d) => wc - d,
+            })
+        };
+        let mut specific_rows: BTreeMap<SmolStr, Vec<i32>> = BTreeMap::new();
+        for t in &sir.terms {
+            if let Some(row) = row_of(t.orbit.region_class.0) {
+                specific_rows.entry(t.name.clone()).or_default().push(row);
+            }
+        }
+
+        let mut h0 = Vec::new();
+        let mut h0_templates = Vec::new();
+        let mut h0_cells = Vec::new();
+        let mut v = Vec::new();
+        for t in &sir.terms {
+            let fits = |y: i32| {
+                t.local
+                    .factors
+                    .iter()
+                    .all(|f| lattice.site_exists(&f.sublattice, y + f.offset.0[1], wc))
+            };
+            let rows: Vec<i32> = match row_of(t.orbit.region_class.0) {
+                Some(row) => {
+                    if !fits(row) {
+                        return Err(ClusterError::Unsupported(format!(
+                            "template `{}` does not fit its row {row}",
+                            t.name
+                        )));
+                    }
+                    vec![row]
+                }
+                None => (0..=wc)
+                    .filter(|&y| {
+                        fits(y)
+                            && !specific_rows
+                                .get(&t.name)
+                                .is_some_and(|rows| rows.contains(&y))
+                    })
+                    .collect(),
+            };
+            let values = evaluate_poly(&t.name, &t.coeff, roles, assign)?;
+            if t.tags.is_unperturbed {
+                if values.keys().any(|e| e.iter().any(|&x| x > 0)) {
+                    return Err(ClusterError::Coefficient {
+                        template: t.name.clone(),
+                        reason: format!("unperturbed term depends on `{}`", roles.describe_vars()),
+                    });
+                }
+            } else if !mentions(&t.coeff, &roles.vars) {
+                // Perturbations in zeroed parameters only: absent from this expansion.
+                if values.is_empty() {
+                    continue;
+                }
+                return Err(ClusterError::Coefficient {
+                    template: t.name.clone(),
+                    reason: "a perturbation term carries no small parameter".to_string(),
+                });
+            } else if values.len() > 1 || values.keys().any(|e| e.iter().sum::<u32>() != 1) {
+                return Err(ClusterError::Coefficient {
+                    template: t.name.clone(),
+                    reason: format!(
+                        "the perturbation must be linear in one of `{}`",
+                        roles.describe_vars()
+                    ),
+                });
+            }
+            let Some((exps, value)) = values.iter().next().map(|(e, v)| (e.clone(), v.clone()))
+            else {
+                continue;
+            };
+            let var = exps.iter().position(|&x| x == 1).unwrap_or(0);
+            for &y in &rows {
+                for x in 0..lc {
+                    let mut factors = Vec::with_capacity(t.local.factors.len());
+                    for f in &t.local.factors {
+                        let key = (
+                            (x + f.offset.0[0]).rem_euclid(lc),
+                            y + f.offset.0[1],
+                            f.sublattice.clone(),
+                        );
+                        let Some(&q) = index.get(&key) else {
+                            return Err(ClusterError::Unsupported(format!(
+                                "template `{}` reaches a missing site {key:?}",
+                                t.name
+                            )));
+                        };
+                        factors.push((q, f.axis));
+                    }
+                    let (phase, word) = PauliWord::from_factors(factors);
+                    if word.weight() != t.local.factors.len() {
+                        return Err(ClusterError::Unsupported(format!(
+                            "template `{}` overlaps its periodic image on a ring of {lc} cells",
+                            t.name
+                        )));
+                    }
+                    if t.tags.is_unperturbed {
+                        // H₀ = −Σ w G with w > 0: a coefficient c gives w = |c| and G = ∓P.
+                        if !value.is_integer() {
+                            return Err(ClusterError::Coefficient {
+                                template: t.name.clone(),
+                                reason: format!(
+                                    "unperturbed coefficient {value} is not an integer"
+                                ),
+                            });
+                        }
+                        let c = value.numer().to_i64().ok_or_else(|| {
+                            ClusterError::Overflow(format!("coefficient of `{}`", t.name))
+                        })?;
+                        let (phase, weight) = if c < 0 {
+                            (phase, c.unsigned_abs())
+                        } else {
+                            (neg_phase(phase), c.unsigned_abs())
+                        };
+                        h0.push(HamiltonianTerm {
+                            phase,
+                            word,
+                            weight,
+                        });
+                        h0_templates.push(t.name.clone());
+                        h0_cells.push((x, y));
+                    } else {
+                        v.push(StripOp {
+                            template: t.name.clone(),
+                            var,
+                            cell: x,
+                            coeff: value.clone(),
+                            phase,
+                            word,
+                        });
+                    }
+                }
+            }
+        }
+        if v.is_empty() {
+            return Err(ClusterError::Unsupported(format!(
+                "no perturbation term is linear in `{}`",
+                roles.describe_vars()
+            )));
+        }
+        Ok(Self {
+            lc,
+            wc,
+            n_qubits: index.len(),
+            h0,
+            h0_templates,
+            h0_cells,
+            v,
+        })
+    }
+}
+
+// =============================================================================
+// Bit-packed stabilizer dynamics
+// =============================================================================
+
+/// A basis state: `[syndrome | logical]` bits, then one tag word no operator flips.
+type Key = SmallVec<[u64; 3]>;
+
+/// Tag-word bit set once an operator anchored in cell `0` has acted (see
+/// [`Dynamics::compact`]).
+const USED_CELL_ZERO: u64 = 1 << 63;
+/// Tag-word layout below that bit: the root a state descends from in bits `0..16`, then
+/// one [`EXP_BITS`]-wide counter per expansion variable holding how many operators linear
+/// in that variable have acted (used only when there are several variables).
+const EXP_SHIFT: u32 = 16;
+const EXP_BITS: u32 = 6;
+const MAX_VARS: usize = 6;
+const EXP_MASK: u64 = ((1u64 << (EXP_BITS * MAX_VARS as u32)) - 1) << EXP_SHIFT;
+
+/// The tag-word bits of the monomial with exponents `exps`.
+fn pack_exponents(exps: &[u32]) -> u64 {
+    exps.iter()
+        .enumerate()
+        .fold(0, |acc, (i, &e)| acc | u64::from(e) << (EXP_SHIFT + EXP_BITS * i as u32))
+}
+
+/// Every exponent vector of `n_vars` variables with total degree `k`, in descending
+/// lexicographic order (pure powers of the first variable first).
+fn monomials(n_vars: usize, k: u32) -> Vec<Vec<u32>> {
+    fn go(left: usize, k: u32, prefix: &mut Vec<u32>, out: &mut Vec<Vec<u32>>) {
+        if left == 1 {
+            prefix.push(k);
+            out.push(prefix.clone());
+            prefix.pop();
+            return;
+        }
+        for e in (0..=k).rev() {
+            prefix.push(e);
+            go(left - 1, k - e, prefix, out);
+            prefix.pop();
+        }
+    }
+    let mut out = Vec::new();
+    go(n_vars.max(1), k, &mut Vec::new(), &mut out);
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Gauss {
+    re: i128,
+    im: i128,
+}
+
+impl Gauss {
+    const ZERO: Self = Self { re: 0, im: 0 };
+
+    /// `self · i^q · n`, or `None` on overflow.
+    fn times(self, q: u8, n: i128) -> Option<Self> {
+        let (re, im) = match q & 3 {
+            0 => (self.re, self.im),
+            1 => (self.im.checked_neg()?, self.re),
+            2 => (self.re.checked_neg()?, self.im.checked_neg()?),
+            _ => (self.im, self.re.checked_neg()?),
+        };
+        Some(Self {
+            re: re.checked_mul(n)?,
+            im: im.checked_mul(n)?,
+        })
+    }
+
+    fn add(self, o: Self) -> Option<Self> {
+        Some(Self {
+            re: self.re.checked_add(o.re)?,
+            im: self.im.checked_add(o.im)?,
+        })
+    }
+
+    fn is_zero(self) -> bool {
+        self.re == 0 && self.im == 0
+    }
+}
+
+fn pack(bits: &[bool], words: usize, offset: usize, out: &mut [u64]) {
+    debug_assert!(out.len() >= words);
+    for (i, &b) in bits.iter().enumerate() {
+        if b {
+            let j = offset + i;
+            out[j / 64] |= 1u64 << (j % 64);
+        }
+    }
+}
+
+fn parity_and(a: &[u64], b: &[u64]) -> u32 {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x & y).count_ones())
+        .sum::<u32>()
+        & 1
+}
+
+/// One perturbation operator in the tableau basis, bit-packed over `[syndrome | logical]`.
+#[derive(Debug, Clone)]
+struct PackedOp {
+    cell: i32,
+    /// Tag-word increment recording the variable this operator is linear in; zero when
+    /// there is a single expansion variable.
+    exponent: u64,
+    /// Integer numerator of the coefficient over the common denominator.
+    num: i128,
+    /// Quarter turns of the decomposition phase.
+    phase: u8,
+    /// Destabilizer and logical-X flips.
+    flip: Key,
+    /// Sign mask: stabilizer bits against the syndrome, logical-Z bits against the logicals.
+    sign: Key,
+    /// `H₀` terms whose excitation this operator toggles: `(dep mask, sign flip, cost)`.
+    affected: Vec<usize>,
+    /// Whether acting with this operator sets [`USED_CELL_ZERO`].
+    marks: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PackedTerm {
+    /// Index into [`StripModel::h0`].
+    term_index: usize,
+    dep: Key,
+    sign_flip: bool,
+    cost: i64,
+}
+
+/// The strip's dynamics, ready for the vacuum-amplitude search.
+#[derive(Debug, Clone)]
+struct Dynamics {
+    words: usize,
+    rank: usize,
+    n_logical: usize,
+    ops: Vec<PackedOp>,
+    terms: Vec<PackedTerm>,
+    denominator: i128,
+    epsilon_0: i64,
+    e_ref: i64,
+}
+
+impl Dynamics {
+    fn new(strip: &StripModel, n_vars: usize) -> Result<(Self, DeltaQRule), ClusterError> {
+        if n_vars > MAX_VARS {
+            return Err(ClusterError::Unsupported(format!(
+                "{n_vars} expansion variables (at most {MAX_VARS})"
+            )));
+        }
+        let rule = DeltaQRule::from_weighted_terms(strip.n_qubits, &strip.h0)
+            .map_err(ClusterError::Stabilizer)?;
+        let tab = rule.tableau();
+        let rank = tab.rank();
+        // One spare word after the state bits: no operator touches it, so a search can tag
+        // each state with the root it descends from.
+        let words = (rank + tab.n_logical()).div_ceil(64) + 1;
+        if rule.energy_q(&rule.zero_state()) != 0 {
+            return Err(ClusterError::Stabilizer(
+                "the terms cannot all be satisfied at once (frustrated)".to_string(),
+            ));
+        }
+
+        let mut denominator = BigInt::one();
+        for op in &strip.v {
+            let d = BigInt::from(op.coeff.denom().clone());
+            denominator = num_integer::Integer::lcm(&denominator, &d);
+        }
+        let denominator = denominator
+            .to_i128()
+            .ok_or_else(|| ClusterError::Overflow("perturbation denominators".to_string()))?;
+
+        let terms: Vec<PackedTerm> = rule
+            .terms()
+            .iter()
+            .map(|rel| {
+                let mut dep = smallvec![0u64; words];
+                pack(&rel.dep_mask, words, 0, &mut dep);
+                PackedTerm {
+                    term_index: rel.term_index,
+                    dep,
+                    sign_flip: rel.sign_flip,
+                    cost: rel.cost,
+                }
+            })
+            .collect();
+
+        let fault = crate::fault::armed();
+        // A lost generator is counted among those some perturbation operator flips.
+        let lost_generator = match fault {
+            Some(crate::fault::Fault::MissingGenerator(nth)) => {
+                let mut flipped = vec![false; rank];
+                for op in &strip.v {
+                    let dec = tab.decompose_phased(op.phase, &op.word);
+                    for (slot, bit) in flipped.iter_mut().zip(&dec.destabilizer_bits) {
+                        *slot |= *bit;
+                    }
+                }
+                flipped
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, f)| **f)
+                    .map(|(i, _)| i)
+                    .nth(nth)
+            }
+            _ => None,
+        };
+        let mut ops = Vec::with_capacity(strip.v.len());
+        for op in &strip.v {
+            let mut dec = match fault {
+                Some(crate::fault::Fault::PauliPhaseEntry) => {
+                    weyl_canonical::symplectic::fault::with_wrong_zx_entry(|| {
+                        tab.decompose_phased(op.phase, &op.word)
+                    })
+                }
+                _ => tab.decompose_phased(op.phase, &op.word),
+            };
+            if let Some(bit) = lost_generator.and_then(|g| dec.destabilizer_bits.get_mut(g)) {
+                *bit = false;
+            }
+            let mut flip = smallvec![0u64; words];
+            pack(&dec.destabilizer_bits, words, 0, &mut flip);
+            pack(&dec.logical_x_bits, words, rank, &mut flip);
+            let mut sign = smallvec![0u64; words];
+            pack(&dec.stabilizer_bits, words, 0, &mut sign);
+            pack(&dec.logical_z_bits, words, rank, &mut sign);
+            if dec.logical_x_bits.iter().any(|&b| b) && dec.destabilizer_bits.iter().all(|&b| !b) {
+                return Err(ClusterError::Degenerate(format!(
+                    "`{}` acts within the ground space of the strip",
+                    op.template
+                )));
+            }
+            let affected = terms
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| parity_and(&t.dep, &flip) == 1)
+                .map(|(i, _)| i)
+                .collect();
+            let scale = BigInt::from(denominator) / BigInt::from(op.coeff.denom().clone());
+            let num = (op.coeff.numer() * scale)
+                .to_i128()
+                .ok_or_else(|| ClusterError::Overflow("perturbation numerator".to_string()))?;
+            ops.push(PackedOp {
+                cell: op.cell,
+                exponent: if n_vars > 1 {
+                    1u64 << (EXP_SHIFT + EXP_BITS * op.var as u32)
+                } else {
+                    0
+                },
+                num,
+                phase: dec.phase.quarter_turns(),
+                flip,
+                sign,
+                affected,
+                marks: false,
+            });
+        }
+        Ok((
+            Self {
+                words,
+                rank,
+                n_logical: tab.n_logical(),
+                ops,
+                terms,
+                denominator,
+                epsilon_0: rule.epsilon_0(),
+                e_ref: rule.e_ref(),
+            },
+            rule,
+        ))
+    }
+
+    fn zero_key(&self) -> Key {
+        smallvec![0u64; self.words]
+    }
+
+    /// `s` with its tag word set to `tag`.
+    fn tagged(&self, s: &[u64], tag: u64) -> Key {
+        let mut out = Key::from_slice(s);
+        out[self.words - 1] = tag;
+        out
+    }
+
+    /// The same dynamics restricted to the operators `ops`, in coordinates where `base` is
+    /// the zero state and only the bits those operators can flip are kept.
+    ///
+    /// Bits no selected operator flips are constant along every path from `base`; their
+    /// effect on signs and on which terms are excited is folded into the operators' phases
+    /// and the terms' sign flips. `H₀` terms no selected operator toggles are dropped. With
+    /// `mark_cell_zero`, operators anchored in cell `0` set [`USED_CELL_ZERO`] in the tag
+    /// word of every state they produce.
+    fn compact(&self, base: &[u64], ops: &[usize], mark_cell_zero: bool) -> (Dynamics, Projection) {
+        let state_words = self.words - 1;
+        let mut active_mask = vec![0u64; state_words];
+        for &o in ops {
+            for (m, f) in active_mask.iter_mut().zip(self.ops[o].flip.iter()) {
+                *m |= f;
+            }
+        }
+        let active: Vec<usize> = (0..self.rank + self.n_logical)
+            .filter(|&j| active_mask[j / 64] >> (j % 64) & 1 == 1)
+            .collect();
+        let rank = active.iter().filter(|&&j| j < self.rank).count();
+        let words = active.len().div_ceil(64) + 1;
+        let gather = |mask: &[u64]| -> Key {
+            let mut out: Key = smallvec![0u64; words];
+            for (i, &j) in active.iter().enumerate() {
+                if mask[j / 64] >> (j % 64) & 1 == 1 {
+                    out[i / 64] |= 1u64 << (i % 64);
+                }
+            }
+            out
+        };
+        let mut term_map: Vec<Option<usize>> = vec![None; self.terms.len()];
+        let mut terms = Vec::new();
+        for &o in ops {
+            for &t in &self.ops[o].affected {
+                if term_map[t].is_none() {
+                    term_map[t] = Some(terms.len());
+                    let term = &self.terms[t];
+                    terms.push(PackedTerm {
+                        term_index: term.term_index,
+                        dep: gather(&term.dep),
+                        sign_flip: self.excited(t, base),
+                        cost: term.cost,
+                    });
+                }
+            }
+        }
+        let ops = ops
+            .iter()
+            .map(|&o| {
+                let op = &self.ops[o];
+                let base_sign = parity_and(&op.sign[..state_words], &base[..state_words]) as u8;
+                PackedOp {
+                    cell: op.cell,
+                    exponent: op.exponent,
+                    num: op.num,
+                    phase: (op.phase + 2 * base_sign) & 3,
+                    flip: gather(&op.flip),
+                    sign: gather(&op.sign),
+                    affected: op
+                        .affected
+                        .iter()
+                        .map(|&t| term_map[t].expect("affected term kept"))
+                        .collect(),
+                    marks: mark_cell_zero && op.cell == 0,
+                }
+            })
+            .collect();
+        (
+            Dynamics {
+                words,
+                rank,
+                n_logical: active.len() - rank,
+                ops,
+                terms,
+                denominator: self.denominator,
+                epsilon_0: self.epsilon_0,
+                e_ref: self.e_ref,
+            },
+            Projection {
+                active,
+                active_mask,
+                base: Key::from_slice(&base[..state_words]),
+                words,
+            },
+        )
+    }
+
+    fn excited(&self, t: usize, s: &[u64]) -> bool {
+        let term = &self.terms[t];
+        term.sign_flip ^ (parity_and(&term.dep, s) == 1)
+    }
+
+    /// `ΔQ` of applying operator `o` to `|s⟩`.
+    fn delta_q(&self, o: usize, s: &[u64]) -> i64 {
+        let mut dq = 0i64;
+        for &t in &self.ops[o].affected {
+            let c = self.terms[t].cost;
+            dq += if self.excited(t, s) { -c } else { c };
+        }
+        dq
+    }
+
+    /// Whether operators `a` and `b` act on each other: they anticommute, or they toggle a
+    /// common `H₀` term (so the `ΔQ` of one depends on whether the other has acted).
+    fn interacts(&self, a: usize, b: usize) -> bool {
+        let (x, y) = (&self.ops[a], &self.ops[b]);
+        parity_and(&x.flip, &y.sign) != parity_and(&y.flip, &x.sign)
+            || x.affected.iter().any(|t| y.affected.contains(t))
+    }
+
+    /// Apply operator `o` to `|s⟩`: `(next, quarter turns, ΔQ)`.
+    fn apply(&self, o: usize, s: &[u64]) -> (Key, u8, i64) {
+        let op = &self.ops[o];
+        let dq = self.delta_q(o, s);
+        let signs = parity_and(&op.sign, s) as u8;
+        let mut next: Key = s.iter().zip(op.flip.iter()).map(|(a, b)| a ^ b).collect();
+        if op.marks {
+            next[self.words - 1] |= USED_CELL_ZERO;
+        }
+        next[self.words - 1] += op.exponent;
+        (next, (op.phase + 2 * signs) & 3, dq)
+    }
+
+    fn is_vacuum_syndrome(&self, s: &[u64]) -> bool {
+        (0..self.rank).all(|j| s[j / 64] & (1u64 << (j % 64)) == 0)
+    }
+
+    /// `s` with its logical bits cleared.
+    fn syndrome_part(&self, s: &[u64]) -> Key {
+        let mut out = Key::from_slice(s);
+        for j in self.rank..self.rank + self.n_logical {
+            out[j / 64] &= !(1u64 << (j % 64));
+        }
+        out
+    }
+
+    /// The basis state (logical bits zero) in which exactly the `H₀` term `t` is excited,
+    /// if the stabilizer relations allow a single excitation of it.
+    fn single_excitation(&self, t: usize) -> Option<Key> {
+        // Solve dep · s = e_t over GF(2); rows are the terms, augmented by the target bit.
+        let n = self.rank;
+        let w = self.words;
+        let mut rows: Vec<(Vec<u64>, bool)> = self
+            .terms
+            .iter()
+            .enumerate()
+            .map(|(i, term)| (term.dep.to_vec(), (i == t) ^ term.sign_flip))
+            .collect();
+        let mut pivots: Vec<(usize, usize)> = Vec::new();
+        let mut r = 0;
+        for col in 0..n {
+            let bit = |row: &Vec<u64>| row[col / 64] >> (col % 64) & 1 == 1;
+            let Some(p) = (r..rows.len()).find(|&i| bit(&rows[i].0)) else {
+                continue;
+            };
+            rows.swap(r, p);
+            let (pr, pb) = rows[r].clone();
+            for (i, row) in rows.iter_mut().enumerate() {
+                if i != r && bit(&row.0) {
+                    for k in 0..w {
+                        row.0[k] ^= pr[k];
+                    }
+                    row.1 ^= pb;
+                }
+            }
+            pivots.push((r, col));
+            r += 1;
+        }
+        if rows[r..].iter().any(|(_, b)| *b) {
+            return None;
+        }
+        let mut s = smallvec![0u64; w];
+        for (row, col) in pivots {
+            if rows[row].1 {
+                s[col / 64] |= 1u64 << (col % 64);
+            }
+        }
+        Some(s)
+    }
+}
+
+/// The change of coordinates made by [`Dynamics::compact`].
+struct Projection {
+    /// Full-layout bit of each compact bit.
+    active: Vec<usize>,
+    active_mask: Vec<u64>,
+    base: Key,
+    words: usize,
+}
+
+impl Projection {
+    /// The compact key (tag zero) of a full-layout state, or `None` when the state differs
+    /// from the base in a bit the selected operators never flip, so that no path reaches it.
+    fn project(&self, full: &[u64]) -> Option<Key> {
+        let mut out: Key = smallvec![0u64; self.words];
+        for (w, mask) in self.active_mask.iter().enumerate() {
+            if (full[w] ^ self.base[w]) & !mask != 0 {
+                return None;
+            }
+        }
+        for (i, &j) in self.active.iter().enumerate() {
+            if (full[j / 64] ^ self.base[j / 64]) >> (j % 64) & 1 == 1 {
+                out[i / 64] |= 1u64 << (i % 64);
+            }
+        }
+        Some(out)
+    }
+}
+
+/// Graph distances to a set of seed states under single operators of a cluster, on states
+/// with their logical bits dropped, complete for every state at distance at most `radius`.
+///
+/// Dropping the logical bits can only shorten a distance, so pruning with it never discards
+/// a state that could still reach a seed or one of its logical images.
+struct Ball {
+    dist: FxHashMap<Key, u32>,
+    radius: u32,
+    mask_logical: bool,
+}
+
+impl Ball {
+    fn build(dyn_: &Dynamics, seeds: &[Key], want: u32, cap: usize) -> Self {
+        let mask_logical = dyn_.n_logical > 0;
+        let bare = dyn_.words - 1;
+        // Distances are keyed by the state bits alone: no tag word, no logical bits.
+        let project = |s: &[u64]| -> Key {
+            if mask_logical {
+                Key::from_slice(&dyn_.syndrome_part(s)[..bare])
+            } else {
+                Key::from_slice(&s[..bare])
+            }
+        };
+        let mut dist: FxHashMap<Key, u32> = FxHashMap::default();
+        let mut frontier: Vec<Key> = Vec::new();
+        for s in seeds {
+            if dist.insert(project(s), 0).is_none() {
+                frontier.push(dyn_.tagged(s, 0));
+            }
+        }
+        let mut radius = 0;
+        while radius < want {
+            let mut next = Vec::new();
+            for s in &frontier {
+                for o in 0..dyn_.ops.len() {
+                    let t = dyn_.apply(o, s).0;
+                    let key = project(&t);
+                    if let std::collections::hash_map::Entry::Vacant(slot) = dist.entry(key) {
+                        slot.insert(radius + 1);
+                        next.push(t);
+                    }
+                }
+                if dist.len() > cap {
+                    // Level `radius + 1` is incomplete; keep only what is exact.
+                    dist.retain(|_, d| *d <= radius);
+                    return Self {
+                        dist,
+                        radius,
+                        mask_logical,
+                    };
+                }
+            }
+            radius += 1;
+            frontier = next;
+            if frontier.is_empty() {
+                radius = want;
+            }
+        }
+        Self {
+            dist,
+            radius,
+            mask_logical,
+        }
+    }
+
+    /// Whether `s` provably needs more than `remaining` operators to reach a seed.
+    fn too_far(&self, dyn_: &Dynamics, s: &[u64], remaining: u32) -> bool {
+        let bare = dyn_.words - 1;
+        let found = if self.mask_logical {
+            self.dist.get(&dyn_.syndrome_part(s)[..bare])
+        } else {
+            self.dist.get(&s[..bare])
+        };
+        match found {
+            Some(&d) => d > remaining,
+            None => remaining <= self.radius,
+        }
+    }
+}
+
+// =============================================================================
+// Trie of reversed coefficient sequences
+// =============================================================================
+
+struct TrieNode {
+    children: Vec<(i32, usize)>,
+    /// `D_k · C(m) · ε₀^{1−k} mod p_i` for the sequence ending here.
+    leaf: Option<Vec<u64>>,
+}
+
+fn build_trie(
+    entries: &[(Vec<i32>, Rational)],
+    scale: &Rational,
+    bound: &PriorBound,
+    moduli: &[u64],
+) -> Result<Vec<TrieNode>, ClusterError> {
+    let mut nodes = vec![TrieNode {
+        children: Vec::new(),
+        leaf: None,
+    }];
+    for (m, c) in entries {
+        let mut at = 0;
+        for &n in m.iter().rev() {
+            at = match nodes[at].children.iter().find(|(k, _)| *k == n) {
+                Some(&(_, child)) => child,
+                None => {
+                    nodes.push(TrieNode {
+                        children: Vec::new(),
+                        leaf: None,
+                    });
+                    let child = nodes.len() - 1;
+                    nodes[at].children.push((n, child));
+                    child
+                }
+            };
+        }
+        let s = c * scale;
+        let residues = moduli
+            .iter()
+            .map(|&p| bound.scaled_residue(&s, p))
+            .collect::<Result<Vec<_>, _>>()?;
+        nodes[at].leaf = Some(residues);
+    }
+    Ok(nodes)
+}
+
+fn residue_i128(v: i128, p: u64) -> u64 {
+    v.rem_euclid(p as i128) as u64
+}
+
+fn mul_mod(a: u64, b: u64, p: u64) -> u64 {
+    ((a as u128 * b as u128) % p as u128) as u64
+}
+
+/// Work counters of one evaluation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvalStats {
+    pub trie_nodes: u64,
+    pub transitions: u64,
+    pub states_peak: u64,
+    pub ball_states: u64,
+    pub ball_radius: u32,
+    pub wall_ms_per_order: Vec<u64>,
+    /// Terms pushed through the term-stream kernel ([`Shard::ByClusterLength`]).
+    #[serde(default)]
+    pub stream_terms: u64,
+    /// Bytes of sorted runs the term-stream kernel spilled.
+    #[serde(default)]
+    pub spill_bytes: u64,
+    /// Time spent normalizing term streams.
+    #[serde(default)]
+    pub normalize_ms: u64,
+    /// Chain segments evaluated (one-particle block).
+    #[serde(default)]
+    pub segments: u32,
+}
+
+impl EvalStats {
+    /// Add the work counters of a part of the evaluation (not its per-order timings).
+    pub fn absorb(&mut self, part: &EvalStats) {
+        self.trie_nodes += part.trie_nodes;
+        self.transitions += part.transitions;
+        self.states_peak = self.states_peak.max(part.states_peak);
+        self.ball_states = self.ball_states.max(part.ball_states);
+        self.ball_radius = self.ball_radius.max(part.ball_radius);
+        self.stream_terms += part.stream_terms;
+        self.spill_bytes += part.spill_bytes;
+        self.normalize_ms += part.normalize_ms;
+        self.segments += part.segments;
+    }
+}
+
+/// How the per-order work of the one-particle block is cut up. Every choice gives the
+/// same series; they differ in peak memory and in what can run side by side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Shard {
+    /// One search per order on the shortest segment, counting only the operator sequences
+    /// that use its first cell: the difference of the two segments in one pass.
+    #[default]
+    Linked,
+    /// One shard per cluster length: the segment and the segment a cell
+    /// shorter are evaluated separately, streamed as KIR terms with weights `+1` and `−1`,
+    /// and subtracted by the term-stream kernel in the prime fields.
+    ByClusterLength,
+}
+
+/// Scheduling choices of an evaluation. None of them changes a coefficient.
+#[derive(Debug, Clone, Default)]
+pub struct EvalOpts {
+    /// Stop at the last complete order once this instant has passed.
+    pub deadline: Option<Instant>,
+    /// Reconstruct every order from at least this many primes (never fewer than the
+    /// a-priori bound requires, and never fewer than [`weyl_num::MIN_PRIMES`]).
+    pub min_primes: usize,
+    pub shard: Shard,
+    /// Memory the state search and the term-stream kernel may use; beyond it the search
+    /// fails with [`ClusterError::Memory`] and the kernel spills.
+    pub mem_bytes: Option<u64>,
+    /// Worker threads; default: all cores.
+    pub threads: Option<usize>,
+    /// Where the term-stream kernel spills sorted runs.
+    pub spill: Option<std::path::PathBuf>,
+}
+
+impl EvalOpts {
+    pub fn until(deadline: Option<Instant>) -> Self {
+        Self {
+            deadline,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn workers(&self) -> usize {
+        self.threads
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+            .max(1)
+    }
+}
+
+/// Which block of the effective Hamiltonian is being evaluated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// `⟨0|H_eff|0⟩` per unit cell of a ring: the first operator is pinned to cell 0
+    /// (translation invariance).
+    Vacuum,
+    /// `⟨0|H_eff|0⟩` of an open cluster of operators, every operator free.
+    VacuumCluster,
+    /// `⟨δ|H_eff|0⟩` between one-particle states.
+    OneParticle,
+}
+
+/// Residues of the accumulated matrix elements, and the work done to get them.
+struct Acc {
+    /// `[target · n_primes + prime]`.
+    re: Vec<u64>,
+    im: Vec<u64>,
+    /// Final states outside the target set: residues of their amplitudes (real, then
+    /// imaginary). A nonzero entry means `H_eff` leaves the block being evaluated.
+    stray: FxHashMap<Key, Vec<u64>>,
+    stats: EvalStats,
+}
+
+impl Acc {
+    fn new(len: usize) -> Self {
+        Self {
+            re: vec![0; len],
+            im: vec![0; len],
+            stray: FxHashMap::default(),
+            stats: EvalStats::default(),
+        }
+    }
+
+    fn merge(&mut self, other: Acc, moduli: &[u64]) {
+        let np = moduli.len();
+        for (i, (r, m)) in other.re.iter().zip(&other.im).enumerate() {
+            let p = moduli[i % np];
+            self.re[i] = (self.re[i] + r) % p;
+            self.im[i] = (self.im[i] + m) % p;
+        }
+        for (k, v) in other.stray {
+            match self.stray.get_mut(&k) {
+                Some(mine) => {
+                    for (i, x) in v.iter().enumerate() {
+                        let p = moduli[i % np];
+                        mine[i] = (mine[i] + x) % p;
+                    }
+                }
+                None => {
+                    self.stray.insert(k, v);
+                }
+            }
+        }
+        self.stats.trie_nodes += other.stats.trie_nodes;
+        self.stats.transitions += other.stats.transitions;
+        self.stats.states_peak = self.stats.states_peak.max(other.stats.states_peak);
+    }
+}
+
+/// A subtree of the search handed to a worker thread.
+struct Task {
+    node: usize,
+    depth: u32,
+    states: FxHashMap<Key, Gauss>,
+}
+
+struct Search<'a> {
+    dyn_: &'a Dynamics,
+    ball: &'a Ball,
+    trie: &'a [TrieNode],
+    order: u32,
+    allowed: &'a [i32],
+    moduli: &'a [u64],
+    targets: &'a FxHashMap<Key, usize>,
+    mode: Mode,
+    deadline: Option<Instant>,
+    timed_out: &'a AtomicBool,
+    /// Depth at which subtrees are queued instead of searched.
+    split_depth: u32,
+    workers: usize,
+    /// Bytes all workers together may hold in live state maps.
+    mem_limit: Option<u64>,
+    /// Count only final states that carry [`USED_CELL_ZERO`]; the others are neither
+    /// targets nor strays.
+    flagged: bool,
+    /// One more than the largest target index.
+    slots: usize,
+    /// Index of each monomial of this order by its tag-word bits; a single entry `0 → 0`
+    /// when there is one expansion variable.
+    monos: &'a FxHashMap<u64, usize>,
+}
+
+impl Search<'_> {
+    /// Bytes one state of a level's map takes: key words, amplitude, table overhead.
+    fn state_bytes(&self) -> u64 {
+        self.dyn_.words as u64 * 8 + 32 + 24
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run(
+        &self,
+        acc: &mut Acc,
+        node: usize,
+        depth: u32,
+        states: &FxHashMap<Key, Gauss>,
+        mut queue: Option<&mut Vec<Task>>,
+        live: u64,
+    ) -> Result<(), ClusterError> {
+        if self.timed_out.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        if depth == self.split_depth
+            && let Some(q) = queue.as_deref_mut()
+        {
+            q.push(Task {
+                node,
+                depth,
+                states: states.clone(),
+            });
+            return Ok(());
+        }
+        acc.stats.trie_nodes += 1;
+        if acc.stats.trie_nodes.is_multiple_of(256)
+            && self.deadline.is_some_and(|d| Instant::now() > d)
+        {
+            self.timed_out.store(true, Ordering::Relaxed);
+            return Ok(());
+        }
+        let np = self.moduli.len();
+        if let Some(leaf) = &self.trie[node].leaf {
+            let tag_word = self.dyn_.words - 1;
+            let n_mono = self.monos.len();
+            for (s, amp) in states {
+                // Targets are keyed without the monomial; it selects the output slot.
+                let exps = s[tag_word] & EXP_MASK;
+                let found = if exps == 0 {
+                    self.targets.get(s)
+                } else {
+                    let mut bare = s.clone();
+                    bare[tag_word] &= !EXP_MASK;
+                    self.targets.get(&bare)
+                };
+                match found {
+                    Some(&ti) => {
+                        let mi = *self.monos.get(&exps).expect("monomial of this order");
+                        for (i, &p) in self.moduli.iter().enumerate() {
+                            let j = (ti * n_mono + mi) * np + i;
+                            acc.re[j] =
+                                (acc.re[j] + mul_mod(leaf[i], residue_i128(amp.re, p), p)) % p;
+                            acc.im[j] =
+                                (acc.im[j] + mul_mod(leaf[i], residue_i128(amp.im, p), p)) % p;
+                        }
+                    }
+                    None if self.flagged && s[tag_word] & USED_CELL_ZERO == 0 => {}
+                    None => {
+                        let slot = acc
+                            .stray
+                            .entry(s.clone())
+                            .or_insert_with(|| vec![0; 2 * np]);
+                        for (i, &p) in self.moduli.iter().enumerate() {
+                            slot[i] =
+                                (slot[i] + mul_mod(leaf[i], residue_i128(amp.re, p), p)) % p;
+                            slot[np + i] =
+                                (slot[np + i] + mul_mod(leaf[i], residue_i128(amp.im, p), p)) % p;
+                        }
+                    }
+                }
+            }
+        }
+        let children = &self.trie[node].children;
+        if children.is_empty() {
+            return Ok(());
+        }
+        let remaining = self.order.saturating_sub(depth + 1);
+        // Each transition is computed once and routed to the child whose `T_n` keeps it.
+        let mut next: Vec<FxHashMap<Key, Gauss>> = vec![FxHashMap::default(); children.len()];
+        for (s, amp) in states {
+            for (o, op) in self.dyn_.ops.iter().enumerate() {
+                if self.mode == Mode::Vacuum && depth == 0 && op.cell != 0 {
+                    continue;
+                }
+                acc.stats.transitions += 1;
+                // Route on ΔQ first: most transitions have no child and need no new state.
+                let dq = self.dyn_.delta_q(o, s);
+                if !self.allowed.iter().any(|&a| i64::from(a) == dq) {
+                    return Err(ClusterError::SelectionRule {
+                        delta_q: dq,
+                        allowed: self.allowed.to_vec(),
+                    });
+                }
+                let Some(slot) = children.iter().position(|&(n, _)| i64::from(n) == dq) else {
+                    continue;
+                };
+                let (t, q, _) = self.dyn_.apply(o, s);
+                if self.mode != Mode::OneParticle
+                    && self.dyn_.is_vacuum_syndrome(&t)
+                    && t[..self.dyn_.words - 1].iter().any(|&w| w != 0)
+                {
+                    return Err(ClusterError::Degenerate(
+                        "an operator sequence connects the vacuum to another ground state of the strip".to_string(),
+                    ));
+                }
+                // After the last operator `Q` is back at its initial value, so every state
+                // that arrives is a final state of the block or a stray: nothing to prune.
+                if remaining > 0 && self.ball.too_far(self.dyn_, &t, remaining) {
+                    continue;
+                }
+                let contrib = amp
+                    .times(q, op.num)
+                    .ok_or_else(|| ClusterError::Overflow("amplitude".to_string()))?;
+                let entry = next[slot].entry(t).or_insert(Gauss::ZERO);
+                *entry = entry
+                    .add(contrib)
+                    .ok_or_else(|| ClusterError::Overflow("amplitude".to_string()))?;
+            }
+        }
+        // The maps of this level stay allocated while its subtrees are searched.
+        let held = live + next.iter().map(|m| m.len() as u64).sum::<u64>() * self.state_bytes();
+        if let Some(limit) = self.mem_limit {
+            let needed = held.saturating_mul(self.workers as u64);
+            if needed > limit {
+                return Err(ClusterError::Memory {
+                    needed_bytes: needed,
+                    limit_bytes: limit,
+                });
+            }
+        }
+        for (slot, mut states) in next.into_iter().enumerate() {
+            states.retain(|_, a| !a.is_zero());
+            if states.is_empty() {
+                continue;
+            }
+            acc.stats.states_peak = acc.stats.states_peak.max(states.len() as u64);
+            self.run(
+                acc,
+                children[slot].1,
+                depth + 1,
+                &states,
+                queue.as_deref_mut(),
+                held,
+            )?;
+            if self.timed_out.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// Search the whole trie from `roots`. The top of the trie is expanded on this thread and
+    /// its subtrees are distributed over worker threads; residues add commutatively, so the
+    /// result does not depend on the number of threads. `None` when the deadline passed.
+    fn evaluate(&self, roots: &FxHashMap<Key, Gauss>) -> Result<Option<Acc>, ClusterError> {
+        let len = self.slots * self.monos.len() * self.moduli.len();
+        let mut acc = Acc::new(len);
+        let mut tasks = Vec::new();
+        self.run(&mut acc, 0, 0, roots, Some(&mut tasks), 0)?;
+        if !tasks.is_empty() {
+            let workers = self.workers.min(tasks.len());
+            let cursor = AtomicUsize::new(0);
+            let tasks = &tasks;
+            let cursor = &cursor;
+            let parts: Vec<(Acc, Option<(usize, ClusterError)>)> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..workers)
+                    .map(|_| {
+                        scope.spawn(move || {
+                            let mut part = Acc::new(len);
+                            let mut first_err: Option<(usize, ClusterError)> = None;
+                            loop {
+                                let i = cursor.fetch_add(1, Ordering::Relaxed);
+                                let Some(task) = tasks.get(i) else { break };
+                                let live = task.states.len() as u64 * self.state_bytes();
+                                if let Err(e) = self.run(
+                                    &mut part,
+                                    task.node,
+                                    task.depth,
+                                    &task.states,
+                                    None,
+                                    live,
+                                )
+                                    && first_err.as_ref().is_none_or(|(j, _)| i < *j)
+                                {
+                                    first_err = Some((i, e));
+                                }
+                            }
+                            (part, first_err)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("cluster worker panicked"))
+                    .collect()
+            });
+            let mut first_err: Option<(usize, ClusterError)> = None;
+            for (part, err) in parts {
+                acc.merge(part, self.moduli);
+                if let Some((i, e)) = err
+                    && first_err.as_ref().is_none_or(|(j, _)| i < *j)
+                {
+                    first_err = Some((i, e));
+                }
+            }
+            if let Some((_, e)) = first_err {
+                return Err(e);
+            }
+        }
+        Ok((!self.timed_out.load(Ordering::Relaxed)).then_some(acc))
+    }
+}
+
+/// The strip the expansion runs on, with what was established about the integer parameters.
+struct Prepared {
+    /// `models[0]` is the strip the expansion runs on.
+    models: Vec<(StripModel, Dynamics)>,
+    e_ref: Vec<(BTreeMap<SmolStr, i64>, i64)>,
+    /// Cost in quanta of every `H₀` term at each of [`test_assignments`]: what tells a
+    /// particle that costs one quantum for every value of the integers from one that does
+    /// so only at the value being evaluated.
+    costs_by_assignment: Vec<Vec<i64>>,
+    /// Upper bound on `(number of operators) · (largest numerator)`: every amplitude of
+    /// order `k` is at most this to the power `k`.
+    per_factor: num_bigint::BigUint,
+    n_vars: usize,
+}
+
+fn prepare(
+    sir: &SirModel,
+    lattice: &Lattice,
+    roles: &ParamRoles,
+    size: StripSize,
+    max_order: u32,
+) -> Result<Prepared, ClusterError> {
+    let n_vars = roles.vars.len();
+    if max_order >= 1 << EXP_BITS {
+        return Err(ClusterError::Unsupported(format!(
+            "order {max_order} (at most {})",
+            (1u32 << EXP_BITS) - 1
+        )));
+    }
+    let assignments = test_assignments(roles);
+    let mut tested = Vec::new();
+    for a in &assignments {
+        let strip = StripModel::instantiate(sir, lattice, roles, a, size)?;
+        let (dyn_, _) = Dynamics::new(&strip, n_vars)?;
+        tested.push((strip, dyn_));
+    }
+    let costs_by_assignment: Vec<Vec<i64>> = tested
+        .iter()
+        .map(|(_, d)| d.terms.iter().map(|t| t.cost).collect())
+        .collect();
+    let (models, e_ref) = match &roles.fixed {
+        // Fixed integers: expand at that point; nothing needs to be independent of them.
+        Some(at) => {
+            let strip = StripModel::instantiate(sir, lattice, roles, at, size)?;
+            let (dyn_, _) = Dynamics::new(&strip, n_vars)?;
+            let e_ref = vec![(at.clone(), dyn_.e_ref)];
+            (vec![(strip, dyn_)], e_ref)
+        }
+        None => {
+            for (i, a) in assignments.iter().enumerate().skip(1) {
+                check_parameter_independence(roles, &tested[0], &tested[i], a)?;
+            }
+            let e_ref = assignments
+                .iter()
+                .zip(&tested)
+                .map(|(a, (_, d))| (a.clone(), d.e_ref))
+                .collect();
+            (tested, e_ref)
+        }
+    };
+    let dyn_ = &models[0].1;
+    let max_num = dyn_
+        .ops
+        .iter()
+        .map(|o| o.num.unsigned_abs())
+        .max()
+        .unwrap_or(1);
+    // Every amplitude is a sum of at most n_ops^k paths of modulus max_num^k.
+    let per_factor =
+        num_bigint::BigUint::from(dyn_.ops.len() as u64) * num_bigint::BigUint::from(max_num);
+    if per_factor.bits() * u64::from(max_order) >= 120 {
+        return Err(ClusterError::Overflow(format!(
+            "amplitudes up to ({per_factor})^{max_order} exceed 120 bits"
+        )));
+    }
+    Ok(Prepared {
+        models,
+        e_ref,
+        costs_by_assignment,
+        per_factor,
+        n_vars,
+    })
+}
+
+/// Every `ΔQ` a single perturbation operator of the model can cause, at the integer values
+/// of `roles` (its fixed point, or the base assignment). This is the selection rule the
+/// pCUT coefficient tables must cover, read off the instantiated strip rather than assumed.
+/// The energy quantum `ε₀` of the unperturbed Hamiltonian on the instantiated strip.
+pub fn energy_quantum(
+    sir: &SirModel,
+    lattice: &Lattice,
+    roles: &ParamRoles,
+) -> Result<i64, ClusterError> {
+    let size = StripSize::for_order(sir, roles, 2);
+    let at = roles
+        .fixed
+        .clone()
+        .unwrap_or_else(|| test_assignments(roles).swap_remove(0));
+    let strip = StripModel::instantiate(sir, lattice, roles, &at, size)?;
+    let (dyn_, _) = Dynamics::new(&strip, roles.vars.len())?;
+    Ok(dyn_.epsilon_0)
+}
+
+pub fn delta_q_values(
+    sir: &SirModel,
+    lattice: &Lattice,
+    roles: &ParamRoles,
+) -> Result<Vec<i32>, ClusterError> {
+    let size = StripSize::for_order(sir, roles, 2);
+    let at = roles
+        .fixed
+        .clone()
+        .unwrap_or_else(|| test_assignments(roles).swap_remove(0));
+    let strip = StripModel::instantiate(sir, lattice, roles, &at, size)?;
+    let (dyn_, _) = Dynamics::new(&strip, roles.vars.len())?;
+    let mut out = std::collections::BTreeSet::new();
+    for op in &dyn_.ops {
+        // Each toggled term changes Q by ± its cost.
+        let mut sums = vec![0i64];
+        for &t in &op.affected {
+            let c = dyn_.terms[t].cost;
+            sums = sums.iter().flat_map(|s| [s + c, s - c]).collect();
+            sums.sort_unstable();
+            sums.dedup();
+        }
+        for s in sums {
+            out.insert(
+                i32::try_from(s).map_err(|_| ClusterError::Overflow("ΔQ".to_string()))?,
+            );
+        }
+    }
+    Ok(out.into_iter().collect())
+}
+
+/// One order's exactly reconstructed matrix elements: `values[target · n_mono + monomial]`
+/// is the coefficient of that monomial in the element to that target.
+struct OrderOutput {
+    values: Vec<Rational>,
+    stats: EvalStats,
+}
+
+/// Everything one order needs that does not depend on the block or cluster evaluated: the
+/// a-priori bound, the primes it fixes, and the trie of weighted coefficient sequences.
+struct OrderPlan {
+    k: u32,
+    bound: PriorBound,
+    moduli: Vec<u64>,
+    trie: Vec<TrieNode>,
+    /// The monomials of total degree `k` in the expansion variables.
+    monomials: Vec<Vec<u32>>,
+    mono_index: FxHashMap<u64, usize>,
+    workers: usize,
+    mem_limit: Option<u64>,
+}
+
+impl OrderPlan {
+    /// The bound counts paths over every operator of the strip, so it covers any cluster.
+    fn new(
+        prep: &Prepared,
+        tables: &PcutExpansion,
+        k: u32,
+        opts: &EvalOpts,
+    ) -> Result<Self, ClusterError> {
+        let dyn_ = &prep.models[0].1;
+        let eps = u32::try_from(dyn_.epsilon_0)
+            .map_err(|_| ClusterError::Overflow("ε₀".to_string()))?;
+        let dk_den = num_bigint::BigUint::from(dyn_.denominator.unsigned_abs());
+        let table = &tables.tables()[k as usize];
+        let coeffs: Vec<Rational> = table.entries.iter().map(|(_, c)| c.clone()).collect();
+        let inputs = BoundInputs {
+            order: k,
+            energy_quantum: eps,
+            paths_per_sequence: prep.per_factor.pow(k),
+            embeddings: num_bigint::BigUint::one(),
+            weight_sum: num_bigint::BigUint::one(),
+            weight_denominator: dk_den.pow(k),
+        };
+        let bound = PriorBound::for_order(&coeffs, &inputs)?;
+        let plan: PrimePlan = bound.prime_plan_at_least(opts.min_primes)?;
+        let moduli = plan.moduli();
+        let scale = crate::energy_rescale_factor(eps, k);
+        let trie = build_trie(&table.entries, &scale, &bound, &moduli)?;
+        let monomials = monomials(prep.n_vars, k);
+        let mono_index = if prep.n_vars > 1 {
+            monomials
+                .iter()
+                .enumerate()
+                .map(|(i, e)| (pack_exponents(e), i))
+                .collect()
+        } else {
+            std::iter::once((0u64, 0usize)).collect()
+        };
+        Ok(Self {
+            k,
+            bound,
+            moduli,
+            trie,
+            monomials,
+            mono_index,
+            workers: opts.workers(),
+            mem_limit: opts.mem_bytes,
+        })
+    }
+
+    /// Evaluate `Σ_m C(m) ε₀^{1−k} ⟨target|T(m)|roots⟩` for every target, with `T_n` built
+    /// from the operators of `dyn_` (a [`Dynamics::compact`] view), and reconstruct each
+    /// value exactly. `None` when the deadline passed.
+    #[allow(clippy::too_many_arguments)]
+    fn run(
+        &self,
+        dyn_: &Dynamics,
+        tables: &PcutExpansion,
+        ball: &Ball,
+        roots: &FxHashMap<Key, Gauss>,
+        targets: &FxHashMap<Key, usize>,
+        mode: Mode,
+        flagged: bool,
+        deadline: Option<Instant>,
+    ) -> Result<Option<OrderOutput>, ClusterError> {
+        self.run_sparse(
+            dyn_,
+            tables,
+            ball,
+            roots,
+            targets,
+            targets.len(),
+            mode,
+            flagged,
+            deadline,
+        )
+    }
+
+    /// [`OrderPlan::run`] for target indices that need not be dense in `0..slots`.
+    #[allow(clippy::too_many_arguments)]
+    fn run_sparse(
+        &self,
+        dyn_: &Dynamics,
+        tables: &PcutExpansion,
+        ball: &Ball,
+        roots: &FxHashMap<Key, Gauss>,
+        targets: &FxHashMap<Key, usize>,
+        slots: usize,
+        mode: Mode,
+        flagged: bool,
+        deadline: Option<Instant>,
+    ) -> Result<Option<OrderOutput>, ClusterError> {
+        let k = self.k;
+        let moduli = &self.moduli;
+        let timed_out = AtomicBool::new(false);
+        let search = Search {
+            dyn_,
+            ball,
+            trie: &self.trie,
+            order: k,
+            allowed: tables.allowed_delta_q(),
+            moduli,
+            targets,
+            mode,
+            deadline,
+            timed_out: &timed_out,
+            split_depth: if k >= 6 { 4 } else { u32::MAX },
+            workers: self.workers,
+            mem_limit: self.mem_limit,
+            flagged,
+            slots,
+            monos: &self.mono_index,
+        };
+        let Some(acc) = search.evaluate(roots)? else {
+            return Ok(None);
+        };
+        if acc.stray.values().any(|v| v.iter().any(|&r| r != 0)) {
+            return Err(ClusterError::Degenerate(match mode {
+                Mode::Vacuum | Mode::VacuumCluster => format!(
+                    "at order {k} the effective Hamiltonian connects the vacuum to another state of the same energy"
+                ),
+                Mode::OneParticle => format!(
+                    "at order {k} the effective Hamiltonian takes a one-particle state out of its band; the single-band formula does not apply"
+                ),
+            }));
+        }
+
+        // Residues of D_k · value: the amplitudes carry a factor denominator^k.
+        let np = moduli.len();
+        let finish = |acc: &[u64]| -> Result<Rational, ClusterError> {
+            let residues: Vec<(u64, u64)> = acc
+                .iter()
+                .zip(moduli)
+                .map(|(&r, &p)| {
+                    let d = residue_i128(dyn_.denominator, p);
+                    let inv = mod_inv_u64(d, p).unwrap_or(0);
+                    let mut inv_k = 1u64;
+                    for _ in 0..k {
+                        inv_k = mul_mod(inv_k, inv, p);
+                    }
+                    // D_k includes denominator^k, so D_k · e_k = Σ (D_k s_m) · amp / den^k.
+                    (mul_mod(r, inv_k, p), p)
+                })
+                .collect();
+            Ok(reconstruct_with_denominator(
+                &residues,
+                &self.bound.denominator,
+            )?)
+        };
+        let n_out = slots * self.monomials.len();
+        let mut values = vec![Rational::zero(); n_out];
+        for (j, value) in values.iter_mut().enumerate() {
+            // Most outputs are never reached; their residues are all zero.
+            let re_res = &acc.re[j * np..(j + 1) * np];
+            let im_res = &acc.im[j * np..(j + 1) * np];
+            if im_res.iter().any(|&r| r != 0) {
+                let im = finish(im_res)?;
+                return Err(ClusterError::Stabilizer(format!(
+                    "an order-{k} matrix element has imaginary part {im}; the perturbation is not Hermitian"
+                )));
+            }
+            if re_res.iter().any(|&r| r != 0) {
+                *value = finish(re_res)?;
+            }
+        }
+        Ok(Some(OrderOutput {
+            values,
+            stats: acc.stats,
+        }))
+    }
+}
+
+/// Per-cell vacuum energy series of a model on a strip, with everything needed to audit it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VacuumSeries {
+    /// The expansion variables, in the order of the exponent vectors of `terms`.
+    pub vars: Vec<SmolStr>,
+    /// Per-cell energy coefficient of every monomial of total degree `1..=reached` (zero
+    /// coefficients included), and of the constant: `E_ref / L_c` at the base assignment,
+    /// the order-0 term before any observable offset.
+    pub terms: BTreeMap<Vec<u32>, Rational>,
+    /// The same by total degree: `per_cell[k]` is the sum of the degree-`k` coefficients,
+    /// i.e. the series along the ray where all variables are equal. With one variable this
+    /// is the series itself.
+    pub per_cell: Vec<Rational>,
+    /// `E_ref` of the whole strip at each tested assignment of the integer parameters.
+    pub e_ref: Vec<(BTreeMap<SmolStr, i64>, i64)>,
+    pub strip: StripSize,
+    pub n_qubits: usize,
+    pub n_ops: usize,
+    pub epsilon_0: i64,
+    pub requested: u32,
+    /// Highest order whose coefficient is complete.
+    pub reached: u32,
+    /// Number of primes used at each order.
+    pub primes_per_order: Vec<usize>,
+    /// `D_k` of each order, in decimal.
+    pub denominators: Vec<String>,
+    pub stats: EvalStats,
+}
+
+/// The assignments of the integer parameters at which the strip is instantiated: all set to
+/// one, then each in turn set to two. Every coefficient is affine in each parameter, so
+/// agreement on these points proves independence of all of them.
+pub fn test_assignments(roles: &ParamRoles) -> Vec<BTreeMap<SmolStr, i64>> {
+    let base: BTreeMap<SmolStr, i64> = roles.integers.iter().map(|p| (p.clone(), 1)).collect();
+    let mut out = vec![base.clone()];
+    for p in &roles.integers {
+        let mut a = base.clone();
+        a.insert(p.clone(), 2);
+        out.push(a);
+    }
+    out
+}
+
+/// Check that the perturbation dynamics are identical at every assignment: the same
+/// perturbation coefficients, the same tableau, and the same cost for every `H₀` term the
+/// perturbation can excite.
+fn check_parameter_independence(
+    roles: &ParamRoles,
+    base: &(StripModel, Dynamics),
+    other: &(StripModel, Dynamics),
+    assign: &BTreeMap<SmolStr, i64>,
+) -> Result<(), ClusterError> {
+    let (bs, bd) = base;
+    let (os, od) = other;
+    let fail = |what: &str| {
+        Err(ClusterError::ParameterDependence(format!(
+            "{what} changes between {:?} and {assign:?}; series symbolic in {:?} are not supported",
+            test_assignments(roles)[0],
+            roles.integers
+        )))
+    };
+    if bs.v != os.v {
+        return fail("a perturbation coefficient");
+    }
+    if bs.h0.len() != os.h0.len()
+        || bs
+            .h0
+            .iter()
+            .zip(&os.h0)
+            .any(|(a, b)| a.phase != b.phase || a.word != b.word)
+    {
+        return fail("the sign of an unperturbed term");
+    }
+    if bd.epsilon_0 != od.epsilon_0 {
+        return fail("the energy quantum ε₀");
+    }
+    for (i, (bt, ot)) in bs.h0.iter().zip(&os.h0).enumerate() {
+        if ot.weight < bt.weight {
+            return Err(ClusterError::Coefficient {
+                template: bs.h0_templates[i].clone(),
+                reason: "the unperturbed weight decreases with a positive-integer parameter and turns negative for large values".to_string(),
+            });
+        }
+    }
+    let touched: Vec<bool> = (0..bd.terms.len())
+        .map(|t| bd.ops.iter().any(|op| op.affected.contains(&t)))
+        .collect();
+    for (t, &hit) in touched.iter().enumerate() {
+        if hit && bd.terms[t].cost != od.terms[t].cost {
+            return fail(&format!(
+                "the excitation energy of a `{}` term",
+                bs.h0_templates[bd.terms[t].term_index]
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Evaluate the per-cell vacuum energy through `max_order` (or until `deadline`).
+///
+/// Every order is reconstructed exactly from residues modulo the primes that its
+/// [`PriorBound`] fixes before the order is expanded. When the deadline passes during
+/// order `k`, the result stops at `reached = k − 1`; nothing partial is reported.
+pub fn vacuum_energy_series(
+    sir: &SirModel,
+    lattice: &Lattice,
+    roles: &ParamRoles,
+    max_order: u32,
+    tables: &PcutExpansion,
+    deadline: Option<Instant>,
+) -> Result<VacuumSeries, ClusterError> {
+    vacuum_energy_series_with(sir, lattice, roles, max_order, tables, &EvalOpts::until(deadline))
+}
+
+/// [`vacuum_energy_series`] under the scheduling choices of `opts`.
+pub fn vacuum_energy_series_with(
+    sir: &SirModel,
+    lattice: &Lattice,
+    roles: &ParamRoles,
+    max_order: u32,
+    tables: &PcutExpansion,
+    opts: &EvalOpts,
+) -> Result<VacuumSeries, ClusterError> {
+    let deadline = opts.deadline;
+    let max_order = max_order.min(tables.max_order());
+    let size = StripSize::for_order(sir, roles, max_order);
+    let prep = prepare(sir, lattice, roles, size, max_order)?;
+    let (strip, dyn_) = &prep.models[0];
+    let lc = i64::from(strip.lc);
+
+    let all_ops: Vec<usize> = (0..dyn_.ops.len()).collect();
+    let (kernel, _) = dyn_.compact(&dyn_.zero_key(), &all_ops, false);
+    let zero = kernel.zero_key();
+    let ball = Ball::build(&kernel, std::slice::from_ref(&zero), max_order / 2, 1 << 21);
+    let mut stats = EvalStats {
+        ball_states: ball.dist.len() as u64,
+        ball_radius: ball.radius,
+        ..EvalStats::default()
+    };
+    let mut roots = FxHashMap::default();
+    roots.insert(zero.clone(), Gauss { re: 1, im: 0 });
+    let mut targets = FxHashMap::default();
+    targets.insert(zero, 0usize);
+
+    let mut per_cell = vec![Rational::new(BigInt::from(dyn_.e_ref), BigInt::from(lc))?];
+    let mut terms: BTreeMap<Vec<u32>, Rational> = BTreeMap::new();
+    terms.insert(vec![0; roles.vars.len()], per_cell[0].clone());
+    let mut primes_per_order = vec![0];
+    let mut denominators = vec!["1".to_string()];
+    let mut reached = 0;
+    for k in 1..=max_order {
+        if deadline.is_some_and(|d| Instant::now() > d) {
+            break;
+        }
+        let t0 = Instant::now();
+        let plan = OrderPlan::new(&prep, tables, k, opts)?;
+        let Some(out) = plan.run(
+            &kernel,
+            tables,
+            &ball,
+            &roots,
+            &targets,
+            Mode::Vacuum,
+            false,
+            deadline,
+        )?
+        else {
+            break;
+        };
+        stats.trie_nodes += out.stats.trie_nodes;
+        stats.transitions += out.stats.transitions;
+        stats.states_peak = stats.states_peak.max(out.stats.states_peak);
+        // The first operator was pinned to one cell, so these are already per-cell values.
+        let mut total = Rational::zero();
+        for (mono, value) in plan.monomials.iter().zip(&out.values) {
+            total = &total + value;
+            terms.insert(mono.clone(), value.clone());
+        }
+        per_cell.push(total);
+        primes_per_order.push(plan.moduli.len());
+        denominators.push(plan.bound.denominator.to_string());
+        stats
+            .wall_ms_per_order
+            .push(t0.elapsed().as_millis() as u64);
+        reached = k;
+    }
+
+    Ok(VacuumSeries {
+        vars: roles.vars.clone(),
+        terms,
+        per_cell,
+        e_ref: prep.e_ref.clone(),
+        strip: size,
+        n_qubits: strip.n_qubits,
+        n_ops: dyn_.ops.len(),
+        epsilon_0: dyn_.epsilon_0,
+        requested: max_order,
+        reached,
+        primes_per_order,
+        denominators,
+        stats,
+    })
+}
+
+/// One-particle hopping amplitudes `t_δ = ⟨δ|H_eff|0⟩ − E_vac δ_{δ,0}` of a model on a
+/// strip, with everything needed to audit them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HoppingSeries {
+    /// The expansion variables, in the order of the exponent vectors of `terms`.
+    pub vars: Vec<SmolStr>,
+    /// `terms[δ]`: the nonzero coefficients of `t_δ` by monomial.
+    pub terms: BTreeMap<i32, BTreeMap<Vec<u32>, Rational>>,
+    /// `hops[δ][k]`: the sum of the degree-`k` coefficients of `t_δ`, for `k = 0..=reached`
+    /// (with one variable, the series itself). Every displacement the orders reached can
+    /// produce is present, zero or not.
+    pub hops: BTreeMap<i32, Vec<Rational>>,
+    /// The `H₀` template whose single violations are the particles, and its row.
+    pub band: SmolStr,
+    pub band_row: i32,
+    pub strip: StripSize,
+    pub n_qubits: usize,
+    pub n_ops: usize,
+    pub epsilon_0: i64,
+    pub requested: u32,
+    /// Highest order at which every `t_δ` is complete.
+    pub reached: u32,
+    pub primes_per_order: Vec<usize>,
+    pub denominators: Vec<String>,
+    pub stats: EvalStats,
+}
+
+impl HoppingSeries {
+    /// The series of `ω(0) = Σ_δ t_δ`, the gap at zero momentum.
+    pub fn omega_zero(&self) -> Vec<Rational> {
+        self.omega_with_signs(|_| 1)
+    }
+
+    /// The series of `ω(π) = Σ_δ (−1)^δ t_δ`.
+    pub fn omega_pi(&self) -> Vec<Rational> {
+        self.omega_with_signs(|d| if d % 2 == 0 { 1 } else { -1 })
+    }
+
+    /// `ω(0)` by monomial.
+    pub fn omega_zero_terms(&self) -> BTreeMap<Vec<u32>, Rational> {
+        self.omega_terms_with_signs(|_| 1)
+    }
+
+    /// `ω(π)` by monomial.
+    pub fn omega_pi_terms(&self) -> BTreeMap<Vec<u32>, Rational> {
+        self.omega_terms_with_signs(|d| if d % 2 == 0 { 1 } else { -1 })
+    }
+
+    fn omega_terms_with_signs(&self, sign: impl Fn(i32) -> i64) -> BTreeMap<Vec<u32>, Rational> {
+        let mut out: BTreeMap<Vec<u32>, Rational> = BTreeMap::new();
+        for (&d, series) in &self.terms {
+            let s = Rational::from_i64(sign(d));
+            for (mono, c) in series {
+                let slot = out.entry(mono.clone()).or_insert_with(Rational::zero);
+                *slot = &*slot + &(c * &s);
+            }
+        }
+        out.retain(|_, c| !c.is_zero());
+        out
+    }
+
+    fn omega_with_signs(&self, sign: impl Fn(i32) -> i64) -> Vec<Rational> {
+        let mut out = vec![Rational::zero(); self.reached as usize + 1];
+        for (&d, series) in &self.hops {
+            let s = Rational::from_i64(sign(d));
+            for (k, c) in series.iter().enumerate() {
+                out[k] = &out[k] + &(c * &s);
+            }
+        }
+        out
+    }
+}
+
+/// Evaluate the one-particle hopping amplitudes through `max_order` (or until `deadline`).
+///
+/// The particles are the single violations of the one `H₀` template that costs exactly one
+/// quantum `ε₀` at every value of the integer parameters.
+///
+/// Linked-cluster evaluation on chain segments. On a segment `C` (a set of
+/// perturbation operators) the reduced amplitude
+/// `t_{p→q}(C) = ⟨q|H_eff(C)|p⟩ − δ_{pq} ⟨0|H_eff(C)|0⟩` is additive over disconnected
+/// unions, so only connected operator sets contribute to it. `k` operators that each
+/// interact over at most `g` cells span at most `n = (k − 1) g + 1` anchor cells, and an
+/// operator set of span `w ≤ n` lies in `n − w + 1` segments of length `n` and `n − w` of
+/// length `n − 1`. Hence, with `S_ℓ(δ) = Σ_p t_{p→p+δ}` on one segment of length `ℓ`,
+/// `t_δ = S_n(δ) − S_{n−1}(δ)`. The shorter segment is the longer one without its cell-`0`
+/// operators, so the difference is the sum over operator sequences on the long segment that
+/// use a cell-`0` operator at least once: one search, in which states remember whether
+/// such an operator has acted. The same difference of the segments' vacuum energies must
+/// reproduce the per-cell energy of `vacuum`, which was computed on a ring instead; this
+/// is checked at every order.
+pub fn one_particle_series(
+    sir: &SirModel,
+    lattice: &Lattice,
+    roles: &ParamRoles,
+    max_order: u32,
+    tables: &PcutExpansion,
+    vacuum: &VacuumSeries,
+    deadline: Option<Instant>,
+) -> Result<HoppingSeries, ClusterError> {
+    one_particle_series_with(
+        sir,
+        lattice,
+        roles,
+        max_order,
+        tables,
+        vacuum,
+        &EvalOpts::until(deadline),
+    )
+}
+
+/// [`one_particle_series`] under the scheduling choices of `opts`.
+pub fn one_particle_series_with(
+    sir: &SirModel,
+    lattice: &Lattice,
+    roles: &ParamRoles,
+    max_order: u32,
+    tables: &PcutExpansion,
+    vacuum: &VacuumSeries,
+    opts: &EvalOpts,
+) -> Result<HoppingSeries, ClusterError> {
+    let max_order = max_order.min(vacuum.reached);
+    one_particle_impl(sir, lattice, roles, max_order, tables, Some(vacuum), None, opts)
+        .map(|(series, _)| series)
+}
+
+/// The effective Hamiltonian on one chain cluster: an open segment of `cells` unit cells,
+/// with only the perturbation operators anchored in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegmentAmplitudes {
+    pub cells: u32,
+    pub vars: Vec<SmolStr>,
+    /// `⟨vac|H_eff|vac⟩` of the cluster by monomial, orders `1..=reached` (the degree of a
+    /// monomial is its order).
+    pub vacuum: BTreeMap<Vec<u32>, Rational>,
+    /// `S(δ) = Σ_p [⟨p+δ|H_eff|p⟩ − δ_{δ,0} ⟨vac|H_eff|vac⟩]` over the band cells `p` of the
+    /// cluster, by displacement and monomial, orders `1..=reached`.
+    pub hopping: BTreeMap<i32, BTreeMap<Vec<u32>, Rational>>,
+    pub reached: u32,
+    /// Per order `k = 1..=reached`: the a-priori bound of the amplitudes, i.e. their common
+    /// denominator `D_k` and the bound `N_k` on `|D_k · amplitude|`.
+    pub bounds: Vec<PriorBound>,
+}
+
+/// Evaluate [`SegmentAmplitudes`] through `max_order`.
+pub fn segment_amplitudes(
+    sir: &SirModel,
+    lattice: &Lattice,
+    roles: &ParamRoles,
+    max_order: u32,
+    tables: &PcutExpansion,
+    cells: u32,
+) -> Result<SegmentAmplitudes, ClusterError> {
+    if cells == 0 {
+        return Err(ClusterError::Unsupported("a cluster of no cells".to_string()));
+    }
+    let (series, extra) = one_particle_impl(
+        sir,
+        lattice,
+        roles,
+        max_order,
+        tables,
+        None,
+        Some(cells as i32),
+        &EvalOpts::default(),
+    )?;
+    let mut hopping = series.terms;
+    // Order 0 is H₀ itself (E_ref + ε₀ Q), not a cluster contribution.
+    for by_monomial in hopping.values_mut() {
+        by_monomial.retain(|mono, _| mono.iter().any(|e| *e > 0));
+    }
+    hopping.retain(|_, by_monomial| !by_monomial.is_empty());
+    Ok(SegmentAmplitudes {
+        cells,
+        vars: roles.vars.clone(),
+        vacuum: extra.vacuum,
+        hopping,
+        reached: series.reached,
+        bounds: extra.bounds,
+    })
+}
+
+/// One order on one segment: the vacuum energy by monomial index, and the reduced band
+/// amplitudes by displacement and monomial index.
+pub(crate) struct SegmentOrder {
+    pub(crate) vacuum: Vec<Rational>,
+    pub(crate) hops: BTreeMap<(i32, usize), Rational>,
+    pub(crate) stats: EvalStats,
+}
+
+/// What [`one_particle_impl`] computes besides the hopping series.
+#[derive(Debug, Default)]
+struct SegmentExtra {
+    vacuum: BTreeMap<Vec<u32>, Rational>,
+    bounds: Vec<PriorBound>,
+}
+
+/// The one-particle evaluation. With `whole = None` it is the linked-cluster series of
+/// [`one_particle_series`]; with `whole = Some(n)` every order is evaluated on the one
+/// segment of `n` cells, without the subtraction of the shorter segment.
+#[allow(clippy::too_many_arguments)]
+fn one_particle_impl(
+    sir: &SirModel,
+    lattice: &Lattice,
+    roles: &ParamRoles,
+    max_order: u32,
+    tables: &PcutExpansion,
+    vacuum: Option<&VacuumSeries>,
+    whole: Option<i32>,
+    opts: &EvalOpts,
+) -> Result<(HoppingSeries, SegmentExtra), ClusterError> {
+    let deadline = opts.deadline;
+    let max_order = max_order.min(tables.max_order());
+    let linked = whole.is_none();
+    let mut extra = SegmentExtra::default();
+    let reach = Reach::of(sir, roles);
+    // The interaction range of the perturbation operators, measured on a probe ring long
+    // enough to tell every distance up to the geometric bound apart.
+    let g_bound = reach.hop().max(1);
+    let g = {
+        let probe = StripSize {
+            lc: 2 * g_bound + 3,
+            wc: reach.rows(1),
+        };
+        let prep = prepare(sir, lattice, roles, probe, 1)?;
+        let dyn_ = &prep.models[0].1;
+        let mut range = 1;
+        for (a, x) in dyn_.ops.iter().enumerate() {
+            if x.cell != 0 {
+                continue;
+            }
+            for (b, y) in dyn_.ops.iter().enumerate() {
+                if dyn_.interacts(a, b) {
+                    range = range.max(y.cell.min(probe.lc - y.cell));
+                }
+            }
+        }
+        range
+    };
+    let n = whole.unwrap_or((max_order.max(1) as i32 - 1) * g + 1);
+    // `H₀` terms a segment operator can toggle are anchored in
+    // `−e_hi ..= n + s_v − 2 + e_lo`.
+    let last_touched = n + reach.s_v - 2 + reach.e_lo;
+    let size = StripSize {
+        lc: (last_touched + 1 + reach.e_hi + 2).max(3),
+        wc: reach.rows(max_order.max(1) as i32),
+    };
+    let prep = prepare(sir, lattice, roles, size, max_order)?;
+    let (strip, dyn_) = &prep.models[0];
+    let lc = strip.lc;
+
+    // The interaction range assumed above must cover the actual one.
+    for (a, x) in dyn_.ops.iter().enumerate() {
+        if x.cell != 0 {
+            continue;
+        }
+        for (b, y) in dyn_.ops.iter().enumerate() {
+            let d = y.cell.min(lc - y.cell);
+            if d > g && dyn_.interacts(a, b) {
+                return Err(ClusterError::Unsupported(format!(
+                    "perturbation operators {d} cells apart interact, beyond the range {g} the segments were sized for"
+                )));
+            }
+        }
+    }
+
+    // Terms that cost exactly one quantum everywhere and can be violated alone. `cost`
+    // counts quanta, so such a state has Q = 1.
+    let one_quantum_everywhere =
+        |t: usize| prep.costs_by_assignment.iter().all(|costs| costs[t] == 1);
+    let touched_by = |ops: &[usize], t: usize| ops.iter().any(|&o| dyn_.ops[o].affected.contains(&t));
+    // (template, row) → its members as (cell, term index, state with that term violated).
+    type Bands = BTreeMap<(SmolStr, i32), Vec<(i32, usize, Key)>>;
+    let mut bands: Bands = BTreeMap::new();
+    let mut q1_states: Vec<(usize, Key)> = Vec::new();
+    for (t, term) in dyn_.terms.iter().enumerate() {
+        if term.cost != 1 {
+            continue;
+        }
+        let Some(key) = dyn_.single_excitation(t) else {
+            continue;
+        };
+        q1_states.push((t, key.clone()));
+        if one_quantum_everywhere(t) {
+            let (cell, row) = strip.h0_cells[term.term_index];
+            bands
+                .entry((strip.h0_templates[term.term_index].clone(), row))
+                .or_default()
+                .push((cell, t, key));
+        }
+    }
+    // A band is one the perturbation moves; inert single violations are not particles.
+    let all_ops: Vec<usize> = (0..dyn_.ops.len()).collect();
+    bands.retain(|_, members| members.iter().any(|(_, t, _)| touched_by(&all_ops, *t)));
+    let ((band, band_row), mut members) = match bands.len() {
+        1 => bands.into_iter().next().expect("one band"),
+        0 => {
+            return Err(ClusterError::Unsupported(format!(
+                "no unperturbed term that the perturbation toggles has a single violation of energy ε₀ = {} for every value of {:?}; there is no one-particle band",
+                dyn_.epsilon_0, roles.integers
+            )));
+        }
+        _ => {
+            return Err(ClusterError::Unsupported(format!(
+                "several one-particle bands of energy ε₀ ({}); the single-band formula does not apply",
+                bands
+                    .keys()
+                    .map(|(n, r)| format!("`{n}` in row {r}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+    };
+    members.sort_by_key(|(cell, _, _)| *cell);
+    if members.len() != lc as usize
+        || members
+            .iter()
+            .enumerate()
+            .any(|(i, (c, _, _))| *c != i as i32)
+    {
+        return Err(ClusterError::Unsupported(format!(
+            "the one-particle band `{band}` does not have exactly one state per unit cell"
+        )));
+    }
+    let distinct: std::collections::BTreeSet<&Key> = members.iter().map(|(_, _, k)| k).collect();
+    if distinct.len() != members.len() {
+        return Err(ClusterError::Unsupported(format!(
+            "two cells of the band `{band}` share a state"
+        )));
+    }
+
+    let zero = dyn_.zero_key();
+    let mut stats = EvalStats::default();
+
+    // Position on the line through the segment: cells beyond the last one a segment
+    // operator can touch are the ones to its left, seen around the ring.
+    let line = |cell: i32| if cell > last_touched { cell - lc } else { cell };
+
+    // Order 0: H_eff = E_ref + ε₀ Q, and Q = 1 on the band.
+    let mut hops: BTreeMap<i32, Vec<Rational>> = BTreeMap::new();
+    hops.insert(0, vec![Rational::from_i64(dyn_.epsilon_0)]);
+    let mut terms: BTreeMap<i32, BTreeMap<Vec<u32>, Rational>> = BTreeMap::new();
+    terms.entry(0).or_default().insert(
+        vec![0; roles.vars.len()],
+        Rational::from_i64(dyn_.epsilon_0),
+    );
+    let mut primes_per_order = vec![0];
+    let mut denominators = vec!["1".to_string()];
+    let mut reached = 0;
+    for k in 1..=max_order {
+        if deadline.is_some_and(|d| Instant::now() > d) {
+            break;
+        }
+        let t0 = Instant::now();
+        let plan = OrderPlan::new(&prep, tables, k, opts)?;
+        // The shortest segment that holds every connected set of `k` operators, or the
+        // cluster asked for.
+        let n_k = whole.unwrap_or((k as i32 - 1) * g + 1);
+        let radius = (k - 1) / 2;
+        let n_mono = plan.monomials.len();
+        let n_cells = lc as usize;
+
+        // The vacuum energy and the reduced band amplitudes
+        // `Σ_p [⟨p+δ|H_eff|p⟩ − δ_{δ,0} E_vac]` on the operators anchored in `0..cells`.
+        // With `flagged`, only sequences that use a cell-0 operator count: the difference
+        // between this segment and the one a cell shorter.
+        let segment = |cells: i32, flagged: bool| -> Result<Option<SegmentOrder>, ClusterError> {
+            let mut work = EvalStats {
+                segments: 1,
+                ..EvalStats::default()
+            };
+            let ops: Vec<usize> = all_ops
+                .iter()
+                .copied()
+                .filter(|&o| dyn_.ops[o].cell < cells)
+                .collect();
+
+            let (vac_kernel, _) = dyn_.compact(&zero, &ops, flagged);
+            let vac_zero = vac_kernel.zero_key();
+            let vac_ball =
+                Ball::build(&vac_kernel, std::slice::from_ref(&vac_zero), radius, 1 << 21);
+            let mut vac_roots = FxHashMap::default();
+            vac_roots.insert(vac_zero.clone(), Gauss { re: 1, im: 0 });
+            let mut vac_targets = FxHashMap::default();
+            let used = if flagged { USED_CELL_ZERO } else { 0 };
+            vac_targets.insert(vac_kernel.tagged(&vac_zero, used), 0usize);
+            let Some(out) = plan.run(
+                &vac_kernel,
+                tables,
+                &vac_ball,
+                &vac_roots,
+                &vac_targets,
+                Mode::VacuumCluster,
+                flagged,
+                deadline,
+            )?
+            else {
+                return Ok(None);
+            };
+            work.absorb(&out.stats);
+            let vacuum = out.values;
+
+            // The band, in coordinates centred on its cell-0 state. Members the segment's
+            // operators cannot reach from there are spectators of this segment.
+            let ops: Vec<usize> = match crate::fault::armed() {
+                Some(crate::fault::Fault::DropClusterLength(length)) => ops
+                    .into_iter()
+                    .filter(|&o| dyn_.ops[o].cell < length as i32 - 1)
+                    .collect(),
+                _ => ops,
+            };
+            let (kernel, proj) = dyn_.compact(&members[0].2, &ops, flagged);
+            let in_reach: Vec<(i32, bool, Key)> = members
+                .iter()
+                .filter_map(|(cell, t, key)| {
+                    proj.project(key)
+                        .map(|compact| (*cell, touched_by(&ops, *t), compact))
+                })
+                .collect();
+            if let Some((cell, _, _)) = members
+                .iter()
+                .find(|(_, t, key)| touched_by(&ops, *t) && proj.project(key).is_none())
+            {
+                return Err(ClusterError::Unsupported(format!(
+                    "the perturbation does not connect the `{band}` particle in cell {cell} to the one in cell 0"
+                )));
+            }
+            let seeds: Vec<Key> = q1_states
+                .iter()
+                .filter(|(t, _)| touched_by(&ops, *t))
+                .filter_map(|(_, key)| proj.project(key))
+                .collect();
+            let ball = Ball::build(&kernel, &seeds, radius, 1 << 21);
+            work.ball_states = work.ball_states.max(ball.dist.len() as u64);
+            work.ball_radius = work.ball_radius.max(ball.radius);
+
+            // All start cells in one search: each root carries its start in the tag word,
+            // which no operator clears, so amplitudes of different starts never mix.
+            let starts: Vec<&(i32, bool, Key)> =
+                in_reach.iter().filter(|(_, hit, _)| *hit).collect();
+            let mut roots = FxHashMap::default();
+            let mut targets = FxHashMap::default();
+            for (pi, (_, _, key)) in starts.iter().enumerate() {
+                let tag = pi as u64 + 1;
+                roots.insert(kernel.tagged(key, tag), Gauss { re: 1, im: 0 });
+                for (cell, _, target) in &in_reach {
+                    targets.insert(
+                        kernel.tagged(target, tag | used),
+                        pi * n_cells + *cell as usize,
+                    );
+                }
+            }
+            // Target indices are sparse in `pi · L_c + cell`; give every index a slot.
+            let slots = starts.len() * n_cells;
+            let Some(out) = plan.run_sparse(
+                &kernel,
+                tables,
+                &ball,
+                &roots,
+                &targets,
+                slots,
+                Mode::OneParticle,
+                flagged,
+                deadline,
+            )?
+            else {
+                return Ok(None);
+            };
+            work.absorb(&out.stats);
+            // Σ_p of the reduced amplitudes, by displacement and monomial.
+            let mut hops: BTreeMap<(i32, usize), Rational> = BTreeMap::new();
+            for (j, v) in out.values.iter().enumerate() {
+                let (ti, mi) = (j / n_mono, j % n_mono);
+                let p = starts[ti / n_cells].0;
+                let q = (ti % n_cells) as i32;
+                let v = if q == p { v - &vacuum[mi] } else { v.clone() };
+                if v.is_zero() {
+                    continue;
+                }
+                let slot = hops
+                    .entry((line(q) - line(p), mi))
+                    .or_insert_with(Rational::zero);
+                *slot = &*slot + &v;
+            }
+            hops.retain(|_, v| !v.is_zero());
+            Ok(Some(SegmentOrder {
+                vacuum,
+                hops,
+                stats: work,
+            }))
+        };
+
+        let part = if linked && opts.shard == Shard::ByClusterLength {
+            // One shard per cluster length; the term-stream kernel takes the difference.
+            let Some(long) = segment(n_k, false)? else {
+                break;
+            };
+            stats.absorb(&long.stats);
+            let short = if n_k > 1 {
+                let Some(short) = segment(n_k - 1, false)? else {
+                    break;
+                };
+                stats.absorb(&short.stats);
+                Some(short)
+            } else {
+                None
+            };
+            crate::kir::subtract_shards(
+                k,
+                &plan.bound,
+                &plan.monomials,
+                opts,
+                &long,
+                short.as_ref(),
+                &mut stats,
+            )?
+        } else {
+            let Some(part) = segment(n_k, linked)? else {
+                break;
+            };
+            stats.absorb(&part.stats);
+            part
+        };
+        let per_cell = part.vacuum;
+        let order_k = part.hops;
+        for (mono, value) in plan.monomials.iter().zip(&per_cell) {
+            if !value.is_zero() {
+                extra.vacuum.insert(mono.clone(), value.clone());
+            }
+            let Some(vacuum) = vacuum else {
+                continue;
+            };
+            let ring = vacuum.terms.get(mono).cloned().unwrap_or_else(Rational::zero);
+            if *value != ring && crate::fault::self_checks_enabled() {
+                return Err(ClusterError::Stabilizer(format!(
+                    "the order-{k} vacuum energy per cell at exponents {mono:?} is {value} from chain segments but {ring} from the ring; the linked-cluster subtraction is inconsistent"
+                )));
+            }
+        }
+        for ((d, mi), v) in order_k {
+            if v.is_zero() {
+                continue;
+            }
+            if d.unsigned_abs() > k * g.unsigned_abs() {
+                return Err(ClusterError::Stabilizer(format!(
+                    "order {k} moves the particle by {d} cells, more than {k} operators of range {g} can"
+                )));
+            }
+            let series = hops.entry(d).or_default();
+            series.resize(k as usize + 1, Rational::zero());
+            series[k as usize] = &series[k as usize] + &v;
+            terms
+                .entry(d)
+                .or_default()
+                .insert(plan.monomials[mi].clone(), v);
+        }
+        primes_per_order.push(plan.moduli.len());
+        denominators.push(plan.bound.denominator.to_string());
+        extra.bounds.push(plan.bound.clone());
+        stats
+            .wall_ms_per_order
+            .push(t0.elapsed().as_millis() as u64);
+        reached = k;
+    }
+
+    // Every displacement the reached orders can produce, zero or not, to full length.
+    let range = reached as i32 * g;
+    hops.retain(|d, _| d.abs() <= range);
+    for d in -range..=range {
+        hops.entry(d)
+            .or_default()
+            .resize(reached as usize + 1, Rational::zero());
+    }
+    // H_eff is Hermitian and its matrix elements are real: t_δ = t_{−δ}.
+    terms.retain(|d, _| d.abs() <= range);
+    let empty = BTreeMap::new();
+    for (d, series) in &terms {
+        if terms.get(&-d).unwrap_or(&empty) != series {
+            return Err(ClusterError::Stabilizer(format!(
+                "t_{d} ≠ t_{}: the effective Hamiltonian is not Hermitian on the band",
+                -d
+            )));
+        }
+    }
+
+    let series = HoppingSeries {
+        vars: roles.vars.clone(),
+        terms,
+        hops,
+        band,
+        band_row,
+        strip: size,
+        n_qubits: strip.n_qubits,
+        n_ops: dyn_.ops.len(),
+        epsilon_0: dyn_.epsilon_0,
+        requested: max_order,
+        reached,
+        primes_per_order,
+        denominators,
+        stats,
+    };
+    Ok((series, extra))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gauss_rotation_by_quarter_turns() {
+        let a = Gauss { re: 3, im: 5 };
+        assert_eq!(a.times(1, 1), Some(Gauss { re: -5, im: 3 }));
+        assert_eq!(a.times(2, 2), Some(Gauss { re: -6, im: -10 }));
+        assert_eq!(a.times(3, 1), Some(Gauss { re: 5, im: -3 }));
+        assert_eq!(
+            Gauss {
+                re: i128::MAX,
+                im: 0
+            }
+            .times(0, 2),
+            None
+        );
+    }
+
+    #[test]
+    fn assignments_vary_each_integer_once() {
+        let roles = ParamRoles::single("x", &[], &["J", "K"]);
+        let a = test_assignments(&roles);
+        assert_eq!(a.len(), 3);
+        assert_eq!(a[1]["J"], 2);
+        assert_eq!(a[1]["K"], 1);
+        assert_eq!(a[2]["K"], 2);
+    }
+}

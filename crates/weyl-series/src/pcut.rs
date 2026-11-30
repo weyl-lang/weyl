@@ -1,0 +1,1778 @@
+//! Memoized, symmetry-reduced Knetter–Uhrig pCUT solver and deterministic binary disk cache.
+//!
+//! Computes dimensionless effective-Hamiltonian coefficients $C(m) \in \mathbb{Q}$ for
+//! sequences $m = (m_1, \dots, m_k)$ over `allowed_delta_q` with $M(m) = \sum m_i = 0$ and
+//! $C(m) \neq 0$, using:
+//! - Exact 4-way sequence symmetry $\{m, -m, m^{\mathrm{rev}}, -m^{\mathrm{rev}}\}$
+//! - Reachability bounding-box pruning & monotone zero-flow pruning
+//! - Stack-allocated `FastRat` (`i64`/`u64` with `Rational` fallback), `SeqKey`, `FxHasher`
+//! - Canonical little-endian `WEYLPCUT` v1 binary disk cache with FNV-1a checksum.
+
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::fmt;
+use std::fs;
+use std::hash::{BuildHasher, Hash, Hasher};
+use std::io;
+use std::path::Path;
+
+use weyl_num::Rational;
+
+use crate::CoeffTable;
+use crate::flow::{FlowDivergenceError, sgn_i64};
+
+const CACHE_MAGIC: &[u8; 8] = b"WEYLPCUT";
+const CACHE_VERSION: u32 = 1;
+
+/// Errors returned by high-level pCUT generation and cache operations.
+#[derive(Debug)]
+pub enum PcutError {
+    Divergence(FlowDivergenceError),
+    Cache(PcutCacheError),
+}
+
+impl fmt::Display for PcutError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Divergence(e) => write!(f, "{e}"),
+            Self::Cache(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for PcutError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Divergence(e) => Some(e),
+            Self::Cache(e) => Some(e),
+        }
+    }
+}
+
+impl From<FlowDivergenceError> for PcutError {
+    fn from(err: FlowDivergenceError) -> Self {
+        Self::Divergence(err)
+    }
+}
+
+impl From<PcutCacheError> for PcutError {
+    fn from(err: PcutCacheError) -> Self {
+        Self::Cache(err)
+    }
+}
+
+/// Errors returned when encoding, decoding, reading, or writing the pCUT binary cache.
+#[derive(Debug)]
+pub enum PcutCacheError {
+    Io(io::Error),
+    InvalidMagic,
+    UnsupportedVersion(u32),
+    CorruptChecksum,
+    MalformedData(&'static str),
+}
+
+impl fmt::Display for PcutCacheError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "pCUT cache I/O error: {e}"),
+            Self::InvalidMagic => write!(f, "pCUT cache error: invalid magic header"),
+            Self::UnsupportedVersion(v) => {
+                write!(f, "pCUT cache error: unsupported format version {v}")
+            }
+            Self::CorruptChecksum => write!(f, "pCUT cache error: FNV-1a checksum mismatch"),
+            Self::MalformedData(msg) => write!(f, "pCUT cache error: malformed data ({msg})"),
+        }
+    }
+}
+
+impl std::error::Error for PcutCacheError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for PcutCacheError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+/// Sort and deduplicate `allowed_delta_q` in ascending order.
+pub fn canonical_delta_q(allowed_delta_q: &[i32]) -> Vec<i32> {
+    let mut dq = allowed_delta_q.to_vec();
+    dq.sort_unstable();
+    dq.dedup();
+    dq
+}
+
+/// Compute the deterministic cache filename for `(sorted_deduped_delta_q, max_order)`.
+///
+/// Example: `[-2, 0, 2]` at order 14 produces `"pcut_v1_dq_m2_0_p2_ord14.bin"`
+/// (or a hash-suffixed name when `allowed_delta_q` is long).
+pub fn cache_key(allowed_delta_q: &[i32], max_order: u32) -> String {
+    let dq = canonical_delta_q(allowed_delta_q);
+    if dq.len() <= 8 {
+        let parts: Vec<String> = dq
+            .iter()
+            .map(|&n| {
+                if n < 0 {
+                    format!("m{}", n.unsigned_abs())
+                } else if n > 0 {
+                    format!("p{n}")
+                } else {
+                    "0".to_string()
+                }
+            })
+            .collect();
+        let dq_tag = if parts.is_empty() {
+            "empty".to_string()
+        } else {
+            parts.join("_")
+        };
+        format!("pcut_v{CACHE_VERSION}_dq_{dq_tag}_ord{max_order}.bin")
+    } else {
+        let mut h = 0xcbf2_9ce4_8422_2325_u64;
+        for &n in &dq {
+            for b in n.to_le_bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        format!("pcut_v{CACHE_VERSION}_dq_h{h:016x}_ord{max_order}.bin")
+    }
+}
+
+/// Physical energy rescaling factor $\varepsilon_0^{1 - k}$ for order $k$.
+///
+/// - For $k = 0$: $\varepsilon_0^1 = \varepsilon_0$ (the $Q$-operator scale in $H_0 = E_{\mathrm{ref}} + \varepsilon_0 Q$).
+/// - For $k = 1$: $\varepsilon_0^0 = 1$.
+/// - For $k \ge 2$: $\varepsilon_0^{1 - k} = 1 / \varepsilon_0^{k - 1}$.
+///
+/// # Panics
+/// Panics if `energy_quantum == 0`.
+pub fn energy_rescale_factor(energy_quantum: u32, order: u32) -> Rational {
+    assert!(
+        energy_quantum > 0,
+        "energy_quantum (ε₀) must be strictly positive"
+    );
+    let eps = Rational::from_i64(energy_quantum as i64);
+    if order == 0 {
+        return eps;
+    }
+    if order == 1 || energy_quantum == 1 {
+        return Rational::one();
+    }
+    let mut denom = Rational::one();
+    for _ in 0..(order - 1) {
+        denom = &denom * &eps;
+    }
+    denom.inv().expect("energy_quantum > 0 implies denom != 0")
+}
+
+/// Multiply a dimensionless coefficient $C(m)$ by $\varepsilon_0^{1-k}$.
+pub fn apply_energy_scale(coeff: &Rational, energy_quantum: u32, order: u32) -> Rational {
+    let scale = energy_rescale_factor(energy_quantum, order);
+    coeff * &scale
+}
+
+// =============================================================================
+// Allocation-free fast rational arithmetic (`FastRat`)
+// =============================================================================
+
+#[inline]
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    if a == 0 {
+        return b;
+    }
+    if b == 0 {
+        return a;
+    }
+    let shift = (a | b).trailing_zeros();
+    a >>= a.trailing_zeros();
+    loop {
+        b >>= b.trailing_zeros();
+        if a > b {
+            std::mem::swap(&mut a, &mut b);
+        }
+        b -= a;
+        if b == 0 {
+            return a << shift;
+        }
+    }
+}
+
+#[inline]
+fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    if a == 0 {
+        return b;
+    }
+    if b == 0 {
+        return a;
+    }
+    let shift = (a | b).trailing_zeros();
+    a >>= a.trailing_zeros();
+    loop {
+        b >>= b.trailing_zeros();
+        if a > b {
+            std::mem::swap(&mut a, &mut b);
+        }
+        b -= a;
+        if b == 0 {
+            return a << shift;
+        }
+    }
+}
+
+#[inline]
+fn u64_to_rational(d: u64) -> Rational {
+    if d <= i64::MAX as u64 {
+        Rational::from_i64(d as i64)
+    } else {
+        let hi = Rational::from_i64((d >> 1) as i64);
+        let lo = Rational::from_i64((d & 1) as i64);
+        hi * Rational::from_i64(2) + lo
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FastRat {
+    Small(i64, u64),
+    Big(Box<Rational>),
+}
+
+impl FastRat {
+    #[inline]
+    const fn zero() -> Self {
+        Self::Small(0, 1)
+    }
+
+    #[inline]
+    const fn one() -> Self {
+        Self::Small(1, 1)
+    }
+
+    #[inline]
+    fn is_zero(&self) -> bool {
+        match self {
+            Self::Small(n, _) => *n == 0,
+            Self::Big(r) => r.is_zero(),
+        }
+    }
+
+    #[inline]
+    fn neg(&self) -> Self {
+        match self {
+            Self::Small(0, _) => Self::zero(),
+            Self::Small(n, d) => {
+                if let Some(neg_n) = n.checked_neg() {
+                    Self::Small(neg_n, *d)
+                } else {
+                    Self::Big(Box::new(-self.to_rational()))
+                }
+            }
+            Self::Big(r) => Self::Big(Box::new(-(**r).clone())),
+        }
+    }
+
+    #[inline]
+    fn from_i128_u128_unreduced(num: i128, den: u128) -> Option<Self> {
+        if num == 0 {
+            return Some(Self::zero());
+        }
+        let sign = num < 0;
+        let num_mag = num.unsigned_abs();
+        let g = gcd_u128(num_mag, den);
+        let rn_mag = num_mag / g;
+        let rd = den / g;
+        if rd > u64::MAX as u128 {
+            return None;
+        }
+        if !sign {
+            if rn_mag <= i64::MAX as u128 {
+                Some(Self::Small(rn_mag as i64, rd as u64))
+            } else {
+                None
+            }
+        } else if rn_mag <= (i64::MAX as u128) + 1 {
+            let rn = if rn_mag == (i64::MAX as u128) + 1 {
+                i64::MIN
+            } else {
+                -(rn_mag as i64)
+            };
+            Some(Self::Small(rn, rd as u64))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn add(&self, rhs: &Self) -> Self {
+        match (self, rhs) {
+            (Self::Small(0, _), _) => rhs.clone(),
+            (_, Self::Small(0, _)) => self.clone(),
+            (Self::Small(n1, d1), Self::Small(n2, d2)) => {
+                if *d1 == *d2
+                    && let Some(sum) = n1.checked_add(*n2)
+                {
+                    if sum == 0 {
+                        return Self::zero();
+                    }
+                    let g = gcd_u64(sum.unsigned_abs(), *d1);
+                    return Self::Small(sum / (g as i64), *d1 / g);
+                }
+                let g = gcd_u64(*d1, *d2);
+                let d1_g = (*d1 / g) as i128;
+                let d2_g = (*d2 / g) as i128;
+                if let (Some(t1), Some(t2), Some(den)) = (
+                    (*n1 as i128).checked_mul(d2_g),
+                    (*n2 as i128).checked_mul(d1_g),
+                    ((*d1 / g) as u128).checked_mul(*d2 as u128),
+                ) && let Some(num) = t1.checked_add(t2)
+                    && let Some(res) = Self::from_i128_u128_unreduced(num, den)
+                {
+                    return res;
+                }
+                let sum = self.to_rational() + rhs.to_rational();
+                if sum.is_zero() {
+                    Self::zero()
+                } else {
+                    Self::Big(Box::new(sum))
+                }
+            }
+            _ => {
+                let sum = self.to_rational() + rhs.to_rational();
+                if sum.is_zero() {
+                    Self::zero()
+                } else {
+                    Self::Big(Box::new(sum))
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn mul(&self, rhs: &Self) -> Self {
+        match (self, rhs) {
+            (Self::Small(0, _), _) | (_, Self::Small(0, _)) => Self::zero(),
+            (Self::Small(n1, d1), Self::Small(n2, d2)) => {
+                let g1 = gcd_u64(n1.unsigned_abs(), *d2);
+                let g2 = gcd_u64(n2.unsigned_abs(), *d1);
+                let rn1 = (*n1 as i128) / (g1 as i128);
+                let rn2 = (*n2 as i128) / (g2 as i128);
+                let rd1 = (*d1 / g2) as u128;
+                let rd2 = (*d2 / g1) as u128;
+                if let (Some(num), Some(den)) = (rn1.checked_mul(rn2), rd1.checked_mul(rd2))
+                    && num >= i64::MIN as i128
+                    && num <= i64::MAX as i128
+                    && den <= u64::MAX as u128
+                {
+                    return Self::Small(num as i64, den as u64);
+                }
+                Self::Big(Box::new(self.to_rational() * rhs.to_rational()))
+            }
+            _ => {
+                let prod = self.to_rational() * rhs.to_rational();
+                if prod.is_zero() {
+                    Self::zero()
+                } else {
+                    Self::Big(Box::new(prod))
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn mul_i64(&self, k: i64) -> Self {
+        if k == 0 {
+            return Self::zero();
+        }
+        if k == 1 {
+            return self.clone();
+        }
+        if k == -1 {
+            return self.neg();
+        }
+        match self {
+            Self::Small(0, _) => Self::zero(),
+            Self::Small(n, d) => {
+                let g = gcd_u64(k.unsigned_abs(), *d);
+                let rk = (k as i128) / (g as i128);
+                let rd = *d / g;
+                if let Some(num) = (*n as i128).checked_mul(rk)
+                    && num >= i64::MIN as i128
+                    && num <= i64::MAX as i128
+                {
+                    return Self::Small(num as i64, rd);
+                }
+                Self::Big(Box::new(self.to_rational() * Rational::from_i64(k)))
+            }
+            Self::Big(r) => Self::Big(Box::new((**r).clone() * Rational::from_i64(k))),
+        }
+    }
+
+    #[inline]
+    fn div_i64(&self, k: i64) -> Self {
+        debug_assert!(k != 0);
+        if k == 1 {
+            return self.clone();
+        }
+        if k == -1 {
+            return self.neg();
+        }
+        match self {
+            Self::Small(0, _) => Self::zero(),
+            Self::Small(n, d) => {
+                let k_abs = k.unsigned_abs();
+                let g = gcd_u64(n.unsigned_abs(), k_abs);
+                let mut rn = (*n as i128) / (g as i128);
+                if k < 0 {
+                    rn = -rn;
+                }
+                let rk = (k_abs / g) as u128;
+                if let Some(rd) = (*d as u128).checked_mul(rk)
+                    && rn >= i64::MIN as i128
+                    && rn <= i64::MAX as i128
+                    && rd <= u64::MAX as u128
+                {
+                    return Self::Small(rn as i64, rd as u64);
+                }
+                Self::Big(Box::new(self.to_rational() / Rational::from_i64(k)))
+            }
+            Self::Big(r) => Self::Big(Box::new((**r).clone() / Rational::from_i64(k))),
+        }
+    }
+
+    fn to_rational(&self) -> Rational {
+        match self {
+            Self::Small(0, _) => Rational::zero(),
+            Self::Small(n, d) => {
+                if *d <= i64::MAX as u64 {
+                    Rational::new_i64(*n, *d as i64).expect("FastRat denominator is nonzero")
+                } else {
+                    Rational::from_i64(*n) / u64_to_rational(*d)
+                }
+            }
+            Self::Big(r) => (**r).clone(),
+        }
+    }
+}
+
+// =============================================================================
+// FastFlow, SeqKey & FxHasher
+// =============================================================================
+
+#[derive(Clone, Debug)]
+struct FastTerm {
+    p: u32,
+    q: u32,
+    coeff: FastRat,
+}
+
+#[derive(Clone, Debug, Default)]
+struct FastFlow {
+    terms: Vec<FastTerm>,
+}
+
+impl FastFlow {
+    #[inline]
+    fn zero() -> Self {
+        Self { terms: Vec::new() }
+    }
+
+    #[inline]
+    fn is_zero(&self) -> bool {
+        self.terms.is_empty()
+    }
+
+    #[inline]
+    fn from_single(delta_q: i32) -> Self {
+        Self {
+            terms: vec![FastTerm {
+                p: 0,
+                q: delta_q.unsigned_abs(),
+                coeff: FastRat::one(),
+            }],
+        }
+    }
+
+    fn from_raw_scratch(raw: &mut Vec<FastTerm>) -> Self {
+        if raw.is_empty() {
+            return Self::zero();
+        }
+        raw.sort_unstable_by_key(|a| (a.q, a.p));
+        let mut merged: Vec<FastTerm> = Vec::with_capacity(raw.len());
+        for term in raw.drain(..) {
+            if term.coeff.is_zero() {
+                continue;
+            }
+            if let Some(last) = merged.last_mut()
+                && last.q == term.q
+                && last.p == term.p
+            {
+                last.coeff = last.coeff.add(&term.coeff);
+                if last.coeff.is_zero() {
+                    merged.pop();
+                }
+                continue;
+            }
+            merged.push(term);
+        }
+        Self { terms: merged }
+    }
+
+    fn limit_l_inf(&self) -> Rational {
+        let mut constant = FastRat::zero();
+        for t in &self.terms {
+            if t.q > 0 {
+                break;
+            }
+            if !t.coeff.is_zero() {
+                assert_eq!(
+                    t.p,
+                    0,
+                    "pCUT flow diverged: secular term ({}) * l^{} with q = 0 (requires q == 0 => p == 0)",
+                    t.coeff.to_rational(),
+                    t.p
+                );
+                constant = t.coeff.clone();
+            }
+        }
+        constant.to_rational()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum SeqKey {
+    Inline { len: u8, buf: [i32; 16] },
+    Heap(Vec<i32>),
+}
+
+impl SeqKey {
+    #[inline]
+    fn as_slice(&self) -> &[i32] {
+        match self {
+            Self::Inline { len, buf } => &buf[..(*len as usize)],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+impl Hash for SeqKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let slice = self.as_slice();
+        state.write_usize(slice.len());
+        for &x in slice {
+            state.write_i32(x);
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct FxBuildHasher;
+
+impl BuildHasher for FxBuildHasher {
+    type Hasher = FxHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FxHasher { hash: 0 }
+    }
+}
+
+struct FxHasher {
+    hash: u64,
+}
+
+impl FxHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+
+    #[inline]
+    fn add_word(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    #[allow(clippy::chunks_exact_to_as_chunks)]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let w = u64::from_le_bytes(chunk.try_into().unwrap());
+            self.add_word(w);
+        }
+        for &b in chunks.remainder() {
+            self.add_word(b as u64);
+        }
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add_word(i as u64);
+    }
+
+    #[inline]
+    fn write_i32(&mut self, i: i32) {
+        self.add_word(i as u64);
+    }
+}
+
+type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
+
+#[inline]
+fn cand_elem(seq: &[i32], idx: usize, kind: u8) -> i32 {
+    let k = seq.len();
+    match kind {
+        0 => seq[idx],
+        1 => seq[idx]
+            .checked_neg()
+            .expect("delta_q == i32::MIN cannot be negated"),
+        2 => seq[k - 1 - idx],
+        3 => seq[k - 1 - idx]
+            .checked_neg()
+            .expect("delta_q == i32::MIN cannot be negated"),
+        _ => unreachable!(),
+    }
+}
+
+#[inline]
+fn compare_candidates(seq: &[i32], a_kind: u8, b_kind: u8) -> Ordering {
+    for idx in 0..seq.len() {
+        let va = cand_elem(seq, idx, a_kind);
+        let vb = cand_elem(seq, idx, b_kind);
+        match va.cmp(&vb) {
+            Ordering::Equal => continue,
+            ord => return ord,
+        }
+    }
+    Ordering::Equal
+}
+
+/// Canonicalize `seq` under the 4-way Knetter–Uhrig symmetry $\{m, -m, m^{\mathrm{rev}}, -m^{\mathrm{rev}}\}$.
+///
+/// Returns `(canon_key, sign)` where `sign` is `+1`, `-1`, or `0` (meaning $F(l; m) \equiv 0$ by
+/// antisymmetry with its own image).
+fn canonicalize_seq(seq: &[i32]) -> (SeqKey, i8) {
+    let flip_sign: i8 = if (seq.len() & 1) == 1 { 1 } else { -1 };
+    let sign_of = [1_i8, flip_sign, flip_sign, 1_i8];
+    let mut best_kind = 0_u8;
+    let mut best_sign = 1_i8;
+    let mut identical_zero = false;
+
+    for kind in 1_u8..4 {
+        match compare_candidates(seq, kind, best_kind) {
+            Ordering::Less => {
+                best_kind = kind;
+                best_sign = sign_of[kind as usize];
+                identical_zero = false;
+            }
+            Ordering::Equal => {
+                if sign_of[kind as usize] != best_sign {
+                    identical_zero = true;
+                }
+            }
+            Ordering::Greater => {}
+        }
+    }
+
+    if identical_zero {
+        return (
+            SeqKey::Inline {
+                len: 0,
+                buf: [0; 16],
+            },
+            0,
+        );
+    }
+
+    let len = seq.len();
+    let key = if len <= 16 {
+        let mut buf = [0_i32; 16];
+        for (i, slot) in buf[..len].iter_mut().enumerate() {
+            *slot = cand_elem(seq, i, best_kind);
+        }
+        SeqKey::Inline {
+            len: len as u8,
+            buf,
+        }
+    } else {
+        let mut v = Vec::with_capacity(len);
+        for i in 0..len {
+            v.push(cand_elem(seq, i, best_kind));
+        }
+        SeqKey::Heap(v)
+    };
+    (key, best_sign)
+}
+
+#[inline]
+fn all_same_sgn(seq: &[i32]) -> bool {
+    let first_sgn = seq[0].signum();
+    seq[1..].iter().all(|&x| x.signum() == first_sgn)
+}
+
+fn coalesce_rhs_in_place(rhs_raw: &mut Vec<FastTerm>) {
+    if rhs_raw.is_empty() {
+        return;
+    }
+    rhs_raw.sort_unstable_by_key(|a| (a.q, a.p));
+    let mut write = 0;
+    for read in 0..rhs_raw.len() {
+        if rhs_raw[read].coeff.is_zero() {
+            continue;
+        }
+        if write > 0
+            && rhs_raw[write - 1].q == rhs_raw[read].q
+            && rhs_raw[write - 1].p == rhs_raw[read].p
+        {
+            let sum = rhs_raw[write - 1].coeff.add(&rhs_raw[read].coeff);
+            if sum.is_zero() {
+                write -= 1;
+            } else {
+                rhs_raw[write - 1].coeff = sum;
+            }
+        } else {
+            if write != read {
+                rhs_raw.swap(write, read);
+            }
+            write += 1;
+        }
+    }
+    rhs_raw.truncate(write);
+}
+
+fn accumulate_splits_rhs(
+    seq: &[i32],
+    memo: &[FxHashMap<SeqKey, FastFlow>],
+    rhs_raw: &mut Vec<FastTerm>,
+) {
+    rhs_raw.clear();
+    let n = seq.len();
+    let total_sum: i64 = seq.iter().map(|&x| x as i64).sum();
+    let mut left_sum: i64 = 0;
+
+    for split in 1..n {
+        left_sum += seq[split - 1] as i64;
+        let right_sum = total_sum - left_sum;
+        let sgn_diff = sgn_i64(left_sum) - sgn_i64(right_sum);
+        if sgn_diff == 0 {
+            continue;
+        }
+        let (left_key, left_sym) = canonicalize_seq(&seq[..split]);
+        if left_sym == 0 {
+            continue;
+        }
+        let f_left = memo[split]
+            .get(&left_key)
+            .expect("left sub-sequence must be present in layered memo");
+        if f_left.is_zero() {
+            continue;
+        }
+        let (right_key, right_sym) = canonicalize_seq(&seq[split..]);
+        if right_sym == 0 {
+            continue;
+        }
+        let f_right = memo[n - split]
+            .get(&right_key)
+            .expect("right sub-sequence must be present in layered memo");
+        if f_right.is_zero() {
+            continue;
+        }
+
+        let scale = sgn_diff * (left_sym as i64) * (right_sym as i64);
+        for ta in &f_left.terms {
+            for tb in &f_right.terms {
+                let coeff = ta.coeff.mul(&tb.coeff).mul_i64(scale);
+                if !coeff.is_zero() {
+                    rhs_raw.push(FastTerm {
+                        p: ta.p + tb.p,
+                        q: ta.q + tb.q,
+                        coeff,
+                    });
+                }
+            }
+        }
+    }
+    coalesce_rhs_in_place(rhs_raw);
+}
+
+fn integrate_fast_flow(mu: u32, rhs: &[FastTerm], out_raw: &mut Vec<FastTerm>) -> FastFlow {
+    if rhs.is_empty() {
+        return FastFlow::zero();
+    }
+    out_raw.clear();
+    let mut i = 0;
+    while i < rhs.len() {
+        let q = rhs[i].q;
+        let start = i;
+        while i < rhs.len() && rhs[i].q == q {
+            i += 1;
+        }
+        let group = &rhs[start..i];
+        if q == mu {
+            for t in group {
+                let p_next = t.p + 1;
+                let coeff = t.coeff.div_i64(p_next as i64);
+                if !coeff.is_zero() {
+                    out_raw.push(FastTerm {
+                        p: p_next,
+                        q: mu,
+                        coeff,
+                    });
+                }
+            }
+        } else {
+            let alpha = (q as i64) - (mu as i64);
+            let mut idx = group.len();
+            let p_max = group[idx - 1].p;
+            let mut c = FastRat::zero();
+            for r in (0..=p_max).rev() {
+                let mut b = FastRat::zero();
+                if idx > 0 && group[idx - 1].p == r {
+                    idx -= 1;
+                    b = group[idx].coeff.clone();
+                }
+                let numer = if c.is_zero() {
+                    b
+                } else {
+                    b.add(&c.mul_i64((r + 1) as i64))
+                };
+                c = numer.div_i64(alpha);
+                if !c.is_zero() {
+                    out_raw.push(FastTerm {
+                        p: r,
+                        q,
+                        coeff: c.neg(),
+                    });
+                }
+            }
+            if !c.is_zero() {
+                out_raw.push(FastTerm {
+                    p: 0,
+                    q: mu,
+                    coeff: c,
+                });
+            }
+        }
+    }
+    FastFlow::from_raw_scratch(out_raw)
+}
+
+fn integrate_zero_mode_fast(rhs: &[FastTerm]) -> Option<Rational> {
+    if rhs.is_empty() {
+        return None;
+    }
+    let mut total = FastRat::zero();
+    let mut i = 0;
+    while i < rhs.len() {
+        let q = rhs[i].q;
+        let start = i;
+        while i < rhs.len() && rhs[i].q == q {
+            i += 1;
+        }
+        let group = &rhs[start..i];
+        if q == 0 {
+            if let Some(bad) = group.iter().find(|t| !t.coeff.is_zero()) {
+                let p_next = bad.p + 1;
+                panic!(
+                    "pCUT flow diverged: secular term ({}) * l^{p_next} with q = 0 (requires q == 0 => p == 0)",
+                    bad.coeff.div_i64(p_next as i64).to_rational()
+                );
+            }
+            continue;
+        }
+        let q_i64 = q as i64;
+        let mut idx = group.len();
+        let p_max = group[idx - 1].p;
+        let mut c = FastRat::zero();
+        for r in (0..=p_max).rev() {
+            let mut b = FastRat::zero();
+            if idx > 0 && group[idx - 1].p == r {
+                idx -= 1;
+                b = group[idx].coeff.clone();
+            }
+            let numer = if c.is_zero() {
+                b
+            } else {
+                b.add(&c.mul_i64((r + 1) as i64))
+            };
+            c = numer.div_i64(q_i64);
+        }
+        total = total.add(&c);
+    }
+    if total.is_zero() {
+        None
+    } else {
+        Some(total.to_rational())
+    }
+}
+
+struct SolverScratch {
+    rhs_raw: Vec<FastTerm>,
+    out_raw: Vec<FastTerm>,
+}
+
+impl SolverScratch {
+    fn new() -> Self {
+        Self {
+            rhs_raw: Vec::with_capacity(256),
+            out_raw: Vec::with_capacity(256),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dfs_intermediate_layer(
+    dq: &[i32],
+    min_n: i64,
+    max_n: i64,
+    target_len: usize,
+    max_order: usize,
+    depth: usize,
+    cur_sum: i64,
+    cur_seq: &mut [i32],
+    memo: &mut [FxHashMap<SeqKey, FastFlow>],
+    limit_cache: &mut FxHashMap<SeqKey, Option<Rational>>,
+    entries: &mut Vec<(Vec<i32>, Rational)>,
+    scratch: &mut SolverScratch,
+) {
+    let rem = (max_order - depth) as i64;
+    if cur_sum + rem * min_n > 0 || cur_sum + rem * max_n < 0 {
+        return;
+    }
+
+    if depth == target_len {
+        let seq = &cur_seq[..target_len];
+        let (canon_key, sym_sign) = canonicalize_seq(seq);
+        if sym_sign == 0 {
+            return;
+        }
+        if !memo[target_len].contains_key(&canon_key) {
+            let flow = if target_len == 1 {
+                FastFlow::from_single(canon_key.as_slice()[0])
+            } else if all_same_sgn(canon_key.as_slice()) {
+                FastFlow::zero()
+            } else {
+                let canon_slice = canon_key.as_slice();
+                let mu = canon_slice
+                    .iter()
+                    .map(|&x| x as i64)
+                    .sum::<i64>()
+                    .unsigned_abs() as u32;
+                accumulate_splits_rhs(canon_slice, memo, &mut scratch.rhs_raw);
+                integrate_fast_flow(mu, &scratch.rhs_raw, &mut scratch.out_raw)
+            };
+            memo[target_len].insert(canon_key.clone(), flow);
+        }
+
+        if cur_sum == 0 {
+            let c_opt = if let Some(cached) = limit_cache.get(&canon_key) {
+                cached.clone()
+            } else {
+                let flow = &memo[target_len][&canon_key];
+                let computed = if flow.is_zero() {
+                    None
+                } else {
+                    let val = flow.limit_l_inf();
+                    if val.is_zero() { None } else { Some(val) }
+                };
+                limit_cache.insert(canon_key, computed.clone());
+                computed
+            };
+
+            if let Some(c_canon) = c_opt {
+                let c = if sym_sign < 0 { -c_canon } else { c_canon };
+                entries.push((seq.to_vec(), c));
+            }
+        }
+        return;
+    }
+
+    for &n in dq {
+        cur_seq[depth] = n;
+        dfs_intermediate_layer(
+            dq,
+            min_n,
+            max_n,
+            target_len,
+            max_order,
+            depth + 1,
+            cur_sum + (n as i64),
+            cur_seq,
+            memo,
+            limit_cache,
+            entries,
+            scratch,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dfs_top_layer(
+    dq: &[i32],
+    min_n: i64,
+    max_n: i64,
+    max_order: usize,
+    depth: usize,
+    cur_sum: i64,
+    cur_seq: &mut [i32],
+    memo: &[FxHashMap<SeqKey, FastFlow>],
+    top_cache: &mut FxHashMap<SeqKey, Option<Rational>>,
+    entries: &mut Vec<(Vec<i32>, Rational)>,
+    scratch: &mut SolverScratch,
+) {
+    let rem = (max_order - depth) as i64;
+    if cur_sum + rem * min_n > 0 || cur_sum + rem * max_n < 0 {
+        return;
+    }
+
+    if depth + 1 == max_order {
+        let needed = -cur_sum;
+        if let Ok(needed_i32) = i32::try_from(needed)
+            && dq.binary_search(&needed_i32).is_ok()
+        {
+            cur_seq[depth] = needed_i32;
+            let seq = &cur_seq[..max_order];
+            let (canon_key, sym_sign) = canonicalize_seq(seq);
+            if sym_sign == 0 {
+                return;
+            }
+            let c_opt = if let Some(cached) = top_cache.get(&canon_key) {
+                cached.clone()
+            } else {
+                let computed = if max_order == 1 {
+                    Some(Rational::one())
+                } else if all_same_sgn(canon_key.as_slice()) {
+                    None
+                } else {
+                    accumulate_splits_rhs(canon_key.as_slice(), memo, &mut scratch.rhs_raw);
+                    integrate_zero_mode_fast(&scratch.rhs_raw)
+                };
+                top_cache.insert(canon_key, computed.clone());
+                computed
+            };
+
+            if let Some(c_canon) = c_opt {
+                let c = if sym_sign < 0 { -c_canon } else { c_canon };
+                entries.push((seq.to_vec(), c));
+            }
+        }
+        return;
+    }
+
+    for &n in dq {
+        cur_seq[depth] = n;
+        dfs_top_layer(
+            dq,
+            min_n,
+            max_n,
+            max_order,
+            depth + 1,
+            cur_sum + (n as i64),
+            cur_seq,
+            memo,
+            top_cache,
+            entries,
+            scratch,
+        );
+    }
+}
+
+/// Compute all dimensionless pCUT [`CoeffTable`]s for orders `0..=max_order` over `allowed_delta_q`.
+///
+/// Entries in each table satisfy $M(m) = \sum m_i = 0$ and $C(m) \neq 0$, sorted
+/// canonically in strict lexicographical order by `m`.
+pub fn compute_pcut_tables(allowed_delta_q: &[i32], max_order: u32) -> Vec<CoeffTable> {
+    let dq = canonical_delta_q(allowed_delta_q);
+    let max_ord = max_order as usize;
+    let mut tables = Vec::with_capacity(max_ord + 1);
+    tables.push(CoeffTable {
+        order: 0,
+        entries: vec![(Vec::new(), Rational::one())],
+    });
+    if max_ord == 0 {
+        return tables;
+    }
+
+    if dq.is_empty() || dq[0] > 0 || *dq.last().unwrap() < 0 {
+        for ord in 1..=max_order {
+            tables.push(CoeffTable {
+                order: ord,
+                entries: Vec::new(),
+            });
+        }
+        return tables;
+    }
+
+    let min_n = dq[0] as i64;
+    let max_n = *dq.last().unwrap() as i64;
+
+    let mut memo: Vec<FxHashMap<SeqKey, FastFlow>> = (0..max_ord)
+        .map(|_| FxHashMap::with_hasher(FxBuildHasher))
+        .collect();
+    let mut cur_seq = vec![0_i32; max_ord];
+    let mut scratch = SolverScratch::new();
+
+    for r in 1..max_ord {
+        let mut limit_cache: FxHashMap<SeqKey, Option<Rational>> =
+            FxHashMap::with_hasher(FxBuildHasher);
+        let mut entries = Vec::new();
+        dfs_intermediate_layer(
+            &dq,
+            min_n,
+            max_n,
+            r,
+            max_ord,
+            0,
+            0,
+            &mut cur_seq,
+            &mut memo,
+            &mut limit_cache,
+            &mut entries,
+            &mut scratch,
+        );
+        debug_assert!(entries.windows(2).all(|w| w[0].0 < w[1].0));
+        tables.push(CoeffTable {
+            order: r as u32,
+            entries,
+        });
+    }
+
+    let mut top_cache: FxHashMap<SeqKey, Option<Rational>> = FxHashMap::with_hasher(FxBuildHasher);
+    let mut top_entries = Vec::new();
+    dfs_top_layer(
+        &dq,
+        min_n,
+        max_n,
+        max_ord,
+        0,
+        0,
+        &mut cur_seq,
+        &memo,
+        &mut top_cache,
+        &mut top_entries,
+        &mut scratch,
+    );
+    debug_assert!(top_entries.windows(2).all(|w| w[0].0 < w[1].0));
+    tables.push(CoeffTable {
+        order: max_order,
+        entries: top_entries,
+    });
+
+    tables
+}
+
+// =============================================================================
+// Deterministic Binary Disk Cache (`WEYLPCUT` v1 + FNV-1a checksum)
+// =============================================================================
+
+#[inline]
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn encode_rational(buf: &mut Vec<u8>, r: &Rational) {
+    let num_bytes = r.numer().to_signed_bytes_le();
+    let den_bytes = r.denom().to_bytes_le();
+    buf.extend_from_slice(&(num_bytes.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&num_bytes);
+    buf.extend_from_slice(&(den_bytes.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&den_bytes);
+}
+
+fn is_canonical_signed_le(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    if bytes.len() == 1 {
+        return true;
+    }
+    let last = bytes[bytes.len() - 1];
+    let prev = bytes[bytes.len() - 2];
+    if last == 0x00 && (prev & 0x80) == 0 {
+        return false;
+    }
+    if last == 0xff && (prev & 0x80) != 0 {
+        return false;
+    }
+    true
+}
+
+fn is_canonical_unsigned_le(bytes: &[u8]) -> bool {
+    !bytes.is_empty() && *bytes.last().unwrap() != 0
+}
+
+fn unsigned_bytes_to_rational(bytes: &[u8]) -> Rational {
+    // Fold in 56-bit (7-byte) chunks from MSB to LSB so 2^56 fits in i64.
+    let base = Rational::from_i64(1_i64 << 56);
+    let mut acc = Rational::zero();
+    let mut pos = bytes.len();
+    let rem = pos % 7;
+    if rem > 0 {
+        pos -= rem;
+        let mut chunk = [0_u8; 8];
+        chunk[..rem].copy_from_slice(&bytes[pos..pos + rem]);
+        let val = u64::from_le_bytes(chunk) as i64;
+        acc = Rational::from_i64(val);
+    }
+    while pos >= 7 {
+        pos -= 7;
+        let mut chunk = [0_u8; 8];
+        chunk[..7].copy_from_slice(&bytes[pos..pos + 7]);
+        let val = u64::from_le_bytes(chunk) as i64;
+        acc = &acc * &base + Rational::from_i64(val);
+    }
+    acc
+}
+
+fn signed_bytes_to_rational(bytes: &[u8]) -> Rational {
+    let is_neg = (*bytes.last().unwrap() & 0x80) != 0;
+    if !is_neg {
+        return unsigned_bytes_to_rational(bytes);
+    }
+    let mut mag = vec![0_u8; bytes.len()];
+    let mut carry = 1_u16;
+    for (dst, &src) in mag.iter_mut().zip(bytes.iter()) {
+        let sum = (!src) as u16 + carry;
+        *dst = (sum & 0xff) as u8;
+        carry = sum >> 8;
+    }
+    -unsigned_bytes_to_rational(&mag)
+}
+
+fn decode_rational(num_bytes: &[u8], den_bytes: &[u8]) -> Result<Rational, PcutCacheError> {
+    if !is_canonical_signed_le(num_bytes) || !is_canonical_unsigned_le(den_bytes) {
+        return Err(PcutCacheError::MalformedData(
+            "non-canonical rational byte encoding",
+        ));
+    }
+    if num_bytes == [0] {
+        return Err(PcutCacheError::MalformedData(
+            "zero coefficient cannot appear in CoeffTable",
+        ));
+    }
+    if num_bytes.len() <= 8 && den_bytes.len() <= 8 {
+        let fill = if (*num_bytes.last().unwrap() & 0x80) != 0 {
+            0xff
+        } else {
+            0x00
+        };
+        let mut n_buf = [fill; 8];
+        n_buf[..num_bytes.len()].copy_from_slice(num_bytes);
+        let n = i64::from_le_bytes(n_buf);
+
+        let mut d_buf = [0_u8; 8];
+        d_buf[..den_bytes.len()].copy_from_slice(den_bytes);
+        let d = u64::from_le_bytes(d_buf);
+        if d == 0 {
+            return Err(PcutCacheError::MalformedData("zero rational denominator"));
+        }
+        if d <= i64::MAX as u64 {
+            return Rational::new_i64(n, d as i64)
+                .map_err(|_| PcutCacheError::MalformedData("invalid rational"));
+        }
+    }
+
+    let n_rat = signed_bytes_to_rational(num_bytes);
+    let d_rat = unsigned_bytes_to_rational(den_bytes);
+    if d_rat.is_zero() {
+        return Err(PcutCacheError::MalformedData("zero rational denominator"));
+    }
+    let r = n_rat / d_rat;
+    // Ensure reduced canonical representation matches input bytes.
+    if r.numer().to_signed_bytes_le() != num_bytes || r.denom().to_bytes_le() != den_bytes {
+        return Err(PcutCacheError::MalformedData("unreduced rational in cache"));
+    }
+    Ok(r)
+}
+
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.bytes.len() - self.pos
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8], PcutCacheError> {
+        if self.remaining() < n {
+            return Err(PcutCacheError::MalformedData("unexpected EOF"));
+        }
+        let slice = &self.bytes[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(slice)
+    }
+
+    fn read_u8(&mut self) -> Result<u8, PcutCacheError> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn read_u32(&mut self) -> Result<u32, PcutCacheError> {
+        let s = self.take(4)?;
+        Ok(u32::from_le_bytes(s.try_into().unwrap()))
+    }
+
+    fn read_i32(&mut self) -> Result<i32, PcutCacheError> {
+        let s = self.take(4)?;
+        Ok(i32::from_le_bytes(s.try_into().unwrap()))
+    }
+
+    fn read_u64(&mut self) -> Result<u64, PcutCacheError> {
+        let s = self.take(8)?;
+        Ok(u64::from_le_bytes(s.try_into().unwrap()))
+    }
+}
+
+/// Encode `(allowed_delta_q, tables)` into the canonical `WEYLPCUT` v1 binary format
+/// with trailing 64-bit FNV-1a checksum.
+///
+/// Re-encoding the output of [`decode_cache`] is guaranteed to produce identical bytes.
+pub fn encode_cache(allowed_delta_q: &[i32], tables: &[CoeffTable]) -> Vec<u8> {
+    let dq = canonical_delta_q(allowed_delta_q);
+    let max_order = tables
+        .iter()
+        .map(|t| t.order)
+        .max()
+        .unwrap_or(0)
+        .max(tables.len().saturating_sub(1) as u32);
+    let indexed_mode = dq.len() <= 256;
+
+    let mut dq_index: Option<FxHashMap<i32, u8>> = if indexed_mode {
+        let mut map = FxHashMap::with_hasher(FxBuildHasher);
+        for (idx, &val) in dq.iter().enumerate() {
+            map.insert(val, idx as u8);
+        }
+        Some(map)
+    } else {
+        None
+    };
+
+    let estimated_entries: usize = tables.iter().map(|t| t.entries.len()).sum();
+    let mut buf = Vec::with_capacity(64 + dq.len() * 4 + estimated_entries * 24);
+
+    buf.extend_from_slice(CACHE_MAGIC);
+    buf.extend_from_slice(&CACHE_VERSION.to_le_bytes());
+    buf.extend_from_slice(&max_order.to_le_bytes());
+    buf.extend_from_slice(&(dq.len() as u32).to_le_bytes());
+    for &n in &dq {
+        buf.extend_from_slice(&n.to_le_bytes());
+    }
+    buf.push(if indexed_mode { 1 } else { 0 });
+
+    // Index tables by order 0..=max_order.
+    let mut by_order: Vec<Option<&CoeffTable>> = vec![None; (max_order as usize) + 1];
+    for t in tables {
+        if (t.order as usize) < by_order.len() {
+            by_order[t.order as usize] = Some(t);
+        }
+    }
+
+    for (ord, slot) in by_order.iter().enumerate() {
+        buf.extend_from_slice(&(ord as u32).to_le_bytes());
+        let Some(table) = slot else {
+            buf.extend_from_slice(&0_u64.to_le_bytes());
+            continue;
+        };
+
+        // Ensure canonical strictly-sorted nonzero entries even if caller passed unsorted data.
+        let mut clean_refs: Vec<&(Vec<i32>, Rational)> = table
+            .entries
+            .iter()
+            .filter(|(m, c)| m.len() == ord && !c.is_zero())
+            .collect();
+        let already_sorted = clean_refs.windows(2).all(|w| w[0].0 < w[1].0);
+        if !already_sorted {
+            clean_refs.sort_by(|a, b| a.0.cmp(&b.0));
+            clean_refs.dedup_by(|a, b| a.0 == b.0);
+        }
+
+        buf.extend_from_slice(&(clean_refs.len() as u64).to_le_bytes());
+        for &(m, c) in &clean_refs {
+            if let Some(ref map) = dq_index {
+                for &elem in m {
+                    let idx = *map
+                        .get(&elem)
+                        .expect("sequence element must belong to allowed_delta_q");
+                    buf.push(idx);
+                }
+            } else {
+                for &elem in m {
+                    buf.extend_from_slice(&elem.to_le_bytes());
+                }
+            }
+            encode_rational(&mut buf, c);
+        }
+    }
+    // Silence unused mut warning if indexed_mode wasn't mutated.
+    let _ = &mut dq_index;
+
+    let checksum = fnv1a_64(&buf);
+    buf.extend_from_slice(&checksum.to_le_bytes());
+    buf
+}
+
+/// Decode and verify a `WEYLPCUT` v1 binary cache buffer.
+pub fn decode_cache(bytes: &[u8]) -> Result<(Vec<i32>, Vec<CoeffTable>), PcutCacheError> {
+    if bytes.len() < 8 + 4 + 4 + 4 + 1 + 8 {
+        return Err(PcutCacheError::MalformedData("cache buffer too short"));
+    }
+    if &bytes[0..8] != CACHE_MAGIC {
+        return Err(PcutCacheError::InvalidMagic);
+    }
+
+    let payload_len = bytes.len() - 8;
+    let stored_checksum = u64::from_le_bytes(bytes[payload_len..].try_into().unwrap());
+    let computed_checksum = fnv1a_64(&bytes[..payload_len]);
+    if stored_checksum != computed_checksum {
+        return Err(PcutCacheError::CorruptChecksum);
+    }
+
+    let mut cur = Cursor::new(&bytes[..payload_len]);
+    let _magic = cur.take(8)?;
+    let version = cur.read_u32()?;
+    if version != CACHE_VERSION {
+        return Err(PcutCacheError::UnsupportedVersion(version));
+    }
+
+    let max_order = cur.read_u32()?;
+    let n_allowed = cur.read_u32()? as usize;
+    let mut dq = Vec::with_capacity(n_allowed);
+    for _ in 0..n_allowed {
+        let val = cur.read_i32()?;
+        if let Some(&prev) = dq.last()
+            && val <= prev
+        {
+            return Err(PcutCacheError::MalformedData(
+                "allowed_delta_q must be strictly increasing",
+            ));
+        }
+        dq.push(val);
+    }
+
+    let mode = cur.read_u8()?;
+    let indexed_mode = match mode {
+        1 => {
+            if dq.len() > 256 {
+                return Err(PcutCacheError::MalformedData(
+                    "indexed mode requires <= 256 allowed_delta_q entries",
+                ));
+            }
+            true
+        }
+        0 => false,
+        _ => {
+            return Err(PcutCacheError::MalformedData(
+                "invalid sequence encoding mode",
+            ));
+        }
+    };
+
+    let n_orders = (max_order as usize) + 1;
+    let mut tables = Vec::with_capacity(n_orders);
+    for expected_ord in 0..n_orders {
+        let ord = cur.read_u32()?;
+        if ord as usize != expected_ord {
+            return Err(PcutCacheError::MalformedData("out-of-order table header"));
+        }
+        let n_entries = cur.read_u64()? as usize;
+        // Guard against impossible preallocations on corrupted headers.
+        if n_entries > cur.remaining() {
+            return Err(PcutCacheError::MalformedData(
+                "entry count exceeds remaining bytes",
+            ));
+        }
+        let mut entries = Vec::with_capacity(n_entries);
+        for _ in 0..n_entries {
+            let mut m = Vec::with_capacity(expected_ord);
+            if indexed_mode {
+                let raw_idx = cur.take(expected_ord)?;
+                for &idx in raw_idx {
+                    let val = *dq
+                        .get(idx as usize)
+                        .ok_or(PcutCacheError::MalformedData("delta_q index out of bounds"))?;
+                    m.push(val);
+                }
+            } else {
+                for _ in 0..expected_ord {
+                    m.push(cur.read_i32()?);
+                }
+            }
+            if let Some((prev_m, _)) = entries.last()
+                && m <= *prev_m
+            {
+                return Err(PcutCacheError::MalformedData(
+                    "CoeffTable entries must be strictly sorted",
+                ));
+            }
+
+            let num_len = cur.read_u32()? as usize;
+            let num_bytes = cur.take(num_len)?;
+            let den_len = cur.read_u32()? as usize;
+            let den_bytes = cur.take(den_len)?;
+            let coeff = decode_rational(num_bytes, den_bytes)?;
+            entries.push((m, coeff));
+        }
+        tables.push(CoeffTable {
+            order: ord,
+            entries,
+        });
+    }
+
+    if cur.remaining() != 0 {
+        return Err(PcutCacheError::MalformedData(
+            "trailing bytes before checksum",
+        ));
+    }
+
+    Ok((dq, tables))
+}
+
+/// Atomically save encoded cache bytes to `path` (via temp file + rename in the same directory).
+pub fn save_cache_file(
+    path: &Path,
+    allowed_delta_q: &[i32],
+    tables: &[CoeffTable],
+) -> Result<(), PcutCacheError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let bytes = encode_cache(allowed_delta_q, tables);
+    let pid = std::process::id();
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("pcut_cache");
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{pid}"));
+    fs::write(&tmp_path, &bytes)?;
+    fs::rename(&tmp_path, path)?;
+    Ok(())
+}
+
+/// Read and decode a `WEYLPCUT` v1 binary cache file from `path`.
+pub fn load_cache_file(path: &Path) -> Result<(Vec<i32>, Vec<CoeffTable>), PcutCacheError> {
+    let bytes = fs::read(path)?;
+    decode_cache(&bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::flow::solve_flow_sequence;
+
+    #[test]
+    fn canonical_delta_q_and_cache_key_normalize_inputs() {
+        assert_eq!(canonical_delta_q(&[2, -2, 0, 2, -2]), vec![-2, 0, 2]);
+        assert_eq!(cache_key(&[2, 0, -2], 14), "pcut_v1_dq_m2_0_p2_ord14.bin");
+        assert_eq!(cache_key(&[2, 0, -2, -2], 14), cache_key(&[-2, 0, 2], 14));
+    }
+
+    #[test]
+    fn energy_rescale_factor_matches_eps0_one_minus_k() {
+        assert_eq!(energy_rescale_factor(2, 0), Rational::from_i64(2));
+        assert_eq!(energy_rescale_factor(2, 1), Rational::one());
+        assert_eq!(
+            energy_rescale_factor(2, 2),
+            Rational::new_i64(1, 2).unwrap()
+        );
+        assert_eq!(
+            energy_rescale_factor(2, 3),
+            Rational::new_i64(1, 4).unwrap()
+        );
+        assert_eq!(
+            energy_rescale_factor(2, 4),
+            Rational::new_i64(1, 8).unwrap()
+        );
+
+        let c2 = Rational::new_i64(-1, 2).unwrap();
+        assert_eq!(
+            apply_energy_scale(&c2, 2, 2),
+            Rational::new_i64(-1, 4).unwrap()
+        );
+    }
+
+    #[test]
+    fn order_three_and_four_closed_form_checks() {
+        let tables = compute_pcut_tables(&[-2, 0, 2], 4);
+        assert_eq!(tables.len(), 5);
+        assert_eq!(tables[0].entries, vec![(vec![], Rational::one())]);
+        assert_eq!(tables[1].entries, vec![(vec![0], Rational::one())]);
+        assert_eq!(
+            tables[2].entries,
+            vec![
+                (vec![-2, 2], Rational::new_i64(-1, 2).unwrap()),
+                (vec![2, -2], Rational::new_i64(1, 2).unwrap()),
+            ]
+        );
+
+        let r_pos_quarter = Rational::new_i64(1, 4).unwrap();
+        let r_neg_eighth = Rational::new_i64(-1, 8).unwrap();
+        assert_eq!(
+            tables[3].entries,
+            vec![
+                (vec![-2, 0, 2], r_pos_quarter.clone()),
+                (vec![-2, 2, 0], r_neg_eighth.clone()),
+                (vec![0, -2, 2], r_neg_eighth.clone()),
+                (vec![0, 2, -2], r_neg_eighth.clone()),
+                (vec![2, -2, 0], r_neg_eighth),
+                (vec![2, 0, -2], r_pos_quarter),
+            ]
+        );
+
+        let lookup4 = |seq: &[i32]| -> Rational {
+            tables[4]
+                .entries
+                .iter()
+                .find(|(m, _)| m.as_slice() == seq)
+                .map(|(_, c)| c.clone())
+                .unwrap_or_else(Rational::zero)
+        };
+        assert_eq!(lookup4(&[-2, -2, 2, 2]), Rational::new_i64(-1, 16).unwrap());
+        assert_eq!(lookup4(&[2, 2, -2, -2]), Rational::new_i64(1, 16).unwrap());
+        assert_eq!(lookup4(&[-2, 2, -2, 2]), Rational::new_i64(1, 8).unwrap());
+        assert_eq!(lookup4(&[2, -2, 2, -2]), Rational::new_i64(-1, 8).unwrap());
+        assert_eq!(lookup4(&[-2, 2, 2, -2]), Rational::zero());
+        assert_eq!(lookup4(&[-2, 0, 0, 2]), Rational::new_i64(-1, 8).unwrap());
+    }
+
+    #[test]
+    fn pruned_solver_matches_brute_force_on_asymmetric_and_stage_b_sets() {
+        for dq in [vec![-2, 0, 1], vec![-2, -1, 0, 1, 2]] {
+            let max_ord = 5_u32;
+            let tables = compute_pcut_tables(&dq, max_ord);
+            assert_eq!(tables.len(), (max_ord + 1) as usize);
+
+            // Generate every sequence over dq up to max_ord with M(m) == 0 via brute force.
+            for ord in 1..=max_ord {
+                let mut expected: Vec<(Vec<i32>, Rational)> = Vec::new();
+                fn enum_all(
+                    dq: &[i32],
+                    ord: usize,
+                    cur: &mut Vec<i32>,
+                    out: &mut Vec<(Vec<i32>, Rational)>,
+                ) {
+                    if cur.len() == ord {
+                        if cur.iter().map(|&x| x as i64).sum::<i64>() == 0 {
+                            let c = solve_flow_sequence(cur).limit_l_inf();
+                            if !c.is_zero() {
+                                out.push((cur.clone(), c));
+                            }
+                        }
+                        return;
+                    }
+                    for &x in dq {
+                        cur.push(x);
+                        enum_all(dq, ord, cur, out);
+                        cur.pop();
+                    }
+                }
+                let mut sorted_dq = dq.clone();
+                sorted_dq.sort_unstable();
+                enum_all(&sorted_dq, ord as usize, &mut Vec::new(), &mut expected);
+                assert_eq!(
+                    tables[ord as usize].entries, expected,
+                    "mismatch for dq={dq:?} at order {ord}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn edge_case_delta_q_sets() {
+        let empty = compute_pcut_tables(&[], 3);
+        assert_eq!(empty.len(), 4);
+        assert_eq!(empty[0].entries, vec![(vec![], Rational::one())]);
+        assert!(empty[1].entries.is_empty());
+        assert!(empty[3].entries.is_empty());
+
+        let only_pos = compute_pcut_tables(&[1, 2], 3);
+        assert_eq!(only_pos[0].entries, vec![(vec![], Rational::one())]);
+        assert!(only_pos[1].entries.is_empty());
+        assert!(only_pos[2].entries.is_empty());
+
+        let only_zero = compute_pcut_tables(&[0], 3);
+        assert_eq!(only_zero[1].entries, vec![(vec![0], Rational::one())]);
+        assert!(only_zero[2].entries.is_empty());
+        assert!(only_zero[3].entries.is_empty());
+    }
+
+    #[test]
+    fn large_rational_cache_roundtrip_is_byte_identical() {
+        let huge_n = Rational::from_i64(1_i64 << 60) * Rational::from_i64(1_i64 << 60)
+            + Rational::from_i64(12345);
+        let huge_d = Rational::from_i64(1_i64 << 59) * Rational::from_i64(1_i64 << 59)
+            + Rational::from_i64(7);
+        let huge_pos = &huge_n / &huge_d;
+        let huge_neg = -huge_pos.clone();
+        let tables = vec![
+            CoeffTable {
+                order: 0,
+                entries: vec![(vec![], Rational::one())],
+            },
+            CoeffTable {
+                order: 1,
+                entries: vec![(vec![0], huge_pos.clone())],
+            },
+            CoeffTable {
+                order: 2,
+                entries: vec![(vec![-2, 2], huge_neg.clone()), (vec![2, -2], huge_pos)],
+            },
+        ];
+        let bytes1 = encode_cache(&[-2, 0, 2], &tables);
+        let (dq, decoded) = decode_cache(&bytes1).expect("large rational decode");
+        assert_eq!(dq, vec![-2, 0, 2]);
+        assert_eq!(decoded, tables);
+        let bytes2 = encode_cache(&dq, &decoded);
+        assert_eq!(bytes1, bytes2);
+    }
+
+    #[test]
+    fn corrupt_cache_checksum_and_magic_are_rejected() {
+        let tables = compute_pcut_tables(&[-2, 0, 2], 4);
+        let bytes = encode_cache(&[-2, 0, 2], &tables);
+
+        let mut bad_magic = bytes.clone();
+        bad_magic[0] ^= 0xff;
+        assert!(matches!(
+            decode_cache(&bad_magic),
+            Err(PcutCacheError::InvalidMagic)
+        ));
+
+        let mut bad_payload = bytes.clone();
+        let mid = bad_payload.len() / 2;
+        bad_payload[mid] ^= 0x01;
+        assert!(matches!(
+            decode_cache(&bad_payload),
+            Err(PcutCacheError::CorruptChecksum)
+        ));
+
+        let mut bad_checksum = bytes;
+        let last = bad_checksum.len() - 1;
+        bad_checksum[last] ^= 0x01;
+        assert!(matches!(
+            decode_cache(&bad_checksum),
+            Err(PcutCacheError::CorruptChecksum)
+        ));
+    }
+}
