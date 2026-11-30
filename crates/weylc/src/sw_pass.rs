@@ -9,40 +9,274 @@ use std::time::Instant;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use weyl_canonical::{CRational, FermiPoly, FermiWord, OperatorAlgebra};
-use weyl_hir::{EffectiveHamiltonian, FermiSwModel, FermiTerm, NodeState, PassNode};
+use weyl_canonical::{CRational, FermiPoly, OperatorAlgebra};
+use weyl_hir::{
+    EffectiveHamiltonian, FermiSwModel, NodeState, PassNode, ReducedForm, fermi_poly as to_poly,
+    fermi_terms, format_fermi_terms,
+};
 use weyl_mcp::{OracleTelemetry, TelemetryRecord};
+use weyl_num::Rational;
 use weyl_oracle::Verdict;
-use weyl_series::sw::{SwError, SwOptions, SwProblem, schrieffer_wolff};
+use weyl_series::sw::{
+    OrbitFrame, SwError, SwOptions, SwProblem, SwResult, schrieffer_wolff, schrieffer_wolff_in,
+};
 use weyl_syntax::{DiagCode, Diagnostic};
 use weyl_types::Err;
 
 use crate::pass::{Pass, PassCx, PassOutcome};
 
-fn to_poly(terms: &[FermiTerm]) -> FermiPoly {
-    let mut out = FermiPoly::zero();
-    for term in terms {
-        let mut op = FermiPoly::scalar(CRational::new(term.re.clone(), term.im.clone()));
-        for &m in &term.create {
-            op = op.mul(&FermiPoly::create(m));
+type Character = Vec<CRational>;
+
+/// `H_eff` order by order in a basis of Hermitian operators of definite symmetry.
+///
+/// Each perturbation `V_j` transforms by a one-dimensional representation `χ_j` of the
+/// group (the front end checked it) and `H₀` is invariant, so the order `e` transforms by
+/// `χ^e = Π_j χ_j^{e_j}` and lands in the operators of that character. The candidates
+/// for character `ψ` are the Hermitian parts of `|G|⁻¹ Σ_g ψ(g)* g·w` for the monomials
+/// `w` of the orders of character `ψ` in `spanning`: `H_eff` itself, or its seeds when
+/// the expansion ran on orbit representatives (one monomial per orbit spans the same
+/// projections). The coordinates are always taken of the full `h_eff`.
+///
+/// `ground` is the bound on `P₀`, computed from the group before the expansion: the
+/// invariants `H_eff` uses may span at most that many operators there, and the operators
+/// of character `ψ` at most `|G|⁻¹ Σ_g ψ(g)* |χ_{P₀}(g)|²`, which may be zero.
+fn reduce(
+    model: &FermiSwModel,
+    symmetry: &weyl_hir::ClusterSymmetry,
+    h_eff: &std::collections::BTreeMap<Vec<u8>, FermiPoly>,
+    spanning: &std::collections::BTreeMap<Vec<u8>, FermiPoly>,
+    ground: Option<&GroundBound>,
+) -> Result<ReducedForm, String> {
+    let group = symmetry.group()?;
+    let trivial: Character = vec![CRational::one(); group.order()];
+    let chis = model
+        .perturbations
+        .iter()
+        .map(|(name, terms)| {
+            weyl_rep::character_of(&group, &to_poly(terms)).ok_or_else(|| {
+                format!("the perturbation in `{name}` does not transform by a one-dimensional representation")
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let grade = |e: &[u8]| -> Character {
+        let mut out = trivial.clone();
+        for (chi, k) in chis.iter().zip(e) {
+            for _ in 0..*k {
+                out = out.iter().zip(chi).map(|(a, b)| a * b).collect();
+            }
         }
-        for &m in &term.annihilate {
-            op = op.mul(&FermiPoly::annihilate(m));
+        out
+    };
+    // One span per character; the trivial one first.
+    let mut characters: Vec<Character> = vec![trivial.clone()];
+    let mut bases: Vec<weyl_rep::InvariantBasis<weyl_canonical::FermiWord>> =
+        vec![weyl_rep::InvariantBasis::default()];
+    let slot = |chi: Character,
+                characters: &mut Vec<Character>,
+                bases: &mut Vec<weyl_rep::InvariantBasis<_>>| {
+        characters
+            .iter()
+            .position(|c| *c == chi)
+            .unwrap_or_else(|| {
+                characters.push(chi);
+                bases.push(weyl_rep::InvariantBasis::default());
+                characters.len() - 1
+            })
+    };
+    for (e, op) in spanning {
+        let i = slot(grade(e), &mut characters, &mut bases);
+        for (word, _) in op.terms() {
+            for c in [CRational::one(), CRational::i()] {
+                let t = FermiPoly::monomial(word.clone(), c);
+                let h = t.add(&t.adjoint()).scale(&CRational::ratio(1, 2));
+                bases[i].insert(&weyl_rep::project(&group, &h, &characters[i]));
+            }
         }
-        out = out.add(&op);
     }
-    out
+    let mut coords_by_order = Vec::new();
+    for (e, op) in h_eff {
+        let i = slot(grade(e), &mut characters, &mut bases);
+        let coords = bases[i].coordinates(op).map_err(|rest| {
+            format!(
+                "the order {e:?} of H_eff does not transform by {} under `{}` (remainder with {} terms)",
+                weyl_rep::character_label(&group, &characters[i]),
+                symmetry.group,
+                rest.n_terms()
+            )
+        })?;
+        coords_by_order.push((e.clone(), i, coords));
+    }
+    // Keep the operators H_eff uses, each scaled so its leading coefficient is 1.
+    let mut kept: Vec<(usize, usize, FermiPoly, Rational)> = Vec::new();
+    for (i, basis) in bases.iter().enumerate() {
+        for (k, op) in basis.elements().into_iter().enumerate() {
+            if coords_by_order
+                .iter()
+                .all(|(_, j, c)| *j != i || c[k].is_zero())
+            {
+                continue;
+            }
+            let lead = op
+                .terms()
+                .next()
+                .map(|(_, c)| {
+                    if c.re.is_zero() {
+                        c.im.abs()
+                    } else {
+                        c.re.abs()
+                    }
+                })
+                .unwrap_or_else(Rational::one);
+            let inv = lead.inv().map_err(|e| e.to_string())?;
+            kept.push((i, k, op.scale(&CRational::real(inv)), lead));
+        }
+    }
+    let coefficients = coords_by_order
+        .iter()
+        .map(|(e, i, coords)| {
+            let row = kept
+                .iter()
+                .enumerate()
+                .filter(|(_, (j, k, _, _))| j == i && !coords[*k].is_zero())
+                .map(|(n, (_, k, _, lead))| (n, &coords[*k] * lead))
+                .collect();
+            (e.clone(), row)
+        })
+        .collect();
+    let of_character = |i: usize| -> Vec<FermiPoly> {
+        kept.iter()
+            .filter(|(j, ..)| *j == i)
+            .map(|(_, _, op, _)| op.clone())
+            .collect()
+    };
+    let ground_space = match ground {
+        None => None,
+        Some(bound) => {
+            let used = weyl_rep::fock::rank_on(&of_character(0), &bound.states);
+            if used as u64 > bound.allowed {
+                return Err(format!(
+                    "H_eff uses {used} independent invariants on P₀ but the symmetry allows only {}",
+                    bound.allowed
+                ));
+            }
+            let mut covariant = Vec::new();
+            for (i, chi) in characters.iter().enumerate().skip(1) {
+                let label = weyl_rep::character_label(&group, chi);
+                let allowed = match &bound.doublets {
+                    Some(d) => {
+                        weyl_rep::spin::spin_covariant_dimension(d, &group, &bound.states, chi)?
+                    }
+                    None => weyl_rep::fock::covariant_dimension(&group, &bound.states, chi)?,
+                };
+                let used = weyl_rep::fock::rank_on(&of_character(i), &bound.states);
+                if used as u64 > allowed {
+                    return Err(format!(
+                        "H_eff uses {used} independent operators of {label} on P₀ but the symmetry allows only {allowed}"
+                    ));
+                }
+                let orders = coords_by_order
+                    .iter()
+                    .filter(|(_, j, _)| *j == i)
+                    .map(|(e, ..)| e.clone())
+                    .collect();
+                covariant.push(weyl_hir::CovariantCouplings {
+                    label,
+                    allowed,
+                    used,
+                    orders,
+                });
+            }
+            Some(weyl_hir::GroundSpaceCouplings {
+                states: bound.states.len(),
+                allowed: bound.allowed,
+                used,
+                spin: bound.spin.clone(),
+                covariant,
+            })
+        }
+    };
+    Ok(ReducedForm {
+        group: symmetry.group.clone(),
+        group_order: group.order(),
+        basis: kept.iter().map(|(_, _, op, _)| fermi_terms(op)).collect(),
+        labels: kept
+            .iter()
+            .map(|(i, ..)| match i {
+                0 => String::new(),
+                _ => weyl_rep::character_label(&group, &characters[*i]),
+            })
+            .collect(),
+        coefficients,
+        ground_space,
+        seed_peak: None,
+    })
 }
 
-fn to_terms(poly: &FermiPoly) -> Vec<FermiTerm> {
-    poly.terms()
-        .map(|(word, c): (&FermiWord, &CRational)| FermiTerm {
-            re: c.re.clone(),
-            im: c.im.clone(),
-            create: word.creators().to_vec(),
-            annihilate: word.annihilators().to_vec(),
-        })
-        .collect()
+/// The expansion on orbit representatives of the model's group when its elements map
+/// monomials to monomials (signed permutations, phases); full operators otherwise, and
+/// when `H₀` is not invariant or a perturbation does not transform by a one-dimensional
+/// representation (the claims, not the expansion, report that).
+fn expand(
+    model: &FermiSwModel,
+    problem: &SwProblem<weyl_canonical::FermiWord>,
+    opts: &SwOptions,
+) -> Result<SwResult<weyl_canonical::FermiWord>, SwError> {
+    let group = model.symmetry.as_ref().and_then(|sym| sym.group().ok());
+    let monomial = |g: &weyl_rep::SymmetryGroup<weyl_canonical::FermiWord>| {
+        !g.has_antilinear()
+            && g.elements
+                .iter()
+                .all(|a| a.moved().all(|m| a.image(m).n_terms() == 1))
+    };
+    if let Some(group) = group.filter(|g| g.order() > 1 && monomial(g)) {
+        let frame = OrbitFrame::new(group.order(), |g, w: &weyl_canonical::FermiWord| {
+            group.elements[g].apply(&FermiPoly::monomial(w.clone(), CRational::one()))
+        });
+        match schrieffer_wolff_in(&frame, problem, opts) {
+            Err(SwError::NotInvariant { .. } | SwError::NotCovariant { .. }) => {}
+            other => return other,
+        }
+    }
+    schrieffer_wolff(problem, opts)
+}
+
+/// What the symmetry allows on the ground space `P₀` of `H₀`, before the expansion.
+struct GroundBound {
+    states: Vec<u64>,
+    /// `dim End_G(P₀)`, or `dim End_{SU(2) × H}(P₀)` with spin rotations.
+    allowed: u64,
+    spin: Option<(smol_str::SmolStr, String)>,
+    /// The spin doublets, when `allowed` counts SU(2)-invariant couplings.
+    doublets: Option<weyl_rep::spin::Doublets>,
+}
+
+/// `P₀` (when `H₀` is diagonal in the occupation basis) and the number of couplings the
+/// symmetry allows there: from the character of the finite group, refined by the SU(2)
+/// multiplets when the model has spin rotations.
+fn ground_space_bound(model: &FermiSwModel) -> Option<GroundBound> {
+    let group = match &model.symmetry {
+        Some(sym) => Some(sym.group().ok()?),
+        None => None,
+    };
+    let states = weyl_rep::fock::ground_space(&to_poly(&model.h0), model.modes.len() as u32)?;
+    if let Some(spin) = &model.spin {
+        let doublets = weyl_rep::spin::Doublets(spin.doublets.clone());
+        if let Ok(content) = weyl_rep::spin::spin_content(&doublets, group.as_ref(), &states) {
+            return Some(GroundBound {
+                states,
+                allowed: content.commutant,
+                spin: Some((spin.group.clone(), content.decomposition())),
+                doublets: Some(doublets),
+            });
+        }
+    }
+    let allowed = weyl_rep::fock::commutant_dimension(group.as_ref()?, &states).ok()?;
+    Some(GroundBound {
+        states,
+        allowed,
+        spin: None,
+        doublets: None,
+    })
 }
 
 /// Parameters of `sw.expand`: how far to go and how large an operator may grow. Neither
@@ -97,7 +331,9 @@ impl Pass for SwExpandPass {
         if let Some(max) = p.max_terms {
             opts.max_terms = max;
         }
-        let result = match schrieffer_wolff(&problem, &opts) {
+        // Symmetry first: what the group allows on P₀ is fixed before expanding.
+        let ground = ground_space_bound(&model);
+        let result = match expand(&model, &problem, &opts) {
             Ok(r) => r,
             Err(err) => {
                 node.state = NodeState::Failed;
@@ -107,18 +343,46 @@ impl Pass for SwExpandPass {
                     _ => DiagCode::E0412,
                 };
                 return PassOutcome::Failed(
-                    Diagnostic::error(code, format!("Schrieffer–Wolff expansion of `{}`: {err}", node.label))
-                        .with_help(match err {
-                            SwError::IrrationalSpectrum { .. } => {
-                                "choose couplings of H₀ whose level differences are rational"
-                            }
-                            SwError::Budget { .. } => "lower the order or raise `max_terms`",
-                            _ => "see the premises of T-SW",
-                        }),
+                    Diagnostic::error(
+                        code,
+                        format!("Schrieffer–Wolff expansion of `{}`: {err}", node.label),
+                    )
+                    .with_help(match err {
+                        SwError::IrrationalSpectrum { .. } => {
+                            "choose couplings of H₀ whose level differences are rational"
+                        }
+                        SwError::Budget { .. } => "lower the order or raise `max_terms`",
+                        _ => "see the premises of T-SW",
+                    }),
                 );
             }
         };
-        let terms_peak = result.h_eff.values().map(|op| op.n_terms()).max().unwrap_or(0);
+        let reduced = match model
+            .symmetry
+            .as_ref()
+            .map(|sym| reduce(&model, sym, &result.h_eff, &result.seeds, ground.as_ref()))
+        {
+            None => None,
+            Some(Ok(mut r)) => {
+                r.seed_peak = (result.frame_order > 1).then_some(result.peak_terms);
+                Some(r)
+            }
+            Some(Err(msg)) => {
+                // The front end checked H₀ and every V_j; an order off its character is a bug.
+                node.state = NodeState::Failed;
+                return PassOutcome::Failed(
+                    Diagnostic::error(
+                        DiagCode::E0520,
+                        format!(
+                            "internal: Schrieffer–Wolff expansion of `{}`: {msg}",
+                            node.label
+                        ),
+                    )
+                    .with_help("the expansion broke a symmetry of H₀ and V; please report this"),
+                );
+            }
+        };
+        let terms_peak = result.peak_terms;
         let effective = EffectiveHamiltonian {
             name: model.name.clone(),
             vars: result.vars.clone(),
@@ -127,19 +391,23 @@ impl Pass for SwExpandPass {
             terms: result
                 .h_eff
                 .iter()
-                .map(|(e, op)| (e.clone(), to_terms(op)))
+                .map(|(e, op)| (e.clone(), fermi_terms(op)))
                 .collect(),
             transfers: result
                 .transfers
                 .iter()
                 .map(|ts| ts.iter().map(ToString::to_string).collect())
                 .collect(),
+            reduced,
         };
         // The node's tag is the remainder actually left: O(order + 1) in the parameters.
         node.out_err = Err::perturbative(result.trunc());
         if let Some(obj) = node.params.as_object_mut() {
             obj.insert("order".into(), serde_json::json!(order));
-            obj.insert("energy_transfers".into(), serde_json::json!(effective.transfers));
+            obj.insert(
+                "energy_transfers".into(),
+                serde_json::json!(effective.transfers),
+            );
         }
         cx.effective.retain(|e| e.name != effective.name);
         cx.effective.push(effective);
@@ -182,7 +450,10 @@ impl Pass for SwSpectrumOraclePass {
         ) else {
             node.state = NodeState::Pending;
             return PassOutcome::NeedsMore {
-                hint: format!("`{}` has not been expanded yet; run `sw.expand` first", p.target),
+                hint: format!(
+                    "`{}` has not been expanded yet; run `sw.expand` first",
+                    p.target
+                ),
             };
         };
         let (verdict, report) = weyl_oracle::sw::check_sw_spectrum(model, effective);
@@ -212,6 +483,7 @@ impl Pass for SwSpectrumOraclePass {
             sectors: Some(serde_json::json!({
                 "blocks": report.blocks,
                 "largest_block": report.largest_block,
+                "symmetry_weights": report.weights,
             })),
             precision: Some(format!("exact modulo {} prime(s)", report.primes)),
             size_l: None,
@@ -237,27 +509,106 @@ impl Pass for SwSpectrumOraclePass {
     }
 }
 
-/// Render an effective Hamiltonian for `weylc run`, one line per parameter monomial.
+/// Render an effective Hamiltonian for `weylc run`, one line per parameter monomial, then
+/// its reduced form when the model has a symmetry group.
 pub fn format_effective(effective: &EffectiveHamiltonian) -> String {
     let mut out = String::new();
     for (exponent, terms) in &effective.terms {
-        let body: Vec<String> = terms
-            .iter()
-            .map(|t| {
-                let op = t.format_operator(&effective.modes);
-                match (t.format_coeff().as_str(), op.as_str()) {
-                    (c, "1") => c.to_string(),
-                    ("1", _) => op,
-                    ("-1", _) => format!("−{op}"),
-                    (c, _) => format!("{c} {op}"),
-                }
-            })
-            .collect();
-        let mut line = body.join(" + ").replace("+ −", "− ").replace("+ -", "− ");
-        if let Some(rest) = line.strip_prefix('-') {
-            line = format!("−{rest}");
+        out.push_str(&format!(
+            "  {} · [{}]\n",
+            effective.format_monomial(exponent),
+            format_fermi_terms(terms, &effective.modes)
+        ));
+    }
+    if let Some(r) = &effective.reduced {
+        let plural = |n: usize| if n == 1 { "" } else { "s" };
+        let invariants = r.labels.iter().filter(|l| l.is_empty()).count()
+            + r.basis.len().saturating_sub(r.labels.len());
+        if invariants == r.basis.len() {
+            out.push_str(&format!(
+                "  reduced by {} (order {}), {} invariant operator{}:\n",
+                r.group,
+                r.group_order,
+                r.basis.len(),
+                plural(r.basis.len())
+            ));
+        } else {
+            out.push_str(&format!(
+                "  reduced by {} (order {}), {} operator{} of definite symmetry ({invariants} invariant):\n",
+                r.group,
+                r.group_order,
+                r.basis.len(),
+                plural(r.basis.len())
+            ));
         }
-        out.push_str(&format!("  {} · [{line}]\n", effective.format_monomial(exponent)));
+        if let Some(peak) = r.seed_peak {
+            out.push_str(&format!(
+                "  expanded on orbit representatives of {} (largest operator stored: {peak} terms)\n",
+                r.group
+            ));
+        }
+        for (k, op) in r.basis.iter().enumerate() {
+            let label = match r.labels.get(k).map(String::as_str) {
+                None | Some("") => String::new(),
+                Some(l) => format!("   [{l}]"),
+            };
+            out.push_str(&format!(
+                "    O{} = {}{label}\n",
+                k + 1,
+                format_fermi_terms(op, &effective.modes)
+            ));
+        }
+        if let Some(g) = &r.ground_space {
+            match &g.spin {
+                Some((spin, multiplets)) => out.push_str(&format!(
+                    "  on P₀ ({} states = {multiplets} under {spin}) the symmetry allows {} independent couplings; H_eff uses {}\n",
+                    g.states, g.allowed, g.used
+                )),
+                None => out.push_str(&format!(
+                    "  on P₀ ({} states) the group allows {} independent couplings; H_eff uses {}\n",
+                    g.states, g.allowed, g.used
+                )),
+            }
+            for c in &g.covariant {
+                let orders: Vec<String> = c
+                    .orders
+                    .iter()
+                    .map(|e| effective.format_monomial(e))
+                    .collect();
+                let orders = orders.join(", ");
+                if c.allowed == 0 {
+                    out.push_str(&format!(
+                        "  selection rule: nothing on P₀ transforms by {}, so {orders} vanish{} there\n",
+                        c.label,
+                        if c.orders.len() == 1 { "es" } else { "" }
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "  on P₀ the symmetry allows {} independent couplings of {}; H_eff uses {} ({orders})\n",
+                        c.allowed, c.label, c.used
+                    ));
+                }
+            }
+        }
+        for (exponent, coords) in &r.coefficients {
+            let body: Vec<String> = coords
+                .iter()
+                .map(|(k, c)| match c.to_string().as_str() {
+                    "1" => format!("O{}", k + 1),
+                    "-1" => format!("−O{}", k + 1),
+                    text => format!("{text} O{}", k + 1),
+                })
+                .collect();
+            let mut line = body.join(" + ").replace("+ -", "− ").replace("+ −", "− ");
+            if let Some(rest) = line.strip_prefix('-') {
+                line = format!("−{rest}");
+            }
+            out.push_str(&format!(
+                "  {} · [{}]\n",
+                effective.format_monomial(exponent),
+                line
+            ));
+        }
     }
     out
 }

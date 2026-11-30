@@ -191,9 +191,9 @@ impl MicroModel {
                             row + f.offset.0[1],
                             f.sublattice.clone(),
                         );
-                        let q = *index
-                            .get(&key)
-                            .ok_or_else(|| format!("template `{}` reaches a missing site", t.name))?;
+                        let q = *index.get(&key).ok_or_else(|| {
+                            format!("template `{}` reaches a missing site", t.name)
+                        })?;
                         let bit = 1u128 << q;
                         let (fx, fz) = match f.axis {
                             PauliAxis::X => (bit, 0),
@@ -403,7 +403,11 @@ pub struct Reduced {
 }
 
 /// Sign of a coefficient that is a nonzero constant along the whole ray, else an error.
-fn fixed_sign(poly: &ParamPoly, at: &BTreeMap<SmolStr, Rational>, what: &str) -> Result<i8, String> {
+fn fixed_sign(
+    poly: &ParamPoly,
+    at: &BTreeMap<SmolStr, Rational>,
+    what: &str,
+) -> Result<i8, String> {
     let v = eval_poly(poly, at)?;
     if v.is_zero() {
         return Err(format!("the coefficient of {what} vanishes"));
@@ -439,7 +443,11 @@ impl Reduced {
         let slot = |ty: CssType| if ty == CssType::X { 0 } else { 1 };
         for (t, _) in active.iter().zip(&conserved).filter(|(_, c)| **c) {
             let ty = t.css_type().expect("checked");
-            let sign = fixed_sign(&t.coeff, generic, &format!("conserved term `{}`", t.template))?;
+            let sign = fixed_sign(
+                &t.coeff,
+                generic,
+                &format!("conserved term `{}`", t.template),
+            )?;
             if !t.unperturbed {
                 return Err(format!(
                     "the perturbation term `{}` is conserved; its sector is not fixed by H₀",
@@ -480,7 +488,9 @@ impl Reduced {
         let n = model.n_qubits;
         let n_eff = n - rank_x - rank_z;
         if n_eff > 62 {
-            return Err(format!("{n_eff} effective qubits exceed the 62 the reduced basis holds"));
+            return Err(format!(
+                "{n_eff} effective qubits exceed the 62 the reduced basis holds"
+            ));
         }
 
         let gens = |s: usize| -> Vec<u128> { ech[s].rows.iter().map(|(row, _)| *row).collect() };
@@ -595,9 +605,7 @@ impl Reduced {
             let inv = invert(&m_rows)?;
             // Columns of M⁻¹ from its rows.
             let columns: Vec<u64> = (0..n_eff)
-                .map(|c| {
-                    (0..n_eff).fold(0u64, |acc, r| acc | (inv[r] >> c & 1) << r)
-                })
+                .map(|c| (0..n_eff).fold(0u64, |acc, r| acc | (inv[r] >> c & 1) << r))
                 .collect();
             let map = Affine {
                 columns,
