@@ -11,7 +11,9 @@ use weyl_syntax::{DiagCode, Diagnostic, Span};
 use weyl_topo::{AnyonId, AnyonSubgroup, AnyonTheory};
 
 use crate::traits::{GradingGroup, PauliGrading, TopoTheory};
-use crate::ty::{AnyonCharge, ChargeSet, GradeSet, OpTy, PauliGrade, RegionClassId};
+use crate::ty::{
+    AnyonCharge, ChargeSet, GradeSet, NonUniqueFusion, OpTy, PauliGrade, RegionClassId,
+};
 
 /// Vertical layer domain of a stabilizer family on a 2D cylinder / strip.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -129,12 +131,15 @@ impl StabilizerCatalog {
 
 /// Synthesize the `ChargeSet` (local symplectic syndrome) of `grade` placed at the
 /// representative cell `(0, y_rep)` of `region` against all stabilizers in `catalog`.
+///
+/// Fails with [`NonUniqueFusion`] when two excitations at one stabilizer have no unique
+/// fusion channel (only possible for a non-abelian `theory`).
 pub fn synth_syndrome<T: AnyonTheory>(
     catalog: &StabilizerCatalog,
     theory: &T,
     grade: &GradeSet,
     region: RegionClassId,
-) -> ChargeSet {
+) -> Result<ChargeSet, NonUniqueFusion> {
     let y_rep = catalog.region_rep_y.get(&region).copied().unwrap_or(1);
     synth_syndrome_at_row(catalog, theory, grade, y_rep)
 }
@@ -146,7 +151,7 @@ pub fn synth_syndrome_at_row<T: AnyonTheory>(
     theory: &T,
     grade: &GradeSet,
     y_rep: i32,
-) -> ChargeSet {
+) -> Result<ChargeSet, NonUniqueFusion> {
     let mut charges: smallvec::SmallVec<[AnyonCharge; 2]> = smallvec::SmallVec::new();
     let elems: Vec<&PauliGrade> = match grade {
         GradeSet::Single(g) => vec![g],
@@ -154,19 +159,19 @@ pub fn synth_syndrome_at_row<T: AnyonTheory>(
     };
 
     for g in elems {
-        let single_charge = synth_grade_syndrome(catalog, theory, g, y_rep);
+        let single_charge = synth_grade_syndrome(catalog, theory, g, y_rep)?;
         if !charges.contains(&single_charge) {
             charges.push(single_charge);
         }
     }
 
-    if charges.is_empty() {
+    Ok(if charges.is_empty() {
         ChargeSet::trivial()
     } else if charges.len() == 1 {
         ChargeSet::Single(charges.pop().unwrap())
     } else {
         ChargeSet::Mixed(charges)
-    }
+    })
 }
 
 fn synth_grade_syndrome<T: AnyonTheory>(
@@ -174,9 +179,20 @@ fn synth_grade_syndrome<T: AnyonTheory>(
     theory: &T,
     g: &PauliGrade,
     y_rep: i32,
-) -> AnyonCharge {
+) -> Result<AnyonCharge, NonUniqueFusion> {
+    AnyonCharge::from_terms(theory, syndrome_hits(catalog, g, y_rep))
+}
+
+/// The stabilizer instances that `g`, placed at row `y_rep`, anticommutes with: one
+/// `("family@(sx,y)", excitation)` entry per violated stabilizer, before any fusion.
+/// Which stabilizers are violated does not depend on the anyon theory.
+pub fn syndrome_hits(
+    catalog: &StabilizerCatalog,
+    g: &PauliGrade,
+    y_rep: i32,
+) -> Vec<(SmolStr, AnyonId)> {
     if g.is_identity() || catalog.families.is_empty() {
-        return AnyonCharge::trivial();
+        return Vec::new();
     }
 
     // Shift `g` factors into patch coordinates centered at `(0, y_rep)`.
@@ -220,7 +236,7 @@ fn synth_grade_syndrome<T: AnyonTheory>(
         }
     }
 
-    AnyonCharge::from_terms(theory, hits)
+    hits
 }
 
 /// Which vertical layers of a stabilizer family remain conserved by a Hamiltonian.
@@ -316,7 +332,7 @@ pub struct RowTerm<'a> {
 /// Row-resolved form of [`compute_conserved`]: each term lists explicitly the rows it acts on.
 pub fn compute_conserved_rows<T: AnyonTheory>(
     catalog: &StabilizerCatalog,
-    theory: &T,
+    _theory: &T,
     terms: &[RowTerm<'_>],
 ) -> ConservedSet {
     let mut entries = Vec::with_capacity(catalog.families.len());
@@ -325,13 +341,13 @@ pub fn compute_conserved_rows<T: AnyonTheory>(
     let mut broken_map: BTreeMap<(SmolStr, i32), Vec<SmolStr>> = BTreeMap::new();
     for term in terms {
         for &row in &term.rows {
-            let cs = synth_syndrome_at_row(catalog, theory, term.grade, row);
-            let charges: Vec<&AnyonCharge> = match &cs {
-                ChargeSet::Single(c) => vec![c],
-                ChargeSet::Mixed(list) => list.iter().collect(),
+            // Only which stabilizers are violated matters here, not the fused charge.
+            let elems: Vec<&PauliGrade> = match term.grade {
+                GradeSet::Single(g) => vec![g],
+                GradeSet::Mixed(gs) => gs.iter().collect(),
             };
-            for ch in charges {
-                for (pos, _) in &ch.terms {
+            for g in elems {
+                for (pos, _) in &syndrome_hits(catalog, g, row) {
                     if let Some((fam_name, y)) = parse_syndrome_pos(pos) {
                         let list = broken_map.entry((SmolStr::new(fam_name), y)).or_default();
                         let tname = SmolStr::new(term.name);
@@ -510,10 +526,9 @@ pub fn check_syndrome_braiding<T: AnyonTheory>(
         return Ok(());
     };
     let y_rep = catalog.region_rep_y.get(&op_region).copied().unwrap_or(1);
-    let cs = synth_grade_syndrome(catalog, theory, op_grade, y_rep);
+    let hits = syndrome_hits(catalog, op_grade, y_rep);
     let prefix = format!("{}@(", fam.family);
-    let count = cs
-        .terms
+    let count = hits
         .iter()
         .filter(|(pos, id)| pos.starts_with(&prefix) && *id == fam.excitation)
         .count();
@@ -971,7 +986,18 @@ pub fn check_boundary_charge_absorption<T: AnyonTheory>(
     op: &OpTy,
     span: Span,
 ) -> Result<(), Diagnostic> {
-    let nets = op.charge.net_charges(theory);
+    let nets = op.charge.net_charges(theory).map_err(|e| {
+        Diagnostic::error(
+            DiagCode::E0311,
+            format!("the net topological charge of term `{term_name}` is undetermined: {e}"),
+        )
+        .with_primary_label(span, "charge absorption cannot be checked")
+        .with_reasoning(
+            "T-Ham",
+            Some(span),
+            "absorption by the boundary condensate needs a single net anyon".to_string(),
+        )
+    })?;
     if let Some(condensed) = catalog.condensed_boundaries.get(&op.supp.region) {
         for q in nets {
             if !condensed.contains(q) {
@@ -1350,7 +1376,7 @@ mod tests {
             &theory,
             &GradeSet::Single(p_grade.clone()),
             RegionClassId(1),
-        );
+        ).unwrap();
         assert!(p_charge.is_trivial());
 
         // X_{d_i} excites P_(-1,0) and P_(0,0) with m, net charge 1
@@ -1360,8 +1386,8 @@ mod tests {
             &theory,
             &GradeSet::Single(xd.clone()),
             RegionClassId(1),
-        );
-        assert_eq!(xd_charge.net_charges(&theory).as_slice(), &[AnyonId(0)]);
+        ).unwrap();
+        assert_eq!(xd_charge.net_charges(&theory).unwrap().as_slice(), &[AnyonId(0)]);
         let ChargeSet::Single(xd_c) = &xd_charge else {
             unreachable!()
         };
@@ -1370,13 +1396,13 @@ mod tests {
 
         // Z_{d_i} excites ONLY A_(0,0) with e, net charge e
         let zd = PauliGrade::single(CellOffset::new(0, 0), "d", PauliAxis::Z);
-        let zd_charge = synth_syndrome(&catalog, &theory, &GradeSet::Single(zd), RegionClassId(1));
-        assert_eq!(zd_charge.net_charges(&theory).as_slice(), &[e]);
+        let zd_charge = synth_syndrome(&catalog, &theory, &GradeSet::Single(zd), RegionClassId(1)).unwrap();
+        assert_eq!(zd_charge.net_charges(&theory).unwrap().as_slice(), &[e]);
 
         // Z_{h_i} excites A_(0,0) and A_(1,0) with e, net charge 1
         let zh = PauliGrade::single(CellOffset::new(0, 0), "h", PauliAxis::Z);
-        let zh_charge = synth_syndrome(&catalog, &theory, &GradeSet::Single(zh), RegionClassId(1));
-        assert_eq!(zh_charge.net_charges(&theory).as_slice(), &[AnyonId(0)]);
+        let zh_charge = synth_syndrome(&catalog, &theory, &GradeSet::Single(zh), RegionClassId(1)).unwrap();
+        assert_eq!(zh_charge.net_charges(&theory).unwrap().as_slice(), &[AnyonId(0)]);
 
         // T-Braid: [P_i, X_{d_i}]_+ = 0 matches M(e, m)^1 = -1; inconsistent annotation triggers E0340
         assert!(
@@ -1515,7 +1541,7 @@ mod tests {
             .insert(RegionClassId(1), AnyonSubgroup::new(vec![one, e]));
 
         let make_op = |grade: PauliGrade, reg: RegionClassId| -> OpTy {
-            let charge = synth_syndrome(&catalog, &theory, &GradeSet::Single(grade.clone()), reg);
+            let charge = synth_syndrome(&catalog, &theory, &GradeSet::Single(grade.clone()), reg).unwrap();
             OpTy {
                 alg: AlgId(0),
                 grade: GradeSet::Single(grade),
@@ -1527,6 +1553,7 @@ mod tests {
                 },
                 strict: StrictIndices::default(),
                 fermion_grade: weyl_canonical::Grade::Even,
+                modes: false,
             }
         };
 
@@ -1548,6 +1575,7 @@ mod tests {
             supp: SuppTemplate::single(RegionClassId(0), CellOffset::new(0, 0), "u"),
             strict: StrictIndices::default(),
             fermion_grade: weyl_canonical::Grade::Even,
+            modes: false,
         };
         let bulk_err = check_boundary_charge_absorption(
             &catalog,
@@ -1568,6 +1596,7 @@ mod tests {
             supp: SuppTemplate::single(RegionClassId(1), CellOffset::new(0, 0), "h"),
             strict: StrictIndices::default(),
             fermion_grade: weyl_canonical::Grade::Even,
+            modes: false,
         };
         let bdy_m_err = check_boundary_charge_absorption(
             &catalog,

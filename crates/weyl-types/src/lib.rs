@@ -23,7 +23,7 @@ pub use bdy::{
     StabilizerCatalog, StabilizerFamilySpec, StringAnnotation, TermCheckEntry, YDomain,
     check_boundary_charge_absorption, check_braid_consistency, check_conserves,
     check_syndrome_braiding, compute_conserved, compute_conserved_rows, diagnose_conserves,
-    synth_syndrome, synth_syndrome_at_row, verify_boundary_condensation,
+    synth_syndrome, synth_syndrome_at_row, syndrome_hits, verify_boundary_condensation,
 };
 pub use combinators::{
     AbelianTheory, CondenseError, check_admissible, erase_model_to_op, hermitian_op_skeleton,
@@ -37,7 +37,7 @@ pub use rules::{
     PcutTermInfo, ScalarClass, SymmetrySpec, UnitContext, check_div_operand, check_hermitian_local,
     check_pcut, check_require_epistemic, check_require_trunc, check_scalar_add, check_strict_add,
     check_symmetry_invariance, check_transcendental_arg, synth_add, synth_add_in_units, synth_comm,
-    synth_fermion_gen, synth_gen, synth_mul, synth_scale, synth_select_braket,
+    synth_comm_in, synth_fermion_gen, synth_gen, synth_mul, synth_mul_in, synth_scale, synth_select_braket,
     synth_select_expectation,
 };
 pub use traits::{
@@ -45,9 +45,9 @@ pub use traits::{
     ModularTheory, PauliAlgebraFamily, PauliGrading, Relation, SpaceKind, TopoTheory,
 };
 pub use ty::{
-    AlgId, AnyonCharge, CellOffset, ChargeSet, GradeSet, Herm, Kind, ModelTy, OpTy, OpTyId, Parity,
-    PauliGrade, RegionClassId, ScalarTy, StrictIndices, SuppTemplate, TopoIndex, Ty, TypeInterner,
-    Typed, VectorKind,
+    AlgId, AnyonCharge, CellOffset, ChargeSet, GradeSet, Herm, Kind, ModelTy, NonUniqueFusion, OpTy,
+    OpTyId, Parity, PauliGrade, RegionClassId, ScalarTy, StrictIndices, SuppTemplate, TopoIndex, Ty, TypeInterner,
+    Typed, VectorKind, fuse_unique,
 };
 
 #[cfg(test)]
@@ -296,6 +296,7 @@ mod tests {
             supp: SuppTemplate::default(),
             strict: StrictIndices::scalar_even([0, 0, 0, 0]),
             fermion_grade: weyl_canonical::Grade::Even,
+            modes: false,
         });
         let scaled_i = synth_scale(
             &mut interner,

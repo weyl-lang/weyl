@@ -403,8 +403,15 @@ impl Elaborator {
     /// `T-Select` for an expectation value in a state invariant under a verified symmetry.
     pub(super) fn expectation_is_forbidden(&mut self, op: ExprId) -> bool {
         let strict = self.strict_of(op);
-        let charge_trivial = super::get_op_ty(&self.module, op)
-            .is_none_or(|o| o.charge.net_charges(&self.topo).iter().all(|q| q.0 == 0));
+        // Charge selection forbids the expectation only when every branch of the operator
+        // carries nontrivial net charge; a trivial branch, or a charge that is not a single
+        // anyon (non-unique fusion), leaves it allowed.
+        let charge_trivial = super::get_op_ty(&self.module, op).is_none_or(|o| {
+            o.charge
+                .net_charges(&self.topo)
+                .ok()
+                .is_none_or(|nets| nets.iter().any(|q| q.0 == 0))
+        });
         self.verified_symmetries
             .iter()
             .any(|sym| synth_select_expectation(&strict, charge_trivial, true, sym))

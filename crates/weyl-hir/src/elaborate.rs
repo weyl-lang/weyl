@@ -12,8 +12,8 @@ use weyl_types::{
     AbelianTopoTheory, AlgId, AnyonCharge, CellOffset, EpiKind, EpiMethod, EpiSource, Err, Kind,
     OpTy, OpTyId, PcutTermInfo, RegionClassId, ScalarClass, ScalarTy, StabilizerCatalog,
     SymmetrySpec, Trunc, Ty, Typed, UnitContext, Valuation, ValueInfo, VarSet,
-    check_hermitian_local, check_pcut, synth_add_in_units, synth_comm, synth_gen, synth_mul,
-    synth_scale,
+    check_hermitian_local, check_pcut, synth_add_in_units, synth_comm_in, synth_gen, synth_mul,
+    synth_mul_in, synth_scale,
 };
 
 use crate::hir::{
@@ -1195,7 +1195,7 @@ impl Elaborator {
             );
             // T-Gen: the charge is the local syndrome against the registered stabilizers.
             let region = self.gen_region(&label);
-            let charge = self.gen_charge(axis, offset, &label, region);
+            let charge = self.gen_charge(axis, offset, &label, region, span);
             let typed = synth_gen(
                 &mut self.module.interner,
                 AlgId(0),
@@ -1563,6 +1563,33 @@ impl Elaborator {
         acc
     }
 
+    /// A bracket of mode operators is decided by the fermion normal form, never by the Pauli
+    /// bicharacter: `Zero` when the normal form vanishes, otherwise the operator type with
+    /// the Hermiticity and parity of the normal form. Without a normal form (sums, mixed
+    /// constructions) the conservative type from `T-Comm` stands.
+    fn refine_mode_bracket(&mut self, id: ExprId, lt: &Typed, rt: &Typed, ty: Typed) -> Typed {
+        let has_modes = |t: &Typed, interner: &weyl_types::TypeInterner| match t.ty {
+            Ty::Op(op) => interner.get_op(op).modes,
+            _ => false,
+        };
+        let interner = &self.module.interner;
+        if !(has_modes(lt, interner) || has_modes(rt, interner)) || !matches!(ty.ty, Ty::Op(_)) {
+            return ty;
+        }
+        let Some(poly) = self.mode_bracket_nf(id) else {
+            return ty;
+        };
+        if weyl_canonical::OperatorAlgebra::is_zero(&poly) {
+            return Typed::new(Ty::Zero, ty.err);
+        }
+        weyl_types::refine_herm_grade(
+            &mut self.module.interner,
+            &ty,
+            weyl_types::herm_of(&poly),
+            poly.grade(),
+        )
+    }
+
     fn elaborate_comm(&mut self, node: &SyntaxNode) -> ExprId {
         let span = node.span(self.file);
         let anti = node
@@ -1584,8 +1611,11 @@ impl Elaborator {
             self.module.types.get_expr(lhs).cloned(),
             self.module.types.get_expr(rhs).cloned(),
         ) {
-            match synth_comm(&mut self.module.interner, &lt, &rt, anti, span) {
-                Ok((ty, _)) => self.module.types.set_expr(id, ty),
+            match synth_comm_in(&mut self.module.interner, &self.topo, &lt, &rt, anti, span) {
+                Ok((ty, _)) => {
+                    let ty = self.refine_mode_bracket(id, &lt, &rt, ty);
+                    self.module.types.set_expr(id, ty);
+                }
                 Err(d) => self.diagnostics.push(d),
             }
         }
@@ -1681,7 +1711,7 @@ impl Elaborator {
 
     fn combine_mul(&mut self, lt: &Typed, rt: &Typed, span: Span) -> Typed {
         match (&lt.ty, &rt.ty) {
-            (Ty::Op(_), Ty::Op(_)) => match synth_mul(&mut self.module.interner, lt, rt, span) {
+            (Ty::Op(_), Ty::Op(_)) => match synth_mul_in(&mut self.module.interner, &self.topo, lt, rt, span) {
                 Ok(t) => t,
                 Err(d) => {
                     self.diagnostics.push(d);
@@ -2002,7 +2032,7 @@ impl Elaborator {
                     self.module.types.get_expr(*b).cloned(),
                 )
                 && let Ok((_, Some(false))) =
-                    synth_comm(&mut self.module.interner, &ta, &tb, *anti, span)
+                    synth_comm_in(&mut self.module.interner, &self.topo, &ta, &tb, *anti, span)
             {
                 let kind = if *anti {
                     "anticommutator"
