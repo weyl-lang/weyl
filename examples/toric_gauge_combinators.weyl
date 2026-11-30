@@ -1,0 +1,29 @@
+model  ℤ₂ gauge theory with a boundary between its two condensates
+
+given  Λ  : square lattice on a cylinder (circumference L, height W)
+given  ∂Λ : boundary of Λ at y = 0 with dangling edges d_i
+given  ∂top : smooth termination of Λ at y = W
+given  J  : positive integer
+given  x, κ₁, κ₂ : small parameter
+
+define bulk ≔ gauge ℤ₂ in (J · paramagnet on vertices(Λ)) with flux energy J
+define R    ≔ boundary terms of bulk at ∂Λ condensing {1, e}
+define S    ≔ boundary terms of bulk at ∂Λ condensing {1, m}
+
+define H₀ ≔ bulk − R
+define H  ≔ H₀ − x S − κ₁ Σ_i σᶻ_{d_i} − κ₂ Σ_i σᶻ_{h_i}
+
+claim  H : Hermitian, local
+claim  dual of (R + x S) under KW(∂Λ) = S + x R      -- 边界链在 x = 1 自对偶
+
+-- 同一个算符的逐项手写版本（第 2.2 节），由内核按正规形确认两种写法相同
+define H_explicit ≔ − J Σ_v A_v − J Σ_p B_p − Σ_i P_i − x Σ_i σˣ_{d_i} − κ₁ Σ_i σᶻ_{d_i} − κ₂ Σ_i σᶻ_{h_i}
+claim  H = H_explicit
+
+-- 一行一个理论：拓扑序层面的组合由类型器直接算出
+define 𝒟 ≔ condense {1, e₁e₂} in D(ℤ₂) ⊠ D(ℤ₂)
+claim  𝒟 = D(ℤ₂)
+
+expand H_eff ≔ pCUT of H around H₀
+       to O(x¹⁵) at κ₁ = κ₂ = 0,  to total order 10 in (x, κ₁, κ₂) otherwise
+       in the sector where every conserved A_v, B_p equals +1

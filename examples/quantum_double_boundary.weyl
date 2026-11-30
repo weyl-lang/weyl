@@ -1,0 +1,31 @@
+model  quantum double D(G) with a gapped boundary of type K
+
+given  G : finite group
+given  K : subgroup of G
+given  Λ : oriented square lattice on a half-plane,   ∂Λ : boundary of Λ at y = 0
+given  |g⟩ : basis of ℂ[G] on edges(Λ)                 for g ∈ G
+
+define L₊^g ≔ Σ_{h ∈ G} |g h⟩⟨h|
+define L₋^g ≔ Σ_{h ∈ G} |h g⁻¹⟩⟨h|
+define T^h  ≔ |h⟩⟨h|
+
+define A_v^g ≔ ∏_{l out of v} L₊^g_l · ∏_{l into v} L₋^g_l
+define A_v   ≔ 1/|G| Σ_{g ∈ G} A_v^g
+define B_p   ≔ projector onto holonomy(∂p) = 1
+
+define A_v^K ≔ 1/|K| Σ_{k ∈ K} A_v^k                   for v ∈ vertices(∂Λ)
+define T_l^K ≔ Σ_{k ∈ K} T^k_l                         for l ∈ edges(∂Λ)
+
+define H ≔ − Σ_{v ∉ ∂Λ} A_v − Σ_p B_p − Σ_{v ∈ ∂Λ} A_v^K − Σ_{l ∈ ∂Λ} T_l^K
+
+claim  A_v^g : unitary,  and  g ↦ A_v^g : representation of G
+claim  A_v, B_p, A_v^K, T_l^K : projector
+claim  all terms of H commute
+
+given  𝒞 : topological order D(G)
+claim  ∂Λ condenses 𝒜(K) : Lagrangian algebra of 𝒞
+claim  dim ground space on a cylinder with boundaries K, K′ = Σ_a n_a(K) n_a(K′)
+
+check  all claims for G = S₃, K ∈ subgroups(S₃)        -- 有限实例，内核精确计算
+theorem for all G, K :  [A_v^K, T_l^K] = 0
+        falsify on G ∈ {ℤ₂, S₃, D₄}                    -- 一般命题，交 Lean 后端（A.11）

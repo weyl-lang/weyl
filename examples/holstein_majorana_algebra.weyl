@@ -1,0 +1,20 @@
+model  Holstein coupling and a Majorana chain
+
+given  Λ : open chain of 4 sites
+given  c : fermion on vertices(Λ)
+given  a : boson on vertices(Λ)
+given  γ, η : Majorana on vertices(Λ)
+given  ω, g, t : real number
+
+define H_ph ≔ ω Σ_i a†_i a_i
+define H_g  ≔ g Σ_i c†_i c_i (a_i + a†_i)
+define H_K  ≔ i t Σ_i η_i γ_{i+1}
+define H    ≔ H_ph + H_g + H_K
+
+claim  H : Hermitian
+claim  [a_i, a†_i] = 1
+claim  [a_i, a†_j] = 0
+claim  [a†_i a_i, c†_i c_i] = 0
+claim  [γ_i, η_i]₊ = 0
+claim  [γ_i, γ_i]₊ = 2
+claim  [i γ_i η_i, i η_j γ_j] = 0
