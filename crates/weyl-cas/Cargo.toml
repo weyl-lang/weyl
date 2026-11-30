@@ -1,0 +1,20 @@
+[package]
+name = "weyl-cas"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+num-bigint.workspace = true
+rustc-hash.workspace = true
+smol_str.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+weyl-canonical = { path = "../weyl-canonical" }
+weyl-hir = { path = "../weyl-hir" }
+weyl-num = { path = "../weyl-num" }
+weyl-types = { path = "../weyl-types" }
+
+[dev-dependencies]
+num-bigint.workspace = true
+smol_str.workspace = true
