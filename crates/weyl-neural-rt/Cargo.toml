@@ -1,0 +1,13 @@
+[package]
+name = "weyl-neural-rt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+# Model files must reproduce predictions bit for bit.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+thiserror.workspace = true
+weyl-num = { path = "../weyl-num" }
+weyl-types = { path = "../weyl-types" }
