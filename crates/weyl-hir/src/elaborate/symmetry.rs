@@ -72,7 +72,11 @@ fn k_mul(a: &KFunction, b: &KFunction) -> KFunction {
     let mut out = KFunction::new();
     for (ka, fa) in a {
         for (kb, fb) in b {
-            let mut names: Vec<&str> = ka.split('·').chain(kb.split('·')).filter(|s| !s.is_empty()).collect();
+            let mut names: Vec<&str> = ka
+                .split('·')
+                .chain(kb.split('·'))
+                .filter(|s| !s.is_empty())
+                .collect();
             names.sort_unstable();
             let single: KFunction = [(names.join("·"), fa.mul(fb))].into_iter().collect();
             out = k_add(&out, &single, 1);
@@ -85,7 +89,9 @@ fn k_const(value: Rational) -> KFunction {
     if value.is_zero() {
         return KFunction::new();
     }
-    [(String::new(), LatticeHarmonic::constant(value))].into_iter().collect()
+    [(String::new(), LatticeHarmonic::constant(value))]
+        .into_iter()
+        .collect()
 }
 
 /// A linear form in the components of `k`, or an integer.
@@ -103,11 +109,15 @@ impl Elaborator {
             return false;
         };
         if lower.contains("equilibrium state") || lower.contains("state invariant") {
-            let Some(group) = desc.split("under").nth(1).and_then(|g| g.split_whitespace().next())
+            let Some(group) = desc
+                .split("under")
+                .nth(1)
+                .and_then(|g| g.split_whitespace().next())
             else {
                 return false;
             };
-            self.symmetric_states.push((name.clone(), SmolStr::new(group)));
+            self.symmetric_states
+                .push((name.clone(), SmolStr::new(group)));
             return true;
         }
         let has = |word: &str| lower.contains(word);
@@ -122,9 +132,15 @@ impl Elaborator {
         } else if has("magnetization") || has("spin density") || has("spin polarization") {
             (Quantity::Expectation(TensorTy::spin()), Vec::new())
         } else if has("electric polarization") {
-            (Quantity::Expectation(TensorTy::new([Slot::Polar])), Vec::new())
+            (
+                Quantity::Expectation(TensorTy::new([Slot::Polar])),
+                Vec::new(),
+            )
         } else if has("orbital moment") {
-            (Quantity::Expectation(TensorTy::new([Slot::Axial])), Vec::new())
+            (
+                Quantity::Expectation(TensorTy::new([Slot::Axial])),
+                Vec::new(),
+            )
         } else {
             return false;
         };
@@ -144,7 +160,10 @@ impl Elaborator {
 
     fn k_linear(&self, id: ExprId) -> Option<Linear> {
         let named = |name: &str| -> Option<Linear> {
-            let compact: String = name.chars().filter(|c| *c != '_' && *c != '{' && *c != '}').collect();
+            let compact: String = name
+                .chars()
+                .filter(|c| *c != '_' && *c != '{' && *c != '}')
+                .collect();
             let mut chars = compact.chars();
             if chars.next() == Some('k')
                 && let (Some(axis), None) = (chars.next().and_then(axis_of), chars.next())
@@ -168,7 +187,9 @@ impl Elaborator {
                 [SiteExpr::Var(i) | SiteExpr::Raw(i)] => named(&format!("{name}_{i}")),
                 _ => None,
             },
-            Expr::Gen { generator, site, .. } => match site {
+            Expr::Gen {
+                generator, site, ..
+            } => match site {
                 SiteExpr::Var(i) | SiteExpr::Raw(i) => named(&format!("{generator}_{i}")),
                 SiteExpr::Indexed { .. } => None,
             },
@@ -177,11 +198,17 @@ impl Elaborator {
                 Linear::Vector(v) => Linear::Vector(v.map(|x| -x)),
             }),
             Expr::Add(a, b) | Expr::Sub(a, b) => {
-                let sign = if matches!(self.module.exprs[id], Expr::Add(..)) { 1 } else { -1 };
+                let sign = if matches!(self.module.exprs[id], Expr::Add(..)) {
+                    1
+                } else {
+                    -1
+                };
                 match (self.k_linear(*a)?, self.k_linear(*b)?) {
-                    (Linear::Vector(x), Linear::Vector(y)) => {
-                        Some(Linear::Vector([x[0] + sign * y[0], x[1] + sign * y[1], x[2] + sign * y[2]]))
-                    }
+                    (Linear::Vector(x), Linear::Vector(y)) => Some(Linear::Vector([
+                        x[0] + sign * y[0],
+                        x[1] + sign * y[1],
+                        x[2] + sign * y[2],
+                    ])),
                     (Linear::Int(x), Linear::Int(y)) => Some(Linear::Int(x + sign * y)),
                     _ => None,
                 }
@@ -215,7 +242,9 @@ impl Elaborator {
         match s {
             ScalarExpr::Int(n) => Some(k_const(Rational::from_i64(*n))),
             ScalarExpr::Var(name) => Some(self.k_param(name)),
-            ScalarExpr::Neg(inner) => Some(k_add(&KFunction::new(), &self.k_scalar(inner, depth)?, -1)),
+            ScalarExpr::Neg(inner) => {
+                Some(k_add(&KFunction::new(), &self.k_scalar(inner, depth)?, -1))
+            }
             ScalarExpr::Expr(id) => self.k_function(*id, depth + 1),
             ScalarExpr::ImagUnit => None,
         }
@@ -226,7 +255,9 @@ impl Elaborator {
         if name == "k" || self.units.declared_units.iter().any(|u| u == name) {
             return k_const(Rational::one());
         }
-        [(name.to_string(), LatticeHarmonic::constant(Rational::one()))].into_iter().collect()
+        [(name.to_string(), LatticeHarmonic::constant(Rational::one()))]
+            .into_iter()
+            .collect()
     }
 
     /// The expression as a trigonometric polynomial in `k` with symbolic coefficients.
@@ -332,8 +363,14 @@ impl Elaborator {
     pub(super) fn try_symmetry_claim(&mut self, stmt: &SyntaxNode, item_id: ItemId) -> bool {
         let span = stmt.span(self.file);
         let raw = stmt.trimmed_text();
-        let body = raw.trim().strip_prefix("claim").unwrap_or(&raw).trim().to_string();
-        let handled = self.irrep_claim(&body, span)
+        let body = raw
+            .trim()
+            .strip_prefix("claim")
+            .unwrap_or(&raw)
+            .trim()
+            .to_string();
+        let handled = self.little_irrep_claim(&body, span)
+            || self.irrep_claim(&body, span)
             || self.node_claim(&body, span)
             || self.tensor_claim(&body, span);
         if handled {
@@ -344,7 +381,15 @@ impl Elaborator {
         handled
     }
 
-    fn sym_error(&mut self, code: DiagCode, span: Span, message: String, label: &str, rule: &str, why: String) {
+    fn sym_error(
+        &mut self,
+        code: DiagCode,
+        span: Span,
+        message: String,
+        label: &str,
+        rule: &str,
+        why: String,
+    ) {
         self.diagnostics.push(
             Diagnostic::error(code, message)
                 .with_primary_label(span, label)
@@ -371,7 +416,10 @@ impl Elaborator {
             self.sym_error(
                 DiagCode::E0520,
                 span,
-                format!("`{label}` is not an irreducible representation of {}", group.name),
+                format!(
+                    "`{label}` is not an irreducible representation of {}",
+                    group.name
+                ),
                 "unknown irrep",
                 "T-Sym",
                 format!("the irreps of {} are {known}", group.name),
@@ -400,27 +448,144 @@ impl Elaborator {
             );
             return true;
         }
-        for part in function.values() {
-            match part.irrep_content(&group) {
+        let parts: Vec<LatticeHarmonic> = function.into_values().collect();
+        self.decide_irrep(target, &parts, &group, &claimed, span);
+        true
+    }
+
+    /// Check that every part of a function transforms as `claimed`.
+    fn decide_irrep(
+        &mut self,
+        target: &str,
+        parts: &[LatticeHarmonic],
+        group: &Arc<PointGroup>,
+        claimed: &RepTy,
+        span: Span,
+    ) {
+        for part in parts {
+            match part.irrep_content(group) {
                 Some(computed) => {
-                    if let Err(d) = check_irrep_claim(target, &computed, &claimed, span) {
+                    if let Err(d) = check_irrep_claim(target, &computed, claimed, span) {
                         self.diagnostics.push(d);
-                        return true;
+                        return;
                     }
                 }
                 None => {
                     self.sym_error(
                         DiagCode::E0520,
                         span,
-                        format!("`{target}` has a component in a complex irrep of {}", group.name),
+                        format!(
+                            "`{target}` has a component in a complex irrep of {}",
+                            group.name
+                        ),
                         "complex irrep",
                         "T-Sym",
                         "real projections exist only for irreps with rational characters".into(),
                     );
-                    return true;
+                    return;
                 }
             }
         }
+    }
+
+    /// `Δ : A₁g at M of 4/mmm`: how `q ↦ Δ(k₀ + q)` transforms under the little group
+    /// `G_k₀`, the subduction of the representation of `Δ` from `G` to `G_k₀`. A function
+    /// with no `A₁`-type component there vanishes at `k₀`.
+    fn little_irrep_claim(&mut self, body: &str, span: Span) -> bool {
+        let Some((target, rest)) = body.split_once(':') else {
+            return false;
+        };
+        let Some((label, after)) = rest.split_once(" at ") else {
+            return false;
+        };
+        let Some((point, group_text)) = after.rsplit_once(" of ") else {
+            return false;
+        };
+        let (target, label, point) = (target.trim(), label.trim(), point.trim());
+        let group_text: String = group_text.split_whitespace().collect();
+        let fail = |this: &mut Self, message: String, label: &str, why: String| {
+            this.sym_error(DiagCode::E0520, span, message, label, "T-Sym", why);
+            true
+        };
+        let Some(pg) = PointGroup::named(&group_text) else {
+            return fail(
+                self,
+                format!("`{group_text}` is not a point group"),
+                "unknown point group",
+                "point groups are named by their Hermann–Mauguin or Schoenflies symbol in the standard setting (`4/mmm`, `D4h`, `m-3m`, …)".into(),
+            );
+        };
+        let Some(twice) = trim_point(point) else {
+            return fail(
+                self,
+                format!("`{point}` is not a time-reversal-invariant momentum"),
+                "unknown momentum",
+                "a momentum is Γ, X = (½,0,0), Y = (0,½,0), Z = (0,0,½), M = (½,½,0), R = (½,½,½), or a triple of 0 and ½ in reciprocal-lattice coordinates".into(),
+            );
+        };
+        let k = twice.map(|t| Rational::new_i64(i64::from(t), 2).expect("nonzero denominator"));
+        let named = match weyl_rep::little::named_little_group(&pg, &k) {
+            Ok(named) => named,
+            Err(e) => {
+                return fail(
+                    self,
+                    format!(
+                        "the little group of {point} in {} has no standard name",
+                        pg.name
+                    ),
+                    "unnamed little group",
+                    e,
+                );
+            }
+        };
+        let group = Arc::new(named.standard.clone());
+        let Some(claimed) = RepTy::irrep(&group, label) else {
+            let mut why = format!(
+                "G_k at {point} is {} of order {}; its irreps are {}",
+                group.name,
+                group.order(),
+                group.labels.join(", ")
+            );
+            if named.relabelled() {
+                why.push_str(" (with its axes relabelled to the standard setting)");
+            }
+            return fail(
+                self,
+                format!(
+                    "`{label}` is not an irreducible representation of the little group {} at {point}",
+                    group.name
+                ),
+                "unknown irrep",
+                why,
+            );
+        };
+        let Some(function) = self.k_function_named(target) else {
+            return fail(
+                self,
+                format!("the representation of `{target}` cannot be determined"),
+                "not a lattice harmonic",
+                "only sums and products of cos(n·k a) and sin(n·k a) with real coefficients are classified".into(),
+            );
+        };
+        if function.is_empty() {
+            return fail(
+                self,
+                format!("`{target}` vanishes identically and has no representation"),
+                "identically zero",
+                "the zero function lies in every representation".into(),
+            );
+        }
+        let parts: Vec<LatticeHarmonic> = function
+            .values()
+            .map(|f| f.around_trim(twice).transform(&named.frame))
+            .collect();
+        self.decide_irrep(
+            &format!("{target} near {point}"),
+            &parts,
+            &group,
+            &claimed,
+            span,
+        );
         true
     }
 
@@ -439,7 +604,10 @@ impl Elaborator {
         let Some(function) = self.k_function_named(target) else {
             return false;
         };
-        let compact: String = locus.chars().filter(|c| !c.is_whitespace() && *c != '_').collect();
+        let compact: String = locus
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != '_')
+            .collect();
         // Lᵀ for each branch of the locus k = L s.
         let diag: Mat3 = [[1, 1, 0], [0, 0, 0], [0, 0, 1]];
         let anti: Mat3 = [[1, -1, 0], [0, 0, 0], [0, 0, 1]];
@@ -454,10 +622,14 @@ impl Elaborator {
                 self.sym_error(
                     DiagCode::E0530,
                     span,
-                    format!("the locus `{}` is not one the checker can restrict to", locus.trim()),
+                    format!(
+                        "the locus `{}` is not one the checker can restrict to",
+                        locus.trim()
+                    ),
                     "unsupported locus",
                     "T-Select",
-                    "supported: k_x = ± k_y, k_x = k_y, k_x = − k_y, k_x = 0, k_y = 0, k_z = 0".into(),
+                    "supported: k_x = ± k_y, k_x = k_y, k_x = − k_y, k_x = 0, k_y = 0, k_z = 0"
+                        .into(),
                 );
                 return true;
             }
@@ -538,14 +710,23 @@ impl Elaborator {
             let (base, indices) = match name.split_once('_') {
                 Some((b, i)) => (b.to_string(), i.to_string()),
                 None => {
-                    let cut = name.char_indices().rev().take_while(|(_, c)| matches!(c, 'ˣ' | 'ʸ' | 'ᶻ')).last();
+                    let cut = name
+                        .char_indices()
+                        .rev()
+                        .take_while(|(_, c)| matches!(c, 'ˣ' | 'ʸ' | 'ᶻ'))
+                        .last();
                     match cut {
                         Some((at, _)) => (name[..at].to_string(), name[at..].to_string()),
                         None => return false,
                     }
                 }
             };
-            let Some(q) = self.tensor_quantities.iter().find(|q| q.base == base.as_str()).cloned() else {
+            let Some(q) = self
+                .tensor_quantities
+                .iter()
+                .find(|q| q.base == base.as_str())
+                .cloned()
+            else {
                 return false;
             };
             if subject.as_ref().is_some_and(|s| s.base != q.base) {
@@ -560,7 +741,10 @@ impl Elaborator {
                 return true;
             }
             // `[xy]` is the antisymmetric part, `(xy)` the symmetric part.
-            let inner: String = indices.chars().filter(|c| !matches!(c, '[' | ']' | '(' | ')' | '{' | '}')).collect();
+            let inner: String = indices
+                .chars()
+                .filter(|c| !matches!(c, '[' | ']' | '(' | ')' | '{' | '}'))
+                .collect();
             let Some(axes) = inner.chars().map(axis_of).collect::<Option<Vec<u8>>>() else {
                 return false;
             };
@@ -588,7 +772,11 @@ impl Elaborator {
                 let mut swapped = axes.clone();
                 let n = swapped.len();
                 swapped.swap(n - 2, n - 1);
-                let partner = if indices.starts_with('[') { -weight } else { weight };
+                let partner = if indices.starts_with('[') {
+                    -weight
+                } else {
+                    weight
+                };
                 combination.push((full(&swapped), partner));
             }
             subject = Some(q);
@@ -607,7 +795,10 @@ impl Elaborator {
             self.sym_error(
                 DiagCode::E0530,
                 span,
-                format!("`{}` is not taken in a state invariant under a declared spin group", q.base),
+                format!(
+                    "`{}` is not taken in a state invariant under a declared spin group",
+                    q.base
+                ),
                 "no symmetry to select with",
                 "T-Select",
                 "declare `given ρ : equilibrium state invariant under 𝒢` and `… in ρ`".into(),
@@ -645,4 +836,42 @@ impl Elaborator {
         }
         true
     }
+}
+
+/// `2k₀` for a time-reversal-invariant momentum written as a letter or a triple of 0 and
+/// ½ (`(½, 0, 0)`, `(1/2, 1/2, 0)`), in reciprocal-lattice coordinates.
+fn trim_point(text: &str) -> Option<[i32; 3]> {
+    let named = match text {
+        "Γ" | "G" | "Gamma" => Some([0, 0, 0]),
+        "X" => Some([1, 0, 0]),
+        "Y" => Some([0, 1, 0]),
+        "Z" => Some([0, 0, 1]),
+        "M" => Some([1, 1, 0]),
+        "R" => Some([1, 1, 1]),
+        _ => None,
+    };
+    if named.is_some() {
+        return named;
+    }
+    let inner = text.strip_prefix('(')?.strip_suffix(')')?;
+    let entries: Vec<&str> = inner.split(',').map(str::trim).collect();
+    if entries.len() != 3 {
+        return None;
+    }
+    let mut out = [0; 3];
+    for (slot, e) in out.iter_mut().zip(entries) {
+        let e = e.replace('−', "-").replace('½', "1/2");
+        let (neg, e) = match e.strip_prefix('-') {
+            Some(rest) => (true, rest.trim().to_string()),
+            None => (false, e),
+        };
+        let twice = match e.as_str() {
+            "0" => 0,
+            "1/2" => 1,
+            "1" => 2,
+            _ => return None,
+        };
+        *slot = if neg { -twice } else { twice };
+    }
+    Some(out)
 }

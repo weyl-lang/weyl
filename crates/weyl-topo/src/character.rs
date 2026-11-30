@@ -173,7 +173,10 @@ impl CharacterTable {
                             .map(|y| {
                                 (0..r)
                                     .map(|k| {
-                                        space.iter().zip(y).fold(0, |acc, (b, c)| (acc + b[k] * c) % p)
+                                        space
+                                            .iter()
+                                            .zip(y)
+                                            .fold(0, |acc, (b, c)| (acc + b[k] * c) % p)
                                     })
                                     .collect()
                             })
@@ -257,7 +260,8 @@ impl CharacterTable {
                     }
                     if m != 0 {
                         value = &value
-                            + &Cyclotomic::root(n, i64::from(s)).scale(&Rational::from_i64(m as i64));
+                            + &Cyclotomic::root(n, i64::from(s))
+                                .scale(&Rational::from_i64(m as i64));
                     }
                 }
                 row.push(value);
@@ -309,7 +313,9 @@ impl CharacterTable {
                         }
                     }
                     if &omega[j] * &omega[l] != expected {
-                        return Err(format!("character {i} is not a homomorphism of the class algebra"));
+                        return Err(format!(
+                            "character {i} is not a homomorphism of the class algebra"
+                        ));
                     }
                 }
             }
@@ -317,7 +323,11 @@ impl CharacterTable {
                 let inner = (0..r).fold(Cyclotomic::zero(self.n), |acc, k| {
                     &acc + &(&chi[k] * &psi[k].conj()).scale(&size(k))
                 });
-                let expected = if i == i2 { order.clone() } else { Rational::zero() };
+                let expected = if i == i2 {
+                    order.clone()
+                } else {
+                    Rational::zero()
+                };
                 if inner.as_rational() != Some(expected) {
                     return Err(format!("characters {i} and {i2} are not orthonormal"));
                 }
@@ -332,7 +342,9 @@ impl CharacterTable {
 
     /// The degree of irreducible character `i`.
     pub fn degree(&self, i: usize) -> u32 {
-        let d = self.chars[i][0].as_rational().expect("verified to be an integer");
+        let d = self.chars[i][0]
+            .as_rational()
+            .expect("verified to be an integer");
         d.to_f64() as u32
     }
 
@@ -383,13 +395,15 @@ impl CharacterTable {
     pub fn tensor(&self, a: &[u32], b: &[u32]) -> Vec<u32> {
         let (ca, cb) = (self.character_of(a), self.character_of(b));
         let product: Vec<Cyclotomic> = ca.iter().zip(&cb).map(|(x, y)| x * y).collect();
-        self.decompose(&product).expect("a product of characters is a character")
+        self.decompose(&product)
+            .expect("a product of characters is a character")
     }
 
     /// The irrep multiplicities of the dual (complex conjugate) representation.
     pub fn dual(&self, a: &[u32]) -> Vec<u32> {
         let conj: Vec<Cyclotomic> = self.character_of(a).iter().map(Cyclotomic::conj).collect();
-        self.decompose(&conj).expect("the conjugate of a character is a character")
+        self.decompose(&conj)
+            .expect("the conjugate of a character is a character")
     }
 }
 
@@ -420,7 +434,11 @@ mod tests {
         let table = CharacterTable::compute(&s3, 6).unwrap();
         // Classes ordered by least element: identity, then by what the numbering gives.
         let by_order = |ord: u32| {
-            table.classes.iter().position(|c| s3.element_order(c[0]) == ord).unwrap()
+            table
+                .classes
+                .iter()
+                .position(|c| s3.element_order(c[0]) == ord)
+                .unwrap()
         };
         let (e, t, c) = (by_order(1), by_order(2), by_order(3));
         let int = |i: usize, k: usize| table.chars[i][k].as_rational().unwrap().to_f64() as i64;
@@ -440,7 +458,11 @@ mod tests {
         // on the 5-cycles; their sum there is 1.
         let a5 = FinGroup::alternating(5);
         let table = CharacterTable::compute(&a5, 30).unwrap();
-        let five = table.classes.iter().position(|c| a5.element_order(c[0]) == 5).unwrap();
+        let five = table
+            .classes
+            .iter()
+            .position(|c| a5.element_order(c[0]) == 5)
+            .unwrap();
         let (x, y) = (&table.chars[1][five], &table.chars[2][five]);
         assert_eq!(x.as_rational(), None);
         assert_eq!((x + y).as_rational(), Some(Rational::one()));
@@ -448,7 +470,12 @@ mod tests {
         // A larger field than needed gives the same table, embedded.
         let small = CharacterTable::compute(&FinGroup::symmetric(3), 6).unwrap();
         let large = CharacterTable::compute(&FinGroup::symmetric(3), 12).unwrap();
-        for (a, b) in small.chars.iter().flatten().zip(large.chars.iter().flatten()) {
+        for (a, b) in small
+            .chars
+            .iter()
+            .flatten()
+            .zip(large.chars.iter().flatten())
+        {
             assert_eq!(a.embed(12).as_ref(), Some(b));
         }
         assert!(CharacterTable::compute(&FinGroup::symmetric(3), 4).is_err());
@@ -465,7 +492,9 @@ mod tests {
         assert!(wrong_degree.verify(&d4).is_err());
         // A sign error in a linear character.
         let mut wrong_sign = table.clone();
-        let at = (1..5).find(|k| wrong_sign.chars[1][*k] == Cyclotomic::from_i64(4, -1)).unwrap();
+        let at = (1..5)
+            .find(|k| wrong_sign.chars[1][*k] == Cyclotomic::from_i64(4, -1))
+            .unwrap();
         wrong_sign.chars[1][at] = Cyclotomic::one(4);
         assert!(wrong_sign.verify(&d4).is_err());
         // A missing or repeated row.

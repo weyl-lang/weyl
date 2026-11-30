@@ -125,8 +125,7 @@ pub(super) fn parse_symmetry(name: &SmolStr, desc: &str) -> Option<SymmetrySpec>
 /// make 𝒯-odd quantities vanish and is deliberately not reported as time reversal.
 pub(super) fn spin_group_pullback(group: &weyl_types::SpinGroup) -> SymmetrySpec {
     use weyl_topo::point_group::{IDENTITY, INVERSION};
-    let has_inversion =
-        group.contains(&weyl_types::SpinGroupElem::new(IDENTITY, INVERSION, false));
+    let has_inversion = group.contains(&weyl_types::SpinGroupElem::new(IDENTITY, INVERSION, false));
     let has_time_reversal = group.has_time_reversal();
     let mut generators = Vec::new();
     if has_inversion {
@@ -259,8 +258,8 @@ impl Elaborator {
         }
         // Operators carry their indices in the operator type.
         if let Some(op) = super::get_op_ty(&self.module, id) {
-            self.module.types.strict.insert(id, op.strict);
-            return op.strict;
+            self.module.types.strict.insert(id, op.reps.spacetime);
+            return op.reps.spacetime;
         }
         let span = self
             .module
@@ -350,6 +349,16 @@ impl Elaborator {
         let Some(&root) = self.define_exprs.get(target) else {
             return;
         };
+        // With an explicit action on a finite cluster the claim is decided exactly.
+        if let Some(holds) = self
+            .exact_spin_invariance(root, sym_name, span)
+            .or_else(|| self.exact_invariance(root, sym_name, span))
+        {
+            if holds {
+                self.verified_symmetries.push(sym);
+            }
+            return;
+        }
         let mut summands = Vec::new();
         self.additive_summands(root, 0, &mut summands);
         let mut ok = true;
@@ -403,15 +412,10 @@ impl Elaborator {
     /// `T-Select` for an expectation value in a state invariant under a verified symmetry.
     pub(super) fn expectation_is_forbidden(&mut self, op: ExprId) -> bool {
         let strict = self.strict_of(op);
-        // Charge selection forbids the expectation only when every branch of the operator
-        // carries nontrivial net charge; a trivial branch, or a charge that is not a single
-        // anyon (non-unique fusion), leaves it allowed.
-        let charge_trivial = super::get_op_ty(&self.module, op).is_none_or(|o| {
-            o.charge
-                .net_charges(&self.topo)
-                .ok()
-                .is_none_or(|nets| nets.iter().any(|q| q.0 == 0))
-        });
+        // Superselection forbids the expectation when the operator is fermion-odd or no
+        // branch or fusion channel of its charge contains the vacuum.
+        let charge_trivial = super::get_op_ty(&self.module, op)
+            .is_none_or(|o| o.reps.superselection_allows(&self.topo));
         self.verified_symmetries
             .iter()
             .any(|sym| synth_select_expectation(&strict, charge_trivial, true, sym))

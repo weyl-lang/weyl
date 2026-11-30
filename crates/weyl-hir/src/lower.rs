@@ -400,7 +400,7 @@ fn push_templates(
             }
             .or(op_ty.as_ref().map(|o| o.supp.region))
             .unwrap_or(RegionClassId(0));
-            let grade = op_ty.as_ref().and_then(|o| match &o.grade {
+            let grade = op_ty.as_ref().and_then(|o| match &o.reps.pauli {
                 GradeSet::Single(g) => Some(g.clone()),
                 GradeSet::Mixed(_) => None,
             });
@@ -422,7 +422,7 @@ fn push_templates(
         let template_ty = op_ty.clone().map(|mut o| {
             if let Some(g) = &grade {
                 o.supp.sites = g.factors.keys().cloned().collect();
-                o.grade = GradeSet::Single(g.clone());
+                o.reps.pauli = GradeSet::Single(g.clone());
             }
             o.supp.region = region;
             o

@@ -125,7 +125,10 @@ impl fmt::Display for SpinGroupElem {
 pub enum SpinGroupError {
     /// A generator is not of the form `[spin ‖ space]`.
     Syntax(String),
-    UnknownOperation { slot: &'static str, token: String },
+    UnknownOperation {
+        slot: &'static str,
+        token: String,
+    },
     /// `𝒯_s` and `𝒯_r` must come together: an element has one antilinear bit.
     Unphysical(String),
     /// The generators do not close into a finite group of the supported kind.
@@ -135,7 +138,9 @@ pub enum SpinGroupError {
 impl fmt::Display for SpinGroupError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Syntax(text) => write!(f, "`{text}` is not a spin-group generator `[spin ‖ space]`"),
+            Self::Syntax(text) => {
+                write!(f, "`{text}` is not a spin-group generator `[spin ‖ space]`")
+            }
             Self::UnknownOperation { slot, token } => {
                 write!(f, "`{token}` is not a known operation in the {slot} slot")
             }
@@ -216,7 +221,11 @@ impl SpinGroup {
     /// physical time reversal. This is the symmetry of a model with spin–orbit coupling
     /// (a magnetic point group of type I or II).
     pub fn locked(name: impl Into<SmolStr>, group: &PointGroup, time_reversal: bool) -> Self {
-        let mut gens: Vec<SpinGroupElem> = group.mats.iter().map(|m| SpinGroupElem::locked(*m)).collect();
+        let mut gens: Vec<SpinGroupElem> = group
+            .mats
+            .iter()
+            .map(|m| SpinGroupElem::locked(*m))
+            .collect();
         if time_reversal {
             gens.push(SpinGroupElem::time_reversal());
         }
@@ -245,7 +254,8 @@ impl SpinGroup {
             };
             let body = &rest[open + 1..open + len];
             rest = &rest[open + len + 1..];
-            let Some((spin_text, space_text)) = body.split_once('‖').or_else(|| body.split_once("||"))
+            let Some((spin_text, space_text)) =
+                body.split_once('‖').or_else(|| body.split_once("||"))
             else {
                 return Err(SpinGroupError::Syntax(format!("[{body}]")));
             };
@@ -258,12 +268,12 @@ impl SpinGroup {
                     spin = mat_neg(&spin);
                     spin_reversed = !spin_reversed;
                 } else {
-                    let m = named_operation(&key).filter(|m| mat_det(m) == 1).ok_or_else(|| {
-                        SpinGroupError::UnknownOperation {
+                    let m = named_operation(&key)
+                        .filter(|m| mat_det(m) == 1)
+                        .ok_or_else(|| SpinGroupError::UnknownOperation {
                             slot: "spin",
                             token: token.to_string(),
-                        }
-                    })?;
+                        })?;
                     spin = mat_mul(&spin, &m);
                 }
             }
@@ -369,7 +379,11 @@ impl SpinGroup {
                     image.rotate_left(cut);
                 }
                 let i = encode(&image);
-                let delta = if sign > 0 { weight.clone() } else { -weight.clone() };
+                let delta = if sign > 0 {
+                    weight.clone()
+                } else {
+                    -weight.clone()
+                };
                 row[i] = &row[i] + &delta;
             }
         }
@@ -644,7 +658,10 @@ mod tests {
         // 𝒯_s without 𝒯_r would reverse spin linearly; it is rejected, not composed.
         for bad in ["[𝒯_s ‖ E]", "[E ‖ 𝒯_r]", "[𝒯_s C₂⊥ ‖ C₄z]"] {
             assert!(
-                matches!(SpinGroup::parse("bad", bad), Err(SpinGroupError::Unphysical(_))),
+                matches!(
+                    SpinGroup::parse("bad", bad),
+                    Err(SpinGroupError::Unphysical(_))
+                ),
                 "{bad}"
             );
         }
@@ -668,7 +685,10 @@ mod tests {
         let s_wave = cos([1, 0, 0]).add(&cos([0, 1, 0]));
 
         // `claim Δ : B₁g of 4/mmm` and `Δ(k) = 0 on k_x = ±k_y`.
-        assert_eq!(d_wave.irrep_content(&lattice).unwrap().to_string(), "B1g of 4/mmm");
+        assert_eq!(
+            d_wave.irrep_content(&lattice).unwrap().to_string(),
+            "B1g of 4/mmm"
+        );
         assert!(d_wave.odd_under(&pg::MXY));
         // The spin group admits a d-wave spin splitting and no uniform (ferromagnetic) one.
         assert!(g.admits_spin_splitting(&d_wave));
@@ -735,7 +755,8 @@ mod tests {
             ("432", false, false),
         ];
         for (symbol, time_reversal, inversion) in cases {
-            let group = SpinGroup::locked(symbol, &PointGroup::named(symbol).unwrap(), time_reversal);
+            let group =
+                SpinGroup::locked(symbol, &PointGroup::named(symbol).unwrap(), time_reversal);
             let legacy = SymmetrySpec {
                 name: symbol.into(),
                 has_inversion: inversion,
@@ -759,7 +780,10 @@ mod tests {
                     // The coarse rule only knows 𝒫 and 𝒯; the cubic rotations add that
                     // any vector vanishes, which the fibered rule also sees.
                     let expected = coarse || rank == 1;
-                    assert_eq!(fibered, expected, "{symbol} {kind:?} {t:?} tr={time_reversal}");
+                    assert_eq!(
+                        fibered, expected,
+                        "{symbol} {kind:?} {t:?} tr={time_reversal}"
+                    );
                 }
             }
         }
@@ -768,7 +792,10 @@ mod tests {
         for z in [X, Y, Z] {
             assert_eq!(
                 d4h.forbids(&Quantity::Expectation(TensorTy::spin()), &one(&[z])),
-                d4h.forbids(&Quantity::Expectation(TensorTy::new([Slot::Axial])), &one(&[z])),
+                d4h.forbids(
+                    &Quantity::Expectation(TensorTy::new([Slot::Axial])),
+                    &one(&[z])
+                ),
             );
         }
         // A polar vector along z is allowed in the polar group 4mm and forbidden by m_z.

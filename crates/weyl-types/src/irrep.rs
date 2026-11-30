@@ -88,7 +88,9 @@ impl RepTy {
         self.assert_same_group(rhs);
         Self::with(
             &self.group,
-            self.group.table.tensor(&self.multiplicities, &rhs.multiplicities),
+            self.group
+                .table
+                .tensor(&self.multiplicities, &rhs.multiplicities),
         )
     }
 
@@ -121,7 +123,12 @@ impl RepTy {
 
 impl fmt::Display for RepTy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} of {}", self.group.format_rep(&self.multiplicities), self.group.name)
+        write!(
+            f,
+            "{} of {}",
+            self.group.format_rep(&self.multiplicities),
+            self.group.name
+        )
     }
 }
 
@@ -290,6 +297,23 @@ impl LatticeHarmonic {
         out
     }
 
+    /// `q ↦ f(k₀ + q)` around a time-reversal-invariant momentum `k₀`, given as
+    /// `twice = 2k₀` in reciprocal-lattice coordinates. Since `sin(n·k₀) = 0` there,
+    /// every harmonic only picks up `cos(n·k₀) = (−1)^{n·twice}`.
+    pub fn around_trim(&self, twice: [i32; 3]) -> Self {
+        let mut out = Self::zero();
+        for ((n, sine), c) in &self.terms {
+            let phase: i32 = n.iter().zip(twice).map(|(a, b)| a * b).sum();
+            let c = if phase.rem_euclid(2) == 1 {
+                -c.clone()
+            } else {
+                c.clone()
+            };
+            out.add_term(*n, *sine, c);
+        }
+        out
+    }
+
     /// `f(−k)`-type reflection composed with `g`: `(g·f)(−k)`, the action of an
     /// antilinear symmetry whose spatial part is `g`.
     pub fn transform_reversed(&self, g: &Mat3) -> Self {
@@ -348,6 +372,27 @@ mod tests {
     }
 
     #[test]
+    fn braket_selection_uses_the_tensor_product_not_labels() {
+        use crate::rules::synth_select_braket;
+        use crate::ty::StrictIndices;
+        let g = Arc::new(PointGroup::named("4/mmm").unwrap());
+        let rep = |label: &str| RepTy::irrep(&g, label).unwrap();
+        let strict = StrictIndices::default();
+        let sel = |b: &RepTy, o: &RepTy, k: &RepTy| {
+            synth_select_braket(Some(b), Some(o), Some(k), &strict, true, None)
+        };
+        // B1g ⊗ B1g ∋ A1g: the label is not "A1g", but the element may be nonzero.
+        assert!(!sel(&rep("B1g"), &rep("A1g"), &rep("B1g")));
+        assert!(!sel(&rep("A1g"), &rep("B1g"), &rep("B1g")));
+        // Eg ⊗ Eg ⊇ A1g ⊕ A2g ⊕ B1g ⊕ B2g: an A2g operator connects Eg to Eg.
+        assert!(!sel(&rep("Eg"), &rep("A2g"), &rep("Eg")));
+        assert!(sel(&rep("A1g"), &rep("A2g"), &rep("B1g")));
+        // A reducible operator is allowed as soon as one part is.
+        let mixed = rep("A2g").direct_sum(&rep("B1g"));
+        assert!(!sel(&rep("A1g"), &mixed, &rep("B1g")));
+    }
+
+    #[test]
     fn dipole_selection_rules_of_d4h_and_oh() {
         let g = Arc::new(PointGroup::named("4/mmm").unwrap());
         let rep = |label: &str| RepTy::irrep(&g, label).unwrap();
@@ -362,8 +407,16 @@ mod tests {
         assert!(matrix_element_forbidden(&rep("A1g"), &dipole, &rep("B1u")));
         // Magnetic dipole (axial) connects states of equal parity.
         let magnetic = RepTy::axial_vector(&g);
-        assert!(!matrix_element_forbidden(&rep("A1g"), &magnetic, &rep("A2g")));
-        assert!(matrix_element_forbidden(&rep("A1g"), &magnetic, &rep("A2u")));
+        assert!(!matrix_element_forbidden(
+            &rep("A1g"),
+            &magnetic,
+            &rep("A2g")
+        ));
+        assert!(matrix_element_forbidden(
+            &rep("A1g"),
+            &magnetic,
+            &rep("A2u")
+        ));
         // Expectation values: only the invariant part of an operator survives.
         assert!(expectation_forbidden(&dipole));
         assert!(!expectation_forbidden(&rep("Eg").tensor(&rep("Eg"))));
@@ -385,11 +438,15 @@ mod tests {
         let cy = LatticeHarmonic::cos([0, 1, 0], q(1));
         let s_wave = cx.add(&cy);
         let d_wave = cx.sub(&cy);
-        assert_eq!(s_wave.irrep_content(&g).unwrap().to_string(), "A1g of 4/mmm");
+        assert_eq!(
+            s_wave.irrep_content(&g).unwrap().to_string(),
+            "A1g of 4/mmm"
+        );
         let d_rep = d_wave.irrep_content(&g).unwrap();
         assert_eq!(d_rep.to_string(), "B1g of 4/mmm");
         // d_{xy} = sin kx sin ky = [cos(kx − ky) − cos(kx + ky)]/2 is B2g.
-        let dxy = LatticeHarmonic::cos([1, -1, 0], q(1)).sub(&LatticeHarmonic::cos([1, 1, 0], q(1)));
+        let dxy =
+            LatticeHarmonic::cos([1, -1, 0], q(1)).sub(&LatticeHarmonic::cos([1, 1, 0], q(1)));
         assert_eq!(dxy.irrep_content(&g).unwrap().to_string(), "B2g of 4/mmm");
         // A p-wave pair (sin kx, sin ky) spans Eu; one component alone is inside Eu.
         let px = LatticeHarmonic::sin([1, 0, 0], q(1));
@@ -397,12 +454,26 @@ mod tests {
         // Products reduce by the product-to-sum identities: sin kx sin ky is d_xy.
         let sxsy = px.mul(&LatticeHarmonic::sin([0, 1, 0], q(1)));
         assert_eq!(sxsy, dxy.scale(&Rational::new_i64(1, 2).unwrap()));
-        assert_eq!(cx.mul(&cx).sub(&px.mul(&px)), LatticeHarmonic::cos([2, 0, 0], q(1)));
+        assert_eq!(
+            cx.mul(&cx).sub(&px.mul(&px)),
+            LatticeHarmonic::cos([2, 0, 0], q(1))
+        );
         // On the diagonal k_x = k_y the d-wave function is identically zero.
-        assert!(d_wave.restrict(&[[1, 1, 0], [0, 0, 0], [0, 0, 1]]).is_zero());
-        assert!(!s_wave.restrict(&[[1, 1, 0], [0, 0, 0], [0, 0, 1]]).is_zero());
+        assert!(
+            d_wave
+                .restrict(&[[1, 1, 0], [0, 0, 0], [0, 0, 1]])
+                .is_zero()
+        );
+        assert!(
+            !s_wave
+                .restrict(&[[1, 1, 0], [0, 0, 0], [0, 0, 1]])
+                .is_zero()
+        );
         // A mixture is reported as such.
-        assert_eq!(cx.irrep_content(&g).unwrap().to_string(), "A1g ⊕ B1g of 4/mmm");
+        assert_eq!(
+            cx.irrep_content(&g).unwrap().to_string(),
+            "A1g ⊕ B1g of 4/mmm"
+        );
 
         // Nodes: B1g is odd under the diagonal mirrors, so it vanishes on kx = ±ky; it
         // is even under m_x and has no node forced on kx = 0.
@@ -414,6 +485,14 @@ mod tests {
         let claimed = RepTy::irrep(&g, "A1g").unwrap();
         let err = check_irrep_claim("Δ", &d_rep, &claimed, Span::dummy()).unwrap_err();
         assert_eq!(err.code, DiagCode::E0520);
-        assert!(check_irrep_claim("Δ", &d_rep, &RepTy::irrep(&g, "B₁g").unwrap(), Span::dummy()).is_ok());
+        assert!(
+            check_irrep_claim(
+                "Δ",
+                &d_rep,
+                &RepTy::irrep(&g, "B₁g").unwrap(),
+                Span::dummy()
+            )
+            .is_ok()
+        );
     }
 }

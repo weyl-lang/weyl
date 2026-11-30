@@ -405,13 +405,9 @@ fn rule_error(span: Span, rule: &str, msg: String) -> Diagnostic {
 pub fn hermitian_op_skeleton() -> OpTy {
     OpTy {
         alg: crate::ty::AlgId(0),
-        grade: GradeSet::identity(),
-        charge: crate::ty::ChargeSet::trivial(),
-        herm: Herm::Herm,
         supp: crate::ty::SuppTemplate::default(),
-        strict: crate::ty::StrictIndices::default(),
-        fermion_grade: Default::default(),
-        modes: false,
+        herm: Herm::Herm,
+        reps: crate::reps::Reps::trivial(),
     }
 }
 
@@ -454,8 +450,8 @@ pub fn rule_stack(m1: &ModelTy, m2: &ModelTy, span: Span) -> Result<ModelTy, Dia
         (None, None) => None,
     };
     let mut op = m1.op.clone();
-    op.grade = m1.op.grade.union(&m2.op.grade);
-    op.charge = m1.op.charge.union(&m2.op.charge);
+    op.reps.pauli = m1.op.reps.pauli.union(&m2.op.reps.pauli);
+    op.reps.anyon = m1.op.reps.anyon.union(&m2.op.reps.anyon);
     op.herm = m1.op.herm.intersect(m2.op.herm);
     op.supp = m1.op.supp.union(&m2.op.supp);
     Ok(ModelTy {
@@ -503,8 +499,8 @@ pub fn rule_couple(
         ));
     }
     let mut op = m.op.clone();
-    op.grade = m.op.grade.union(&v.grade);
-    op.charge = m.op.charge.union(&v.charge);
+    op.reps.pauli = m.op.reps.pauli.union(&v.reps.pauli);
+    op.reps.anyon = m.op.reps.anyon.union(&v.reps.anyon);
     op.supp = m.op.supp.union(&v.supp);
     Ok(ModelTy {
         symmetry: stabilizer,
@@ -657,16 +653,16 @@ pub fn check_admissible(
     if erased.herm != expansion.herm {
         mismatches.push(format!("hermiticity {} vs {}", erased.herm, expansion.herm));
     }
-    if erased.fermion_grade != expansion.fermion_grade {
+    if erased.reps.parity != expansion.reps.parity {
         mismatches.push("fermion parity".to_string());
     }
     if erased.alg != expansion.alg {
         mismatches.push("algebra".to_string());
     }
-    if erased.strict != expansion.strict {
+    if erased.reps.spacetime != expansion.reps.spacetime {
         mismatches.push("strict physical indices".to_string());
     }
-    if grades(&erased.grade) != grades(&expansion.grade) {
+    if grades(&erased.reps.pauli) != grades(&expansion.reps.pauli) {
         mismatches.push("grading".to_string());
     }
     if mismatches.is_empty() {

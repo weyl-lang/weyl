@@ -22,9 +22,11 @@ pub use lattice::{Extent, IndexError, Lattice, RegionClass, RegionKind, Topology
 pub use lower::lower_to_sir;
 pub use query::{DeltaQTable, HamTerm, TypeDb};
 pub use sir::{
-    BoundarySpec, DeriveGraph, EffectiveHamiltonian, FermiSwModel, FermiTerm, Geometry, LocalFactor, LocalOp, NodeId,
-    NodeState, OrbitSpec, ParamPoly, PassNode, SirModel, TermTags, TermTemplate, TopoData,
-    ValueKind, dump_sir,
+    BoundarySpec, ClusterSymmetry, CovariantCouplings, DeriveGraph, EffectiveHamiltonian,
+    FermiSwModel, FermiTerm, Geometry, GroundSpaceCouplings, LocalFactor, LocalOp, NodeId,
+    NodeState, OrbitSpec, ParamPoly, PassNode, ReducedForm, SirModel, SpinRotations,
+    SymmetryGenerator, TermTags, TermTemplate, TopoData, ValueKind, dump_sir, fermi_poly,
+    fermi_terms, format_fermi_terms,
 };
 
 #[cfg(test)]
@@ -198,7 +200,7 @@ expand H_eff ≔ pCUT of H around H₀ to O(x¹⁵)
             let Some(op) = elaborate::get_op_ty(m, id) else {
                 continue;
             };
-            let weyl_types::ChargeSet::Single(charge) = &op.charge else {
+            let weyl_types::ChargeSet::Single(charge) = &op.reps.anyon else {
                 continue;
             };
             let label = &op.supp.sites[0].1;
@@ -545,7 +547,7 @@ define r ≔ 1 / M");
                 panic!("generator is an operator")
             };
             let op = m.interner.get_op(op_id);
-            let weyl_types::ChargeSet::Single(expected) = &op.charge else {
+            let weyl_types::ChargeSet::Single(expected) = &op.reps.anyon else {
                 continue;
             };
             assert_eq!(&db.syndrome(op_id, op.supp.region).unwrap(), expected);

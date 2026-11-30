@@ -272,7 +272,9 @@ pub trait ModularTheory {
 
     /// The total quantum dimension squared `Σ d_a²`.
     fn global_dim_sq(&self) -> u32 {
-        (0..self.n_anyons()).map(|a| self.quantum_dim(a).pow(2)).sum()
+        (0..self.n_anyons())
+            .map(|a| self.quantum_dim(a).pow(2))
+            .sum()
     }
 
     /// Whether every anyon has dimension one.
@@ -315,7 +317,11 @@ impl ModularTheory for AbelianTopoTheory {
         let ids = self.anyons();
         self.lagrangians()
             .into_iter()
-            .map(|l| ids.iter().map(|a| u32::from(l.elements.contains(a))).collect())
+            .map(|l| {
+                ids.iter()
+                    .map(|a| u32::from(l.elements.contains(a)))
+                    .collect()
+            })
             .collect()
     }
 }
@@ -422,9 +428,17 @@ mod tests {
         assert_eq!(algebras.len(), 4);
         for k in &algebras {
             // dim A = Σ K_a d_a = |G|, and only bosons condense.
-            let dim: u32 = k.iter().enumerate().map(|(a, m)| m * s3.quantum_dim(a)).sum();
+            let dim: u32 = k
+                .iter()
+                .enumerate()
+                .map(|(a, m)| m * s3.quantum_dim(a))
+                .sum();
             assert_eq!(dim, 6);
-            assert!(k.iter().enumerate().all(|(a, m)| *m == 0 || s3.twist(a) == RootOfUnity::new(0, 1)));
+            assert!(
+                k.iter()
+                    .enumerate()
+                    .all(|(a, m)| *m == 0 || s3.twist(a) == RootOfUnity::new(0, 1))
+            );
         }
 
         // The abelian interface and the general one agree on the toric code.
@@ -432,7 +446,10 @@ mod tests {
         let general = DoubleTopoTheory::new(weyl_topo::FinGroup::cyclic(2)).unwrap();
         assert!(abelian.is_abelian() && general.is_abelian());
         assert_eq!(abelian.n_anyons(), general.n_anyons());
-        assert_eq!(abelian.lagrangian_algebras().len(), general.lagrangian_algebras().len());
+        assert_eq!(
+            abelian.lagrangian_algebras().len(),
+            general.lagrangian_algebras().len()
+        );
         let twists = |t: &dyn ModularTheory| {
             let mut v: Vec<(u32, u32)> = (0..4).map(|a| (t.twist(a).num, t.twist(a).den)).collect();
             v.sort_unstable();

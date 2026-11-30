@@ -365,7 +365,7 @@ claim  K conserves A_v, B_p, P_j
         // 3. Anyon syndrome: a neutral type commutes with every stabilizer, a charged one
         //    violates at least one.
         for (name, mats) in [("Ta", &ma), ("Tb", &mb)] {
-            let neutral = match &op_of(name).charge {
+            let neutral = match &op_of(name).reps.anyon {
                 ChargeSet::Single(c) => c.terms.is_empty(),
                 ChargeSet::Mixed(list) => list.iter().all(|c| c.terms.is_empty()),
             };
