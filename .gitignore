@@ -1,0 +1,10 @@
+target/
+
+# Internal design notes; not part of the published sources.
+DESIGN.md
+
+# Lean build outputs, Mathlib checkout and generated proof obligations.
+lean/.lake/
+lean/Generated/
+
+**/.DS_Store
