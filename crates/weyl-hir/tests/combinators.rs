@@ -1,0 +1,292 @@
+//! High-level constructions: expansion, model types, theorem 6.
+
+use weyl_hir::{ElaborateResult, elaborate};
+use weyl_syntax::{DiagCode, FileId, parse};
+
+const EXAMPLE: &str = include_str!("../../../examples/toric_gauge_combinators.weyl");
+
+fn run(src: &str) -> ElaborateResult {
+    let parsed = parse(src, FileId(0));
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    elaborate(&parsed.syntax(), FileId(0))
+}
+
+fn codes(res: &ElaborateResult) -> Vec<DiagCode> {
+    res.diagnostics.iter().map(|d| d.code).collect()
+}
+
+const HEADER: &str = "\
+given  Λ  : square lattice on a cylinder (circumference L, height W)
+given  ∂Λ : boundary of Λ at y = 0 with dangling edges d_i
+given  ∂top : smooth termination of Λ at y = W
+given  J  : positive integer
+given  x, κ₁, κ₂ : small parameter
+define bulk ≔ gauge ℤ₂ in (J · paramagnet on vertices(Λ)) with flux energy J
+";
+
+#[test]
+fn the_example_expands_to_the_benchmark_and_every_refinement_is_verified() {
+    let res = run(EXAMPLE);
+    assert!(res.diagnostics.is_empty(), "{:#?}", res.diagnostics);
+    let m = &res.module;
+    let expanded = m.expanded_source.as_deref().unwrap();
+    eprintln!("{expanded}");
+
+    // The constructions expand to the hand-written core terms.
+    assert!(expanded.contains("define bulk ≔ − J Σ_v A_v − J Σ_p B_p"));
+    assert!(expanded.contains("define R ≔ Σ_i P_i"));
+    assert!(expanded.contains("define S ≔ Σ_i σˣ_{d_i}"));
+    assert!(expanded.contains("given  σ : qubit on edges(Λ)"));
+    assert!(
+        expanded.contains("topological order D(ℤ₂) with e ↔ A_v = −1, m ↔ B_p = −1 or P_i = −1")
+    );
+    // Lines without a construction are copied verbatim.
+    assert!(expanded.contains("define H₀ ≔ bulk − R\n"));
+
+    // Model types carry what the verbose version had to declare by hand.
+    let ty = |name: &str| &m.models.iter().find(|i| i.name == name).unwrap().ty;
+    assert!(m.models.iter().all(|i| i.admissible));
+    assert_eq!(ty("bulk").topo.as_ref().unwrap().theory, "D(ℤ₂)");
+    assert!(ty("bulk").topo.as_ref().unwrap().fixed_point.is_empty());
+    assert_eq!(ty("bulk").symmetry.as_deref(), Some("ℤ₂^(1)"));
+    assert_eq!(
+        ty("R").condensates,
+        vec![("∂Λ".into(), vec!["1".into(), "e".into()])]
+    );
+    assert_eq!(
+        ty("S").condensates,
+        vec![("∂Λ".into(), vec!["1".into(), "m".into()])]
+    );
+    assert_eq!(ty("H₀").condensates, ty("R").condensates);
+    // Away from the fixed point the type claims the phase only where the extra terms vanish.
+    assert_eq!(
+        ty("H").topo.as_ref().unwrap().fixed_point,
+        vec!["x = 0", "κ₁ = 0", "κ₂ = 0"]
+    );
+
+    // T-Bdy re-derived each refinement from the expansion with the centralizer solver.
+    let verified = |ham: &str, anyon: &str| {
+        m.verified_condensates
+            .iter()
+            .any(|(h, b, l)| h == ham && b == "∂Λ" && l.iter().any(|a| a == anyon))
+    };
+    assert!(verified("Hfix1", "e"), "{:?}", m.verified_condensates);
+    assert!(verified("Hfix2", "m"), "{:?}", m.verified_condensates);
+    assert!(verified("H₀", "e"));
+    assert!(verified("H", "e"));
+    // Only the model's own Hamiltonian refines later charge checks.
+    assert_eq!(
+        m.condensates,
+        vec![("∂Λ".into(), vec!["1".into(), "e".into()])]
+    );
+
+    // Topological orders are computed, not declared.
+    assert_eq!(m.topo_defs.len(), 1);
+    assert_eq!(m.topo_defs[0].anyons.len(), 4);
+    assert_eq!(m.constructs.len(), 6);
+}
+
+#[test]
+fn both_spellings_lower_to_the_same_symbolic_model() {
+    let verbose = include_str!("../../../examples/toric_boundary.weyl");
+    let (a, _) = weyl_hir::lower_to_sir(&run(EXAMPLE).module);
+    let (b, _) = weyl_hir::lower_to_sir(&run(verbose).module);
+    let key = |m: &weyl_hir::SirModel| {
+        let mut terms: Vec<String> = m
+            .terms
+            .iter()
+            .map(|t| {
+                format!(
+                    "{:?} {:?} {} {}",
+                    t.local.factors, t.coeff.terms, t.orbit.region_class.0, t.tags.is_unperturbed
+                )
+            })
+            .collect();
+        terms.sort();
+        terms
+    };
+    assert_eq!(key(&a), key(&b));
+}
+
+#[test]
+fn false_identities_are_refuted_by_normal_form() {
+    // The dual of the boundary chain is not the chain itself away from x = 1.
+    let src = format!(
+        "{HEADER}define R ≔ boundary terms of bulk at ∂Λ condensing {{1, e}}
+define S ≔ boundary terms of bulk at ∂Λ condensing {{1, m}}
+claim  dual of (R + x S) under KW(∂Λ) = R + x S
+"
+    );
+    let res = run(&src);
+    assert_eq!(codes(&res), vec![DiagCode::E0340], "{:#?}", res.diagnostics);
+    assert!(
+        res.diagnostics[0]
+            .reasoning
+            .iter()
+            .any(|r| r.rule == "ClaimEq")
+    );
+
+    // A wrong coefficient in the hand-written version is caught.
+    let src = format!(
+        "{HEADER}define R ≔ boundary terms of bulk at ∂Λ condensing {{1, e}}
+define H₀ ≔ bulk − R
+define H_wrong ≔ − J Σ_v A_v − 2 J Σ_p B_p − Σ_i P_i
+claim  H₀ = H_wrong
+"
+    );
+    let res = run(&src);
+    assert_eq!(codes(&res), vec![DiagCode::E0340], "{:#?}", res.diagnostics);
+    // The error points into the user's source, not into the expansion.
+    let label = &res.diagnostics[0].labels[0];
+    assert!(src[label.span.start as usize..label.span.end as usize].contains("H₀ = H_wrong"));
+}
+
+#[test]
+fn premises_of_the_rules_are_enforced() {
+    let reject = |tail: &str, code: DiagCode, needle: &str| {
+        let res = run(&format!("{HEADER}{tail}\n"));
+        assert!(
+            res.diagnostics
+                .iter()
+                .any(|d| d.code == code && d.message.contains(needle)),
+            "expected {code:?} containing `{needle}` for `{tail}`, got {:#?}",
+            res.diagnostics
+        );
+    };
+    // BoundaryTerms: the algebra must be Lagrangian.
+    reject(
+        "define F ≔ boundary terms of bulk at ∂Λ condensing {1, f}",
+        DiagCode::E0360,
+        "Lagrangian",
+    );
+    reject(
+        "define F ≔ boundary terms of bulk at ∂Λ condensing {1}",
+        DiagCode::E0360,
+        "Lagrangian",
+    );
+    // … on a declared boundary, with a realisation that is determined.
+    reject(
+        "define F ≔ boundary terms of bulk at ∂Ω condensing {1, e}",
+        DiagCode::E0101,
+        "not a declared boundary",
+    );
+    reject(
+        "define F ≔ boundary terms of bulk at ∂top condensing {1, e}",
+        DiagCode::E0101,
+        "candidates",
+    );
+    // Gauge: only an on-site ℤ₂ symmetry of a matter model.
+    reject(
+        "define G ≔ gauge ℤ₃ in (paramagnet on vertices(Λ))",
+        DiagCode::E0101,
+        "only ℤ₂",
+    );
+    reject("define G ≔ gauge ℤ₂ in bulk", DiagCode::E0101, "ℤ₂");
+    reject(
+        "define G ≔ gauge ℤ₂ in (paramagnet on vertices(Ω))",
+        DiagCode::E0101,
+        "unknown lattice",
+    );
+    // Stack: a tensor product needs independent degrees of freedom.
+    reject(
+        "define T ≔ stack(bulk, bulk)",
+        DiagCode::E0101,
+        "share the degrees of freedom",
+    );
+    // Dual: every term must lie in the bond algebra of the duality.
+    reject(
+        "define K ≔ dual of bulk under KW(∂Λ)",
+        DiagCode::E0101,
+        "outside the bond algebra",
+    );
+    reject(
+        "define K ≔ dual of bulk under EM(Λ)",
+        DiagCode::E0101,
+        "self-dual",
+    );
+    // Condense: the algebra must be condensable.
+    reject(
+        "define 𝒯 ≔ condense {1, f} in D(ℤ₂)",
+        DiagCode::E0360,
+        "not a condensable algebra",
+    );
+    reject(
+        "define 𝒯 ≔ condense {1, e₁e₂} in D(ℤ₂) ⊠ D(ℤ₂)\nclaim 𝒯 = D(ℤ₄)",
+        DiagCode::E0340,
+        "different topological orders",
+    );
+    // Couple: the coupling must be Hermitian (checked on the expansion by T-Ham).
+    let res = run(&format!(
+        "{HEADER}given σ : qubit on edges(Λ)\ndefine C ≔ couple bulk by (σˣ_{{d_i}} σᶻ_{{d_i}})\n"
+    ));
+    assert!(
+        !res.diagnostics.is_empty(),
+        "a non-Hermitian coupling must be rejected"
+    );
+}
+
+#[test]
+fn couple_integrate_and_smooth_boundaries_expand() {
+    let res = run(&format!(
+        "{HEADER}given σ : qubit on edges(Λ)
+define V ≔ − x Σ_i σˣ_{{d_i}}
+define C ≔ couple bulk by V
+define T ≔ boundary terms of bulk at ∂top condensing {{1, m}}
+define R ≔ boundary terms of bulk at ∂Λ condensing {{1, e}}
+define H₀ ≔ bulk − R
+define H ≔ H₀ + V
+define K ≔ integrate out H₀ in H to O(x⁴)
+"
+    ));
+    assert!(res.diagnostics.is_empty(), "{:#?}", res.diagnostics);
+    let expanded = res.module.expanded_source.as_deref().unwrap();
+    eprintln!("{expanded}");
+    assert!(expanded.contains("define C ≔ − J Σ_v A_v − J Σ_p B_p + V"));
+    assert!(expanded.contains("claim  V : Hermitian, local"));
+    assert!(expanded.contains("expand K ≔ pCUT of H around H₀ to O(x⁴)"));
+    let c = &res.module.models.iter().find(|i| i.name == "C").unwrap().ty;
+    assert_eq!(c.topo.as_ref().unwrap().fixed_point, vec!["V = 0"]);
+    assert!(c.symmetry.is_none());
+    // The smooth termination condenses m with no extra terms; T-Bdy confirms it.
+    assert!(
+        res.module
+            .verified_condensates
+            .iter()
+            .any(|(_, b, l)| b == "∂top" && l.iter().any(|a| a == "m"))
+    );
+}
+
+#[test]
+fn electric_magnetic_duality_exchanges_stars_and_plaquettes_on_a_torus() {
+    let torus = "\
+given  Λ : square lattice on a torus (L by L)
+given  J, K : positive integer
+define TC ≔ gauge ℤ₂ in (J · paramagnet on vertices(Λ)) with flux energy K
+define TC_dual ≔ dual of TC under EM(Λ)
+";
+    // Stars and plaquettes trade places, each keeping the other's coupling.
+    let res = run(&format!(
+        "{torus}define TC_swapped ≔ − K Σ_v A_v − J Σ_p B_p\nclaim TC_dual = TC_swapped\n"
+    ));
+    assert!(res.diagnostics.is_empty(), "{:#?}", res.diagnostics);
+    let expanded = res.module.expanded_source.as_deref().unwrap();
+    assert!(
+        expanded.contains("define TC_dual ≔ − J Σ_p B_p − K Σ_v A_v"),
+        "{expanded}"
+    );
+    let dual = &res
+        .module
+        .models
+        .iter()
+        .find(|i| i.name == "TC_dual")
+        .unwrap()
+        .ty;
+    assert_eq!(dual.topo.as_ref().unwrap().theory, "D(ℤ₂)");
+
+    // The model is self-dual only at J = K.
+    let res = run(&format!("{torus}claim TC_dual = TC\n"));
+    assert_eq!(codes(&res), vec![DiagCode::E0340], "{:#?}", res.diagnostics);
+    let equal = torus.replace("with flux energy K", "with flux energy J");
+    let res = run(&format!("{equal}claim TC_dual = TC\n"));
+    assert!(res.diagnostics.is_empty(), "{:#?}", res.diagnostics);
+}

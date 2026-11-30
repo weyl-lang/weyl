@@ -1,0 +1,609 @@
+//! Frontend dual-layer IR (`HirModule` and `SirModel` / `DeriveGraph`) plus
+//! two-pass type-guided `CST → HIR` elaboration and `HIR → SIR` lowering.
+
+pub mod arena;
+pub mod elaborate;
+pub mod expand_model;
+pub mod hir;
+pub mod lattice;
+pub mod lower;
+pub mod query;
+pub mod sir;
+
+pub use arena::{Arena, Idx};
+pub use elaborate::{ElaborateResult, elaborate};
+pub use hir::{
+    BoundaryTermination, CheckDecl, ClaimDecl, ClaimKind, CompIdx, CompareDecl, ConservedSummary,
+    DefineDecl, DomainExpr, EstimateDecl, ExpandDecl, Expr, ExprId, FamilyTemplates, GivenDecl,
+    GivenIdentity, HirModule, Item, ItemId, RequireDecl, RequireKind, ScalarExpr, SiteExpr,
+    SolveDecl, SpanMap, SymbolInfo, SymbolTable, TheoremDecl, TypeTable, UnitsDecl, VarId,
+};
+pub use lattice::{Extent, IndexError, Lattice, RegionClass, RegionKind, Topology};
+pub use lower::lower_to_sir;
+pub use query::{DeltaQTable, HamTerm, TypeDb};
+pub use sir::{
+    BoundarySpec, DeriveGraph, EffectiveHamiltonian, FermiSwModel, FermiTerm, Geometry, LocalFactor, LocalOp, NodeId,
+    NodeState, OrbitSpec, ParamPoly, PassNode, SirModel, TermTags, TermTemplate, TopoData,
+    ValueKind, dump_sir,
+};
+
+#[cfg(test)]
+mod tests {
+    use weyl_syntax::{DiagCode, FileId, parse};
+
+    use super::*;
+    use crate::sir::ParamPoly;
+
+    const TORIC_BENCHMARK: &str = include_str!("../../../examples/toric_boundary.weyl");
+
+    #[test]
+    fn benchmark_elaborates_and_lowers_to_sir_cleanly() {
+        let parsed = parse(TORIC_BENCHMARK, FileId(0));
+        assert!(parsed.is_ok());
+
+        let elab = elaborate(&parsed.syntax(), FileId(0));
+        assert!(
+            elab.diagnostics.is_empty(),
+            "benchmark should type-check cleanly, got: {:?}",
+            elab.diagnostics
+        );
+
+        let (sir, graph) = lower_to_sir(&elab.module);
+        assert!(
+            sir.terms.len() >= 6,
+            "expected at least 6 Hamiltonian term templates (A_v, B_p, P_i, X_d, Z_d, Z_h), got {}",
+            sir.terms.len()
+        );
+        assert!(sir.topo.is_some());
+        assert!(graph.nodes.len() >= 5);
+        assert!(!graph.edges.is_empty());
+
+        let sir_dump = dump_sir(&sir, &graph);
+        assert!(sir_dump.contains("SirModel:"));
+        assert!(sir_dump.contains("DeriveGraph"));
+    }
+
+    #[test]
+    fn non_hermitian_anticommuting_product_triggers_e0301() {
+        let src = r#"
+model bad hermiticity
+given Λ : square lattice on a cylinder (circumference L, height W)
+given ∂Λ : boundary of Λ at y = 0 with dangling edges d_i
+given σ : qubit on edges(Λ)
+given x : small parameter
+define V ≔ − x Σ_i σˣ_{d_i} σᶻ_{d_i}
+claim V : Hermitian, local
+"#;
+        let parsed = parse(src, FileId(0));
+        let elab = elaborate(&parsed.syntax(), FileId(0));
+        assert!(
+            elab.diagnostics.iter().any(|d| d.code == DiagCode::E0301),
+            "expected E0301, got: {:?}",
+            elab.diagnostics
+        );
+    }
+
+    #[test]
+    fn continuous_real_j_in_pcut_triggers_e0412() {
+        let src = r#"
+model bad pcut coupling
+given Λ : square lattice on a cylinder (circumference L, height W)
+given ∂Λ : boundary of Λ at y = 0 with dangling edges d_i
+given σ : qubit on edges(Λ)
+given J : real number
+given x : small parameter
+define A_v ≔ ∏_{l ∋ v} σˣ_l for v ∈ vertices(Λ)
+define P_i ≔ σᶻ_{d_i} σᶻ_{h_i} σᶻ_{d_{i+1}} for i ∈ cells(∂Λ)
+define H₀ ≔ − J Σ_v A_v − Σ_i P_i
+define V ≔ − x Σ_i σˣ_{d_i}
+define H ≔ H₀ + V
+expand H_eff ≔ pCUT of H around H₀ to O(x¹⁵)
+"#;
+        let parsed = parse(src, FileId(0));
+        let elab = elaborate(&parsed.syntax(), FileId(0));
+        assert!(
+            elab.diagnostics.iter().any(|d| d.code == DiagCode::E0412),
+            "expected E0412, got: {:?}",
+            elab.diagnostics
+        );
+    }
+
+    #[test]
+    fn non_commuting_h0_in_pcut_triggers_e0413() {
+        let src = r#"
+model bad pcut noncommuting
+given Λ : square lattice on a cylinder (circumference L, height W)
+given ∂Λ : boundary of Λ at y = 0 with dangling edges d_i
+given σ : qubit on edges(Λ)
+given J : positive integer
+given x : small parameter
+define P_i ≔ σᶻ_{d_i} σᶻ_{h_i} σᶻ_{d_{i+1}} for i ∈ cells(∂Λ)
+define H₀ ≔ − Σ_i P_i − Σ_i σˣ_{d_i}
+define H ≔ H₀
+expand H_eff ≔ pCUT of H around H₀ to O(x¹⁵)
+"#;
+        let parsed = parse(src, FileId(0));
+        let elab = elaborate(&parsed.syntax(), FileId(0));
+        assert!(
+            elab.diagnostics.iter().any(|d| d.code == DiagCode::E0413),
+            "expected E0413, got: {:?}",
+            elab.diagnostics
+        );
+    }
+
+    fn codes(src: &str) -> Vec<DiagCode> {
+        let parsed = parse(src, FileId(0));
+        assert!(parsed.is_ok(), "variant should parse");
+        elaborate(&parsed.syntax(), FileId(0))
+            .diagnostics
+            .iter()
+            .map(|d| d.code)
+            .collect()
+    }
+
+    fn messages(src: &str) -> String {
+        let parsed = parse(src, FileId(0));
+        format!("{:?}", elaborate(&parsed.syntax(), FileId(0)).diagnostics)
+    }
+
+    /// The benchmark with one piece of source text replaced.
+    fn variant(from: &str, to: &str) -> String {
+        assert!(
+            TORIC_BENCHMARK.contains(from),
+            "benchmark no longer contains `{from}`"
+        );
+        TORIC_BENCHMARK.replacen(from, to, 1)
+    }
+
+    #[test]
+    fn benchmark_derives_condensates_and_conserved_set() {
+        let parsed = parse(TORIC_BENCHMARK, FileId(0));
+        let elab = elaborate(&parsed.syntax(), FileId(0));
+        assert!(elab.diagnostics.is_empty(), "{:?}", elab.diagnostics);
+
+        let names = |b: &str| -> Vec<String> {
+            elab.module
+                .condensates
+                .iter()
+                .find(|(name, _)| name == b)
+                .map(|(_, anyons)| anyons.iter().map(|a| a.to_string()).collect())
+                .unwrap_or_default()
+        };
+        assert_eq!(names("∂Λ"), ["1", "e"]);
+        assert_eq!(names("∂top"), ["1", "m"]);
+
+        // Cons(H): κ terms break A_v on the boundary row only, x breaks P_i, B_p survives.
+        let cons = |fam: &str| {
+            elab.module
+                .conserved
+                .iter()
+                .find(|c| c.hamiltonian == "H" && c.family == fam)
+                .unwrap_or_else(|| panic!("no Cons(H) entry for {fam}"))
+        };
+        assert_eq!(cons("A_v").broken_rows, [0]);
+        assert_eq!(cons("A_v").conserved_rows, [1, 2, 3]);
+        assert!(cons("B_p").broken_rows.is_empty());
+        assert_eq!(cons("P_i").broken_rows, [0]);
+    }
+
+    #[test]
+    fn generators_carry_synthesized_syndrome_charge() {
+        let parsed = parse(TORIC_BENCHMARK, FileId(0));
+        let elab = elaborate(&parsed.syntax(), FileId(0));
+        let m = &elab.module;
+        let mut seen_e = false;
+        let mut seen_m_pair = false;
+        for (id, expr) in m.exprs.iter() {
+            let Expr::Gen { .. } = expr else { continue };
+            let Some(op) = elaborate::get_op_ty(m, id) else {
+                continue;
+            };
+            let weyl_types::ChargeSet::Single(charge) = &op.charge else {
+                continue;
+            };
+            let label = &op.supp.sites[0].1;
+            let fams: Vec<&str> = charge
+                .terms
+                .iter()
+                .map(|(p, _)| p.split('@').next().unwrap())
+                .collect();
+            // σᶻ on a dangling edge flips exactly one A_v; σˣ there flips two P_i.
+            if label == "d" && fams == ["A_v"] {
+                seen_e = true;
+            }
+            if label == "d" && fams == ["P_i", "P_i"] {
+                seen_m_pair = true;
+            }
+        }
+        assert!(
+            seen_e && seen_m_pair,
+            "generator types should carry syndrome charges"
+        );
+    }
+
+    #[test]
+    fn wrong_boundary_condensation_triggers_e0311() {
+        // Each boundary's condensate is derived, so swapping the two claims is rejected.
+        let swapped_bottom = variant("claim  ∂Λ condenses {1, e}", "claim  ∂Λ condenses {1, m}");
+        assert!(
+            codes(&swapped_bottom).contains(&DiagCode::E0311),
+            "{}",
+            messages(&swapped_bottom)
+        );
+        let swapped_top = variant(
+            "claim  ∂top condenses {1, m}",
+            "claim  ∂top condenses {1, e}",
+        );
+        assert!(
+            codes(&swapped_top).contains(&DiagCode::E0311),
+            "{}",
+            messages(&swapped_top)
+        );
+        let non_lagrangian = variant("claim  ∂Λ condenses {1, e}", "claim  ∂Λ condenses {1, f}");
+        assert!(codes(&non_lagrangian).contains(&DiagCode::E0360));
+    }
+
+    #[test]
+    fn condensation_follows_the_hamiltonian_not_the_geometry() {
+        // Without P_i the same rough geometry has no gapped boundary fixed point.
+        let no_p = variant("− J Σ_p B_p − Σ_i P_i", "− J Σ_p B_p");
+        assert!(
+            codes(&no_p).contains(&DiagCode::E0360),
+            "{}",
+            messages(&no_p)
+        );
+
+        // Replacing P_i by σˣ on the dangling edges makes the same boundary condense m.
+        let strong_x = TORIC_BENCHMARK
+            .replacen("− J Σ_p B_p − Σ_i P_i", "− J Σ_p B_p − Σ_i σˣ_{d_i}", 1)
+            .replacen("define V  ≔ − x Σ_i σˣ_{d_i} − κ₁", "define V  ≔ − κ₁", 1)
+            .replacen(
+                "claim  ∂Λ condenses {1, e}",
+                "claim  ∂Λ condenses {1, m}",
+                1,
+            );
+        let parsed = parse(&strong_x, FileId(0));
+        let elab = elaborate(&parsed.syntax(), FileId(0));
+        assert!(
+            elab.module
+                .condensates
+                .iter()
+                .any(|(b, a)| b == "∂Λ" && a.as_slice() == ["1", "m"]),
+            "strong-x boundary should condense m: {:?}",
+            elab.diagnostics
+        );
+        // …and σᶻ_{d_i} now leaves an e that this boundary does not absorb.
+        assert!(elab.diagnostics.iter().any(|d| d.code == DiagCode::E0311));
+    }
+
+    #[test]
+    fn condensation_follows_the_parameter_point() {
+        // At x ≠ 0 the σˣ term is present and does not commute with P_i.
+        let off_point = variant(
+            "claim  ∂Λ condenses {1, e}   at x = 0, κ₁ = 0, κ₂ = 0",
+            "claim  ∂Λ condenses {1, e}   at x = 1, κ₁ = 0, κ₂ = 0",
+        );
+        let msgs = messages(&off_point);
+        assert!(codes(&off_point).contains(&DiagCode::E0311), "{msgs}");
+        assert!(msgs.contains("do not commute"), "{msgs}");
+
+        // A point that leaves a parameter free does not specify a fixed point.
+        let unpinned = variant(
+            "claim  ∂Λ condenses {1, e}   at x = 0, κ₁ = 0, κ₂ = 0",
+            "claim  ∂Λ condenses {1, e}   at x = 0",
+        );
+        let msgs = messages(&unpinned);
+        assert!(codes(&unpinned).contains(&DiagCode::E0311), "{msgs}");
+        assert!(msgs.contains("does not fix"), "{msgs}");
+    }
+
+    #[test]
+    fn undeclared_boundary_cannot_claim_condensation() {
+        let src = variant(
+            "claim  ∂top condenses {1, m}",
+            "claim  ∂side condenses {1, m}",
+        );
+        let msgs = messages(&src);
+        assert!(codes(&src).contains(&DiagCode::E0311), "{msgs}");
+        assert!(msgs.contains("not a declared boundary"), "{msgs}");
+    }
+
+    #[test]
+    fn boundary_charge_needs_a_proven_condensate() {
+        // κ₁ σᶻ_{d_i} leaves a single e; without the ∂Λ claim nothing absorbs it.
+        let src = variant(
+            "claim  ∂Λ condenses {1, e}   at x = 0, κ₁ = 0, κ₂ = 0\n",
+            "",
+        );
+        let msgs = messages(&src);
+        assert!(codes(&src).contains(&DiagCode::E0311), "{msgs}");
+        assert!(msgs.contains("no condensation is proven"), "{msgs}");
+    }
+
+    #[test]
+    fn conserves_claim_is_checked_against_cons_h() {
+        let ok = variant(
+            "claim  H : Hermitian, local",
+            "claim  H : Hermitian, local\nclaim  H conserves B_p",
+        );
+        assert!(codes(&ok).is_empty(), "{}", messages(&ok));
+
+        let broken = variant(
+            "claim  H : Hermitian, local",
+            "claim  H : Hermitian, local\nclaim  H conserves A_v, B_p",
+        );
+        let msgs = messages(&broken);
+        assert_eq!(codes(&broken), [DiagCode::E0320], "{msgs}");
+        assert!(msgs.contains("A_v"), "{msgs}");
+    }
+
+    #[test]
+    fn unbound_repeated_index_triggers_e0210() {
+        let src = variant(
+            "define V  ≔ − x Σ_i σˣ_{d_i} − κ₁ Σ_i σᶻ_{d_i} − κ₂ Σ_i σᶻ_{h_i}",
+            "define V  ≔ − x σˣ_{d_j} σˣ_{h_j} − κ₁ Σ_i σᶻ_{d_i} − κ₂ Σ_i σᶻ_{h_i}",
+        );
+        let msgs = messages(&src);
+        assert!(codes(&src).contains(&DiagCode::E0210), "{msgs}");
+        assert!(msgs.contains("index `j`"), "{msgs}");
+    }
+
+    #[test]
+    fn index_and_geometry_violations_trigger_e0201() {
+        // A site index that is not a sublattice cannot be placed on the lattice.
+        let unplaced = variant("− κ₂ Σ_i σᶻ_{h_i}", "− κ₂ Σ_i σᶻ_{q_i}");
+        assert!(
+            codes(&unplaced).contains(&DiagCode::E0201),
+            "{}",
+            messages(&unplaced)
+        );
+
+        // Dangling edges exist on the bottom row only: summing them over the top is rejected.
+        let crossing = variant(
+            "define H₀ ≔",
+            "define T_i ≔ σᶻ_{d_i} for i ∈ cells(∂top)\ndefine H₀ ≔",
+        )
+        .replacen("− κ₁ Σ_i σᶻ_{d_i}", "− κ₁ Σ_i T_i", 1);
+        assert!(
+            codes(&crossing).contains(&DiagCode::E0201),
+            "{}",
+            messages(&crossing)
+        );
+
+        // A fixed circumference below twice the support radius makes templates self-overlap.
+        let tiny = variant("circumference L", "circumference 1");
+        let msgs = messages(&tiny);
+        assert!(codes(&tiny).contains(&DiagCode::E0201), "{msgs}");
+        assert!(msgs.contains("overlaps itself"), "{msgs}");
+    }
+
+    const B6_PRELUDE: &str = "model strict indices\n\
+units ℏ = 1\n\
+given Λ : square lattice on a cylinder (circumference L, height W)\n\
+given ∂Λ : boundary of Λ at y = 0 with dangling edges d_i\n\
+given σ : spin-½ on edges(Λ)\n\
+given t, u : energy\n\
+given τ : time\n\
+given a : length\n\
+given E : polar vector, 𝒯-even, 𝒫-odd\n\
+given B : axial vector, 𝒯-odd, 𝒫-even\n\
+given 𝒢 : symmetry group with inversion, time reversal\n";
+
+    fn b6(body: &str) -> String {
+        format!("{B6_PRELUDE}{body}\n")
+    }
+
+    #[test]
+    fn dimensions_and_units_are_checked_with_e0510() {
+        assert!(codes(&b6("define s ≔ t + u")).is_empty());
+        assert!(codes(&b6("define s ≔ t + a")).contains(&DiagCode::E0510));
+        // With ℏ = 1 an inverse time is an energy.
+        assert!(
+            codes(&b6("define s ≔ t + 1 / τ")).is_empty(),
+            "{}",
+            messages(&b6("define s ≔ t + 1 / τ"))
+        );
+        // Transcendental arguments must be dimensionless.
+        assert!(codes(&b6("define c ≔ cos(a)")).contains(&DiagCode::E0510));
+        assert!(
+            codes(&b6("define c ≔ cos(t τ)")).is_empty(),
+            "{}",
+            messages(&b6("define c ≔ cos(t τ)"))
+        );
+        // Hamiltonian terms of different dimension cannot be added.
+        let mixed = b6("define H ≔ − t Σ_i σᶻ_{h_i} σᶻ_{h_{i+1}} − a Σ_i σᶻ_{h_i} σᶻ_{h_{i+1}}");
+        assert!(
+            codes(&mixed).contains(&DiagCode::E0510),
+            "{}",
+            messages(&mixed)
+        );
+    }
+
+    #[test]
+    fn polar_and_axial_vectors_do_not_mix_e0521() {
+        assert!(codes(&b6("define w ≔ E + B")).contains(&DiagCode::E0521));
+        assert!(codes(&b6("define w ≔ B + B")).is_empty());
+        assert!(codes(&b6("define c ≔ exp(E)")).contains(&DiagCode::E0521));
+    }
+
+    #[test]
+    fn symmetry_breaking_terms_trigger_e0520_and_selection_gives_zero() {
+        // A single spin is 𝒯-odd: a Zeeman term breaks the declared time reversal.
+        let zeeman = b6("define H ≔ − Σ_i σᶻ_{h_i}\nclaim H : invariant under 𝒢");
+        assert!(
+            codes(&zeeman).contains(&DiagCode::E0520),
+            "{}",
+            messages(&zeeman)
+        );
+
+        // An exchange term is invariant; a field coupled to the spin is too (odd × odd).
+        let ising = b6("define H ≔ − Σ_i σᶻ_{h_i} σᶻ_{h_{i+1}}\nclaim H : invariant under 𝒢");
+        assert!(codes(&ising).is_empty(), "{}", messages(&ising));
+
+        // T-Select: ⟨σᶻ⟩ is forbidden in the invariant state, so dividing by it is E0530.
+        let select = b6("define H ≔ − Σ_i σᶻ_{h_i} σᶻ_{h_{i+1}}\n\
+claim H : invariant under 𝒢\n\
+define M ≔ ⟨vac| σᶻ_{h_i} |vac⟩\n\
+define r ≔ 1 / M");
+        assert_eq!(codes(&select), [DiagCode::E0530], "{}", messages(&select));
+        // Without a verified symmetry nothing is forbidden.
+        let unverified = b6("define M ≔ ⟨vac| σᶻ_{h_i} |vac⟩\ndefine r ≔ 1 / M");
+        assert!(codes(&unverified).is_empty(), "{}", messages(&unverified));
+    }
+
+    #[test]
+    fn require_gates_are_checked_statically_and_lowered_to_the_derive_graph() {
+        let ok = format!(
+            "{TORIC_BENCHMARK}\nrequire Δ known to O(x¹¹)\nrequire uncertainty of x_c < 10⁻³ otherwise expand to higher order\n"
+        );
+        let parsed = parse(&ok, FileId(0));
+        let elab = elaborate(&parsed.syntax(), FileId(0));
+        assert!(elab.diagnostics.is_empty(), "{:?}", elab.diagnostics);
+        let (_, graph) = lower_to_sir(&elab.module);
+        let passes: Vec<&str> = graph.nodes.iter().map(|(_, n)| n.pass.as_str()).collect();
+        assert!(passes.contains(&"gate.truncation"));
+        assert!(passes.contains(&"gate.uncertainty"));
+        assert!(passes.contains(&"gate.fallback"));
+        assert!(
+            graph
+                .edges
+                .iter()
+                .any(|(_, _, k)| *k == ValueKind::Fallback)
+        );
+
+        // Asking for more orders than the expansion keeps fails at compile time.
+        let too_far = format!("{TORIC_BENCHMARK}\nrequire Δ known to O(x²⁰)\n");
+        assert_eq!(codes(&too_far), [DiagCode::E0331], "{}", messages(&too_far));
+        // An exact quantity has no uncertainty to gate on.
+        let exact = format!("{TORIC_BENCHMARK}\nrequire uncertainty of E_bulk < 10⁻³\n");
+        assert_eq!(codes(&exact), [DiagCode::E0331], "{}", messages(&exact));
+        // An extrapolated quantity has no formal truncation order.
+        let epi = format!("{TORIC_BENCHMARK}\nrequire x_c known to O(x¹¹)\n");
+        assert_eq!(codes(&epi), [DiagCode::E0331], "{}", messages(&epi));
+    }
+
+    #[test]
+    fn lowering_derives_delta_q_rules_and_per_region_templates() {
+        let parsed = parse(TORIC_BENCHMARK, FileId(0));
+        let elab = elaborate(&parsed.syntax(), FileId(0));
+        let (sir, _) = lower_to_sir(&elab.module);
+
+        let dq = |name: &str| -> Vec<String> {
+            let t = sir
+                .terms
+                .iter()
+                .find(|t| t.name == name)
+                .unwrap_or_else(|| panic!("no template {name}"));
+            t.tags
+                .allowed_delta_q_sym
+                .iter()
+                .map(ParamPoly::format_human)
+                .collect()
+        };
+        // ε₀ = 2: σˣ_d flips two P_i of cost 1; σᶻ_d one A_v of cost J; σᶻ_h two A_v.
+        let mut xd = dq("σ^X_{d_i}");
+        xd.sort();
+        assert_eq!(xd, ["-2", "0", "2"]);
+        let mut zd = dq("σ^Z_{d_i}");
+        zd.sort();
+        assert_eq!(zd, ["-J", "J"]);
+        let mut zh = dq("σ^Z_{h_i}");
+        zh.sort();
+        assert_eq!(zh, ["-2·J", "0", "2·J"]);
+        let x_template = sir.terms.iter().find(|t| t.name == "σ^X_{d_i}").unwrap();
+        assert_eq!(x_template.tags.allowed_delta_q, [-2, 0, 2]);
+
+        // The star has a different local operator in each region class.
+        let stars: Vec<usize> = sir
+            .terms
+            .iter()
+            .filter(|t| t.name == "A")
+            .map(|t| t.local.factors.len())
+            .collect();
+        assert_eq!(stars.len(), 3);
+        assert!(stars.contains(&3) && stars.contains(&4));
+        // Every template carries a checked operator type for its own region.
+        for t in &sir.terms {
+            let op = t.tags.op_ty.as_ref().expect("template carries its OpTy");
+            assert_eq!(op.supp.region, t.orbit.region_class);
+        }
+    }
+
+    #[test]
+    fn type_db_answers_queries_consistently() {
+        let parsed = parse(TORIC_BENCHMARK, FileId(0));
+        let elab = elaborate(&parsed.syntax(), FileId(0));
+        let db = TypeDb::new(&elab.module, &elab.diagnostics);
+        let m = &elab.module;
+
+        // type_of agrees with the type table; syndrome is memoized and matches T-Gen.
+        let mut checked = 0;
+        for (id, expr) in m.exprs.iter() {
+            let Expr::Gen { .. } = expr else { continue };
+            let typed = db.type_of(id).expect("generator is typed");
+            let weyl_types::Ty::Op(op_id) = typed.ty else {
+                panic!("generator is an operator")
+            };
+            let op = m.interner.get_op(op_id);
+            let weyl_types::ChargeSet::Single(expected) = &op.charge else {
+                continue;
+            };
+            assert_eq!(&db.syndrome(op_id, op.supp.region), expected);
+            assert_eq!(&db.syndrome(op_id, op.supp.region), expected);
+            checked += 1;
+        }
+        assert!(checked > 0);
+
+        // conserved(H) reproduces Cons(H); check_item is empty on a clean program.
+        let h_item = m
+            .items
+            .iter()
+            .find_map(|(id, item)| matches!(item, Item::Define(d) if d.name == "H").then_some(id))
+            .unwrap();
+        let cons = db.conserved(h_item);
+        assert!(cons.get("B_p").unwrap().conserved_all_layers);
+        assert!(!cons.get("A_v").unwrap().conserved_all_layers);
+        assert!(db.check_item(h_item).is_empty());
+
+        // On a broken program the diagnostic is attributed to the offending claim.
+        let bad = variant("claim  ∂Λ condenses {1, e}", "claim  ∂Λ condenses {1, m}");
+        let parsed = parse(&bad, FileId(0));
+        let elab = elaborate(&parsed.syntax(), FileId(0));
+        let db = TypeDb::new(&elab.module, &elab.diagnostics);
+        let hits: usize = elab
+            .module
+            .items
+            .iter()
+            .filter(|(_, item)| matches!(item, Item::Claim(_)))
+            .map(|(id, _)| db.check_item(id).len())
+            .sum();
+        assert!(hits >= 1);
+    }
+
+    #[test]
+    fn exact_equality_on_extrapolated_value_triggers_e0330_and_false_comm_triggers_e0340() {
+        let src = r#"
+model bad claims
+given Λ : square lattice on a cylinder (circumference L, height W)
+given ∂Λ : boundary of Λ at y = 0 with dangling edges d_i
+given σ : qubit on edges(Λ)
+given x : small parameter
+define P_i ≔ σᶻ_{d_i} σᶻ_{h_i} σᶻ_{d_{i+1}} for i ∈ cells(∂Λ)
+claim [P_i, σˣ_{d_i}] = 0
+estimate (x_c, zν) from Δ by dlog-Padé in x
+claim x_c = 1
+"#;
+        let parsed = parse(src, FileId(0));
+        let elab = elaborate(&parsed.syntax(), FileId(0));
+        assert!(
+            elab.diagnostics.iter().any(|d| d.code == DiagCode::E0340),
+            "expected E0340 for false commutator claim, got: {:?}",
+            elab.diagnostics
+        );
+        assert!(
+            elab.diagnostics.iter().any(|d| d.code == DiagCode::E0330),
+            "expected E0330 for exact equality on extrapolated x_c, got: {:?}",
+            elab.diagnostics
+        );
+    }
+}
