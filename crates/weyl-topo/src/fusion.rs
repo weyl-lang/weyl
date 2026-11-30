@@ -19,7 +19,7 @@
 //! semisimplicity that determines it. Composition is the matrix product, and a box is
 //! placed between wires ([`FusionData::whisker`]) by regrouping with `F`.
 //!
-//! The pentagon and both hexagons are verified exactly before the data is used, so a
+//! Duals, rigidity, the pentagon and both hexagons are verified exactly before the data is used, so a
 //! value computed here is a statement about an actual braided fusion category.
 
 use std::collections::BTreeMap;
@@ -71,6 +71,10 @@ pub enum FusionError {
     Hexagon(String, String, String, String),
     #[error("the category has no braiding")]
     NotBraided,
+    #[error("{0} has no dual: there must be a unique simple b with N_{{{0} b}}^1 = N_{{b {0}}}^1 = 1")]
+    NoDual(String),
+    #[error("{0} is not rigid: the zig-zag through its dual vanishes, since F^{{{0} {1} {0}}}_{{{0}}}[1, 1] = 0")]
+    NotRigid(String, String),
     #[error("{0}")]
     Shape(String),
 }
@@ -102,6 +106,8 @@ pub struct FusionData {
     fusion: Vec<Vec<Vec<Simple>>>,
     /// `mult[a][b][c] = N_ab^c`.
     mult: Vec<Vec<Vec<usize>>>,
+    /// `dual[a] = ā`, the unique simple with `N_{a ā}^1 = N_{ā a}^1 = 1`.
+    dual: Vec<Simple>,
     f: Rows,
     /// The inverse matrices: rows are right channels.
     g: Rows,
@@ -155,6 +161,7 @@ impl FusionData {
             names: names.iter().map(|s| (*s).to_string()).collect(),
             fusion,
             mult,
+            dual: Vec::new(),
             f: Rows::default(),
             g: Rows::default(),
             r: None,
@@ -180,6 +187,11 @@ impl FusionData {
     /// Whether some `N_ab^c` exceeds one.
     pub fn has_multiplicities(&self) -> bool {
         self.mult.iter().flatten().flatten().any(|n| *n > 1)
+    }
+
+    /// The dual `ā` of a simple object: the unique simple with `N_{a ā}^1 = N_{ā a}^1 = 1`.
+    pub fn dual(&self, a: Simple) -> Simple {
+        self.dual[a]
     }
 
     pub fn is_braided(&self) -> bool {
@@ -250,6 +262,21 @@ impl FusionData {
                 }
             }
         }
+        // Duals on the level of fusion rules. In a rigid semisimple category the
+        // adjunctions Hom(1, a ⊗ b) ≅ Hom(a*, b) and Hom(b ⊗ a, 1) ≅ Hom(b, a*) give
+        // N_ab^1 = N_ba^1 = δ_{b, a*} (EGNO §4.8), so a* must be the only simple b with
+        // N_ab^1 ≠ 0, the only one with N_ba^1 ≠ 0, and both multiplicities are 1. Then
+        // ā̄ = a, and the unit axiom above already makes the unit self-dual.
+        let mut dual = Vec::with_capacity(size);
+        for a in all() {
+            let right: Vec<Simple> = all().filter(|b| self.mult[a][*b][0] > 0).collect();
+            let left: Vec<Simple> = all().filter(|b| self.mult[*b][a][0] > 0).collect();
+            match (&right[..], &left[..]) {
+                ([b], [b2]) if b == b2 && self.mult[a][*b][0] == 1 && self.mult[*b][a][0] == 1 => dual.push(*b),
+                _ => return Err(FusionError::NoDual(self.name(a))),
+            }
+        }
+        self.dual = dual;
         let (mut rows, mut inverse_rows) = (Rows::default(), Rows::default());
         for a in all() {
             for b in all() {
@@ -291,6 +318,7 @@ impl FusionData {
         self.f = rows;
         self.g = inverse_rows;
         self.pentagon()?;
+        self.rigidity()?;
         let Some(r) = r else { return Ok(()) };
         let mut table = FxHashMap::default();
         for a in all() {
@@ -363,6 +391,33 @@ impl FusionData {
                         }
                     }
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Rigidity, given the duals of the fusion rules. Take the unique (up to scale)
+    /// `coev: 1 → a ⊗ ā` and `ev: ā ⊗ a → 1`. The zig-zag
+    /// `a → (a ā)_1 a → a (ā a)_1 → a` is an endomorphism of the simple `a`, hence a
+    /// scalar `λ`; in the comb bases `coev ⊗ 1` is the left channel `(0, 0, 0)` of
+    /// `F^{a ā a}_a` (through the unit, object `0`), and `1 ⊗ ev` is a nonzero multiple
+    /// of the projection onto the right channel `(0, 0, 0)`, so `λ` is a nonzero multiple
+    /// of `F^{a ā a}_a[(0,0,0), (0,0,0)]` (the `[1, 1]` entry in the usual notation). The other zig-zag `ā → ā a ā → ā` is a scalar `μ`,
+    /// and evaluating `(ev ⊗ ev) ∘ (1_ā ⊗ coev ⊗ 1_a)` in the two possible orders gives
+    /// `λ · ev = μ · ev`, so `λ = μ`. Hence `a` has a left dual `ā` (after rescaling `ev`
+    /// by `1/λ`) exactly when this entry is nonzero; the same condition for `ā` gives the
+    /// right dual of `a`, and duals of simples extend to all objects by semisimplicity.
+    ///
+    /// The entry is checked explicitly: invertibility of `F^{a ā a}_a` does not make a
+    /// particular entry nonzero once the matrix is larger than `1 × 1`, and no derivation
+    /// of its nonvanishing from the pentagon is relied on here. When `a ⊗ ā = ā ⊗ a = 1`
+    /// (invertible objects) the matrix is `1 × 1` and the check is implied by the
+    /// invertibility check.
+    fn rigidity(&self) -> Result<(), FusionError> {
+        for a in 0..self.simples() {
+            let b = self.dual[a];
+            if self.f(a, b, a, a, (0, 0, 0), (0, 0, 0)).is_zero() {
+                return Err(FusionError::NotRigid(self.name(a), self.name(b)));
             }
         }
         Ok(())
@@ -805,6 +860,39 @@ mod tests {
             _ => vec![0, 1],
         };
         assert!(matches!(FusionData::new(10, &["1", "τ"], fib, BTreeMap::new(), None), Err(FusionError::Singular(..) | FusionError::Pentagon(..))));
+    }
+
+    #[test]
+    fn nonrigid_data_is_rejected() {
+        // {1, a} with a ⊗ a = a and every F = 1 satisfies the pentagon, but a has no dual.
+        let idempotent = FusionData::new(1, &["1", "a"], |a, b| if a == 0 { vec![b] } else { vec![a] }, BTreeMap::new(), None);
+        assert_eq!(idempotent.unwrap_err(), FusionError::NoDual("a".to_string()));
+        // Duals must agree on both sides: a ⊗ b ∋ 1 but b ⊗ a ∌ 1.
+        let lopsided = FusionData::with_multiplicities(1, &["1", "a", "b"], |x, y, z| usize::from(match (x, y) {
+            (0, w) | (w, 0) => z == w,
+            (1, 2) => z == 0,
+            _ => z == 1,
+        }), BTreeMap::new(), None);
+        assert_eq!(lopsided.unwrap_err(), FusionError::NoDual("a".to_string()));
+        // Ising rules with an invertible F^{σσσ}_σ whose [1, 1] entry vanishes: the
+        // zig-zag of σ is zero. (Rigidity is checked after the pentagon, which these
+        // symbols already fail, so call the check directly.)
+        let mut ising = FusionData::ising();
+        let key = ([1, 1, 1, 1], (0, 0, 0));
+        ising.f.insert(key, ising.f[&key].iter().filter(|(channel, _)| channel.0 != 0).cloned().collect());
+        assert_eq!(ising.rigidity(), Err(FusionError::NotRigid("σ".to_string(), "σ".to_string())));
+    }
+
+    #[test]
+    fn duals_of_the_built_in_categories() {
+        let z5 = FusionData::cyclic(5);
+        assert_eq!((0..5).map(|k| z5.dual(k)).collect::<Vec<_>>(), [0, 4, 3, 2, 1]);
+        for data in [FusionData::cyclic(2), FusionData::semion(), FusionData::fibonacci(), FusionData::ising()] {
+            assert!((0..data.simples()).all(|a| data.dual(a) == a));
+        }
+        let toric = FusionData::abelian_double(3);
+        // e^a m^b is dual to e^{−a} m^{−b}.
+        assert!((0..9).all(|x| toric.dual(x) == ((3 - x / 3) % 3) * 3 + (3 - x % 3) % 3));
     }
 
     #[test]
