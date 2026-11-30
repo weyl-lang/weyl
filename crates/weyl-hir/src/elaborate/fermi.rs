@@ -280,6 +280,14 @@ impl Elaborator {
         Some(bracket.is_zero())
     }
 
+    /// The exact normal form of the bracket expression `id` (an `Expr::Comm`) when it is
+    /// built from modes and neither operand is a sum. `None` means the normal form cannot
+    /// decide it, and the conservative operator type stands.
+    pub(super) fn mode_bracket_nf(&self, id: ExprId) -> Option<SymFermi> {
+        let nf = self.fermion_nf(id, &mut ModeTable::default(), 0)?;
+        (!nf.summed && nf.fermionic).then_some(nf.poly)
+    }
+
     /// The exact verdict on `[a, b] = n` (or `[a, b]₊ = n`) for a number `n`.
     pub(super) fn mode_bracket_equals(&self, a: ExprId, b: ExprId, anti: bool, n: i64) -> Option<bool> {
         let mut table = ModeTable::default();

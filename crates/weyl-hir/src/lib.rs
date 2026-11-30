@@ -548,8 +548,8 @@ define r ≔ 1 / M");
             let weyl_types::ChargeSet::Single(expected) = &op.charge else {
                 continue;
             };
-            assert_eq!(&db.syndrome(op_id, op.supp.region), expected);
-            assert_eq!(&db.syndrome(op_id, op.supp.region), expected);
+            assert_eq!(&db.syndrome(op_id, op.supp.region).unwrap(), expected);
+            assert_eq!(&db.syndrome(op_id, op.supp.region).unwrap(), expected);
             checked += 1;
         }
         assert!(checked > 0);

@@ -411,6 +411,7 @@ pub fn hermitian_op_skeleton() -> OpTy {
         supp: crate::ty::SuppTemplate::default(),
         strict: crate::ty::StrictIndices::default(),
         fermion_grade: Default::default(),
+        modes: false,
     }
 }
 

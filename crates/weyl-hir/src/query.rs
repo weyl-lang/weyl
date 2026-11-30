@@ -17,7 +17,7 @@ use weyl_topo::{AnyonId, AnyonTheory};
 use weyl_types::{
     AbelianTopoTheory, AnyonCharge, ChargeSet, ConservedSet, GradeSet, OpTyId, PauliGrade,
     RegionClassId, RowTerm, StabilizerCatalog, StabilizerFamilySpec, Ty, Typed, YDomain,
-    compute_conserved_rows, synth_syndrome, synth_syndrome_at_row,
+    NonUniqueFusion, compute_conserved_rows, synth_syndrome, syndrome_hits,
 };
 
 use crate::elaborate::get_op_ty;
@@ -710,10 +710,12 @@ pub struct DeltaQTable {
 }
 
 /// Derive the `ΔQ` rule of every `perturbation` term against the stabilizers `unperturbed`.
+///
+/// Only which stabilizers a term violates enters, so `_theory` is not consulted.
 pub fn delta_q_table<T: AnyonTheory>(
     hir: &HirModule,
     catalog: &StabilizerCatalog,
-    theory: &T,
+    _theory: &T,
     unperturbed: &[HamTerm],
     perturbation: &[HamTerm],
 ) -> DeltaQTable {
@@ -812,14 +814,10 @@ pub fn delta_q_table<T: AnyonTheory>(
         let mut values: Vec<ParamPoly> = Vec::new();
         for (row, grade) in insts {
             for g in grade_elems(&grade) {
-                let single = GradeSet::Single(g.clone());
-                let ChargeSet::Single(charge) = synth_syndrome_at_row(&h0, theory, &single, row)
-                else {
-                    continue;
-                };
-                // Each violated stabilizer contributes ± its cost.
-                let flipped: Vec<&ParamPoly> = charge
-                    .terms
+                // Each violated stabilizer contributes ± its cost; which stabilizers a term
+                // violates does not depend on how their excitations fuse.
+                let hits = syndrome_hits(&h0, g, row);
+                let flipped: Vec<&ParamPoly> = hits
                     .iter()
                     .filter_map(|(pos, _)| costs.get(pos.split('@').next().unwrap_or("")))
                     .collect();
@@ -921,22 +919,28 @@ impl<'a> TypeDb<'a> {
     }
 
     /// Anyon charge of operator type `op` placed on the representative of `region`.
-    pub fn syndrome(&self, op: OpTyId, region: RegionClassId) -> AnyonCharge {
+    ///
+    /// Fails when a fusion along the way has no unique channel, rather than guessing one.
+    pub fn syndrome(
+        &self,
+        op: OpTyId,
+        region: RegionClassId,
+    ) -> Result<AnyonCharge, NonUniqueFusion> {
         if let Some(hit) = self.syndrome_cache.borrow().get(&(op, region)) {
-            return hit.clone();
+            return Ok(hit.clone());
         }
         let grade = &self.hir.interner.get_op(op).grade;
-        let charge = match synth_syndrome(&self.hir.catalog, &self.theory, grade, region) {
+        let charge = match synth_syndrome(&self.hir.catalog, &self.theory, grade, region)? {
             ChargeSet::Single(c) => c,
             // A mixed operator has no single charge; report the fusion of its branches.
-            ChargeSet::Mixed(list) => list.iter().fold(AnyonCharge::trivial(), |acc, c| {
+            ChargeSet::Mixed(list) => list.iter().try_fold(AnyonCharge::trivial(), |acc, c| {
                 acc.fuse_in(&self.theory, c)
-            }),
+            })?,
         };
         self.syndrome_cache
             .borrow_mut()
             .insert((op, region), charge.clone());
-        charge
+        Ok(charge)
     }
 
     /// `Cons(H)` for the Hamiltonian defined by item `h`.

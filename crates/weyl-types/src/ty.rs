@@ -351,27 +351,16 @@ impl AnyonCharge {
         self.terms.is_empty()
     }
 
-    /// Position-wise Z2 fusion (cancels duplicate identical `(pos, anyon)` pairs; general abelian fusion
-    /// can be supplied via a `TopoTheory`).
-    pub fn fuse_z2(&self, other: &Self) -> Self {
-        let mut map: BTreeMap<SmolStr, u32> = BTreeMap::new();
-        for (pos, id) in self.terms.iter().chain(&other.terms) {
-            *map.entry(pos.clone()).or_insert(0) ^= id.0;
-        }
-        let terms = map
-            .into_iter()
-            .filter(|&(_, id)| id != 0)
-            .map(|(pos, id)| (pos, AnyonId(id)))
-            .collect();
-        Self { terms }
-    }
-
-    /// Build a canonical, position-sorted `AnyonCharge` by fusing entries at identical positions
-    /// under an arbitrary abelian `AnyonTheory`.
+    /// Build a canonical, position-sorted `AnyonCharge` by fusing entries at identical
+    /// positions under `theory`.
+    ///
+    /// Fails with [`NonUniqueFusion`] when two anyons at the same position have more than
+    /// one fusion channel: such a position carries no single charge, and no identifier
+    /// arithmetic may stand in for the fusion.
     pub fn from_terms<T: AnyonTheory>(
         theory: &T,
         entries: impl IntoIterator<Item = (SmolStr, AnyonId)>,
-    ) -> Self {
+    ) -> Result<Self, NonUniqueFusion> {
         let mut map: BTreeMap<SmolStr, AnyonId> = BTreeMap::new();
         for (pos, id) in entries {
             if id.0 == 0 {
@@ -382,10 +371,7 @@ impl AnyonCharge {
                     map.insert(pos, id);
                 }
                 Some(prev) => {
-                    let fused = theory
-                        .fuse(prev, id)
-                        .unique()
-                        .unwrap_or(AnyonId(prev.0 ^ id.0));
+                    let fused = fuse_unique(theory, prev, id)?;
                     if fused.0 == 0 {
                         map.remove(&pos);
                     } else {
@@ -395,29 +381,71 @@ impl AnyonCharge {
             }
         }
         let terms = map.into_iter().collect();
-        Self { terms }
+        Ok(Self { terms })
     }
 
-    /// Fuse two `AnyonCharge`s position-wise under an arbitrary abelian `AnyonTheory`.
-    pub fn fuse_in<T: AnyonTheory>(&self, theory: &T, other: &Self) -> Self {
+    /// Fuse two `AnyonCharge`s position-wise under `theory` (the charge of a product).
+    pub fn fuse_in<T: AnyonTheory>(
+        &self,
+        theory: &T,
+        other: &Self,
+    ) -> Result<Self, NonUniqueFusion> {
         Self::from_terms(theory, self.terms.iter().chain(&other.terms).cloned())
     }
 
-    /// Total fused bulk charge across all positions in `theory` (ignoring stabilizer position).
-    pub fn net_charge<T: AnyonTheory>(&self, theory: &T) -> AnyonId {
+    /// Total fused bulk charge across all positions in `theory` (ignoring stabilizer
+    /// position). Fails when some fusion along the way has no unique channel.
+    pub fn net_charge<T: AnyonTheory>(&self, theory: &T) -> Result<AnyonId, NonUniqueFusion> {
         let mut acc = AnyonId(0);
         for &(_, id) in &self.terms {
             if acc.0 == 0 {
                 acc = id;
             } else if id.0 != 0 {
-                acc = theory
-                    .fuse(acc, id)
-                    .unique()
-                    .unwrap_or(AnyonId(acc.0 ^ id.0));
+                acc = fuse_unique(theory, acc, id)?;
             }
         }
-        acc
+        Ok(acc)
     }
+}
+
+/// Two anyons whose fusion has no unique outcome, so a charge built from them is not a
+/// single anyon. Raised instead of guessing a channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NonUniqueFusion {
+    pub a: AnyonId,
+    pub b: AnyonId,
+    pub a_name: SmolStr,
+    pub b_name: SmolStr,
+    /// Number of distinct fusion channels (with multiplicity) of `a × b`.
+    pub channels: u32,
+}
+
+impl fmt::Display for NonUniqueFusion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "the fusion {} × {} has {} channels, so the charge is not a single anyon",
+            self.a_name, self.b_name, self.channels
+        )
+    }
+}
+
+impl std::error::Error for NonUniqueFusion {}
+
+/// The unique fusion channel of `a × b`, or [`NonUniqueFusion`].
+pub fn fuse_unique<T: AnyonTheory>(
+    theory: &T,
+    a: AnyonId,
+    b: AnyonId,
+) -> Result<AnyonId, NonUniqueFusion> {
+    let result = theory.fuse(a, b);
+    result.unique().ok_or_else(|| NonUniqueFusion {
+        a,
+        b,
+        a_name: SmolStr::new(theory.anyon_name(a)),
+        b_name: SmolStr::new(theory.anyon_name(b)),
+        channels: result.channels.iter().map(|&(_, n)| n).sum(),
+    })
 }
 
 /// Homogeneous or mixed charge set.
@@ -440,19 +468,49 @@ impl ChargeSet {
     }
 
     /// Distinct net charges across all branches of this `ChargeSet`.
-    pub fn net_charges<T: AnyonTheory>(&self, theory: &T) -> SmallVec<[AnyonId; 2]> {
+    pub fn net_charges<T: AnyonTheory>(
+        &self,
+        theory: &T,
+    ) -> Result<SmallVec<[AnyonId; 2]>, NonUniqueFusion> {
         let mut out: SmallVec<[AnyonId; 2]> = SmallVec::new();
-        let mut push = |c: &AnyonCharge| {
-            let net = c.net_charge(theory);
+        for c in self.branches() {
+            let net = c.net_charge(theory)?;
             if !out.contains(&net) {
                 out.push(net);
             }
-        };
-        match self {
-            Self::Single(c) => push(c),
-            Self::Mixed(cs) => cs.iter().for_each(&mut push),
         }
-        out
+        Ok(out)
+    }
+
+    /// The branches of this set (one for `Single`).
+    pub fn branches(&self) -> &[AnyonCharge] {
+        match self {
+            Self::Single(c) => std::slice::from_ref(c),
+            Self::Mixed(cs) => cs,
+        }
+    }
+
+    /// Charge set of a product `a · b`: every branch of `self` fused with every branch of
+    /// `other`, deduplicated. (A sum combines branches by [`Self::union`] instead.)
+    pub fn fuse_pairwise<T: AnyonTheory>(
+        &self,
+        theory: &T,
+        other: &Self,
+    ) -> Result<Self, NonUniqueFusion> {
+        let mut items: SmallVec<[AnyonCharge; 2]> = SmallVec::new();
+        for ca in self.branches() {
+            for cb in other.branches() {
+                let fused = ca.fuse_in(theory, cb)?;
+                if !items.contains(&fused) {
+                    items.push(fused);
+                }
+            }
+        }
+        Ok(match items.len() {
+            0 => Self::trivial(),
+            1 => Self::Single(items.pop().unwrap()),
+            _ => Self::Mixed(items),
+        })
     }
 
     pub fn union(&self, other: &Self) -> Self {
@@ -488,6 +546,13 @@ pub struct OpTy {
     pub supp: SuppTemplate,
     pub strict: StrictIndices,
     pub fermion_grade: Grade,
+    /// The operator contains a fermion, boson or Majorana mode factor. The Pauli `grade`
+    /// then describes only the Pauli (spin) factor and says nothing about how the mode
+    /// factors commute: a missing grade means "unknown", never "commutes". Bosons are
+    /// parity-even with identity grade, so `fermion_grade` alone cannot tell them from
+    /// Pauli operators.
+    #[serde(default)]
+    pub modes: bool,
 }
 
 /// Topological-order index of a model: the theory and the conditions under which the model

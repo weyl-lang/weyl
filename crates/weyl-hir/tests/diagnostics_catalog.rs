@@ -415,3 +415,51 @@ fn boson_and_majorana_claims_are_decided_by_normal_form() {
     assert_eq!(mutated("(a_i + a†_i)", "a_i"), [DiagCode::E0301]);
     assert_eq!(mutated("≔ i t Σ_i η_i γ", "≔ t Σ_i η_i γ"), [DiagCode::E0301]);
 }
+
+const BOSE_FERMI: &str = "\
+given  Λ : open chain of 4 sites
+given  c : fermion on vertices(Λ)
+given  a : boson on vertices(Λ)
+given  ω, t : real number
+";
+
+/// The inferred type of `name`, as `weylc explain` prints it.
+fn explained(src: &str, name: &str) -> String {
+    let parsed = parse(src, FileId(0));
+    let module = elaborate(&parsed.syntax(), FileId(0)).module;
+    module.types.named_types[name].explain(&module.interner)
+}
+
+/// PROBLEMS.md entry 3: brackets of mode operators are decided by the CAR ⊗ CCR normal
+/// form, never by the Pauli bicharacter (which would call `[a, a†]` and `[c, c†]` zero).
+#[test]
+fn mode_brackets_are_not_typed_by_the_pauli_bicharacter() {
+    let codes = |body: &str| -> Vec<DiagCode> {
+        check(&format!("{BOSE_FERMI}{body}\n")).iter().map(|d| d.code).collect()
+    };
+    let none = Vec::<DiagCode>::new();
+    let src = format!("{BOSE_FERMI}define B ≔ Σ_i [a_i, a†_i]\ndefine F ≔ Σ_i [c_i, c†_i]\n");
+    assert_eq!(codes("define B ≔ Σ_i [a_i, a†_i]\ndefine F ≔ Σ_i [c_i, c†_i]"), none);
+    for name in ["B", "F"] {
+        let ty = explained(&src, name);
+        assert!(ty.starts_with("Hermitian operator"), "{name} : {ty}");
+    }
+    // Brackets the normal form proves zero are still Zero.
+    let zero = format!("{BOSE_FERMI}define Z ≔ Σ_i [a_i, a†_{{i+1}}]\n");
+    assert!(explained(&zero, "Z").starts_with("Zero"));
+    // A Hermitian mixed Hamiltonian is an operator, not a real number.
+    let mixed = "define H ≔ ω Σ_i a†_i a_i + t Σ_i [c_i, c†_i]\nclaim H : Hermitian";
+    assert_eq!(codes(mixed), none);
+    assert!(explained(&format!("{BOSE_FERMI}{mixed}\n"), "H").starts_with("Hermitian operator"));
+    // Dividing by [a, a†] = 1 is not a division by a forbidden zero.
+    assert!(!codes("define R ≔ Σ_i ω / [a_i, a†_i]").contains(&DiagCode::E0530));
+    // Hamiltonian terms built from modes are not assumed to commute.
+    let pcut = codes(
+        "given x : small parameter
+define H₀ ≔ ω Σ_i c†_i c_i + t Σ_i (c†_i c_{i+1} + c†_{i+1} c_i)
+define V ≔ x Σ_i a†_i a_i
+define H ≔ H₀ + V
+expand H_eff ≔ pCUT of H around H₀ to O(x²)",
+    );
+    assert!(pcut.contains(&DiagCode::E0413), "{pcut:?}");
+}

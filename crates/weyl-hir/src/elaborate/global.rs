@@ -327,13 +327,18 @@ impl Elaborator {
         let mut probes: Vec<Option<AnyonId>> = Vec::with_capacity(catalog.families.len());
         for fam in &catalog.families {
             let mut created: Vec<AnyonId> = Vec::new();
+            let mut undetermined = false;
             for (region, tmpl) in &fam.templates_by_region {
                 for ((off, sub), &ax) in &tmpl.factors {
                     let single = GradeSet::Single(PauliGrade::single(*off, sub.clone(), ax));
-                    let ChargeSet::Single(charge) =
-                        synth_syndrome(&catalog, &self.topo, &single, *region)
-                    else {
-                        continue;
+                    let charge = match synth_syndrome(&catalog, &self.topo, &single, *region) {
+                        Ok(ChargeSet::Single(charge)) => charge,
+                        Ok(ChargeSet::Mixed(_)) => continue,
+                        // No single created anyon: the probe is unknown.
+                        Err(_) => {
+                            undetermined = true;
+                            continue;
+                        }
                     };
                     for (_, id) in &charge.terms {
                         if !created.contains(id) {
@@ -342,7 +347,7 @@ impl Elaborator {
                     }
                 }
             }
-            probes.push(if created.len() == 1 {
+            probes.push(if created.len() == 1 && !undetermined {
                 Some(created[0])
             } else {
                 None
@@ -420,20 +425,35 @@ impl Elaborator {
     }
 
     /// `T-Gen` charge: the local syndrome of the generator against the catalog.
+    ///
+    /// A single generator always has a single-branch charge. If the charge is not a single
+    /// anyon (non-unique fusion at a stabilizer), an `E0370` error is reported and the trivial
+    /// charge is returned so elaboration can continue; the module does not check.
     pub(super) fn gen_charge(
-        &self,
+        &mut self,
         axis: PauliAxis,
         offset: CellOffset,
         label: &SmolStr,
         region: RegionClassId,
+        span: Span,
     ) -> AnyonCharge {
         if self.catalog.families.is_empty() {
             return AnyonCharge::trivial();
         }
         let grade = GradeSet::Single(PauliGrade::single(offset, label.clone(), axis));
         match synth_syndrome(&self.catalog, &self.topo, &grade, region) {
-            ChargeSet::Single(c) => c,
-            ChargeSet::Mixed(_) => AnyonCharge::trivial(),
+            Ok(ChargeSet::Single(c)) => c,
+            Ok(ChargeSet::Mixed(_)) => AnyonCharge::trivial(),
+            Err(e) => {
+                let msg = format!("the charge of this generator is not a single anyon: {e}");
+                if !self.diagnostics.iter().any(|d| d.message == msg) {
+                    self.diagnostics.push(
+                        Diagnostic::error(DiagCode::E0370, msg)
+                            .with_primary_label(span, "non-unique fusion"),
+                    );
+                }
+                AnyonCharge::trivial()
+            }
         }
     }
 
@@ -615,7 +635,25 @@ impl Elaborator {
             let mut reported = false;
             for (row, grade) in insts {
                 let region = self.catalog.region_for_y(row);
-                let charge = synth_syndrome_at_row(&self.catalog, &self.topo, &grade, row);
+                let charge = match synth_syndrome_at_row(&self.catalog, &self.topo, &grade, row) {
+                    Ok(charge) => charge,
+                    Err(e) => {
+                        if !reported {
+                            self.diagnostics.push(
+                                Diagnostic::error(
+                                    DiagCode::E0311,
+                                    format!(
+                                        "the topological charge of term `{}` is undetermined: {e}",
+                                        term.name
+                                    ),
+                                )
+                                .with_primary_label(span, "charge absorption cannot be checked"),
+                            );
+                            reported = true;
+                        }
+                        continue;
+                    }
+                };
                 let op = OpTy {
                     alg: AlgId(0),
                     grade: grade.clone(),
@@ -627,6 +665,7 @@ impl Elaborator {
                     },
                     strict: StrictIndices::default(),
                     fermion_grade: Grade::Even,
+                    modes: false,
                 };
                 if !reported
                     && let Err(d) = check_boundary_charge_absorption(

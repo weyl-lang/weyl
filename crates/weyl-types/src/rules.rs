@@ -5,12 +5,21 @@ use smol_str::SmolStr;
 use weyl_canonical::{Grade, PauliAxis, Phase};
 use weyl_syntax::{DiagCode, Diagnostic, Span};
 
+use weyl_topo::AnyonTheory;
+
 use crate::err::{Err, Trunc, Valuation, ValueInfo, add_err, mul_err};
-use crate::traits::{GradingGroup, PauliGrading};
+use crate::traits::{AbelianTopoTheory, GradingGroup, PauliGrading};
 use crate::ty::{
-    AlgId, AnyonCharge, CellOffset, ChargeSet, GradeSet, Herm, OpTy, OpTyId, Parity, PauliGrade,
-    RegionClassId, StrictIndices, SuppTemplate, Ty, TypeInterner, Typed, VectorKind,
+    AlgId, AnyonCharge, CellOffset, ChargeSet, GradeSet, Herm, NonUniqueFusion, OpTy, OpTyId,
+    Parity, PauliGrade, RegionClassId, StrictIndices, SuppTemplate, Ty, TypeInterner, Typed,
+    VectorKind,
 };
+
+/// The toric-code theory `D(ℤ₂)`, the charge theory of [`synth_mul`] and [`synth_comm`].
+fn z2_theory() -> &'static AbelianTopoTheory {
+    static Z2: std::sync::OnceLock<AbelianTopoTheory> = std::sync::OnceLock::new();
+    Z2.get_or_init(AbelianTopoTheory::z2)
+}
 
 /// Classification of a scalar multiplier for `T-Scale`.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
@@ -21,7 +30,9 @@ pub enum ScalarClass {
 }
 
 /// `T-Gen` for a fermion mode `c_i` / `c†_i`: parity-odd, not Hermitian, supported on one
-/// site.
+/// site. The type is marked as a mode operator (`modes`), so the Pauli bicharacter is never
+/// used to decide its brackets; boson and Majorana modes refine it with
+/// [`crate::refine_herm_grade`], which keeps the mark.
 pub fn synth_fermion_gen(
     interner: &mut TypeInterner,
     alg: AlgId,
@@ -37,6 +48,7 @@ pub fn synth_fermion_gen(
         supp: SuppTemplate::single(region, offset, site_label.into()),
         strict: StrictIndices::default(),
         fermion_grade: Grade::Odd,
+        modes: true,
     };
     let id = interner.intern_op(op);
     Typed::exact(Ty::Op(id))
@@ -61,6 +73,7 @@ pub fn synth_gen(
         supp: SuppTemplate::single(region, offset, label),
         strict: StrictIndices::default(),
         fermion_grade: Grade::Even,
+        modes: false,
     };
     let id = interner.intern_op(op);
     Typed::exact(Ty::Op(id))
@@ -73,9 +86,29 @@ pub fn synth_gen(
 /// - `AntiHerm * AntiHerm` with `ε = +1` -> `Herm`; with `ε = -1` -> `AntiHerm`
 /// - `Herm * AntiHerm` or `AntiHerm * Herm` with `ε = +1` -> `AntiHerm`; with `ε = -1` -> `Herm`
 /// - Otherwise (non-homogeneous grades or `Gen`) -> `Gen`
+///
+/// The bicharacter only describes Pauli factors. When both operands contain mode factors
+/// (fermions, bosons, Majoranas) it says nothing about their exchange, so the product is
+/// `Gen`. When only one does, the table is exact: Pauli operators are parity-even and act
+/// on a different tensor factor, so they commute with every mode operator.
+///
+/// Charges fuse pairwise (every branch of `lhs` with every branch of `rhs`) in `D(ℤ₂)`;
+/// use [`synth_mul_in`] for another theory.
 #[allow(clippy::result_large_err)]
 pub fn synth_mul(
     interner: &mut TypeInterner,
+    lhs: &Typed,
+    rhs: &Typed,
+    span: Span,
+) -> Result<Typed, Diagnostic> {
+    synth_mul_in(interner, z2_theory(), lhs, rhs, span)
+}
+
+/// [`synth_mul`] with charges fused in `theory`.
+#[allow(clippy::result_large_err)]
+pub fn synth_mul_in<T: AnyonTheory>(
+    interner: &mut TypeInterner,
+    theory: &T,
     lhs: &Typed,
     rhs: &Typed,
     span: Span,
@@ -135,11 +168,13 @@ pub fn synth_mul(
             (combined.unwrap_or_else(GradeSet::identity), h)
         }
     };
+    // Two mode factors: the bicharacter cannot see their exchange sign.
+    let herm = if a.modes && b.modes { Herm::Gen } else { herm };
 
-    let charge = match (&a.charge, &b.charge) {
-        (ChargeSet::Single(ca), ChargeSet::Single(cb)) => ChargeSet::Single(ca.fuse_z2(cb)),
-        _ => a.charge.union(&b.charge),
-    };
+    let charge = a
+        .charge
+        .fuse_pairwise(theory, &b.charge)
+        .map_err(|e| non_unique_fusion_diag(&e, span))?;
 
     let mut dim = [0i8; 4];
     for i in 0..4 {
@@ -162,6 +197,7 @@ pub fn synth_mul(
             p_parity,
         },
         fermion_grade: a.fermion_grade.combine(b.fermion_grade),
+        modes: a.modes || b.modes,
     };
     let id = interner.intern_op(op);
     let err = mul_err(
@@ -215,6 +251,7 @@ pub fn synth_add_in_units(
         } else {
             Grade::Odd
         },
+        modes: a.modes || b.modes,
     };
     let id = interner.intern_op(op);
     let err = add_err(
@@ -258,10 +295,32 @@ pub fn synth_scale(
 }
 
 /// `T-Comm`: synthesize `[lhs, rhs]` (`anti = false`) or `[lhs, rhs]₊` (`anti = true`),
-/// returning `(Typed, Option<bool>)` where `Some(true)` certifies the bracket is identically zero.
+/// returning `(Typed, Option<bool>)` where `Some(true)` certifies the bracket is identically
+/// zero and `Some(false)` certifies it is not.
+///
+/// The verdict dispatches on the algebra:
+/// - two Pauli operators: the bicharacter decides the bracket exactly;
+/// - one mode operator and one Pauli operator: the Pauli operator commutes with the mode
+///   factors, so the bracket vanishes when the bicharacter says so (`Some(true)`); otherwise
+///   it is `None`, since the mode factor may itself vanish (`c_i c_i = 0`);
+/// - two mode operators: `None`. The bracket is decided by the normal form
+///   (`weyl-hir`'s fermion normal form), never by the bicharacter.
 #[allow(clippy::result_large_err)]
 pub fn synth_comm(
     interner: &mut TypeInterner,
+    lhs: &Typed,
+    rhs: &Typed,
+    anti: bool,
+    span: Span,
+) -> Result<(Typed, Option<bool>), Diagnostic> {
+    synth_comm_in(interner, z2_theory(), lhs, rhs, anti, span)
+}
+
+/// [`synth_comm`] with charges fused in `theory`.
+#[allow(clippy::result_large_err)]
+pub fn synth_comm_in<T: AnyonTheory>(
+    interner: &mut TypeInterner,
+    theory: &T,
     lhs: &Typed,
     rhs: &Typed,
     anti: bool,
@@ -301,6 +360,11 @@ pub fn synth_comm(
             }
         }
     };
+    let is_zero = match (a.modes, b.modes) {
+        (false, false) => is_zero,
+        (true, true) => None,
+        _ => is_zero.filter(|&z| z),
+    };
 
     if is_zero == Some(true) {
         let err = mul_err(
@@ -310,7 +374,7 @@ pub fn synth_comm(
         return Ok((Typed::new(Ty::Zero, err), Some(true)));
     }
 
-    let prod = synth_mul(interner, lhs, rhs, span)?;
+    let prod = synth_mul_in(interner, theory, lhs, rhs, span)?;
     Ok((prod, is_zero))
 }
 
@@ -440,7 +504,27 @@ pub fn check_pcut(
             let tj = &h0_terms[j];
             let op_i = interner.get_op(ti.op_ty);
             let op_j = interner.get_op(tj.op_ty);
-            if !grades_all_commute(&op_i.grade, &op_j.grade) {
+            if op_i.modes && op_j.modes {
+                diags.push(
+                    Diagnostic::error(DiagCode::E0413, "the terms of H₀ are not shown to commute")
+                        .with_primary_label(
+                            expand_span,
+                            format!(
+                                "`{}` and `{}` cannot be shown to commute",
+                                ti.name, tj.name
+                            ),
+                        )
+                        .with_reasoning(
+                            "T-Pcut",
+                            Some(expand_span),
+                            format!(
+                                "`{}` and `{}` both contain fermion, boson or Majorana modes; the Pauli bicharacter does not decide their commutator",
+                                ti.name, tj.name
+                            ),
+                        )
+                        .with_help("keep non-commuting terms in the perturbation V rather than H₀"),
+                );
+            } else if !grades_all_commute(&op_i.grade, &op_j.grade) {
                 diags.push(
                     Diagnostic::error(DiagCode::E0413, "the terms of H₀ do not commute")
                         .with_primary_label(
@@ -888,6 +972,15 @@ pub fn check_require_epistemic(target: &str, actual: &Err, span: Span) -> Result
     Ok(())
 }
 
+fn non_unique_fusion_diag(e: &NonUniqueFusion, span: Span) -> Diagnostic {
+    Diagnostic::error(
+        DiagCode::E0370,
+        format!("operator charge is not a single anyon: {e}"),
+    )
+    .with_primary_label(span, "non-unique fusion")
+    .with_help("abelian charge arithmetic applies only when every fusion has one channel")
+}
+
 fn combine_opt_parity(a: Option<Parity>, b: Option<Parity>) -> Option<Parity> {
     match (a, b) {
         (Some(x), Some(y)) => Some(x.combine(y)),
@@ -922,4 +1015,263 @@ fn grades_all_commute(a: &GradeSet, b: &GradeSet) -> bool {
         gs_b.iter()
             .all(|gb| PauliGrading::comm_factor(ga, gb) == Phase::One)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use smallvec::smallvec;
+    use weyl_canonical::{Grade, PauliAxis};
+    use weyl_syntax::{DiagCode, Span};
+    use weyl_topo::{AbelianDouble, AnyonId, AnyonSubgroup, AnyonTheory, FinGroup, FusionResult, RootOfUnity};
+
+    use super::*;
+    use crate::algebra::refine_herm_grade;
+    use crate::bdy::{StabilizerCatalog, check_boundary_charge_absorption};
+
+    fn mode(interner: &mut TypeInterner, site: &str) -> Typed {
+        synth_fermion_gen(interner, AlgId(0), CellOffset::new(0, 0), site, RegionClassId(0))
+    }
+
+    fn pauli(interner: &mut TypeInterner, axis: PauliAxis, site: &str) -> Typed {
+        synth_gen(
+            interner,
+            AlgId(0),
+            axis,
+            CellOffset::new(0, 0),
+            site,
+            RegionClassId(0),
+            AnyonCharge::trivial(),
+        )
+    }
+
+    fn op<'a>(interner: &'a TypeInterner, t: &Typed) -> &'a OpTy {
+        let Ty::Op(id) = t.ty else { panic!("not an operator: {:?}", t.ty) };
+        interner.get_op(id)
+    }
+
+    fn with_charge(interner: &mut TypeInterner, base: &Typed, charge: ChargeSet) -> Typed {
+        let mut o = op(interner, base).clone();
+        o.charge = charge;
+        let id = interner.intern_op(o);
+        Typed::exact(Ty::Op(id))
+    }
+
+    // ---- PROBLEMS.md entry 3: mode operators are not decided by the Pauli bicharacter ----
+
+    #[test]
+    fn mode_generators_are_marked_and_refinement_keeps_the_mark() {
+        let mut interner = TypeInterner::default();
+        let c = mode(&mut interner, "i");
+        assert!(op(&interner, &c).modes);
+        let boson = refine_herm_grade(&mut interner, &c, Herm::Gen, Some(Grade::Even));
+        assert!(op(&interner, &boson).modes, "a boson is even with identity grade but still a mode");
+        let x = pauli(&mut interner, PauliAxis::X, "l");
+        assert!(!op(&interner, &x).modes);
+    }
+
+    #[test]
+    fn fermion_and_boson_brackets_are_never_typed_zero_by_the_bicharacter() {
+        let mut interner = TypeInterner::default();
+        let c = mode(&mut interner, "i");
+        let a = refine_herm_grade(&mut interner, &c, Herm::Gen, Some(Grade::Even));
+        for x in [&c, &a] {
+            for anti in [false, true] {
+                let (ty, verdict) = synth_comm(&mut interner, x, x, anti, Span::dummy()).unwrap();
+                assert_eq!(verdict, None, "anti = {anti}");
+                assert!(matches!(ty.ty, Ty::Op(_)), "[a, a†]-like bracket must not be Zero");
+            }
+        }
+    }
+
+    #[test]
+    fn majorana_products_take_no_hermiticity_from_the_bicharacter() {
+        let mut interner = TypeInterner::default();
+        let c1 = mode(&mut interner, "i");
+        let c2 = mode(&mut interner, "j");
+        let g1 = refine_herm_grade(&mut interner, &c1, Herm::Herm, Some(Grade::Odd));
+        let g2 = refine_herm_grade(&mut interner, &c2, Herm::Herm, Some(Grade::Odd));
+        // γ_i γ_j is anti-Hermitian; the bicharacter (ε = +1) would have said Hermitian.
+        let p = synth_mul(&mut interner, &g1, &g2, Span::dummy()).unwrap();
+        assert_eq!(op(&interner, &p).herm, Herm::Gen);
+        assert!(op(&interner, &p).modes);
+        assert_eq!(op(&interner, &p).fermion_grade, Grade::Even);
+    }
+
+    #[test]
+    fn a_pauli_operator_against_a_mode_only_certifies_vanishing() {
+        let mut interner = TypeInterner::default();
+        let c = mode(&mut interner, "i");
+        let x = pauli(&mut interner, PauliAxis::X, "l");
+        // Pauli operators commute with mode operators: [X, c] = 0 exactly.
+        let (ty, verdict) = synth_comm(&mut interner, &x, &c, false, Span::dummy()).unwrap();
+        assert_eq!(verdict, Some(true));
+        assert_eq!(ty.ty, Ty::Zero);
+        // {X, c} = 2Xc may or may not vanish as far as the types know: no `Some(false)`.
+        let (ty, verdict) = synth_comm(&mut interner, &x, &c, true, Span::dummy()).unwrap();
+        assert_eq!(verdict, None);
+        assert!(matches!(ty.ty, Ty::Op(_)));
+        // X (Herm) times a Majorana (Herm): they commute, so the product is Hermitian.
+        let g = refine_herm_grade(&mut interner, &c, Herm::Herm, Some(Grade::Odd));
+        let p = synth_mul(&mut interner, &x, &g, Span::dummy()).unwrap();
+        assert_eq!(op(&interner, &p).herm, Herm::Herm);
+    }
+
+    #[test]
+    fn pauli_brackets_are_still_decided_by_the_bicharacter() {
+        let mut interner = TypeInterner::default();
+        let x = pauli(&mut interner, PauliAxis::X, "l");
+        let z = pauli(&mut interner, PauliAxis::Z, "l");
+        let (_, comm) = synth_comm(&mut interner, &x, &z, false, Span::dummy()).unwrap();
+        assert_eq!(comm, Some(false));
+        let (ty, anti) = synth_comm(&mut interner, &x, &z, true, Span::dummy()).unwrap();
+        assert_eq!((ty.ty, anti), (Ty::Zero, Some(true)));
+    }
+
+    #[test]
+    fn pcut_does_not_assume_mode_terms_commute() {
+        let mut interner = TypeInterner::default();
+        let c = mode(&mut interner, "i");
+        let Ty::Op(id) = c.ty else { unreachable!() };
+        let term = |name: &str| PcutTermInfo {
+            name: SmolStr::new(name),
+            op_ty: id,
+            coeff_is_integer: true,
+            coeff_desc: SmolStr::new("1"),
+            span: Span::dummy(),
+        };
+        let diags = check_pcut(&interner, &[term("n"), term("hop")], Span::dummy()).unwrap_err();
+        assert!(diags.iter().any(|d| d.code == DiagCode::E0413));
+    }
+
+    // ---- PROBLEMS.md entry 4: a product fuses charges pairwise, a sum unions them ----
+
+    #[test]
+    fn mixed_charges_fuse_pairwise_under_multiplication() {
+        let theory = AbelianTopoTheory::z2();
+        let e = theory.inner().anyon_by_name("e").unwrap();
+        let m = theory.inner().anyon_by_name("m").unwrap();
+        let mut interner = TypeInterner::default();
+        let x = pauli(&mut interner, PauliAxis::X, "l");
+        let at_p = AnyonCharge::single("A@(0,0)", e);
+        let at_q = AnyonCharge::single("B@(0,0)", m);
+        let lhs = with_charge(&mut interner, &x, ChargeSet::Mixed(smallvec![at_p.clone(), at_q.clone()]));
+        let rhs = with_charge(&mut interner, &x, ChargeSet::Single(at_p.clone()));
+        let p = synth_mul(&mut interner, &lhs, &rhs, Span::dummy()).unwrap();
+        // (e_p + m_q) · e_p has branches e_p e_p = 1 and m_q e_p; the union would have kept
+        // e_p and m_q, neither of which the product carries.
+        let both = at_q.fuse_in(&theory, &at_p).unwrap();
+        assert_eq!(
+            op(&interner, &p).charge,
+            ChargeSet::Mixed(smallvec![AnyonCharge::trivial(), both])
+        );
+        // One surviving branch collapses to `Single`.
+        let lhs = with_charge(&mut interner, &x, ChargeSet::Mixed(smallvec![at_p.clone(), at_p.clone()]));
+        let p = synth_mul(&mut interner, &lhs, &rhs, Span::dummy()).unwrap();
+        assert_eq!(op(&interner, &p).charge, ChargeSet::trivial());
+        // A sum still takes the union.
+        let lhs = with_charge(&mut interner, &x, ChargeSet::Single(at_q.clone()));
+        let s = synth_add(&mut interner, &lhs, &rhs, Span::dummy()).unwrap();
+        assert_eq!(op(&interner, &s).charge, ChargeSet::Mixed(smallvec![at_q, at_p]));
+    }
+
+    #[test]
+    fn product_charges_fuse_in_the_declared_theory_not_by_xor() {
+        let theory = AbelianTopoTheory::new(AbelianDouble::from_group(FinGroup::cyclic(3)));
+        let a = *theory
+            .anyons()
+            .iter()
+            .find(|&&a| {
+                let aa = theory.inner().fuse_abelian(a, a);
+                aa.0 != 0 && aa.0 != (a.0 ^ a.0)
+            })
+            .expect("D(Z3) has an anyon of order 3");
+        let mut interner = TypeInterner::default();
+        let x = pauli(&mut interner, PauliAxis::X, "l");
+        let q = with_charge(&mut interner, &x, ChargeSet::Single(AnyonCharge::single("A@(0,0)", a)));
+        let p = synth_mul_in(&mut interner, &theory, &q, &q, Span::dummy()).unwrap();
+        let aa = theory.inner().fuse_abelian(a, a);
+        assert_eq!(
+            op(&interner, &p).charge,
+            ChargeSet::Single(AnyonCharge::single("A@(0,0)", aa)),
+            "a × a in D(ℤ₃) is a², not the vacuum that XOR gives"
+        );
+    }
+
+    // ---- PROBLEMS.md entry 5: non-unique fusion is an error, never identifier arithmetic ----
+
+    /// Ising fusion rules `{1, σ, ψ}` with `σ × σ = 1 + ψ`; braiding data is irrelevant here.
+    struct Ising {
+        anyons: [AnyonId; 3],
+    }
+
+    impl Ising {
+        const ONE: AnyonId = AnyonId(0);
+        const SIGMA: AnyonId = AnyonId(1);
+        const PSI: AnyonId = AnyonId(2);
+        fn new() -> Self {
+            Self { anyons: [Self::ONE, Self::SIGMA, Self::PSI] }
+        }
+    }
+
+    impl AnyonTheory for Ising {
+        fn anyons(&self) -> &[AnyonId] {
+            &self.anyons
+        }
+        fn anyon_name(&self, a: AnyonId) -> &str {
+            ["1", "σ", "ψ"][a.0 as usize]
+        }
+        fn fuse(&self, a: AnyonId, b: AnyonId) -> FusionResult {
+            match (a, b) {
+                (Self::ONE, x) | (x, Self::ONE) => FusionResult::abelian(x),
+                (Self::PSI, Self::PSI) => FusionResult::abelian(Self::ONE),
+                (Self::SIGMA, Self::SIGMA) => FusionResult {
+                    channels: smallvec![(Self::ONE, 1), (Self::PSI, 1)],
+                },
+                _ => FusionResult::abelian(Self::SIGMA),
+            }
+        }
+        fn spin(&self, _: AnyonId) -> RootOfUnity {
+            RootOfUnity::new(0, 1)
+        }
+        fn mutual(&self, _: AnyonId, _: AnyonId) -> RootOfUnity {
+            RootOfUnity::new(0, 1)
+        }
+        fn lagrangians(&self) -> Vec<AnyonSubgroup> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn non_unique_fusion_is_an_error_everywhere() {
+        let ising = Ising::new();
+        let s = Ising::SIGMA;
+        // XOR of the ids would have produced 1 ^ 1 = 0, the vacuum.
+        let err = AnyonCharge::from_terms(&ising, [("p".into(), s), ("p".into(), s)]).unwrap_err();
+        assert_eq!((err.a, err.b, err.channels), (s, s, 2));
+        let at_p = AnyonCharge::single("p", s);
+        assert!(at_p.fuse_in(&ising, &at_p).is_err());
+        let two = AnyonCharge::from_terms(&ising, [("p".into(), s), ("q".into(), s)]).unwrap();
+        assert!(two.net_charge(&ising).is_err());
+        assert!(ChargeSet::Single(two.clone()).net_charges(&ising).is_err());
+        assert!(ChargeSet::Single(at_p.clone()).fuse_pairwise(&ising, &ChargeSet::Single(at_p.clone())).is_err());
+        // Unique channels still fuse: σ × ψ = σ, ψ × ψ = 1.
+        let psi = AnyonCharge::single("p", Ising::PSI);
+        assert_eq!(at_p.fuse_in(&ising, &psi).unwrap(), at_p);
+        assert!(psi.fuse_in(&ising, &psi).unwrap().is_trivial());
+        assert_eq!(AnyonCharge::single("q", Ising::PSI).net_charge(&ising).unwrap(), Ising::PSI);
+
+        // The type rules report it instead of guessing a channel.
+        let mut interner = TypeInterner::default();
+        let x = pauli(&mut interner, PauliAxis::X, "l");
+        let q = with_charge(&mut interner, &x, ChargeSet::Single(at_p));
+        let d = synth_mul_in(&mut interner, &ising, &q, &q, Span::dummy()).unwrap_err();
+        assert_eq!(d.code, DiagCode::E0370);
+
+        // T-Ham absorption fails closed.
+        let catalog = StabilizerCatalog::new(3);
+        let mut o = op(&interner, &x).clone();
+        o.charge = ChargeSet::Single(two);
+        let d = check_boundary_charge_absorption(&catalog, &ising, "t", &o, Span::dummy()).unwrap_err();
+        assert_eq!(d.code, DiagCode::E0311);
+    }
 }
