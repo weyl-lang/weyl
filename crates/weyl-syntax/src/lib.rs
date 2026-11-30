@@ -1,0 +1,167 @@
+//! Frontend foundation for the Weyl compiler:
+//! source mapping, structured diagnostics, lossless lexer, lossless CST,
+//! recursive descent parser, and canonical Unicode formatter.
+
+pub mod cst;
+pub mod diag;
+pub mod fmt;
+pub mod lexer;
+pub mod parser;
+pub mod span;
+pub mod token;
+
+pub use cst::{
+    GreenElement, GreenNode, GreenNodeBuilder, GreenToken, SyntaxElement, SyntaxKind, SyntaxNode,
+    SyntaxToken,
+};
+pub use diag::{DiagCode, DiagLabel, Diagnostic, ReasoningStep, Severity};
+pub use fmt::format_cst;
+pub use lexer::{LexToken, lex};
+pub use parser::{Parse, parse};
+pub use span::{FileId, LineCol, SourceFile, SourceMap, Span};
+pub use token::{TokenForm, TokenKind, decode_subscript, decode_superscript};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TORIC_BENCHMARK: &str = include_str!("../../../examples/toric_boundary.weyl");
+
+    #[test]
+    fn lossless_roundtrip_on_toric_benchmark() {
+        let mut sm = SourceMap::new();
+        let fid = sm.add_file("examples/toric_boundary.weyl", TORIC_BENCHMARK);
+        let parsed = parse(TORIC_BENCHMARK, fid);
+        assert!(
+            parsed.is_ok(),
+            "benchmark should parse cleanly, got diagnostics: {:?}",
+            parsed.diagnostics
+        );
+        let root = parsed.syntax();
+        assert_eq!(root.text(), TORIC_BENCHMARK);
+    }
+
+    #[test]
+    fn formatter_is_idempotent_on_toric_benchmark() {
+        let fid = FileId(0);
+        let parsed = parse(TORIC_BENCHMARK, fid);
+        let formatted = format_cst(&parsed.syntax());
+        assert_eq!(formatted, TORIC_BENCHMARK);
+
+        let reparsed = parse(&formatted, fid);
+        assert_eq!(format_cst(&reparsed.syntax()), formatted);
+    }
+
+    #[test]
+    fn formatter_normalizes_ascii_fallbacks_without_reordering() {
+        let src = "define A_v:=\\prod_{l \\ni v} σˣ_l for v \\in vertices(Λ)\nclaim [P_i, σˣ_{d_i}]_+ = 0\n";
+        let fid = FileId(0);
+        let parsed = parse(src, fid);
+        assert_eq!(parsed.syntax().text(), src);
+        let formatted = format_cst(&parsed.syntax());
+        assert!(formatted.contains("≔"));
+        assert!(formatted.contains("∏"));
+        assert!(formatted.contains("∋"));
+        assert!(formatted.contains("∈"));
+        assert!(formatted.contains("]₊"));
+        // Idempotent second pass
+        let reparsed = parse(&formatted, fid);
+        assert_eq!(format_cst(&reparsed.syntax()), formatted);
+    }
+
+    #[test]
+    fn parser_recovers_from_malformed_line_and_stays_lossless() {
+        let src = "model test\n??? garbage tokens here\ngiven J : positive integer\n";
+        let fid = FileId(0);
+        let parsed = parse(src, fid);
+        assert!(!parsed.is_ok());
+        assert_eq!(parsed.syntax().text(), src);
+        let children = parsed.syntax().children();
+        assert!(children.iter().any(|n| n.kind() == SyntaxKind::ModelStmt));
+        assert!(children.iter().any(|n| n.kind() == SyntaxKind::ErrorStmt));
+        assert!(children.iter().any(|n| n.kind() == SyntaxKind::GivenStmt));
+    }
+
+    #[test]
+    fn sourcemap_line_col_and_diagnostic_rendering() {
+        let mut sm = SourceMap::new();
+        let src = "model demo\ngiven J : real number\n";
+        let fid = sm.add_file("demo.weyl", src);
+        let start = src.find("real number").unwrap() as u32;
+        let span = Span::new(fid, start, start + "real number".len() as u32);
+        let (s, e) = sm.line_col(span).unwrap();
+        assert_eq!(s, LineCol { line: 2, col: 11 });
+        assert_eq!(e, LineCol { line: 2, col: 22 });
+
+        let diag = Diagnostic::error(
+            DiagCode::E0412,
+            "pCUT requires a provably equidistant unperturbed spectrum",
+        )
+        .with_primary_label(span, "J is a continuous symbol")
+        .with_reasoning("T-Pcut", Some(span), "no common energy quantum exists")
+        .with_help("write `given J : positive integer`");
+
+        let rendered = diag.render(&sm);
+        assert!(rendered.contains("error[E0412]"));
+        assert!(rendered.contains("demo.weyl:2:11"));
+        assert!(rendered.contains("= help: write `given J : positive integer`"));
+
+        let json_val = diag.to_json(&sm);
+        assert_eq!(json_val["code"], "E0412");
+        assert_eq!(json_val["rule"], "T-Pcut");
+    }
+}
+
+#[cfg(test)]
+mod combinator_tests {
+    use super::*;
+
+    fn combinators(src: &str) -> Vec<String> {
+        let parsed = parse(src, FileId(0));
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        assert_eq!(parsed.syntax().text(), src, "parser must stay lossless");
+        fn walk(node: &SyntaxNode, out: &mut Vec<String>) {
+            if node.kind() == SyntaxKind::CombinatorExpr {
+                out.push(node.trimmed_text());
+            }
+            for child in node.children() {
+                walk(&child, out);
+            }
+        }
+        let mut out = Vec::new();
+        walk(&parsed.syntax(), &mut out);
+        out
+    }
+
+    #[test]
+    fn every_high_level_construction_parses_to_a_combinator_node() {
+        let src = "\
+define bulk ≔ gauge ℤ₂ in (J · paramagnet on vertices(Λ)) with flux energy J
+define R ≔ boundary terms of bulk at ∂Λ condensing {1, e}
+define T ≔ stack(M₁, M₂) + V
+define U ≔ couple M₁, M₂ by V
+define 𝒟 ≔ condense {1, e₁e₂} in D(ℤ₂) ⊠ D(ℤ₂)
+define K ≔ integrate out H₀ in H to O(x⁴)
+claim dual of (R + x S) under KW(∂Λ) = S + x R
+";
+        let found = combinators(src);
+        assert_eq!(
+            found,
+            vec![
+                "gauge ℤ₂ in (J · paramagnet on vertices(Λ)) with flux energy J",
+                "paramagnet on vertices(Λ)",
+                "boundary terms of bulk at ∂Λ condensing {1, e}",
+                "stack(M₁, M₂)",
+                "couple M₁, M₂ by V",
+                "condense {1, e₁e₂} in D(ℤ₂) ⊠ D(ℤ₂)",
+                "integrate out H₀ in H to O(x⁴)",
+                "dual of (R + x S) under KW(∂Λ)",
+            ]
+        );
+    }
+
+    #[test]
+    fn head_words_stay_ordinary_identifiers_elsewhere() {
+        assert!(combinators("define gauge ≔ x + 1\ndefine y ≔ gauge + dual\n").is_empty());
+    }
+}
