@@ -1,0 +1,681 @@
+//! Thin CLI entrypoint for the Weyl compiler (`weylc`).
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand, ValueEnum};
+use weyl_hir::dump_sir;
+use weylc::CompileSession;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "weylc",
+    version,
+    about = "Weyl theoretical condensed-matter compiler"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Copy, Clone, ValueEnum)]
+enum EmitIr {
+    Cst,
+    Hir,
+    Sir,
+    Tir,
+    /// The kernels as JSON, the input of `weyl-ffi` (C: `weyl.h`, Python: `weyl`).
+    TirJson,
+    /// The TIR kernels as one MLIR module (generic operation syntax).
+    Mlir,
+    /// The same module compiled to LLVM IR by the installed `mlir-opt`/`mlir-translate`.
+    LlvmIr,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Parse, elaborate to HIR, and run full physical type checking.
+    Check {
+        file: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Lossless canonical Unicode formatter.
+    Fmt {
+        #[arg(long)]
+        check: bool,
+        file: PathBuf,
+    },
+    /// Print the intermediate representation at the chosen pipeline stage.
+    DumpIr {
+        #[arg(long, value_enum)]
+        emit: EmitIr,
+        /// Stop every expansion at this order (for the stages that run the pipeline).
+        #[arg(long)]
+        order: Option<u32>,
+        file: PathBuf,
+    },
+    /// Display inferred physical types and error tags for each declared symbol.
+    Explain {
+        file: PathBuf,
+        /// Also print the microscopic terms each high-level construction expands to.
+        #[arg(long)]
+        expand: bool,
+    },
+    /// Execute the full compilation, scheduling, and oracle verification pipeline.
+    Run {
+        file: PathBuf,
+        #[arg(long)]
+        json: bool,
+        /// Stop every expansion at this order (default: the order the program asks for).
+        #[arg(long)]
+        order: Option<u32>,
+        /// Wall-clock budget in minutes; series stop at their last complete order.
+        #[arg(long)]
+        wall_minutes: Option<u64>,
+    },
+    /// Serve the LLM sandbox (Model Context Protocol) for one program on stdin/stdout.
+    Mcp {
+        file: PathBuf,
+        /// Append every accepted action to this replay log.
+        #[arg(long)]
+        log: Option<PathBuf>,
+        /// Session limits (defaults: 1 CPU hour, 15 minutes, 16 GB, 64 actions).
+        #[arg(long)]
+        cpu_hours: Option<f64>,
+        #[arg(long)]
+        wall_minutes: Option<u64>,
+        #[arg(long)]
+        max_mem_gb: Option<u32>,
+        #[arg(long)]
+        max_actions: Option<u32>,
+    },
+    /// Re-execute a replay log without an LLM and check every result against the log.
+    Replay { log: PathBuf },
+    /// Write the stabilizer-reduced model of a program on a finite cylinder as data for an
+    /// off-the-shelf exact-diagonalization solver, with a numpy/scipy script that solves
+    /// it and compares with the oracle's own energies.
+    ExportEd {
+        file: PathBuf,
+        /// Ring length.
+        #[arg(long)]
+        size_l: u32,
+        /// Cylinder height.
+        #[arg(long)]
+        height_w: u32,
+        /// Parameter values, e.g. `J=1,x=1/10,κ₁=1/20,κ₂=-1/20`.
+        #[arg(long, value_delimiter = ',')]
+        at: Vec<String>,
+        /// Directory for `ed_model.json` and `solve_ed.py`.
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Check a theorem with the Lean backend: falsify on its instances, compare the
+    /// translation with Lean on them, search for a proof in the sandbox, and let Lean's
+    /// kernel decide. Without a name, list the theorems.
+    Theorem {
+        name: Option<String>,
+        /// Who proposes tactics: the recorded proof scripts, or the built-in portfolio.
+        #[arg(long, default_value = "recorded")]
+        policy: String,
+        /// Instances for the translation check (default: the theorem's `falsify` list).
+        #[arg(long, value_delimiter = ',')]
+        compare: Vec<String>,
+        /// Tactic applications allowed per claim.
+        #[arg(long, default_value_t = 64)]
+        max_steps: u32,
+        /// Write each claim's proof log to `<dir>/<theorem>.<claim>.jsonl`.
+        #[arg(long)]
+        log_dir: Option<PathBuf>,
+    },
+    /// Work on a theory of string diagrams (objects, generators, rules, statements,
+    /// interpretations in fusion categories): evaluate the statements exactly in the
+    /// interpretations, search for derivations, and with `--lean` have Lean's kernel
+    /// check each derivation as a theorem about every (braided) monoidal category.
+    Diagram {
+        file: PathBuf,
+        /// Check the derivations with Lean.
+        #[arg(long)]
+        lean: bool,
+        /// Write the exported Lean files to this directory.
+        #[arg(long)]
+        emit_lean: Option<PathBuf>,
+        /// Diagrams the search may examine per statement.
+        #[arg(long, default_value_t = 200_000)]
+        max_states: usize,
+        /// Layers a diagram may have beyond the larger side of the statement.
+        #[arg(long, default_value_t = 4)]
+        slack: usize,
+        /// Let rules create material out of plain wires (e.g. `A = (η ⊗ A) ; μ`).
+        #[arg(long)]
+        insertions: bool,
+    },
+    /// Give one task to several schedulers (heuristic, random, recorded LLM sessions) and
+    /// compare time, oracle rejections, and — as a hard check — what they published.
+    SchedEval {
+        file: PathBuf,
+        /// Target order of the single-variable expansion.
+        #[arg(long)]
+        order: u32,
+        /// Target total order of the multi-parameter expansion.
+        #[arg(long)]
+        alt_order: u32,
+        /// Ring length of the final exact-diagonalization comparison.
+        #[arg(long)]
+        size_l: u32,
+        /// Seeds of random schedulers, one scheduler each.
+        #[arg(long, value_delimiter = ',')]
+        seeds: Vec<u64>,
+        /// Replay logs of LLM sessions (`weylc mcp --log`) whose plans to re-run.
+        #[arg(long)]
+        log: Vec<PathBuf>,
+        /// Plans a random scheduler may submit.
+        #[arg(long, default_value_t = 24)]
+        max_plans: u32,
+        /// Wall-clock budget of each scheduler's session, in minutes.
+        #[arg(long)]
+        wall_minutes: Option<u64>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run_cli(cli) {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("error: {err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
+    match cli.command {
+        Commands::Check { file, json } => {
+            let session = CompileSession::from_file(&file)?;
+            let out = session.check();
+            if out.diagnostics.is_empty() {
+                if json {
+                    println!("[]");
+                } else {
+                    println!("ok: `{}` passed all static checks", file.display());
+                }
+                Ok(ExitCode::SUCCESS)
+            } else {
+                if json {
+                    println!("{}", session.render_diagnostics_json(&out.diagnostics));
+                } else {
+                    eprint!("{}", session.render_diagnostics(&out.diagnostics));
+                }
+                if out.has_errors() {
+                    Ok(ExitCode::FAILURE)
+                } else {
+                    Ok(ExitCode::SUCCESS)
+                }
+            }
+        }
+        Commands::Fmt { check, file } => {
+            let session = CompileSession::from_file(&file)?;
+            let formatted = session.format();
+            if check {
+                if formatted == session.source_text() {
+                    println!("ok: `{}` is canonically formatted", file.display());
+                    Ok(ExitCode::SUCCESS)
+                } else {
+                    eprintln!("diff: `{}` is not canonically formatted", file.display());
+                    Ok(ExitCode::FAILURE)
+                }
+            } else {
+                print!("{formatted}");
+                Ok(ExitCode::SUCCESS)
+            }
+        }
+        Commands::DumpIr { emit, order, file } => {
+            let session = CompileSession::from_file(&file)?;
+            let mut plan = weylc::PlanOverrides::new();
+            if let Some(order) = order {
+                plan.insert("cluster.eval".into(), serde_json::json!({ "order": order }));
+            }
+            let run = || session.run_pipeline_with(&plan, weyl_mcp::SessionBudget::default());
+            match emit {
+                EmitIr::Cst => {
+                    let parsed = session.parse();
+                    print!("{}", parsed.syntax().dump_tree());
+                    Ok(ExitCode::SUCCESS)
+                }
+                EmitIr::Hir => {
+                    let out = session.check();
+                    if out.has_errors() {
+                        eprint!("{}", session.render_diagnostics(&out.diagnostics));
+                        return Ok(ExitCode::FAILURE);
+                    }
+                    print!("{}", out.hir.dump());
+                    Ok(ExitCode::SUCCESS)
+                }
+                EmitIr::Sir => match session.lower_sir() {
+                    Ok((sir, graph)) => {
+                        print!("{}", dump_sir(&sir, &graph));
+                        Ok(ExitCode::SUCCESS)
+                    }
+                    Err(diags) => {
+                        eprint!("{}", session.render_diagnostics(&diags));
+                        Ok(ExitCode::FAILURE)
+                    }
+                },
+                EmitIr::Mlir | EmitIr::LlvmIr => match run() {
+                    Ok(report) => {
+                        let names: Vec<String> = (0..report.tir_kernels.len()).map(|i| format!("kernel_{i}")).collect();
+                        let kernels: Vec<(&str, &weyl_tir::TirKernel)> =
+                            names.iter().map(String::as_str).zip(&report.tir_kernels).collect();
+                        let module = match weyl_mlir::lower::lower_all(&kernels) {
+                            Ok(module) => module,
+                            Err(e) => {
+                                eprintln!("error: {e}");
+                                return Ok(ExitCode::FAILURE);
+                            }
+                        };
+                        if matches!(emit, EmitIr::Mlir) {
+                            print!("{}", module.print());
+                            return Ok(ExitCode::SUCCESS);
+                        }
+                        match weyl_mlir::aot::Toolchain::discover().and_then(|tools| tools.llvm_ir(&module)) {
+                            Ok(ir) => {
+                                print!("{ir}");
+                                Ok(ExitCode::SUCCESS)
+                            }
+                            Err(e) => {
+                                eprintln!("error: {e}");
+                                Ok(ExitCode::FAILURE)
+                            }
+                        }
+                    }
+                    Err(diags) => {
+                        eprint!("{}", session.render_diagnostics(&diags));
+                        Ok(ExitCode::FAILURE)
+                    }
+                },
+                EmitIr::TirJson => match run() {
+                    Ok(report) => {
+                        println!("{}", serde_json::to_string(&report.tir_kernels)?);
+                        Ok(ExitCode::SUCCESS)
+                    }
+                    Err(diags) => {
+                        eprint!("{}", session.render_diagnostics(&diags));
+                        Ok(ExitCode::FAILURE)
+                    }
+                },
+                EmitIr::Tir => match run() {
+                    Ok(report) => {
+                        for k in &report.tir_kernels {
+                            print!("{}", k.dump());
+                        }
+                        Ok(ExitCode::SUCCESS)
+                    }
+                    Err(diags) => {
+                        eprint!("{}", session.render_diagnostics(&diags));
+                        Ok(ExitCode::FAILURE)
+                    }
+                },
+            }
+        }
+        Commands::Explain { file, expand } => {
+            let session = CompileSession::from_file(&file)?;
+            match session.explain_with(expand) {
+                Ok(text) => {
+                    print!("{text}");
+                    Ok(ExitCode::SUCCESS)
+                }
+                Err(diags) => {
+                    eprint!("{}", session.render_diagnostics(&diags));
+                    Ok(ExitCode::FAILURE)
+                }
+            }
+        }
+        Commands::Run {
+            file,
+            json,
+            order,
+            wall_minutes,
+        } => {
+            let session = CompileSession::from_file(&file)?;
+            // Exact-layer statements (`solve`, `theorem`) run first; a program made of
+            // them alone has no perturbative pipeline to run.
+            let checked = session.check();
+            if !checked.has_errors() && !checked.exact.is_empty() {
+                let report = weylc::exact::execute(&checked.exact, true);
+                print!("{}", weylc::exact::render(&checked.exact, &report));
+                if !report.diagnostics.is_empty() {
+                    eprint!("{}", session.render_diagnostics(&report.diagnostics));
+                }
+                if checked.exact.pure {
+                    return Ok(if report.ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE });
+                }
+            }
+            let mut plan = weylc::PlanOverrides::new();
+            if let Some(order) = order {
+                plan.insert("cluster.eval".into(), serde_json::json!({ "order": order }));
+            }
+            let mut budget = weyl_mcp::SessionBudget::default();
+            if let Some(m) = wall_minutes {
+                budget.wall_minutes = m;
+            }
+            match session.run_pipeline_with(&plan, budget) {
+                Ok(report) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&report.telemetry)?);
+                    } else {
+                        println!("model: {}", report.sir.name);
+                        println!(
+                            "sir: {} term template(s), {} derive node(s)",
+                            report.sir.terms.len(),
+                            report.graph.nodes.len()
+                        );
+                        for s in &report.series {
+                            if let Some(text) = s.kernel.format_series() {
+                                println!("{} = {text}", s.name);
+                            }
+                        }
+                        for f in &report.sir.fermi {
+                            println!(
+                                "fermion cluster: {} mode(s), perturbation in ({})",
+                                f.modes.len(),
+                                f.perturbations.iter().map(|(v, _)| v.as_str()).collect::<Vec<_>>().join(", ")
+                            );
+                        }
+                        for eff in &report.effective {
+                            println!("{} = H₀ + … through total order {}:", eff.name, eff.order);
+                            print!("{}", weylc::sw_pass::format_effective(eff));
+                        }
+                        for e in &report.estimates {
+                            match &e.exact {
+                                Some(exact) => println!(
+                                    "{} = {exact} (exact for all {} distinct approximant(s); {})",
+                                    e.name, e.family_size, e.err
+                                ),
+                                None => println!(
+                                    "{} ≈ {:.6} ± {:.1e} (spread of {} approximants; {})",
+                                    e.name, e.value, e.spread, e.family_size, e.err
+                                ),
+                            }
+                        }
+                        for (oracle, verdict) in &report.verdicts {
+                            println!("verdict [{oracle}]: {verdict:?}");
+                        }
+                        for rec in report.telemetry.iter().filter(|r| r.status == "needs_more") {
+                            for hint in &rec.hints {
+                                println!("pending [{}]: {hint}", rec.node);
+                            }
+                        }
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+                Err(diags) => {
+                    if json {
+                        println!("{}", session.render_diagnostics_json(&diags));
+                    } else {
+                        eprint!("{}", session.render_diagnostics(&diags));
+                    }
+                    Ok(ExitCode::FAILURE)
+                }
+            }
+        }
+        Commands::Mcp {
+            file,
+            log,
+            cpu_hours,
+            wall_minutes,
+            max_mem_gb,
+            max_actions,
+        } => {
+            let source = std::fs::read_to_string(&file)?;
+            let mut budget = weyl_mcp::SessionBudget::default();
+            if let Some(v) = cpu_hours {
+                budget.cpu_hours = v;
+            }
+            if let Some(v) = wall_minutes {
+                budget.wall_minutes = v;
+            }
+            if let Some(v) = max_mem_gb {
+                budget.max_mem_gb = v;
+            }
+            if let Some(v) = max_actions {
+                budget.max_actions = v;
+            }
+            let name = file.to_string_lossy();
+            let mut session = match weylc::mcp::McpSession::new(&name, &source, budget) {
+                Ok(s) => s,
+                Err(diags) => {
+                    let compile = CompileSession::from_source(name.as_ref(), source.as_str());
+                    eprint!("{}", compile.render_diagnostics(&diags));
+                    return Ok(ExitCode::FAILURE);
+                }
+            };
+            if let Some(path) = log {
+                // Append-only: an existing log is never overwritten.
+                let out = std::fs::OpenOptions::new()
+                    .create_new(true)
+                    .append(true)
+                    .open(&path)
+                    .map_err(|e| anyhow::anyhow!("replay log {}: {e}", path.display()))?;
+                session.log_to(Box::new(out))?;
+            }
+            let stdin = std::io::stdin();
+            weylc::mcp::serve(&mut session, stdin.lock(), std::io::stdout().lock())?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Replay { log } => {
+            let file = std::io::BufReader::new(std::fs::File::open(&log)?);
+            let replayed = weylc::mcp::replay(file).map_err(|e| anyhow::anyhow!(e))?;
+            let mut ok = true;
+            for r in &replayed {
+                // One canonical result document per action: this output is what must be
+                // byte-identical between the original session and every replay.
+                println!("{}", r.result);
+                if !r.matches {
+                    ok = false;
+                    eprintln!(
+                        "error: action {} ({}) did not reproduce the logged result",
+                        r.seq, r.run_id
+                    );
+                }
+            }
+            Ok(if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+        }
+        Commands::ExportEd {
+            file,
+            size_l,
+            height_w,
+            at,
+            out,
+        } => {
+            let session = CompileSession::from_file(&file)?;
+            let checked = session.check();
+            if checked.has_errors() {
+                eprint!("{}", session.render_diagnostics(&checked.diagnostics));
+                return Ok(ExitCode::FAILURE);
+            }
+            let mut point = std::collections::BTreeMap::new();
+            for entry in &at {
+                let (name, value) = entry
+                    .split_once('=')
+                    .ok_or_else(|| anyhow::anyhow!("`{entry}` is not `name=value`"))?;
+                let (num, den) = value.split_once('/').unwrap_or((value, "1"));
+                let parsed = num
+                    .trim()
+                    .parse::<i64>()
+                    .ok()
+                    .zip(den.trim().parse::<i64>().ok())
+                    .and_then(|(n, d)| weyl_num::Rational::new_i64(n, d).ok())
+                    .ok_or_else(|| anyhow::anyhow!("`{value}` is not a rational number"))?;
+                point.insert(smol_str::SmolStr::new(name.trim()), parsed);
+            }
+            // The microscopic model as the type checker lowered it, never a rewritten copy.
+            let (sir, _) = weyl_hir::lower_to_sir(&checked.hir);
+            let model = weyl_oracle::export::export_model(
+                &sir,
+                &checked.hir.lattice,
+                size_l,
+                height_w,
+                &point,
+                None,
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+            std::fs::create_dir_all(&out)?;
+            let model_path = out.join("ed_model.json");
+            std::fs::write(&model_path, serde_json::to_string_pretty(&model)? + "\n")?;
+            let script_path = out.join("solve_ed.py");
+            std::fs::write(&script_path, weyl_oracle::export::SOLVER_SCRIPT)?;
+            println!(
+                "{} effective qubits ({} microscopic); wrote {} and {}",
+                model["n_eff"],
+                model["qubits"],
+                model_path.display(),
+                script_path.display()
+            );
+            println!("solve with: python3 {} {}", script_path.display(), model_path.display());
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Theorem {
+            name,
+            policy,
+            compare,
+            max_steps,
+            log_dir,
+        } => {
+            use weyl_lean::prove::{Outcome, PortfolioPolicy, ProofBudget, RecordedPolicy, TacticPolicy};
+            use weyl_lean::{ClaimStatus, TheoremStatus, library, translate};
+            let Some(name) = name else {
+                for theorem in library::all() {
+                    println!("{theorem}");
+                }
+                return Ok(ExitCode::SUCCESS);
+            };
+            let theorem = library::find(&name).ok_or_else(|| anyhow::anyhow!("no theorem named `{name}`"))?;
+            print!("{theorem}");
+            for claim in &theorem.claims {
+                let translation = translate::translate_claim(&theorem, claim).map_err(|e| anyhow::anyhow!(e))?;
+                println!("\nclaim `{}` in Lean:\n{}", claim.name, translation.statement.signature());
+                for (weyl, lean) in &translation.table {
+                    println!("    {weyl:<44} ↦ {lean}");
+                }
+            }
+            let project = weyl_lean::lean::LeanProject::discover();
+            let budget = ProofBudget {
+                max_steps,
+                ..ProofBudget::default()
+            };
+            let theorem_name = theorem.name.clone();
+            let mut policy_for = |claim: &str| -> Box<dyn TacticPolicy> {
+                match policy.as_str() {
+                    "portfolio" => Box::new(PortfolioPolicy::default()),
+                    _ => Box::new(RecordedPolicy::new(
+                        library::recorded_tactics(&theorem_name, claim).unwrap_or_default(),
+                    )),
+                }
+            };
+            let compare_refs: Vec<&str> = compare.iter().map(String::as_str).collect();
+            let compare_on = (!compare_refs.is_empty()).then_some(compare_refs.as_slice());
+            let status = weyl_lean::check_theorem(&project, &theorem, budget, compare_on, &mut policy_for)
+                .map_err(|e| anyhow::anyhow!(e))?;
+            println!();
+            match &status {
+                TheoremStatus::Refuted(counterexample) => println!("refuted: {counterexample}"),
+                TheoremStatus::TranslationMismatch(c) => println!(
+                    "translation mismatch on {} (claim `{}`): {}",
+                    c.group,
+                    c.claim,
+                    c.disagreement.as_deref().unwrap_or("")
+                ),
+                TheoremStatus::Checked(claims) => {
+                    println!("falsify: no counterexample; Lean agrees with the kernel on the instances");
+                    for (claim, status) in claims {
+                        match status {
+                            ClaimStatus::Proved(report) => {
+                                let Outcome::Proved { axioms, .. } = &report.outcome else { unreachable!() };
+                                println!("  {claim}: proved by Lean's kernel ({} tactics, axioms: {})", report.tactics.len(), axioms.join(", "));
+                            }
+                            ClaimStatus::Unproved(report) => match &report.outcome {
+                                Outcome::Open { goals } => println!("  {claim}: NOT proved; remaining goals:\n{goals}"),
+                                Outcome::Rejected { reason } => println!("  {claim}: NOT proved; rejected: {reason}"),
+                                Outcome::Proved { .. } => unreachable!(),
+                            },
+                            ClaimStatus::Assumed { cite } => println!("  {claim}: ASSUMED by citation \"{cite}\" (unproved hypothesis)"),
+                        }
+                        if let (Some(dir), ClaimStatus::Proved(report) | ClaimStatus::Unproved(report)) = (&log_dir, status) {
+                            std::fs::create_dir_all(dir)?;
+                            std::fs::write(dir.join(format!("{}.{claim}.jsonl", theorem.name)), report.log.to_jsonl())?;
+                        }
+                    }
+                }
+            }
+            Ok(if status.is_proved() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+        }
+        Commands::Diagram {
+            file,
+            lean,
+            emit_lean,
+            max_states,
+            slack,
+            insertions,
+        } => {
+            let text = std::fs::read_to_string(&file)?;
+            let options = weylc::diagrams::DiagramOptions {
+                limits: weyl_egraph::diagram::SearchLimits { max_states, slack, insertions },
+                lean,
+                emit: emit_lean,
+            };
+            let report = weylc::diagrams::run(&text, &options).map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
+            print!("{}", weylc::diagrams::render(&report));
+            Ok(if report.success() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+        }
+        Commands::SchedEval {
+            file,
+            order,
+            alt_order,
+            size_l,
+            seeds,
+            log,
+            max_plans,
+            wall_minutes,
+            json,
+        } => {
+            use weylc::sched_eval::{
+                HeuristicPolicy, Policy, RandomPolicy, RecordedPolicy, Target, evaluate, render,
+            };
+            let source = std::fs::read_to_string(&file)?;
+            let mut policies: Vec<Box<dyn Policy>> = vec![Box::new(HeuristicPolicy::default())];
+            for seed in seeds {
+                policies.push(Box::new(RandomPolicy::new(seed, max_plans)));
+            }
+            for path in &log {
+                let reader = std::io::BufReader::new(std::fs::File::open(path)?);
+                let name = format!("log:{}", path.display());
+                policies.push(Box::new(
+                    RecordedPolicy::from_log(name, reader).map_err(|e| anyhow::anyhow!(e))?,
+                ));
+            }
+            let mut budget = weyl_mcp::SessionBudget::default();
+            if let Some(m) = wall_minutes {
+                budget.wall_minutes = m;
+            }
+            budget.max_actions = budget.max_actions.max(max_plans);
+            let target = Target {
+                order,
+                alt_order,
+                size_l,
+            };
+            let eval = evaluate(&file.to_string_lossy(), &source, target, &mut policies, &budget)
+                .map_err(|e| anyhow::anyhow!(e))?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&eval)?);
+            } else {
+                print!("{}", render(&eval));
+            }
+            // A scheduler that never gets there is slow, not wrong; different published
+            // results are a broken invariant.
+            Ok(if eval.consistent() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+        }
+    }
+}

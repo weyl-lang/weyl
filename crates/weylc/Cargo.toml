@@ -1,0 +1,37 @@
+[package]
+name = "weylc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smol_str.workspace = true
+weyl-canonical = { path = "../weyl-canonical" }
+weyl-egraph = { path = "../weyl-egraph" }
+weyl-hir = { path = "../weyl-hir" }
+weyl-jit-clif = { path = "../weyl-jit-clif" }
+weyl-mcp = { path = "../weyl-mcp" }
+weyl-mlir = { path = "../weyl-mlir" }
+weyl-num = { path = "../weyl-num" }
+weyl-oracle = { path = "../weyl-oracle" }
+weyl-series = { path = "../weyl-series" }
+weyl-syntax = { path = "../weyl-syntax" }
+weyl-tir = { path = "../weyl-tir" }
+weyl-lean = { path = "../weyl-lean" }
+weyl-topo = { path = "../weyl-topo" }
+weyl-types = { path = "../weyl-types" }
+
+[dev-dependencies]
+criterion.workspace = true
+num-bigint.workspace = true
+weyl-cas = { path = "../weyl-cas" }
+insta.workspace = true
+
+[[bench]]
+name = "kernel"
+harness = false
