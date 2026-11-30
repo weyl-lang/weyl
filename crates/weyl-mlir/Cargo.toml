@@ -1,0 +1,14 @@
+[package]
+name = "weyl-mlir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+weyl-canonical = { path = "../weyl-canonical" }
+weyl-tir = { path = "../weyl-tir" }
+
+[dev-dependencies]
+weyl-num = { path = "../weyl-num" }
+weyl-types = { path = "../weyl-types" }
