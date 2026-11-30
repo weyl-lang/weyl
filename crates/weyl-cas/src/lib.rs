@@ -11,8 +11,8 @@ pub use ladder::{LadderOp, LadderWord};
 pub use sort::{SortStats, SortingSink, WireCoeff, normalize_with, wire_bytes};
 pub use stream::{
     CasError, FLAG_IMAGINARY, KirOp, MemBudget, Sector, SourceRef, SpillDir, Stream, StreamId,
-    TermHeader, TermRecord, TermSink, VecTermSink, encode_pauli_mono, normalize,
-    normalize_naive, source_ref_from_sir,
+    TermHeader, TermRecord, TermSink, VecTermSink, encode_pauli_mono, normalize, normalize_naive,
+    source_ref_from_sir,
 };
 
 #[cfg(test)]

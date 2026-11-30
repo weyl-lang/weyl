@@ -264,11 +264,25 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
                         Ok(ExitCode::FAILURE)
                     }
                 },
+                #[cfg(not(feature = "mlir"))]
+                EmitIr::Mlir | EmitIr::LlvmIr => {
+                    let _ = run;
+                    eprintln!(
+                        "error: this weylc was built without the `mlir` feature; rebuild with `--features mlir`"
+                    );
+                    Ok(ExitCode::FAILURE)
+                }
+                #[cfg(feature = "mlir")]
                 EmitIr::Mlir | EmitIr::LlvmIr => match run() {
                     Ok(report) => {
-                        let names: Vec<String> = (0..report.tir_kernels.len()).map(|i| format!("kernel_{i}")).collect();
-                        let kernels: Vec<(&str, &weyl_tir::TirKernel)> =
-                            names.iter().map(String::as_str).zip(&report.tir_kernels).collect();
+                        let names: Vec<String> = (0..report.tir_kernels.len())
+                            .map(|i| format!("kernel_{i}"))
+                            .collect();
+                        let kernels: Vec<(&str, &weyl_tir::TirKernel)> = names
+                            .iter()
+                            .map(String::as_str)
+                            .zip(&report.tir_kernels)
+                            .collect();
                         let module = match weyl_mlir::lower::lower_all(&kernels) {
                             Ok(module) => module,
                             Err(e) => {
@@ -280,7 +294,9 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
                             print!("{}", module.print());
                             return Ok(ExitCode::SUCCESS);
                         }
-                        match weyl_mlir::aot::Toolchain::discover().and_then(|tools| tools.llvm_ir(&module)) {
+                        match weyl_mlir::aot::Toolchain::discover()
+                            .and_then(|tools| tools.llvm_ir(&module))
+                        {
                             Ok(ir) => {
                                 print!("{ir}");
                                 Ok(ExitCode::SUCCESS)
@@ -350,7 +366,11 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
                     eprint!("{}", session.render_diagnostics(&report.diagnostics));
                 }
                 if checked.exact.pure {
-                    return Ok(if report.ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE });
+                    return Ok(if report.ok() {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    });
                 }
             }
             let mut plan = weylc::PlanOverrides::new();
@@ -381,7 +401,11 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
                             println!(
                                 "fermion cluster: {} mode(s), perturbation in ({})",
                                 f.modes.len(),
-                                f.perturbations.iter().map(|(v, _)| v.as_str()).collect::<Vec<_>>().join(", ")
+                                f.perturbations
+                                    .iter()
+                                    .map(|(v, _)| v.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
                             );
                         }
                         for eff in &report.effective {
@@ -482,7 +506,11 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
                     );
                 }
             }
-            Ok(if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+            Ok(if ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
         }
         Commands::ExportEd {
             file,
@@ -535,7 +563,11 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
                 model_path.display(),
                 script_path.display()
             );
-            println!("solve with: python3 {} {}", script_path.display(), model_path.display());
+            println!(
+                "solve with: python3 {} {}",
+                script_path.display(),
+                model_path.display()
+            );
             Ok(ExitCode::SUCCESS)
         }
         Commands::Theorem {
@@ -545,7 +577,9 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
             max_steps,
             log_dir,
         } => {
-            use weyl_lean::prove::{Outcome, PortfolioPolicy, ProofBudget, RecordedPolicy, TacticPolicy};
+            use weyl_lean::prove::{
+                Outcome, PortfolioPolicy, ProofBudget, RecordedPolicy, TacticPolicy,
+            };
             use weyl_lean::{ClaimStatus, TheoremStatus, library, translate};
             let Some(name) = name else {
                 for theorem in library::all() {
@@ -553,11 +587,17 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
                 }
                 return Ok(ExitCode::SUCCESS);
             };
-            let theorem = library::find(&name).ok_or_else(|| anyhow::anyhow!("no theorem named `{name}`"))?;
+            let theorem =
+                library::find(&name).ok_or_else(|| anyhow::anyhow!("no theorem named `{name}`"))?;
             print!("{theorem}");
             for claim in &theorem.claims {
-                let translation = translate::translate_claim(&theorem, claim).map_err(|e| anyhow::anyhow!(e))?;
-                println!("\nclaim `{}` in Lean:\n{}", claim.name, translation.statement.signature());
+                let translation =
+                    translate::translate_claim(&theorem, claim).map_err(|e| anyhow::anyhow!(e))?;
+                println!(
+                    "\nclaim `{}` in Lean:\n{}",
+                    claim.name,
+                    translation.statement.signature()
+                );
                 for (weyl, lean) in &translation.table {
                     println!("    {weyl:<44} ↦ {lean}");
                 }
@@ -578,8 +618,9 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
             };
             let compare_refs: Vec<&str> = compare.iter().map(String::as_str).collect();
             let compare_on = (!compare_refs.is_empty()).then_some(compare_refs.as_slice());
-            let status = weyl_lean::check_theorem(&project, &theorem, budget, compare_on, &mut policy_for)
-                .map_err(|e| anyhow::anyhow!(e))?;
+            let status =
+                weyl_lean::check_theorem(&project, &theorem, budget, compare_on, &mut policy_for)
+                    .map_err(|e| anyhow::anyhow!(e))?;
             println!();
             match &status {
                 TheoremStatus::Refuted(counterexample) => println!("refuted: {counterexample}"),
@@ -590,28 +631,53 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
                     c.disagreement.as_deref().unwrap_or("")
                 ),
                 TheoremStatus::Checked(claims) => {
-                    println!("falsify: no counterexample; Lean agrees with the kernel on the instances");
+                    println!(
+                        "falsify: no counterexample; Lean agrees with the kernel on the instances"
+                    );
                     for (claim, status) in claims {
                         match status {
                             ClaimStatus::Proved(report) => {
-                                let Outcome::Proved { axioms, .. } = &report.outcome else { unreachable!() };
-                                println!("  {claim}: proved by Lean's kernel ({} tactics, axioms: {})", report.tactics.len(), axioms.join(", "));
+                                let Outcome::Proved { axioms, .. } = &report.outcome else {
+                                    unreachable!()
+                                };
+                                println!(
+                                    "  {claim}: proved by Lean's kernel ({} tactics, axioms: {})",
+                                    report.tactics.len(),
+                                    axioms.join(", ")
+                                );
                             }
                             ClaimStatus::Unproved(report) => match &report.outcome {
-                                Outcome::Open { goals } => println!("  {claim}: NOT proved; remaining goals:\n{goals}"),
-                                Outcome::Rejected { reason } => println!("  {claim}: NOT proved; rejected: {reason}"),
+                                Outcome::Open { goals } => {
+                                    println!("  {claim}: NOT proved; remaining goals:\n{goals}")
+                                }
+                                Outcome::Rejected { reason } => {
+                                    println!("  {claim}: NOT proved; rejected: {reason}")
+                                }
                                 Outcome::Proved { .. } => unreachable!(),
                             },
-                            ClaimStatus::Assumed { cite } => println!("  {claim}: ASSUMED by citation \"{cite}\" (unproved hypothesis)"),
+                            ClaimStatus::Assumed { cite } => println!(
+                                "  {claim}: ASSUMED by citation \"{cite}\" (unproved hypothesis)"
+                            ),
                         }
-                        if let (Some(dir), ClaimStatus::Proved(report) | ClaimStatus::Unproved(report)) = (&log_dir, status) {
+                        if let (
+                            Some(dir),
+                            ClaimStatus::Proved(report) | ClaimStatus::Unproved(report),
+                        ) = (&log_dir, status)
+                        {
                             std::fs::create_dir_all(dir)?;
-                            std::fs::write(dir.join(format!("{}.{claim}.jsonl", theorem.name)), report.log.to_jsonl())?;
+                            std::fs::write(
+                                dir.join(format!("{}.{claim}.jsonl", theorem.name)),
+                                report.log.to_jsonl(),
+                            )?;
                         }
                     }
                 }
             }
-            Ok(if status.is_proved() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+            Ok(if status.is_proved() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
         }
         Commands::Diagram {
             file,
@@ -623,13 +689,22 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
         } => {
             let text = std::fs::read_to_string(&file)?;
             let options = weylc::diagrams::DiagramOptions {
-                limits: weyl_egraph::diagram::SearchLimits { max_states, slack, insertions },
+                limits: weyl_egraph::diagram::SearchLimits {
+                    max_states,
+                    slack,
+                    insertions,
+                },
                 lean,
                 emit: emit_lean,
             };
-            let report = weylc::diagrams::run(&text, &options).map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
+            let report = weylc::diagrams::run(&text, &options)
+                .map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
             print!("{}", weylc::diagrams::render(&report));
-            Ok(if report.success() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+            Ok(if report.success() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
         }
         Commands::SchedEval {
             file,
@@ -667,8 +742,14 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
                 alt_order,
                 size_l,
             };
-            let eval = evaluate(&file.to_string_lossy(), &source, target, &mut policies, &budget)
-                .map_err(|e| anyhow::anyhow!(e))?;
+            let eval = evaluate(
+                &file.to_string_lossy(),
+                &source,
+                target,
+                &mut policies,
+                &budget,
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&eval)?);
             } else {
@@ -676,7 +757,11 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
             }
             // A scheduler that never gets there is slow, not wrong; different published
             // results are a broken invariant.
-            Ok(if eval.consistent() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+            Ok(if eval.consistent() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
         }
     }
 }

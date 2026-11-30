@@ -14,7 +14,7 @@ use weyl_hir::{
     DeriveGraph, Extent, GivenIdentity, HirModule, Item, NodeState, ParamPoly, PassNode, SirModel,
 };
 use weyl_mcp::{
-    IrStats, OracleTelemetry, SessionBudget, TELEMETRY_SCHEMA_VERSION, TelemetryRecord, TimingStats,
+    IrStats, OracleTelemetry, SessionBudget, TELEMETRY_SCHEMA, TelemetryRecord, TimingStats,
 };
 use weyl_num::Rational;
 use weyl_oracle::{Budget, Claim, EdOracle, FreeFermionOracle, Oracle, Verdict};
@@ -47,7 +47,10 @@ pub enum SeriesKind {
     /// The hopping amplitude `t_δ` of a one-particle dispersion.
     Hopping { dispersion: String, delta: i32 },
     /// A one-particle dispersion at momentum `0` or `π`.
-    DispersionPoint { dispersion: String, momentum: String },
+    DispersionPoint {
+        dispersion: String,
+        momentum: String,
+    },
 }
 
 /// A series produced by the pipeline, under the name the program gave it.
@@ -333,8 +336,7 @@ fn default_integer_values() -> Vec<i64> {
 fn total_order(trunc: &Trunc) -> Option<(Vec<SmolStr>, u32)> {
     let vars = trunc.vars.vars.clone();
     let first = trunc.generators.first()?.total_degree();
-    if vars.len() < 2 || first == 0 || trunc.generators.iter().any(|g| g.total_degree() != first)
-    {
+    if vars.len() < 2 || first == 0 || trunc.generators.iter().any(|g| g.total_degree() != first) {
         return None;
     }
     let names: Vec<&str> = vars.iter().map(SmolStr::as_str).collect();
@@ -781,7 +783,10 @@ impl Pass for ClusterEvalPass {
                 return pcut_failure(
                     node,
                     DiagCode::E0412,
-                    format!("`{v}` in the truncation of `{}` is not a small parameter", exp.name),
+                    format!(
+                        "`{v}` in the truncation of `{}` is not a small parameter",
+                        exp.name
+                    ),
                 );
             }
             let alt_order = p.alt_order.unwrap_or(alt_trunc_order).min(alt_trunc_order);
@@ -798,7 +803,11 @@ impl Pass for ClusterEvalPass {
                     .join(", ");
                 let roles = ParamRoles {
                     vars: vars.clone(),
-                    zeroed: small.iter().filter(|n| !vars.contains(n)).cloned().collect(),
+                    zeroed: small
+                        .iter()
+                        .filter(|n| !vars.contains(n))
+                        .cloned()
+                        .collect(),
                     integers: integers.clone(),
                     fixed: Some(at.clone()),
                 };
@@ -839,9 +848,8 @@ impl Pass for ClusterEvalPass {
                 };
                 let var_names: Vec<String> = vars.iter().map(SmolStr::to_string).collect();
                 let name_refs: Vec<&str> = var_names.iter().map(String::as_str).collect();
-                let err_through = |reached: u32| {
-                    Err::perturbative(Trunc::total_trunc(&name_refs, reached + 1))
-                };
+                let err_through =
+                    |reached: u32| Err::perturbative(Trunc::total_trunc(&name_refs, reached + 1));
                 let suffix = if label.is_empty() {
                     String::new()
                 } else {
@@ -1123,7 +1131,7 @@ impl Pass for FreeFermionOraclePass {
             Verdict::Pass => {
                 node.state = NodeState::Done;
                 let rec = TelemetryRecord {
-                    schema: TELEMETRY_SCHEMA_VERSION.to_string(),
+                    schema: TELEMETRY_SCHEMA.to_string(),
                     run_id: cx.run_id.clone(),
                     node: Self::NAME.to_string(),
                     status: "pass".to_string(),
@@ -1278,7 +1286,9 @@ fn sectors_json(sectors: &[weyl_oracle::protocol::SectorReport]) -> serde_json::
             .iter()
             .filter(|s| matches!(s.reference, Reference::Particle { .. }) == particle)
             .collect();
-        let Some(first) = members.first() else { continue };
+        let Some(first) = members.first() else {
+            continue;
+        };
         let mut doc = serde_json::Map::new();
         let momenta: Vec<&str> = members.iter().map(|s| momentum(s.momentum)).collect();
         doc.insert(
@@ -1315,7 +1325,11 @@ fn sector_mismatch(
 ) -> Option<String> {
     use weyl_oracle::ed::Reference;
     for st in stated {
-        let kind = if st.one_particle { "one-particle" } else { "vacuum" };
+        let kind = if st.one_particle {
+            "one-particle"
+        } else {
+            "vacuum"
+        };
         for sector in sectors
             .iter()
             .filter(|s| matches!(s.reference, Reference::Particle { .. }) == st.one_particle)
@@ -1384,7 +1398,11 @@ fn default_rays(n: usize) -> Vec<Vec<Rational>> {
             _ => q(-1, 1),
         })
         .collect();
-    if n <= 1 { vec![diagonal] } else { vec![diagonal, skew] }
+    if n <= 1 {
+        vec![diagonal]
+    } else {
+        vec![diagonal, skew]
+    }
 }
 
 pub struct EdOraclePass;
@@ -1404,9 +1422,9 @@ impl Pass for EdOraclePass {
             Some(Extent::Symbol(s)) => Some(s.to_string()),
             _ => None,
         };
-        let size_l = p.size_l.or_else(|| {
-            symbol(&lattice.circumference).and_then(|s| number_after(&p.raw, &s))
-        });
+        let size_l = p
+            .size_l
+            .or_else(|| symbol(&lattice.circumference).and_then(|s| number_after(&p.raw, &s)));
         let height_w = p
             .height_w
             .or_else(|| symbol(&lattice.height).and_then(|s| number_after(&p.raw, &s)));
@@ -1526,7 +1544,9 @@ impl Pass for EdOraclePass {
                     let mut err = None;
                     let mut dispersion = String::new();
                     for (s, delta) in &hops {
-                        let TirKernel::MultiSeriesTable { terms: t, err: e, .. } = &s.kernel
+                        let TirKernel::MultiSeriesTable {
+                            terms: t, err: e, ..
+                        } = &s.kernel
                         else {
                             continue;
                         };
@@ -1720,7 +1740,7 @@ impl Pass for EdOraclePass {
             None => (None, None, None),
         };
         let rec = TelemetryRecord {
-            schema: TELEMETRY_SCHEMA_VERSION.to_string(),
+            schema: TELEMETRY_SCHEMA.to_string(),
             run_id: cx.run_id.clone(),
             node: Self::NAME.to_string(),
             status: status.to_string(),
@@ -1769,14 +1789,21 @@ impl Pass for EdOraclePass {
                         c["observable"].as_str().unwrap_or("?"),
                         c["ray"]
                             .as_array()
-                            .map(|r| r.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", "))
+                            .map(|r| r
+                                .iter()
+                                .filter_map(|x| x.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", "))
                             .unwrap_or_default(),
                         c["status"].as_str().unwrap_or("?"),
-                        c["fitted_slope"].as_f64().map_or("none".to_string(), |s| format!("{s:.2}")),
+                        c["fitted_slope"]
+                            .as_f64()
+                            .map_or("none".to_string(), |s| format!("{s:.2}")),
                         c["expected_slope"],
                     ));
                     if c["status"] == "fail" {
-                        diag.hints.push(format!("  (t, |residual|, error): {}", c["residuals"]));
+                        diag.hints
+                            .push(format!("  (t, |residual|, error): {}", c["residuals"]));
                     }
                 }
                 PassOutcome::Failed(diag.to_compiler_diagnostic())
@@ -1851,8 +1878,16 @@ impl Pass for DlogPadePass {
         };
         let names: Vec<&str> = node.label.split(',').collect();
         let values = [
-            (est.x_c, est.x_c_spread, est.agreed_rational.as_ref().map(|e| e.0.to_string())),
-            (est.z_nu, est.z_nu_spread, est.agreed_rational.as_ref().map(|e| e.1.to_string())),
+            (
+                est.x_c,
+                est.x_c_spread,
+                est.agreed_rational.as_ref().map(|e| e.0.to_string()),
+            ),
+            (
+                est.z_nu,
+                est.z_nu_spread,
+                est.agreed_rational.as_ref().map(|e| e.1.to_string()),
+            ),
         ];
         for (name, (value, spread, agreed_rational)) in names.iter().zip(values) {
             cx.estimates.push(Estimate {
@@ -1868,11 +1903,17 @@ impl Pass for DlogPadePass {
             });
         }
         if let Some(obj) = node.params.as_object_mut() {
-            obj.insert("known_order".to_string(), serde_json::json!(est.known_order));
+            obj.insert(
+                "known_order".to_string(),
+                serde_json::json!(est.known_order),
+            );
             obj.insert("x_c".to_string(), serde_json::json!(est.x_c));
             obj.insert("z_nu".to_string(), serde_json::json!(est.z_nu));
             obj.insert("x_c_spread".to_string(), serde_json::json!(est.x_c_spread));
-            obj.insert("z_nu_spread".to_string(), serde_json::json!(est.z_nu_spread));
+            obj.insert(
+                "z_nu_spread".to_string(),
+                serde_json::json!(est.z_nu_spread),
+            );
             obj.insert(
                 "family".to_string(),
                 serde_json::json!(
@@ -1887,7 +1928,10 @@ impl Pass for DlogPadePass {
                         .collect::<Vec<_>>()
                 ),
             );
-            obj.insert("rejected".to_string(), serde_json::json!(est.rejected.len()));
+            obj.insert(
+                "rejected".to_string(),
+                serde_json::json!(est.rejected.len()),
+            );
         }
         node.out_err = out_err.clone();
         node.state = NodeState::Done;
@@ -1982,9 +2026,7 @@ pub fn parse_threshold(text: &str) -> Option<f64> {
         }
     }
     let value = match plain.split_once('*') {
-        Some((mantissa, power)) => {
-            mantissa.trim().parse::<f64>().ok()? * power_of_ten(power)?
-        }
+        Some((mantissa, power)) => mantissa.trim().parse::<f64>().ok()? * power_of_ten(power)?,
         None => match power_of_ten(&plain) {
             Some(v) if plain.starts_with("10") && plain.len() > 2 && !plain.contains('.') => v,
             _ => plain.parse::<f64>().ok()?,
@@ -2012,16 +2054,19 @@ enum UncertaintyEvidence {
 /// Agreement of the approximant family, exact rational agreement included, never counts
 /// as a certified bound.
 fn runtime_uncertainty(cx: &PassCx, target: &str) -> Option<UncertaintyEvidence> {
-    cx.estimates.iter().find(|e| e.name == target).map(|e| match &e.certified_bound {
-        Some(b) => UncertaintyEvidence::Certified {
-            bound: b.bound.abs(),
-            source: b.source.clone(),
-        },
-        None => UncertaintyEvidence::SpreadOnly {
-            spread: e.spread.abs(),
-            family_size: e.family_size,
-        },
-    })
+    cx.estimates
+        .iter()
+        .find(|e| e.name == target)
+        .map(|e| match &e.certified_bound {
+            Some(b) => UncertaintyEvidence::Certified {
+                bound: b.bound.abs(),
+                source: b.source.clone(),
+            },
+            None => UncertaintyEvidence::SpreadOnly {
+                spread: e.spread.abs(),
+                family_size: e.family_size,
+            },
+        })
 }
 
 /// Whether `evidence` satisfies `require uncertainty of target < threshold`: `Ok` with
@@ -2043,7 +2088,10 @@ fn judge_uncertainty(
                 "{requirement} is violated: the certified error bound is {bound:.3e} ({source})"
             ),
         )),
-        UncertaintyEvidence::SpreadOnly { spread, family_size } => Err((
+        UncertaintyEvidence::SpreadOnly {
+            spread,
+            family_size,
+        } => Err((
             format!("spread {spread:.3e}"),
             format!(
                 "{requirement} is not satisfied: there is no certified error bound for `{target}`. \
@@ -2061,7 +2109,10 @@ mod uncertainty_tests {
 
     #[test]
     fn zero_spread_never_satisfies_a_threshold() {
-        let spread = UncertaintyEvidence::SpreadOnly { spread: 0.0, family_size: 1 };
+        let spread = UncertaintyEvidence::SpreadOnly {
+            spread: 0.0,
+            family_size: 1,
+        };
         let (record, why) = judge_uncertainty(&spread, "x_c", "10⁻³", 1e-3).unwrap_err();
         assert_eq!(record, "spread 0.000e0");
         assert!(why.contains("not an error bound"), "{why}");
@@ -2070,9 +2121,18 @@ mod uncertainty_tests {
 
     #[test]
     fn only_a_certified_bound_below_the_threshold_satisfies_it() {
-        let ok = UncertaintyEvidence::Certified { bound: 1e-4, source: "test".into() };
-        assert_eq!(judge_uncertainty(&ok, "x_c", "10⁻³", 1e-3), Ok((1e-4, "test".to_string())));
-        let big = UncertaintyEvidence::Certified { bound: 1e-2, source: "test".into() };
+        let ok = UncertaintyEvidence::Certified {
+            bound: 1e-4,
+            source: "test".into(),
+        };
+        assert_eq!(
+            judge_uncertainty(&ok, "x_c", "10⁻³", 1e-3),
+            Ok((1e-4, "test".to_string()))
+        );
+        let big = UncertaintyEvidence::Certified {
+            bound: 1e-2,
+            source: "test".into(),
+        };
         let (_, why) = judge_uncertainty(&big, "x_c", "10⁻³", 1e-3).unwrap_err();
         assert!(why.contains("is violated"), "{why}");
     }
@@ -2153,8 +2213,7 @@ impl HeuristicScheduler {
     /// parameter must be one its schema declares, and the values must have the schema's
     /// types. This is the whole parameter space an action can reach.
     pub fn validate_step(&self, pass: &str, params: &serde_json::Value) -> Result<(), String> {
-        let Some(descriptor) = self.available_passes().into_iter().find(|d| d.name == pass)
-        else {
+        let Some(descriptor) = self.available_passes().into_iter().find(|d| d.name == pass) else {
             return Err(format!("no pass named `{pass}`"));
         };
         let Some(given) = params.as_object() else {
@@ -2173,11 +2232,15 @@ impl HeuristicScheduler {
             ClusterEvalPass::NAME => {
                 serde_json::from_value::<ClusterEvalParams>(params.clone()).map(drop)
             }
-            DlogPadePass::NAME => serde_json::from_value::<DlogPadeParams>(params.clone()).map(drop),
+            DlogPadePass::NAME => {
+                serde_json::from_value::<DlogPadeParams>(params.clone()).map(drop)
+            }
             FreeFermionOraclePass::NAME => {
                 serde_json::from_value::<OracleParams>(params.clone()).map(drop)
             }
-            EdOraclePass::NAME => serde_json::from_value::<EdOracleParams>(params.clone()).map(drop),
+            EdOraclePass::NAME => {
+                serde_json::from_value::<EdOracleParams>(params.clone()).map(drop)
+            }
             crate::sw_pass::SwExpandPass::NAME => {
                 serde_json::from_value::<crate::sw_pass::SwExpandParams>(params.clone()).map(drop)
             }
@@ -2194,7 +2257,12 @@ impl HeuristicScheduler {
     }
 
     /// Run the executor of one node.
-    fn run_node(&self, graph: &mut DeriveGraph, id: weyl_hir::NodeId, cx: &mut PassCx) -> PassOutcome {
+    fn run_node(
+        &self,
+        graph: &mut DeriveGraph,
+        id: weyl_hir::NodeId,
+        cx: &mut PassCx,
+    ) -> PassOutcome {
         let node = &mut graph.nodes[id];
         node.state = NodeState::Running;
         match node.pass.as_str() {
@@ -2396,8 +2464,12 @@ impl HeuristicScheduler {
                     cx.telemetry.push(rec);
                     if let Some(f) = fallback {
                         graph.nodes[f].state = NodeState::Done;
-                        let mut rec =
-                            TelemetryRecord::done(&cx.run_id, GATE_FALLBACK, &graph.nodes[f].out_err, 0);
+                        let mut rec = TelemetryRecord::done(
+                            &cx.run_id,
+                            GATE_FALLBACK,
+                            &graph.nodes[f].out_err,
+                            0,
+                        );
                         rec.status = if rounds == 0 { "not_needed" } else { "done" }.to_string();
                         cx.telemetry.push(rec);
                     }
@@ -2494,7 +2566,10 @@ impl HeuristicScheduler {
         cx.verdicts.clear();
         for &id in &before_gate {
             let pass = graph.nodes[id].pass.clone();
-            if matches!(pass.as_str(), GATE_UNCERTAINTY | GATE_FALLBACK | "gate.truncation") {
+            if matches!(
+                pass.as_str(),
+                GATE_UNCERTAINTY | GATE_FALLBACK | "gate.truncation"
+            ) {
                 continue;
             }
             let outcome = self.run_node(graph, id, cx);
@@ -2503,8 +2578,10 @@ impl HeuristicScheduler {
         let mut rec =
             TelemetryRecord::done(&cx.run_id, GATE_FALLBACK, &graph.nodes[fallback].out_err, 0);
         rec.status = "ran".to_string();
-        rec.hints
-            .push(format!("`{}`: expansions extended to order {raised:?}", fp.action));
+        rec.hints.push(format!(
+            "`{}`: expansions extended to order {raised:?}",
+            fp.action
+        ));
         cx.telemetry.push(rec);
         graph.nodes[fallback].state = NodeState::Pending;
         Ok(())

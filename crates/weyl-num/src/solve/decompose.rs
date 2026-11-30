@@ -43,12 +43,12 @@
 
 use std::collections::BTreeSet;
 
+use super::SolveError;
 use super::factor::{factor_multivariate, factor_univariate};
 use super::groebner::{GroebnerLimits, dimension, groebner_basis, verify_groebner};
 use super::modular::groebner_modular;
 use super::poly::{Monomial, Poly};
 use super::roots::UniPoly;
-use super::SolveError;
 use crate::cyclotomic::Cyclotomic;
 
 /// Whether a piece is known to be irreducible.
@@ -158,7 +158,10 @@ fn compose(f: &UniPoly, t: &Poly) -> Poly {
 /// The monomials in the unknowns `within` that no leading monomial divides, when there
 /// are finitely many.
 fn standard_within(basis: &[Poly], vars: usize, within: &[usize]) -> Vec<Monomial> {
-    let leads: Vec<&Monomial> = basis.iter().map(|g| g.leading().expect("nonzero").0).collect();
+    let leads: Vec<&Monomial> = basis
+        .iter()
+        .map(|g| g.leading().expect("nonzero").0)
+        .collect();
     let mut out = Vec::new();
     let mut seen: BTreeSet<Monomial> = BTreeSet::new();
     let mut frontier = vec![Monomial::one(vars)];
@@ -188,7 +191,10 @@ pub fn minimal_polynomial(basis: &[Poly], element: &Poly) -> UniPoly {
         let mut combo = vec![Cyclotomic::zero(n); k + 1];
         combo[k] = Cyclotomic::one(n);
         for (row, row_combo) in &rows {
-            let lead = row.iter().position(|c| !c.is_zero()).expect("rows are nonzero");
+            let lead = row
+                .iter()
+                .position(|c| !c.is_zero())
+                .expect("rows are nonzero");
             if vector[lead].is_zero() {
                 continue;
             }
@@ -225,7 +231,13 @@ fn candidate_forms(vars: usize, on: &[usize]) -> Vec<Vec<i64>> {
             v[*i] = match round {
                 0 => k as i64 + 1,
                 1 => (k as i64 + 1) * (k as i64 + 1),
-                2 => if k % 2 == 0 { k as i64 + 1 } else { -(k as i64) - 2 },
+                2 => {
+                    if k % 2 == 0 {
+                        k as i64 + 1
+                    } else {
+                        -(k as i64) - 2
+                    }
+                }
                 _ => {
                     seed ^= seed << 13;
                     seed ^= seed >> 7;
@@ -244,11 +256,25 @@ fn candidate_forms(vars: usize, on: &[usize]) -> Vec<Vec<i64>> {
 /// The degree of the projective closure: the leading coefficient, times `dim!`, of the
 /// number of standard monomials of degree at most `s`.
 fn hilbert_degree(basis: &[Poly], vars: usize, dim: usize) -> Option<usize> {
-    let leads: Vec<&Monomial> = basis.iter().map(|g| g.leading().expect("nonzero").0).collect();
+    let leads: Vec<&Monomial> = basis
+        .iter()
+        .map(|g| g.leading().expect("nonzero").0)
+        .collect();
     // The count is a polynomial in s from the degree of the lcm of the leading monomials on.
-    let start: usize = (0..vars).map(|i| leads.iter().map(|l| l.0[i] as usize).max().unwrap_or(0)).sum();
-    fn count(leads: &[&Monomial], current: &mut Vec<u16>, var: usize, left: usize, budget: &mut usize) -> Option<usize> {
-        if leads.iter().any(|l| l.0.iter().zip(current.iter()).all(|(a, b)| a <= b)) {
+    let start: usize = (0..vars)
+        .map(|i| leads.iter().map(|l| l.0[i] as usize).max().unwrap_or(0))
+        .sum();
+    fn count(
+        leads: &[&Monomial],
+        current: &mut Vec<u16>,
+        var: usize,
+        left: usize,
+        budget: &mut usize,
+    ) -> Option<usize> {
+        if leads
+            .iter()
+            .any(|l| l.0.iter().zip(current.iter()).all(|(a, b)| a <= b))
+        {
             return Some(0);
         }
         if var == current.len() {
@@ -260,7 +286,12 @@ fn hilbert_degree(basis: &[Poly], vars: usize, dim: usize) -> Option<usize> {
             current[var] = e as u16;
             let below = count(leads, current, var + 1, left - e, budget)?;
             // Once a power of this unknown is divisible with nothing after it, so are the larger ones.
-            if below == 0 && current[var + 1..].iter().all(|x| *x == 0) && leads.iter().any(|l| l.0.iter().zip(current.iter()).all(|(a, b)| a <= b)) {
+            if below == 0
+                && current[var + 1..].iter().all(|x| *x == 0)
+                && leads
+                    .iter()
+                    .any(|l| l.0.iter().zip(current.iter()).all(|(a, b)| a <= b))
+            {
                 break;
             }
             total += below;
@@ -317,7 +348,10 @@ fn graph(basis: &[Poly], n: u32, vars: usize) -> Option<Parametrization> {
     }
     Some(Parametrization {
         parameters: free.iter().map(|u| Poly::var(n, vars, *u)).collect(),
-        unknowns: images.iter().map(|image| image.substitute(&to_parameters, free.len())).collect(),
+        unknowns: images
+            .iter()
+            .map(|image| image.substitute(&to_parameters, free.len()))
+            .collect(),
     })
 }
 
@@ -331,7 +365,10 @@ struct Change {
 impl Change {
     /// A permutation of the unknowns that puts `last` (increasing) at the end.
     fn permutation(vars: usize, last: &[usize]) -> Self {
-        let order: Vec<usize> = (0..vars).filter(|i| !last.contains(i)).chain(last.iter().copied()).collect();
+        let order: Vec<usize> = (0..vars)
+            .filter(|i| !last.contains(i))
+            .chain(last.iter().copied())
+            .collect();
         let mut forward = vec![vec![0i64; vars]; vars];
         let mut inverse = vec![vec![0i64; vars]; vars];
         for (new, old) in order.iter().enumerate() {
@@ -361,11 +398,17 @@ impl Change {
         for col in 0..vars {
             for i in (0..vars).rev() {
                 let unit = i64::from(i == col);
-                let rest: i64 = (i + 1..vars).map(|k| upper[i][k] * upper_inverse[k][col]).sum();
+                let rest: i64 = (i + 1..vars)
+                    .map(|k| upper[i][k] * upper_inverse[k][col])
+                    .sum();
                 upper_inverse[i][col] = unit - rest;
             }
         }
-        let transpose = |m: &[Vec<i64>]| -> Vec<Vec<i64>> { (0..vars).map(|i| (0..vars).map(|j| m[j][i]).collect()).collect() };
+        let transpose = |m: &[Vec<i64>]| -> Vec<Vec<i64>> {
+            (0..vars)
+                .map(|i| (0..vars).map(|j| m[j][i]).collect())
+                .collect()
+        };
         Self {
             forward: transpose(&upper),
             inverse: transpose(&upper_inverse),
@@ -376,7 +419,11 @@ impl Change {
     /// permutations that put `dim` of the unknowns last, then shears.
     fn candidates(vars: usize, dim: usize) -> Vec<Self> {
         let mut out = Vec::new();
-        for subset in super::factor::combinations(vars, dim).into_iter().rev().take(PERMUTATION_ATTEMPTS) {
+        for subset in super::factor::combinations(vars, dim)
+            .into_iter()
+            .rev()
+            .take(PERMUTATION_ATTEMPTS)
+        {
             out.push(Self::permutation(vars, &subset));
         }
         out.extend((0..SHEAR_ATTEMPTS).map(|k| Self::shear(vars, k)));
@@ -424,7 +471,8 @@ impl Engine {
             return Ok(basis);
         }
         self.exact += 1;
-        let basis = groebner_basis(generators, self.limits).ok_or(SolveError::Limit(self.limits.max_reductions))?;
+        let basis = groebner_basis(generators, self.limits)
+            .ok_or(SolveError::Limit(self.limits.max_reductions))?;
         verify_groebner(&basis, generators).map_err(SolveError::Internal)?;
         Ok(basis)
     }
@@ -446,14 +494,22 @@ impl Engine {
         });
     }
 
-    fn step(&mut self, generators: Vec<Poly>, stack: &mut Vec<Vec<Poly>>) -> Result<(), SolveError> {
+    fn step(
+        &mut self,
+        generators: Vec<Poly>,
+        stack: &mut Vec<Vec<Poly>>,
+    ) -> Result<(), SolveError> {
         let basis = self.basis(&generators)?;
         if is_unit(&basis) {
             return Ok(());
         }
         let dim = dimension(&basis, self.vars).expect("not the unit ideal");
         // A subvariety of a piece already found adds nothing.
-        if self.pieces.iter().any(|p| p.basis.iter().all(|g| g.normal_form(&basis).is_zero())) {
+        if self
+            .pieces
+            .iter()
+            .any(|p| p.basis.iter().all(|g| g.normal_form(&basis).is_zero()))
+        {
             return Ok(());
         }
         self.nodes += 1;
@@ -476,10 +532,18 @@ impl Engine {
                 return Ok(());
             }
         }
-        if dim == 0 { self.zero_dimensional(basis, stack) } else { self.positive_dimensional(basis, dim, stack) }
+        if dim == 0 {
+            self.zero_dimensional(basis, stack)
+        } else {
+            self.positive_dimensional(basis, dim, stack)
+        }
     }
 
-    fn zero_dimensional(&mut self, basis: Vec<Poly>, stack: &mut Vec<Vec<Poly>>) -> Result<(), SolveError> {
+    fn zero_dimensional(
+        &mut self,
+        basis: Vec<Poly>,
+        stack: &mut Vec<Vec<Poly>>,
+    ) -> Result<(), SolveError> {
         let (n, vars) = (self.n, self.vars);
         let all: Vec<usize> = (0..vars).collect();
         let size = standard_within(&basis, vars, &all).len();
@@ -501,7 +565,11 @@ impl Engine {
                 continue;
             }
             let Some(factors) = factor_univariate(&minimal) else {
-                self.undecided(basis, 0, "the factorization of a minimal polynomial was not decided".to_string());
+                self.undecided(
+                    basis,
+                    0,
+                    "the factorization of a minimal polynomial was not decided".to_string(),
+                );
                 return Ok(());
             };
             if factors.len() == 1 {
@@ -525,28 +593,48 @@ impl Engine {
             }
             return Ok(());
         }
-        self.undecided(basis, 0, "no separating linear form among those tried".to_string());
+        self.undecided(
+            basis,
+            0,
+            "no separating linear form among those tried".to_string(),
+        );
         Ok(())
     }
 
     /// The unknowns no leading monomial involves and the others, if the quotient is free
     /// of finite rank over the former.
     fn free_position(basis: &[Poly], vars: usize, dim: usize) -> Option<(Vec<usize>, Vec<usize>)> {
-        let leads: Vec<&Monomial> = basis.iter().map(|g| g.leading().expect("nonzero").0).collect();
-        let (free, bound): (Vec<usize>, Vec<usize>) = (0..vars).partition(|i| leads.iter().all(|l| l.0[*i] == 0));
-        let pure = |i: usize| leads.iter().any(|l| l.0[i] > 0 && l.0.iter().enumerate().all(|(k, e)| k == i || *e == 0));
+        let leads: Vec<&Monomial> = basis
+            .iter()
+            .map(|g| g.leading().expect("nonzero").0)
+            .collect();
+        let (free, bound): (Vec<usize>, Vec<usize>) =
+            (0..vars).partition(|i| leads.iter().all(|l| l.0[*i] == 0));
+        let pure = |i: usize| {
+            leads
+                .iter()
+                .any(|l| l.0[i] > 0 && l.0.iter().enumerate().all(|(k, e)| k == i || *e == 0))
+        };
         (free.len() == dim && bound.iter().all(|i| pure(*i))).then_some((free, bound))
     }
 
-    fn positive_dimensional(&mut self, basis: Vec<Poly>, dim: usize, stack: &mut Vec<Vec<Poly>>) -> Result<(), SolveError> {
+    fn positive_dimensional(
+        &mut self,
+        basis: Vec<Poly>,
+        dim: usize,
+        stack: &mut Vec<Vec<Poly>>,
+    ) -> Result<(), SolveError> {
         let (n, vars) = (self.n, self.vars);
-        if let Some(parametrization) = graph(&basis, n, vars).filter(|g| g.parameters.len() == dim) {
+        if let Some(parametrization) = graph(&basis, n, vars).filter(|g| g.parameters.len() == dim)
+        {
             let degree = hilbert_degree(&basis, vars, dim);
             self.pieces.push(Piece {
                 basis,
                 dimension: dim,
                 degree,
-                status: Status::Prime("the piece is the graph of a polynomial map on its free unknowns".to_string()),
+                status: Status::Prime(
+                    "the piece is the graph of a polynomial map on its free unknowns".to_string(),
+                ),
                 point: None,
                 sheets: None,
                 parametrization: Some(parametrization),
@@ -582,18 +670,31 @@ impl Engine {
         let fibre_basis = standard_within(&moved, vars, &bound);
         let rank = fibre_basis.len();
         let degree = hilbert_degree(&basis, vars, dim);
-        let independent: Vec<Poly> = free.iter().map(|u| linear_form(n, vars, &change.inverse[*u])).collect();
+        let independent: Vec<Poly> = free
+            .iter()
+            .map(|u| linear_form(n, vars, &change.inverse[*u]))
+            .collect();
         let parametrization = (rank == 1).then(|| {
             // Every bound unknown is a polynomial in the free ones; then x = A·x′.
             let mut to_parameters = vec![Poly::zero(n, dim); vars];
             for (k, u) in free.iter().enumerate() {
                 to_parameters[*u] = Poly::var(n, dim, k);
             }
-            let new: Vec<Poly> = (0..vars).map(|i| Poly::var(n, vars, i).normal_form(&moved).substitute(&to_parameters, dim)).collect();
+            let new: Vec<Poly> = (0..vars)
+                .map(|i| {
+                    Poly::var(n, vars, i)
+                        .normal_form(&moved)
+                        .substitute(&to_parameters, dim)
+                })
+                .collect();
             Parametrization {
                 parameters: independent.clone(),
                 unknowns: (0..vars)
-                    .map(|i| (0..vars).fold(Poly::zero(n, dim), |acc, j| acc.add(&new[j].scale(&Cyclotomic::from_i64(n, change.forward[i][j])))))
+                    .map(|i| {
+                        (0..vars).fold(Poly::zero(n, dim), |acc, j| {
+                            acc.add(&new[j].scale(&Cyclotomic::from_i64(n, change.forward[i][j])))
+                        })
+                    })
                     .collect(),
             }
         });
@@ -613,7 +714,12 @@ impl Engine {
             });
         };
         if rank == 1 {
-            finish(self, Status::Prime("the piece is the graph of a polynomial map on its free unknowns".to_string()));
+            finish(
+                self,
+                Status::Prime(
+                    "the piece is the graph of a polynomial map on its free unknowns".to_string(),
+                ),
+            );
             return Ok(());
         }
         // Fibres over rational points: one that is a single reduced closed point of
@@ -632,7 +738,9 @@ impl Engine {
             }
             let fibre = self.basis(&generators)?;
             if is_unit(&fibre) {
-                return Err(SolveError::Internal("a fibre of a finite free map is empty".to_string()));
+                return Err(SolveError::Internal(
+                    "a fibre of a finite free map is empty".to_string(),
+                ));
             }
             let reduced = bound.iter().all(|y| {
                 let minimal = minimal_polynomial(&fibre, &Poly::var(n, vars, *y));
@@ -661,10 +769,19 @@ impl Engine {
         }
         // Every fibre tried splits: factor the characteristic polynomial of a form.
         if rank > MAX_SHEETS {
-            finish(self, Status::Undecided(format!("{rank} sheets: the characteristic polynomial is not computed above {MAX_SHEETS}")));
+            finish(
+                self,
+                Status::Undecided(format!(
+                    "{rank} sheets: the characteristic polynomial is not computed above {MAX_SHEETS}"
+                )),
+            );
             return Ok(());
         }
-        let forms: Vec<Vec<i64>> = generic_form.into_iter().chain(candidate_forms(vars, &bound)).take(4).collect();
+        let forms: Vec<Vec<i64>> = generic_form
+            .into_iter()
+            .chain(candidate_forms(vars, &bound))
+            .take(4)
+            .collect();
         let mut last = "no form was tried".to_string();
         for coeffs in forms {
             let form = linear_form(n, vars, &coeffs);
@@ -682,17 +799,39 @@ impl Engine {
                         in_base.0[*u] = m.0[*u];
                         in_fibre.0[*u] = 0;
                     }
-                    let row = fibre_basis.binary_search(&in_fibre).map_err(|_| SolveError::Internal("a normal form left the free module".to_string()))?;
+                    let row = fibre_basis.binary_search(&in_fibre).map_err(|_| {
+                        SolveError::Internal("a normal form left the free module".to_string())
+                    })?;
                     matrix[row][col].add_term(in_base, c);
                 }
             }
             // Faddeev–LeVerrier: χ(T) = T^r + c₁ T^{r−1} + … + c_r.
             let identity = |scale: &Poly| -> Vec<Vec<Poly>> {
-                (0..rank).map(|i| (0..rank).map(|j| if i == j { scale.clone() } else { Poly::zero(n, vars) }).collect()).collect()
+                (0..rank)
+                    .map(|i| {
+                        (0..rank)
+                            .map(|j| {
+                                if i == j {
+                                    scale.clone()
+                                } else {
+                                    Poly::zero(n, vars)
+                                }
+                            })
+                            .collect()
+                    })
+                    .collect()
             };
             let multiply = |a: &[Vec<Poly>], b: &[Vec<Poly>]| -> Vec<Vec<Poly>> {
                 (0..rank)
-                    .map(|i| (0..rank).map(|j| (0..rank).fold(Poly::zero(n, vars), |acc, k| acc.add(&a[i][k].mul(&b[k][j])))).collect())
+                    .map(|i| {
+                        (0..rank)
+                            .map(|j| {
+                                (0..rank).fold(Poly::zero(n, vars), |acc, k| {
+                                    acc.add(&a[i][k].mul(&b[k][j]))
+                                })
+                            })
+                            .collect()
+                    })
                     .collect()
             };
             let one = Poly::constant(n, vars, Cyclotomic::one(n));
@@ -701,7 +840,10 @@ impl Engine {
             for k in 1..=rank {
                 let product = multiply(&matrix, &current);
                 let trace = (0..rank).fold(Poly::zero(n, vars), |acc, i| acc.add(&product[i][i]));
-                let inverse_k = Cyclotomic::from_rational(n, crate::rational::Rational::new_i64(-1, k as i64).expect("k ≥ 1"));
+                let inverse_k = Cyclotomic::from_rational(
+                    n,
+                    crate::rational::Rational::new_i64(-1, k as i64).expect("k ≥ 1"),
+                );
                 let c = trace.scale(&inverse_k);
                 current = product;
                 for (i, row) in current.iter_mut().enumerate() {
@@ -736,7 +878,8 @@ impl Engine {
                 return Ok(());
             }
             if factors.len() == 1 {
-                last = "the characteristic polynomial of every form tried is a proper power".to_string();
+                last = "the characteristic polynomial of every form tried is a proper power"
+                    .to_string();
                 continue;
             }
             // Substitute T ↦ form and return to the given unknowns.
@@ -765,7 +908,10 @@ impl Engine {
     /// The exact check that the pieces are all of the variety and nothing else.
     fn verify(&mut self, generators: &[Poly]) -> Result<(), String> {
         for (j, piece) in self.pieces.iter().enumerate() {
-            if let Some(i) = generators.iter().position(|g| !g.normal_form(&piece.basis).is_zero()) {
+            if let Some(i) = generators
+                .iter()
+                .position(|g| !g.normal_form(&piece.basis).is_zero())
+            {
                 return Err(format!("generator {i} does not vanish on piece {j}"));
             }
         }
@@ -800,7 +946,12 @@ impl Engine {
 }
 
 /// The irreducible components of the variety of `generators` over `Q(ζ_n)`.
-pub fn decompose(n: u32, vars: usize, generators: &[Poly], limits: GroebnerLimits) -> Result<Decomposition, SolveError> {
+pub fn decompose(
+    n: u32,
+    vars: usize,
+    generators: &[Poly],
+    limits: GroebnerLimits,
+) -> Result<Decomposition, SolveError> {
     let mut engine = Engine {
         n,
         vars,
@@ -821,8 +972,15 @@ pub fn decompose(n: u32, vars: usize, generators: &[Poly], limits: GroebnerLimit
             if a == b || !keep[b] {
                 continue;
             }
-            let inside = engine.pieces[b].basis.iter().all(|g| g.normal_form(&engine.pieces[a].basis).is_zero());
-            let equal = inside && engine.pieces[a].basis.iter().all(|g| g.normal_form(&engine.pieces[b].basis).is_zero());
+            let inside = engine.pieces[b]
+                .basis
+                .iter()
+                .all(|g| g.normal_form(&engine.pieces[a].basis).is_zero());
+            let equal = inside
+                && engine.pieces[a]
+                    .basis
+                    .iter()
+                    .all(|g| g.normal_form(&engine.pieces[b].basis).is_zero());
             if inside && (!equal || b < a) {
                 keep[a] = false;
                 break;
@@ -864,7 +1022,13 @@ pub struct Orbits {
 /// Sort ideals, each given by a Gröbner basis of a radical ideal, into orbits under
 /// permutations of the unknowns: `permutations[k][i]` is the unknown that `x_i` becomes.
 /// `Err` if a permutation maps an ideal to one that is not in the list.
-pub fn orbits(n: u32, vars: usize, ideals: &[Vec<Poly>], permutations: &[Vec<usize>], limits: GroebnerLimits) -> Result<Orbits, String> {
+pub fn orbits(
+    n: u32,
+    vars: usize,
+    ideals: &[Vec<Poly>],
+    permutations: &[Vec<usize>],
+    limits: GroebnerLimits,
+) -> Result<Orbits, String> {
     let mut engine = Engine {
         n,
         vars,
@@ -874,13 +1038,18 @@ pub fn orbits(n: u32, vars: usize, ideals: &[Vec<Poly>], permutations: &[Vec<usi
         modular: (0, 0, 0),
         exact: 0,
     };
-    let same = |a: &[Poly], b: &[Poly]| a.iter().all(|g| g.normal_form(b).is_zero()) && b.iter().all(|g| g.normal_form(a).is_zero());
+    let same = |a: &[Poly], b: &[Poly]| {
+        a.iter().all(|g| g.normal_form(b).is_zero()) && b.iter().all(|g| g.normal_form(a).is_zero())
+    };
     let mut image_of = vec![vec![0usize; permutations.len()]; ideals.len()];
     let mut pointwise = vec![true; ideals.len()];
     let mut stabilizer = vec![Vec::new(); ideals.len()];
     for (i, ideal) in ideals.iter().enumerate() {
         for (k, permutation) in permutations.iter().enumerate() {
-            let images: Vec<Poly> = permutation.iter().map(|to| Poly::var(n, vars, *to)).collect();
+            let images: Vec<Poly> = permutation
+                .iter()
+                .map(|to| Poly::var(n, vars, *to))
+                .collect();
             let moved: Vec<Poly> = ideal.iter().map(|g| g.substitute(&images, vars)).collect();
             let moved = engine.basis(&moved).map_err(|e| e.to_string())?;
             let j = ideals
@@ -890,7 +1059,12 @@ pub fn orbits(n: u32, vars: usize, ideals: &[Vec<Poly>], permutations: &[Vec<usi
             image_of[i][k] = j;
             if j == i {
                 stabilizer[i].push(k);
-                let fixed = permutation.iter().enumerate().all(|(x, to)| Poly::var(n, vars, x).sub(&Poly::var(n, vars, *to)).normal_form(ideal).is_zero());
+                let fixed = permutation.iter().enumerate().all(|(x, to)| {
+                    Poly::var(n, vars, x)
+                        .sub(&Poly::var(n, vars, *to))
+                        .normal_form(ideal)
+                        .is_zero()
+                });
                 pointwise[i] &= fixed;
             }
         }
@@ -939,27 +1113,57 @@ mod tests {
     }
 
     fn shape(d: &Decomposition) -> Vec<(usize, Option<usize>, bool)> {
-        d.pieces.iter().map(|p| (p.dimension, p.degree, p.is_prime())).collect()
+        d.pieces
+            .iter()
+            .map(|p| (p.dimension, p.degree, p.is_prime()))
+            .collect()
     }
 
     #[test]
     fn points_over_the_field_and_beyond() {
         // x² = 2, y² = 2: over Q two closed points of degree 2 (y = x and y = −x).
-        let system = [poly(1, 2, &[(1, &[2]), (-2, &[])]), poly(1, 2, &[(1, &[0, 2]), (-2, &[])])];
-        assert_eq!(shape(&run(1, 2, &system)), [(0, Some(2), true), (0, Some(2), true)]);
+        let system = [
+            poly(1, 2, &[(1, &[2]), (-2, &[])]),
+            poly(1, 2, &[(1, &[0, 2]), (-2, &[])]),
+        ];
+        assert_eq!(
+            shape(&run(1, 2, &system)),
+            [(0, Some(2), true), (0, Some(2), true)]
+        );
         // Over Q(ζ₈), which contains √2, four rational points.
-        let system8 = [poly(8, 2, &[(1, &[2]), (-2, &[])]), poly(8, 2, &[(1, &[0, 2]), (-2, &[])])];
+        let system8 = [
+            poly(8, 2, &[(1, &[2]), (-2, &[])]),
+            poly(8, 2, &[(1, &[0, 2]), (-2, &[])]),
+        ];
         assert_eq!(shape(&run(8, 2, &system8)), [(0, Some(1), true); 4]);
         // x³ = 2 over Q: one closed point of degree 3; over Q(ζ₃) still one (no cube root of 2).
         let cube = [poly(1, 1, &[(1, &[3]), (-2, &[])])];
         let d = run(1, 1, &cube);
         assert_eq!(shape(&d), [(0, Some(3), true)]);
         assert_eq!(d.pieces[0].point.as_ref().unwrap().1.degree(), 3);
-        assert_eq!(shape(&run(3, 1, &[poly(3, 1, &[(1, &[3]), (-2, &[])])])), [(0, Some(3), true)]);
+        assert_eq!(
+            shape(&run(3, 1, &[poly(3, 1, &[(1, &[3]), (-2, &[])])])),
+            [(0, Some(3), true)]
+        );
         // A non-reduced point is reported once: (x², y) is the origin.
-        assert_eq!(shape(&run(1, 2, &[poly(1, 2, &[(1, &[2])]), poly(1, 2, &[(1, &[0, 1])])])), [(0, Some(1), true)]);
+        assert_eq!(
+            shape(&run(
+                1,
+                2,
+                &[poly(1, 2, &[(1, &[2])]), poly(1, 2, &[(1, &[0, 1])])]
+            )),
+            [(0, Some(1), true)]
+        );
         // The unit ideal has no pieces.
-        assert!(run(1, 1, &[poly(1, 1, &[(1, &[1])]), poly(1, 1, &[(1, &[1]), (1, &[])])]).pieces.is_empty());
+        assert!(
+            run(
+                1,
+                1,
+                &[poly(1, 1, &[(1, &[1])]), poly(1, 1, &[(1, &[1]), (1, &[])])]
+            )
+            .pieces
+            .is_empty()
+        );
     }
 
     #[test]
@@ -970,7 +1174,10 @@ mod tests {
         assert_eq!(shape(&d), [(1, Some(2), true)]);
         assert_eq!(d.pieces[0].sheets.as_ref().unwrap().count, 2);
         // x² + y² = 0: one curve over Q (the two lines are conjugate), two lines over Q(i).
-        assert_eq!(shape(&run(1, 2, &[poly(1, 2, &[(1, &[2]), (1, &[0, 2])])])), [(1, Some(2), true)]);
+        assert_eq!(
+            shape(&run(1, 2, &[poly(1, 2, &[(1, &[2]), (1, &[0, 2])])])),
+            [(1, Some(2), true)]
+        );
         let lines = run(4, 2, &[poly(4, 2, &[(1, &[2]), (1, &[0, 2])])]);
         assert_eq!(shape(&lines), [(1, Some(1), true), (1, Some(1), true)]);
         // A line has a polynomial parametrization that satisfies its equations.
@@ -979,15 +1186,28 @@ mod tests {
             assert!(g.substitute(&parametrization.unknowns, 1).is_zero());
         }
         // The twisted cubic (x, x², x³): a curve of degree 3, parametrized.
-        let cubic = [poly(1, 3, &[(1, &[0, 1]), (-1, &[2])]), poly(1, 3, &[(1, &[0, 0, 1]), (-1, &[3])])];
+        let cubic = [
+            poly(1, 3, &[(1, &[0, 1]), (-1, &[2])]),
+            poly(1, 3, &[(1, &[0, 0, 1]), (-1, &[3])]),
+        ];
         let d = run(1, 3, &cubic);
         assert_eq!(shape(&d), [(1, Some(3), true)]);
         let parametrization = d.pieces[0].parametrization.as_ref().unwrap();
         assert_eq!(parametrization.parameters, [Poly::var(1, 3, 0)]);
-        assert!(cubic.iter().all(|g| g.substitute(&parametrization.unknowns, 1).is_zero()));
+        assert!(
+            cubic
+                .iter()
+                .all(|g| g.substitute(&parametrization.unknowns, 1).is_zero())
+        );
         // The cuspidal cubic y² = x³ is irreducible (not smooth), and so is the quadric cone.
-        assert_eq!(shape(&run(1, 2, &[poly(1, 2, &[(1, &[0, 2]), (-1, &[3])])])), [(1, Some(3), true)]);
-        assert_eq!(shape(&run(1, 3, &[poly(1, 3, &[(1, &[1, 1]), (-1, &[0, 0, 2])])])), [(2, Some(2), true)]);
+        assert_eq!(
+            shape(&run(1, 2, &[poly(1, 2, &[(1, &[0, 2]), (-1, &[3])])])),
+            [(1, Some(3), true)]
+        );
+        assert_eq!(
+            shape(&run(1, 3, &[poly(1, 3, &[(1, &[1, 1]), (-1, &[0, 0, 2])])])),
+            [(2, Some(2), true)]
+        );
     }
 
     #[test]
@@ -995,13 +1215,29 @@ mod tests {
         // (x y − 1)(x − y) = 0: a hyperbola and a line.
         let a = poly(1, 2, &[(1, &[1, 1]), (-1, &[])]);
         let b = poly(1, 2, &[(1, &[1]), (-1, &[0, 1])]);
-        assert_eq!(shape(&run(1, 2, &[a.mul(&b)])), [(1, Some(1), true), (1, Some(2), true)]);
+        assert_eq!(
+            shape(&run(1, 2, &[a.mul(&b)])),
+            [(1, Some(1), true), (1, Some(2), true)]
+        );
         // z·(x, y) : a plane and a line, of different dimensions.
-        let mixed = [poly(1, 3, &[(1, &[1, 0, 1])]), poly(1, 3, &[(1, &[0, 1, 1])])];
-        assert_eq!(shape(&run(1, 3, &mixed)), [(1, Some(1), true), (2, Some(1), true)]);
+        let mixed = [
+            poly(1, 3, &[(1, &[1, 0, 1])]),
+            poly(1, 3, &[(1, &[0, 1, 1])]),
+        ];
+        assert_eq!(
+            shape(&run(1, 3, &mixed)),
+            [(1, Some(1), true), (2, Some(1), true)]
+        );
         // A line and a point off it: (x, y) ∩ (x − 1, y, z − 1).
-        let with_point = [poly(1, 3, &[(1, &[0, 1])]), poly(1, 3, &[(1, &[2]), (-1, &[1])]), poly(1, 3, &[(1, &[1, 0, 1]), (-1, &[1])])];
-        assert_eq!(shape(&run(1, 3, &with_point)), [(0, Some(1), true), (1, Some(1), true)]);
+        let with_point = [
+            poly(1, 3, &[(1, &[0, 1])]),
+            poly(1, 3, &[(1, &[2]), (-1, &[1])]),
+            poly(1, 3, &[(1, &[1, 0, 1]), (-1, &[1])]),
+        ];
+        assert_eq!(
+            shape(&run(1, 3, &with_point)),
+            [(0, Some(1), true), (1, Some(1), true)]
+        );
         // Two skew lines and their two common transversal points do not confuse it:
         // {x = y = 0} ∪ {x = 1, z = 0}.
         let skew = [
@@ -1010,13 +1246,20 @@ mod tests {
             poly(1, 3, &[(1, &[1, 0, 1])]),
             poly(1, 3, &[(1, &[0, 1, 1])]),
         ];
-        assert_eq!(shape(&run(1, 3, &skew)), [(1, Some(1), true), (1, Some(1), true)]);
+        assert_eq!(
+            shape(&run(1, 3, &skew)),
+            [(1, Some(1), true), (1, Some(1), true)]
+        );
         // A curve that is reducible without any basis element factoring at the start:
         // the intersection of the quadrics x² + y² + z² = 1 and x² + y² = z² + 1 is
         // {z = 0, x² + y² = 1}, doubled; the radical is found.
         let quadrics = [
             poly(1, 3, &[(1, &[2]), (1, &[0, 2]), (1, &[0, 0, 2]), (-1, &[])]),
-            poly(1, 3, &[(1, &[2]), (1, &[0, 2]), (-1, &[0, 0, 2]), (-1, &[])]),
+            poly(
+                1,
+                3,
+                &[(1, &[2]), (1, &[0, 2]), (-1, &[0, 0, 2]), (-1, &[])],
+            ),
         ];
         assert_eq!(shape(&run(1, 3, &quadrics)), [(1, Some(2), true)]);
     }
@@ -1026,25 +1269,53 @@ mod tests {
         // y² = x²(x + 1)² has no reduced rational fibre that is one point, and its
         // equation is found reducible: y = ±x(x + 1).
         let f = poly(1, 2, &[(1, &[0, 2]), (-1, &[4]), (-2, &[3]), (-1, &[2])]);
-        assert_eq!(shape(&run(1, 2, &[f])), [(1, Some(2), true), (1, Some(2), true)]);
+        assert_eq!(
+            shape(&run(1, 2, &[f])),
+            [(1, Some(2), true), (1, Some(2), true)]
+        );
         // The nodal cubic y² = x²(x + 1) is irreducible although every fibre over a
         // rational square x + 1 splits.
         let node = poly(1, 2, &[(1, &[0, 2]), (-1, &[3]), (-1, &[2])]);
         assert_eq!(shape(&run(1, 2, &[node])), [(1, Some(3), true)]);
         // Two conics meeting: x² + y² = 1 = z², i.e. two circles z = ±1.
-        let circles = [poly(1, 3, &[(1, &[2]), (1, &[0, 2]), (-1, &[])]), poly(1, 3, &[(1, &[0, 0, 2]), (-1, &[])])];
-        assert_eq!(shape(&run(1, 3, &circles)), [(1, Some(2), true), (1, Some(2), true)]);
+        let circles = [
+            poly(1, 3, &[(1, &[2]), (1, &[0, 2]), (-1, &[])]),
+            poly(1, 3, &[(1, &[0, 0, 2]), (-1, &[])]),
+        ];
+        assert_eq!(
+            shape(&run(1, 3, &circles)),
+            [(1, Some(2), true), (1, Some(2), true)]
+        );
         // A space curve cut out without a factoring basis element: z² = x² + 1 and
         // y² = x² + 1 give y = ±z, two conics, found through the characteristic polynomial.
-        let pair = [poly(1, 3, &[(1, &[0, 0, 2]), (-1, &[2]), (-1, &[])]), poly(1, 3, &[(1, &[0, 2]), (-1, &[2]), (-1, &[])])];
-        assert_eq!(shape(&run(1, 3, &pair)), [(1, Some(2), true), (1, Some(2), true)]);
+        let pair = [
+            poly(1, 3, &[(1, &[0, 0, 2]), (-1, &[2]), (-1, &[])]),
+            poly(1, 3, &[(1, &[0, 2]), (-1, &[2]), (-1, &[])]),
+        ];
+        assert_eq!(
+            shape(&run(1, 3, &pair)),
+            [(1, Some(2), true), (1, Some(2), true)]
+        );
     }
 
     #[test]
     fn orbits_and_stabilizers() {
         // The three coordinate axes of space, permuted cyclically and by a swap.
-        let axis = |keep: usize| -> Vec<Poly> { (0..3).filter(|i| *i != keep).map(|i| Poly::var(1, 3, i)).collect() };
-        let ideals = vec![axis(0), axis(1), axis(2), vec![poly(1, 3, &[(1, &[1]), (-1, &[0, 1])]), poly(1, 3, &[(1, &[0, 1]), (-1, &[0, 0, 1])])]];
+        let axis = |keep: usize| -> Vec<Poly> {
+            (0..3)
+                .filter(|i| *i != keep)
+                .map(|i| Poly::var(1, 3, i))
+                .collect()
+        };
+        let ideals = vec![
+            axis(0),
+            axis(1),
+            axis(2),
+            vec![
+                poly(1, 3, &[(1, &[1]), (-1, &[0, 1])]),
+                poly(1, 3, &[(1, &[0, 1]), (-1, &[0, 0, 1])]),
+            ],
+        ];
         let permutations = vec![vec![0, 1, 2], vec![1, 2, 0], vec![1, 0, 2]];
         let found = orbits(1, 3, &ideals, &permutations, GroebnerLimits::default()).unwrap();
         // The axes form one orbit; the diagonal x = y = z is alone and fixed point by point.

@@ -1,8 +1,8 @@
 //! The ED oracle on the Stage B series, at a size the routine
 //! test suite affords: total order 5 on a ring of 8 cells in double-double.
 
-use weylc::CompileSession;
 use weyl_oracle::Verdict;
+use weylc::CompileSession;
 
 const TORIC: &str = include_str!("../../../examples/toric_boundary.weyl");
 
@@ -48,10 +48,18 @@ fn stage_b_series_agree_with_exact_diagonalization() {
     assert_eq!(sectors["vacuum"]["momentum"], "0");
     assert_eq!(sectors["vacuum"]["wilson_top"], 1);
     assert_eq!(sectors["excitation"]["wilson_top"], -1);
-    assert_eq!(sectors["excitation"]["momentum"], serde_json::json!(["0", "pi"]));
+    assert_eq!(
+        sectors["excitation"]["momentum"],
+        serde_json::json!(["0", "pi"])
+    );
     assert_eq!(sectors["excitation"]["band"], "P");
     // The reduction was checked against the compiled microscopic Hamiltonian, once per J.
-    let controls = oracle.unreduced_control.as_ref().unwrap().as_array().unwrap();
+    let controls = oracle
+        .unreduced_control
+        .as_ref()
+        .unwrap()
+        .as_array()
+        .unwrap();
     assert_eq!(controls.len(), 2);
     for c in controls {
         assert_eq!(c["agrees"], true, "{c}");
@@ -74,7 +82,10 @@ fn mutated_series_is_rejected_with_its_order() {
 
     let mut plan = plan(5, 8);
     // Only the series are needed here; the oracle is called by hand below.
-    plan.insert("oracle.ed".into(), serde_json::json!({ "size_l": 8, "rays": [["1", "0", "0"]] }));
+    plan.insert(
+        "oracle.ed".into(),
+        serde_json::json!({ "size_l": 8, "rays": [["1", "0", "0"]] }),
+    );
     let report = CompileSession::from_source("toric_boundary.weyl", TORIC)
         .run_pipeline_with(&plan, weyl_mcp::SessionBudget::default())
         .unwrap();
@@ -97,10 +108,14 @@ fn mutated_series_is_rejected_with_its_order() {
             size_l: 8,
             height_w: 2,
             vars: vars.iter().map(SmolStr::new).collect(),
-            fixed: [(SmolStr::new("J"), Rational::from_i64(2))].into_iter().collect(),
+            fixed: [(SmolStr::new("J"), Rational::from_i64(2))]
+                .into_iter()
+                .collect(),
             observables: vec![EdObservable {
                 name: "Δ".to_string(),
-                quantity: EdQuantity::Gap { momentum: Momentum::Zero },
+                quantity: EdQuantity::Gap {
+                    momentum: Momentum::Zero,
+                },
                 series: TirKernel::multi_series(vars.clone(), terms, err.clone()),
             }],
             band: None,
@@ -109,7 +124,11 @@ fn mutated_series_is_rejected_with_its_order() {
             precision: Precision::DoubleDouble,
         }))
     };
-    let budget = Budget { max_wall_ms: 600_000, max_mem_bytes: 4 << 30, ..Budget::default() };
+    let budget = Budget {
+        max_wall_ms: 600_000,
+        max_mem_bytes: 4 << 30,
+        ..Budget::default()
+    };
     let (verdict, report_ok) = EdOracle.check_with_report(&request(terms.clone()), &budget);
     assert_eq!(verdict, Verdict::Pass, "{report_ok:?}");
     assert_eq!(report_ok.unwrap().band.as_deref(), Some("P"));
@@ -117,7 +136,10 @@ fn mutated_series_is_rejected_with_its_order() {
     // x·κ₁² (order 3) and x²·κ₁²·κ₂ (order 5), each off by a small rational.
     for (exps, order) in [(vec![1u32, 2, 0], 3u32), (vec![2, 2, 1], 5)] {
         let mut bad = terms.clone();
-        let slot = bad.iter_mut().find(|(e, _)| *e == exps).expect("term present");
+        let slot = bad
+            .iter_mut()
+            .find(|(e, _)| *e == exps)
+            .expect("term present");
         slot.1 = slot.1.clone() + q(1, 64);
         match EdOracle.check_with_report(&request(bad), &budget).0 {
             Verdict::Fail(diag) => {
@@ -149,7 +171,11 @@ fn the_benchmark_as_written_passes_both_oracles() {
             .unwrap_or_else(|| panic!("{oracle} ran"));
         assert_eq!(*verdict, Verdict::Pass, "{oracle}");
     }
-    let rec = report.telemetry.iter().find(|r| r.node == "oracle.ed").unwrap();
+    let rec = report
+        .telemetry
+        .iter()
+        .find(|r| r.node == "oracle.ed")
+        .unwrap();
     let oracle = rec.oracle.as_ref().unwrap();
     assert_eq!(oracle.size_l, Some(12));
 }
@@ -159,16 +185,32 @@ fn the_benchmark_as_written_passes_both_oracles() {
 #[test]
 fn a_misstated_sector_is_not_compared() {
     for (from, to, needle) in [
-        ("vacuum sector (k = 0, W_e^top = +1)", "vacuum sector (k = 0, W_e^top = −1)", "has W_e^top = +1"),
-        ("one-particle sector (k, W_e^top = −1)", "one-particle sector (k, W_e^bottom = +1)", "W_e^bottom = -1"),
-        ("vacuum sector (k = 0, W_e^top = +1)", "vacuum sector (k = 0, W_m^top = +1)", "cannot construct"),
+        (
+            "vacuum sector (k = 0, W_e^top = +1)",
+            "vacuum sector (k = 0, W_e^top = −1)",
+            "has W_e^top = +1",
+        ),
+        (
+            "one-particle sector (k, W_e^top = −1)",
+            "one-particle sector (k, W_e^bottom = +1)",
+            "W_e^bottom = -1",
+        ),
+        (
+            "vacuum sector (k = 0, W_e^top = +1)",
+            "vacuum sector (k = 0, W_m^top = +1)",
+            "cannot construct",
+        ),
     ] {
         assert!(TORIC.contains(from));
         let source = TORIC.replace(from, to);
         let report = CompileSession::from_source("toric_boundary.weyl", source)
             .run_pipeline_with(&plan(4, 6), weyl_mcp::SessionBudget::default())
             .unwrap();
-        let (_, verdict) = report.verdicts.iter().find(|(n, _)| n == "oracle.ed").unwrap();
+        let (_, verdict) = report
+            .verdicts
+            .iter()
+            .find(|(n, _)| n == "oracle.ed")
+            .unwrap();
         match verdict {
             Verdict::Inconclusive { reason } => assert!(reason.contains(needle), "{reason}"),
             other => panic!("{to}: expected an inconclusive verdict, got {other:?}"),

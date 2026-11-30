@@ -98,7 +98,10 @@ impl<'m> Verifier<'m> {
         let sig = |v: &Self, want_in: &[Type], want_out: &[Type]| {
             if ins.as_slice() != want_in || outs.as_slice() != want_out {
                 let show = |t: &[Type]| {
-                    t.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+                    t.iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 };
                 return v.fail(
                     op,
@@ -150,14 +153,18 @@ impl<'m> Verifier<'m> {
             | "arith.xori" | "arith.shli" | "arith.shrui" | "arith.remui" | "arith.divui" => {
                 no_regions(self)?;
                 match ins.as_slice() {
-                    [a, b] if a == b && a.is_int_like() => sig(self, &[a.clone(), a.clone()], std::slice::from_ref(a))?,
+                    [a, b] if a == b && a.is_int_like() => {
+                        sig(self, &[a.clone(), a.clone()], std::slice::from_ref(a))?
+                    }
                     _ => return self.fail(op, "takes two integers of one type"),
                 }
             }
             "math.ctpop" => {
                 no_regions(self)?;
                 match ins.as_slice() {
-                    [a @ Type::Int(_)] => sig(self, std::slice::from_ref(a), std::slice::from_ref(a))?,
+                    [a @ Type::Int(_)] => {
+                        sig(self, std::slice::from_ref(a), std::slice::from_ref(a))?
+                    }
                     _ => return self.fail(op, "takes one fixed-width integer"),
                 }
             }
@@ -171,7 +178,9 @@ impl<'m> Verifier<'m> {
                     return self.fail(op, "needs a `predicate` between 0 and 9");
                 }
                 match ins.as_slice() {
-                    [a, b] if a == b && a.is_int_like() => sig(self, &[a.clone(), a.clone()], &[Type::I1])?,
+                    [a, b] if a == b && a.is_int_like() => {
+                        sig(self, &[a.clone(), a.clone()], &[Type::I1])?
+                    }
                     _ => return self.fail(op, "compares two integers of one type"),
                 }
             }
@@ -179,7 +188,11 @@ impl<'m> Verifier<'m> {
                 no_regions(self)?;
                 match ins.as_slice() {
                     [Type::Int(1), a, b] if a == b && !matches!(a, Type::MemRef { .. }) => {
-                        sig(self, &[Type::I1, a.clone(), a.clone()], std::slice::from_ref(a))?;
+                        sig(
+                            self,
+                            &[Type::I1, a.clone(), a.clone()],
+                            std::slice::from_ref(a),
+                        )?;
                     }
                     _ => return self.fail(op, "takes an `i1` and two scalars of one type"),
                 }
@@ -196,7 +209,10 @@ impl<'m> Verifier<'m> {
             }
             "arith.sitofp" => {
                 no_regions(self)?;
-                if !matches!((ins.as_slice(), outs.as_slice()), ([Type::Int(_)], [Type::F64])) {
+                if !matches!(
+                    (ins.as_slice(), outs.as_slice()),
+                    ([Type::Int(_)], [Type::F64])
+                ) {
                     return self.fail(op, "converts a fixed-width integer to `f64`");
                 }
             }
@@ -204,7 +220,11 @@ impl<'m> Verifier<'m> {
                 no_regions(self)?;
                 let ok = match (ins.as_slice(), outs.as_slice()) {
                     ([Type::Int(a)], [Type::Int(b)]) => {
-                        if op.name == "arith.extui" { a < b } else { a > b }
+                        if op.name == "arith.extui" {
+                            a < b
+                        } else {
+                            a > b
+                        }
                     }
                     _ => false,
                 };
@@ -224,7 +244,8 @@ impl<'m> Verifier<'m> {
             "memref.store" => {
                 no_regions(self)?;
                 match ins.as_slice() {
-                    [v, Type::MemRef { elem, .. }, Type::Index] if v == &**elem && outs.is_empty() => {}
+                    [v, Type::MemRef { elem, .. }, Type::Index]
+                        if v == &**elem && outs.is_empty() => {}
                     _ => return self.fail(op, "takes a value, a memref of its type and an index"),
                 }
             }
@@ -265,7 +286,9 @@ impl<'m> Verifier<'m> {
                 };
                 match self.globals.get(name.as_str()) {
                     Some(ty) if ins.is_empty() && outs.as_slice() == std::slice::from_ref(ty) => {}
-                    Some(_) => return self.fail(op, format!("result type differs from global `@{name}`")),
+                    Some(_) => {
+                        return self.fail(op, format!("result type differs from global `@{name}`"));
+                    }
                     None => return self.fail(op, format!("no global `@{name}`")),
                 }
             }
@@ -300,7 +323,10 @@ impl<'m> Verifier<'m> {
                 sig(self, &want, &[])?;
             }
             other => {
-                return self.fail(op, format!("`{other}` is not an operation of the supported dialects"));
+                return self.fail(
+                    op,
+                    format!("`{other}` is not an operation of the supported dialects"),
+                );
             }
         }
         for r in &op.results {

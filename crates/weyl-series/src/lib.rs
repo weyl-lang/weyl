@@ -19,8 +19,8 @@
 
 pub mod cluster;
 pub mod epcut;
-pub mod flow;
 pub mod fault;
+pub mod flow;
 pub mod kir;
 pub mod pade;
 pub mod pcut;
@@ -263,7 +263,10 @@ impl PcutExpansion {
     /// This is the first mutation of the test suite; nothing but mutation tests calls it.
     pub fn with_flipped_sign(&self, m: &[i32]) -> Option<Self> {
         let mut out = self.clone();
-        let table = out.tables.iter_mut().find(|t| t.order as usize == m.len())?;
+        let table = out
+            .tables
+            .iter_mut()
+            .find(|t| t.order as usize == m.len())?;
         let index = table
             .entries
             .binary_search_by(|(k, _)| k.as_slice().cmp(m))
@@ -323,7 +326,10 @@ impl Expansion for PcutExpansion {
         sink: &mut dyn TermSink<F>,
     ) {
         if let Err(e) = self.stream_cluster_in(c, obs, sink) {
-            panic!("cluster evaluation failed on cluster {} ({} cells): {e}", c.id, c.length);
+            panic!(
+                "cluster evaluation failed on cluster {} ({} cells): {e}",
+                c.id, c.length
+            );
         }
     }
 }

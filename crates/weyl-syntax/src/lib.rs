@@ -164,4 +164,41 @@ claim dual of (R + x S) under KW(∂Λ) = S + x R
     fn head_words_stay_ordinary_identifiers_elsewhere() {
         assert!(combinators("define gauge ≔ x + 1\ndefine y ≔ gauge + dual\n").is_empty());
     }
+
+    #[test]
+    fn pipe_norm_does_not_swallow_the_rest_of_the_line() {
+        // `|G|` is a norm: the `= 1` stays a claim clause instead of being
+        // absorbed into the braket, and the sum after `1/|G|` stays outside.
+        let src = "claim |G| = 1\ndefine A_v ≔ 1/|G| Σ_{g ∈ G} A_v^g\n";
+        let parsed = parse(src, FileId(0));
+        assert!(parsed.is_ok(), "diagnostics: {:?}", parsed.diagnostics);
+
+        fn find(node: &SyntaxNode, kind: SyntaxKind, out: &mut Vec<SyntaxNode>) {
+            if node.kind() == kind {
+                out.push(node.clone());
+            }
+            for child in node.children() {
+                find(&child, kind, out);
+            }
+        }
+        let mut brakets = Vec::new();
+        find(&parsed.syntax(), SyntaxKind::BraketExpr, &mut brakets);
+        assert_eq!(brakets.len(), 2);
+        assert_eq!(brakets[0].text(), "|G|");
+        assert_eq!(brakets[1].text(), "|G|");
+
+        let claim = parsed
+            .syntax()
+            .children()
+            .into_iter()
+            .find(|n| n.kind() == SyntaxKind::ClaimStmt)
+            .expect("claim statement");
+        assert!(
+            claim
+                .children()
+                .iter()
+                .any(|n| n.kind() == SyntaxKind::Clause),
+            "the `= 1` clause must survive outside the braket: {claim:?}"
+        );
+    }
 }

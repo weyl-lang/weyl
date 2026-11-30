@@ -53,7 +53,10 @@ pub extern "C" fn weyl_abi_version() -> u32 {
 /// # Safety
 /// `json` must be null or a NUL-terminated string; `error` null or valid for a write.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn weyl_kernels_from_json(json: *const c_char, error: *mut *mut c_char) -> *mut weyl_kernels {
+pub unsafe extern "C" fn weyl_kernels_from_json(
+    json: *const c_char,
+    error: *mut *mut c_char,
+) -> *mut weyl_kernels {
     let report = |message: &str| {
         if !error.is_null() {
             // SAFETY: the caller promises that a non-null `error` can be written.
@@ -66,7 +69,11 @@ pub unsafe extern "C" fn weyl_kernels_from_json(json: *const c_char, error: *mut
     }
     // SAFETY: non-null and NUL-terminated by the caller's promise.
     let text = unsafe { CStr::from_ptr(json) };
-    let parsed = catch_unwind(|| text.to_str().map_err(|e| e.to_string()).and_then(|t| Kernels::from_json(t).map_err(|e| e.to_string())));
+    let parsed = catch_unwind(|| {
+        text.to_str()
+            .map_err(|e| e.to_string())
+            .and_then(|t| Kernels::from_json(t).map_err(|e| e.to_string()))
+    });
     match parsed {
         Ok(Ok(kernels)) => Box::into_raw(Box::new(weyl_kernels(kernels))),
         Ok(Err(message)) => report(&message),
@@ -127,15 +134,23 @@ pub unsafe extern "C" fn weyl_kernel_kind(kernels: *const weyl_kernels, index: u
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn weyl_kernel_size(kernels: *const weyl_kernels, index: usize) -> usize {
     // SAFETY: forwarded promise.
-    unsafe { handle(kernels) }.ok().and_then(|k| k.size(index).ok()).unwrap_or(0)
+    unsafe { handle(kernels) }
+        .ok()
+        .and_then(|k| k.size(index).ok())
+        .unwrap_or(0)
 }
 
 /// # Safety
 /// `kernels` must be null or a live handle.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn weyl_kernel_describe(kernels: *const weyl_kernels, index: usize) -> *mut c_char {
+pub unsafe extern "C" fn weyl_kernel_describe(
+    kernels: *const weyl_kernels,
+    index: usize,
+) -> *mut c_char {
     // SAFETY: forwarded promise.
-    let Ok(kernels) = (unsafe { handle(kernels) }) else { return std::ptr::null_mut() };
+    let Ok(kernels) = (unsafe { handle(kernels) }) else {
+        return std::ptr::null_mut();
+    };
     match catch_unwind(AssertUnwindSafe(|| kernels.describe(index))) {
         Ok(Ok(text)) => to_c(&text),
         _ => std::ptr::null_mut(),
@@ -145,7 +160,12 @@ pub unsafe extern "C" fn weyl_kernel_describe(kernels: *const weyl_kernels, inde
 /// # Safety
 /// `kernels` must be null or a live handle; `value` null or valid for a write.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn weyl_kernel_eval(kernels: *const weyl_kernels, index: usize, x: f64, value: *mut f64) -> c_int {
+pub unsafe extern "C" fn weyl_kernel_eval(
+    kernels: *const weyl_kernels,
+    index: usize,
+    x: f64,
+    value: *mut f64,
+) -> c_int {
     guarded(|| {
         // SAFETY: forwarded promise.
         let kernels = unsafe { handle(kernels) }?;
@@ -163,7 +183,13 @@ pub unsafe extern "C" fn weyl_kernel_eval(kernels: *const weyl_kernels, index: u
 /// `kernels` must be null or a live handle; `point` null or valid for `len` reads;
 /// `value` null or valid for a write.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn weyl_kernel_eval_at(kernels: *const weyl_kernels, index: usize, point: *const f64, len: usize, value: *mut f64) -> c_int {
+pub unsafe extern "C" fn weyl_kernel_eval_at(
+    kernels: *const weyl_kernels,
+    index: usize,
+    point: *const f64,
+    len: usize,
+    value: *mut f64,
+) -> c_int {
     guarded(|| {
         // SAFETY: forwarded promise.
         let kernels = unsafe { handle(kernels) }?;
@@ -171,7 +197,11 @@ pub unsafe extern "C" fn weyl_kernel_eval_at(kernels: *const weyl_kernels, index
             return Err(WEYL_E_NULL);
         }
         // SAFETY: `len` readable numbers by the caller's promise.
-        let point = if len == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(point, len) } };
+        let point = if len == 0 {
+            &[][..]
+        } else {
+            unsafe { std::slice::from_raw_parts(point, len) }
+        };
         let result = kernels.eval_at(index, point).map_err(|e| code(&e))?;
         // SAFETY: non-null and writable by the caller's promise.
         unsafe { *value = result };
@@ -183,7 +213,13 @@ pub unsafe extern "C" fn weyl_kernel_eval_at(kernels: *const weyl_kernels, index
 /// `kernels` must be null or a live handle; `input` and `output` null or valid for
 /// `len` reads and writes, and not overlapping.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn weyl_kernel_apply(kernels: *const weyl_kernels, index: usize, input: *const f64, output: *mut f64, len: usize) -> c_int {
+pub unsafe extern "C" fn weyl_kernel_apply(
+    kernels: *const weyl_kernels,
+    index: usize,
+    input: *const f64,
+    output: *mut f64,
+    len: usize,
+) -> c_int {
     guarded(|| {
         // SAFETY: forwarded promise.
         let kernels = unsafe { handle(kernels) }?;

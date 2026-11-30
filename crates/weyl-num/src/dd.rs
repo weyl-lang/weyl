@@ -11,8 +11,8 @@
 
 use std::ops::{Add, Div, Mul, Neg, Sub};
 
-use num_bigint::{BigInt, BigUint, Sign};
 use crate::Rational;
+use num_bigint::{BigInt, BigUint, Sign};
 
 /// A double-double number `hi + lo`. The layout is fixed (`hi` then `lo`), so a slice of
 /// them is a slice of `f64` pairs for generated code.
@@ -82,9 +82,9 @@ impl Dd {
         // Horner over 32-bit digits, most significant first; each step is exact until the
         // value exceeds 106 bits, after which it rounds like any double-double product.
         let radix = Self::from_f64(4294967296.0);
-        n.iter_u32_digits()
-            .rev()
-            .fold(Self::ZERO, |acc, d| acc * radix + Self::from_f64(f64::from(d)))
+        n.iter_u32_digits().rev().fold(Self::ZERO, |acc, d| {
+            acc * radix + Self::from_f64(f64::from(d))
+        })
     }
 
     fn from_bigint(n: &BigInt) -> Self {

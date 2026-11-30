@@ -6,13 +6,22 @@ use std::ffi::c_int;
 use crate::FfiError;
 use crate::dense::{SymmetricEigen, check_symmetric};
 
-#[allow(non_camel_case_types, non_snake_case, non_upper_case_globals, dead_code, clippy::all)]
+#[allow(
+    non_camel_case_types,
+    non_snake_case,
+    non_upper_case_globals,
+    dead_code,
+    clippy::all
+)]
 mod sys {
     include!(concat!(env!("OUT_DIR"), "/lapack_abi.rs"));
 }
 
 fn failure(message: String) -> FfiError {
-    FfiError::Backend { backend: "lapack", message }
+    FfiError::Backend {
+        backend: "lapack",
+        message,
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -29,9 +38,12 @@ impl SymmetricEigen for Lapack {
             return Ok(Vec::new());
         }
         if a.iter().any(|x| !x.is_finite()) {
-            return Err(failure("the matrix has an entry that is not finite".to_string()));
+            return Err(failure(
+                "the matrix has an entry that is not finite".to_string(),
+            ));
         }
-        let order = c_int::try_from(n).map_err(|_| failure(format!("dimension {n} does not fit LAPACK's integers")))?;
+        let order = c_int::try_from(n)
+            .map_err(|_| failure(format!("dimension {n} does not fit LAPACK's integers")))?;
         // A symmetric matrix is its own transpose, so row-major is column-major.
         let mut matrix = a.to_vec();
         let mut values = vec![0.0f64; n];
@@ -44,22 +56,51 @@ impl SymmetricEigen for Lapack {
         // writes for these arguments (`a`: n × n, `w`: n, `work`: 1 for a query); the
         // character lengths are passed as gfortran expects.
         unsafe {
-            sys::dsyev_(jobz.as_ptr().cast(), uplo.as_ptr().cast(), &order, matrix.as_mut_ptr(), &order, values.as_mut_ptr(), optimal.as_mut_ptr(), &query, &mut info, 1, 1);
+            sys::dsyev_(
+                jobz.as_ptr().cast(),
+                uplo.as_ptr().cast(),
+                &order,
+                matrix.as_mut_ptr(),
+                &order,
+                values.as_mut_ptr(),
+                optimal.as_mut_ptr(),
+                &query,
+                &mut info,
+                1,
+                1,
+            );
         }
         if info != 0 {
-            return Err(failure(format!("the workspace query returned info = {info}")));
+            return Err(failure(format!(
+                "the workspace query returned info = {info}"
+            )));
         }
         let size = (optimal[0] as usize).max(3 * n);
         let mut work = vec![0.0f64; size];
-        let lwork = c_int::try_from(size).map_err(|_| failure("the workspace does not fit LAPACK's integers".to_string()))?;
+        let lwork = c_int::try_from(size)
+            .map_err(|_| failure("the workspace does not fit LAPACK's integers".to_string()))?;
         // SAFETY: as above, with `work` of `lwork` entries.
         unsafe {
-            sys::dsyev_(jobz.as_ptr().cast(), uplo.as_ptr().cast(), &order, matrix.as_mut_ptr(), &order, values.as_mut_ptr(), work.as_mut_ptr(), &lwork, &mut info, 1, 1);
+            sys::dsyev_(
+                jobz.as_ptr().cast(),
+                uplo.as_ptr().cast(),
+                &order,
+                matrix.as_mut_ptr(),
+                &order,
+                values.as_mut_ptr(),
+                work.as_mut_ptr(),
+                &lwork,
+                &mut info,
+                1,
+                1,
+            );
         }
         match info {
             0 => Ok(values),
             i if i < 0 => Err(failure(format!("argument {} of dsyev is illegal", -i))),
-            i => Err(failure(format!("dsyev did not converge: {i} off-diagonal elements remain"))),
+            i => Err(failure(format!(
+                "dsyev did not converge: {i} off-diagonal elements remain"
+            ))),
         }
     }
 }

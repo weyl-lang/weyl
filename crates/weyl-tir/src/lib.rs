@@ -137,7 +137,13 @@ impl TirKernel {
                         .iter()
                         .zip(exps)
                         .filter(|(_, e)| **e > 0)
-                        .map(|(v, &e)| if e == 1 { v.clone() } else { format!("{v}^{e}") })
+                        .map(|(v, &e)| {
+                            if e == 1 {
+                                v.clone()
+                            } else {
+                                format!("{v}^{e}")
+                            }
+                        })
                         .collect();
                     if mono.is_empty() {
                         c.to_string()

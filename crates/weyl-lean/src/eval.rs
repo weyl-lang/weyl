@@ -72,7 +72,12 @@ impl Env<'_> {
         if name == self.group_name {
             (0..self.group.order).collect()
         } else {
-            self.subgroups.iter().find(|(n, _)| n == name).expect("validated: bound").1.clone()
+            self.subgroups
+                .iter()
+                .find(|(n, _)| n == name)
+                .expect("validated: bound")
+                .1
+                .clone()
         }
     }
 
@@ -96,9 +101,17 @@ impl Env<'_> {
             let weight = match &sum.alt {
                 None => coefficient.clone(),
                 Some((mu, a, b)) => {
-                    let (_, on, cocycle) = self.cocycles.iter().find(|(n, _, _)| n == mu).expect("validated: a cocycle");
+                    let (_, on, cocycle) = self
+                        .cocycles
+                        .iter()
+                        .find(|(n, _, _)| n == mu)
+                        .expect("validated: a cocycle");
                     let elements = self.domain(on);
-                    let local = |t: &GroupTerm| elements.binary_search(&self.element(t)).expect("validated: in the subgroup") as u32;
+                    let local = |t: &GroupTerm| {
+                        elements
+                            .binary_search(&self.element(t))
+                            .expect("validated: in the subgroup") as u32
+                    };
                     let phase = cocycle.commutator_phase(local(a), local(b));
                     let alt = Cyclotomic::root_of_unity(self.n, i64::from(phase), cocycle.den)
                         .expect("the field holds the values of the cocycle");
@@ -125,7 +138,11 @@ impl Env<'_> {
                 if let Some((_, value)) = self.bound.iter().rev().find(|(n, _)| n == v) {
                     return *value;
                 }
-                let at = self.names.iter().position(|n| n == v).expect("validated: bound");
+                let at = self
+                    .names
+                    .iter()
+                    .position(|n| n == v)
+                    .expect("validated: bound");
                 self.values[at]
             }
             GroupTerm::One => 0,
@@ -140,10 +157,16 @@ impl Env<'_> {
             Term::Sum(sum) => Value::Element(self.sum(sum)),
             Term::Unknown(_) => unreachable!("validated: no unknowns in claims"),
             Term::Boundary(name) => {
-                let subgroup = &self.subgroups.iter().find(|(n, _)| n == name).expect("validated: bound").1;
+                let subgroup = &self
+                    .subgroups
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .expect("validated: bound")
+                    .1;
                 let trivial = Cocycle::trivial(subgroup.len() as u32);
                 Value::Element(
-                    RibbonElement::boundary(self.n, subgroup, &trivial).expect("the trivial cocycle is rational"),
+                    RibbonElement::boundary(self.n, subgroup, &trivial)
+                        .expect("the trivial cocycle is rational"),
                 )
             }
             Term::Vacuum => Value::Element(RibbonElement::vacuum(self.n, self.group)),
@@ -202,7 +225,9 @@ pub fn closed_element(
         }
     }
     if twisted(term) {
-        return Err(format!("`{term}` depends on a cocycle, which has no value here"));
+        return Err(format!(
+            "`{term}` depends on a cocycle, which has no value here"
+        ));
     }
     let mut env = Env {
         group,
@@ -222,14 +247,21 @@ pub fn closed_element(
 
 /// Evaluate one claim on a group: one [`Case`] for every choice of the subgroup
 /// parameters among all subgroups (not only up to conjugacy).
-pub fn evaluate_claim(theorem: &Theorem, claim: &Claim, group: &FinGroup) -> Result<Vec<Case>, String> {
+pub fn evaluate_claim(
+    theorem: &Theorem,
+    claim: &Claim,
+    group: &FinGroup,
+) -> Result<Vec<Case>, String> {
     theorem.validate()?;
     // Every choice of the subgroup parameters, abelian where declared so.
     let all = group.subgroups();
     let abelian = |s: &Vec<u32>| s.iter().all(|a| s.iter().all(|b| group.commute(*a, *b)));
     let mut choices: Vec<Vec<(String, Vec<u32>)>> = vec![Vec::new()];
     for name in theorem.subgroups() {
-        let candidates: Vec<&Vec<u32>> = all.iter().filter(|s| !theorem.is_abelian(name) || abelian(s)).collect();
+        let candidates: Vec<&Vec<u32>> = all
+            .iter()
+            .filter(|s| !theorem.is_abelian(name) || abelian(s))
+            .collect();
         choices = choices
             .into_iter()
             .flat_map(|prefix| {
@@ -246,9 +278,17 @@ pub fn evaluate_claim(theorem: &Theorem, claim: &Claim, group: &FinGroup) -> Res
         // Every class of every cocycle parameter on its subgroup.
         let mut cocycle_choices: Vec<Vec<(String, String, Cocycle)>> = vec![Vec::new()];
         for (name, on) in theorem.cocycles() {
-            let elements = &subgroups.iter().find(|(n, _)| n == on).expect("validated: a subgroup").1;
+            let elements = &subgroups
+                .iter()
+                .find(|(n, _)| n == on)
+                .expect("validated: a subgroup")
+                .1;
             let cohomology = weyl_topo::SecondCohomology::compute(&group.subgroup(elements))?;
-            let representatives: Vec<Cocycle> = cohomology.classes().iter().map(|c| cohomology.cocycle(c)).collect();
+            let representatives: Vec<Cocycle> = cohomology
+                .classes()
+                .iter()
+                .map(|c| cohomology.cocycle(c))
+                .collect();
             cocycle_choices = cocycle_choices
                 .into_iter()
                 .flat_map(|prefix| {
@@ -262,7 +302,9 @@ pub fn evaluate_claim(theorem: &Theorem, claim: &Claim, group: &FinGroup) -> Res
         }
         for cocycles in cocycle_choices {
             // The field has to hold the values of the cocycles.
-            let n = cocycles.iter().fold(group.exponent(), |n, (_, _, c)| lcm(n, c.den));
+            let n = cocycles
+                .iter()
+                .fold(group.exponent(), |n, (_, _, c)| lcm(n, c.den));
             // Every assignment of the quantified elements.
             let mut values = vec![0u32; claim.elements.len()];
             let mut witness = None;
@@ -278,7 +320,14 @@ pub fn evaluate_claim(theorem: &Theorem, claim: &Claim, group: &FinGroup) -> Res
                     bound: Vec::new(),
                 };
                 if claim.hypotheses.iter().all(|h| env.prop(h)) && !env.prop(&claim.conclusion) {
-                    witness = Some(claim.elements.iter().cloned().zip(values.iter().copied()).collect());
+                    witness = Some(
+                        claim
+                            .elements
+                            .iter()
+                            .cloned()
+                            .zip(values.iter().copied())
+                            .collect(),
+                    );
                     break;
                 }
                 for v in values.iter_mut() {
@@ -314,7 +363,8 @@ pub fn falsify(theorem: &Theorem) -> Result<FalsifyReport, String> {
     theorem.validate()?;
     let mut checked = Vec::new();
     for name in &theorem.falsify {
-        let group = instance(name).ok_or_else(|| format!("`{name}` is not a known finite group"))?;
+        let group =
+            instance(name).ok_or_else(|| format!("`{name}` is not a known finite group"))?;
         for claim in &theorem.claims {
             let cases = evaluate_claim(theorem, claim, &group)?;
             if let Some(case) = cases.iter().find(|c| !c.holds) {

@@ -67,22 +67,33 @@ fn squash(text: &str) -> String {
 
 /// Whether `name` occurs in `text` as a whole identifier.
 fn mentions(text: &str, name: &str) -> bool {
-    let is_ident = |c: char| c.is_alphanumeric() || c == '_' || ('₀'..='₉').contains(&c) || c == '\'';
+    let is_ident =
+        |c: char| c.is_alphanumeric() || c == '_' || ('₀'..='₉').contains(&c) || c == '\'';
     text.match_indices(name).any(|(at, _)| {
         let before = text[..at].chars().next_back().is_none_or(|c| !is_ident(c));
-        let after = text[at + name.len()..].chars().next().is_none_or(|c| !is_ident(c));
+        let after = text[at + name.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !is_ident(c));
         before && after
     })
 }
 
 /// `for G = S₃` or `for G ∈ {S₃, D₄}` at the end of a statement.
 fn instances_of(text: &str, group: &str) -> Option<(usize, Vec<String>)> {
-    for (pattern, braces) in [(format!("for {group} ∈"), true), (format!("for {group} ="), false)] {
+    for (pattern, braces) in [
+        (format!("for {group} ∈"), true),
+        (format!("for {group} ="), false),
+    ] {
         if let Some(at) = text.rfind(&pattern) {
             let rest = text[at + pattern.len()..].trim();
             let names: Vec<String> = if braces {
                 let inside = rest.strip_prefix('{')?.split('}').next()?;
-                inside.split(',').map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).collect()
+                inside
+                    .split(',')
+                    .map(|n| n.trim().to_string())
+                    .filter(|n| !n.is_empty())
+                    .collect()
             } else {
                 // Up to the next comma: `for G = S₃, K ∈ subgroups(S₃)`.
                 vec![rest.split(',').next()?.trim().to_string()]
@@ -96,7 +107,8 @@ fn instances_of(text: &str, group: &str) -> Option<(usize, Vec<String>)> {
 /// A theorem whose quantifier names declared parameters without kinds
 /// (`for all G, K : statement`), rewritten with the kinds of their declarations.
 fn with_kinds(raw: &str, declared: &[String], program: &ExactProgram) -> String {
-    let Some((name, names, statement)) = crate::gauge_model::inherited_quantifier(raw, declared) else {
+    let Some((name, names, statement)) = crate::gauge_model::inherited_quantifier(raw, declared)
+    else {
         return raw.to_string();
     };
     let kinded: Vec<String> = names
@@ -111,7 +123,10 @@ fn with_kinds(raw: &str, declared: &[String], program: &ExactProgram) -> String 
         None => (statement, String::new()),
     };
     let header = name.map_or_else(|| "theorem".to_string(), |n| format!("theorem {n}:"));
-    format!("{header}\n  for all {}\n  claim {claim}{falsify}", kinded.join(", "))
+    format!(
+        "{header}\n  for all {}\n  claim {claim}{falsify}",
+        kinded.join(", ")
+    )
 }
 
 /// The static analysis of the exact-layer statements of a parsed program.
@@ -134,17 +149,27 @@ pub fn analyze(root: &SyntaxNode, file: FileId) -> ExactProgram {
         let span = stmt.span(file);
         match stmt.kind() {
             SyntaxKind::GivenStmt => {
-                let Some((names, kind)) = text.strip_prefix("given").and_then(|t| t.split_once(':')) else {
+                let Some((names, kind)) =
+                    text.strip_prefix("given").and_then(|t| t.split_once(':'))
+                else {
                     continue;
                 };
-                let names: Vec<String> = names.split(',').map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).collect();
+                let names: Vec<String> = names
+                    .split(',')
+                    .map(|n| n.trim().to_string())
+                    .filter(|n| !n.is_empty())
+                    .collect();
                 let kind = kind.trim();
                 if kind == "finite group" {
                     out.groups.extend(names);
                 } else if let Some(of) = kind.strip_prefix("subgroup of ") {
-                    out.subgroups.extend(names.into_iter().map(|n| (n, of.trim().to_string())));
+                    out.subgroups
+                        .extend(names.into_iter().map(|n| (n, of.trim().to_string())));
                 } else if let Some(algebra) = kind.strip_prefix("unknown coefficients of ") {
-                    let group = algebra.trim().strip_prefix("Ribbon(").and_then(|g| g.strip_suffix(')'));
+                    let group = algebra
+                        .trim()
+                        .strip_prefix("Ribbon(")
+                        .and_then(|g| g.strip_suffix(')'));
                     match group {
                         Some(g) => out.unknowns.extend(names.into_iter().map(|n| (n, g.trim().to_string()))),
                         None => out.diagnostics.push(error(
@@ -158,7 +183,10 @@ pub fn analyze(root: &SyntaxNode, file: FileId) -> ExactProgram {
                 }
             }
             SyntaxKind::DefineStmt => {
-                if let Some(name) = text.strip_prefix("define").and_then(|t| t.split(['≔', '(', '[', ':']).next()) {
+                if let Some(name) = text
+                    .strip_prefix("define")
+                    .and_then(|t| t.split(['≔', '(', '[', ':']).next())
+                {
                     other_names.push(name.trim().to_string());
                 }
             }
@@ -169,7 +197,9 @@ pub fn analyze(root: &SyntaxNode, file: FileId) -> ExactProgram {
                     }
                 }
             }
-            SyntaxKind::ExpandStmt | SyntaxKind::EstimateStmt | SyntaxKind::CompareStmt => out.pure = false,
+            SyntaxKind::ExpandStmt | SyntaxKind::EstimateStmt | SyntaxKind::CompareStmt => {
+                out.pure = false
+            }
             _ => {}
         }
     }
@@ -181,14 +211,19 @@ pub fn analyze(root: &SyntaxNode, file: FileId) -> ExactProgram {
                 .find(|s| s.kind() == SyntaxKind::GivenStmt && mentions(&s.trimmed_text(), &name))
                 .map_or_else(|| root.span(file), |s| s.span(file));
             out.diagnostics.push(
-                error(DiagCode::E0370, span, format!("`{group}` in `Ribbon({group})` is not a declared finite group"))
-                    .with_help(format!("write `given {group} : finite group`")),
+                error(
+                    DiagCode::E0370,
+                    span,
+                    format!("`{group}` in `Ribbon({group})` is not a declared finite group"),
+                )
+                .with_help(format!("write `given {group} : finite group`")),
             );
         }
     }
 
     out.gauge = crate::gauge_model::analyze(root, file, &out.groups, &out.subgroups);
-    out.diagnostics.extend(out.gauge.diagnostics.iter().cloned());
+    out.diagnostics
+        .extend(out.gauge.diagnostics.iter().cloned());
     if out.gauge.active {
         out.pure = true;
     }
@@ -202,7 +237,9 @@ pub fn analyze(root: &SyntaxNode, file: FileId) -> ExactProgram {
                 span,
                 format!("`{name}` is not an exact quantity and cannot enter {what}"),
             )
-            .with_note("only group elements, subgroups, ribbon elements and unknowns are exact here"),
+            .with_note(
+                "only group elements, subgroups, ribbon elements and unknowns are exact here",
+            ),
             _ if e.not_a_kind => error(DiagCode::E0101, span, e.message.clone()),
             _ => error(DiagCode::E0002, span, format!("in {what}: {}", e.message)),
         }
@@ -215,9 +252,15 @@ pub fn analyze(root: &SyntaxNode, file: FileId) -> ExactProgram {
         match stmt.kind() {
             // A statement about the lattice operators is the lattice model's.
             SyntaxKind::TheoremStmt if out.gauge.theorems.iter().any(|t| t.span == span) => {}
-            SyntaxKind::TheoremStmt => match parse_theorem(&with_kinds(&raw, &declared, &out), &format!("theorem_{}", index + 1)) {
+            SyntaxKind::TheoremStmt => match parse_theorem(
+                &with_kinds(&raw, &declared, &out),
+                &format!("theorem_{}", index + 1),
+            ) {
                 Ok(theorem) => {
-                    let unknown_instance = theorem.falsify.iter().find(|n| library::instance(n).is_none());
+                    let unknown_instance = theorem
+                        .falsify
+                        .iter()
+                        .find(|n| library::instance(n).is_none());
                     match unknown_instance {
                         Some(name) => out.diagnostics.push(error(
                             DiagCode::E0002,
@@ -227,22 +270,39 @@ pub fn analyze(root: &SyntaxNode, file: FileId) -> ExactProgram {
                         None => out.theorems.push((theorem, span)),
                     }
                 }
-                Err(e) => out.diagnostics.push(explain(&e, &other_names, span, "a theorem")),
+                Err(e) => out
+                    .diagnostics
+                    .push(explain(&e, &other_names, span, "a theorem")),
             },
             SyntaxKind::SolveStmt => {
                 let Some(rest) = text.strip_prefix("solve for ") else {
-                    out.diagnostics.push(error(DiagCode::E0002, span, "expected `solve for <unknown> such that <equations>`".to_string()));
+                    out.diagnostics.push(error(
+                        DiagCode::E0002,
+                        span,
+                        "expected `solve for <unknown> such that <equations>`".to_string(),
+                    ));
                     continue;
                 };
                 let Some((unknown, body)) = rest.split_once(" such that ") else {
-                    out.diagnostics.push(error(DiagCode::E0002, span, "expected `such that` after the unknown".to_string()));
+                    out.diagnostics.push(error(
+                        DiagCode::E0002,
+                        span,
+                        "expected `such that` after the unknown".to_string(),
+                    ));
                     continue;
                 };
                 let unknown = unknown.trim().to_string();
-                let Some((_, group)) = out.unknowns.iter().find(|(n, _)| *n == unknown).cloned() else {
+                let Some((_, group)) = out.unknowns.iter().find(|(n, _)| *n == unknown).cloned()
+                else {
                     out.diagnostics.push(
-                        error(DiagCode::E0374, span, format!("`{unknown}` is not declared as an unknown"))
-                            .with_help(format!("write `given {unknown} : unknown coefficients of Ribbon(G)`")),
+                        error(
+                            DiagCode::E0374,
+                            span,
+                            format!("`{unknown}` is not declared as an unknown"),
+                        )
+                        .with_help(format!(
+                            "write `given {unknown} : unknown coefficients of Ribbon(G)`"
+                        )),
                     );
                     continue;
                 };
@@ -263,23 +323,37 @@ pub fn analyze(root: &SyntaxNode, file: FileId) -> ExactProgram {
                 }
                 let scope = Scope {
                     group: group.clone(),
-                    subgroups: out.subgroups.iter().filter(|(_, g)| *g == group).map(|(n, _)| n.clone()).collect(),
+                    subgroups: out
+                        .subgroups
+                        .iter()
+                        .filter(|(_, g)| *g == group)
+                        .map(|(n, _)| n.clone())
+                        .collect(),
                     unknowns: vec![unknown.clone()],
                     ..Scope::default()
                 };
                 let equations = match parse_equations(&body, &scope) {
                     Ok(equations) if !equations.is_empty() => equations,
                     Ok(_) => {
-                        out.diagnostics.push(error(DiagCode::E0002, span, "a `solve` statement needs at least one equation".to_string()));
+                        out.diagnostics.push(error(
+                            DiagCode::E0002,
+                            span,
+                            "a `solve` statement needs at least one equation".to_string(),
+                        ));
                         continue;
                     }
                     Err(e) => {
-                        out.diagnostics.push(explain(&e, &other_names, span, "a `solve` equation"));
+                        out.diagnostics
+                            .push(explain(&e, &other_names, span, "a `solve` equation"));
                         continue;
                     }
                 };
                 if equations.iter().any(|p| matches!(p, Prop::GroupEq(..))) {
-                    out.diagnostics.push(error(DiagCode::E0002, span, "`solve` equations are between ribbon elements".to_string()));
+                    out.diagnostics.push(error(
+                        DiagCode::E0002,
+                        span,
+                        "`solve` equations are between ribbon elements".to_string(),
+                    ));
                     continue;
                 }
                 if let Some(k) = &modulo
@@ -294,7 +368,11 @@ pub fn analyze(root: &SyntaxNode, file: FileId) -> ExactProgram {
                     continue;
                 }
                 if let Some(bad) = instances.iter().find(|n| library::instance(n).is_none()) {
-                    out.diagnostics.push(error(DiagCode::E0002, span, format!("`{bad}` is not a known finite group")));
+                    out.diagnostics.push(error(
+                        DiagCode::E0002,
+                        span,
+                        format!("`{bad}` is not a known finite group"),
+                    ));
                     continue;
                 }
                 let stmt = SolveStmt {
@@ -380,14 +458,31 @@ impl Symbolic<'_> {
         let order = self.group.order;
         Ok(match t {
             Term::Unknown(_) => (0..order * order)
-                .map(|i| ((i / order, i % order), Poly::var(self.n, self.vars(), i as usize)))
+                .map(|i| {
+                    (
+                        (i / order, i % order),
+                        Poly::var(self.n, self.vars(), i as usize),
+                    )
+                })
                 .collect(),
-            Term::Label(..) => return Err(format!("`{t}` is a basis label; write a sum of basis elements")),
-            Term::Boundary(_) | Term::Vacuum | Term::Sum(_) => {
-                self.constant(&eval::closed_element(t, self.group, &self.stmt.group, self.subgroups)?)
+            Term::Label(..) => {
+                return Err(format!(
+                    "`{t}` is a basis label; write a sum of basis elements"
+                ));
             }
-            Term::S(a) => self.term(a)?.into_iter().map(|((g, h), p)| ((h, self.group.inverse(g)), p)).collect(),
-            Term::T(a) => self.term(a)?.into_iter().map(|((g, h), p)| ((g, self.group.multiply(g, h)), p)).collect(),
+            Term::Boundary(_) | Term::Vacuum | Term::Sum(_) => self.constant(
+                &eval::closed_element(t, self.group, &self.stmt.group, self.subgroups)?,
+            ),
+            Term::S(a) => self
+                .term(a)?
+                .into_iter()
+                .map(|((g, h), p)| ((h, self.group.inverse(g)), p))
+                .collect(),
+            Term::T(a) => self
+                .term(a)?
+                .into_iter()
+                .map(|((g, h), p)| ((g, self.group.multiply(g, h)), p))
+                .collect(),
             Term::Mul(a, b) => {
                 let (a, b) = (self.term(a)?, self.term(b)?);
                 let mut out = PolyRibbon::new();
@@ -406,7 +501,9 @@ impl Symbolic<'_> {
     fn equations(&self) -> Result<Vec<Poly>, String> {
         let mut out = Vec::new();
         for prop in &self.stmt.equations {
-            let Prop::Eq(lhs, rhs) = prop else { unreachable!("checked in `analyze`") };
+            let Prop::Eq(lhs, rhs) = prop else {
+                unreachable!("checked in `analyze`")
+            };
             let mut difference = self.term(lhs)?;
             for (key, p) in self.term(rhs)? {
                 let minus = p.scale(&Cyclotomic::from_i64(self.n, -1));
@@ -423,16 +520,26 @@ fn acting(stmt: &SolveStmt, group: &FinGroup, subgroups: &[(String, Vec<u32>)]) 
     match &stmt.modulo {
         None => vec![0],
         Some(k) if *k == stmt.group => (0..group.order).collect(),
-        Some(k) => subgroups.iter().find(|(n, _)| n == k).map(|(_, e)| e.clone()).unwrap_or_else(|| vec![0]),
+        Some(k) => subgroups
+            .iter()
+            .find(|(n, _)| n == k)
+            .map(|(_, e)| e.clone())
+            .unwrap_or_else(|| vec![0]),
     }
 }
 
 /// Every assignment of the subgroup parameters the equations mention.
-fn subgroup_choices(stmt: &SolveStmt, declared: &[(String, String)], group: &FinGroup) -> Vec<Vec<(String, Vec<u32>)>> {
+fn subgroup_choices(
+    stmt: &SolveStmt,
+    declared: &[(String, String)],
+    group: &FinGroup,
+) -> Vec<Vec<(String, Vec<u32>)>> {
     fn uses(t: &Term, name: &str) -> bool {
         match t {
             Term::Boundary(h) => h == name,
-            Term::Sum(s) => s.inv_card.as_deref() == Some(name) || s.binders.iter().any(|(_, d)| d == name),
+            Term::Sum(s) => {
+                s.inv_card.as_deref() == Some(name) || s.binders.iter().any(|(_, d)| d == name)
+            }
             Term::S(a) | Term::T(a) => uses(a, name),
             Term::Mul(a, b) => uses(a, name) || uses(b, name),
             Term::Label(..) | Term::Vacuum | Term::Unknown(_) => false,
@@ -443,7 +550,10 @@ fn subgroup_choices(stmt: &SolveStmt, declared: &[(String, String)], group: &Fin
         .filter(|(name, of)| {
             *of == stmt.group
                 && (stmt.modulo.as_ref() == Some(name)
-                    || stmt.equations.iter().any(|p| matches!(p, Prop::Eq(a, b) if uses(a, name) || uses(b, name))))
+                    || stmt
+                        .equations
+                        .iter()
+                        .any(|p| matches!(p, Prop::Eq(a, b) if uses(a, name) || uses(b, name))))
         })
         .map(|(name, _)| name)
         .collect();
@@ -465,7 +575,11 @@ fn subgroup_choices(stmt: &SolveStmt, declared: &[(String, String)], group: &Fin
 }
 
 /// T-Solve: conjugation by every acting element maps the equation set to itself.
-fn check_invariance(stmt: &SolveStmt, declared: &[(String, String)], group: &FinGroup) -> Result<(), String> {
+fn check_invariance(
+    stmt: &SolveStmt,
+    declared: &[(String, String)],
+    group: &FinGroup,
+) -> Result<(), String> {
     // Every choice of the subgroup parameters the statement uses is checked.
     for subgroups in subgroup_choices(stmt, declared, group) {
         let symbolic = Symbolic {
@@ -543,23 +657,53 @@ pub struct FamilySummary {
 fn describe(component: &Component) -> Option<(usize, String, &[Poly])> {
     match component {
         Component::Point(_) => None,
-        Component::ClosedPoint { degree, minimal, ideal, .. } => Some((
+        Component::ClosedPoint {
+            degree,
+            minimal,
+            ideal,
+            ..
+        } => Some((
             0,
-            format!("{degree} points conjugate over Q(ζ), roots of an irreducible polynomial of degree {} in a linear form", minimal.degree()),
+            format!(
+                "{degree} points conjugate over Q(ζ), roots of an irreducible polynomial of degree {} in a linear form",
+                minimal.degree()
+            ),
             ideal,
         )),
-        Component::Family { dimension, degree, ideal, sheets, parametrization, .. } => {
+        Component::Family {
+            dimension,
+            degree,
+            ideal,
+            sheets,
+            parametrization,
+            ..
+        } => {
             let degree = degree.map_or(String::new(), |d| format!(", degree {d}"));
             let shape = match (parametrization, sheets) {
-                (Some(p), _) => format!("polynomial parametrization by {} parameter(s)", p.parameters.len()),
+                (Some(p), _) => format!(
+                    "polynomial parametrization by {} parameter(s)",
+                    p.parameters.len()
+                ),
                 (None, Some((_, count))) => format!("{count} sheets over its free unknowns"),
                 (None, None) => "no parametrization".to_string(),
             };
-            Some((*dimension, format!("irreducible family of dimension {dimension}{degree}; {shape}"), ideal))
+            Some((
+                *dimension,
+                format!("irreducible family of dimension {dimension}{degree}; {shape}"),
+                ideal,
+            ))
         }
-        Component::Unresolved { dimension, points, ideal } => {
+        Component::Unresolved {
+            dimension,
+            points,
+            ideal,
+        } => {
             let size = points.map_or(String::new(), |k| format!(", {k} points"));
-            Some((*dimension, format!("part of dimension {dimension}{size}, NOT proved irreducible"), ideal))
+            Some((
+                *dimension,
+                format!("part of dimension {dimension}{size}, NOT proved irreducible"),
+                ideal,
+            ))
         }
     }
 }
@@ -571,7 +715,8 @@ pub fn solve_on(
     instance: &str,
     limits: GroebnerLimits,
 ) -> Result<Vec<SolveOutcome>, String> {
-    let group = library::instance(instance).ok_or_else(|| format!("`{instance}` is not a known finite group"))?;
+    let group = library::instance(instance)
+        .ok_or_else(|| format!("`{instance}` is not a known finite group"))?;
     let n = group.exponent();
     let order = group.order;
     let constructed = constructed_boundaries(&group)?;
@@ -608,7 +753,10 @@ pub fn solve_on(
             for &x in &by {
                 let moved = solutions[i].conjugated(&group, x);
                 let j = solutions.iter().position(|s| *s == moved).ok_or_else(|| {
-                    format!("the solutions are not closed under `modulo {}`", stmt.modulo.as_deref().unwrap_or(""))
+                    format!(
+                        "the solutions are not closed under `modulo {}`",
+                        stmt.modulo.as_deref().unwrap_or("")
+                    )
                 })?;
                 if orbit_of[j].is_none() {
                     orbit_of[j] = Some(orbits.len());
@@ -619,16 +767,33 @@ pub fn solve_on(
             orbits.push(orbit);
         }
         // The action on the unknowns: the coefficient of (g, h) moves to (g^x, h^x).
-        let described: Vec<(usize, String, &[Poly])> = raw.components.iter().filter_map(describe).collect();
+        let described: Vec<(usize, String, &[Poly])> =
+            raw.components.iter().filter_map(describe).collect();
         let mut families = Vec::new();
         if !described.is_empty() {
             let permutations: Vec<Vec<usize>> = by
                 .iter()
-                .map(|&x| (0..unknowns as u32).map(|i| (group.conjugate(i / order, x) * order + group.conjugate(i % order, x)) as usize).collect())
+                .map(|&x| {
+                    (0..unknowns as u32)
+                        .map(|i| {
+                            (group.conjugate(i / order, x) * order + group.conjugate(i % order, x))
+                                as usize
+                        })
+                        .collect()
+                })
                 .collect();
-            let ideals: Vec<Vec<Poly>> = described.iter().map(|(_, _, ideal)| ideal.to_vec()).collect();
-            let action = weyl_num::solve::decompose::orbits(n, unknowns, &ideals, &permutations, limits)
-                .map_err(|e| format!("the components are not closed under `modulo {}`: {e}", stmt.modulo.as_deref().unwrap_or("")))?;
+            let ideals: Vec<Vec<Poly>> = described
+                .iter()
+                .map(|(_, _, ideal)| ideal.to_vec())
+                .collect();
+            let action =
+                weyl_num::solve::decompose::orbits(n, unknowns, &ideals, &permutations, limits)
+                    .map_err(|e| {
+                        format!(
+                            "the components are not closed under `modulo {}`: {e}",
+                            stmt.modulo.as_deref().unwrap_or("")
+                        )
+                    })?;
             for (i, (dimension, description, _)) in described.iter().enumerate() {
                 families.push(FamilySummary {
                     description: description.clone(),
@@ -702,7 +867,9 @@ fn check_operator_theorem(
     lean: bool,
 ) -> OperatorStatus {
     use weyl_lean::lean::{LeanProject, foreign_axioms};
-    use weyl_lean::prove::{Outcome, PortfolioPolicy, ProofBudget, RecordedPolicy, Sandbox, TacticPolicy, search};
+    use weyl_lean::prove::{
+        Outcome, PortfolioPolicy, ProofBudget, RecordedPolicy, Sandbox, TacticPolicy, search,
+    };
     match gauge.falsify(theorem) {
         Ok(Some(counterexample)) => return OperatorStatus::Refuted(counterexample),
         Ok(None) => {}
@@ -718,7 +885,9 @@ fn check_operator_theorem(
     let project = LeanProject::discover();
     let (mut compared, mut skipped) = (Vec::new(), Vec::new());
     for name in &theorem.falsify {
-        let Some(group) = library::instance(name) else { continue };
+        let Some(group) = library::instance(name) else {
+            continue;
+        };
         match gauge.lean_instance_source(theorem, &group) {
             Err(reason) => return OperatorStatus::NotTranslated(reason),
             Ok(None) => skipped.push(name.clone()),
@@ -737,7 +906,8 @@ fn check_operator_theorem(
                             .axioms_of(n)
                             .map(|a| foreign_axioms(&a, &[]))
                             .unwrap_or_else(|| vec!["(no axiom report)".to_string()]);
-                        (!foreign.is_empty()).then(|| format!("{n} depends on {}", foreign.join(", ")))
+                        (!foreign.is_empty())
+                            .then(|| format!("{n} depends on {}", foreign.join(", ")))
                     });
                 }
                 if let Some(reason) = disagreement {
@@ -756,7 +926,12 @@ fn check_operator_theorem(
     policies.push(Box::new(PortfolioPolicy::default()));
     let mut last = None;
     for mut policy in policies {
-        let mut sandbox = Sandbox::new(&project, &theorem.name, statement.clone(), ProofBudget::default());
+        let mut sandbox = Sandbox::new(
+            &project,
+            &theorem.name,
+            statement.clone(),
+            ProofBudget::default(),
+        );
         match search(&mut sandbox, policy.as_mut()) {
             Ok(report) => {
                 let proved = matches!(report.outcome, Outcome::Proved { .. });
@@ -790,11 +965,16 @@ impl ExactReport {
     /// Whether nothing failed: every solve ran and every theorem is proved or assumed.
     pub fn ok(&self) -> bool {
         !self.diagnostics.iter().any(Diagnostic::is_error)
-            && self.operator_theorems.iter().all(|(_, status)| match status {
-                OperatorStatus::NotSent => true,
-                OperatorStatus::Checked { proof, .. } => matches!(proof.outcome, weyl_lean::prove::Outcome::Proved { .. }),
-                _ => false,
-            })
+            && self
+                .operator_theorems
+                .iter()
+                .all(|(_, status)| match status {
+                    OperatorStatus::NotSent => true,
+                    OperatorStatus::Checked { proof, .. } => {
+                        matches!(proof.outcome, weyl_lean::prove::Outcome::Proved { .. })
+                    }
+                    _ => false,
+                })
             && self.theorems.iter().all(|(_, status)| match status {
                 Ok(weyl_lean::TheoremStatus::Checked(claims)) => claims
                     .iter()
@@ -812,16 +992,27 @@ pub fn execute(program: &ExactProgram, lean: bool) -> ExactReport {
             report.diagnostics.push(
                 Diagnostic::error(
                     DiagCode::E0374,
-                    format!("`solve for {}` has no finite instance of `{}` to solve on", stmt.unknown, stmt.group),
+                    format!(
+                        "`solve for {}` has no finite instance of `{}` to solve on",
+                        stmt.unknown, stmt.group
+                    ),
                 )
                 .with_primary_label(stmt.span, "here")
-                .with_help(format!("end the statement with `for {} = S₃`, or add a `check … for {} = S₃`", stmt.group, stmt.group)),
+                .with_help(format!(
+                    "end the statement with `for {} = S₃`, or add a `check … for {} = S₃`",
+                    stmt.group, stmt.group
+                )),
             );
             continue;
         }
         let mut outcomes = Vec::new();
         for instance in &stmt.instances {
-            match solve_on(stmt, &program.subgroups, instance, GroebnerLimits::default()) {
+            match solve_on(
+                stmt,
+                &program.subgroups,
+                instance,
+                GroebnerLimits::default(),
+            ) {
                 Ok(found) => {
                     for outcome in &found {
                         if outcome.dimension.is_some_and(|d| d > 0) {
@@ -842,8 +1033,11 @@ pub fn execute(program: &ExactProgram, lean: bool) -> ExactReport {
                     outcomes.extend(found);
                 }
                 Err(reason) => report.diagnostics.push(
-                    Diagnostic::error(DiagCode::E0374, format!("`solve` failed on {instance}: {reason}"))
-                        .with_primary_label(stmt.span, "here"),
+                    Diagnostic::error(
+                        DiagCode::E0374,
+                        format!("`solve` failed on {instance}: {reason}"),
+                    )
+                    .with_primary_label(stmt.span, "here"),
                 ),
             }
         }
@@ -855,7 +1049,10 @@ pub fn execute(program: &ExactProgram, lean: bool) -> ExactReport {
             report.diagnostics.push(
                 Diagnostic::error(
                     DiagCode::E0303,
-                    format!("theorem `{}` is false: `{}` fails on {counterexample}", theorem.name, theorem.text),
+                    format!(
+                        "theorem `{}` is false: `{}` fails on {counterexample}",
+                        theorem.name, theorem.text
+                    ),
                 )
                 .with_primary_label(theorem.span, "refuted by a finite instance"),
             );
@@ -879,7 +1076,9 @@ pub fn execute(program: &ExactProgram, lean: bool) -> ExactReport {
                         .claims
                         .iter()
                         .find(|c| c.name == claim)
-                        .and_then(|c| weyl_lean::translate::translate_claim(&theorem_for_policy, c).ok())
+                        .and_then(|c| {
+                            weyl_lean::translate::translate_claim(&theorem_for_policy, c).ok()
+                        })
                         .and_then(|t| library::recorded_for(&t.statement));
                     let _ = &name;
                     match recorded {
@@ -909,22 +1108,33 @@ pub fn render(program: &ExactProgram, report: &ExactReport) -> String {
     use weyl_lean::{ClaimStatus, TheoremStatus};
     let mut out = crate::gauge_model::render(&program.gauge);
     for ((name, found), theorem) in report.operator_theorems.iter().zip(&program.gauge.theorems) {
-        let instances =
-            if theorem.falsify.is_empty() { "any instance (none named)".to_string() } else { theorem.falsify.join(", ") };
+        let instances = if theorem.falsify.is_empty() {
+            "any instance (none named)".to_string()
+        } else {
+            theorem.falsify.join(", ")
+        };
         let group = &program.gauge.names.group;
         let _ = writeln!(out, "theorem {name}: `{}`", theorem.text);
         let _ = match found {
-            OperatorStatus::Refuted(counterexample) => writeln!(out, "  REFUTED on {counterexample}"),
+            OperatorStatus::Refuted(counterexample) => {
+                writeln!(out, "  REFUTED on {counterexample}")
+            }
             OperatorStatus::Failed(reason) => writeln!(out, "  not checked: {reason}"),
             OperatorStatus::NotSent => {
-                writeln!(out, "  no counterexample on {instances}; not sent to Lean; NOT proved for every {group}")
+                writeln!(
+                    out,
+                    "  no counterexample on {instances}; not sent to Lean; NOT proved for every {group}"
+                )
             }
             OperatorStatus::NotTranslated(reason) => writeln!(
                 out,
                 "  no counterexample on {instances}; NOT proved for every {group}: no Lean translation ({reason})"
             ),
             OperatorStatus::TranslationMismatch(reason) => {
-                writeln!(out, "  the Lean translation disagrees with the kernel {reason}; nothing was proved")
+                writeln!(
+                    out,
+                    "  the Lean translation disagrees with the kernel {reason}; nothing was proved"
+                )
             }
             OperatorStatus::Checked {
                 compared,
@@ -935,7 +1145,11 @@ pub fn render(program: &ExactProgram, report: &ExactReport) -> String {
                 let _ = writeln!(
                     out,
                     "  Lean agrees with the kernel on: {}{}",
-                    if compared.is_empty() { "(nothing)".to_string() } else { compared.join(", ") },
+                    if compared.is_empty() {
+                        "(nothing)".to_string()
+                    } else {
+                        compared.join(", ")
+                    },
                     if skipped.is_empty() {
                         String::new()
                     } else {
@@ -951,7 +1165,10 @@ pub fn render(program: &ExactProgram, report: &ExactReport) -> String {
                         axioms.join(", ")
                     ),
                     weyl_lean::prove::Outcome::Open { goals } => {
-                        writeln!(out, "  NOT proved for every {group}; remaining goals:\n{goals}")
+                        writeln!(
+                            out,
+                            "  NOT proved for every {group}; remaining goals:\n{goals}"
+                        )
                     }
                     weyl_lean::prove::Outcome::Rejected { reason } => {
                         writeln!(out, "  NOT proved for every {group}; rejected: {reason}")
@@ -963,7 +1180,11 @@ pub fn render(program: &ExactProgram, report: &ExactReport) -> String {
     for (index, outcomes) in &report.solved {
         let stmt = &program.solves[*index];
         for o in outcomes {
-            let _ = write!(out, "solve for {} on {} = {}", stmt.unknown, stmt.group, o.instance);
+            let _ = write!(
+                out,
+                "solve for {} on {} = {}",
+                stmt.unknown, stmt.group, o.instance
+            );
             for (name, elements) in &o.subgroups {
                 let _ = write!(out, ", {name} = {elements:?}");
             }
@@ -972,7 +1193,10 @@ pub fn render(program: &ExactProgram, report: &ExactReport) -> String {
                 ": {} unknowns, {} after linear elimination",
                 o.unknowns, o.free_unknowns
             );
-            let modulo = stmt.modulo.as_ref().map_or(String::new(), |k| format!(" modulo {k}"));
+            let modulo = stmt
+                .modulo
+                .as_ref()
+                .map_or(String::new(), |k| format!(" modulo {k}"));
             let _ = writeln!(
                 out,
                 "  {} solution(s) in {} orbit(s){modulo}; {}",
@@ -981,22 +1205,36 @@ pub fn render(program: &ExactProgram, report: &ExactReport) -> String {
                 if o.complete && o.unresolved == 0 {
                     "the list is complete".to_string()
                 } else if o.complete && o.irreducible {
-                    format!("{} further irreducible component(s) are not points over Q(ζ); the decomposition is complete and verified", o.unresolved)
+                    format!(
+                        "{} further irreducible component(s) are not points over Q(ζ); the decomposition is complete and verified",
+                        o.unresolved
+                    )
                 } else if o.complete {
-                    format!("{} further part(s) are not points over Q(ζ), not all proved irreducible", o.unresolved)
+                    format!(
+                        "{} further part(s) are not points over Q(ζ), not all proved irreducible",
+                        o.unresolved
+                    )
                 } else {
                     "the search is NOT complete".to_string()
                 }
             );
             for (orbit, known) in o.orbits.iter().zip(&o.known) {
                 let label = match known {
-                    Some((subgroup, class)) if class.iter().all(|k| *k == 0) => format!("A_H for H = {subgroup:?}"),
-                    Some((subgroup, class)) => format!("A_H^μ for H = {subgroup:?}, [μ] = {class:?}"),
+                    Some((subgroup, class)) if class.iter().all(|k| *k == 0) => {
+                        format!("A_H for H = {subgroup:?}")
+                    }
+                    Some((subgroup, class)) => {
+                        format!("A_H^μ for H = {subgroup:?}, [μ] = {class:?}")
+                    }
                     None => "not one of the constructed boundaries A_H^μ".to_string(),
                 };
                 let _ = writeln!(out, "    orbit of {}: {label}", orbit.len());
             }
-            let acting = if stmt.modulo.is_some() { "acting elements" } else { "acting element" };
+            let acting = if stmt.modulo.is_some() {
+                "acting elements"
+            } else {
+                "acting element"
+            };
             for family in &o.families {
                 let _ = writeln!(
                     out,
@@ -1004,7 +1242,11 @@ pub fn render(program: &ExactProgram, report: &ExactReport) -> String {
                     family.orbit,
                     family.description,
                     family.stabilizer,
-                    if family.pointwise { "each fixing it point by point" } else { "not all fixing it point by point" }
+                    if family.pointwise {
+                        "each fixing it point by point"
+                    } else {
+                        "not all fixing it point by point"
+                    }
                 );
             }
             for note in &o.notes {
@@ -1027,22 +1269,38 @@ pub fn render(program: &ExactProgram, report: &ExactReport) -> String {
                 );
             }
             Ok(TheoremStatus::Checked(claims)) => {
-                let _ = writeln!(out, "theorem {name}: no counterexample; Lean agrees with the kernel on the instances");
+                let _ = writeln!(
+                    out,
+                    "theorem {name}: no counterexample; Lean agrees with the kernel on the instances"
+                );
                 for (claim, status) in claims {
                     let _ = match status {
                         ClaimStatus::Proved(r) => match &r.outcome {
                             Outcome::Proved { axioms, .. } => {
-                                writeln!(out, "  {claim}: proved by Lean's kernel (axioms: {})", axioms.join(", "))
+                                writeln!(
+                                    out,
+                                    "  {claim}: proved by Lean's kernel (axioms: {})",
+                                    axioms.join(", ")
+                                )
                             }
                             _ => unreachable!("a proved claim has a proved outcome"),
                         },
                         ClaimStatus::Unproved(r) => match &r.outcome {
-                            Outcome::Open { goals } => writeln!(out, "  {claim}: NOT proved; remaining goals:\n{goals}"),
-                            Outcome::Rejected { reason } => writeln!(out, "  {claim}: NOT proved; rejected: {reason}"),
-                            Outcome::Proved { .. } => unreachable!("an unproved claim has no proof"),
+                            Outcome::Open { goals } => {
+                                writeln!(out, "  {claim}: NOT proved; remaining goals:\n{goals}")
+                            }
+                            Outcome::Rejected { reason } => {
+                                writeln!(out, "  {claim}: NOT proved; rejected: {reason}")
+                            }
+                            Outcome::Proved { .. } => {
+                                unreachable!("an unproved claim has no proof")
+                            }
                         },
                         ClaimStatus::Assumed { cite } => {
-                            writeln!(out, "  {claim}: ASSUMED by citation \"{cite}\" (an unproved hypothesis)")
+                            writeln!(
+                                out,
+                                "  {claim}: ASSUMED by citation \"{cite}\" (an unproved hypothesis)"
+                            )
                         }
                     };
                 }

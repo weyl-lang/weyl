@@ -158,7 +158,9 @@ fn poly_monic(a: &[Rational]) -> Poly {
     match a.last() {
         None => Vec::new(),
         Some(lead) => {
-            let inv = lead.inv().expect("a trimmed polynomial has a nonzero leading coefficient");
+            let inv = lead
+                .inv()
+                .expect("a trimmed polynomial has a nonzero leading coefficient");
             a.iter().map(|x| x * &inv).collect()
         }
     }
@@ -296,7 +298,11 @@ impl RatFn {
         }
         let g = poly_gcd(&num, &den);
         let (num, den) = (poly_divrem(&num, &g).0, poly_divrem(&den, &g).0);
-        let lead = den.last().expect("nonzero denominator").inv().expect("nonzero lead");
+        let lead = den
+            .last()
+            .expect("nonzero denominator")
+            .inv()
+            .expect("nonzero lead");
         Self {
             num: poly_scale(&num, &lead),
             den: poly_scale(&den, &lead),
@@ -364,7 +370,12 @@ impl fmt::Display for RatFn {
         if self.den.len() == 1 {
             write!(f, "{}", poly_display(&self.num))
         } else {
-            write!(f, "({})/({})", poly_display(&self.num), poly_display(&self.den))
+            write!(
+                f,
+                "({})/({})",
+                poly_display(&self.num),
+                poly_display(&self.den)
+            )
         }
     }
 }
@@ -397,7 +408,10 @@ impl FlowField for RatFn {
             return Self::normalized(poly_add(&self.num, &rhs.num), self.den.clone());
         }
         Self::normalized(
-            poly_add(&poly_mul(&self.num, &rhs.den), &poly_mul(&rhs.num, &self.den)),
+            poly_add(
+                &poly_mul(&self.num, &rhs.den),
+                &poly_mul(&rhs.num, &self.den),
+            ),
             poly_mul(&self.den, &rhs.den),
         )
     }
@@ -448,7 +462,10 @@ mod tests {
         let a = poly(&[-1, 0, 1]).mul(&poly(&[-1, 1]).inv().unwrap());
         assert_eq!(a, poly(&[1, 1]));
         // 1/(J+1) + 1/(J−1) = 2J/(J²−1).
-        let b = poly(&[1, 1]).inv().unwrap().add(&poly(&[-1, 1]).inv().unwrap());
+        let b = poly(&[1, 1])
+            .inv()
+            .unwrap()
+            .add(&poly(&[-1, 1]).inv().unwrap());
         assert_eq!(b, poly(&[0, 2]).mul(&poly(&[-1, 0, 1]).inv().unwrap()));
         assert_eq!(b.denominator(), poly(&[-1, 0, 1]).numerator());
         assert!(j.sub(&j).is_zero());
@@ -477,10 +494,24 @@ mod tests {
         assert!(poly(&[-3, 2]).inv().unwrap().sign_on(&chamber).is_err());
         // Higher degree: (J − 1)²(J² − 2) has the irrational root √2 inside (1, 2), while
         // J² + 1 and (J − 3)² have none.
-        assert!(poly(&[-1, 1]).mul(&poly(&[-1, 1])).mul(&poly(&[-2, 0, 1])).sign_on(&chamber).is_err());
+        assert!(
+            poly(&[-1, 1])
+                .mul(&poly(&[-1, 1]))
+                .mul(&poly(&[-2, 0, 1]))
+                .sign_on(&chamber)
+                .is_err()
+        );
         assert_eq!(poly(&[1, 0, 1]).sign_on(&chamber), Ok(1));
-        assert_eq!(poly(&[-3, 1]).mul(&poly(&[-3, 1])).neg().sign_on(&chamber), Ok(-1));
+        assert_eq!(
+            poly(&[-3, 1]).mul(&poly(&[-3, 1])).neg().sign_on(&chamber),
+            Ok(-1)
+        );
         // A double root inside the chamber is still a wall.
-        assert!(poly(&[-3, 2]).mul(&poly(&[-3, 2])).sign_on(&chamber).is_err());
+        assert!(
+            poly(&[-3, 2])
+                .mul(&poly(&[-3, 2]))
+                .sign_on(&chamber)
+                .is_err()
+        );
     }
 }

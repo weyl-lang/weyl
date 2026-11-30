@@ -23,7 +23,10 @@ pub struct LeanStatement {
 impl LeanStatement {
     /// `theorem name binders : prop`.
     pub fn signature(&self) -> String {
-        format!("theorem {} {} :\n    {}", self.name, self.binders, self.prop)
+        format!(
+            "theorem {} {} :\n    {}",
+            self.name, self.binders, self.prop
+        )
     }
 }
 
@@ -59,16 +62,24 @@ struct Names<'a> {
 /// `alt_μ` as a function into the field: `μ(g, h)/μ(h, g)`.
 fn alt_function(mu: &str, names: &Names<'_>) -> String {
     let mu = (names.cocycle)(mu);
-    format!("(fun g h => (({mu} g h / {mu} h g : {0}ˣ) : {0}))", names.field)
+    format!(
+        "(fun g h => (({mu} g h / {mu} h g : {0}ˣ) : {0}))",
+        names.field
+    )
 }
 
 /// `1/|H| Σ_{h₁, h₂ ∈ H} alt_μ(h₁, h₂) F[h₁, h₂]`: the subgroup and the cocycle, if the
 /// sum has this form. The library calls it `Ribbon.twisted`.
 fn twisted(sum: &SumTerm) -> Option<(&str, &str)> {
-    let (mu, GroupTerm::Var(x), GroupTerm::Var(y)) = sum.alt.as_ref()? else { return None };
+    let (mu, GroupTerm::Var(x), GroupTerm::Var(y)) = sum.alt.as_ref()? else {
+        return None;
+    };
     match sum.binders.as_slice() {
         [(a, d1), (b, d2)] if d1 == d2 && sum.inv_card.as_ref() == Some(d1) && a != b => {
-            let straight = sum.g == GroupTerm::Var(a.clone()) && sum.h == GroupTerm::Var(b.clone()) && x == a && y == b;
+            let straight = sum.g == GroupTerm::Var(a.clone())
+                && sum.h == GroupTerm::Var(b.clone())
+                && x == a
+                && y == b;
             straight.then_some((d1.as_str(), mu.as_str()))
         }
         _ => None,
@@ -90,7 +101,9 @@ pub fn recognize(sum: &SumTerm, group: &str) -> Option<Term> {
         return None;
     }
     match sum.binders.as_slice() {
-        [(a, d1), (b, d2)] if d1 == d2 && sum.inv_card.as_ref() == Some(d1) && d1 != group && a != b => {
+        [(a, d1), (b, d2)]
+            if d1 == d2 && sum.inv_card.as_ref() == Some(d1) && d1 != group && a != b =>
+        {
             let (g, h) = (var(&sum.g)?, var(&sum.h)?);
             ((g == a && h == b) || (g == b && h == a)).then(|| Term::Boundary(d1.clone()))
         }
@@ -107,12 +120,24 @@ fn generic_sum(sum: &SumTerm, names: &Names<'_>) -> String {
         if name == names.declared_group {
             format!("(Fintype.card {} : {})⁻¹", names.group, names.field)
         } else {
-            format!("(Fintype.card {} : {})⁻¹", (names.subgroup)(name), names.field)
+            format!(
+                "(Fintype.card {} : {})⁻¹",
+                (names.subgroup)(name),
+                names.field
+            )
         }
     };
-    let mut coefficient = sum.inv_card.as_deref().map_or_else(|| format!("(1 : {})", names.field), card);
+    let mut coefficient = sum
+        .inv_card
+        .as_deref()
+        .map_or_else(|| format!("(1 : {})", names.field), card);
     if let Some((mu, a, b)) = &sum.alt {
-        coefficient = format!("{} {} {} * {coefficient}", alt_function(mu, names), group_term(a), group_term(b));
+        coefficient = format!(
+            "{} {} {} * {coefficient}",
+            alt_function(mu, names),
+            group_term(a),
+            group_term(b)
+        );
     }
     let mut conditions: Vec<String> = sum
         .binders
@@ -120,12 +145,19 @@ fn generic_sum(sum: &SumTerm, names: &Names<'_>) -> String {
         .filter(|(_, d)| d != names.declared_group)
         .map(|(v, d)| format!("{v} ∈ {}", (names.subgroup)(d)))
         .collect();
-    conditions.push(format!("p = ({}, {})", group_term(&sum.g), group_term(&sum.h)));
+    conditions.push(format!(
+        "p = ({}, {})",
+        group_term(&sum.g),
+        group_term(&sum.h)
+    ));
     let mut out = format!("(fun p : {0} × {0} => ", names.group);
     for (v, _) in &sum.binders {
         out.push_str(&format!("∑ {v} : {}, ", names.group));
     }
-    out.push_str(&format!("if {} then {coefficient} else 0)", conditions.join(" ∧ ")));
+    out.push_str(&format!(
+        "if {} then {coefficient} else 0)",
+        conditions.join(" ∧ ")
+    ));
     out
 }
 
@@ -143,8 +175,18 @@ fn term(t: &Term, names: &Names<'_>) -> String {
             (None, None) => generic_sum(sum, names),
         },
         Term::Unknown(name) => name.clone(),
-        Term::Label(g, h) => format!("(({}, {}) : {} × {})", group_term(g), group_term(h), names.group, names.group),
-        Term::Boundary(h) => format!("(Ribbon.boundary (k := {}) {})", names.field, (names.subgroup)(h)),
+        Term::Label(g, h) => format!(
+            "(({}, {}) : {} × {})",
+            group_term(g),
+            group_term(h),
+            names.group,
+            names.group
+        ),
+        Term::Boundary(h) => format!(
+            "(Ribbon.boundary (k := {}) {})",
+            names.field,
+            (names.subgroup)(h)
+        ),
         Term::Vacuum => format!("(Ribbon.vacuum : Ribbon {} {})", names.group, names.field),
         Term::S(a) if label => format!("(labelS {})", term(a, names)),
         Term::T(a) if label => format!("(labelT {})", term(a, names)),
@@ -181,9 +223,14 @@ pub fn translate_claim(theorem: &Theorem, claim: &Claim) -> Result<Translation, 
     let algebra = uses_algebra(claim);
     let mut table = Vec::new();
     let mut binders = format!("{{{group} : Type*}} [Group {group}]");
-    table.push((format!("{group} : finite group"), format!("{group} : Type*, [Group {group}]")));
+    table.push((
+        format!("{group} : finite group"),
+        format!("{group} : Type*, [Group {group}]"),
+    ));
     if algebra {
-        binders.push_str(&format!(" [Fintype {group}] [DecidableEq {group}] {{k : Type*}} [Field k] [CharZero k]"));
+        binders.push_str(&format!(
+            " [Fintype {group}] [DecidableEq {group}] {{k : Type*}} [Field k] [CharZero k]"
+        ));
         table.push((
             format!("Ribbon({group}), coefficients exact"),
             format!("Ribbon {group} k, [Fintype {group}], k any field of characteristic 0"),
@@ -199,13 +246,20 @@ pub fn translate_claim(theorem: &Theorem, claim: &Claim) -> Result<Translation, 
         match &p.kind {
             Kind::SubgroupOf(of) | Kind::AbelianSubgroupOf(of) => {
                 // A subgroup is used by a term or by a cocycle that is used.
-                let through_cocycle =
-                    theorem.cocycles().any(|(mu, on)| on == p.name && props().any(|q| mentions_cocycle(q, mu)));
+                let through_cocycle = theorem
+                    .cocycles()
+                    .any(|(mu, on)| on == p.name && props().any(|q| mentions_cocycle(q, mu)));
                 if !props().any(|q| mentions(q, &p.name)) && !through_cocycle {
                     continue;
                 }
-                binders.push_str(&format!(" ({0} : Subgroup {of}) [DecidablePred (· ∈ {0})] [Fintype {0}]", p.name));
-                table.push((format!("{} : subgroup of {of}", p.name), format!("{} : Subgroup {of}", p.name)));
+                binders.push_str(&format!(
+                    " ({0} : Subgroup {of}) [DecidablePred (· ∈ {0})] [Fintype {0}]",
+                    p.name
+                ));
+                table.push((
+                    format!("{} : subgroup of {of}", p.name),
+                    format!("{} : Subgroup {of}", p.name),
+                ));
                 if matches!(p.kind, Kind::AbelianSubgroupOf(_)) {
                     let lean = format!("∀ a ∈ {0}, ∀ b ∈ {0}, a * b = b * a", p.name);
                     binders.push_str(&format!(" (comm{} : {lean})", p.name));
@@ -220,7 +274,9 @@ pub fn translate_claim(theorem: &Theorem, claim: &Claim) -> Result<Translation, 
                 let lean = format!(
                     "∀ a ∈ {on}, ∀ b ∈ {on}, ∀ c ∈ {on}, {mu} a b * {mu} (a * b) c = {mu} b c * {mu} a (b * c)"
                 );
-                binders.push_str(&format!(" ({mu} : {group} → {group} → kˣ) (cocycle{mu} : {lean})"));
+                binders.push_str(&format!(
+                    " ({mu} : {group} → {group} → kˣ) (cocycle{mu} : {lean})"
+                ));
                 table.push((
                     format!("{mu} : 2-cocycle on {on} valued in U(1)"),
                     format!("{mu} : {group} → {group} → kˣ with {lean}"),
@@ -347,7 +403,13 @@ pub fn instance_source(
             let i = defined.len();
             let n = group.order;
             let table: Vec<&str> = (0..n)
-                .map(|g| if elements.binary_search(&g).is_ok() { "true" } else { "false" })
+                .map(|g| {
+                    if elements.binary_search(&g).is_ok() {
+                        "true"
+                    } else {
+                        "false"
+                    }
+                })
                 .collect();
             out.push_str(&format!(
                 "\n/-- The subgroup with elements {elements:?}. -/\n\
@@ -371,7 +433,8 @@ pub fn instance_source(
         let mut table = vec![false; n * n];
         for (i, a) in elements.iter().enumerate() {
             for (j, b) in elements.iter().enumerate() {
-                table[*a as usize * n + *b as usize] = cocycle.value(i as u32, j as u32) * 2 == cocycle.den;
+                table[*a as usize * n + *b as usize] =
+                    cocycle.value(i as u32, j as u32) * 2 == cocycle.den;
             }
         }
         Some(table)
@@ -385,7 +448,15 @@ pub fn instance_source(
             let (i, n) = (tables.len(), group.order as usize);
             let rows: Vec<String> = table
                 .chunks(n)
-                .map(|row| format!("![{}]", row.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(", ")))
+                .map(|row| {
+                    format!(
+                        "![{}]",
+                        row.iter()
+                            .map(|b| b.to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                })
                 .collect();
             out.push_str(&format!(
                 "\n/-- A cocycle with values ±1: `true` where it is −1. -/\n\
@@ -402,12 +473,29 @@ pub fn instance_source(
             continue;
         }
         let subgroup = |name: &str| {
-            let elements = &case.subgroups.iter().find(|(n, _)| n == name).expect("validated: bound").1;
-            format!("sub{}", defined.iter().position(|d| d == elements).expect("defined above"))
+            let elements = &case
+                .subgroups
+                .iter()
+                .find(|(n, _)| n == name)
+                .expect("validated: bound")
+                .1;
+            format!(
+                "sub{}",
+                defined
+                    .iter()
+                    .position(|d| d == elements)
+                    .expect("defined above")
+            )
         };
         let cocycle = |name: &str| {
             let table = sign_table(case, name).expect("checked above");
-            format!("mu{}", tables.iter().position(|t| *t == table).expect("defined above"))
+            format!(
+                "mu{}",
+                tables
+                    .iter()
+                    .position(|t| *t == table)
+                    .expect("defined above")
+            )
         };
         let lean = Names {
             declared_group: theorem.group()?,
@@ -425,8 +513,14 @@ pub fn instance_source(
         }
         statement.push_str(&prop(&claim.conclusion, &lean));
         let name = format!("case{i}");
-        let asserted = if case.holds { statement } else { format!("¬ ({statement})") };
-        out.push_str(&format!("\ntheorem {name} :\n    {asserted} := by\n  decide +kernel\n"));
+        let asserted = if case.holds {
+            statement
+        } else {
+            format!("¬ ({statement})")
+        };
+        out.push_str(&format!(
+            "\ntheorem {name} :\n    {asserted} := by\n  decide +kernel\n"
+        ));
         names.push(format!("WeylInstance.{name}"));
     }
     out.push_str("\nend WeylInstance\n");

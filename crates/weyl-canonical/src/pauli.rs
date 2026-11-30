@@ -317,6 +317,9 @@ pub type PauliPoly = crate::opalg::Poly<PauliWord>;
 impl crate::opalg::Poly<PauliWord> {
     /// The single-site Pauli operator `axis` at `site`.
     pub fn pauli(site: u32, axis: PauliAxis) -> Self {
-        Self::monomial(PauliWord::single(site, axis), crate::scalar::CRational::one())
+        Self::monomial(
+            PauliWord::single(site, axis),
+            crate::scalar::CRational::one(),
+        )
     }
 }

@@ -242,7 +242,8 @@ mod fp_poly {
                             let c = mul_mod(top, inv, p);
                             let base = quotient.len() - d;
                             for (i, x) in g[..d].iter().enumerate() {
-                                quotient[base + i] = (quotient[base + i] + p - mul_mod(c, *x, p)) % p;
+                                quotient[base + i] =
+                                    (quotient[base + i] + p - mul_mod(c, *x, p)) % p;
                             }
                             q[base] = c;
                         }
@@ -282,7 +283,9 @@ fn embed(c: &Cyclotomic, omega: &BigInt, m: &BigInt) -> Option<BigInt> {
 }
 
 fn eval_big(f: &[BigInt], x: &BigInt, m: &BigInt) -> BigInt {
-    f.iter().rev().fold(BigInt::zero(), |acc, c| mod_big(&(acc * x + c), m))
+    f.iter()
+        .rev()
+        .fold(BigInt::zero(), |acc, c| mod_big(&(acc * x + c), m))
 }
 
 /// All roots of `f` in `Q(ζ_n)`, each once.
@@ -298,7 +301,9 @@ pub fn roots_in_field(f: &UniPoly) -> Roots {
         };
     }
     let phi = totient(n);
-    let units: Vec<u64> = (1..=u64::from(n)).filter(|k| k.gcd(&u64::from(n)) == 1).collect();
+    let units: Vec<u64> = (1..=u64::from(n))
+        .filter(|k| k.gcd(&u64::from(n)) == 1)
+        .collect();
     let mut p = (1u64 << 30) / u64::from(n) * u64::from(n) + 1;
     let mut attempts = 0;
     let mut digits = 8u32;
@@ -325,13 +330,22 @@ pub fn roots_in_field(f: &UniPoly) -> Roots {
         let mut usable = true;
         for k in &units {
             let w = pow_mod(omega, *k, p);
-            let Some(image) = cofactor.coeffs.iter().map(|c| small(c, w)).collect::<Option<Vec<u64>>>() else {
+            let Some(image) = cofactor
+                .coeffs
+                .iter()
+                .map(|c| small(c, w))
+                .collect::<Option<Vec<u64>>>()
+            else {
                 usable = false;
                 break;
             };
             // The embedded polynomial must stay squarefree for Newton lifting.
-            let derivative: Vec<u64> =
-                image.iter().enumerate().skip(1).map(|(i, c)| mul_mod(*c, i as u64 % p, p)).collect();
+            let derivative: Vec<u64> = image
+                .iter()
+                .enumerate()
+                .skip(1)
+                .map(|(i, c)| mul_mod(*c, i as u64 % p, p))
+                .collect();
             if fp_poly::gcd(&image, &derivative, p).len() > 1 {
                 usable = false;
                 break;
@@ -349,8 +363,12 @@ pub fn roots_in_field(f: &UniPoly) -> Roots {
         // Lift ω and every root to p^digits.
         let modulus = p_big.pow(digits);
         let lift = |poly: &[BigInt], start: u64| -> Option<BigInt> {
-            let derivative: Vec<BigInt> =
-                poly.iter().enumerate().skip(1).map(|(i, c)| c * BigInt::from(i)).collect();
+            let derivative: Vec<BigInt> = poly
+                .iter()
+                .enumerate()
+                .skip(1)
+                .map(|(i, c)| c * BigInt::from(i))
+                .collect();
             let mut x = BigInt::from(start);
             let mut precision = 1;
             while precision < digits {
@@ -367,17 +385,27 @@ pub fn roots_in_field(f: &UniPoly) -> Roots {
         let mut lifted: Vec<(BigInt, Vec<BigInt>)> = Vec::with_capacity(phi);
         let mut ok = true;
         for (w, small_roots) in &per_embedding {
-            let Some(w_big) = (if n == 1 { Some(BigInt::one()) } else { lift(&unity, *w) }) else {
+            let Some(w_big) = (if n == 1 {
+                Some(BigInt::one())
+            } else {
+                lift(&unity, *w)
+            }) else {
                 ok = false;
                 break;
             };
-            let Some(image) =
-                cofactor.coeffs.iter().map(|c| embed(c, &w_big, &modulus)).collect::<Option<Vec<BigInt>>>()
+            let Some(image) = cofactor
+                .coeffs
+                .iter()
+                .map(|c| embed(c, &w_big, &modulus))
+                .collect::<Option<Vec<BigInt>>>()
             else {
                 ok = false;
                 break;
             };
-            let Some(big_roots) = small_roots.iter().map(|r| lift(&image, *r)).collect::<Option<Vec<BigInt>>>()
+            let Some(big_roots) = small_roots
+                .iter()
+                .map(|r| lift(&image, *r))
+                .collect::<Option<Vec<BigInt>>>()
             else {
                 ok = false;
                 break;
@@ -493,14 +521,16 @@ mod tests {
     use super::*;
 
     fn poly(n: u32, roots: &[Cyclotomic]) -> UniPoly {
-        roots.iter().fold(UniPoly::new(n, vec![Cyclotomic::one(n)]), |acc, r| {
-            let mut out = vec![Cyclotomic::zero(n); acc.coeffs.len() + 1];
-            for (i, c) in acc.coeffs.iter().enumerate() {
-                out[i + 1] = &out[i + 1] + c;
-                out[i] = &out[i] - &(c * r);
-            }
-            UniPoly::new(n, out)
-        })
+        roots
+            .iter()
+            .fold(UniPoly::new(n, vec![Cyclotomic::one(n)]), |acc, r| {
+                let mut out = vec![Cyclotomic::zero(n); acc.coeffs.len() + 1];
+                for (i, c) in acc.coeffs.iter().enumerate() {
+                    out[i + 1] = &out[i + 1] + c;
+                    out[i] = &out[i] - &(c * r);
+                }
+                UniPoly::new(n, out)
+            })
     }
 
     fn q(n: u32, a: i64, b: i64) -> Cyclotomic {
@@ -539,9 +569,15 @@ mod tests {
         let sqrt2 = &z + &z.conj();
         let found = roots_in_field(&UniPoly::new(8, vec![q(8, -2, 1), q(8, 0, 1), q(8, 1, 1)]));
         assert!(found.roots.contains(&sqrt2) && found.roots.contains(&-&sqrt2) && found.complete);
-        let found = roots_in_field(&UniPoly::new(12, vec![q(12, 3, 1), q(12, 0, 1), q(12, 1, 1)]));
+        let found = roots_in_field(&UniPoly::new(
+            12,
+            vec![q(12, 3, 1), q(12, 0, 1), q(12, 1, 1)],
+        ));
         assert_eq!(found.roots.len(), 2);
-        let found = roots_in_field(&UniPoly::new(12, vec![q(12, -5, 1), q(12, 0, 1), q(12, 1, 1)]));
+        let found = roots_in_field(&UniPoly::new(
+            12,
+            vec![q(12, -5, 1), q(12, 0, 1), q(12, 1, 1)],
+        ));
         assert!(found.roots.is_empty() && found.complete);
     }
 
@@ -552,7 +588,8 @@ mod tests {
             Cyclotomic::root(n, 1),
             &Cyclotomic::root(n, 5) + &q(n, 7, 3),
             q(n, -2, 5),
-            &Cyclotomic::root(n, 2).scale(&Rational::new_i64(3, 4).unwrap()) - &Cyclotomic::root(n, 3),
+            &Cyclotomic::root(n, 2).scale(&Rational::new_i64(3, 4).unwrap())
+                - &Cyclotomic::root(n, 3),
         ];
         let found = roots_in_field(&poly(n, &wanted));
         assert!(found.complete);

@@ -22,9 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use weyl_num::{Field, Fp, PrimeId};
 
-use crate::stream::{
-    CasError, FLAG_IMAGINARY, MemBudget, SpillDir, Stream, TermRecord, TermSink,
-};
+use crate::stream::{CasError, FLAG_IMAGINARY, MemBudget, SpillDir, Stream, TermRecord, TermSink};
 
 /// A coefficient with a one-word wire form.
 ///
@@ -291,7 +289,11 @@ impl<'a> Cursor<'a> {
         self.flag = rec_flag(&header, 0);
         let mono_len = rec_mono_len(&header, 0);
         for (slot, c) in self.coeff.iter_mut().enumerate() {
-            *c = u64::from_le_bytes(self.body[8 * slot..8 * slot + 8].try_into().expect("8 bytes"));
+            *c = u64::from_le_bytes(
+                self.body[8 * slot..8 * slot + 8]
+                    .try_into()
+                    .expect("8 bytes"),
+            );
         }
         self.mono.clear();
         self.mono
@@ -358,11 +360,7 @@ type Emit<'a> = dyn FnMut(u16, &[u64], &[u8]) -> io::Result<()> + 'a;
 
 /// k-way merge of sorted runs: `emit(flag, coeff, mono)` for every surviving term in key
 /// order, like terms of different runs merged and all-zero terms dropped.
-fn merge_runs<F: WireCoeff>(
-    runs: &[Run],
-    ctx: &[F::Ctx],
-    emit: &mut Emit<'_>,
-) -> io::Result<()> {
+fn merge_runs<F: WireCoeff>(runs: &[Run], ctx: &[F::Ctx], emit: &mut Emit<'_>) -> io::Result<()> {
     let k = ctx.len();
     let mut cursors = Vec::with_capacity(runs.len());
     for run in runs {
@@ -376,8 +374,7 @@ fn merge_runs<F: WireCoeff>(
     let mut flag = 0u16;
     let mut acc = vec![0u64; k];
     let mut mono: Vec<u8> = Vec::new();
-    let nonzero =
-        |acc: &[u64]| acc.iter().zip(ctx).any(|(&w, &c)| !is_zero_word::<F>(w, c));
+    let nonzero = |acc: &[u64]| acc.iter().zip(ctx).any(|(&w, &c)| !is_zero_word::<F>(w, c));
     loop {
         let w = tree.tree[0];
         if !cursors[w].live {
@@ -454,8 +451,10 @@ impl<F: WireCoeff> SortingSink<F> {
     /// hold sorted runs before they are spilled. Without a spill directory the runs stay in
     /// memory whatever the budget says: the budget then only sets the buffer size.
     pub fn new(n_primes: usize, budget: &MemBudget, spill: &SpillDir) -> Self {
-        let buffer_bytes = (budget.max_bytes / 2)
-            .clamp(MIN_BUFFER_BYTES, DEFAULT_BUFFER_BYTES.min(u32::MAX as usize));
+        let buffer_bytes = (budget.max_bytes / 2).clamp(
+            MIN_BUFFER_BYTES,
+            DEFAULT_BUFFER_BYTES.min(u32::MAX as usize),
+        );
         Self {
             n_primes,
             ctx: Vec::new(),
@@ -515,7 +514,8 @@ impl<F: WireCoeff> SortingSink<F> {
         self.offsets.push(self.buf.len() as u32);
         let start = self.buf.len();
         self.buf.extend_from_slice(&(len as u32).to_le_bytes());
-        self.buf.extend_from_slice(&(mono.len() as u16).to_le_bytes());
+        self.buf
+            .extend_from_slice(&(mono.len() as u16).to_le_bytes());
         let flag = if imaginary { FLAG_IMAGINARY } else { 0 };
         self.buf.extend_from_slice(&flag.to_le_bytes());
         for c in coeff {
@@ -743,7 +743,11 @@ pub fn wire_bytes<F: WireCoeff>(s: &Stream<F>) -> Vec<u8> {
     for rec in s.iter() {
         words.clear();
         words.extend(rec.coeff.iter().map(|c| c.to_word()));
-        let flag = if rec.is_imaginary() { FLAG_IMAGINARY } else { 0 };
+        let flag = if rec.is_imaginary() {
+            FLAG_IMAGINARY
+        } else {
+            0
+        };
         write_record(&mut out, flag, &words, &rec.mono);
     }
     out

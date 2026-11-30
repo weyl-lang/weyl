@@ -39,7 +39,10 @@ fn state_json(state: &GoalState) -> Value {
 
 fn outcome_json(outcome: &Outcome) -> Value {
     match outcome {
-        Outcome::Proved { axioms, source_sha256 } => {
+        Outcome::Proved {
+            axioms,
+            source_sha256,
+        } => {
             json!({ "status": "proved", "axioms": axioms, "source_sha256": source_sha256 })
         }
         Outcome::Open { goals } => json!({ "status": "open", "goals": goals }),
@@ -64,7 +67,8 @@ impl LeanTools {
         };
         let key = (name("theorem")?, name("claim")?);
         if !self.sessions.contains_key(&key) {
-            let theorem = library::find(&key.0).ok_or_else(|| format!("no theorem named `{}`", key.0))?;
+            let theorem =
+                library::find(&key.0).ok_or_else(|| format!("no theorem named `{}`", key.0))?;
             let claim = theorem
                 .claims
                 .iter()
@@ -74,13 +78,18 @@ impl LeanTools {
             if let Some(counterexample) = falsify(&theorem)?.counterexample {
                 return Err(format!("refuted before any proof search: {counterexample}"));
             }
-            let project = self.project.get_or_insert_with(LeanProject::discover).clone();
+            let project = self
+                .project
+                .get_or_insert_with(LeanProject::discover)
+                .clone();
             if let Some(reason) = project.unavailable() {
                 return Err(format!("Lean is not available: {reason}"));
             }
             let statement = translate::translate_claim(&theorem, claim)?.statement;
-            self.sessions
-                .insert(key.clone(), Sandbox::new(&project, &theorem.name, statement, self.budget));
+            self.sessions.insert(
+                key.clone(),
+                Sandbox::new(&project, &theorem.name, statement, self.budget),
+            );
         }
         Ok(self.sessions.get_mut(&key).expect("inserted above"))
     }
@@ -97,7 +106,11 @@ impl LeanTools {
             "lean_goal_state" => state_json(&sandbox.goal_state()?),
             "lean_apply_tactic" => state_json(&sandbox.apply_tactic(text("tactic")?)?),
             "lean_search_lemma" => {
-                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20).min(100) as usize;
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(20)
+                    .min(100) as usize;
                 json!({ "lemmas": sandbox.search_lemma(text("query")?, limit)? })
             }
             "lean_check" => outcome_json(&sandbox.check()?),
@@ -135,9 +148,7 @@ pub fn tool_descriptors() -> Vec<Value> {
         }
         json!({ "type": "object", "properties": properties, "required": required })
     };
-    let tool = |name: &str, description: &str, schema: Value| {
-        json!({ "name": name, "description": description, "inputSchema": schema })
-    };
+    let tool = |name: &str, description: &str, schema: Value| json!({ "name": name, "description": description, "inputSchema": schema });
     vec![
         tool(
             "lean_goal_state",

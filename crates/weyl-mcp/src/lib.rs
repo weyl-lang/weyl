@@ -1,7 +1,7 @@
 //! MCP sandbox protocol schemas, action envelopes, telemetry records, and budget limits
 //! (`weyl-mcp`, pure library).
 //!
-//! This crate holds the strongly typed `weyl.action/v1` and `weyl.telemetry/v1` schemas,
+//! This crate holds the strongly typed `weyl.action` and `weyl.telemetry` schemas,
 //! the session budget, and the replay log. The server itself (`weylc mcp`) lives in
 //! `weylc`, which owns the Pass Manager behind [`ActionHandler`].
 
@@ -14,8 +14,8 @@ use weyl_hir::DeriveGraph;
 use weyl_syntax::Diagnostic;
 use weyl_types::Err;
 
-pub const ACTION_SCHEMA_VERSION: &str = "weyl.action/v1";
-pub const TELEMETRY_SCHEMA_VERSION: &str = "weyl.telemetry/v1";
+pub const ACTION_SCHEMA: &str = "weyl.action";
+pub const TELEMETRY_SCHEMA: &str = "weyl.telemetry";
 
 /// Resource budget governing a compiler / LLM sandbox session.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -74,7 +74,7 @@ pub enum ActionKind {
     RewritePropose,
 }
 
-/// Sandboxed action envelope (`weyl.action/v1`).
+/// Sandboxed action envelope (`weyl.action`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ActionEnvelope {
     pub schema: String,
@@ -90,13 +90,17 @@ pub struct ActionEnvelope {
 
 impl ActionEnvelope {
     pub fn validate(&self) -> Result<(), String> {
-        if self.schema != ACTION_SCHEMA_VERSION {
+        if self.schema != ACTION_SCHEMA {
             return Err(format!(
-                "unsupported action schema `{}`, expected `{ACTION_SCHEMA_VERSION}`",
+                "unsupported action schema `{}`, expected `{ACTION_SCHEMA}`",
                 self.schema
             ));
         }
-        if self.budget.cpu_hours.is_some_and(|c| !c.is_finite() || c < 0.0) {
+        if self
+            .budget
+            .cpu_hours
+            .is_some_and(|c| !c.is_finite() || c < 0.0)
+        {
             return Err("the action's CPU budget is not a nonnegative number".to_string());
         }
         match self.kind {
@@ -158,7 +162,7 @@ pub struct OracleTelemetry {
     pub unreduced_control: Option<serde_json::Value>,
 }
 
-/// Structured telemetry record (`weyl.telemetry/v1`).
+/// Structured telemetry record (`weyl.telemetry`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct TelemetryRecord {
     pub schema: String,
@@ -182,7 +186,7 @@ impl TelemetryRecord {
         wall_ms: u64,
     ) -> Self {
         Self {
-            schema: TELEMETRY_SCHEMA_VERSION.to_string(),
+            schema: TELEMETRY_SCHEMA.to_string(),
             run_id: run_id.into(),
             node: node.into(),
             status: "done".to_string(),
@@ -235,7 +239,7 @@ mod tests {
         );
 
         let env = ActionEnvelope {
-            schema: ACTION_SCHEMA_VERSION.into(),
+            schema: ACTION_SCHEMA.into(),
             kind: ActionKind::ScheduleSubmit,
             graph: "toric_boundary@m0".into(),
             plan: vec![],
@@ -247,7 +251,7 @@ mod tests {
 
         // The reference example action parses as written.
         let text = r#"{
-          "schema": "weyl.action/v1",
+          "schema": "weyl.action",
           "kind": "schedule.submit",
           "graph": "toric_boundary@a1b2c3",
           "plan": [

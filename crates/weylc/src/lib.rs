@@ -16,10 +16,9 @@ pub mod sw_pass;
 
 pub use driver::{CheckOutput, CompileSession, PipelineReport, PlanOverrides};
 pub use pass::{
-    ClusterEvalParams, ClusterEvalPass, DlogPadeParams, DlogPadePass, EdOracleParams,
-    EdOraclePass, Estimate,
-    FreeFermionOraclePass, HeuristicScheduler, NamedSeries, OracleParams, Pass, PassCx,
-    FallbackParams, PassDescriptor, PassOutcome, PcutCoeffsParams, PcutCoeffsPass, SeriesKind,
+    ClusterEvalParams, ClusterEvalPass, DlogPadeParams, DlogPadePass, EdOracleParams, EdOraclePass,
+    Estimate, FallbackParams, FreeFermionOraclePass, HeuristicScheduler, NamedSeries, OracleParams,
+    Pass, PassCx, PassDescriptor, PassOutcome, PcutCoeffsParams, PcutCoeffsPass, SeriesKind,
     UncertaintyGateParams, parse_threshold,
 };
 

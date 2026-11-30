@@ -36,7 +36,9 @@ pub struct Decomposition(cxx::UniquePtr<bridge::DenseSolver>);
 
 impl Decomposition {
     pub fn new(n: usize, row_major: &[f64]) -> Result<Self, FfiError> {
-        bridge::new_dense_solver(n, row_major).map(Self).map_err(error)
+        bridge::new_dense_solver(n, row_major)
+            .map(Self)
+            .map_err(error)
     }
 
     pub fn dim(&self) -> usize {

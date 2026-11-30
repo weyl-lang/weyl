@@ -24,8 +24,16 @@ fn s_polynomial(f: &Poly, g: &Poly) -> Poly {
     let (gm, gc) = g.leading().expect("basis elements are nonzero");
     let lcm = fm.lcm(gm);
     let mut out = Poly::zero(f.order(), f.vars());
-    out.sub_multiple(&-&fc.inv().expect("nonzero"), &fm.quotient_of(&lcm).expect("divides"), f);
-    out.sub_multiple(&gc.inv().expect("nonzero"), &gm.quotient_of(&lcm).expect("divides"), g);
+    out.sub_multiple(
+        &-&fc.inv().expect("nonzero"),
+        &fm.quotient_of(&lcm).expect("divides"),
+        f,
+    );
+    out.sub_multiple(
+        &gc.inv().expect("nonzero"),
+        &gm.quotient_of(&lcm).expect("divides"),
+        g,
+    );
     out
 }
 
@@ -58,7 +66,11 @@ pub fn groebner_basis(generators: &[Poly], limits: GroebnerLimits) -> Option<Vec
     while let Some((_, i, j)) = pairs.pop_first() {
         // Chain criterion: if the leading monomial of a third element divides the lcm
         // and neither of its pairs with i and j is still pending, this pair is redundant.
-        let lcm = basis[i].leading().expect("nonzero").0.lcm(basis[j].leading().expect("nonzero").0);
+        let lcm = basis[i]
+            .leading()
+            .expect("nonzero")
+            .0
+            .lcm(basis[j].leading().expect("nonzero").0);
         let pending = |a: usize, b: usize| {
             let (a, b) = (a.min(b), a.max(b));
             pairs.iter().any(|(_, x, y)| (*x, *y) == (a, b))
@@ -87,20 +99,28 @@ pub fn groebner_basis(generators: &[Poly], limits: GroebnerLimits) -> Option<Vec
 
 /// Minimal and fully inter-reduced basis, sorted.
 fn reduce_basis(basis: Vec<Poly>) -> Vec<Poly> {
-    let leads: Vec<Monomial> = basis.iter().map(|g| g.leading().expect("nonzero").0.clone()).collect();
+    let leads: Vec<Monomial> = basis
+        .iter()
+        .map(|g| g.leading().expect("nonzero").0.clone())
+        .collect();
     let mut minimal: Vec<Poly> = Vec::new();
     for (i, g) in basis.iter().enumerate() {
-        let dominated = leads.iter().enumerate().any(|(j, m)| {
-            j != i && m.divides(&leads[i]) && (*m != leads[i] || j < i)
-        });
+        let dominated = leads
+            .iter()
+            .enumerate()
+            .any(|(j, m)| j != i && m.divides(&leads[i]) && (*m != leads[i] || j < i));
         if !dominated {
             minimal.push(g.clone());
         }
     }
     let mut out: Vec<Poly> = (0..minimal.len())
         .map(|i| {
-            let others: Vec<Poly> =
-                minimal.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, g)| g.clone()).collect();
+            let others: Vec<Poly> = minimal
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .map(|(_, g)| g.clone())
+                .collect();
             minimal[i].normal_form(&others).monic()
         })
         .collect();
@@ -120,8 +140,13 @@ pub fn verify_groebner(basis: &[Poly], generators: &[Poly]) -> Result<(), String
     }
     for i in 0..basis.len() {
         for j in i + 1..basis.len() {
-            if !s_polynomial(&basis[i], &basis[j]).normal_form(basis).is_zero() {
-                return Err(format!("the S-polynomial of basis elements {i} and {j} does not reduce to zero"));
+            if !s_polynomial(&basis[i], &basis[j])
+                .normal_form(basis)
+                .is_zero()
+            {
+                return Err(format!(
+                    "the S-polynomial of basis elements {i} and {j} does not reduce to zero"
+                ));
             }
         }
     }
@@ -131,14 +156,24 @@ pub fn verify_groebner(basis: &[Poly], generators: &[Poly]) -> Result<(), String
 /// The Krull dimension of the variety, read off the leading monomials: the largest set of
 /// variables in which no leading monomial lives. `None` for the unit ideal.
 pub fn dimension(basis: &[Poly], vars: usize) -> Option<usize> {
-    let leads: Vec<&Monomial> = basis.iter().map(|g| g.leading().expect("nonzero").0).collect();
+    let leads: Vec<&Monomial> = basis
+        .iter()
+        .map(|g| g.leading().expect("nonzero").0)
+        .collect();
     if leads.iter().any(|m| m.is_one()) {
         return None;
     }
-    assert!(vars <= 24, "the independent-set search is exponential in the variable count");
+    assert!(
+        vars <= 24,
+        "the independent-set search is exponential in the variable count"
+    );
     let supports: Vec<u32> = leads
         .iter()
-        .map(|m| m.0.iter().enumerate().fold(0, |acc, (i, e)| acc | (u32::from(*e > 0) << i)))
+        .map(|m| {
+            m.0.iter()
+                .enumerate()
+                .fold(0, |acc, (i, e)| acc | (u32::from(*e > 0) << i))
+        })
         .collect();
     (0..1u32 << vars)
         .filter(|set| supports.iter().all(|s| s & !set != 0))
@@ -149,7 +184,10 @@ pub fn dimension(basis: &[Poly], vars: usize) -> Option<usize> {
 /// The monomials outside the leading-term ideal, for a zero-dimensional ideal: a basis of
 /// the quotient algebra, in increasing order.
 pub fn standard_monomials(basis: &[Poly], vars: usize) -> Vec<Monomial> {
-    let leads: Vec<&Monomial> = basis.iter().map(|g| g.leading().expect("nonzero").0).collect();
+    let leads: Vec<&Monomial> = basis
+        .iter()
+        .map(|g| g.leading().expect("nonzero").0)
+        .collect();
     let standard = |m: &Monomial| !leads.iter().any(|l| l.divides(m));
     let mut out = Vec::new();
     let mut frontier = vec![Monomial::one(vars)];

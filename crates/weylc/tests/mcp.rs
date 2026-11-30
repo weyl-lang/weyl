@@ -31,7 +31,7 @@ fn session() -> McpSession {
 /// A quick schedule: Stage A to order 4, Stage B to total order 2, ED on a ring of 4.
 fn quick_plan(graph: &str) -> Value {
     json!({
-        "schema": "weyl.action/v1",
+        "schema": "weyl.action",
         "kind": "schedule.submit",
         "graph": graph,
         "plan": [
@@ -118,7 +118,10 @@ fn stdio_transport_speaks_json_rpc() {
         .iter()
         .map(|p| p["name"].as_str().unwrap())
         .collect();
-    assert!(names.contains(&"cluster.eval") && names.contains(&"oracle.ed"), "{names:?}");
+    assert!(
+        names.contains(&"cluster.eval") && names.contains(&"oracle.ed"),
+        "{names:?}"
+    );
     assert!(passes[0]["params_schema"]["properties"].is_object());
     assert_eq!(replies[3]["error"]["code"], -32601);
     assert_eq!(replies[4]["error"]["code"], -32700);
@@ -139,24 +142,39 @@ fn invalid_actions_are_refused_before_anything_runs() {
         a
     };
 
-    assert!(refused(&mut s, with(&|a| a["schema"] = json!("weyl.action/v0"))).contains("schema"));
+    assert!(refused(&mut s, with(&|a| a["schema"] = json!("weyl.unknown"))).contains("schema"));
     assert!(refused(&mut s, with(&|a| a["graph"] = json!("other@000000"))).contains("graph"));
-    assert!(refused(&mut s, with(&|a| a["plan"][0]["node"] = json!("kir.patch"))).contains("no pass"));
     assert!(
-        refused(&mut s, with(&|a| a["plan"][0]["params"] = json!({ "coefficient": 1 })))
-            .contains("no parameter `coefficient`")
+        refused(&mut s, with(&|a| a["plan"][0]["node"] = json!("kir.patch"))).contains("no pass")
     );
     assert!(
-        refused(&mut s, with(&|a| a["plan"][0]["params"] = json!({ "order": "twelve" })))
-            .contains("parameters of `cluster.eval`")
+        refused(
+            &mut s,
+            with(&|a| a["plan"][0]["params"] = json!({ "coefficient": 1 }))
+        )
+        .contains("no parameter `coefficient`")
+    );
+    assert!(
+        refused(
+            &mut s,
+            with(&|a| a["plan"][0]["params"] = json!({ "order": "twelve" }))
+        )
+        .contains("parameters of `cluster.eval`")
     );
     assert!(refused(&mut s, with(&|a| a["plan"] = json!([]))).contains("at least one"));
     assert!(
-        refused(&mut s, with(&|a| a["budget"] = json!({ "wall_minutes": 10_000 })))
-            .contains("wall-clock")
+        refused(
+            &mut s,
+            with(&|a| a["budget"] = json!({ "wall_minutes": 10_000 }))
+        )
+        .contains("wall-clock")
     );
     assert!(
-        refused(&mut s, with(&|a| a["budget"] = json!({ "max_mem_gb": 4096 }))).contains("memory")
+        refused(
+            &mut s,
+            with(&|a| a["budget"] = json!({ "max_mem_gb": 4096 }))
+        )
+        .contains("memory")
     );
     assert!(refused(&mut s, with(&|a| a["budget"] = json!({ "gpu_hours": 1 }))).contains("action"));
 
@@ -177,32 +195,46 @@ fn action_quota_is_enforced() {
     let graph = s.graph_id().to_string();
     // A rejected rewrite still spends the action.
     let mut proposal = json!({
-        "schema": "weyl.action/v1", "kind": "rewrite.propose", "graph": graph,
+        "schema": "weyl.action", "kind": "rewrite.propose", "graph": graph,
         "budget": {}, "candidate": { "not": "a model" }
     });
     let reply = call(&mut s, 1, "weyl.rewrite.propose", proposal.clone());
-    assert_eq!(reply["isError"], true, "malformed candidates are refused outright");
-    let sir = s.call_tool("weyl.graph.inspect", &json!({ "templates": true })).unwrap()["sir"].clone();
+    assert_eq!(
+        reply["isError"], true,
+        "malformed candidates are refused outright"
+    );
+    let sir = s
+        .call_tool("weyl.graph.inspect", &json!({ "templates": true }))
+        .unwrap()["sir"]
+        .clone();
     proposal["candidate"] = sir;
     let reply = call(&mut s, 2, "weyl.rewrite.propose", proposal.clone());
     assert_eq!(reply["isError"], false, "{reply}");
     let reply = call(&mut s, 3, "weyl.rewrite.propose", proposal);
     assert_eq!(reply["isError"], true);
-    assert!(reply["content"][0]["text"].as_str().unwrap().contains("used up"));
+    assert!(
+        reply["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("used up")
+    );
 }
 
 #[test]
 fn rewrites_take_effect_only_when_proved_equivalent() {
     let mut s = session();
     let graph = s.graph_id().to_string();
-    let sir = s.call_tool("weyl.graph.inspect", &json!({ "templates": true })).unwrap()["sir"].clone();
+    let sir = s
+        .call_tool("weyl.graph.inspect", &json!({ "templates": true }))
+        .unwrap()["sir"]
+        .clone();
     let propose = |s: &mut McpSession, candidate: Value| -> Value {
         let reply = call(
             s,
             1,
             "weyl.rewrite.propose",
             json!({
-                "schema": "weyl.action/v1", "kind": "rewrite.propose", "graph": graph,
+                "schema": "weyl.action", "kind": "rewrite.propose", "graph": graph,
                 "budget": {}, "candidate": candidate
             }),
         );
@@ -214,7 +246,9 @@ fn rewrites_take_effect_only_when_proved_equivalent() {
     let mut reordered = sir.clone();
     reordered["terms"].as_array_mut().unwrap().reverse();
     assert_eq!(propose(&mut s, reordered.clone())["status"], "accepted");
-    let now = s.call_tool("weyl.graph.inspect", &json!({ "templates": true })).unwrap();
+    let now = s
+        .call_tool("weyl.graph.inspect", &json!({ "templates": true }))
+        .unwrap();
     assert_eq!(now["sir"], reordered);
     assert_eq!(now["rewrites_accepted"], 1);
 
@@ -223,7 +257,9 @@ fn rewrites_take_effect_only_when_proved_equivalent() {
     dropped["terms"].as_array_mut().unwrap().pop();
     let result = propose(&mut s, dropped);
     assert_eq!(result["status"], "rejected", "{result}");
-    let after = s.call_tool("weyl.graph.inspect", &json!({ "templates": true })).unwrap();
+    let after = s
+        .call_tool("weyl.graph.inspect", &json!({ "templates": true }))
+        .unwrap();
     assert_eq!(after["sir"], reordered);
     assert_eq!(after["rewrites_accepted"], 1);
 }
@@ -238,7 +274,10 @@ fn accepted_actions_replay_byte_for_byte() {
     // A refused action leaves no trace in the log.
     let mut bad = quick_plan(&graph);
     bad["plan"][0]["node"] = json!("kir.patch");
-    assert_eq!(call(&mut s, 1, "weyl.schedule.submit", bad)["isError"], true);
+    assert_eq!(
+        call(&mut s, 1, "weyl.schedule.submit", bad)["isError"],
+        true
+    );
 
     let first = call(&mut s, 2, "weyl.schedule.submit", quick_plan(&graph));
     assert_eq!(first["isError"], false, "{first}");
@@ -246,36 +285,67 @@ fn accepted_actions_replay_byte_for_byte() {
     assert_eq!(result["run_id"], "r-000001");
     assert_eq!(result["status"], "completed", "{result}");
     let verdicts = result["verdicts"].as_array().unwrap();
-    assert!(verdicts.iter().any(|v| v["oracle"] == "oracle.free_fermion" && v["verdict"] == "pass"));
-    assert!(verdicts.iter().any(|v| v["oracle"] == "oracle.ed" && v["verdict"] == "pass"), "{verdicts:?}");
+    assert!(
+        verdicts
+            .iter()
+            .any(|v| v["oracle"] == "oracle.free_fermion" && v["verdict"] == "pass")
+    );
+    assert!(
+        verdicts
+            .iter()
+            .any(|v| v["oracle"] == "oracle.ed" && v["verdict"] == "pass"),
+        "{verdicts:?}"
+    );
 
     // Reads see the run.
-    let telemetry = s.call_tool("weyl.run.telemetry", &json!({ "run_id": "r-000001" })).unwrap();
+    let telemetry = s
+        .call_tool("weyl.run.telemetry", &json!({ "run_id": "r-000001" }))
+        .unwrap();
     let records = telemetry["records"].as_array().unwrap();
     let ed = records.iter().find(|r| r["node"] == "oracle.ed").unwrap();
-    assert_eq!(ed["schema"], "weyl.telemetry/v1");
+    assert_eq!(ed["schema"], "weyl.telemetry");
     assert_eq!(ed["oracle"]["size_L"], 4);
     assert_eq!(ed["oracle"]["precision"], "double-double");
     assert!(ed["timing_ms"]["wall"].is_u64());
-    let stats = s.call_tool("weyl.ir.stats", &json!({ "node": "cluster.eval" })).unwrap();
+    let stats = s
+        .call_tool("weyl.ir.stats", &json!({ "node": "cluster.eval" }))
+        .unwrap();
     assert_eq!(stats["nodes"][0]["ir"]["layer"], "KIR");
     let graph_doc = s.call_tool("weyl.graph.inspect", &json!({})).unwrap();
-    assert!(graph_doc["nodes"].as_array().unwrap().iter().any(|n| n["state"] == "Done"));
+    assert!(
+        graph_doc["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["state"] == "Done")
+    );
     let status = s.call_tool("weyl.budget.status", &json!({})).unwrap();
     assert_eq!(status["actions"]["left"], 63);
 
     // A second action with other parameters, then a rewrite.
     let mut second = quick_plan(&graph);
     second["plan"][0]["params"]["order"] = json!(6);
-    assert_eq!(call(&mut s, 3, "weyl.schedule.submit", second)["isError"], false);
-    let mut sir = s.call_tool("weyl.graph.inspect", &json!({ "templates": true })).unwrap()["sir"].clone();
+    assert_eq!(
+        call(&mut s, 3, "weyl.schedule.submit", second)["isError"],
+        false
+    );
+    let mut sir = s
+        .call_tool("weyl.graph.inspect", &json!({ "templates": true }))
+        .unwrap()["sir"]
+        .clone();
     sir["terms"].as_array_mut().unwrap().reverse();
     let rewrite = json!({
-        "schema": "weyl.action/v1", "kind": "rewrite.propose", "graph": graph,
+        "schema": "weyl.action", "kind": "rewrite.propose", "graph": graph,
         "budget": {}, "candidate": sir
     });
-    assert_eq!(call(&mut s, 4, "weyl.rewrite.propose", rewrite)["isError"], false);
-    assert_eq!(call(&mut s, 5, "weyl.schedule.submit", quick_plan(&graph))["isError"], false);
+    assert_eq!(
+        call(&mut s, 4, "weyl.rewrite.propose", rewrite)["isError"],
+        false
+    );
+    assert_eq!(
+        call(&mut s, 5, "weyl.schedule.submit", quick_plan(&graph))["isError"],
+        false
+    );
 
     let original: Vec<String> = s.runs().iter().map(|r| r.result.to_string()).collect();
     assert_eq!(original.len(), 4);

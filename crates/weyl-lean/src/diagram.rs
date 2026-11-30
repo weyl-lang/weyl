@@ -21,7 +21,9 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use weyl_egraph::diagram::{Diagram, Focus, Layer, Node, Obj, Origin, Proof, Rule, Signature, Step};
+use weyl_egraph::diagram::{
+    Diagram, Focus, Layer, Node, Obj, Origin, Proof, Rule, Signature, Step,
+};
 
 use crate::lean::{LeanProject, foreign_axioms};
 
@@ -58,27 +60,55 @@ impl Names<'_> {
         match wires {
             [] => "𝟙_ C".to_string(),
             [one] => self.objects[*one as usize].clone(),
-            many => format!("({})", many.iter().map(|o| self.objects[*o as usize].as_str()).collect::<Vec<_>>().join(" ⊗ ")),
+            many => format!(
+                "({})",
+                many.iter()
+                    .map(|o| self.objects[*o as usize].as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ⊗ ")
+            ),
         }
     }
 
     fn node(&self, node: Node) -> String {
         match node {
             Node::Box(g) => self.generators[g].clone(),
-            Node::Braid { x, y, inverse: false } => format!("(β_ {} {}).hom", self.objects[x as usize], self.objects[y as usize]),
-            Node::Braid { x, y, inverse: true } => format!("(β_ {} {}).inv", self.objects[y as usize], self.objects[x as usize]),
+            Node::Braid {
+                x,
+                y,
+                inverse: false,
+            } => format!(
+                "(β_ {} {}).hom",
+                self.objects[x as usize], self.objects[y as usize]
+            ),
+            Node::Braid {
+                x,
+                y,
+                inverse: true,
+            } => format!(
+                "(β_ {} {}).inv",
+                self.objects[y as usize], self.objects[x as usize]
+            ),
         }
     }
 
     fn layer(&self, layer: &Layer) -> String {
-        format!("({} ◁ {} ▷ {})", self.tensor(&layer.left), self.node(layer.node), self.tensor(&layer.right))
+        format!(
+            "({} ◁ {} ▷ {})",
+            self.tensor(&layer.left),
+            self.node(layer.node),
+            self.tensor(&layer.right)
+        )
     }
 
     /// The layered normal form of a diagram.
     fn diagram(&self, diagram: &Diagram) -> String {
         let mut parts = vec![format!("𝟙 {}", self.atom(&diagram.dom))];
         parts.extend(diagram.layers.iter().map(|l| self.layer(l)));
-        parts.push(format!("𝟙 {}", self.atom(&self.signature.codomain(diagram))));
+        parts.push(format!(
+            "𝟙 {}",
+            self.atom(&self.signature.codomain(diagram))
+        ));
         parts.join(" ⊗≫ ")
     }
 
@@ -92,12 +122,27 @@ impl Names<'_> {
 
     /// The diagram with the layers `at..at + count` replaced by `inner` between the
     /// wires `left` and `right`.
-    fn focused(&self, diagram: &Diagram, at: usize, count: usize, left: &[Obj], inner: &str, right: &[Obj]) -> String {
+    fn focused(
+        &self,
+        diagram: &Diagram,
+        at: usize,
+        count: usize,
+        left: &[Obj],
+        inner: &str,
+        right: &[Obj],
+    ) -> String {
         let mut parts = vec![format!("𝟙 {}", self.atom(&diagram.dom))];
         parts.extend(diagram.layers[..at].iter().map(|l| self.layer(l)));
-        parts.push(format!("({} ◁ ({inner}) ▷ {})", self.tensor(left), self.tensor(right)));
+        parts.push(format!(
+            "({} ◁ ({inner}) ▷ {})",
+            self.tensor(left),
+            self.tensor(right)
+        ));
         parts.extend(diagram.layers[at + count..].iter().map(|l| self.layer(l)));
-        parts.push(format!("𝟙 {}", self.atom(&self.signature.codomain(diagram))));
+        parts.push(format!(
+            "𝟙 {}",
+            self.atom(&self.signature.codomain(diagram))
+        ));
         parts.join(" ⊗≫ ")
     }
 }
@@ -106,7 +151,10 @@ impl Names<'_> {
 fn builtin_proof(names: &Names, rule: &Rule) -> Result<String, String> {
     let sig = names.signature;
     let (lhs, rhs) = (names.diagram(&rule.lhs), names.diagram(&rule.rhs));
-    let ends = (names.atom(&rule.lhs.dom), names.atom(&sig.codomain(&rule.lhs)));
+    let ends = (
+        names.atom(&rule.lhs.dom),
+        names.atom(&sig.codomain(&rule.lhs)),
+    );
     let chain = |first: &str, second: &str, expand: &str, lemma: &str| {
         format!(
             "by\n    calc {lhs}\n        = 𝟙 {} ⊗≫ ({first}) ⊗≫ 𝟙 {} := by\n          {expand}monoidal\n      _ = 𝟙 {} ⊗≫ ({second}) ⊗≫ 𝟙 {} := by rw [{lemma}]\n      _ = {rhs} := by\n          {expand}monoidal",
@@ -114,17 +162,36 @@ fn builtin_proof(names: &Names, rule: &Rule) -> Result<String, String> {
         )
     };
     match &rule.origin {
-        Origin::Axiom => Err(format!("`{}` is an axiom, not a law of the braiding", rule.name)),
+        Origin::Axiom => Err(format!(
+            "`{}` is an axiom, not a law of the braiding",
+            rule.name
+        )),
         Origin::BraidCancel { x, y, inverse } => {
             let (xn, yn) = (&names.objects[*x as usize], &names.objects[*y as usize]);
             let (first, lemma) = if *inverse {
-                (format!("(β_ {yn} {xn}).inv ≫ (β_ {yn} {xn}).hom"), "Iso.inv_hom_id")
+                (
+                    format!("(β_ {yn} {xn}).inv ≫ (β_ {yn} {xn}).hom"),
+                    "Iso.inv_hom_id",
+                )
             } else {
-                (format!("(β_ {xn} {yn}).hom ≫ (β_ {xn} {yn}).inv"), "Iso.hom_inv_id")
+                (
+                    format!("(β_ {xn} {yn}).hom ≫ (β_ {xn} {yn}).inv"),
+                    "Iso.hom_inv_id",
+                )
             };
-            Ok(chain(&first, &format!("𝟙 {}", names.atom(&[*x, *y])), "", lemma))
+            Ok(chain(
+                &first,
+                &format!("𝟙 {}", names.atom(&[*x, *y])),
+                "",
+                lemma,
+            ))
         }
-        Origin::Naturality { node, strand, from_right, inverse } => {
+        Origin::Naturality {
+            node,
+            strand,
+            from_right,
+            inverse,
+        } => {
             let f = names.node(*node);
             let (a, b) = (names.atom(&sig.dom(*node)), names.atom(&sig.cod(*node)));
             let x = &names.objects[*strand as usize];
@@ -154,32 +221,54 @@ fn builtin_proof(names: &Names, rule: &Rule) -> Result<String, String> {
                     "braiding_tensor_left_inv, braiding_inv_tensorUnit_left",
                 ),
             };
-            Ok(chain(&first, &second, &format!("try simp only [{expand}]\n          "), lemma))
+            Ok(chain(
+                &first,
+                &second,
+                &format!("try simp only [{expand}]\n          "),
+                lemma,
+            ))
         }
     }
 }
 
 /// State and prove, in Lean, that the first diagram of `proof` equals its last.
-pub fn export_proof(signature: &Signature, rules: &[Rule], name: &str, proof: &Proof) -> Result<DiagramExport, String> {
+pub fn export_proof(
+    signature: &Signature,
+    rules: &[Rule],
+    name: &str,
+    proof: &Proof,
+) -> Result<DiagramExport, String> {
     let (chain, foci) = proof.replay(signature, rules)?;
     let mut legend = Vec::new();
     let mut taken = BTreeSet::new();
-    let mut fresh = |prefix: &str, name: &str, what: &str, legend: &mut Vec<(String, String)>| -> String {
-        let mut candidate = identifier(prefix, name);
-        while !taken.insert(candidate.clone()) {
-            candidate.push('\'');
-        }
-        legend.push((candidate.clone(), format!("{what} {name}")));
-        candidate
-    };
+    let mut fresh =
+        |prefix: &str, name: &str, what: &str, legend: &mut Vec<(String, String)>| -> String {
+            let mut candidate = identifier(prefix, name);
+            while !taken.insert(candidate.clone()) {
+                candidate.push('\'');
+            }
+            legend.push((candidate.clone(), format!("{what} {name}")));
+            candidate
+        };
     let names = Names {
         signature,
-        objects: signature.objects.iter().map(|o| fresh("X_", o, "object", &mut legend)).collect(),
-        generators: signature.generators.iter().map(|g| fresh("g_", &g.name, "generator", &mut legend)).collect(),
+        objects: signature
+            .objects
+            .iter()
+            .map(|o| fresh("X_", o, "object", &mut legend))
+            .collect(),
+        generators: signature
+            .generators
+            .iter()
+            .map(|g| fresh("g_", &g.name, "generator", &mut legend))
+            .collect(),
     };
     let hypotheses: Vec<Option<String>> = rules
         .iter()
-        .map(|rule| matches!(rule.origin, Origin::Axiom).then(|| fresh("h_", &rule.name, "rule", &mut legend)))
+        .map(|rule| {
+            matches!(rule.origin, Origin::Axiom)
+                .then(|| fresh("h_", &rule.name, "rule", &mut legend))
+        })
         .collect();
     let theorem = identifier("diagram_", name);
 
@@ -190,7 +279,10 @@ pub fn export_proof(signature: &Signature, rules: &[Rule], name: &str, proof: &P
     for (lean, weyl) in &legend {
         let _ = writeln!(out, "-- {lean} : {weyl}");
     }
-    let _ = write!(out, "\ntheorem {theorem} {{C : Type u}} [Category.{{v}} C] [MonoidalCategory C]");
+    let _ = write!(
+        out,
+        "\ntheorem {theorem} {{C : Type u}} [Category.{{v}} C] [MonoidalCategory C]"
+    );
     if signature.braided {
         out.push_str(" [BraidedCategory C]");
     }
@@ -198,23 +290,46 @@ pub fn export_proof(signature: &Signature, rules: &[Rule], name: &str, proof: &P
         let _ = write!(out, "\n    ({} : C)", names.objects.join(" "));
     }
     for (g, generator) in signature.generators.iter().enumerate() {
-        let _ = write!(out, "\n    ({} : {} ⟶ {})", names.generators[g], names.atom(&generator.dom), names.atom(&generator.cod));
+        let _ = write!(
+            out,
+            "\n    ({} : {} ⟶ {})",
+            names.generators[g],
+            names.atom(&generator.dom),
+            names.atom(&generator.cod)
+        );
     }
     for (rule, hypothesis) in rules.iter().zip(&hypotheses) {
         if let Some(h) = hypothesis {
-            let _ = write!(out, "\n    ({h} :\n      {}\n        = {})", names.diagram(&rule.lhs), names.diagram(&rule.rhs));
+            let _ = write!(
+                out,
+                "\n    ({h} :\n      {}\n        = {})",
+                names.diagram(&rule.lhs),
+                names.diagram(&rule.rhs)
+            );
         }
     }
-    let (first, last) = (chain.first().expect("nonempty"), chain.last().expect("nonempty"));
-    let _ = write!(out, " :\n    {}\n      = {} := by\n", names.diagram(first), names.diagram(last));
+    let (first, last) = (
+        chain.first().expect("nonempty"),
+        chain.last().expect("nonempty"),
+    );
+    let _ = write!(
+        out,
+        " :\n    {}\n      = {} := by\n",
+        names.diagram(first),
+        names.diagram(last)
+    );
     if proof.steps.is_empty() {
         out.push_str("  rfl\n");
     } else {
         // The laws of the braiding that the proof uses, each proved once.
-        let used: BTreeSet<usize> = proof.steps.iter().filter_map(|s| match s {
-            Step::Rule { rule, .. } if hypotheses[*rule].is_none() => Some(*rule),
-            _ => None,
-        }).collect();
+        let used: BTreeSet<usize> = proof
+            .steps
+            .iter()
+            .filter_map(|s| match s {
+                Step::Rule { rule, .. } if hypotheses[*rule].is_none() => Some(*rule),
+                _ => None,
+            })
+            .collect();
         for rule in &used {
             let _ = writeln!(
                 out,
@@ -240,45 +355,104 @@ pub fn export_proof(signature: &Signature, rules: &[Rule], name: &str, proof: &P
                     (b, a, format!("e_{i}"))
                 }
                 Step::Rule { rule, reversed, .. } => {
-                    let (lhs, rhs) = (names.diagram(&rules[*rule].lhs), names.diagram(&rules[*rule].rhs));
-                    let h = hypotheses[*rule].clone().unwrap_or_else(|| format!("b_{rule}"));
-                    if *reversed { (rhs, lhs, format!("← {h}")) } else { (lhs, rhs, h) }
+                    let (lhs, rhs) = (
+                        names.diagram(&rules[*rule].lhs),
+                        names.diagram(&rules[*rule].rhs),
+                    );
+                    let h = hypotheses[*rule]
+                        .clone()
+                        .unwrap_or_else(|| format!("b_{rule}"));
+                    if *reversed {
+                        (rhs, lhs, format!("← {h}"))
+                    } else {
+                        (lhs, rhs, h)
+                    }
                 }
             };
-            let middle_before = names.focused(before, focus.at, focus.before, &focus.left, &inner_before, &focus.right);
-            let middle_after = names.focused(after, focus.at, focus.after, &focus.left, &inner_after, &focus.right);
-            let head = if i == 0 { names.diagram(before) } else { "_".to_string() };
+            let middle_before = names.focused(
+                before,
+                focus.at,
+                focus.before,
+                &focus.left,
+                &inner_before,
+                &focus.right,
+            );
+            let middle_after = names.focused(
+                after,
+                focus.at,
+                focus.after,
+                &focus.left,
+                &inner_after,
+                &focus.right,
+            );
+            let head = if i == 0 {
+                names.diagram(before)
+            } else {
+                "_".to_string()
+            };
             let indent = if i == 0 { "" } else { "    " };
-            let _ = writeln!(out, "{indent}{head}\n        = {middle_before} := by monoidal");
+            let _ = writeln!(
+                out,
+                "{indent}{head}\n        = {middle_before} := by monoidal"
+            );
             let _ = writeln!(out, "    _ = {middle_after} := by rw [{rewrite}]");
             let _ = writeln!(out, "    _ = {} := by monoidal", names.diagram(after));
         }
     }
     let _ = writeln!(out, "\n#print axioms {theorem}");
-    Ok(DiagramExport { theorem, source: out, legend })
+    Ok(DiagramExport {
+        theorem,
+        source: out,
+        legend,
+    })
 }
 
 /// For the exchange of layers `at`, `at + 1` of `diagram`: the two layers with the
 /// common wires removed, before and after, and the instance of `whisker_exchange` that
 /// turns the first into the second.
-fn exchange(names: &Names, diagram: &Diagram, at: usize, focus: &Focus) -> (String, String, String) {
+fn exchange(
+    names: &Names,
+    diagram: &Diagram,
+    at: usize,
+    focus: &Focus,
+) -> (String, String, String) {
     let sig = names.signature;
     let (first, second) = (&diagram.layers[at], &diagram.layers[at + 1]);
     // The node that stands to the left, the wires between the two nodes, the other node.
     let left_first = second.left.len() >= first.left.len() + sig.cod(first.node).len();
     let (f, g, mid) = if left_first {
-        (first.node, second.node, &second.left[first.left.len() + sig.cod(first.node).len()..])
+        (
+            first.node,
+            second.node,
+            &second.left[first.left.len() + sig.cod(first.node).len()..],
+        )
     } else {
-        (second.node, first.node, &first.left[second.left.len() + sig.dom(second.node).len()..])
+        (
+            second.node,
+            first.node,
+            &first.left[second.left.len() + sig.dom(second.node).len()..],
+        )
     };
     let _ = focus;
     let (fe, ge, m) = (names.node(f), names.node(g), names.atom(mid));
     let tensor_m = |wires: &[Obj]| format!("({} ⊗ {m})", names.atom(wires));
     // whisker_exchange (f ▷ M) g : (A ⊗ M) ◁ g ≫ (f ▷ M) ▷ Z = (f ▷ M) ▷ Y ≫ (B ⊗ M) ◁ g
-    let g_first = format!("{} ◁ {ge} ≫ ({fe} ▷ {m}) ▷ {}", tensor_m(&sig.dom(f)), names.atom(&sig.cod(g)));
-    let f_first = format!("({fe} ▷ {m}) ▷ {} ≫ {} ◁ {ge}", names.atom(&sig.dom(g)), tensor_m(&sig.cod(f)));
+    let g_first = format!(
+        "{} ◁ {ge} ≫ ({fe} ▷ {m}) ▷ {}",
+        tensor_m(&sig.dom(f)),
+        names.atom(&sig.cod(g))
+    );
+    let f_first = format!(
+        "({fe} ▷ {m}) ▷ {} ≫ {} ◁ {ge}",
+        names.atom(&sig.dom(g)),
+        tensor_m(&sig.cod(f))
+    );
     let lemma = format!("whisker_exchange ({fe} ▷ {m}) {ge}");
-    if left_first { (f_first, g_first, format!("({lemma}).symm")) } else { (g_first, f_first, lemma) }
+    if left_first {
+        (f_first, g_first, format!("({lemma}).symm"))
+    } else {
+        (g_first, f_first, lemma)
+    }
 }
 
 /// Have Lean check an exported proof. Returns the axioms the theorem depends on, all of
@@ -288,7 +462,9 @@ pub fn check_proof(project: &LeanProject, export: &DiagramExport) -> Result<Vec<
     if let Some(error) = output.first_error() {
         return Err(error);
     }
-    let axioms = output.axioms_of(&export.theorem).ok_or("Lean did not report the axioms of the theorem")?;
+    let axioms = output
+        .axioms_of(&export.theorem)
+        .ok_or("Lean did not report the axioms of the theorem")?;
     let foreign = foreign_axioms(&axioms, &[]);
     if !foreign.is_empty() {
         return Err(format!("the proof depends on {}", foreign.join(", ")));
@@ -308,9 +484,22 @@ mod tests {
             .theorems
             .iter()
             .map(|t| {
-                let proof = search(&theory.signature, &theory.rules, None, &t.lhs, &t.rhs, limits).unwrap();
-                proof.proves(&theory.signature, &theory.rules, &t.rhs).unwrap();
-                (export_proof(&theory.signature, &theory.rules, &t.name, &proof).unwrap(), proof.steps.len())
+                let proof = search(
+                    &theory.signature,
+                    &theory.rules,
+                    None,
+                    &t.lhs,
+                    &t.rhs,
+                    limits,
+                )
+                .unwrap();
+                proof
+                    .proves(&theory.signature, &theory.rules, &t.rhs)
+                    .unwrap();
+                (
+                    export_proof(&theory.signature, &theory.rules, &t.name, &proof).unwrap(),
+                    proof.steps.len(),
+                )
             })
             .collect()
     }
@@ -354,8 +543,14 @@ theorem trivial : mu = mu
             return;
         }
         for (export, _) in prove(MONOID, SearchLimits::default()) {
-            let axioms = check_proof(&project, &export).unwrap_or_else(|e| panic!("{}: {e}\n{}", export.theorem, export.source));
-            assert!(axioms.iter().all(|a| ["propext", "Classical.choice", "Quot.sound"].contains(&a.as_str())), "{axioms:?}");
+            let axioms = check_proof(&project, &export)
+                .unwrap_or_else(|e| panic!("{}: {e}\n{}", export.theorem, export.source));
+            assert!(
+                axioms
+                    .iter()
+                    .all(|a| ["propext", "Classical.choice", "Quot.sound"].contains(&a.as_str())),
+                "{axioms:?}"
+            );
         }
         // Braided: Yang–Baxter, a crossing undone, and commutativity carried through a
         // product (μ ∘ β = μ gives μ ∘ (μ ⊗ A) ∘ (β ⊗ A) = μ ∘ (μ ⊗ A)).
@@ -373,7 +568,8 @@ theorem slide_under : (A * f) ; (unbraid[A,B] * B) ; (B * unbraid[A,B]) = unbrai
 ";
         for (export, steps) in prove(braided, SearchLimits::default()) {
             assert!(steps >= 1);
-            check_proof(&project, &export).unwrap_or_else(|e| panic!("{}: {e}\n{}", export.theorem, export.source));
+            check_proof(&project, &export)
+                .unwrap_or_else(|e| panic!("{}: {e}\n{}", export.theorem, export.source));
         }
     }
 
@@ -395,7 +591,11 @@ theorem slide_under : (A * f) ; (unbraid[A,B] * B) ; (B * unbraid[A,B]) = unbrai
         };
         let lhs = names.diagram(&theory.rules[0].lhs);
         let tampered = DiagramExport {
-            source: export.source.replacen(&format!("(h_assoc :\n      {lhs}"), &format!("(h_assoc :\n      {}", names.diagram(&wrong)), 1),
+            source: export.source.replacen(
+                &format!("(h_assoc :\n      {lhs}"),
+                &format!("(h_assoc :\n      {}", names.diagram(&wrong)),
+                1,
+            ),
             ..export.clone()
         };
         assert_ne!(tampered.source, export.source);

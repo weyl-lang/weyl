@@ -34,7 +34,10 @@ pub fn forbidden_word(text: &str) -> Option<&'static str> {
     FORBIDDEN.into_iter().find(|word| {
         text.match_indices(word).any(|(at, _)| {
             let before = text[..at].chars().next_back().is_none_or(|c| !is_ident(c));
-            let after = text[at + word.len()..].chars().next().is_none_or(|c| !is_ident(c));
+            let after = text[at + word.len()..]
+                .chars()
+                .next()
+                .is_none_or(|c| !is_ident(c));
             before && after
         })
     })
@@ -64,11 +67,15 @@ pub struct LeanOutput {
 
 impl LeanOutput {
     pub fn errors(&self) -> impl Iterator<Item = &LeanMessage> {
-        self.messages.iter().filter(|m| m.severity == Severity::Error)
+        self.messages
+            .iter()
+            .filter(|m| m.severity == Severity::Error)
     }
 
     pub fn infos(&self) -> impl Iterator<Item = &LeanMessage> {
-        self.messages.iter().filter(|m| m.severity == Severity::Info)
+        self.messages
+            .iter()
+            .filter(|m| m.severity == Severity::Info)
     }
 
     /// The first error, shortened to its first lines.
@@ -92,7 +99,12 @@ impl LeanOutput {
             if let Some(at) = flat.find(&some) {
                 let rest = &flat[at + some.len()..];
                 let list = &rest[..rest.find(']')?];
-                return Some(list.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect());
+                return Some(
+                    list.split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect(),
+                );
             }
         }
         None
@@ -131,10 +143,20 @@ impl LeanProject {
         if !self.dir.join("lakefile.toml").is_file() {
             return Some(format!("no Lean project at {}", self.dir.display()));
         }
-        if !self.dir.join(".lake/packages/mathlib/.lake/build/lib").is_dir() {
-            return Some("Mathlib is not built: run `lake exe cache get` in the Lean project".to_string());
+        if !self
+            .dir
+            .join(".lake/packages/mathlib/.lake/build/lib")
+            .is_dir()
+        {
+            return Some(
+                "Mathlib is not built: run `lake exe cache get` in the Lean project".to_string(),
+            );
         }
-        if !self.dir.join(".lake/build/lib/lean/WeylLib.olean").is_file() {
+        if !self
+            .dir
+            .join(".lake/build/lib/lean/WeylLib.olean")
+            .is_file()
+        {
             return Some("WeylLib is not built: run `lake build` in the Lean project".to_string());
         }
         match Command::new("lake").arg("--version").output() {
@@ -145,7 +167,8 @@ impl LeanProject {
 
     /// The Lean toolchain and the Mathlib commit the project pins.
     pub fn versions(&self) -> (String, String) {
-        let toolchain = std::fs::read_to_string(self.dir.join("lean-toolchain")).unwrap_or_default();
+        let toolchain =
+            std::fs::read_to_string(self.dir.join("lean-toolchain")).unwrap_or_default();
         let lakefile = std::fs::read_to_string(self.dir.join("lakefile.toml")).unwrap_or_default();
         let rev = lakefile
             .lines()
@@ -160,7 +183,11 @@ impl LeanProject {
     pub fn run(&self, source: &str) -> Result<LeanOutput, String> {
         let generated = self.dir.join("Generated");
         std::fs::create_dir_all(&generated).map_err(|e| e.to_string())?;
-        let stem = format!("Check_{}_{}", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed));
+        let stem = format!(
+            "Check_{}_{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
         let relative = format!("Generated/{stem}.lean");
         let path = self.dir.join(&relative);
         std::fs::write(&path, source).map_err(|e| e.to_string())?;
@@ -214,11 +241,20 @@ fn parse_messages(text: &str, file: &str) -> Vec<LeanMessage> {
             None => match messages.last_mut() {
                 // Unpositioned output after a positioned message of another kind starts
                 // a new informational message only if it does not look like a continuation.
-                Some(last) if last.severity != Severity::Info && (line.starts_with(' ') || line.is_empty() || !line.starts_with('\'')) => {
+                Some(last)
+                    if last.severity != Severity::Info
+                        && (line.starts_with(' ')
+                            || line.is_empty()
+                            || !line.starts_with('\'')) =>
+                {
                     last.text.push('\n');
                     last.text.push_str(line);
                 }
-                Some(last) if last.severity == Severity::Info && last.line == 0 && !line.starts_with('\'') => {
+                Some(last)
+                    if last.severity == Severity::Info
+                        && last.line == 0
+                        && !line.starts_with('\'') =>
+                {
                     last.text.push('\n');
                     last.text.push_str(line);
                 }
@@ -267,13 +303,27 @@ mod tests {
             messages,
         };
         assert_eq!(out.errors().count(), 2);
-        assert!(out.first_error().unwrap().starts_with("line 4: failed to synthesize"));
-        assert_eq!(out.axioms_of("foo"), Some(vec!["propext".to_string(), "Classical.choice".to_string()]));
+        assert!(
+            out.first_error()
+                .unwrap()
+                .starts_with("line 4: failed to synthesize")
+        );
+        assert_eq!(
+            out.axioms_of("foo"),
+            Some(vec!["propext".to_string(), "Classical.choice".to_string()])
+        );
         assert_eq!(out.axioms_of("bar"), Some(Vec::new()));
         assert_eq!(out.axioms_of("baz"), None);
         assert!(out.errors().nth(1).unwrap().text.contains("⊢ 1 = 2"));
         assert_eq!(
-            foreign_axioms(&["propext".to_string(), "sorryAx".to_string(), "cited".to_string()], &["cited".to_string()]),
+            foreign_axioms(
+                &[
+                    "propext".to_string(),
+                    "sorryAx".to_string(),
+                    "cited".to_string()
+                ],
+                &["cited".to_string()]
+            ),
             ["sorryAx"]
         );
     }

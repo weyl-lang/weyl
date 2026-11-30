@@ -549,9 +549,9 @@ const EXP_MASK: u64 = ((1u64 << (EXP_BITS * MAX_VARS as u32)) - 1) << EXP_SHIFT;
 
 /// The tag-word bits of the monomial with exponents `exps`.
 fn pack_exponents(exps: &[u32]) -> u64 {
-    exps.iter()
-        .enumerate()
-        .fold(0, |acc, (i, &e)| acc | u64::from(e) << (EXP_SHIFT + EXP_BITS * i as u32))
+    exps.iter().enumerate().fold(0, |acc, (i, &e)| {
+        acc | u64::from(e) << (EXP_SHIFT + EXP_BITS * i as u32)
+    })
 }
 
 /// Every exponent vector of `n_vars` variables with total degree `k`, in descending
@@ -1400,8 +1400,7 @@ impl Search<'_> {
                             .entry(s.clone())
                             .or_insert_with(|| vec![0; 2 * np]);
                         for (i, &p) in self.moduli.iter().enumerate() {
-                            slot[i] =
-                                (slot[i] + mul_mod(leaf[i], residue_i128(amp.re, p), p)) % p;
+                            slot[i] = (slot[i] + mul_mod(leaf[i], residue_i128(amp.re, p), p)) % p;
                             slot[np + i] =
                                 (slot[np + i] + mul_mod(leaf[i], residue_i128(amp.im, p), p)) % p;
                         }
@@ -1518,8 +1517,7 @@ impl Search<'_> {
                                     &task.states,
                                     None,
                                     live,
-                                )
-                                    && first_err.as_ref().is_none_or(|(j, _)| i < *j)
+                                ) && first_err.as_ref().is_none_or(|(j, _)| i < *j)
                                 {
                                     first_err = Some((i, e));
                                 }
@@ -1676,9 +1674,7 @@ pub fn delta_q_values(
             sums.dedup();
         }
         for s in sums {
-            out.insert(
-                i32::try_from(s).map_err(|_| ClusterError::Overflow("ΔQ".to_string()))?,
-            );
+            out.insert(i32::try_from(s).map_err(|_| ClusterError::Overflow("ΔQ".to_string()))?);
         }
     }
     Ok(out.into_iter().collect())
@@ -1714,8 +1710,8 @@ impl OrderPlan {
         opts: &EvalOpts,
     ) -> Result<Self, ClusterError> {
         let dyn_ = &prep.models[0].1;
-        let eps = u32::try_from(dyn_.epsilon_0)
-            .map_err(|_| ClusterError::Overflow("ε₀".to_string()))?;
+        let eps =
+            u32::try_from(dyn_.epsilon_0).map_err(|_| ClusterError::Overflow("ε₀".to_string()))?;
         let dk_den = num_bigint::BigUint::from(dyn_.denominator.unsigned_abs());
         let table = &tables.tables()[k as usize];
         let coeffs: Vec<Rational> = table.entries.iter().map(|(_, c)| c.clone()).collect();
@@ -1987,7 +1983,14 @@ pub fn vacuum_energy_series(
     tables: &PcutExpansion,
     deadline: Option<Instant>,
 ) -> Result<VacuumSeries, ClusterError> {
-    vacuum_energy_series_with(sir, lattice, roles, max_order, tables, &EvalOpts::until(deadline))
+    vacuum_energy_series_with(
+        sir,
+        lattice,
+        roles,
+        max_order,
+        tables,
+        &EvalOpts::until(deadline),
+    )
 }
 
 /// [`vacuum_energy_series`] under the scheduling choices of `opts`.
@@ -2202,8 +2205,17 @@ pub fn one_particle_series_with(
     opts: &EvalOpts,
 ) -> Result<HoppingSeries, ClusterError> {
     let max_order = max_order.min(vacuum.reached);
-    one_particle_impl(sir, lattice, roles, max_order, tables, Some(vacuum), None, opts)
-        .map(|(series, _)| series)
+    one_particle_impl(
+        sir,
+        lattice,
+        roles,
+        max_order,
+        tables,
+        Some(vacuum),
+        None,
+        opts,
+    )
+    .map(|(series, _)| series)
 }
 
 /// The effective Hamiltonian on one chain cluster: an open segment of `cells` unit cells,
@@ -2234,7 +2246,9 @@ pub fn segment_amplitudes(
     cells: u32,
 ) -> Result<SegmentAmplitudes, ClusterError> {
     if cells == 0 {
-        return Err(ClusterError::Unsupported("a cluster of no cells".to_string()));
+        return Err(ClusterError::Unsupported(
+            "a cluster of no cells".to_string(),
+        ));
     }
     let (series, extra) = one_particle_impl(
         sir,
@@ -2350,7 +2364,8 @@ fn one_particle_impl(
     // counts quanta, so such a state has Q = 1.
     let one_quantum_everywhere =
         |t: usize| prep.costs_by_assignment.iter().all(|costs| costs[t] == 1);
-    let touched_by = |ops: &[usize], t: usize| ops.iter().any(|&o| dyn_.ops[o].affected.contains(&t));
+    let touched_by =
+        |ops: &[usize], t: usize| ops.iter().any(|&o| dyn_.ops[o].affected.contains(&t));
     // (template, row) → its members as (cell, term index, state with that term violated).
     type Bands = BTreeMap<(SmolStr, i32), Vec<(i32, usize, Key)>>;
     let mut bands: Bands = BTreeMap::new();
@@ -2459,8 +2474,12 @@ fn one_particle_impl(
 
             let (vac_kernel, _) = dyn_.compact(&zero, &ops, flagged);
             let vac_zero = vac_kernel.zero_key();
-            let vac_ball =
-                Ball::build(&vac_kernel, std::slice::from_ref(&vac_zero), radius, 1 << 21);
+            let vac_ball = Ball::build(
+                &vac_kernel,
+                std::slice::from_ref(&vac_zero),
+                radius,
+                1 << 21,
+            );
             let mut vac_roots = FxHashMap::default();
             vac_roots.insert(vac_zero.clone(), Gauss { re: 1, im: 0 });
             let mut vac_targets = FxHashMap::default();
@@ -2612,7 +2631,11 @@ fn one_particle_impl(
             let Some(vacuum) = vacuum else {
                 continue;
             };
-            let ring = vacuum.terms.get(mono).cloned().unwrap_or_else(Rational::zero);
+            let ring = vacuum
+                .terms
+                .get(mono)
+                .cloned()
+                .unwrap_or_else(Rational::zero);
             if *value != ring && crate::fault::self_checks_enabled() {
                 return Err(ClusterError::Stabilizer(format!(
                     "the order-{k} vacuum energy per cell at exponents {mono:?} is {value} from chain segments but {ring} from the ring; the linked-cluster subtraction is inconsistent"

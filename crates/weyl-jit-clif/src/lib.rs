@@ -113,7 +113,14 @@ impl CompiledMatVec {
                 let entry = self.entry;
                 scope.spawn(move || {
                     // SAFETY: as above; the row ranges of the workers are disjoint.
-                    unsafe { entry(input as *const f64, output as *mut f64, start as i64, end as i64) };
+                    unsafe {
+                        entry(
+                            input as *const f64,
+                            output as *mut f64,
+                            start as i64,
+                            end as i64,
+                        )
+                    };
                 });
             }
         });
@@ -246,7 +253,9 @@ pub fn compile_matvec(kernel: &TirKernel) -> Result<CompiledMatVec, JitError> {
 
     let mut flags = settings::builder();
     flags.set("opt_level", "speed").map_err(|e| codegen(&e))?;
-    flags.set("use_colocated_libcalls", "false").map_err(|e| codegen(&e))?;
+    flags
+        .set("use_colocated_libcalls", "false")
+        .map_err(|e| codegen(&e))?;
     flags.set("is_pic", "false").map_err(|e| codegen(&e))?;
     let isa = cranelift_native::builder()
         .map_err(|e| codegen(&e))?
@@ -441,7 +450,9 @@ mod tests {
             compiled.apply_f64(&input, &mut out);
             let reference = k.apply_matvec_f64(&input).unwrap();
             assert!(
-                out.iter().zip(&reference).all(|(a, b)| a.to_bits() == b.to_bits()),
+                out.iter()
+                    .zip(&reference)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
                 "n = {n}"
             );
         }
@@ -468,7 +479,11 @@ mod tests {
             for t in &terms {
                 let ket = row ^ t.flip as usize;
                 let v = input[ket];
-                let v = if (ket as i64 & t.sign_mask).count_ones() % 2 == 1 { -v } else { v };
+                let v = if (ket as i64 & t.sign_mask).count_ones() % 2 == 1 {
+                    -v
+                } else {
+                    v
+                };
                 acc = acc + t.coeff * v;
             }
             assert_eq!(
@@ -488,7 +503,10 @@ mod tests {
             coeffs: vec![],
             err: Err::exact(),
         };
-        assert!(matches!(compile_matvec(&series), Err(JitError::UnsupportedKernel)));
+        assert!(matches!(
+            compile_matvec(&series),
+            Err(JitError::UnsupportedKernel)
+        ));
         let sector = TirKernel::MatVec {
             basis: SectorBasis {
                 n_qubits: 3,
@@ -498,7 +516,10 @@ mod tests {
             terms: vec![],
             precision: Precision::F64,
         };
-        assert!(matches!(compile_matvec(&sector), Err(JitError::SectorBasis(3))));
+        assert!(matches!(
+            compile_matvec(&sector),
+            Err(JitError::SectorBasis(3))
+        ));
         // An empty operator is the zero map.
         let empty = TirKernel::MatVec {
             basis: SectorBasis::full(2),

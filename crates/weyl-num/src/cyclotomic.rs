@@ -210,7 +210,10 @@ impl Cyclotomic {
         }
         Some(Self {
             n: self.n,
-            coeffs: rows.into_iter().map(|mut row| row.pop().expect("augmented")).collect(),
+            coeffs: rows
+                .into_iter()
+                .map(|mut row| row.pop().expect("augmented"))
+                .collect(),
         })
     }
 
@@ -244,7 +247,11 @@ impl Cyclotomic {
     }
 
     fn same_field(&self, rhs: &Self) {
-        assert_eq!(self.n, rhs.n, "elements of Q(ζ_{}) and Q(ζ_{}) do not mix", self.n, rhs.n);
+        assert_eq!(
+            self.n, rhs.n,
+            "elements of Q(ζ_{}) and Q(ζ_{}) do not mix",
+            self.n, rhs.n
+        );
     }
 }
 
@@ -254,7 +261,12 @@ impl Add for &Cyclotomic {
         self.same_field(rhs);
         Cyclotomic {
             n: self.n,
-            coeffs: self.coeffs.iter().zip(&rhs.coeffs).map(|(a, b)| a + b).collect(),
+            coeffs: self
+                .coeffs
+                .iter()
+                .zip(&rhs.coeffs)
+                .map(|(a, b)| a + b)
+                .collect(),
         }
     }
 }
@@ -265,7 +277,12 @@ impl Sub for &Cyclotomic {
         self.same_field(rhs);
         Cyclotomic {
             n: self.n,
-            coeffs: self.coeffs.iter().zip(&rhs.coeffs).map(|(a, b)| a - b).collect(),
+            coeffs: self
+                .coeffs
+                .iter()
+                .zip(&rhs.coeffs)
+                .map(|(a, b)| a - b)
+                .collect(),
         }
     }
 }
@@ -395,7 +412,9 @@ mod tests {
             let zeta = Cyclotomic::root(n, 1);
             assert!(zeta.pow(n).is_one(), "ζ_{n}^{n}");
             // The n-th roots of unity sum to zero (for n > 1).
-            let sum = (0..n).fold(Cyclotomic::zero(n), |acc, k| &acc + &Cyclotomic::root(n, i64::from(k)));
+            let sum = (0..n).fold(Cyclotomic::zero(n), |acc, k| {
+                &acc + &Cyclotomic::root(n, i64::from(k))
+            });
             assert_eq!(sum.is_zero(), n > 1);
             for k in 0..n as i64 {
                 let r = Cyclotomic::root(n, k);
@@ -422,7 +441,9 @@ mod tests {
         let n = 12;
         let mk = |seed: i64| Cyclotomic {
             n,
-            coeffs: (0..4).map(|i| q((seed * (i + 2) * 7) % 11 - 5, 1 + (seed + i) % 4)).collect(),
+            coeffs: (0..4)
+                .map(|i| q((seed * (i + 2) * 7) % 11 - 5, 1 + (seed + i) % 4))
+                .collect(),
         };
         let (a, b, c) = (mk(1), mk(2), mk(3));
         assert_eq!(&(&a + &b) * &c, &(&a * &c) + &(&b * &c));
@@ -434,7 +455,9 @@ mod tests {
         for k in [1, 5, 7, 11] {
             assert_eq!((&a * &b).galois(k), &a.galois(k) * &b.galois(k));
         }
-        let norm = [1, 5, 7, 11].iter().fold(Cyclotomic::one(n), |acc, k| &acc * &a.galois(*k));
+        let norm = [1, 5, 7, 11]
+            .iter()
+            .fold(Cyclotomic::one(n), |acc, k| &acc * &a.galois(*k));
         assert!(norm.as_rational().is_some());
         assert_eq!(Cyclotomic::zero(n).inv(), None);
     }
@@ -447,8 +470,14 @@ mod tests {
         assert_eq!(up(&(&a * &b)), &up(&a) * &up(&b));
         assert_eq!(up(&Cyclotomic::root(4, 1)), Cyclotomic::root(12, 3));
         assert_eq!(a.embed(6), None);
-        assert_eq!(Cyclotomic::root_of_unity(12, 1, 3), Some(Cyclotomic::root(12, 4)));
+        assert_eq!(
+            Cyclotomic::root_of_unity(12, 1, 3),
+            Some(Cyclotomic::root(12, 4))
+        );
         assert_eq!(Cyclotomic::root_of_unity(12, 1, 5), None);
-        assert_eq!(format!("{}", &Cyclotomic::root(3, 1) - &Cyclotomic::from_i64(3, 2)), "-2 + ζ3");
+        assert_eq!(
+            format!("{}", &Cyclotomic::root(3, 1) - &Cyclotomic::from_i64(3, 2)),
+            "-2 + ζ3"
+        );
     }
 }

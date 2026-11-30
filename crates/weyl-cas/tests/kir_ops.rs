@@ -49,13 +49,27 @@ impl Source for Paulis {
 
 fn machine(source: &Paulis) -> KirMachine<'_> {
     // Q counts the qubit when it is 1.
-    let q = vec![QTerm { dep: vec![1], sign_flip: false, cost: 1 }];
-    KirMachine::new(layout(), q, source, 2, MemBudget::default(), SpillDir::default())
+    let q = vec![QTerm {
+        dep: vec![1],
+        sign_flip: false,
+        cost: 1,
+    }];
+    KirMachine::new(
+        layout(),
+        q,
+        source,
+        2,
+        MemBudget::default(),
+        SpillDir::default(),
+    )
 }
 
 fn load(m: &mut KirMachine<'_>, template: usize) -> StreamId {
-    m.run(&KirOp::Load(SourceRef { model_name: "paulis".into(), template_index: template }))
-        .unwrap()
+    m.run(&KirOp::Load(SourceRef {
+        model_name: "paulis".into(),
+        template_index: template,
+    }))
+    .unwrap()
 }
 
 fn state(m: &mut KirMachine<'_>, terms: &[(i64, [u8; 2], u8, bool)]) -> StreamId {
@@ -68,7 +82,9 @@ fn state(m: &mut KirMachine<'_>, terms: &[(i64, [u8; 2], u8, bool)]) -> StreamId
 
 /// `(coefficient, monomial, imaginary)` of every term.
 fn terms(s: &Stream<Fp>) -> Vec<(Vec<Fp>, Vec<u8>, bool)> {
-    s.iter().map(|r| (r.coeff.clone(), r.mono.clone(), r.is_imaginary())).collect()
+    s.iter()
+        .map(|r| (r.coeff.clone(), r.mono.clone(), r.is_imaginary()))
+        .collect()
 }
 
 #[test]
@@ -80,13 +96,22 @@ fn multiply_is_the_pauli_algebra() {
 
     // X Z = −i Y: the word (a=1, b=1) with no phase, at the monomial x y.
     let xz = m.run(&KirOp::Multiply(x, z)).unwrap();
-    assert_eq!(terms(m.stream(xz).unwrap()), [(c(1), l.operator_mono(&[1, 1], &[1], &[1]), false)]);
+    assert_eq!(
+        terms(m.stream(xz).unwrap()),
+        [(c(1), l.operator_mono(&[1, 1], &[1], &[1]), false)]
+    );
     // Z X = −X Z.
     let zx = m.run(&KirOp::Multiply(z, x)).unwrap();
-    assert_eq!(terms(m.stream(zx).unwrap()), [(c(-1), l.operator_mono(&[1, 1], &[1], &[1]), false)]);
+    assert_eq!(
+        terms(m.stream(zx).unwrap()),
+        [(c(-1), l.operator_mono(&[1, 1], &[1], &[1]), false)]
+    );
     // Y² = 1, X² = x², and (xX + yZ)² = x² + y² with the cross terms cancelled.
     let yy = m.run(&KirOp::Multiply(y, y)).unwrap();
-    assert_eq!(terms(m.stream(yy).unwrap()), [(c(1), l.operator_mono(&[0, 0], &[0], &[0]), false)]);
+    assert_eq!(
+        terms(m.stream(yy).unwrap()),
+        [(c(1), l.operator_mono(&[0, 0], &[0], &[0]), false)]
+    );
     let v = load(&mut m, 3);
     let vv = m.run(&KirOp::Multiply(v, v)).unwrap();
     assert_eq!(
@@ -98,7 +123,10 @@ fn multiply_is_the_pauli_algebra() {
     );
     // X Y = i Z: the imaginary component of (a=0, b=1).
     let xy = m.run(&KirOp::Multiply(x, y)).unwrap();
-    assert_eq!(terms(m.stream(xy).unwrap()), [(c(1), l.operator_mono(&[1, 0], &[0], &[1]), true)]);
+    assert_eq!(
+        terms(m.stream(xy).unwrap()),
+        [(c(1), l.operator_mono(&[1, 0], &[0], &[1]), true)]
+    );
 }
 
 #[test]
@@ -125,12 +153,21 @@ fn apply_project_truncate_and_reconstruct() {
     let v = load(&mut m, 3);
     let zero = state(&mut m, &[(1, [0, 0], 0, false)]);
     let once = m.run(&KirOp::Apply(v, zero)).unwrap();
-    let sector = |q| Sector { label: format!("Q = {q}"), quasiparticle_number: Some(q) };
+    let sector = |q| Sector {
+        label: format!("Q = {q}"),
+        quasiparticle_number: Some(q),
+    };
     let up = m.run(&KirOp::Project(once, sector(1))).unwrap();
-    assert_eq!(terms(m.stream(up).unwrap()), [(c(1), l.state_mono(&[1, 0], &[1]), false)]);
+    assert_eq!(
+        terms(m.stream(up).unwrap()),
+        [(c(1), l.state_mono(&[1, 0], &[1]), false)]
+    );
     let twice = m.run(&KirOp::Apply(v, up)).unwrap();
     let down = m.run(&KirOp::Project(twice, sector(0))).unwrap();
-    assert_eq!(terms(m.stream(down).unwrap()), [(c(1), l.state_mono(&[2, 0], &[0]), false)]);
+    assert_eq!(
+        terms(m.stream(down).unwrap()),
+        [(c(1), l.state_mono(&[2, 0], &[0]), false)]
+    );
     assert_eq!(m.amplitude(down, &[2, 0], &[0], &P).unwrap(), (c(1), c(0)));
     assert_eq!(m.amplitude(down, &[0, 2], &[0], &P).unwrap(), (c(0), c(0)));
 
@@ -143,8 +180,13 @@ fn apply_project_truncate_and_reconstruct() {
     assert!(m.stream(cut).unwrap().is_empty());
     let kept = m.run(&KirOp::Truncate(v2, total)).unwrap();
     assert_eq!(m.stream(kept).unwrap(), m.stream(v2).unwrap());
-    let boxed = m.run(&KirOp::Truncate(v2, Trunc::box_trunc(&[("x", 2)]))).unwrap();
-    assert_eq!(terms(m.stream(boxed).unwrap()), [(c(1), l.state_mono(&[0, 2], &[0]), false)]);
+    let boxed = m
+        .run(&KirOp::Truncate(v2, Trunc::box_trunc(&[("x", 2)])))
+        .unwrap();
+    assert_eq!(
+        terms(m.stream(boxed).unwrap()),
+        [(c(1), l.state_mono(&[0, 2], &[0]), false)]
+    );
 
     // Reconstruct: the coefficients are residues of D · value.
     m.set_denominator(BigUint::from(4u32));
@@ -153,9 +195,18 @@ fn apply_project_truncate_and_reconstruct() {
         panic!("a table");
     };
     assert_eq!(table.len(), 2);
-    assert_eq!((table[0].value.clone(), table[0].imaginary), (Rational::new_i64(1, 4).unwrap(), true));
-    assert_eq!((table[1].value.clone(), table[1].imaginary), (Rational::new_i64(-3, 2).unwrap(), false));
-    assert!(matches!(m.run(&KirOp::Reconstruct(r)), Err(CasError::NotAStream)));
+    assert_eq!(
+        (table[0].value.clone(), table[0].imaginary),
+        (Rational::new_i64(1, 4).unwrap(), true)
+    );
+    assert_eq!(
+        (table[1].value.clone(), table[1].imaginary),
+        (Rational::new_i64(-3, 2).unwrap(), false)
+    );
+    assert!(matches!(
+        m.run(&KirOp::Reconstruct(r)),
+        Err(CasError::NotAStream)
+    ));
 }
 
 #[test]
@@ -165,18 +216,36 @@ fn misuse_is_an_error() {
     let x = load(&mut m, 0);
     let s = state(&mut m, &[(1, [0, 0], 0, false)]);
     // A state where an operator is expected, and the reverse.
-    assert!(matches!(m.run(&KirOp::Multiply(x, s)), Err(CasError::Layout { .. })));
-    assert!(matches!(m.run(&KirOp::Apply(s, s)), Err(CasError::Layout { .. })));
-    assert!(matches!(m.run(&KirOp::Normalize(StreamId(99))), Err(CasError::UnknownStream(99))));
-    m.release(x);
-    assert!(matches!(m.run(&KirOp::Normalize(x)), Err(CasError::UnknownStream(_))));
     assert!(matches!(
-        m.run(&KirOp::Load(SourceRef { model_name: "paulis".into(), template_index: 9 })),
+        m.run(&KirOp::Multiply(x, s)),
+        Err(CasError::Layout { .. })
+    ));
+    assert!(matches!(
+        m.run(&KirOp::Apply(s, s)),
+        Err(CasError::Layout { .. })
+    ));
+    assert!(matches!(
+        m.run(&KirOp::Normalize(StreamId(99))),
+        Err(CasError::UnknownStream(99))
+    ));
+    m.release(x);
+    assert!(matches!(
+        m.run(&KirOp::Normalize(x)),
+        Err(CasError::UnknownStream(_))
+    ));
+    assert!(matches!(
+        m.run(&KirOp::Load(SourceRef {
+            model_name: "paulis".into(),
+            template_index: 9
+        })),
         Err(CasError::Source(_))
     ));
     // Exponents are bytes: x^200 · x^200 does not fit.
     let mut big = VecTermSink::new(2);
     big.push(&c(1), &layout().operator_mono(&[200, 0], &[1], &[0]));
     let big = m.insert(big.finish()).unwrap();
-    assert!(matches!(m.run(&KirOp::Multiply(big, big)), Err(CasError::ExponentOverflow)));
+    assert!(matches!(
+        m.run(&KirOp::Multiply(big, big)),
+        Err(CasError::ExponentOverflow)
+    ));
 }

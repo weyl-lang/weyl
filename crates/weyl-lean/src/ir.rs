@@ -130,7 +130,9 @@ impl Term {
             Self::S(inner) | Self::T(inner) => inner.sort(),
             Self::Mul(a, b) => match (a.sort()?, b.sort()?) {
                 (Sort::Element, Sort::Element) => Ok(Sort::Element),
-                _ => Err(format!("`{self}` multiplies basis labels; only algebra elements have a product")),
+                _ => Err(format!(
+                    "`{self}` multiplies basis labels; only algebra elements have a product"
+                )),
             },
         }
     }
@@ -182,7 +184,10 @@ impl Theorem {
             .collect();
         match groups.as_slice() {
             [one] => Ok(one),
-            _ => Err(format!("theorem `{}` needs exactly one `finite group` parameter", self.name)),
+            _ => Err(format!(
+                "theorem `{}` needs exactly one `finite group` parameter",
+                self.name
+            )),
         }
     }
 
@@ -195,7 +200,9 @@ impl Theorem {
 
     /// Whether a subgroup parameter is declared abelian.
     pub fn is_abelian(&self, subgroup: &str) -> bool {
-        self.params.iter().any(|p| p.name == subgroup && matches!(p.kind, Kind::AbelianSubgroupOf(_)))
+        self.params
+            .iter()
+            .any(|p| p.name == subgroup && matches!(p.kind, Kind::AbelianSubgroupOf(_)))
     }
 
     /// The cocycle parameters with the subgroup each lives on.
@@ -212,7 +219,10 @@ impl Theorem {
         for p in &self.params {
             match &p.kind {
                 Kind::SubgroupOf(of) | Kind::AbelianSubgroupOf(of) if *of != group => {
-                    return Err(format!("`{}` is a subgroup of `{of}`, which is not a parameter", p.name));
+                    return Err(format!(
+                        "`{}` is a subgroup of `{of}`, which is not a parameter",
+                        p.name
+                    ));
                 }
                 // alt_μ is a bicharacter, and A_H^μ a sum over all pairs, for abelian H.
                 Kind::Cocycle(on) if !self.is_abelian(on) => {
@@ -229,20 +239,27 @@ impl Theorem {
         }
         let subgroups: Vec<&str> = self.subgroups().collect();
         for claim in &self.claims {
-            let check_group_in = |t: &GroupTerm, bound: &[(String, String)]| -> Result<(), String> {
-                let mut stack = vec![t];
-                while let Some(t) = stack.pop() {
-                    match t {
-                        GroupTerm::Var(v) if !claim.elements.contains(v) && !bound.iter().any(|(b, _)| b == v) => {
-                            return Err(format!("claim `{}` uses the unbound element `{v}`", claim.name));
+            let check_group_in =
+                |t: &GroupTerm, bound: &[(String, String)]| -> Result<(), String> {
+                    let mut stack = vec![t];
+                    while let Some(t) = stack.pop() {
+                        match t {
+                            GroupTerm::Var(v)
+                                if !claim.elements.contains(v)
+                                    && !bound.iter().any(|(b, _)| b == v) =>
+                            {
+                                return Err(format!(
+                                    "claim `{}` uses the unbound element `{v}`",
+                                    claim.name
+                                ));
+                            }
+                            GroupTerm::Mul(a, b) => stack.extend([a.as_ref(), b.as_ref()]),
+                            GroupTerm::Inv(a) => stack.push(a),
+                            _ => {}
                         }
-                        GroupTerm::Mul(a, b) => stack.extend([a.as_ref(), b.as_ref()]),
-                        GroupTerm::Inv(a) => stack.push(a),
-                        _ => {}
                     }
-                }
-                Ok(())
-            };
+                    Ok(())
+                };
             let check_group = |t: &GroupTerm| check_group_in(t, &[]);
             let check_term = |t: &Term| -> Result<Sort, String> {
                 let mut stack = vec![t];
@@ -259,8 +276,14 @@ impl Theorem {
                             ));
                         }
                         Term::Sum(sum) => {
-                            let known = |name: &String| *name == group || subgroups.contains(&name.as_str());
-                            for name in sum.inv_card.iter().chain(sum.binders.iter().map(|(_, d)| d)) {
+                            let known = |name: &String| {
+                                *name == group || subgroups.contains(&name.as_str())
+                            };
+                            for name in sum
+                                .inv_card
+                                .iter()
+                                .chain(sum.binders.iter().map(|(_, d)| d))
+                            {
                                 if !known(name) {
                                     return Err(format!(
                                         "claim `{}` sums over `{name}`, which is not a parameter",
@@ -271,13 +294,21 @@ impl Theorem {
                             check_group_in(&sum.g, &sum.binders)?;
                             check_group_in(&sum.h, &sum.binders)?;
                             if let Some((mu, a, b)) = &sum.alt {
-                                let Some((_, on)) = self.cocycles().find(|(name, _)| name == mu) else {
-                                    return Err(format!("claim `{}` uses `alt_{mu}`, and `{mu}` is not a cocycle", claim.name));
+                                let Some((_, on)) = self.cocycles().find(|(name, _)| name == mu)
+                                else {
+                                    return Err(format!(
+                                        "claim `{}` uses `alt_{mu}`, and `{mu}` is not a cocycle",
+                                        claim.name
+                                    ));
                                 };
                                 // The arguments are summation variables over the cocycle's subgroup.
                                 for arg in [a, b] {
                                     let over = match arg {
-                                        GroupTerm::Var(v) => sum.binders.iter().find(|(b, _)| b == v).map(|(_, d)| d.as_str()),
+                                        GroupTerm::Var(v) => sum
+                                            .binders
+                                            .iter()
+                                            .find(|(b, _)| b == v)
+                                            .map(|(_, d)| d.as_str()),
                                         _ => None,
                                     };
                                     if over != Some(on) {
@@ -290,7 +321,10 @@ impl Theorem {
                             }
                         }
                         Term::Boundary(h) if !subgroups.contains(&h.as_str()) => {
-                            return Err(format!("claim `{}` uses the unbound subgroup `{h}`", claim.name));
+                            return Err(format!(
+                                "claim `{}` uses the unbound subgroup `{h}`",
+                                claim.name
+                            ));
                         }
                         Term::S(a) | Term::T(a) => stack.push(a),
                         Term::Mul(a, b) => stack.extend([a.as_ref(), b.as_ref()]),
@@ -307,7 +341,10 @@ impl Theorem {
                     }
                     Prop::Eq(a, b) => {
                         if check_term(a)? != check_term(b)? {
-                            return Err(format!("claim `{}` equates a label with an algebra element", claim.name));
+                            return Err(format!(
+                                "claim `{}` equates a label with an algebra element",
+                                claim.name
+                            ));
                         }
                     }
                 }
@@ -326,7 +363,11 @@ impl fmt::Display for GroupTerm {
             Self::One => write!(f, "1"),
             Self::Mul(a, b) => {
                 let paren = |t: &GroupTerm| matches!(t, GroupTerm::Mul(..));
-                if paren(b) { write!(f, "{a} ({b})") } else { write!(f, "{a} {b}") }
+                if paren(b) {
+                    write!(f, "{a} ({b})")
+                } else {
+                    write!(f, "{a} {b}")
+                }
             }
             Self::Inv(a) => match a.as_ref() {
                 GroupTerm::Var(_) | GroupTerm::One => write!(f, "{a}⁻¹"),
@@ -354,8 +395,10 @@ impl fmt::Display for Term {
                         _ => groups.push((vec![v], d)),
                     }
                 }
-                let binders: Vec<String> =
-                    groups.iter().map(|(vars, d)| format!("{} ∈ {d}", vars.join(", "))).collect();
+                let binders: Vec<String> = groups
+                    .iter()
+                    .map(|(vars, d)| format!("{} ∈ {d}", vars.join(", ")))
+                    .collect();
                 write!(f, "Σ_{{{}}} ", binders.join(", "))?;
                 if let Some((mu, a, b)) = &sum.alt {
                     write!(f, "alt_{mu}({a}, {b}) ")?;
@@ -391,7 +434,12 @@ impl fmt::Display for Theorem {
         for claim in &self.claims {
             write!(f, "  claim  ")?;
             if !claim.elements.is_empty() {
-                write!(f, "for all {} ∈ {}", claim.elements.join(", "), self.group().unwrap_or("G"))?;
+                write!(
+                    f,
+                    "for all {} ∈ {}",
+                    claim.elements.join(", "),
+                    self.group().unwrap_or("G")
+                )?;
                 for h in &claim.hypotheses {
                     write!(f, " with {h}")?;
                 }
@@ -400,11 +448,18 @@ impl fmt::Display for Theorem {
             writeln!(f, "{}", claim.conclusion)?;
         }
         match &self.proof {
-            ProofSource::Auto { minutes } => writeln!(f, "  prove automatically within {minutes} min")?,
+            ProofSource::Auto { minutes } => {
+                writeln!(f, "  prove automatically within {minutes} min")?
+            }
             ProofSource::Axiom { cite } => writeln!(f, "  by axiom cite(\"{cite}\")")?,
         }
         if !self.falsify.is_empty() {
-            writeln!(f, "  falsify on {} ∈ {{{}}}", self.group().unwrap_or("G"), self.falsify.join(", "))?;
+            writeln!(
+                f,
+                "  falsify on {} ∈ {{{}}}",
+                self.group().unwrap_or("G"),
+                self.falsify.join(", ")
+            )?;
         }
         Ok(())
     }

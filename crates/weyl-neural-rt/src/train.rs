@@ -31,7 +31,12 @@ fn gaussian(rng: &mut DetRng) -> f64 {
     (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()
 }
 
-fn random_network(inputs: usize, hidden: &[usize], activation: Activation, rng: &mut DetRng) -> Network {
+fn random_network(
+    inputs: usize,
+    hidden: &[usize],
+    activation: Activation,
+    rng: &mut DetRng,
+) -> Network {
     let mut widths = vec![inputs];
     widths.extend_from_slice(hidden);
     widths.push(1);
@@ -39,29 +44,50 @@ fn random_network(inputs: usize, hidden: &[usize], activation: Activation, rng: 
     let mut biases = Vec::new();
     for pair in widths.windows(2) {
         let scale = (1.0 / pair[0] as f64).sqrt();
-        weights.push((0..pair[1]).map(|_| (0..pair[0]).map(|_| gaussian(rng) * scale).collect()).collect());
+        weights.push(
+            (0..pair[1])
+                .map(|_| (0..pair[0]).map(|_| gaussian(rng) * scale).collect())
+                .collect(),
+        );
         biases.push(vec![0.0; pair[1]]);
     }
-    Network { activation, weights, biases }
+    Network {
+        activation,
+        weights,
+        biases,
+    }
 }
 
 /// Fit a committee to `(configuration, energy)` pairs. Returns it with the root mean
 /// squared error of every member on the whole data set.
-pub fn fit(data: &[(Configuration, f64)], options: &TrainOptions) -> Result<(Committee, Vec<f64>), NeuralError> {
+pub fn fit(
+    data: &[(Configuration, f64)],
+    options: &TrainOptions,
+) -> Result<(Committee, Vec<f64>), NeuralError> {
     if data.is_empty() || options.members == 0 {
-        return Err(NeuralError::Shape("training needs data and at least one member".to_string()));
+        return Err(NeuralError::Shape(
+            "training needs data and at least one member".to_string(),
+        ));
     }
     let species = options.species.len();
     let width = options.descriptor.width(species);
-    let descriptors: Vec<Vec<Vec<f64>>> = data.iter().map(|(c, _)| options.descriptor.of(c, species)).collect();
+    let descriptors: Vec<Vec<Vec<f64>>> = data
+        .iter()
+        .map(|(c, _)| options.descriptor.of(c, species))
+        .collect();
     // The range of every component, per central species.
     let mut ranges = vec![vec![(f64::INFINITY, f64::NEG_INFINITY); width]; species];
     for ((configuration, _), per_atom) in data.iter().zip(&descriptors) {
         if let Some(s) = configuration.species.iter().find(|s| **s >= species) {
-            return Err(NeuralError::Shape(format!("species {s} is not one of the {species} declared")));
+            return Err(NeuralError::Shape(format!(
+                "species {s} is not one of the {species} declared"
+            )));
         }
         for (atom, descriptor) in per_atom.iter().enumerate() {
-            for (range, x) in ranges[configuration.species[atom]].iter_mut().zip(descriptor) {
+            for (range, x) in ranges[configuration.species[atom]]
+                .iter_mut()
+                .zip(descriptor)
+            {
                 *range = (range.0.min(*x), range.1.max(*x));
             }
         }
@@ -85,11 +111,24 @@ pub fn fit(data: &[(Configuration, f64)], options: &TrainOptions) -> Result<(Com
     let mut errors = Vec::new();
     for m in 0..options.members {
         let mut rng = root.derive(&format!("member {m}"));
-        let mut networks: Vec<Network> = (0..species).map(|_| random_network(width, &options.hidden, options.activation, &mut rng)).collect();
+        let mut networks: Vec<Network> = (0..species)
+            .map(|_| random_network(width, &options.hidden, options.activation, &mut rng))
+            .collect();
         for network in &mut networks {
-            *network.biases.last_mut().expect("layers").last_mut().expect("one output") = mean_per_atom;
+            *network
+                .biases
+                .last_mut()
+                .expect("layers")
+                .last_mut()
+                .expect("one output") = mean_per_atom;
         }
-        let sample: Vec<usize> = if options.members == 1 { (0..data.len()).collect() } else { (0..data.len()).map(|_| rng.gen_range(data.len() as u64) as usize).collect() };
+        let sample: Vec<usize> = if options.members == 1 {
+            (0..data.len()).collect()
+        } else {
+            (0..data.len())
+                .map(|_| rng.gen_range(data.len() as u64) as usize)
+                .collect()
+        };
         let sizes: Vec<usize> = networks.iter().map(|n| n.parameters().len()).collect();
         let mut first = vec![vec![0.0; 0]; species];
         let mut second = first.clone();

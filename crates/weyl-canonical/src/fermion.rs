@@ -57,7 +57,11 @@ impl MajoranaWord {
     }
 
     pub fn indices(&self) -> impl Iterator<Item = u32> + '_ {
-        self.bytes.as_chunks::<4>().0.iter().map(|c| u32::from_be_bytes(*c))
+        self.bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_be_bytes(*c))
     }
 
     pub fn weight(&self) -> usize {
@@ -368,7 +372,10 @@ impl Poly<FermiWord> {
 
     /// The `2ⁿ × 2ⁿ` matrix on the Fock space of modes `0..n_modes`, `m[row][col]`.
     pub fn fock_matrix(&self, n_modes: u32) -> Vec<Vec<CRational>> {
-        assert!(n_modes <= 16, "a dense Fock matrix on {n_modes} modes is too large");
+        assert!(
+            n_modes <= 16,
+            "a dense Fock matrix on {n_modes} modes is too large"
+        );
         let dim = 1usize << n_modes;
         let mut m = vec![vec![CRational::zero(); dim]; dim];
         for col in 0..dim {
@@ -466,7 +473,13 @@ mod tests {
             let mut term_mat: Mat = (0..dim)
                 .map(|r| {
                     (0..dim)
-                        .map(|c| if r == c { coeff.clone() } else { CRational::zero() })
+                        .map(|c| {
+                            if r == c {
+                                coeff.clone()
+                            } else {
+                                CRational::zero()
+                            }
+                        })
                         .collect()
                 })
                 .collect();
@@ -521,8 +534,16 @@ mod tests {
             let (a, ma) = random_poly(&mut rng, n);
             let (b, mb) = random_poly(&mut rng, n);
             assert_eq!(a.fock_matrix(n), ma, "normal form, case {case}");
-            assert_eq!(a.mul(&b).fock_matrix(n), matmul(&ma, &mb), "product, case {case}");
-            assert_eq!(a.adjoint().fock_matrix(n), dagger(&ma), "adjoint, case {case}");
+            assert_eq!(
+                a.mul(&b).fock_matrix(n),
+                matmul(&ma, &mb),
+                "product, case {case}"
+            );
+            assert_eq!(
+                a.adjoint().fock_matrix(n),
+                dagger(&ma),
+                "adjoint, case {case}"
+            );
             // Equal operators are equal normal forms.
             assert_eq!(
                 a.mul(&b).adjoint(),
@@ -550,10 +571,22 @@ mod tests {
                 ))
             };
             let (fa, fb) = (to_car(pa, &a), to_car(pb, &b));
-            assert_eq!(fa.mul(&fb), to_car(pa * pb * pab, &ab), "product, case {case}");
-            assert_eq!(a.commutes_with(&b), fa.commutes_with(&fb), "commutes, case {case}");
+            assert_eq!(
+                fa.mul(&fb),
+                to_car(pa * pb * pab, &ab),
+                "product, case {case}"
+            );
+            assert_eq!(
+                a.commutes_with(&b),
+                fa.commutes_with(&fb),
+                "commutes, case {case}"
+            );
             let (padj, adj) = a.adjoint_word();
-            assert_eq!(fa.adjoint(), to_car(pa * padj, &adj), "adjoint, case {case}");
+            assert_eq!(
+                fa.adjoint(),
+                to_car(pa * padj, &adj),
+                "adjoint, case {case}"
+            );
             let mut buf = WordBuf::new();
             assert_eq!(MajoranaAlgebra::mul(&a, &b, &mut buf), pab);
             assert_eq!(buf.as_slice(), ab.as_ref());

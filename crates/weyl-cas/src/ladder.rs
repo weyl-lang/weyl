@@ -153,7 +153,11 @@ impl LadderWord {
     /// Hermitian conjugate.
     pub fn adjoint(&self) -> Self {
         Self {
-            factors: self.factors.iter().map(|&(s, op)| (s, op.adjoint())).collect(),
+            factors: self
+                .factors
+                .iter()
+                .map(|&(s, op)| (s, op.adjoint()))
+                .collect(),
         }
     }
 
@@ -215,7 +219,11 @@ impl LadderWord {
                 }
             }
             factors.sort_unstable();
-            let sign = if subset.count_ones() % 2 == 1 { -scale } else { scale };
+            let sign = if subset.count_ones() % 2 == 1 {
+                -scale
+            } else {
+                scale
+            };
             *acc.entry(LadderWord { factors }).or_insert(0) += sign;
         }
     }
@@ -246,7 +254,10 @@ impl LadderWord {
     pub fn apply(&self, state: u64) -> Option<u64> {
         let mut out = state;
         for &(site, op) in &self.factors {
-            assert!((0..64).contains(&site), "site {site} does not fit a 64-bit state");
+            assert!(
+                (0..64).contains(&site),
+                "site {site} does not fit a 64-bit state"
+            );
             let bit = 1u64 << site;
             let occupied = state & bit != 0;
             match op {
@@ -385,7 +396,12 @@ mod tests {
 
     /// Every word on `SITES` sites in a fixed order (4^SITES of them).
     fn all_words() -> Vec<LadderWord> {
-        let ops = [None, Some(LadderOp::N), Some(LadderOp::R), Some(LadderOp::L)];
+        let ops = [
+            None,
+            Some(LadderOp::N),
+            Some(LadderOp::R),
+            Some(LadderOp::L),
+        ];
         (0..(1usize << (2 * SITES)))
             .map(|code| {
                 let factors: Vec<(i32, LadderOp)> = (0..SITES)
@@ -423,9 +439,13 @@ mod tests {
         }
         let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
         for _ in 0..600 {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let a = (seed >> 33) as usize % words.len();
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let b = (seed >> 33) as usize % words.len();
             pairs.push((a, b));
         }
@@ -490,7 +510,10 @@ mod tests {
         assert_eq!(LadderWord::new(&[(1, LadderOp::R), (1, LadderOp::L)]), None);
         let w = LadderWord::new(&[(2, LadderOp::R), (0, LadderOp::N)]).unwrap();
         assert_eq!(w.min_site(), Some(0));
-        assert_eq!(w.shifted(-2).factors(), &[(-2, LadderOp::N), (0, LadderOp::R)]);
+        assert_eq!(
+            w.shifted(-2).factors(),
+            &[(-2, LadderOp::N), (0, LadderOp::R)]
+        );
         assert_eq!(w.annihilated_sites(), 1);
         assert!(!w.is_diagonal());
         assert!(LadderWord::identity().is_diagonal());

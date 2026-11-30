@@ -56,7 +56,8 @@ pub fn compare_instances(
         if groups.is_some_and(|g| !g.contains(&name.as_str())) {
             continue;
         }
-        let group = library::instance(name).ok_or_else(|| format!("`{name}` is not a known finite group"))?;
+        let group = library::instance(name)
+            .ok_or_else(|| format!("`{name}` is not a known finite group"))?;
         for claim in &theorem.claims {
             let cases = eval::evaluate_claim(theorem, claim, &group)?;
             let (source, names) = translate::instance_source(theorem, claim, &group, &cases)?;
@@ -83,7 +84,10 @@ pub fn compare_instances(
                 claim: claim.name.clone(),
                 holds: cases.iter().filter(|c| c.holds).count(),
                 fails: cases.iter().filter(|c| !c.holds).count(),
-                skipped: cases.iter().filter(|c| !translate::instance_decidable(c)).count(),
+                skipped: cases
+                    .iter()
+                    .filter(|c| !translate::instance_decidable(c))
+                    .count(),
                 disagreement,
             });
         }
@@ -151,7 +155,8 @@ pub fn check_theorem(
                     max_seconds: budget.max_seconds.min(u64::from(*minutes) * 60),
                     ..budget
                 };
-                let mut sandbox = Sandbox::new(project, &theorem.name, translation.statement, budget);
+                let mut sandbox =
+                    Sandbox::new(project, &theorem.name, translation.statement, budget);
                 let mut policy = policy_for(&claim.name);
                 let report = prove::search(&mut sandbox, policy.as_mut())?;
                 if matches!(report.outcome, Outcome::Proved { .. }) {

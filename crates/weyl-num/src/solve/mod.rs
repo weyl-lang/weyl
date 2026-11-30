@@ -31,7 +31,9 @@ pub mod roots;
 
 use crate::cyclotomic::Cyclotomic;
 
-pub use groebner::{GroebnerLimits, dimension, groebner_basis, standard_monomials, verify_groebner};
+pub use groebner::{
+    GroebnerLimits, dimension, groebner_basis, standard_monomials, verify_groebner,
+};
 pub use modular::{ModularReport, groebner_modular};
 pub use poly::{Monomial, Poly};
 pub use roots::{Roots, UniPoly, roots_in_field};
@@ -104,7 +106,11 @@ impl Solutions {
 
     /// Whether the solution set is exactly a finite list of points over `Q(ζ_n)`.
     pub fn is_finite_and_rational(&self) -> bool {
-        self.complete && self.components.iter().all(|c| matches!(c, Component::Point(_)))
+        self.complete
+            && self
+                .components
+                .iter()
+                .all(|c| matches!(c, Component::Point(_)))
     }
 
     /// The largest dimension among the components; `None` if there is no solution.
@@ -113,7 +119,9 @@ impl Solutions {
             .iter()
             .map(|c| match c {
                 Component::Point(_) | Component::ClosedPoint { .. } => 0,
-                Component::Family { dimension, .. } | Component::Unresolved { dimension, .. } => *dimension,
+                Component::Family { dimension, .. } | Component::Unresolved { dimension, .. } => {
+                    *dimension
+                }
             })
             .max()
     }
@@ -123,7 +131,9 @@ impl Solutions {
 pub enum SolveError {
     #[error("the Gröbner basis computation exceeded its limit of {0} reductions")]
     Limit(usize),
-    #[error("an equation has {found} unknowns or lives in Q(ζ_{found_n}); expected {expected} unknowns in Q(ζ_{expected_n})")]
+    #[error(
+        "an equation has {found} unknowns or lives in Q(ζ_{found_n}); expected {expected} unknowns in Q(ζ_{expected_n})"
+    )]
     Shape {
         found: usize,
         found_n: u32,
@@ -153,12 +163,19 @@ fn eliminate_linear(n: u32, vars: usize, equations: &[Poly]) -> Linear {
             };
         }
         // The sparsest linear equation, to keep the substitutions small.
-        let Some(at) = (0..rest.len()).filter(|i| rest[*i].degree() == 1).min_by_key(|i| rest[*i].len()) else {
+        let Some(at) = (0..rest.len())
+            .filter(|i| rest[*i].degree() == 1)
+            .min_by_key(|i| rest[*i].len())
+        else {
             break;
         };
         let equation = rest.swap_remove(at);
         let (pivot_monomial, pivot_coeff) = equation.leading().expect("nonzero");
-        let pivot = pivot_monomial.0.iter().position(|e| *e == 1).expect("degree one");
+        let pivot = pivot_monomial
+            .0
+            .iter()
+            .position(|e| *e == 1)
+            .expect("degree one");
         // x_pivot = −(equation − c·x_pivot) / c.
         let inv = pivot_coeff.inv().expect("nonzero");
         let mut solved = equation.scale(&-&inv);
@@ -193,7 +210,10 @@ fn eliminant(basis: &[Poly], n: u32, vars: usize, var: usize) -> UniPoly {
         let mut combo = vec![Cyclotomic::zero(n); k + 1];
         combo[k] = Cyclotomic::one(n);
         for (row, row_combo) in &rows {
-            let lead = row.iter().position(|c| !c.is_zero()).expect("rows are nonzero");
+            let lead = row
+                .iter()
+                .position(|c| !c.is_zero())
+                .expect("rows are nonzero");
             if vector[lead].is_zero() {
                 continue;
             }
@@ -244,7 +264,8 @@ impl Search<'_> {
             return Ok(basis);
         }
         self.exact += 1;
-        let basis = groebner_basis(generators, self.limits).ok_or(SolveError::Limit(self.limits.max_reductions))?;
+        let basis = groebner_basis(generators, self.limits)
+            .ok_or(SolveError::Limit(self.limits.max_reductions))?;
         verify_groebner(&basis, generators).map_err(SolveError::Internal)?;
         Ok(basis)
     }
@@ -252,8 +273,15 @@ impl Search<'_> {
     /// The ideal in the original unknowns: the reduced generators re-indexed, plus the
     /// linear relations that were eliminated.
     fn lift_ideal(&self, basis: &[Poly]) -> Vec<Poly> {
-        let back: Vec<Poly> = self.free.iter().map(|old| Poly::var(self.n, self.all_vars, *old)).collect();
-        let mut out: Vec<Poly> = basis.iter().map(|g| g.substitute(&back, self.all_vars)).collect();
+        let back: Vec<Poly> = self
+            .free
+            .iter()
+            .map(|old| Poly::var(self.n, self.all_vars, *old))
+            .collect();
+        let mut out: Vec<Poly> = basis
+            .iter()
+            .map(|g| g.substitute(&back, self.all_vars))
+            .collect();
         for (i, image) in self.images.iter().enumerate() {
             let relation = Poly::var(self.n, self.all_vars, i).sub(image);
             if !relation.is_zero() {
@@ -265,7 +293,11 @@ impl Search<'_> {
 
     /// A polynomial in the free unknowns as one in the original unknowns.
     fn lift(&self, f: &Poly) -> Poly {
-        let back: Vec<Poly> = self.free.iter().map(|old| Poly::var(self.n, self.all_vars, *old)).collect();
+        let back: Vec<Poly> = self
+            .free
+            .iter()
+            .map(|old| Poly::var(self.n, self.all_vars, *old))
+            .collect();
         f.substitute(&back, self.all_vars)
     }
 
@@ -278,14 +310,20 @@ impl Search<'_> {
         self.exact += found.exact;
         if let Err(why) = &found.verified {
             self.complete = false;
-            self.notes.push(format!("the decomposition into components was not verified: {why}"));
+            self.notes.push(format!(
+                "the decomposition into components was not verified: {why}"
+            ));
         }
         for piece in found.pieces {
             let ideal = self.lift_ideal(&piece.basis);
             match (&piece.status, piece.dimension) {
-                (decompose::Status::Prime(_), 0) if piece.degree == Some(1) => self.descend(piece.basis, 0)?,
+                (decompose::Status::Prime(_), 0) if piece.degree == Some(1) => {
+                    self.descend(piece.basis, 0)?
+                }
                 (decompose::Status::Prime(_), 0) => {
-                    let (form, minimal) = piece.point.expect("a prime piece of dimension zero has a separating form");
+                    let (form, minimal) = piece
+                        .point
+                        .expect("a prime piece of dimension zero has a separating form");
                     self.out.push(Component::ClosedPoint {
                         degree: minimal.degree(),
                         form: self.lift(&form),
@@ -303,21 +341,32 @@ impl Search<'_> {
                         }
                         decompose::Parametrization {
                             parameters: p.parameters.iter().map(|f| self.lift(f)).collect(),
-                            unknowns: self.images.iter().map(|image| image.substitute(&by_old, k)).collect(),
+                            unknowns: self
+                                .images
+                                .iter()
+                                .map(|image| image.substitute(&by_old, k))
+                                .collect(),
                         }
                     });
                     self.out.push(Component::Family {
                         dimension,
                         degree: piece.degree,
                         ideal,
-                        sheets: piece.sheets.map(|s| (s.independent.iter().map(|f| self.lift(f)).collect(), s.count)),
+                        sheets: piece.sheets.map(|s| {
+                            (
+                                s.independent.iter().map(|f| self.lift(f)).collect(),
+                                s.count,
+                            )
+                        }),
                         parametrization,
                         certificate: certificate.clone(),
                     });
                 }
                 (decompose::Status::Undecided(why), dimension) => {
                     self.irreducible = false;
-                    self.notes.push(format!("a part of dimension {dimension} was not proved irreducible: {why}"));
+                    self.notes.push(format!(
+                        "a part of dimension {dimension} was not proved irreducible: {why}"
+                    ));
                     self.out.push(Component::Unresolved {
                         dimension,
                         points: if dimension == 0 { piece.degree } else { None },
@@ -338,7 +387,9 @@ impl Search<'_> {
             for i in 0..self.vars {
                 let value = Poly::var(self.n, self.vars, i).normal_form(&basis);
                 if value.degree() != 0 {
-                    return Err(SolveError::Internal("a pinned unknown is not constant".to_string()));
+                    return Err(SolveError::Internal(
+                        "a pinned unknown is not constant".to_string(),
+                    ));
                 }
                 reduced.push(value.coefficient(&Monomial::one(self.vars)));
             }
@@ -346,7 +397,11 @@ impl Search<'_> {
             for (new, old) in self.free.iter().enumerate() {
                 by_old[*old] = reduced[new].clone();
             }
-            let point: Vec<Cyclotomic> = self.images.iter().map(|image| image.eval(&by_old)).collect();
+            let point: Vec<Cyclotomic> = self
+                .images
+                .iter()
+                .map(|image| image.eval(&by_old))
+                .collect();
             self.out.push(Component::Point(point));
             return Ok(());
         }
@@ -382,7 +437,9 @@ impl Search<'_> {
             generators.push(pin);
             let sub = self.basis(&generators)?;
             if dimension(&sub, self.vars).is_none() {
-                return Err(SolveError::Internal("a root of the eliminant has no point above it".to_string()));
+                return Err(SolveError::Internal(
+                    "a root of the eliminant has no point above it".to_string(),
+                ));
             }
             self.descend(sub, var + 1)?;
         }
@@ -393,14 +450,24 @@ impl Search<'_> {
 /// Solve `equations = 0` for `vars` unknowns in `Q(ζ_n)`: all solutions, as the
 /// irreducible components of the variety. If a Gröbner basis exceeds `limits`, the
 /// search over small supports ([`by_support`]) answers instead, marked incomplete.
-pub fn solve(n: u32, vars: usize, equations: &[Poly], limits: GroebnerLimits) -> Result<Solutions, SolveError> {
+pub fn solve(
+    n: u32,
+    vars: usize,
+    equations: &[Poly],
+    limits: GroebnerLimits,
+) -> Result<Solutions, SolveError> {
     match solve_all(n, vars, equations, limits) {
         Err(SolveError::Limit(limit)) => by_support(n, vars, equations, limits, limit),
         other => other,
     }
 }
 
-fn solve_all(n: u32, vars: usize, equations: &[Poly], limits: GroebnerLimits) -> Result<Solutions, SolveError> {
+fn solve_all(
+    n: u32,
+    vars: usize,
+    equations: &[Poly],
+    limits: GroebnerLimits,
+) -> Result<Solutions, SolveError> {
     for e in equations {
         if e.vars() != vars || e.order() != n {
             return Err(SolveError::Shape {
@@ -430,7 +497,11 @@ fn solve_all(n: u32, vars: usize, equations: &[Poly], limits: GroebnerLimits) ->
     for (new, old) in free.iter().enumerate() {
         to_new[*old] = Poly::var(n, m, new);
     }
-    let reduced: Vec<Poly> = linear.rest.iter().map(|e| e.substitute(&to_new, m)).collect();
+    let reduced: Vec<Poly> = linear
+        .rest
+        .iter()
+        .map(|e| e.substitute(&to_new, m))
+        .collect();
     let mut search = Search {
         n,
         vars: m,
@@ -451,7 +522,9 @@ fn solve_all(n: u32, vars: usize, equations: &[Poly], limits: GroebnerLimits) ->
         Some(0) => search.descend(basis, 0)?,
         Some(dim) => {
             search.decomposed(&basis)?;
-            search.notes.push(format!("the solution set has dimension {dim}: it contains continuous families of solutions"));
+            search.notes.push(format!(
+                "the solution set has dimension {dim}: it contains continuous families of solutions"
+            ));
         }
     }
     // Every point must satisfy the equations as given, and so must every other component.
@@ -460,20 +533,36 @@ fn solve_all(n: u32, vars: usize, equations: &[Poly], limits: GroebnerLimits) ->
         match component {
             Component::Point(point) => {
                 if let Some(i) = equations.iter().position(|e| !e.eval(point).is_zero()) {
-                    return Err(SolveError::Internal(format!("a solution violates equation {i}")));
+                    return Err(SolveError::Internal(format!(
+                        "a solution violates equation {i}"
+                    )));
                 }
             }
-            Component::ClosedPoint { ideal, .. } | Component::Family { ideal, .. } | Component::Unresolved { ideal, .. } => {
+            Component::ClosedPoint { ideal, .. }
+            | Component::Family { ideal, .. }
+            | Component::Unresolved { ideal, .. } => {
                 let basis = search.basis(ideal)?;
-                if let Some(i) = equations.iter().position(|e| !e.normal_form(&basis).is_zero()) {
-                    return Err(SolveError::Internal(format!("equation {i} does not vanish on a component")));
+                if let Some(i) = equations
+                    .iter()
+                    .position(|e| !e.normal_form(&basis).is_zero())
+                {
+                    return Err(SolveError::Internal(format!(
+                        "equation {i} does not vanish on a component"
+                    )));
                 }
             }
         }
-        if let Component::Family { parametrization: Some(p), .. } = component
-            && let Some(i) = equations.iter().position(|e| !e.substitute(&p.unknowns, p.parameters.len()).is_zero())
+        if let Component::Family {
+            parametrization: Some(p),
+            ..
+        } = component
+            && let Some(i) = equations
+                .iter()
+                .position(|e| !e.substitute(&p.unknowns, p.parameters.len()).is_zero())
         {
-            return Err(SolveError::Internal(format!("a parametrization violates equation {i}")));
+            return Err(SolveError::Internal(format!(
+                "a parametrization violates equation {i}"
+            )));
         }
     }
     components.sort_by(|a, b| match (a, b) {
@@ -492,7 +581,11 @@ fn solve_all(n: u32, vars: usize, equations: &[Poly], limits: GroebnerLimits) ->
         ));
     }
     if search.exact > 0 {
-        search.notes.push(format!("{} Gröbner bas{} by exact arithmetic", search.exact, if search.exact == 1 { "is" } else { "es" }));
+        search.notes.push(format!(
+            "{} Gröbner bas{} by exact arithmetic",
+            search.exact,
+            if search.exact == 1 { "is" } else { "es" }
+        ));
     }
     Ok(Solutions {
         components,
@@ -510,7 +603,13 @@ const SUPPORT_SYSTEMS: usize = 96;
 /// system restricted to solutions supported on few unknowns (all others zero), for
 /// supports of growing size. This is an **incomplete search**: it reports the solutions
 /// it finds and says nothing about the others.
-fn by_support(n: u32, vars: usize, equations: &[Poly], limits: GroebnerLimits, limit: usize) -> Result<Solutions, SolveError> {
+fn by_support(
+    n: u32,
+    vars: usize,
+    equations: &[Poly],
+    limits: GroebnerLimits,
+    limit: usize,
+) -> Result<Solutions, SolveError> {
     let mut components: Vec<Component> = Vec::new();
     let mut tried = 0;
     let mut abandoned = 0;
@@ -522,18 +621,28 @@ fn by_support(n: u32, vars: usize, equations: &[Poly], limits: GroebnerLimits, l
             tried += 1;
             // The unknowns off the support are set to zero; the others keep their place.
             let mut restricted = equations.to_vec();
-            restricted.extend((0..vars).filter(|i| !support.contains(i)).map(|i| Poly::var(n, vars, i)));
+            restricted.extend(
+                (0..vars)
+                    .filter(|i| !support.contains(i))
+                    .map(|i| Poly::var(n, vars, i)),
+            );
             let linear = eliminate_linear(n, vars, &restricted);
             if linear.inconsistent {
                 continue;
             }
-            let free: Vec<usize> = (0..vars).filter(|i| linear.images[*i] == Poly::var(n, vars, *i)).collect();
+            let free: Vec<usize> = (0..vars)
+                .filter(|i| linear.images[*i] == Poly::var(n, vars, *i))
+                .collect();
             let m = free.len();
             let mut to_new: Vec<Poly> = vec![Poly::zero(n, m); vars];
             for (new, old) in free.iter().enumerate() {
                 to_new[*old] = Poly::var(n, m, new);
             }
-            let reduced: Vec<Poly> = linear.rest.iter().map(|e| e.substitute(&to_new, m)).collect();
+            let reduced: Vec<Poly> = linear
+                .rest
+                .iter()
+                .map(|e| e.substitute(&to_new, m))
+                .collect();
             let mut search = Search {
                 n,
                 vars: m,
@@ -548,11 +657,13 @@ fn by_support(n: u32, vars: usize, equations: &[Poly], limits: GroebnerLimits, l
                 modular: (0, 0, 0),
                 exact: 0,
             };
-            let outcome = search.basis(&reduced).and_then(|basis| match dimension(&basis, m) {
-                None => Ok(()),
-                Some(0) => search.descend(basis, 0),
-                Some(_) => search.decomposed(&basis),
-            });
+            let outcome = search
+                .basis(&reduced)
+                .and_then(|basis| match dimension(&basis, m) {
+                    None => Ok(()),
+                    Some(0) => search.descend(basis, 0),
+                    Some(_) => search.decomposed(&basis),
+                });
             match outcome {
                 Ok(()) => {
                     for component in search.out {
@@ -570,10 +681,14 @@ fn by_support(n: u32, vars: usize, equations: &[Poly], limits: GroebnerLimits, l
         if let Component::Point(point) = component
             && let Some(i) = equations.iter().position(|e| !e.eval(point).is_zero())
         {
-            return Err(SolveError::Internal(format!("a solution violates equation {i}")));
+            return Err(SolveError::Internal(format!(
+                "a solution violates equation {i}"
+            )));
         }
     }
-    let irreducible = components.iter().all(|c| !matches!(c, Component::Unresolved { .. }));
+    let irreducible = components
+        .iter()
+        .all(|c| !matches!(c, Component::Unresolved { .. }));
     Ok(Solutions {
         components,
         complete: false,
@@ -608,8 +723,16 @@ mod tests {
         let m = |e: &[u16]| Monomial(e.to_vec());
         // x0² > x0x1 > x1² > x0x2 > x1x2 > x2² > x0 > x1 > x2 > 1.
         let ordered = [
-            m(&[0, 0, 0]), m(&[0, 0, 1]), m(&[0, 1, 0]), m(&[1, 0, 0]),
-            m(&[0, 0, 2]), m(&[0, 1, 1]), m(&[1, 0, 1]), m(&[0, 2, 0]), m(&[1, 1, 0]), m(&[2, 0, 0]),
+            m(&[0, 0, 0]),
+            m(&[0, 0, 1]),
+            m(&[0, 1, 0]),
+            m(&[1, 0, 0]),
+            m(&[0, 0, 2]),
+            m(&[0, 1, 1]),
+            m(&[1, 0, 1]),
+            m(&[0, 2, 0]),
+            m(&[1, 1, 0]),
+            m(&[2, 0, 0]),
         ];
         for pair in ordered.windows(2) {
             assert!(pair[0] < pair[1], "{:?} < {:?}", pair[0], pair[1]);
@@ -621,7 +744,10 @@ mod tests {
     #[test]
     fn a_textbook_groebner_basis() {
         // ⟨x² + y² − 1, x − y⟩: basis {x − y, y² − 1/2}.
-        let gens = [poly(1, 2, &[(1, &[2, 0]), (1, &[0, 2]), (-1, &[0, 0])]), poly(1, 2, &[(1, &[1, 0]), (-1, &[0, 1])])];
+        let gens = [
+            poly(1, 2, &[(1, &[2, 0]), (1, &[0, 2]), (-1, &[0, 0])]),
+            poly(1, 2, &[(1, &[1, 0]), (-1, &[0, 1])]),
+        ];
         let basis = groebner_basis(&gens, GroebnerLimits::default()).unwrap();
         verify_groebner(&basis, &gens).unwrap();
         assert_eq!(basis.len(), 2);
@@ -639,9 +765,20 @@ mod tests {
         verify_groebner(&basis, &cyclic).unwrap();
         assert_eq!(standard_monomials(&basis, 3).len(), 6);
         // The unit ideal and a curve.
-        let unit = groebner_basis(&[poly(1, 1, &[(1, &[1])]), poly(1, 1, &[(1, &[1]), (1, &[0])])], GroebnerLimits::default()).unwrap();
+        let unit = groebner_basis(
+            &[
+                poly(1, 1, &[(1, &[1])]),
+                poly(1, 1, &[(1, &[1]), (1, &[0])]),
+            ],
+            GroebnerLimits::default(),
+        )
+        .unwrap();
         assert_eq!(dimension(&unit, 1), None);
-        let curve = groebner_basis(&[poly(1, 3, &[(1, &[1, 1, 0]), (-1, &[0, 0, 1])])], GroebnerLimits::default()).unwrap();
+        let curve = groebner_basis(
+            &[poly(1, 3, &[(1, &[1, 1, 0]), (-1, &[0, 0, 1])])],
+            GroebnerLimits::default(),
+        )
+        .unwrap();
         assert_eq!(dimension(&curve, 3), Some(2));
     }
 
@@ -659,7 +796,11 @@ mod tests {
         assert!(over_z3.is_finite_and_rational());
         assert_eq!(over_z3.points().count(), 6);
         let zeta = Cyclotomic::root(3, 1);
-        assert!(over_z3.points().any(|p| *p == vec![Cyclotomic::one(3), zeta.clone(), zeta.pow(2)]));
+        assert!(
+            over_z3
+                .points()
+                .any(|p| *p == vec![Cyclotomic::one(3), zeta.clone(), zeta.pow(2)])
+        );
         // Over Q none of them is rational: three irreducible components, each a pair of
         // conjugate points (one coordinate is 1, the other two are ζ and ζ²).
         let over_q = solve(1, 3, &system(1), GroebnerLimits::default()).unwrap();
@@ -669,7 +810,9 @@ mod tests {
             .components
             .iter()
             .map(|c| match c {
-                Component::ClosedPoint { degree, minimal, .. } => {
+                Component::ClosedPoint {
+                    degree, minimal, ..
+                } => {
                     assert_eq!(minimal.degree(), *degree);
                     *degree
                 }
@@ -706,7 +849,16 @@ mod tests {
         assert_eq!(some.free_unknowns, 1);
         assert_eq!(some.points().count(), 2);
         // Inconsistent linear equations: no solutions, and that is complete.
-        let none = solve(1, 1, &[poly(1, 1, &[(1, &[1])]), poly(1, 1, &[(1, &[1]), (-1, &[0])])], GroebnerLimits::default()).unwrap();
+        let none = solve(
+            1,
+            1,
+            &[
+                poly(1, 1, &[(1, &[1])]),
+                poly(1, 1, &[(1, &[1]), (-1, &[0])]),
+            ],
+            GroebnerLimits::default(),
+        )
+        .unwrap();
         assert!(none.complete && none.components.is_empty());
         assert_eq!(none.dimension(), None);
     }
@@ -714,17 +866,40 @@ mod tests {
     #[test]
     fn multiple_roots_and_continuous_families_are_reported_honestly() {
         // x² = 0, y² = y: two points, one of them double; each is listed once.
-        let double = [poly(1, 2, &[(1, &[2, 0])]), poly(1, 2, &[(1, &[0, 2]), (-1, &[0, 1])])];
+        let double = [
+            poly(1, 2, &[(1, &[2, 0])]),
+            poly(1, 2, &[(1, &[0, 2]), (-1, &[0, 1])]),
+        ];
         let s = solve(1, 2, &double, GroebnerLimits::default()).unwrap();
         assert_eq!(s.points().count(), 2);
         // Rank-one projectors of 2 × 2 matrices form a two-dimensional family.
         // Unknowns a, b, c, d with [[a, b], [c, d]]² = itself and trace 1.
         let eqs = [
-            poly(1, 4, &[(1, &[2, 0, 0, 0]), (1, &[0, 1, 1, 0]), (-1, &[1, 0, 0, 0])]),
-            poly(1, 4, &[(1, &[1, 1, 0, 0]), (1, &[0, 1, 0, 1]), (-1, &[0, 1, 0, 0])]),
-            poly(1, 4, &[(1, &[1, 0, 1, 0]), (1, &[0, 0, 1, 1]), (-1, &[0, 0, 1, 0])]),
-            poly(1, 4, &[(1, &[0, 1, 1, 0]), (1, &[0, 0, 0, 2]), (-1, &[0, 0, 0, 1])]),
-            poly(1, 4, &[(1, &[1, 0, 0, 0]), (1, &[0, 0, 0, 1]), (-1, &[0, 0, 0, 0])]),
+            poly(
+                1,
+                4,
+                &[(1, &[2, 0, 0, 0]), (1, &[0, 1, 1, 0]), (-1, &[1, 0, 0, 0])],
+            ),
+            poly(
+                1,
+                4,
+                &[(1, &[1, 1, 0, 0]), (1, &[0, 1, 0, 1]), (-1, &[0, 1, 0, 0])],
+            ),
+            poly(
+                1,
+                4,
+                &[(1, &[1, 0, 1, 0]), (1, &[0, 0, 1, 1]), (-1, &[0, 0, 1, 0])],
+            ),
+            poly(
+                1,
+                4,
+                &[(1, &[0, 1, 1, 0]), (1, &[0, 0, 0, 2]), (-1, &[0, 0, 0, 1])],
+            ),
+            poly(
+                1,
+                4,
+                &[(1, &[1, 0, 0, 0]), (1, &[0, 0, 0, 1]), (-1, &[0, 0, 0, 0])],
+            ),
         ];
         let s = solve(1, 4, &eqs, GroebnerLimits::default()).unwrap();
         assert_eq!(s.dimension(), Some(2));
@@ -733,7 +908,14 @@ mod tests {
         assert!(s.complete && s.irreducible);
         assert_eq!(s.components.len(), 1);
         match &s.components[0] {
-            Component::Family { dimension: 2, degree: Some(2), ideal, sheets: Some((free, 2)), parametrization: None, .. } => {
+            Component::Family {
+                dimension: 2,
+                degree: Some(2),
+                ideal,
+                sheets: Some((free, 2)),
+                parametrization: None,
+                ..
+            } => {
                 // The ideal is given in the original four unknowns and contains the trace.
                 assert!(ideal.iter().all(|g| g.vars() == 4));
                 assert_eq!(free.len(), 2);
@@ -745,32 +927,80 @@ mod tests {
         let s = solve(1, 4, &eqs[..4], GroebnerLimits::default()).unwrap();
         assert!(s.complete && s.irreducible);
         assert_eq!(s.points().count(), 2);
-        assert_eq!(s.components.iter().filter(|c| matches!(c, Component::Family { dimension: 2, degree: Some(2), .. })).count(), 1);
+        assert_eq!(
+            s.components
+                .iter()
+                .filter(|c| matches!(
+                    c,
+                    Component::Family {
+                        dimension: 2,
+                        degree: Some(2),
+                        ..
+                    }
+                ))
+                .count(),
+            1
+        );
         assert_eq!(s.components.len(), 3);
         // x² + y² = 1 with x = y: two points conjugate over Q, one component of degree 2;
         // over Q(ζ₈) they are two solutions.
-        let conjugate = [poly(1, 2, &[(1, &[2, 0]), (1, &[0, 2]), (-1, &[0, 0])]), poly(1, 2, &[(1, &[1, 0]), (-1, &[0, 1])])];
+        let conjugate = [
+            poly(1, 2, &[(1, &[2, 0]), (1, &[0, 2]), (-1, &[0, 0])]),
+            poly(1, 2, &[(1, &[1, 0]), (-1, &[0, 1])]),
+        ];
         let s = solve(1, 2, &conjugate, GroebnerLimits::default()).unwrap();
         assert!(s.complete && s.irreducible && !s.is_finite_and_rational());
         match &s.components[..] {
-            [Component::ClosedPoint { degree: 2, minimal, ideal, .. }] => {
+            [
+                Component::ClosedPoint {
+                    degree: 2,
+                    minimal,
+                    ideal,
+                    ..
+                },
+            ] => {
                 assert_eq!(minimal.degree(), 2);
                 assert!(ideal.iter().all(|g| g.vars() == 2));
             }
             other => panic!("unexpected {other:?}"),
         }
-        let over8: Vec<Poly> = [poly(8, 2, &[(1, &[2, 0]), (1, &[0, 2]), (-1, &[0, 0])]), poly(8, 2, &[(1, &[1, 0]), (-1, &[0, 1])])].to_vec();
-        assert_eq!(solve(8, 2, &over8, GroebnerLimits::default()).unwrap().points().count(), 2);
+        let over8: Vec<Poly> = [
+            poly(8, 2, &[(1, &[2, 0]), (1, &[0, 2]), (-1, &[0, 0])]),
+            poly(8, 2, &[(1, &[1, 0]), (-1, &[0, 1])]),
+        ]
+        .to_vec();
+        assert_eq!(
+            solve(8, 2, &over8, GroebnerLimits::default())
+                .unwrap()
+                .points()
+                .count(),
+            2
+        );
         // x y = 0, y z = 0, y² = y: the point (0, 1, 0) and the plane y = 0, which comes
         // with its parametrization.
-        let planes = [poly(1, 3, &[(1, &[1, 1, 0])]), poly(1, 3, &[(1, &[0, 1, 1])]), poly(1, 3, &[(1, &[0, 2, 0]), (-1, &[0, 1, 0])])];
+        let planes = [
+            poly(1, 3, &[(1, &[1, 1, 0])]),
+            poly(1, 3, &[(1, &[0, 1, 1])]),
+            poly(1, 3, &[(1, &[0, 2, 0]), (-1, &[0, 1, 0])]),
+        ];
         let s = solve(1, 3, &planes, GroebnerLimits::default()).unwrap();
         assert!(s.complete && s.irreducible);
         match &s.components[..] {
-            [Component::Point(point), Component::Family { dimension: 2, degree: Some(1), parametrization: Some(p), .. }] => {
+            [
+                Component::Point(point),
+                Component::Family {
+                    dimension: 2,
+                    degree: Some(1),
+                    parametrization: Some(p),
+                    ..
+                },
+            ] => {
                 assert_eq!(*point, [c(1, 0), c(1, 1), c(1, 0)]);
                 assert_eq!(p.parameters, [Poly::var(1, 3, 0), Poly::var(1, 3, 2)]);
-                assert_eq!(p.unknowns, [Poly::var(1, 2, 0), Poly::zero(1, 2), Poly::var(1, 2, 1)]);
+                assert_eq!(
+                    p.unknowns,
+                    [Poly::var(1, 2, 0), Poly::zero(1, 2), Poly::var(1, 2, 1)]
+                );
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -783,7 +1013,14 @@ mod tests {
         for matrix in [[0, 0, 0, 0], [1, 0, 0, 1], [1, 0, 0, 0], [0, 0, 0, 1]] {
             assert!(partial.points().any(|p| *p == unit(matrix)), "{matrix:?}");
         }
-        assert!(partial.components.iter().any(|c| matches!(c, Component::Family { dimension: 1, parametrization: Some(_), .. })));
+        assert!(partial.components.iter().any(|c| matches!(
+            c,
+            Component::Family {
+                dimension: 1,
+                parametrization: Some(_),
+                ..
+            }
+        )));
         // When the Gröbner basis is out of reach the search over small supports takes
         // over and says that it is incomplete.
         let tiny = GroebnerLimits { max_reductions: 0 };
@@ -794,7 +1031,15 @@ mod tests {
         ];
         let partial = solve(1, 3, &cyclic, tiny).unwrap();
         assert!(!partial.complete);
-        assert!(partial.notes.iter().any(|n| n.starts_with("incomplete search")));
-        assert!(matches!(solve(2, 3, &cyclic, tiny), Err(SolveError::Shape { .. })));
+        assert!(
+            partial
+                .notes
+                .iter()
+                .any(|n| n.starts_with("incomplete search"))
+        );
+        assert!(matches!(
+            solve(2, 3, &cyclic, tiny),
+            Err(SolveError::Shape { .. })
+        ));
     }
 }

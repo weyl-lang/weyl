@@ -41,7 +41,11 @@ pub struct Configuration {
 impl Configuration {
     pub fn new(species: Vec<usize>, positions: Vec<[f64; 3]>) -> Result<Self, NeuralError> {
         if species.len() != positions.len() {
-            return Err(NeuralError::Shape(format!("{} species for {} positions", species.len(), positions.len())));
+            return Err(NeuralError::Shape(format!(
+                "{} species for {} positions",
+                species.len(),
+                positions.len()
+            )));
         }
         if positions.iter().flatten().any(|x| !x.is_finite()) {
             return Err(NeuralError::Shape("a coordinate is not finite".to_string()));
@@ -61,7 +65,9 @@ pub enum NeuralError {
     #[error("not a model file: {0}")]
     Format(String),
     /// The gate was violated and there is no fallback (`require` without `otherwise`).
-    #[error("the neural potential `{model}` is not trusted here and there is no fallback: {reason}")]
+    #[error(
+        "the neural potential `{model}` is not trusted here and there is no fallback: {reason}"
+    )]
     Rejected { model: String, reason: Violation },
     #[error("the fallback `{name}` failed: {message}")]
     Fallback { name: String, message: String },
@@ -82,21 +88,56 @@ pub struct Gate {
 /// Why a prediction was not trusted.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Violation {
-    EnergySpread { sigma_per_atom: f64, threshold: f64 },
-    ForceSpread { sigma: f64, threshold: f64, atom: usize },
+    EnergySpread {
+        sigma_per_atom: f64,
+        threshold: f64,
+    },
+    ForceSpread {
+        sigma: f64,
+        threshold: f64,
+        atom: usize,
+    },
     /// A descriptor component outside the range seen in training: extrapolation.
-    OutOfDomain { atom: usize, component: usize, value: f64, low: f64, high: f64 },
+    OutOfDomain {
+        atom: usize,
+        component: usize,
+        value: f64,
+        low: f64,
+        high: f64,
+    },
 }
 
 impl std::fmt::Display for Violation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Violation::EnergySpread { sigma_per_atom, threshold } => {
-                write!(f, "the committee's energies spread by {sigma_per_atom:.3e} per atom, above {threshold:.3e}")
+            Violation::EnergySpread {
+                sigma_per_atom,
+                threshold,
+            } => {
+                write!(
+                    f,
+                    "the committee's energies spread by {sigma_per_atom:.3e} per atom, above {threshold:.3e}"
+                )
             }
-            Violation::ForceSpread { sigma, threshold, atom } => write!(f, "the committee's forces on atom {atom} spread by {sigma:.3e}, above {threshold:.3e}"),
-            Violation::OutOfDomain { atom, component, value, low, high } => {
-                write!(f, "descriptor {component} of atom {atom} is {value:.4}, outside the training range [{low:.4}, {high:.4}]")
+            Violation::ForceSpread {
+                sigma,
+                threshold,
+                atom,
+            } => write!(
+                f,
+                "the committee's forces on atom {atom} spread by {sigma:.3e}, above {threshold:.3e}"
+            ),
+            Violation::OutOfDomain {
+                atom,
+                component,
+                value,
+                low,
+                high,
+            } => {
+                write!(
+                    f,
+                    "descriptor {component} of atom {atom} is {value:.4}, outside the training range [{low:.4}, {high:.4}]"
+                )
             }
         }
     }
@@ -159,9 +200,22 @@ impl Runtime {
 
     /// What the gate has against a prediction, if anything; the first of energy spread,
     /// force spread, extrapolation.
-    pub fn violation(&self, configuration: &Configuration, prediction: &Prediction) -> Option<Violation> {
-        if let Some((atom, component, value, low, high)) = self.committee.out_of_domain(configuration, self.gate.domain_margin) {
-            return Some(Violation::OutOfDomain { atom, component, value, low, high });
+    pub fn violation(
+        &self,
+        configuration: &Configuration,
+        prediction: &Prediction,
+    ) -> Option<Violation> {
+        if let Some((atom, component, value, low, high)) = self
+            .committee
+            .out_of_domain(configuration, self.gate.domain_margin)
+        {
+            return Some(Violation::OutOfDomain {
+                atom,
+                component,
+                value,
+                low,
+                high,
+            });
         }
         let atoms = configuration.atoms().max(1) as f64;
         let sigma_per_atom = prediction.energy_variance.sqrt() / atoms;
@@ -176,7 +230,13 @@ impl Runtime {
             .iter()
             .enumerate()
             .flat_map(|(atom, v)| v.iter().map(move |x| (atom, x.sqrt())))
-            .fold((0usize, 0.0f64), |acc, (atom, s)| if s.is_nan() || s > acc.1 { (atom, s) } else { acc });
+            .fold((0usize, 0.0f64), |acc, (atom, s)| {
+                if s.is_nan() || s > acc.1 {
+                    (atom, s)
+                } else {
+                    acc
+                }
+            });
         if worst.1.is_nan() || worst.1 > self.gate.max_force_sigma {
             return Some(Violation::ForceSpread {
                 sigma: worst.1,
@@ -208,16 +268,22 @@ impl Runtime {
                 reason,
             });
         };
-        let (energy, forces) = fallback.evaluate(configuration).map_err(|message| NeuralError::Fallback {
-            name: fallback.name().to_string(),
-            message,
-        })?;
+        let (energy, forces) =
+            fallback
+                .evaluate(configuration)
+                .map_err(|message| NeuralError::Fallback {
+                    name: fallback.name().to_string(),
+                    message,
+                })?;
         Ok(Evaluation {
             energy,
             forces,
             // The fallback is an outside source too: its value enters as epistemic under
             // its own name, with no committee spread to report.
-            err: Err::epistemic(EpiKind::from_source(EpiSource::External(fallback.name().to_string()), EpiMethod::ConservativeBound)),
+            err: Err::epistemic(EpiKind::from_source(
+                EpiSource::External(fallback.name().to_string()),
+                EpiMethod::ConservativeBound,
+            )),
             uncertainty: RuntimeUncertainty::default(),
             provenance: Provenance::Fallback {
                 name: fallback.name().to_string(),
@@ -228,14 +294,20 @@ impl Runtime {
 
     /// Evaluate many configurations and count who answered; a rejection is counted and
     /// reported in place.
-    pub fn evaluate_all(&self, configurations: &[Configuration]) -> (Vec<Result<Evaluation, NeuralError>>, Tally) {
+    pub fn evaluate_all(
+        &self,
+        configurations: &[Configuration],
+    ) -> (Vec<Result<Evaluation, NeuralError>>, Tally) {
         let mut tally = Tally::default();
         let results = configurations
             .iter()
             .map(|c| {
                 let result = self.evaluate(c);
                 match &result {
-                    Ok(Evaluation { provenance: Provenance::Neural, .. }) => tally.neural += 1,
+                    Ok(Evaluation {
+                        provenance: Provenance::Neural,
+                        ..
+                    }) => tally.neural += 1,
                     Ok(_) => tally.fallback += 1,
                     Err(_) => tally.rejected += 1,
                 }

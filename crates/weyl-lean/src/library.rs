@@ -106,7 +106,10 @@ pub fn twisted_boundary() -> Theorem {
     let a = || {
         Term::Sum(Box::new(crate::ir::SumTerm {
             inv_card: Some("H".to_string()),
-            binders: vec![("h₁".to_string(), "H".to_string()), ("h₂".to_string(), "H".to_string())],
+            binders: vec![
+                ("h₁".to_string(), "H".to_string()),
+                ("h₂".to_string(), "H".to_string()),
+            ],
             alt: Some(("μ".to_string(), var("h₁"), var("h₂"))),
             g: var("h₁"),
             h: var("h₂"),
@@ -167,18 +170,18 @@ pub fn recorded_tactics(theorem: &str, claim: &str) -> Option<Vec<String>> {
         ("ssb_boundary", "vacuum") => &["exact WeylLib.Ribbon.boundary_vacuum H"],
         ("ssb_boundary", "s_invariant") => &["exact WeylLib.Ribbon.boundary_S H"],
         ("ssb_boundary", "t_invariant") => &["exact WeylLib.Ribbon.boundary_T H"],
-        ("twisted_boundary", "idempotent") => {
-            &["exact WeylLib.Ribbon.twisted_idempotent H (WeylLib.Ribbon.altBichar_of_cocycle H μ commH cocycleμ)"]
-        }
-        ("twisted_boundary", "vacuum") => {
-            &["exact WeylLib.Ribbon.twisted_vacuum H (WeylLib.Ribbon.altBichar_of_cocycle H μ commH cocycleμ)"]
-        }
-        ("twisted_boundary", "s_invariant") => {
-            &["exact WeylLib.Ribbon.twisted_S H (WeylLib.Ribbon.altBichar_of_cocycle H μ commH cocycleμ)"]
-        }
-        ("twisted_boundary", "t_invariant") => {
-            &["exact WeylLib.Ribbon.twisted_T H (WeylLib.Ribbon.altBichar_of_cocycle H μ commH cocycleμ)"]
-        }
+        ("twisted_boundary", "idempotent") => &[
+            "exact WeylLib.Ribbon.twisted_idempotent H (WeylLib.Ribbon.altBichar_of_cocycle H μ commH cocycleμ)",
+        ],
+        ("twisted_boundary", "vacuum") => &[
+            "exact WeylLib.Ribbon.twisted_vacuum H (WeylLib.Ribbon.altBichar_of_cocycle H μ commH cocycleμ)",
+        ],
+        ("twisted_boundary", "s_invariant") => &[
+            "exact WeylLib.Ribbon.twisted_S H (WeylLib.Ribbon.altBichar_of_cocycle H μ commH cocycleμ)",
+        ],
+        ("twisted_boundary", "t_invariant") => &[
+            "exact WeylLib.Ribbon.twisted_T H (WeylLib.Ribbon.altBichar_of_cocycle H μ commH cocycleμ)",
+        ],
         _ => return None,
     };
     Some(script.iter().map(|s| s.to_string()).collect())
@@ -192,7 +195,9 @@ pub fn recorded_for(statement: &crate::translate::LeanStatement) -> Option<Vec<S
             let Ok(known) = crate::translate::translate_claim(&theorem, claim) else {
                 continue;
             };
-            if known.statement.binders == statement.binders && known.statement.prop == statement.prop {
+            if known.statement.binders == statement.binders
+                && known.statement.prop == statement.prop
+            {
                 return recorded_tactics(&theorem.name, &claim.name);
             }
         }

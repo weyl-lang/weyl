@@ -132,7 +132,10 @@ impl<'a> Parser<'a> {
         while self.pos < self.src.len() && self.src[self.pos].is_ascii_digit() {
             self.pos += 1;
         }
-        match std::str::from_utf8(&self.src[start..self.pos]).ok().and_then(|s| s.parse().ok()) {
+        match std::str::from_utf8(&self.src[start..self.pos])
+            .ok()
+            .and_then(|s| s.parse().ok())
+        {
             Some(v) => Ok(v),
             None => self.err("expected a decimal number"),
         }

@@ -71,9 +71,13 @@ pub enum FusionError {
     Hexagon(String, String, String, String),
     #[error("the category has no braiding")]
     NotBraided,
-    #[error("{0} has no dual: there must be a unique simple b with N_{{{0} b}}^1 = N_{{b {0}}}^1 = 1")]
+    #[error(
+        "{0} has no dual: there must be a unique simple b with N_{{{0} b}}^1 = N_{{b {0}}}^1 = 1"
+    )]
     NoDual(String),
-    #[error("{0} is not rigid: the zig-zag through its dual vanishes, since F^{{{0} {1} {0}}}_{{{0}}}[1, 1] = 0")]
+    #[error(
+        "{0} is not rigid: the zig-zag through its dual vanishes, since F^{{{0} {1} {0}}}_{{{0}}}[1, 1] = 0"
+    )]
     NotRigid(String, String),
     #[error("{0}")]
     Shape(String),
@@ -92,7 +96,8 @@ pub struct Morphism {
 impl Morphism {
     /// The scalar of an endomorphism of the unit.
     pub fn scalar(&self) -> Option<Cyclotomic> {
-        (self.dom.is_empty() && self.cod.is_empty()).then(|| self.blocks.get(&0).map(|m| m[0][0].clone()))?
+        (self.dom.is_empty() && self.cod.is_empty())
+            .then(|| self.blocks.get(&0).map(|m| m[0][0].clone()))?
     }
 }
 
@@ -136,10 +141,25 @@ impl FusionData {
         r: Option<BTreeMap<[Simple; 3], Cyclotomic>>,
     ) -> Result<Self, FusionError> {
         let size = names.len();
-        let table: Vec<Vec<Vec<Simple>>> = (0..size).map(|a| (0..size).map(|b| fusion(a, b)).collect()).collect();
-        let f = f.into_iter().map(|([a, b, c, d, e, x], value)| (([a, b, c, d], (e, 0, 0), (x, 0, 0)), value)).collect();
-        let r = r.map(|r| r.into_iter().map(|(key, value)| ((key, 0, 0), value)).collect());
-        Self::with_multiplicities(n, names, |a, b, c| usize::from(table[a][b].contains(&c)), f, r)
+        let table: Vec<Vec<Vec<Simple>>> = (0..size)
+            .map(|a| (0..size).map(|b| fusion(a, b)).collect())
+            .collect();
+        let f = f
+            .into_iter()
+            .map(|([a, b, c, d, e, x], value)| (([a, b, c, d], (e, 0, 0), (x, 0, 0)), value))
+            .collect();
+        let r = r.map(|r| {
+            r.into_iter()
+                .map(|(key, value)| ((key, 0, 0), value))
+                .collect()
+        });
+        Self::with_multiplicities(
+            n,
+            names,
+            |a, b, c| usize::from(table[a][b].contains(&c)),
+            f,
+            r,
+        )
     }
 
     /// Build and verify. `multiplicity(a, b, c)` is `N_ab^c`. An `F`-matrix with a single
@@ -154,8 +174,21 @@ impl FusionData {
         r: Option<BTreeMap<RKey, Cyclotomic>>,
     ) -> Result<Self, FusionError> {
         let size = names.len();
-        let mult: Vec<Vec<Vec<usize>>> = (0..size).map(|a| (0..size).map(|b| (0..size).map(|c| multiplicity(a, b, c)).collect()).collect()).collect();
-        let fusion = mult.iter().map(|row| row.iter().map(|ns| (0..size).filter(|c| ns[*c] > 0).collect()).collect()).collect();
+        let mult: Vec<Vec<Vec<usize>>> = (0..size)
+            .map(|a| {
+                (0..size)
+                    .map(|b| (0..size).map(|c| multiplicity(a, b, c)).collect())
+                    .collect()
+            })
+            .collect();
+        let fusion = mult
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|ns| (0..size).filter(|c| ns[*c] > 0).collect())
+                    .collect()
+            })
+            .collect();
         let mut data = Self {
             n,
             names: names.iter().map(|s| (*s).to_string()).collect(),
@@ -203,7 +236,13 @@ impl FusionData {
     }
 
     /// The channels `(e, α, β)` of `((a b)_e c)_d` and `(f, μ, ν)` of `(a (b c)_f)_d`.
-    pub fn channels(&self, a: Simple, b: Simple, c: Simple, d: Simple) -> (Vec<Channel>, Vec<Channel>) {
+    pub fn channels(
+        &self,
+        a: Simple,
+        b: Simple,
+        c: Simple,
+        d: Simple,
+    ) -> (Vec<Channel>, Vec<Channel>) {
         let mut left = Vec::new();
         for &e in &self.fusion[a][b] {
             for alpha in 0..self.mult[a][b][e] {
@@ -224,40 +263,85 @@ impl FusionData {
     }
 
     fn entry(&self, rows: &Rows, key: [Simple; 4], from: Channel, to: Channel) -> Cyclotomic {
-        Self::row(rows, key, from).iter().find(|(channel, _)| *channel == to).map_or_else(|| Cyclotomic::zero(self.n), |(_, value)| value.clone())
+        Self::row(rows, key, from)
+            .iter()
+            .find(|(channel, _)| *channel == to)
+            .map_or_else(|| Cyclotomic::zero(self.n), |(_, value)| value.clone())
     }
 
     /// `F^{abc}_d[left, right]`.
-    pub fn f(&self, a: Simple, b: Simple, c: Simple, d: Simple, left: Channel, right: Channel) -> Cyclotomic {
+    pub fn f(
+        &self,
+        a: Simple,
+        b: Simple,
+        c: Simple,
+        d: Simple,
+        left: Channel,
+        right: Channel,
+    ) -> Cyclotomic {
         self.entry(&self.f, [a, b, c, d], left, right)
     }
 
     /// The inverse: `(a (b c)_{f,μ})_{d,ν} = Σ G^{abc}_d[right, left] · ((a b)_{e,α} c)_{d,β}`.
-    pub fn f_inverse(&self, a: Simple, b: Simple, c: Simple, d: Simple, right: Channel, left: Channel) -> Cyclotomic {
+    pub fn f_inverse(
+        &self,
+        a: Simple,
+        b: Simple,
+        c: Simple,
+        d: Simple,
+        right: Channel,
+        left: Channel,
+    ) -> Cyclotomic {
         self.entry(&self.g, [a, b, c, d], right, left)
     }
 
     /// `R^{ab}_c[α, α']`.
-    pub fn r(&self, a: Simple, b: Simple, c: Simple, alpha: usize, alpha_prime: usize) -> Result<Cyclotomic, FusionError> {
+    pub fn r(
+        &self,
+        a: Simple,
+        b: Simple,
+        c: Simple,
+        alpha: usize,
+        alpha_prime: usize,
+    ) -> Result<Cyclotomic, FusionError> {
         let table = self.r.as_ref().ok_or(FusionError::NotBraided)?;
-        Ok(table.get(&[a, b, c]).and_then(|(matrix, _)| matrix.get(alpha)?.get(alpha_prime).cloned()).unwrap_or_else(|| Cyclotomic::zero(self.n)))
+        Ok(table
+            .get(&[a, b, c])
+            .and_then(|(matrix, _)| matrix.get(alpha)?.get(alpha_prime).cloned())
+            .unwrap_or_else(|| Cyclotomic::zero(self.n)))
     }
 
     /// The matrix `[α][α']` by which the braiding (or, with `inverse`, the inverse of the
     /// braiding `b ⊗ a → a ⊗ b`) maps the vertices of `Hom(c, a ⊗ b)` to those of
     /// `Hom(c, b ⊗ a)`.
-    fn braiding(&self, a: Simple, b: Simple, c: Simple, inverse: bool) -> Result<&Matrix, FusionError> {
+    fn braiding(
+        &self,
+        a: Simple,
+        b: Simple,
+        c: Simple,
+        inverse: bool,
+    ) -> Result<&Matrix, FusionError> {
         let table = self.r.as_ref().ok_or(FusionError::NotBraided)?;
-        let found = if inverse { table.get(&[b, a, c]).map(|(_, back)| back) } else { table.get(&[a, b, c]).map(|(matrix, _)| matrix) };
+        let found = if inverse {
+            table.get(&[b, a, c]).map(|(_, back)| back)
+        } else {
+            table.get(&[a, b, c]).map(|(matrix, _)| matrix)
+        };
         found.ok_or_else(|| FusionError::MissingR(self.name(a), self.name(b), self.name(c)))
     }
 
-    fn validate(&mut self, f: &BTreeMap<FKey, Cyclotomic>, r: Option<&BTreeMap<RKey, Cyclotomic>>) -> Result<(), FusionError> {
+    fn validate(
+        &mut self,
+        f: &BTreeMap<FKey, Cyclotomic>,
+        r: Option<&BTreeMap<RKey, Cyclotomic>>,
+    ) -> Result<(), FusionError> {
         let size = self.simples();
         let all = || 0..size;
         for a in all() {
             for c in all() {
-                if self.mult[0][a][c] != usize::from(a == c) || self.mult[a][0][c] != usize::from(a == c) {
+                if self.mult[0][a][c] != usize::from(a == c)
+                    || self.mult[a][0][c] != usize::from(a == c)
+                {
                     return Err(FusionError::Unit(self.name(a)));
                 }
             }
@@ -272,7 +356,9 @@ impl FusionData {
             let right: Vec<Simple> = all().filter(|b| self.mult[a][*b][0] > 0).collect();
             let left: Vec<Simple> = all().filter(|b| self.mult[*b][a][0] > 0).collect();
             match (&right[..], &left[..]) {
-                ([b], [b2]) if b == b2 && self.mult[a][*b][0] == 1 && self.mult[*b][a][0] == 1 => dual.push(*b),
+                ([b], [b2]) if b == b2 && self.mult[a][*b][0] == 1 && self.mult[*b][a][0] == 1 => {
+                    dual.push(*b)
+                }
                 _ => return Err(FusionError::NoDual(self.name(a))),
             }
         }
@@ -293,9 +379,26 @@ impl FusionData {
                             continue;
                         }
                         // Unlisted symbols: the identity when there is one channel on each side.
-                        let missing = if left.len() == 1 { Cyclotomic::one(self.n) } else { Cyclotomic::zero(self.n) };
-                        let matrix: Matrix = left.iter().map(|l| right.iter().map(|r| f.get(&(key, *l, *r)).cloned().unwrap_or_else(|| missing.clone())).collect()).collect();
-                        if (a == 0 || b == 0 || c == 0) && matrix != unit_matrix(self.n, left.len()) {
+                        let missing = if left.len() == 1 {
+                            Cyclotomic::one(self.n)
+                        } else {
+                            Cyclotomic::zero(self.n)
+                        };
+                        let matrix: Matrix = left
+                            .iter()
+                            .map(|l| {
+                                right
+                                    .iter()
+                                    .map(|r| {
+                                        f.get(&(key, *l, *r))
+                                            .cloned()
+                                            .unwrap_or_else(|| missing.clone())
+                                    })
+                                    .collect()
+                            })
+                            .collect();
+                        if (a == 0 || b == 0 || c == 0) && matrix != unit_matrix(self.n, left.len())
+                        {
                             let (a, b, c, d) = names();
                             return Err(FusionError::UnitF(a, b, c, d));
                         }
@@ -304,11 +407,21 @@ impl FusionData {
                             return Err(FusionError::Singular(a, b, c, d));
                         };
                         for (i, l) in left.iter().enumerate() {
-                            let entries: Vec<(Channel, Cyclotomic)> = right.iter().zip(&matrix[i]).filter(|(_, x)| !x.is_zero()).map(|(r, x)| (*r, x.clone())).collect();
+                            let entries: Vec<(Channel, Cyclotomic)> = right
+                                .iter()
+                                .zip(&matrix[i])
+                                .filter(|(_, x)| !x.is_zero())
+                                .map(|(r, x)| (*r, x.clone()))
+                                .collect();
                             rows.insert((key, *l), entries);
                         }
                         for (i, r) in right.iter().enumerate() {
-                            let entries: Vec<(Channel, Cyclotomic)> = left.iter().zip(&inverse[i]).filter(|(_, x)| !x.is_zero()).map(|(l, x)| (*l, x.clone())).collect();
+                            let entries: Vec<(Channel, Cyclotomic)> = left
+                                .iter()
+                                .zip(&inverse[i])
+                                .filter(|(_, x)| !x.is_zero())
+                                .map(|(l, x)| (*l, x.clone()))
+                                .collect();
                             inverse_rows.insert((key, *r), entries);
                         }
                     }
@@ -326,7 +439,11 @@ impl FusionData {
                 for &c in &self.fusion[a][b] {
                     let count = self.mult[a][b][c];
                     if self.mult[b][a][c] != count {
-                        return Err(FusionError::Commutativity(self.name(a), self.name(b), self.name(c)));
+                        return Err(FusionError::Commutativity(
+                            self.name(a),
+                            self.name(b),
+                            self.name(c),
+                        ));
                     }
                     let matrix: Matrix = (0..count)
                         .map(|x| {
@@ -340,7 +457,9 @@ impl FusionData {
                                 .collect()
                         })
                         .collect();
-                    let inverse = invert(self.n, &matrix).ok_or_else(|| FusionError::MissingR(self.name(a), self.name(b), self.name(c)))?;
+                    let inverse = invert(self.n, &matrix).ok_or_else(|| {
+                        FusionError::MissingR(self.name(a), self.name(b), self.name(c))
+                    })?;
                     table.insert([a, b, c], (matrix, inverse));
                 }
             }
@@ -366,22 +485,59 @@ impl FusionData {
                                         for beta in 0..self.mult[p][c][q] {
                                             for gamma in 0..self.mult[q][d][u] {
                                                 // Keyed [s, σ, t, τ, υ]: one path minus the other.
-                                                let mut difference: BTreeMap<[usize; 5], Cyclotomic> = BTreeMap::new();
-                                                for ((s, sigma, delta), x1) in Self::row(&self.f, [p, c, d, u], (q, beta, gamma)) {
-                                                    for ((t, tau, upsilon), x2) in Self::row(&self.f, [a, b, *s, u], (p, alpha, *delta)) {
-                                                        accumulate(&mut difference, [*s, *sigma, *t, *tau, *upsilon], x1 * x2);
+                                                let mut difference: BTreeMap<
+                                                    [usize; 5],
+                                                    Cyclotomic,
+                                                > = BTreeMap::new();
+                                                for ((s, sigma, delta), x1) in Self::row(
+                                                    &self.f,
+                                                    [p, c, d, u],
+                                                    (q, beta, gamma),
+                                                ) {
+                                                    for ((t, tau, upsilon), x2) in Self::row(
+                                                        &self.f,
+                                                        [a, b, *s, u],
+                                                        (p, alpha, *delta),
+                                                    ) {
+                                                        accumulate(
+                                                            &mut difference,
+                                                            [*s, *sigma, *t, *tau, *upsilon],
+                                                            x1 * x2,
+                                                        );
                                                     }
                                                 }
-                                                for ((x, epsilon, zeta), y1) in Self::row(&self.f, [a, b, c, q], (p, alpha, beta)) {
-                                                    for ((t, eta, upsilon), y2) in Self::row(&self.f, [a, *x, d, u], (q, *zeta, gamma)) {
+                                                for ((x, epsilon, zeta), y1) in Self::row(
+                                                    &self.f,
+                                                    [a, b, c, q],
+                                                    (p, alpha, beta),
+                                                ) {
+                                                    for ((t, eta, upsilon), y2) in Self::row(
+                                                        &self.f,
+                                                        [a, *x, d, u],
+                                                        (q, *zeta, gamma),
+                                                    ) {
                                                         let y12 = y1 * y2;
-                                                        for ((s, sigma, tau), y3) in Self::row(&self.f, [b, c, d, *t], (*x, *epsilon, *eta)) {
-                                                            accumulate(&mut difference, [*s, *sigma, *t, *tau, *upsilon], -&(&y12 * y3));
+                                                        for ((s, sigma, tau), y3) in Self::row(
+                                                            &self.f,
+                                                            [b, c, d, *t],
+                                                            (*x, *epsilon, *eta),
+                                                        ) {
+                                                            accumulate(
+                                                                &mut difference,
+                                                                [*s, *sigma, *t, *tau, *upsilon],
+                                                                -&(&y12 * y3),
+                                                            );
                                                         }
                                                     }
                                                 }
                                                 if difference.values().any(|x| !x.is_zero()) {
-                                                    return Err(FusionError::Pentagon(self.name(a), self.name(b), self.name(c), self.name(d), self.name(u)));
+                                                    return Err(FusionError::Pentagon(
+                                                        self.name(a),
+                                                        self.name(b),
+                                                        self.name(c),
+                                                        self.name(d),
+                                                        self.name(u),
+                                                    ));
                                                 }
                                             }
                                         }
@@ -439,25 +595,64 @@ impl FusionData {
                                 for alpha in 0..self.mult[a][b][p] {
                                     for beta in 0..self.mult[p][c][u] {
                                         // Keyed [y, μ', ν].
-                                        let mut difference: BTreeMap<[usize; 3], Cyclotomic> = BTreeMap::new();
-                                        for (alpha_prime, r1) in self.braiding(a, b, p, inverse)?[alpha].iter().enumerate().filter(|(_, x)| !x.is_zero()) {
-                                            for ((y, mu, nu), x) in Self::row(&self.f, [b, a, c, u], (p, alpha_prime, beta)) {
+                                        let mut difference: BTreeMap<[usize; 3], Cyclotomic> =
+                                            BTreeMap::new();
+                                        for (alpha_prime, r1) in self.braiding(a, b, p, inverse)?
+                                            [alpha]
+                                            .iter()
+                                            .enumerate()
+                                            .filter(|(_, x)| !x.is_zero())
+                                        {
+                                            for ((y, mu, nu), x) in Self::row(
+                                                &self.f,
+                                                [b, a, c, u],
+                                                (p, alpha_prime, beta),
+                                            ) {
                                                 let r1x = r1 * x;
-                                                for (mu_prime, r2) in self.braiding(a, c, *y, inverse)?[*mu].iter().enumerate().filter(|(_, x)| !x.is_zero()) {
-                                                    accumulate(&mut difference, [*y, mu_prime, *nu], &r1x * r2);
+                                                for (mu_prime, r2) in self
+                                                    .braiding(a, c, *y, inverse)?[*mu]
+                                                    .iter()
+                                                    .enumerate()
+                                                    .filter(|(_, x)| !x.is_zero())
+                                                {
+                                                    accumulate(
+                                                        &mut difference,
+                                                        [*y, mu_prime, *nu],
+                                                        &r1x * r2,
+                                                    );
                                                 }
                                             }
                                         }
-                                        for ((x, epsilon, zeta), y1) in Self::row(&self.f, [a, b, c, u], (p, alpha, beta)) {
-                                            for (zeta_prime, r) in self.braiding(a, *x, u, inverse)?[*zeta].iter().enumerate().filter(|(_, x)| !x.is_zero()) {
+                                        for ((x, epsilon, zeta), y1) in
+                                            Self::row(&self.f, [a, b, c, u], (p, alpha, beta))
+                                        {
+                                            for (zeta_prime, r) in self
+                                                .braiding(a, *x, u, inverse)?[*zeta]
+                                                .iter()
+                                                .enumerate()
+                                                .filter(|(_, x)| !x.is_zero())
+                                            {
                                                 let y1r = y1 * r;
-                                                for ((y, mu_prime, nu), y2) in Self::row(&self.f, [b, c, a, u], (*x, *epsilon, zeta_prime)) {
-                                                    accumulate(&mut difference, [*y, *mu_prime, *nu], -&(&y1r * y2));
+                                                for ((y, mu_prime, nu), y2) in Self::row(
+                                                    &self.f,
+                                                    [b, c, a, u],
+                                                    (*x, *epsilon, zeta_prime),
+                                                ) {
+                                                    accumulate(
+                                                        &mut difference,
+                                                        [*y, *mu_prime, *nu],
+                                                        -&(&y1r * y2),
+                                                    );
                                                 }
                                             }
                                         }
                                         if difference.values().any(|x| !x.is_zero()) {
-                                            return Err(FusionError::Hexagon(self.name(a), self.name(b), self.name(c), self.name(u)));
+                                            return Err(FusionError::Hexagon(
+                                                self.name(a),
+                                                self.name(b),
+                                                self.name(c),
+                                                self.name(u),
+                                            ));
                                         }
                                     }
                                 }
@@ -479,7 +674,14 @@ impl FusionData {
         out
     }
 
-    fn extend_states(&self, at: Simple, wires: &[Simple], total: Simple, current: &mut State, out: &mut Vec<State>) {
+    fn extend_states(
+        &self,
+        at: Simple,
+        wires: &[Simple],
+        total: Simple,
+        current: &mut State,
+        out: &mut Vec<State>,
+    ) {
         match wires.split_first() {
             None => {
                 if at == total {
@@ -524,12 +726,20 @@ impl FusionData {
     }
 
     /// A morphism from its blocks, checking their shapes; zero blocks may be omitted.
-    pub fn morphism(&self, dom: &[Simple], cod: &[Simple], blocks: BTreeMap<Simple, Matrix>) -> Result<Morphism, FusionError> {
+    pub fn morphism(
+        &self,
+        dom: &[Simple],
+        cod: &[Simple],
+        blocks: BTreeMap<Simple, Matrix>,
+    ) -> Result<Morphism, FusionError> {
         let mut kept = BTreeMap::new();
         for (c, m) in blocks {
             let (rows, cols) = (self.states(cod, c).len(), self.states(dom, c).len());
             if m.len() != rows || m.iter().any(|row| row.len() != cols) {
-                return Err(FusionError::Shape(format!("the block of total charge {} is not {rows} × {cols}", self.names[c])));
+                return Err(FusionError::Shape(format!(
+                    "the block of total charge {} is not {rows} × {cols}",
+                    self.names[c]
+                )));
             }
             if m.iter().flatten().any(|x| !x.is_zero()) {
                 kept.insert(c, m);
@@ -544,29 +754,72 @@ impl FusionData {
 
     /// The vertices of `Hom(c, a ⊗ b)` as a unit vector at `vertex`; without one, the
     /// vertex must be unique.
-    fn vertex(&self, a: Simple, b: Simple, c: Simple, vertex: Option<usize>) -> Result<Vec<Cyclotomic>, FusionError> {
+    fn vertex(
+        &self,
+        a: Simple,
+        b: Simple,
+        c: Simple,
+        vertex: Option<usize>,
+    ) -> Result<Vec<Cyclotomic>, FusionError> {
         let count = self.mult[a][b][c];
         let describe = || format!("{} ⊗ {} → {}", self.names[a], self.names[b], self.names[c]);
         let at = match vertex {
-            _ if count == 0 => return Err(FusionError::Shape(format!("{} is not in {} ⊗ {}", self.names[c], self.names[a], self.names[b]))),
+            _ if count == 0 => {
+                return Err(FusionError::Shape(format!(
+                    "{} is not in {} ⊗ {}",
+                    self.names[c], self.names[a], self.names[b]
+                )));
+            }
             Some(v) if v < count => v,
-            Some(v) => return Err(FusionError::Shape(format!("{} has {count} vertices; there is no vertex {v}", describe()))),
+            Some(v) => {
+                return Err(FusionError::Shape(format!(
+                    "{} has {count} vertices; there is no vertex {v}",
+                    describe()
+                )));
+            }
             None if count == 1 => 0,
-            None => return Err(FusionError::Shape(format!("{} has {count} vertices; name one", describe()))),
+            None => {
+                return Err(FusionError::Shape(format!(
+                    "{} has {count} vertices; name one",
+                    describe()
+                )));
+            }
         };
-        Ok((0..count).map(|v| if v == at { Cyclotomic::one(self.n) } else { Cyclotomic::zero(self.n) }).collect())
+        Ok((0..count)
+            .map(|v| {
+                if v == at {
+                    Cyclotomic::one(self.n)
+                } else {
+                    Cyclotomic::zero(self.n)
+                }
+            })
+            .collect())
     }
 
     /// The splitting vertex `c → a ⊗ b` of a multiplicity-free channel.
     pub fn split(&self, c: Simple, a: Simple, b: Simple) -> Result<Morphism, FusionError> {
         let column = self.vertex(a, b, c, None)?;
-        self.morphism(&[c], &[a, b], BTreeMap::from([(c, column.into_iter().map(|x| vec![x]).collect())]))
+        self.morphism(
+            &[c],
+            &[a, b],
+            BTreeMap::from([(c, column.into_iter().map(|x| vec![x]).collect())]),
+        )
     }
 
     /// The splitting vertex number `vertex` of `Hom(c, a ⊗ b)`.
-    pub fn split_at(&self, c: Simple, a: Simple, b: Simple, vertex: usize) -> Result<Morphism, FusionError> {
+    pub fn split_at(
+        &self,
+        c: Simple,
+        a: Simple,
+        b: Simple,
+        vertex: usize,
+    ) -> Result<Morphism, FusionError> {
         let column = self.vertex(a, b, c, Some(vertex))?;
-        self.morphism(&[c], &[a, b], BTreeMap::from([(c, column.into_iter().map(|x| vec![x]).collect())]))
+        self.morphism(
+            &[c],
+            &[a, b],
+            BTreeMap::from([(c, column.into_iter().map(|x| vec![x]).collect())]),
+        )
     }
 
     /// The fusion vertex `a ⊗ b → c`, dual to [`Self::split`]: `fuse ∘ split = 1_c`.
@@ -576,7 +829,13 @@ impl FusionData {
     }
 
     /// The fusion vertex dual to [`Self::split_at`]: `fuse_at(v) ∘ split_at(w) = δ_vw 1_c`.
-    pub fn fuse_at(&self, a: Simple, b: Simple, c: Simple, vertex: usize) -> Result<Morphism, FusionError> {
+    pub fn fuse_at(
+        &self,
+        a: Simple,
+        b: Simple,
+        c: Simple,
+        vertex: usize,
+    ) -> Result<Morphism, FusionError> {
         let row = self.vertex(a, b, c, Some(vertex))?;
         self.morphism(&[a, b], &[c], BTreeMap::from([(c, vec![row])]))
     }
@@ -588,7 +847,12 @@ impl FusionData {
             let matrix = self.braiding(a, b, c, inverse)?;
             let count = matrix.len();
             // Rows are the vertices of the codomain.
-            blocks.insert(c, (0..count).map(|to| (0..count).map(|from| matrix[from][to].clone()).collect()).collect());
+            blocks.insert(
+                c,
+                (0..count)
+                    .map(|to| (0..count).map(|from| matrix[from][to].clone()).collect())
+                    .collect(),
+            );
         }
         self.morphism(&[a, b], &[b, a], blocks)
     }
@@ -596,7 +860,9 @@ impl FusionData {
     /// `after ∘ first`.
     pub fn compose(&self, first: &Morphism, after: &Morphism) -> Result<Morphism, FusionError> {
         if first.cod != after.dom {
-            return Err(FusionError::Shape("the codomain of the first morphism is not the domain of the second".to_string()));
+            return Err(FusionError::Shape(
+                "the codomain of the first morphism is not the domain of the second".to_string(),
+            ));
         }
         let mut blocks = BTreeMap::new();
         for (c, m) in &first.blocks {
@@ -638,13 +904,25 @@ impl FusionData {
                 // After j wires the tree is (left (x₁ … x_j)_{g_j})_{e_j, ω_j}; the next
                 // wire is absorbed by F^{left, g_j, x_{j+1}}_{e_{j+1}}. `amplitudes` is
                 // indexed by ω_j and starts at the comb's own first vertex.
-                let mut amplitudes: Vec<Cyclotomic> = (0..self.mult[left][wires[0]][comb[0].0]).map(|w| if w == comb[0].1 { Cyclotomic::one(self.n) } else { Cyclotomic::zero(self.n) }).collect();
+                let mut amplitudes: Vec<Cyclotomic> = (0..self.mult[left][wires[0]][comb[0].0])
+                    .map(|w| {
+                        if w == comb[0].1 {
+                            Cyclotomic::one(self.n)
+                        } else {
+                            Cyclotomic::zero(self.n)
+                        }
+                    })
+                    .collect();
                 for k in 0..wires.len() - 1 {
                     let ((e, _), (e_next, v)) = (comb[k], comb[k + 1]);
                     let ((g, _), (g_next, w)) = (grouped[k], grouped[k + 1]);
                     let mut next = vec![Cyclotomic::zero(self.n); self.mult[left][g_next][e_next]];
-                    for (from, amplitude) in amplitudes.iter().enumerate().filter(|(_, x)| !x.is_zero()) {
-                        for ((f, mu, nu), value) in Self::row(&self.f, [left, g, wires[k + 1], e_next], (e, from, v)) {
+                    for (from, amplitude) in
+                        amplitudes.iter().enumerate().filter(|(_, x)| !x.is_zero())
+                    {
+                        for ((f, mu, nu), value) in
+                            Self::row(&self.f, [left, g, wires[k + 1], e_next], (e, from, v))
+                        {
                             if (*f, *mu) == (g_next, w) {
                                 next[*nu] = &next[*nu] + &(amplitude * value);
                             }
@@ -664,9 +942,24 @@ impl FusionData {
     }
 
     /// `1_left ⊗ inner ⊗ 1_right`.
-    pub fn whisker(&self, left: &[Simple], inner: &Morphism, right: &[Simple]) -> Result<Morphism, FusionError> {
-        let dom: Vec<Simple> = left.iter().chain(&inner.dom).chain(right).copied().collect();
-        let cod: Vec<Simple> = left.iter().chain(&inner.cod).chain(right).copied().collect();
+    pub fn whisker(
+        &self,
+        left: &[Simple],
+        inner: &Morphism,
+        right: &[Simple],
+    ) -> Result<Morphism, FusionError> {
+        let dom: Vec<Simple> = left
+            .iter()
+            .chain(&inner.dom)
+            .chain(right)
+            .copied()
+            .collect();
+        let cod: Vec<Simple> = left
+            .iter()
+            .chain(&inner.cod)
+            .chain(right)
+            .copied()
+            .collect();
         let l = left.len();
         let (m, k) = (inner.dom.len(), inner.cod.len());
         let mut blocks = BTreeMap::new();
@@ -680,10 +973,18 @@ impl FusionData {
             // The edges before the box and from its end on are spectators.
             let mut by_context: BTreeMap<Context, (Vec<usize>, Vec<usize>)> = BTreeMap::new();
             for (j, state) in from.iter().enumerate() {
-                by_context.entry((state[..l].to_vec(), state[l + m..].to_vec())).or_default().0.push(j);
+                by_context
+                    .entry((state[..l].to_vec(), state[l + m..].to_vec()))
+                    .or_default()
+                    .0
+                    .push(j);
             }
             for (i, state) in to.iter().enumerate() {
-                by_context.entry((state[..l].to_vec(), state[l + k..].to_vec())).or_default().1.push(i);
+                by_context
+                    .entry((state[..l].to_vec(), state[l + k..].to_vec()))
+                    .or_default()
+                    .1
+                    .push(i);
             }
             for ((before, _), (columns, rows)) in &by_context {
                 if columns.is_empty() || rows.is_empty() {
@@ -691,7 +992,13 @@ impl FusionData {
                 }
                 let start = before.last().map_or(0, |edge| edge.0);
                 // The charge accumulated up to the end of the box.
-                let end_of = |state: &State, width: usize| -> Simple { if l + width == 0 { 0 } else { state[l + width - 1].0 } };
+                let end_of = |state: &State, width: usize| -> Simple {
+                    if l + width == 0 {
+                        0
+                    } else {
+                        state[l + width - 1].0
+                    }
+                };
                 let mut ends: Vec<Simple> = columns.iter().map(|j| end_of(&from[*j], m)).collect();
                 ends.sort_unstable();
                 ends.dedup();
@@ -701,26 +1008,43 @@ impl FusionData {
                     if cols_c.is_empty() || cols_d.is_empty() {
                         continue;
                     }
-                    let back = invert(self.n, &u_cod).ok_or_else(|| FusionError::Shape("a regrouping is not invertible".to_string()))?;
+                    let back = invert(self.n, &u_cod).ok_or_else(|| {
+                        FusionError::Shape("a regrouping is not invertible".to_string())
+                    })?;
                     // The box in the grouped bases: it acts on the comb state inside a
                     // group and leaves the group's charge and outer vertex alone.
                     let mut grouped = self.zero_matrix(rows_c.len(), rows_d.len());
                     for (x, (g, state_dom, omega)) in rows_d.iter().enumerate() {
-                        let Some(block) = inner.blocks.get(g) else { continue };
-                        let source = self.states(&inner.dom, *g).iter().position(|s| s == state_dom).expect("a comb state");
+                        let Some(block) = inner.blocks.get(g) else {
+                            continue;
+                        };
+                        let source = self
+                            .states(&inner.dom, *g)
+                            .iter()
+                            .position(|s| s == state_dom)
+                            .expect("a comb state");
                         let targets = self.states(&inner.cod, *g);
                         for (y, (g2, state_cod, omega2)) in rows_c.iter().enumerate() {
                             if g2 == g && omega2 == omega {
-                                let target = targets.iter().position(|s| s == state_cod).expect("a comb state");
+                                let target = targets
+                                    .iter()
+                                    .position(|s| s == state_cod)
+                                    .expect("a comb state");
                                 grouped[y][x] = block[target][source].clone();
                             }
                         }
                     }
                     let local = multiply(self.n, &multiply(self.n, &back, &grouped), &u_dom);
                     for &j in columns.iter().filter(|j| end_of(&from[**j], m) == end) {
-                        let col = cols_d.iter().position(|s| s[..] == from[j][l..l + m]).expect("a comb state");
+                        let col = cols_d
+                            .iter()
+                            .position(|s| s[..] == from[j][l..l + m])
+                            .expect("a comb state");
                         for &i in rows.iter().filter(|i| end_of(&to[**i], k) == end) {
-                            let row = cols_c.iter().position(|s| s[..] == to[i][l..l + k]).expect("a comb state");
+                            let row = cols_c
+                                .iter()
+                                .position(|s| s[..] == to[i][l..l + k])
+                                .expect("a comb state");
                             matrix[i][j] = local[row][col].clone();
                         }
                     }
@@ -744,10 +1068,20 @@ impl FusionData {
         let mut r = BTreeMap::new();
         for a in 0..size {
             for b in 0..size {
-                r.insert([a, b, (a + b) % size], Cyclotomic::root(order, (a * b) as i64));
+                r.insert(
+                    [a, b, (a + b) % size],
+                    Cyclotomic::root(order, (a * b) as i64),
+                );
             }
         }
-        Self::new(order, &refs, |a, b| vec![(a + b) % size], BTreeMap::new(), Some(r)).expect("a bicharacter gives a braided pointed category")
+        Self::new(
+            order,
+            &refs,
+            |a, b| vec![(a + b) % size],
+            BTreeMap::new(),
+            Some(r),
+        )
+        .expect("a bicharacter gives a braided pointed category")
     }
 
     /// The quantum double of `Z_N` as a pointed braided category: the anyons `e^a m^b`
@@ -764,7 +1098,11 @@ impl FusionData {
         let names: Vec<String> = (0..size)
             .map(|i| {
                 let name = format!("{}{}", part("e", i / n), part("m", i % n));
-                if name.is_empty() { "1".to_string() } else { name }
+                if name.is_empty() {
+                    "1".to_string()
+                } else {
+                    name
+                }
             })
             .collect();
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -772,17 +1110,28 @@ impl FusionData {
         let mut r = BTreeMap::new();
         for x in 0..size {
             for y in 0..size {
-                r.insert([x, y, add(x, y)], Cyclotomic::root(order, ((x / n) * (y % n)) as i64));
+                r.insert(
+                    [x, y, add(x, y)],
+                    Cyclotomic::root(order, ((x / n) * (y % n)) as i64),
+                );
             }
         }
-        Self::new(order, &refs, |x, y| vec![add(x, y)], BTreeMap::new(), Some(r)).expect("a bicharacter gives a braided pointed category")
+        Self::new(
+            order,
+            &refs,
+            |x, y| vec![add(x, y)],
+            BTreeMap::new(),
+            Some(r),
+        )
+        .expect("a bicharacter gives a braided pointed category")
     }
 
     /// The semion theory: `Z_2` with the nontrivial 3-cocycle and `R^{ss} = i`.
     pub fn semion() -> Self {
         let f = BTreeMap::from([([1, 1, 1, 1, 0, 0], Cyclotomic::from_i64(4, -1))]);
         let r = BTreeMap::from([([1, 1, 0], Cyclotomic::root(4, 1))]);
-        Self::new(4, &["1", "s"], |a, b| vec![(a + b) % 2], f, Some(r)).expect("the semion data satisfy the pentagon and the hexagons")
+        Self::new(4, &["1", "s"], |a, b| vec![(a + b) % 2], f, Some(r))
+            .expect("the semion data satisfy the pentagon and the hexagons")
     }
 
     /// The Fibonacci category over `Q(ζ₁₀)`, in the gauge `F^{τττ}_τ = [[φ⁻¹, φ⁻¹], [1, −φ⁻¹]]`.
@@ -802,7 +1151,8 @@ impl FusionData {
             (0, x) | (x, 0) => vec![x],
             _ => vec![0, 1],
         };
-        Self::new(n, &["1", "τ"], fusion, f, Some(r)).expect("the Fibonacci data satisfy the pentagon and the hexagons")
+        Self::new(n, &["1", "τ"], fusion, f, Some(r))
+            .expect("the Fibonacci data satisfy the pentagon and the hexagons")
     }
 
     /// The Ising category over `Q(ζ₁₆)`: objects `1`, `σ`, `ψ`.
@@ -810,7 +1160,8 @@ impl FusionData {
         let n = 16;
         let z = |k: i64| Cyclotomic::root(n, k);
         // 1/√2 = (ζ₁₆² + ζ₁₆⁻²)/2.
-        let half = Cyclotomic::from_rational(n, weyl_num::Rational::new_i64(1, 2).expect("nonzero"));
+        let half =
+            Cyclotomic::from_rational(n, weyl_num::Rational::new_i64(1, 2).expect("nonzero"));
         let s = &(&z(2) + &z(-2)) * &half;
         let minus = Cyclotomic::from_i64(n, -1);
         let f = BTreeMap::from([
@@ -834,7 +1185,8 @@ impl FusionData {
             (1, 2) | (2, 1) => vec![1],
             _ => vec![0],
         };
-        Self::new(n, &["1", "σ", "ψ"], fusion, f, Some(r)).expect("the Ising data satisfy the pentagon and the hexagons")
+        Self::new(n, &["1", "σ", "ψ"], fusion, f, Some(r))
+            .expect("the Ising data satisfy the pentagon and the hexagons")
     }
 }
 
@@ -844,7 +1196,13 @@ mod tests {
 
     #[test]
     fn the_built_in_categories_satisfy_pentagon_and_hexagons() {
-        for data in [FusionData::cyclic(2), FusionData::cyclic(5), FusionData::semion(), FusionData::fibonacci(), FusionData::ising()] {
+        for data in [
+            FusionData::cyclic(2),
+            FusionData::cyclic(5),
+            FusionData::semion(),
+            FusionData::fibonacci(),
+            FusionData::ising(),
+        ] {
             assert!(data.is_braided());
             assert_eq!(data.states(&[], 0), [State::new()]);
         }
@@ -859,35 +1217,73 @@ mod tests {
             (0, x) | (x, 0) => vec![x],
             _ => vec![0, 1],
         };
-        assert!(matches!(FusionData::new(10, &["1", "τ"], fib, BTreeMap::new(), None), Err(FusionError::Singular(..) | FusionError::Pentagon(..))));
+        assert!(matches!(
+            FusionData::new(10, &["1", "τ"], fib, BTreeMap::new(), None),
+            Err(FusionError::Singular(..) | FusionError::Pentagon(..))
+        ));
     }
 
     #[test]
     fn nonrigid_data_is_rejected() {
         // {1, a} with a ⊗ a = a and every F = 1 satisfies the pentagon, but a has no dual.
-        let idempotent = FusionData::new(1, &["1", "a"], |a, b| if a == 0 { vec![b] } else { vec![a] }, BTreeMap::new(), None);
-        assert_eq!(idempotent.unwrap_err(), FusionError::NoDual("a".to_string()));
+        let idempotent = FusionData::new(
+            1,
+            &["1", "a"],
+            |a, b| if a == 0 { vec![b] } else { vec![a] },
+            BTreeMap::new(),
+            None,
+        );
+        assert_eq!(
+            idempotent.unwrap_err(),
+            FusionError::NoDual("a".to_string())
+        );
         // Duals must agree on both sides: a ⊗ b ∋ 1 but b ⊗ a ∌ 1.
-        let lopsided = FusionData::with_multiplicities(1, &["1", "a", "b"], |x, y, z| usize::from(match (x, y) {
-            (0, w) | (w, 0) => z == w,
-            (1, 2) => z == 0,
-            _ => z == 1,
-        }), BTreeMap::new(), None);
+        let lopsided = FusionData::with_multiplicities(
+            1,
+            &["1", "a", "b"],
+            |x, y, z| {
+                usize::from(match (x, y) {
+                    (0, w) | (w, 0) => z == w,
+                    (1, 2) => z == 0,
+                    _ => z == 1,
+                })
+            },
+            BTreeMap::new(),
+            None,
+        );
         assert_eq!(lopsided.unwrap_err(), FusionError::NoDual("a".to_string()));
         // Ising rules with an invertible F^{σσσ}_σ whose [1, 1] entry vanishes: the
         // zig-zag of σ is zero. (Rigidity is checked after the pentagon, which these
         // symbols already fail, so call the check directly.)
         let mut ising = FusionData::ising();
         let key = ([1, 1, 1, 1], (0, 0, 0));
-        ising.f.insert(key, ising.f[&key].iter().filter(|(channel, _)| channel.0 != 0).cloned().collect());
-        assert_eq!(ising.rigidity(), Err(FusionError::NotRigid("σ".to_string(), "σ".to_string())));
+        ising.f.insert(
+            key,
+            ising.f[&key]
+                .iter()
+                .filter(|(channel, _)| channel.0 != 0)
+                .cloned()
+                .collect(),
+        );
+        assert_eq!(
+            ising.rigidity(),
+            Err(FusionError::NotRigid("σ".to_string(), "σ".to_string()))
+        );
     }
 
     #[test]
     fn duals_of_the_built_in_categories() {
         let z5 = FusionData::cyclic(5);
-        assert_eq!((0..5).map(|k| z5.dual(k)).collect::<Vec<_>>(), [0, 4, 3, 2, 1]);
-        for data in [FusionData::cyclic(2), FusionData::semion(), FusionData::fibonacci(), FusionData::ising()] {
+        assert_eq!(
+            (0..5).map(|k| z5.dual(k)).collect::<Vec<_>>(),
+            [0, 4, 3, 2, 1]
+        );
+        for data in [
+            FusionData::cyclic(2),
+            FusionData::semion(),
+            FusionData::fibonacci(),
+            FusionData::ising(),
+        ] {
             assert!((0..data.simples()).all(|a| data.dual(a) == a));
         }
         let toric = FusionData::abelian_double(3);
@@ -901,10 +1297,21 @@ mod tests {
         let tau = 1;
         // fuse ∘ split = 1, and the two channels resolve the identity of τ ⊗ τ.
         for channel in [0, tau] {
-            let bubble = c.compose(&c.split(channel, tau, tau).unwrap(), &c.fuse(tau, tau, channel).unwrap()).unwrap();
+            let bubble = c
+                .compose(
+                    &c.split(channel, tau, tau).unwrap(),
+                    &c.fuse(tau, tau, channel).unwrap(),
+                )
+                .unwrap();
             assert_eq!(bubble, c.identity(&[channel]));
         }
-        let project = |channel| c.compose(&c.fuse(tau, tau, channel).unwrap(), &c.split(channel, tau, tau).unwrap()).unwrap();
+        let project = |channel| {
+            c.compose(
+                &c.fuse(tau, tau, channel).unwrap(),
+                &c.split(channel, tau, tau).unwrap(),
+            )
+            .unwrap()
+        };
         let (p0, p1) = (project(0), project(tau));
         let mut sum = p0.clone();
         for (charge, block) in &p1.blocks {
@@ -916,10 +1323,15 @@ mod tests {
         let sigma = c.braid(tau, tau, false).unwrap();
         let s1 = c.whisker(&[], &sigma, &[tau]).unwrap();
         let s2 = c.whisker(&[tau], &sigma, &[]).unwrap();
-        let chain = |ms: &[&Morphism]| ms[1..].iter().fold(ms[0].clone(), |acc, m| c.compose(&acc, m).unwrap());
+        let chain = |ms: &[&Morphism]| {
+            ms[1..]
+                .iter()
+                .fold(ms[0].clone(), |acc, m| c.compose(&acc, m).unwrap())
+        };
         assert_eq!(chain(&[&s1, &s2, &s1]), chain(&[&s2, &s1, &s2]));
         assert_ne!(chain(&[&s1, &s2]), chain(&[&s2, &s1]));
-        let power = |k: usize| (1..k).fold(sigma.clone(), |acc, _| c.compose(&acc, &sigma).unwrap());
+        let power =
+            |k: usize| (1..k).fold(sigma.clone(), |acc, _| c.compose(&acc, &sigma).unwrap());
         assert_eq!(power(10), c.identity(&[tau, tau]));
         assert_ne!(power(5), c.identity(&[tau, tau]));
         // The inverse braid undoes the braid, also between other strands.
@@ -927,18 +1339,28 @@ mod tests {
         assert_eq!(c.compose(&sigma, &back).unwrap(), c.identity(&[tau, tau]));
         let undo = c.whisker(&[tau], &back, &[tau]).unwrap();
         let cross = c.whisker(&[tau], &sigma, &[tau]).unwrap();
-        assert_eq!(c.compose(&cross, &undo).unwrap(), c.identity(&[tau, tau, tau, tau]));
+        assert_eq!(
+            c.compose(&cross, &undo).unwrap(),
+            c.identity(&[tau, tau, tau, tau])
+        );
         // Interchange: boxes on disjoint wires commute.
         let left = c.whisker(&[], &sigma, &[tau, tau]).unwrap();
         let right = c.whisker(&[tau, tau], &sigma, &[]).unwrap();
-        assert_eq!(c.compose(&left, &right).unwrap(), c.compose(&right, &left).unwrap());
+        assert_eq!(
+            c.compose(&left, &right).unwrap(),
+            c.compose(&right, &left).unwrap()
+        );
     }
 
     #[test]
     fn naturality_of_the_braiding() {
         // Sliding a vertex under a strand: (split ⊗ 1) then crossing both legs over the
         // strand equals crossing first and splitting afterwards, in Ising and Fibonacci.
-        for c in [FusionData::ising(), FusionData::fibonacci(), FusionData::semion()] {
+        for c in [
+            FusionData::ising(),
+            FusionData::fibonacci(),
+            FusionData::semion(),
+        ] {
             let size = c.simples();
             for a in 0..size {
                 for b in 0..size {
@@ -947,13 +1369,25 @@ mod tests {
                             let split = c.split(total, a, b).unwrap();
                             // (total, x) → (a, b, x) → (a, x, b) → (x, a, b)
                             let first = c.whisker(&[], &split, &[x]).unwrap();
-                            let cross_b = c.whisker(&[a], &c.braid(b, x, false).unwrap(), &[]).unwrap();
-                            let cross_a = c.whisker(&[], &c.braid(a, x, false).unwrap(), &[b]).unwrap();
-                            let lhs = c.compose(&c.compose(&first, &cross_b).unwrap(), &cross_a).unwrap();
+                            let cross_b = c
+                                .whisker(&[a], &c.braid(b, x, false).unwrap(), &[])
+                                .unwrap();
+                            let cross_a = c
+                                .whisker(&[], &c.braid(a, x, false).unwrap(), &[b])
+                                .unwrap();
+                            let lhs = c
+                                .compose(&c.compose(&first, &cross_b).unwrap(), &cross_a)
+                                .unwrap();
                             // (total, x) → (x, total) → (x, a, b)
                             let cross = c.braid(total, x, false).unwrap();
-                            let rhs = c.compose(&cross, &c.whisker(&[x], &split, &[]).unwrap()).unwrap();
-                            assert_eq!(lhs, rhs, "{} {} {} {}", c.names[a], c.names[b], c.names[total], c.names[x]);
+                            let rhs = c
+                                .compose(&cross, &c.whisker(&[x], &split, &[]).unwrap())
+                                .unwrap();
+                            assert_eq!(
+                                lhs, rhs,
+                                "{} {} {} {}",
+                                c.names[a], c.names[b], c.names[total], c.names[x]
+                            );
                         }
                     }
                 }
@@ -967,20 +1401,46 @@ mod tests {
         // of σ ⊗ σ in Ising is R^{σσ}_1 = e^{−iπ/8}.
         let c = FusionData::ising();
         let loop_value = c
-            .compose(&c.compose(&c.split(0, 1, 1).unwrap(), &c.braid(1, 1, false).unwrap()).unwrap(), &c.fuse(1, 1, 0).unwrap())
+            .compose(
+                &c.compose(&c.split(0, 1, 1).unwrap(), &c.braid(1, 1, false).unwrap())
+                    .unwrap(),
+                &c.fuse(1, 1, 0).unwrap(),
+            )
             .unwrap();
         assert_eq!(loop_value.blocks[&0][0][0], Cyclotomic::root(16, -1));
         // With no wires at all a morphism is a scalar.
-        let unit = c.morphism(&[], &[], BTreeMap::from([(0, vec![vec![Cyclotomic::root(16, 3)]])])).unwrap();
-        assert_eq!(c.whisker(&[1], &unit, &[1]).unwrap().blocks[&2][0][0], Cyclotomic::root(16, 3));
+        let unit = c
+            .morphism(
+                &[],
+                &[],
+                BTreeMap::from([(0, vec![vec![Cyclotomic::root(16, 3)]])]),
+            )
+            .unwrap();
+        assert_eq!(
+            c.whisker(&[1], &unit, &[1]).unwrap().blocks[&2][0][0],
+            Cyclotomic::root(16, 3)
+        );
         assert_eq!(unit.scalar(), Some(Cyclotomic::root(16, 3)));
         // ψ is a fermion: its self-braiding is −1; ψ around σ gives −1 as a double braid.
-        assert_eq!(c.braid(2, 2, false).unwrap().blocks[&0][0][0], Cyclotomic::from_i64(16, -1));
-        let double = c.compose(&c.braid(1, 2, false).unwrap(), &c.braid(2, 1, false).unwrap()).unwrap();
+        assert_eq!(
+            c.braid(2, 2, false).unwrap().blocks[&0][0][0],
+            Cyclotomic::from_i64(16, -1)
+        );
+        let double = c
+            .compose(
+                &c.braid(1, 2, false).unwrap(),
+                &c.braid(2, 1, false).unwrap(),
+            )
+            .unwrap();
         assert_eq!(double.blocks[&1][0][0], Cyclotomic::from_i64(16, -1));
         // In Z_5 the double braid of charges 1 and 2 is ζ₅⁴.
         let z5 = FusionData::cyclic(5);
-        let double = z5.compose(&z5.braid(1, 2, false).unwrap(), &z5.braid(2, 1, false).unwrap()).unwrap();
+        let double = z5
+            .compose(
+                &z5.braid(1, 2, false).unwrap(),
+                &z5.braid(2, 1, false).unwrap(),
+            )
+            .unwrap();
         assert_eq!(double.blocks[&3][0][0], Cyclotomic::root(5, 4));
     }
 }

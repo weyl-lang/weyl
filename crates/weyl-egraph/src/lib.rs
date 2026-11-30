@@ -162,7 +162,7 @@ impl SirRewriter {
             }
             // Keep the type tags describing the operator the template now is.
             if let Some(op) = &mut t.tags.op_ty
-                && matches!(op.grade, GradeSet::Single(_))
+                && matches!(op.reps.pauli, GradeSet::Single(_))
             {
                 let grade = PauliGrade {
                     factors: t
@@ -173,7 +173,7 @@ impl SirRewriter {
                         .collect(),
                 };
                 op.supp.sites = grade.factors.keys().cloned().collect();
-                op.grade = GradeSet::Single(grade);
+                op.reps.pauli = GradeSet::Single(grade);
             }
         }
 

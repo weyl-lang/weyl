@@ -24,7 +24,10 @@ fn main() {
     };
     let matvec = TirKernel::MatVec {
         basis: SectorBasis::full(2),
-        terms: vec![term(q(-1, 1), &[(0, PauliAxis::Z), (1, PauliAxis::Z)]), term(q(-1, 2), &[(0, PauliAxis::X)])],
+        terms: vec![
+            term(q(-1, 1), &[(0, PauliAxis::Z), (1, PauliAxis::Z)]),
+            term(q(-1, 2), &[(0, PauliAxis::X)]),
+        ],
         precision: Precision::F64,
     };
     let module = lower_all(&[("e0", &series), ("h", &matvec)]).expect("valid names");
@@ -32,7 +35,13 @@ fn main() {
     match Toolchain::discover() {
         Ok(tools) => {
             let only_series = lower_all(&[("e0", &series)]).expect("valid name");
-            println!("\n; {}\n{}", tools.version, tools.llvm_ir(&only_series).expect("the toolchain accepts the module"));
+            println!(
+                "\n; {}\n{}",
+                tools.version,
+                tools
+                    .llvm_ir(&only_series)
+                    .expect("the toolchain accepts the module")
+            );
         }
         Err(e) => eprintln!("no LLVM toolchain: {e}"),
     }

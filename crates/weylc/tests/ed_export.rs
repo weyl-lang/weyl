@@ -18,7 +18,9 @@ use weylc::CompileSession;
 const TORIC: &str = include_str!("../../../examples/toric_boundary.weyl");
 
 fn export(l: u32, at: &[(&str, i64, i64)]) -> Value {
-    let hir = CompileSession::from_source("toric_boundary.weyl", TORIC).check().hir;
+    let hir = CompileSession::from_source("toric_boundary.weyl", TORIC)
+        .check()
+        .hir;
     let (sir, _) = weyl_hir::lower_to_sir(&hir);
     let at: BTreeMap<SmolStr, Rational> = at
         .iter()
@@ -33,7 +35,9 @@ fn mask(v: &Value) -> u64 {
 
 /// A Python interpreter that can import numpy and scipy, if there is one.
 fn python() -> Option<String> {
-    let candidates = std::env::var("WEYL_PYTHON").into_iter().chain(["python3".to_string()]);
+    let candidates = std::env::var("WEYL_PYTHON")
+        .into_iter()
+        .chain(["python3".to_string()]);
     candidates.into_iter().find(|py| {
         Command::new(py)
             .args(["-c", "import numpy, scipy"])
@@ -49,20 +53,34 @@ fn the_export_is_a_consistent_eigenproblem() {
     assert_eq!(model["qubits"], 36);
     let n = model["n_eff"].as_u64().unwrap();
     // 36 qubits, 24 conserved stars and plaquettes fixed.
-    assert_eq!(n, 36 - model["conserved"]["x"].as_u64().unwrap() - model["conserved"]["z"].as_u64().unwrap());
+    assert_eq!(
+        n,
+        36 - model["conserved"]["x"].as_u64().unwrap() - model["conserved"]["z"].as_u64().unwrap()
+    );
     assert!(n <= 16, "{n}");
     let words = |key: &str| -> Vec<u64> {
-        model[key].as_array().unwrap().iter().map(|t| mask(&t["mask"])).collect()
+        model[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| mask(&t["mask"]))
+            .collect()
     };
     let (x, z) = (words("x_terms"), words("z_terms"));
     assert!(!x.is_empty() && !z.is_empty());
     assert!(x.iter().chain(&z).all(|m| *m != 0 && *m >> n == 0));
 
-    let columns: Vec<u64> =
-        model["translation"]["columns"].as_array().unwrap().iter().map(mask).collect();
+    let columns: Vec<u64> = model["translation"]["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(mask)
+        .collect();
     let constant = mask(&model["translation"]["constant"]);
     let translate = |b: u64| {
-        (0..n).filter(|j| b >> j & 1 == 1).fold(constant, |acc, j| acc ^ columns[j as usize])
+        (0..n)
+            .filter(|j| b >> j & 1 == 1)
+            .fold(constant, |acc, j| acc ^ columns[j as usize])
     };
     let sectors = model["sectors"].as_array().unwrap();
     assert_eq!(sectors.len(), 2);
@@ -79,7 +97,11 @@ fn the_export_is_a_consistent_eigenproblem() {
         for (w, _) in &symmetries {
             assert!(x.iter().all(|m| (m & w).count_ones() % 2 == 0));
         }
-        let inside = |b: u64| symmetries.iter().all(|(w, odd)| ((b & w).count_ones() % 2 == 1) == *odd);
+        let inside = |b: u64| {
+            symmetries
+                .iter()
+                .all(|(w, odd)| ((b & w).count_ones() % 2 == 1) == *odd)
+        };
         let members: Vec<u64> = (0..1u64 << n).filter(|b| inside(*b)).collect();
         assert_eq!(members.len() as u64, sector["dimension"].as_u64().unwrap());
         // Translation permutes the sector and has the period of the ring.
@@ -113,7 +135,11 @@ fn an_independent_solver_finds_the_oracles_energies() {
         let model = export(l, &at);
         let path = dir.join(format!("ed_model_{l}.json"));
         std::fs::write(&path, model.to_string()).unwrap();
-        let out = Command::new(&python).arg(&script).arg(&path).output().unwrap();
+        let out = Command::new(&python)
+            .arg(&script)
+            .arg(&path)
+            .output()
+            .unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
         eprintln!("L = {l}:\n{stdout}");
         assert!(
@@ -132,7 +158,16 @@ fn an_independent_solver_finds_the_oracles_energies() {
     model["sectors"][0]["expected"]["0"] = serde_json::json!(e + 1e-6);
     let path = dir.join("tampered.json");
     std::fs::write(&path, model.to_string()).unwrap();
-    let out = Command::new(&python).arg(&script).arg(&path).output().unwrap();
-    assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stdout));
+    let out = Command::new(&python)
+        .arg(&script)
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

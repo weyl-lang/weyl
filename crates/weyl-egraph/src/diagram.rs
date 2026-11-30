@@ -103,7 +103,10 @@ impl Signature {
     }
 
     pub fn object(&self, name: &str) -> Option<Obj> {
-        self.objects.iter().position(|o| o == name).map(|i| i as Obj)
+        self.objects
+            .iter()
+            .position(|o| o == name)
+            .map(|i| i as Obj)
     }
 
     pub fn generator(&self, name: &str) -> Option<usize> {
@@ -134,7 +137,13 @@ impl Signature {
     pub fn codomain(&self, diagram: &Diagram) -> Vec<Obj> {
         match diagram.layers.last() {
             None => diagram.dom.clone(),
-            Some(layer) => layer.left.iter().copied().chain(self.cod(layer.node)).chain(layer.right.iter().copied()).collect(),
+            Some(layer) => layer
+                .left
+                .iter()
+                .copied()
+                .chain(self.cod(layer.node))
+                .chain(layer.right.iter().copied())
+                .collect(),
         }
     }
 
@@ -142,7 +151,15 @@ impl Signature {
     pub fn boundaries(&self, diagram: &Diagram) -> Vec<Vec<Obj>> {
         let mut out = vec![diagram.dom.clone()];
         for layer in &diagram.layers {
-            out.push(layer.left.iter().copied().chain(self.cod(layer.node)).chain(layer.right.iter().copied()).collect());
+            out.push(
+                layer
+                    .left
+                    .iter()
+                    .copied()
+                    .chain(self.cod(layer.node))
+                    .chain(layer.right.iter().copied())
+                    .collect(),
+            );
         }
         out
     }
@@ -153,15 +170,35 @@ impl Signature {
         let mut wires = diagram.dom.clone();
         for (i, layer) in diagram.layers.iter().enumerate() {
             match layer.node {
-                Node::Box(g) if g >= self.generators.len() => return Err(format!("layer {i} uses an unknown generator")),
-                Node::Braid { .. } if !self.braided => return Err(format!("layer {i} is a crossing, but the signature is not braided")),
+                Node::Box(g) if g >= self.generators.len() => {
+                    return Err(format!("layer {i} uses an unknown generator"));
+                }
+                Node::Braid { .. } if !self.braided => {
+                    return Err(format!(
+                        "layer {i} is a crossing, but the signature is not braided"
+                    ));
+                }
                 _ => {}
             }
-            let expected: Vec<Obj> = layer.left.iter().copied().chain(self.dom(layer.node)).chain(layer.right.iter().copied()).collect();
+            let expected: Vec<Obj> = layer
+                .left
+                .iter()
+                .copied()
+                .chain(self.dom(layer.node))
+                .chain(layer.right.iter().copied())
+                .collect();
             if expected != wires {
-                return Err(format!("layer {i} does not start from the wires it is given"));
+                return Err(format!(
+                    "layer {i} does not start from the wires it is given"
+                ));
             }
-            wires = layer.left.iter().copied().chain(self.cod(layer.node)).chain(layer.right.iter().copied()).collect();
+            wires = layer
+                .left
+                .iter()
+                .copied()
+                .chain(self.cod(layer.node))
+                .chain(layer.right.iter().copied())
+                .collect();
         }
         if wires.iter().any(|o| *o as usize >= self.objects.len()) {
             return Err("an unknown object".to_string());
@@ -172,7 +209,11 @@ impl Signature {
     /// `first` followed by `second`.
     pub fn compose(&self, first: &Diagram, second: &Diagram) -> Result<Diagram, String> {
         if self.codomain(first) != second.dom {
-            return Err(format!("cannot compose: {} is not {}", self.show_wires(&self.codomain(first)), self.show_wires(&second.dom)));
+            return Err(format!(
+                "cannot compose: {} is not {}",
+                self.show_wires(&self.codomain(first)),
+                self.show_wires(&second.dom)
+            ));
         }
         Ok(Diagram {
             dom: first.dom.clone(),
@@ -183,7 +224,12 @@ impl Signature {
     /// `left ⊗ diagram ⊗ right` for identities `left`, `right`.
     pub fn whisker(&self, left: &[Obj], diagram: &Diagram, right: &[Obj]) -> Diagram {
         Diagram {
-            dom: left.iter().chain(&diagram.dom).chain(right).copied().collect(),
+            dom: left
+                .iter()
+                .chain(&diagram.dom)
+                .chain(right)
+                .copied()
+                .collect(),
             layers: diagram
                 .layers
                 .iter()
@@ -238,14 +284,32 @@ impl Signature {
         if wires.is_empty() {
             return "1".to_string();
         }
-        wires.iter().map(|o| self.objects[*o as usize].as_str()).collect::<Vec<_>>().join(" ⊗ ")
+        wires
+            .iter()
+            .map(|o| self.objects[*o as usize].as_str())
+            .collect::<Vec<_>>()
+            .join(" ⊗ ")
     }
 
     pub fn show_node(&self, node: Node) -> String {
         match node {
             Node::Box(g) => self.generators[g].name.clone(),
-            Node::Braid { x, y, inverse: false } => format!("β[{},{}]", self.objects[x as usize], self.objects[y as usize]),
-            Node::Braid { x, y, inverse: true } => format!("β⁻¹[{},{}]", self.objects[x as usize], self.objects[y as usize]),
+            Node::Braid {
+                x,
+                y,
+                inverse: false,
+            } => format!(
+                "β[{},{}]",
+                self.objects[x as usize], self.objects[y as usize]
+            ),
+            Node::Braid {
+                x,
+                y,
+                inverse: true,
+            } => format!(
+                "β⁻¹[{},{}]",
+                self.objects[x as usize], self.objects[y as usize]
+            ),
         }
     }
 
@@ -258,9 +322,18 @@ impl Signature {
             .layers
             .iter()
             .map(|layer| {
-                let mut parts: Vec<String> = layer.left.iter().map(|o| self.objects[*o as usize].clone()).collect();
+                let mut parts: Vec<String> = layer
+                    .left
+                    .iter()
+                    .map(|o| self.objects[*o as usize].clone())
+                    .collect();
                 parts.push(self.show_node(layer.node));
-                parts.extend(layer.right.iter().map(|o| self.objects[*o as usize].clone()));
+                parts.extend(
+                    layer
+                        .right
+                        .iter()
+                        .map(|o| self.objects[*o as usize].clone()),
+                );
                 parts.join(" ⊗ ")
             })
             .collect::<Vec<_>>()
@@ -274,7 +347,11 @@ impl Signature {
         for j in (0..over.len()).rev() {
             layers.push(Layer {
                 left: over[..j].to_vec(),
-                node: Node::Braid { x: over[j], y: x, inverse },
+                node: Node::Braid {
+                    x: over[j],
+                    y: x,
+                    inverse,
+                },
                 right: over[j + 1..].to_vec(),
             });
         }
@@ -290,7 +367,11 @@ impl Signature {
         for j in 0..over.len() {
             layers.push(Layer {
                 left: over[..j].to_vec(),
-                node: Node::Braid { x, y: over[j], inverse },
+                node: Node::Braid {
+                    x,
+                    y: over[j],
+                    inverse,
+                },
                 right: over[j + 1..].to_vec(),
             });
         }
@@ -315,7 +396,11 @@ impl Signature {
                 for inverse in [false, true] {
                     // β then the inverse of β, and the inverse first.
                     let first = self.node(Node::Braid { x, y, inverse });
-                    let second = self.node(Node::Braid { x: y, y: x, inverse: !inverse });
+                    let second = self.node(Node::Braid {
+                        x: y,
+                        y: x,
+                        inverse: !inverse,
+                    });
                     out.push(Rule {
                         name: format!("braid_cancel{}[{xn},{yn}]", if inverse { "'" } else { "" }),
                         lhs: self.compose(&first, &second).expect("composable"),
@@ -339,22 +424,52 @@ impl Signature {
                 for inverse in [false, true] {
                     let tick = if inverse { "'" } else { "" };
                     // The strand starts on the right and passes to the left.
-                    let lhs = self.compose(&self.whisker(&[], &body, &[x]), &self.cross_left(&cod, x, inverse)).expect("composable");
-                    let rhs = self.compose(&self.cross_left(&dom, x, inverse), &self.whisker(&[x], &body, &[])).expect("composable");
+                    let lhs = self
+                        .compose(
+                            &self.whisker(&[], &body, &[x]),
+                            &self.cross_left(&cod, x, inverse),
+                        )
+                        .expect("composable");
+                    let rhs = self
+                        .compose(
+                            &self.cross_left(&dom, x, inverse),
+                            &self.whisker(&[x], &body, &[]),
+                        )
+                        .expect("composable");
                     out.push(Rule {
                         name: format!("slide_left{tick}[{},{xn}]", self.show_node(node)),
                         lhs,
                         rhs,
-                        origin: Origin::Naturality { node, strand: x, from_right: true, inverse },
+                        origin: Origin::Naturality {
+                            node,
+                            strand: x,
+                            from_right: true,
+                            inverse,
+                        },
                     });
                     // The strand starts on the left and passes to the right.
-                    let lhs = self.compose(&self.whisker(&[x], &body, &[]), &self.cross_right(x, &cod, inverse)).expect("composable");
-                    let rhs = self.compose(&self.cross_right(x, &dom, inverse), &self.whisker(&[], &body, &[x])).expect("composable");
+                    let lhs = self
+                        .compose(
+                            &self.whisker(&[x], &body, &[]),
+                            &self.cross_right(x, &cod, inverse),
+                        )
+                        .expect("composable");
+                    let rhs = self
+                        .compose(
+                            &self.cross_right(x, &dom, inverse),
+                            &self.whisker(&[], &body, &[x]),
+                        )
+                        .expect("composable");
                     out.push(Rule {
                         name: format!("slide_right{tick}[{},{xn}]", self.show_node(node)),
                         lhs,
                         rhs,
-                        origin: Origin::Naturality { node, strand: x, from_right: false, inverse },
+                        origin: Origin::Naturality {
+                            node,
+                            strand: x,
+                            from_right: false,
+                            inverse,
+                        },
                     });
                 }
             }
@@ -371,7 +486,12 @@ pub enum Origin {
     /// `β ≫ β⁻¹ = 1`.
     BraidCancel { x: Obj, y: Obj, inverse: bool },
     /// Naturality of the braiding in the node, for a strand crossing from one side.
-    Naturality { node: Node, strand: Obj, from_right: bool, inverse: bool },
+    Naturality {
+        node: Node,
+        strand: Obj,
+        from_right: bool,
+        inverse: bool,
+    },
 }
 
 /// An equation between diagrams with the same boundary.
@@ -384,11 +504,18 @@ pub struct Rule {
 }
 
 impl Rule {
-    pub fn axiom(signature: &Signature, name: &str, lhs: Diagram, rhs: Diagram) -> Result<Self, String> {
+    pub fn axiom(
+        signature: &Signature,
+        name: &str,
+        lhs: Diagram,
+        rhs: Diagram,
+    ) -> Result<Self, String> {
         signature.check(&lhs)?;
         signature.check(&rhs)?;
         if lhs.dom != rhs.dom || signature.codomain(&lhs) != signature.codomain(&rhs) {
-            return Err(format!("the two sides of `{name}` have different boundaries"));
+            return Err(format!(
+                "the two sides of `{name}` have different boundaries"
+            ));
         }
         Ok(Self {
             name: name.to_string(),
@@ -407,7 +534,12 @@ pub enum Step {
     /// Replace the occurrence of a side of `rule` that starts at layer `at`, with
     /// `left` wires to its left, by the other side. `reversed` reads the rule from
     /// right to left.
-    Rule { rule: usize, reversed: bool, at: usize, left: usize },
+    Rule {
+        rule: usize,
+        reversed: bool,
+        at: usize,
+        left: usize,
+    },
 }
 
 impl Step {
@@ -415,7 +547,12 @@ impl Step {
     pub fn inverse(self) -> Self {
         match self {
             Step::Exchange { at } => Step::Exchange { at },
-            Step::Rule { rule, reversed, at, left } => Step::Rule {
+            Step::Rule {
+                rule,
+                reversed,
+                at,
+                left,
+            } => Step::Rule {
                 rule,
                 reversed: !reversed,
                 at,
@@ -438,11 +575,20 @@ pub struct Focus {
 }
 
 /// Apply a step, or say why it does not apply.
-pub fn apply(signature: &Signature, rules: &[Rule], diagram: &Diagram, step: Step) -> Result<(Diagram, Focus), String> {
+pub fn apply(
+    signature: &Signature,
+    rules: &[Rule],
+    diagram: &Diagram,
+    step: Step,
+) -> Result<(Diagram, Focus), String> {
     match step {
         Step::Exchange { at } => {
-            let (Some(first), Some(second)) = (diagram.layers.get(at), diagram.layers.get(at + 1)) else {
-                return Err(format!("there are no layers {at} and {} to exchange", at + 1));
+            let (Some(first), Some(second)) = (diagram.layers.get(at), diagram.layers.get(at + 1))
+            else {
+                return Err(format!(
+                    "there are no layers {at} and {} to exchange",
+                    at + 1
+                ));
             };
             let (f_dom, f_cod) = (signature.dom(first.node), signature.cod(first.node));
             let (g_dom, g_cod) = (signature.dom(second.node), signature.cod(second.node));
@@ -451,14 +597,25 @@ pub fn apply(signature: &Signature, rules: &[Rule], diagram: &Diagram, step: Ste
                 // The second node lies to the right of the first.
                 let mid = &second.left[first.left.len() + f_cod.len()..];
                 new_first = Layer {
-                    left: first.left.iter().chain(&f_dom).chain(mid).copied().collect(),
+                    left: first
+                        .left
+                        .iter()
+                        .chain(&f_dom)
+                        .chain(mid)
+                        .copied()
+                        .collect(),
                     node: second.node,
                     right: second.right.clone(),
                 };
                 new_second = Layer {
                     left: first.left.clone(),
                     node: first.node,
-                    right: mid.iter().chain(&g_cod).chain(&second.right).copied().collect(),
+                    right: mid
+                        .iter()
+                        .chain(&g_cod)
+                        .chain(&second.right)
+                        .copied()
+                        .collect(),
                 };
                 left = first.left.clone();
                 right = second.right.clone();
@@ -468,17 +625,31 @@ pub fn apply(signature: &Signature, rules: &[Rule], diagram: &Diagram, step: Ste
                 new_first = Layer {
                     left: second.left.clone(),
                     node: second.node,
-                    right: mid.iter().chain(&f_dom).chain(&first.right).copied().collect(),
+                    right: mid
+                        .iter()
+                        .chain(&f_dom)
+                        .chain(&first.right)
+                        .copied()
+                        .collect(),
                 };
                 new_second = Layer {
-                    left: second.left.iter().chain(&g_cod).chain(mid).copied().collect(),
+                    left: second
+                        .left
+                        .iter()
+                        .chain(&g_cod)
+                        .chain(mid)
+                        .copied()
+                        .collect(),
                     node: first.node,
                     right: first.right.clone(),
                 };
                 left = second.left.clone();
                 right = first.right.clone();
             } else {
-                return Err(format!("the nodes of layers {at} and {} share a wire", at + 1));
+                return Err(format!(
+                    "the nodes of layers {at} and {} share a wire",
+                    at + 1
+                ));
             }
             let mut layers = diagram.layers.clone();
             layers[at] = new_first;
@@ -497,20 +668,42 @@ pub fn apply(signature: &Signature, rules: &[Rule], diagram: &Diagram, step: Ste
                 },
             ))
         }
-        Step::Rule { rule, reversed, at, left } => {
-            let rule = rules.get(rule).ok_or_else(|| format!("there is no rule {rule}"))?;
-            let (source, target) = if reversed { (&rule.rhs, &rule.lhs) } else { (&rule.lhs, &rule.rhs) };
+        Step::Rule {
+            rule,
+            reversed,
+            at,
+            left,
+        } => {
+            let rule = rules
+                .get(rule)
+                .ok_or_else(|| format!("there is no rule {rule}"))?;
+            let (source, target) = if reversed {
+                (&rule.rhs, &rule.lhs)
+            } else {
+                (&rule.lhs, &rule.rhs)
+            };
             let boundaries = signature.boundaries(diagram);
-            let wires = boundaries.get(at).ok_or_else(|| format!("there is no layer boundary {at}"))?;
+            let wires = boundaries
+                .get(at)
+                .ok_or_else(|| format!("there is no layer boundary {at}"))?;
             let width = source.dom.len();
             if left + width > wires.len() || wires[left..left + width] != source.dom[..] {
-                return Err(format!("`{}` does not occur at layer {at} after {left} wires", rule.name));
+                return Err(format!(
+                    "`{}` does not occur at layer {at} after {left} wires",
+                    rule.name
+                ));
             }
-            let (context_left, context_right) = (wires[..left].to_vec(), wires[left + width..].to_vec());
+            let (context_left, context_right) =
+                (wires[..left].to_vec(), wires[left + width..].to_vec());
             let placed = signature.whisker(&context_left, source, &context_right);
             let count = source.layers.len();
-            if diagram.layers.len() < at + count || diagram.layers[at..at + count] != placed.layers[..] {
-                return Err(format!("`{}` does not occur at layer {at} after {left} wires", rule.name));
+            if diagram.layers.len() < at + count
+                || diagram.layers[at..at + count] != placed.layers[..]
+            {
+                return Err(format!(
+                    "`{}` does not occur at layer {at} after {left} wires",
+                    rule.name
+                ));
             }
             let replacement = signature.whisker(&context_left, target, &context_right);
             let mut layers = diagram.layers[..at].to_vec();
@@ -543,13 +736,20 @@ pub struct Proof {
 impl Proof {
     /// Re-execute the proof. Returns every diagram of the chain, the start included,
     /// and what each step did.
-    pub fn replay(&self, signature: &Signature, rules: &[Rule]) -> Result<(Vec<Diagram>, Vec<Focus>), String> {
+    pub fn replay(
+        &self,
+        signature: &Signature,
+        rules: &[Rule],
+    ) -> Result<(Vec<Diagram>, Vec<Focus>), String> {
         signature.check(&self.start)?;
         let mut chain = vec![self.start.clone()];
         let mut foci = Vec::with_capacity(self.steps.len());
         for (i, step) in self.steps.iter().enumerate() {
-            let (next, focus) = apply(signature, rules, chain.last().expect("nonempty"), *step).map_err(|e| format!("step {i}: {e}"))?;
-            signature.check(&next).map_err(|e| format!("step {i} produced an ill-formed diagram: {e}"))?;
+            let (next, focus) = apply(signature, rules, chain.last().expect("nonempty"), *step)
+                .map_err(|e| format!("step {i}: {e}"))?;
+            signature
+                .check(&next)
+                .map_err(|e| format!("step {i} produced an ill-formed diagram: {e}"))?;
             chain.push(next);
             foci.push(focus);
         }
@@ -557,9 +757,18 @@ impl Proof {
     }
 
     /// Whether the proof is valid and ends at `goal`.
-    pub fn proves(&self, signature: &Signature, rules: &[Rule], goal: &Diagram) -> Result<(), String> {
+    pub fn proves(
+        &self,
+        signature: &Signature,
+        rules: &[Rule],
+        goal: &Diagram,
+    ) -> Result<(), String> {
         let (chain, _) = self.replay(signature, rules)?;
-        if chain.last() == Some(goal) { Ok(()) } else { Err("the proof does not end at the goal".to_string()) }
+        if chain.last() == Some(goal) {
+            Ok(())
+        } else {
+            Err("the proof does not end at the goal".to_string())
+        }
     }
 }
 
@@ -597,7 +806,14 @@ pub enum SearchFailure {
     Boundary,
 }
 
-fn neighbours(signature: &Signature, rules: &[Rule], allowed: &[usize], diagram: &Diagram, limits: SearchLimits, max_layers: usize) -> Vec<(Step, Diagram)> {
+fn neighbours(
+    signature: &Signature,
+    rules: &[Rule],
+    allowed: &[usize],
+    diagram: &Diagram,
+    limits: SearchLimits,
+    max_layers: usize,
+) -> Vec<(Step, Diagram)> {
     let mut out = Vec::new();
     for at in 0..diagram.layers.len().saturating_sub(1) {
         if let Ok((next, _)) = apply(signature, rules, diagram, Step::Exchange { at }) {
@@ -607,7 +823,11 @@ fn neighbours(signature: &Signature, rules: &[Rule], allowed: &[usize], diagram:
     let boundaries = signature.boundaries(diagram);
     for &rule in allowed {
         for reversed in [false, true] {
-            let (source, target) = if reversed { (&rules[rule].rhs, &rules[rule].lhs) } else { (&rules[rule].lhs, &rules[rule].rhs) };
+            let (source, target) = if reversed {
+                (&rules[rule].rhs, &rules[rule].lhs)
+            } else {
+                (&rules[rule].lhs, &rules[rule].rhs)
+            };
             if source.layers.is_empty() && !limits.insertions {
                 continue;
             }
@@ -630,7 +850,12 @@ fn neighbours(signature: &Signature, rules: &[Rule], allowed: &[usize], diagram:
                     None => (0..=wires.len().saturating_sub(source.dom.len())).collect(),
                 };
                 for left in lefts {
-                    let step = Step::Rule { rule, reversed, at, left };
+                    let step = Step::Rule {
+                        rule,
+                        reversed,
+                        at,
+                        left,
+                    };
                     if let Ok((next, _)) = apply(signature, rules, diagram, step) {
                         out.push((step, next));
                     }
@@ -643,7 +868,14 @@ fn neighbours(signature: &Signature, rules: &[Rule], allowed: &[usize], diagram:
 
 /// Search for a proof of `lhs = rhs` using exchanges and the rules listed in `allowed`
 /// (indices into `rules`; all of them if `None`), from both ends at once.
-pub fn search(signature: &Signature, rules: &[Rule], allowed: Option<&[usize]>, lhs: &Diagram, rhs: &Diagram, limits: SearchLimits) -> Result<Proof, SearchFailure> {
+pub fn search(
+    signature: &Signature,
+    rules: &[Rule],
+    allowed: Option<&[usize]>,
+    lhs: &Diagram,
+    rhs: &Diagram,
+    limits: SearchLimits,
+) -> Result<Proof, SearchFailure> {
     if lhs.dom != rhs.dom || signature.codomain(lhs) != signature.codomain(rhs) {
         return Err(SearchFailure::Boundary);
     }
@@ -652,7 +884,10 @@ pub fn search(signature: &Signature, rules: &[Rule], allowed: Option<&[usize]>, 
     let max_layers = lhs.layers.len().max(rhs.layers.len()) + limits.slack;
     // For every diagram seen from one end: the step that led to it and where from.
     type Seen = HashMap<Diagram, Option<(Step, Diagram)>>;
-    let mut seen: [Seen; 2] = [HashMap::from([(lhs.clone(), None)]), HashMap::from([(rhs.clone(), None)])];
+    let mut seen: [Seen; 2] = [
+        HashMap::from([(lhs.clone(), None)]),
+        HashMap::from([(rhs.clone(), None)]),
+    ];
     let mut queues = [VecDeque::from([lhs.clone()]), VecDeque::from([rhs.clone()])];
     let path = |seen: &Seen, mut at: Diagram| -> Vec<Step> {
         let mut steps = Vec::new();
@@ -666,8 +901,16 @@ pub fn search(signature: &Signature, rules: &[Rule], allowed: Option<&[usize]>, 
     let finish = |seen: &[Seen; 2], meet: &Diagram| -> Proof {
         let mut steps = path(&seen[0], meet.clone());
         // The steps from the right end lead to the meeting point; undo them in reverse.
-        steps.extend(path(&seen[1], meet.clone()).into_iter().rev().map(Step::inverse));
-        Proof { start: lhs.clone(), steps }
+        steps.extend(
+            path(&seen[1], meet.clone())
+                .into_iter()
+                .rev()
+                .map(Step::inverse),
+        );
+        Proof {
+            start: lhs.clone(),
+            steps,
+        }
     };
     if lhs == rhs {
         return Ok(finish(&seen, lhs));
@@ -721,17 +964,26 @@ pub struct Instance {
 
 fn choices(sizes: &[usize]) -> Vec<Vec<usize>> {
     sizes.iter().fold(vec![Vec::new()], |acc, size| {
-        acc.iter().flat_map(|prefix| (0..*size).map(move |i| prefix.iter().copied().chain([i]).collect())).collect()
+        acc.iter()
+            .flat_map(|prefix| (0..*size).map(move |i| prefix.iter().copied().chain([i]).collect()))
+            .collect()
     })
 }
 
 impl Instance {
     fn simples(&self, wires: &[Obj], choice: &[usize]) -> Vec<Simple> {
-        wires.iter().zip(choice).map(|(o, i)| self.objects[*o as usize][*i]).collect()
+        wires
+            .iter()
+            .zip(choice)
+            .map(|(o, i)| self.objects[*o as usize][*i])
+            .collect()
     }
 
     fn sizes(&self, wires: &[Obj]) -> Vec<usize> {
-        wires.iter().map(|o| self.objects[*o as usize].len()).collect()
+        wires
+            .iter()
+            .map(|o| self.objects[*o as usize].len())
+            .collect()
     }
 
     fn add(&self, into: &mut Value, key: (Vec<usize>, Vec<usize>), morphism: Morphism) {
@@ -777,7 +1029,11 @@ impl Instance {
                     for j in 0..self.objects[y as usize].len() {
                         let (a, b) = (self.objects[x as usize][i], self.objects[y as usize][j]);
                         let _ = signature;
-                        self.add(&mut out, (vec![i, j], vec![j, i]), self.data.braid(a, b, inverse)?);
+                        self.add(
+                            &mut out,
+                            (vec![i, j], vec![j, i]),
+                            self.data.braid(a, b, inverse)?,
+                        );
                     }
                 }
                 Ok(out)
@@ -804,8 +1060,17 @@ impl Instance {
                     let left = self.simples(&layer.left, &middle[..l]);
                     let right = self.simples(&layer.right, &middle[l + m..]);
                     let placed = self.data.whisker(&left, component, &right)?;
-                    let to: Vec<usize> = middle[..l].iter().chain(node_to).chain(&middle[l + m..]).copied().collect();
-                    self.add(&mut next, (from.clone(), to), self.data.compose(first, &placed)?);
+                    let to: Vec<usize> = middle[..l]
+                        .iter()
+                        .chain(node_to)
+                        .chain(&middle[l + m..])
+                        .copied()
+                        .collect();
+                    self.add(
+                        &mut next,
+                        (from.clone(), to),
+                        self.data.compose(first, &placed)?,
+                    );
                 }
             }
             value = next;
@@ -814,7 +1079,11 @@ impl Instance {
     }
 
     /// The rules that do not hold in this interpretation.
-    pub fn violated(&self, signature: &Signature, rules: &[Rule]) -> Result<Vec<String>, FusionError> {
+    pub fn violated(
+        &self,
+        signature: &Signature,
+        rules: &[Rule],
+    ) -> Result<Vec<String>, FusionError> {
         let mut out = Vec::new();
         for rule in rules {
             if self.evaluate(signature, &rule.lhs)? != self.evaluate(signature, &rule.rhs)? {
@@ -865,7 +1134,11 @@ fn tokenize(text: &str) -> Vec<String> {
                 out.push(std::mem::take(&mut word));
             }
             if !ch.is_whitespace() {
-                out.push(if ch == '⊗' { "*".to_string() } else { ch.to_string() });
+                out.push(if ch == '⊗' {
+                    "*".to_string()
+                } else {
+                    ch.to_string()
+                });
             }
         } else {
             word.push(ch);
@@ -887,7 +1160,10 @@ impl TermParser<'_> {
             self.at += 1;
             Ok(())
         } else {
-            Err(format!("expected `{token}`, found `{}`", self.peek().unwrap_or("end of line")))
+            Err(format!(
+                "expected `{token}`, found `{}`",
+                self.peek().unwrap_or("end of line")
+            ))
         }
     }
 
@@ -914,7 +1190,9 @@ impl TermParser<'_> {
     fn object(&mut self) -> Result<Obj, String> {
         let token = self.peek().ok_or("expected an object")?.to_string();
         self.at += 1;
-        self.signature.object(&token).ok_or_else(|| format!("`{token}` is not an object"))
+        self.signature
+            .object(&token)
+            .ok_or_else(|| format!("`{token}` is not an object"))
     }
 
     fn atom(&mut self) -> Result<Diagram, String> {
@@ -936,7 +1214,11 @@ impl TermParser<'_> {
                 self.expect(",")?;
                 let y = self.object()?;
                 self.expect("]")?;
-                Ok(self.signature.node(Node::Braid { x, y, inverse: token == "unbraid" }))
+                Ok(self.signature.node(Node::Braid {
+                    x,
+                    y,
+                    inverse: token == "unbraid",
+                }))
             }
             name => {
                 if let Some(o) = self.signature.object(name) {
@@ -999,13 +1281,21 @@ pub fn parse_cyclotomic(n: u32, text: &str) -> Result<Cyclotomic, String> {
             Some((p, q)) => (p, q),
             None => (number, "1"),
         };
-        let p: i64 = if p.is_empty() { 1 } else { p.parse().map_err(|_| format!("`{term}` is not a number"))? };
+        let p: i64 = if p.is_empty() {
+            1
+        } else {
+            p.parse().map_err(|_| format!("`{term}` is not a number"))?
+        };
         let q: i64 = q.parse().map_err(|_| format!("`{term}` is not a number"))?;
-        let rational = weyl_num::Rational::new_i64(sign * p, q).map_err(|_| format!("`{term}` divides by zero"))?;
+        let rational = weyl_num::Rational::new_i64(sign * p, q)
+            .map_err(|_| format!("`{term}` divides by zero"))?;
         let power: i64 = match root {
             None => 0,
             Some("") => 1,
-            Some(rest) => rest.strip_prefix('^').and_then(|k| k.parse().ok()).ok_or_else(|| format!("`{term}` is not a number"))?,
+            Some(rest) => rest
+                .strip_prefix('^')
+                .and_then(|k| k.parse().ok())
+                .ok_or_else(|| format!("`{term}` is not a number"))?,
         };
         total = &total + &Cyclotomic::root(n, power).scale(&rational);
     }
@@ -1015,21 +1305,34 @@ pub fn parse_cyclotomic(n: u32, text: &str) -> Result<Cyclotomic, String> {
 fn category(text: &str) -> Result<FusionData, String> {
     let words: Vec<&str> = text.split_whitespace().collect();
     let order = |w: Option<&&str>| -> Result<u32, String> {
-        w.and_then(|w| w.parse().ok()).filter(|n| (1..=64).contains(n)).ok_or_else(|| "expected an order between 1 and 64".to_string())
+        w.and_then(|w| w.parse().ok())
+            .filter(|n| (1..=64).contains(n))
+            .ok_or_else(|| "expected an order between 1 and 64".to_string())
     };
     match words.first().copied() {
         Some("fibonacci") => Ok(FusionData::fibonacci()),
         Some("ising") => Ok(FusionData::ising()),
         Some("semion") => Ok(FusionData::semion()),
         Some("cyclic") => Ok(FusionData::cyclic(order(words.get(1))?)),
-        Some("double") if words.get(1).is_some_and(|w| w.parse::<u32>().is_ok()) => Ok(FusionData::abelian_double(order(words.get(1))?)),
+        Some("double") if words.get(1).is_some_and(|w| w.parse::<u32>().is_ok()) => {
+            Ok(FusionData::abelian_double(order(words.get(1))?))
+        }
         Some(kind @ ("double" | "rep")) => {
             let name = words[1..].join(" ");
-            let group = FinGroup::named(&name).ok_or_else(|| format!("`{name}` is not a known group; examples: S3, D4, Q8, A4, Z2 x Z2"))?;
+            let group = FinGroup::named(&name).ok_or_else(|| {
+                format!("`{name}` is not a known group; examples: S3, D4, Q8, A4, Z2 x Z2")
+            })?;
             let double = QuantumDouble::new(group)?;
-            if kind == "double" { double.fusion_data() } else { double.charge_fusion_data() }
+            if kind == "double" {
+                double.fusion_data()
+            } else {
+                double.charge_fusion_data()
+            }
         }
-        other => Err(format!("unknown category `{}`; known: fibonacci, ising, semion, cyclic N, double N, double GROUP, rep GROUP", other.unwrap_or(""))),
+        other => Err(format!(
+            "unknown category `{}`; known: fibonacci, ising, semion, cyclic N, double N, double GROUP, rep GROUP",
+            other.unwrap_or("")
+        )),
     }
 }
 
@@ -1070,15 +1373,24 @@ pub fn parse_theory(text: &str) -> Result<Theory, String> {
             theory.rules.extend(builtin);
         }
     };
-    let close = |theory: &mut Theory, pending: &mut Option<(String, FusionData, Vec<String>)>| -> Result<(), String> {
+    let close = |theory: &mut Theory,
+                 pending: &mut Option<(String, FusionData, Vec<String>)>|
+     -> Result<(), String> {
         if let Some((name, data, lines)) = pending.take() {
-            let instance = parse_instance(&theory.signature, &name, data, &lines).map_err(|e| format!("instance {name}: {e}"))?;
+            let instance = parse_instance(&theory.signature, &name, data, &lines)
+                .map_err(|e| format!("instance {name}: {e}"))?;
             theory.instances.push(instance);
         }
         Ok(())
     };
     for (number, raw) in text.lines().enumerate() {
-        let line = raw.split('#').next().unwrap_or("").split("--").next().unwrap_or("");
+        let line = raw
+            .split('#')
+            .next()
+            .unwrap_or("")
+            .split("--")
+            .next()
+            .unwrap_or("");
         if line.trim().is_empty() {
             continue;
         }
@@ -1100,7 +1412,10 @@ pub fn parse_theory(text: &str) -> Result<Theory, String> {
         match keyword {
             "theory" => {
                 let mut words = rest.split_whitespace();
-                theory.name = words.next().ok_or_else(|| at("expected a name".to_string()))?.to_string();
+                theory.name = words
+                    .next()
+                    .ok_or_else(|| at("expected a name".to_string()))?
+                    .to_string();
                 theory.signature.braided = words.next() == Some("braided");
             }
             "object" => {
@@ -1113,14 +1428,24 @@ pub fn parse_theory(text: &str) -> Result<Theory, String> {
             }
             "generator" => {
                 if axioms_done {
-                    return Err(at("generators must come before the first theorem".to_string()));
+                    return Err(at(
+                        "generators must come before the first theorem".to_string()
+                    ));
                 }
                 let (name, body) = named(rest).map_err(at)?;
-                let (dom, cod) = body.split_once("->").or_else(|| body.split_once('→')).ok_or_else(|| at("expected `dom -> cod`".to_string()))?;
+                let (dom, cod) = body
+                    .split_once("->")
+                    .or_else(|| body.split_once('→'))
+                    .ok_or_else(|| at("expected `dom -> cod`".to_string()))?;
                 let wires = |text: &str| -> Result<Vec<Obj>, String> {
                     text.split_whitespace()
                         .filter(|w| *w != "*" && *w != "⊗" && *w != "1")
-                        .map(|w| theory.signature.object(w).ok_or_else(|| format!("`{w}` is not an object")))
+                        .map(|w| {
+                            theory
+                                .signature
+                                .object(w)
+                                .ok_or_else(|| format!("`{w}` is not an object"))
+                        })
                         .collect()
                 };
                 let generator = Generator {
@@ -1128,7 +1453,9 @@ pub fn parse_theory(text: &str) -> Result<Theory, String> {
                     dom: wires(dom).map_err(at)?,
                     cod: wires(cod).map_err(at)?,
                 };
-                if theory.signature.generator(&name).is_some() || theory.signature.object(&name).is_some() {
+                if theory.signature.generator(&name).is_some()
+                    || theory.signature.object(&name).is_some()
+                {
                     return Err(at(format!("`{name}` is declared twice")));
                 }
                 theory.signature.generators.push(generator);
@@ -1138,7 +1465,9 @@ pub fn parse_theory(text: &str) -> Result<Theory, String> {
                     return Err(at("rules must come before the first theorem".to_string()));
                 }
                 let (name, body) = named(rest).map_err(at)?;
-                let (lhs, rhs) = body.split_once('=').ok_or_else(|| at("expected `lhs = rhs`".to_string()))?;
+                let (lhs, rhs) = body
+                    .split_once('=')
+                    .ok_or_else(|| at("expected `lhs = rhs`".to_string()))?;
                 let lhs = parse_diagram(&theory.signature, lhs).map_err(at)?;
                 let rhs = parse_diagram(&theory.signature, rhs).map_err(at)?;
                 let rule = Rule::axiom(&theory.signature, &name, lhs, rhs).map_err(at)?;
@@ -1148,26 +1477,50 @@ pub fn parse_theory(text: &str) -> Result<Theory, String> {
                 finish_rules(&mut theory, &mut axioms_done);
                 let (name, body) = named(rest).map_err(at)?;
                 let (statement, using) = match body.rsplit_once(" by ") {
-                    Some((statement, using)) => (statement, using.split(',').map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).collect()),
+                    Some((statement, using)) => (
+                        statement,
+                        using
+                            .split(',')
+                            .map(|r| r.trim().to_string())
+                            .filter(|r| !r.is_empty())
+                            .collect(),
+                    ),
                     None => (body.as_str(), Vec::new()),
                 };
-                let (lhs, rhs) = statement.split_once('=').ok_or_else(|| at("expected `lhs = rhs`".to_string()))?;
+                let (lhs, rhs) = statement
+                    .split_once('=')
+                    .ok_or_else(|| at("expected `lhs = rhs`".to_string()))?;
                 let lhs = parse_diagram(&theory.signature, lhs).map_err(at)?;
                 let rhs = parse_diagram(&theory.signature, rhs).map_err(at)?;
-                if lhs.dom != rhs.dom || theory.signature.codomain(&lhs) != theory.signature.codomain(&rhs) {
-                    return Err(at(format!("the two sides of `{name}` have different boundaries")));
+                if lhs.dom != rhs.dom
+                    || theory.signature.codomain(&lhs) != theory.signature.codomain(&rhs)
+                {
+                    return Err(at(format!(
+                        "the two sides of `{name}` have different boundaries"
+                    )));
                 }
                 for rule in &using {
                     if !theory.rules.iter().any(|r| r.name == *rule) {
                         return Err(at(format!("`{rule}` is not a rule")));
                     }
                 }
-                theory.theorems.push(Theorem { name, lhs, rhs, using });
+                theory.theorems.push(Theorem {
+                    name,
+                    lhs,
+                    rhs,
+                    using,
+                });
             }
             "instance" => {
                 finish_rules(&mut theory, &mut axioms_done);
-                let (name, of) = rest.split_once(" in ").ok_or_else(|| at("expected `instance NAME in CATEGORY`".to_string()))?;
-                pending = Some((name.trim().to_string(), category(of).map_err(at)?, Vec::new()));
+                let (name, of) = rest
+                    .split_once(" in ")
+                    .ok_or_else(|| at("expected `instance NAME in CATEGORY`".to_string()))?;
+                pending = Some((
+                    name.trim().to_string(),
+                    category(of).map_err(at)?,
+                    Vec::new(),
+                ));
             }
             other => return Err(at(format!("unknown declaration `{other}`"))),
         }
@@ -1177,73 +1530,147 @@ pub fn parse_theory(text: &str) -> Result<Theory, String> {
     Ok(theory)
 }
 
-fn parse_instance(signature: &Signature, name: &str, data: FusionData, lines: &[String]) -> Result<Instance, String> {
-    let simple = |word: &str| -> Result<Simple, String> { data.names.iter().position(|n| n == word).ok_or_else(|| format!("`{word}` is not a simple object; they are {}", data.names.join(", "))) };
+fn parse_instance(
+    signature: &Signature,
+    name: &str,
+    data: FusionData,
+    lines: &[String],
+) -> Result<Instance, String> {
+    let simple = |word: &str| -> Result<Simple, String> {
+        data.names.iter().position(|n| n == word).ok_or_else(|| {
+            format!(
+                "`{word}` is not a simple object; they are {}",
+                data.names.join(", ")
+            )
+        })
+    };
     let mut objects: Vec<Option<Vec<Simple>>> = vec![None; signature.objects.len()];
     // For every generator: its blocks by summands and total charge.
     type Blocks = BTreeMap<(Vec<usize>, Vec<usize>), BTreeMap<Simple, Vec<Vec<Cyclotomic>>>>;
     let mut boxes: Vec<Blocks> = vec![BTreeMap::new(); signature.generators.len()];
     for line in lines {
-        let (head, value) = line.rsplit_once('=').ok_or_else(|| format!("`{line}`: expected `… = …`"))?;
+        let (head, value) = line
+            .rsplit_once('=')
+            .ok_or_else(|| format!("`{line}`: expected `… = …`"))?;
         if let Some((generator, component)) = head.split_once(':') {
-            let g = signature.generator(generator.trim()).ok_or_else(|| format!("`{}` is not a generator", generator.trim()))?;
+            let g = signature
+                .generator(generator.trim())
+                .ok_or_else(|| format!("`{}` is not a generator", generator.trim()))?;
             let mut parts = component.split('|');
             let arrow = parts.next().unwrap_or("");
-            let (from, to) = arrow.split_once("->").or_else(|| arrow.split_once('→')).ok_or_else(|| format!("`{line}`: expected `dom -> cod`"))?;
+            let (from, to) = arrow
+                .split_once("->")
+                .or_else(|| arrow.split_once('→'))
+                .ok_or_else(|| format!("`{line}`: expected `dom -> cod`"))?;
             // Summands are named by their simple object; they must be distinct per object.
-            let summands = |text: &str, wires: &[Obj]| -> Result<(Vec<usize>, Vec<Simple>), String> {
-                let words: Vec<&str> = text.split_whitespace().collect();
-                if words.len() != wires.len() {
-                    return Err(format!("`{line}`: expected {} simple objects, found {}", wires.len(), words.len()));
-                }
-                let mut index = Vec::new();
-                let mut simples = Vec::new();
-                for (word, o) in words.iter().zip(wires) {
-                    let s = simple(word)?;
-                    let known = objects[*o as usize].as_ref().ok_or_else(|| format!("object `{}` must be given before the generators", signature.objects[*o as usize]))?;
-                    index.push(known.iter().position(|x| *x == s).ok_or_else(|| format!("`{word}` is not a summand of `{}`", signature.objects[*o as usize]))?);
-                    simples.push(s);
-                }
-                Ok((index, simples))
-            };
+            let summands =
+                |text: &str, wires: &[Obj]| -> Result<(Vec<usize>, Vec<Simple>), String> {
+                    let words: Vec<&str> = text.split_whitespace().collect();
+                    if words.len() != wires.len() {
+                        return Err(format!(
+                            "`{line}`: expected {} simple objects, found {}",
+                            wires.len(),
+                            words.len()
+                        ));
+                    }
+                    let mut index = Vec::new();
+                    let mut simples = Vec::new();
+                    for (word, o) in words.iter().zip(wires) {
+                        let s = simple(word)?;
+                        let known = objects[*o as usize].as_ref().ok_or_else(|| {
+                            format!(
+                                "object `{}` must be given before the generators",
+                                signature.objects[*o as usize]
+                            )
+                        })?;
+                        index.push(known.iter().position(|x| *x == s).ok_or_else(|| {
+                            format!(
+                                "`{word}` is not a summand of `{}`",
+                                signature.objects[*o as usize]
+                            )
+                        })?);
+                        simples.push(s);
+                    }
+                    Ok((index, simples))
+                };
             let (from_index, from_simples) = summands(from, &signature.generators[g].dom)?;
             let (to_index, to_simples) = summands(to, &signature.generators[g].cod)?;
             let charge = match parts.next() {
                 Some(word) => simple(word.trim())?,
                 None => {
-                    let possible: Vec<Simple> = (0..data.simples()).filter(|c| !data.states(&from_simples, *c).is_empty() && !data.states(&to_simples, *c).is_empty()).collect();
+                    let possible: Vec<Simple> = (0..data.simples())
+                        .filter(|c| {
+                            !data.states(&from_simples, *c).is_empty()
+                                && !data.states(&to_simples, *c).is_empty()
+                        })
+                        .collect();
                     match possible[..] {
                         [only] => only,
-                        [] => return Err(format!("`{line}`: there is no morphism between these objects")),
-                        _ => return Err(format!("`{line}`: several total charges are possible; name one after `|`")),
+                        [] => {
+                            return Err(format!(
+                                "`{line}`: there is no morphism between these objects"
+                            ));
+                        }
+                        _ => {
+                            return Err(format!(
+                                "`{line}`: several total charges are possible; name one after `|`"
+                            ));
+                        }
                     }
                 }
             };
-            let (rows, cols) = (data.states(&to_simples, charge).len(), data.states(&from_simples, charge).len());
+            let (rows, cols) = (
+                data.states(&to_simples, charge).len(),
+                data.states(&from_simples, charge).len(),
+            );
             if rows == 0 || cols == 0 {
-                return Err(format!("`{line}`: there is no morphism of this total charge"));
+                return Err(format!(
+                    "`{line}`: there is no morphism of this total charge"
+                ));
             }
             let (row, col) = match parts.next() {
                 Some(position) => {
-                    let numbers: Vec<usize> = position.split_whitespace().map(|w| w.parse().map_err(|_| format!("`{line}`: expected `row column`"))).collect::<Result<_, _>>()?;
+                    let numbers: Vec<usize> = position
+                        .split_whitespace()
+                        .map(|w| {
+                            w.parse()
+                                .map_err(|_| format!("`{line}`: expected `row column`"))
+                        })
+                        .collect::<Result<_, _>>()?;
                     match numbers[..] {
                         [row, col] if row < rows && col < cols => (row, col),
                         _ => return Err(format!("`{line}`: the block is {rows} × {cols}")),
                     }
                 }
                 None if rows == 1 && cols == 1 => (0, 0),
-                None => return Err(format!("`{line}`: the block is {rows} × {cols}; give `| charge | row column`")),
+                None => {
+                    return Err(format!(
+                        "`{line}`: the block is {rows} × {cols}; give `| charge | row column`"
+                    ));
+                }
             };
-            let block = boxes[g].entry((from_index, to_index)).or_default().entry(charge).or_insert_with(|| vec![vec![Cyclotomic::zero(data.n); cols]; rows]);
+            let block = boxes[g]
+                .entry((from_index, to_index))
+                .or_default()
+                .entry(charge)
+                .or_insert_with(|| vec![vec![Cyclotomic::zero(data.n); cols]; rows]);
             block[row][col] = parse_cyclotomic(data.n, value)?;
         } else {
-            let o = signature.object(head.trim()).ok_or_else(|| format!("`{}` is not an object", head.trim()))?;
-            let summands: Vec<Simple> = value.split('+').map(|w| simple(w.trim())).collect::<Result<_, _>>()?;
+            let o = signature
+                .object(head.trim())
+                .ok_or_else(|| format!("`{}` is not an object", head.trim()))?;
+            let summands: Vec<Simple> = value
+                .split('+')
+                .map(|w| simple(w.trim()))
+                .collect::<Result<_, _>>()?;
             let mut sorted = summands.clone();
             sorted.sort_unstable();
             sorted.dedup();
             if sorted.len() != summands.len() {
-                return Err(format!("`{}` has a repeated summand; multiplicities are not supported in this format", head.trim()));
+                return Err(format!(
+                    "`{}` has a repeated summand; multiplicities are not supported in this format",
+                    head.trim()
+                ));
             }
             objects[o as usize] = Some(summands);
         }
@@ -1251,15 +1678,29 @@ fn parse_instance(signature: &Signature, name: &str, data: FusionData, lines: &[
     let objects: Vec<Vec<Simple>> = objects
         .into_iter()
         .enumerate()
-        .map(|(o, value)| value.ok_or_else(|| format!("object `{}` is not interpreted", signature.objects[o])))
+        .map(|(o, value)| {
+            value.ok_or_else(|| format!("object `{}` is not interpreted", signature.objects[o]))
+        })
         .collect::<Result<_, _>>()?;
     let mut values = Vec::with_capacity(boxes.len());
     for (g, components) in boxes.into_iter().enumerate() {
         let generator = &signature.generators[g];
         let mut value = Value::new();
         for ((from, to), blocks) in components {
-            let simples = |wires: &[Obj], index: &[usize]| -> Vec<Simple> { wires.iter().zip(index).map(|(o, i)| objects[*o as usize][*i]).collect() };
-            let morphism = data.morphism(&simples(&generator.dom, &from), &simples(&generator.cod, &to), blocks).map_err(|e| format!("{}: {e}", generator.name))?;
+            let simples = |wires: &[Obj], index: &[usize]| -> Vec<Simple> {
+                wires
+                    .iter()
+                    .zip(index)
+                    .map(|(o, i)| objects[*o as usize][*i])
+                    .collect()
+            };
+            let morphism = data
+                .morphism(
+                    &simples(&generator.dom, &from),
+                    &simples(&generator.cod, &to),
+                    blocks,
+                )
+                .map_err(|e| format!("{}: {e}", generator.name))?;
             if !morphism.blocks.is_empty() {
                 value.insert((from, to), morphism);
             }
@@ -1306,7 +1747,12 @@ theorem wrong : A * eta = eta * A
         let (swapped, focus) = apply(sig, &theory.rules, &d, Step::Exchange { at: 0 }).unwrap();
         assert_eq!(sig.show(&swapped), "A ⊗ A ⊗ mu ; mu ⊗ A ; mu");
         assert_eq!((focus.left.len(), focus.right.len()), (0, 0));
-        let relabel = |g: Hypergraph| g.nodes.iter().map(|(n, i, o)| (*n, i.len(), o.len())).collect::<Vec<_>>();
+        let relabel = |g: Hypergraph| {
+            g.nodes
+                .iter()
+                .map(|(n, i, o)| (*n, i.len(), o.len()))
+                .collect::<Vec<_>>()
+        };
         assert_eq!(relabel(sig.hypergraph(&swapped)), relabel(graph));
         // Nodes that share a wire do not exchange; ill-formed input is rejected.
         assert!(apply(sig, &theory.rules, &d, Step::Exchange { at: 1 }).is_err());
@@ -1319,29 +1765,69 @@ theorem wrong : A * eta = eta * A
         let theory = parse_theory(MONOID).unwrap();
         let sig = &theory.signature;
         let four = &theory.theorems[0];
-        let proof = search(sig, &theory.rules, None, &four.lhs, &four.rhs, SearchLimits::default()).unwrap();
+        let proof = search(
+            sig,
+            &theory.rules,
+            None,
+            &four.lhs,
+            &four.rhs,
+            SearchLimits::default(),
+        )
+        .unwrap();
         proof.proves(sig, &theory.rules, &four.rhs).unwrap();
-        assert!(proof.steps.iter().filter(|s| matches!(s, Step::Rule { .. })).count() >= 2);
+        assert!(
+            proof
+                .steps
+                .iter()
+                .filter(|s| matches!(s, Step::Rule { .. }))
+                .count()
+                >= 2
+        );
         // A tampered proof does not replay.
         let mut bad = proof.clone();
         bad.steps.pop();
         assert!(bad.proves(sig, &theory.rules, &four.rhs).is_err());
         let mut bad = proof.clone();
-        bad.steps.insert(0, Step::Rule { rule: 1, reversed: false, at: 0, left: 0 });
+        bad.steps.insert(
+            0,
+            Step::Rule {
+                rule: 1,
+                reversed: false,
+                at: 0,
+                left: 0,
+            },
+        );
         assert!(bad.replay(sig, &theory.rules).is_err());
         // η ⊗ η ; μ = η by either unit law.
         let two = &theory.theorems[1];
-        let proof = search(sig, &theory.rules, None, &two.lhs, &two.rhs, SearchLimits::default()).unwrap();
+        let proof = search(
+            sig,
+            &theory.rules,
+            None,
+            &two.lhs,
+            &two.rhs,
+            SearchLimits::default(),
+        )
+        .unwrap();
         proof.proves(sig, &theory.rules, &two.rhs).unwrap();
         // A statement with different sides is not proved: the search ends without one.
         let wrong = &theory.theorems[2];
-        let limits = SearchLimits { max_states: 3000, ..SearchLimits::default() };
+        let limits = SearchLimits {
+            max_states: 3000,
+            ..SearchLimits::default()
+        };
         assert!(search(sig, &theory.rules, None, &wrong.lhs, &wrong.rhs, limits).is_err());
         // With insertions allowed, A = (η ⊗ A) ; μ is found from the left.
         let lhs = parse_diagram(sig, "mu").unwrap();
         let rhs = parse_diagram(sig, "(eta * A * A) ; (mu * A) ; mu").unwrap();
-        let limits = SearchLimits { insertions: true, ..SearchLimits::default() };
-        search(sig, &theory.rules, None, &lhs, &rhs, limits).unwrap().proves(sig, &theory.rules, &rhs).unwrap();
+        let limits = SearchLimits {
+            insertions: true,
+            ..SearchLimits::default()
+        };
+        search(sig, &theory.rules, None, &lhs, &rhs, limits)
+            .unwrap()
+            .proves(sig, &theory.rules, &rhs)
+            .unwrap();
     }
 
     #[test]
@@ -1351,16 +1837,25 @@ theorem wrong : A * eta = eta * A
         let text = "theory Braids braided\nobject X Y\ngenerator f : X -> Y Y\n";
         let theory = parse_theory(text).unwrap();
         assert!(theory.rules.len() > 20);
-        for (data, x, y) in [(FusionData::fibonacci(), 1, 1), (FusionData::ising(), 2, 1), (FusionData::semion(), 0, 1)] {
+        for (data, x, y) in [
+            (FusionData::fibonacci(), 1, 1),
+            (FusionData::ising(), 2, 1),
+            (FusionData::semion(), 0, 1),
+        ] {
             // f : x → y ⊗ y is the splitting vertex where it exists.
-            let Ok(split) = data.split(x, y, y) else { panic!("no vertex") };
+            let Ok(split) = data.split(x, y, y) else {
+                panic!("no vertex")
+            };
             let instance = Instance {
                 name: "test".to_string(),
                 objects: vec![vec![x], vec![y]],
                 boxes: vec![Value::from([((vec![0], vec![0, 0]), split)])],
                 data,
             };
-            assert_eq!(instance.violated(&theory.signature, &theory.rules).unwrap(), Vec::<String>::new());
+            assert_eq!(
+                instance.violated(&theory.signature, &theory.rules).unwrap(),
+                Vec::<String>::new()
+            );
         }
     }
 
@@ -1369,7 +1864,9 @@ theorem wrong : A * eta = eta * A
         // In Rep(A₄) the vertex 3 → 3 ⊗ 3 is a vector of a two-dimensional space; in
         // D(S₃) a flux of dimension 2 splits into two of its own kind.
         let double = QuantumDouble::new(FinGroup::symmetric(3)).unwrap();
-        let flux = (0..8).find(|a| double.anyons[*a].dim == 2 && double.anyons[*a].class != 0).unwrap();
+        let flux = (0..8)
+            .find(|a| double.anyons[*a].dim == 2 && double.anyons[*a].class != 0)
+            .unwrap();
         let flux = double.simple_name(flux);
         let text = format!(
             "theory Braids braided
@@ -1387,27 +1884,59 @@ instance s3 in double S3
         let theory = parse_theory(&text).unwrap();
         assert!(theory.instances[0].data.has_multiplicities());
         for instance in &theory.instances {
-            assert_eq!(instance.violated(&theory.signature, &theory.rules).unwrap(), Vec::<String>::new(), "{}", instance.name);
+            assert_eq!(
+                instance.violated(&theory.signature, &theory.rules).unwrap(),
+                Vec::<String>::new(),
+                "{}",
+                instance.name
+            );
         }
         // The two vertices of Rep(A₄) are told apart by the braiding: it is not a scalar
         // on them, since 3 occurs in the symmetric and in the exterior square.
         let sig = &theory.signature;
         let a4 = &theory.instances[0];
-        let twisted = a4.evaluate(sig, &parse_diagram(sig, "f ; braid[X,X]").unwrap()).unwrap();
+        let twisted = a4
+            .evaluate(sig, &parse_diagram(sig, "f ; braid[X,X]").unwrap())
+            .unwrap();
         let plain = a4.evaluate(sig, &parse_diagram(sig, "f").unwrap()).unwrap();
-        let again = a4.evaluate(sig, &parse_diagram(sig, "f ; braid[X,X] ; braid[X,X]").unwrap()).unwrap();
+        let again = a4
+            .evaluate(
+                sig,
+                &parse_diagram(sig, "f ; braid[X,X] ; braid[X,X]").unwrap(),
+            )
+            .unwrap();
         assert_ne!(twisted, plain);
         assert_eq!(again, plain);
-        assert!(parse_theory("theory T\nobject A\ninstance i in double M11\n").unwrap_err().contains("not a known group"));
+        assert!(
+            parse_theory("theory T\nobject A\ninstance i in double M11\n")
+                .unwrap_err()
+                .contains("not a known group")
+        );
     }
 
     #[test]
     fn yang_baxter_is_derived_from_naturality() {
         let theory = parse_theory("theory B braided\nobject X\n").unwrap();
         let sig = &theory.signature;
-        let lhs = parse_diagram(sig, "(braid[X,X] * X) ; (X * braid[X,X]) ; (braid[X,X] * X)").unwrap();
-        let rhs = parse_diagram(sig, "(X * braid[X,X]) ; (braid[X,X] * X) ; (X * braid[X,X])").unwrap();
-        let proof = search(sig, &theory.rules, None, &lhs, &rhs, SearchLimits::default()).unwrap();
+        let lhs = parse_diagram(
+            sig,
+            "(braid[X,X] * X) ; (X * braid[X,X]) ; (braid[X,X] * X)",
+        )
+        .unwrap();
+        let rhs = parse_diagram(
+            sig,
+            "(X * braid[X,X]) ; (braid[X,X] * X) ; (X * braid[X,X])",
+        )
+        .unwrap();
+        let proof = search(
+            sig,
+            &theory.rules,
+            None,
+            &lhs,
+            &rhs,
+            SearchLimits::default(),
+        )
+        .unwrap();
         proof.proves(sig, &theory.rules, &rhs).unwrap();
         assert_eq!(proof.steps.len(), 1);
         // And it holds exactly in Fibonacci, where the two orders of two crossings differ.
@@ -1417,10 +1946,16 @@ instance s3 in double S3
             objects: vec![vec![1]],
             boxes: Vec::new(),
         };
-        assert_eq!(instance.evaluate(sig, &lhs).unwrap(), instance.evaluate(sig, &rhs).unwrap());
+        assert_eq!(
+            instance.evaluate(sig, &lhs).unwrap(),
+            instance.evaluate(sig, &rhs).unwrap()
+        );
         let a = parse_diagram(sig, "(braid[X,X] * X) ; (X * braid[X,X])").unwrap();
         let b = parse_diagram(sig, "(X * braid[X,X]) ; (braid[X,X] * X)").unwrap();
-        assert_ne!(instance.evaluate(sig, &a).unwrap(), instance.evaluate(sig, &b).unwrap());
+        assert_ne!(
+            instance.evaluate(sig, &a).unwrap(),
+            instance.evaluate(sig, &b).unwrap()
+        );
     }
 
     #[test]
@@ -1454,34 +1989,84 @@ instance toric in double 2
         for boson in ["e", "m"] {
             let theory = parse_theory(&text(boson, commutative)).unwrap();
             let instance = &theory.instances[0];
-            assert_eq!(instance.objects, [vec![0, instance.data.names.iter().position(|n| n == boson).unwrap()]]);
-            assert_eq!(instance.violated(&theory.signature, &theory.rules).unwrap(), Vec::<String>::new(), "{boson}");
+            assert_eq!(
+                instance.objects,
+                [vec![
+                    0,
+                    instance.data.names.iter().position(|n| n == boson).unwrap()
+                ]]
+            );
+            assert_eq!(
+                instance.violated(&theory.signature, &theory.rules).unwrap(),
+                Vec::<String>::new(),
+                "{boson}"
+            );
         }
         let theory = parse_theory(&text("em", commutative)).unwrap();
-        assert_eq!(theory.instances[0].violated(&theory.signature, &theory.rules).unwrap(), ["comm"]);
+        assert_eq!(
+            theory.instances[0]
+                .violated(&theory.signature, &theory.rules)
+                .unwrap(),
+            ["comm"]
+        );
         // The value of μ ∘ β on the fermion channel is −1 times that of μ.
         let sig = &theory.signature;
-        let twisted = theory.instances[0].evaluate(sig, &parse_diagram(sig, "braid[A,A] ; mu").unwrap()).unwrap();
-        let plain = theory.instances[0].evaluate(sig, &parse_diagram(sig, "mu").unwrap()).unwrap();
+        let twisted = theory.instances[0]
+            .evaluate(sig, &parse_diagram(sig, "braid[A,A] ; mu").unwrap())
+            .unwrap();
+        let plain = theory.instances[0]
+            .evaluate(sig, &parse_diagram(sig, "mu").unwrap())
+            .unwrap();
         let key = (vec![1, 1], vec![0]);
-        assert_eq!(twisted[&key].blocks[&0][0][0], -&plain[&key].blocks[&0][0][0]);
+        assert_eq!(
+            twisted[&key].blocks[&0][0][0],
+            -&plain[&key].blocks[&0][0][0]
+        );
     }
 
     #[test]
     fn numbers_and_errors_in_the_text_format() {
         let half = weyl_num::Rational::new_i64(1, 2).unwrap();
-        assert_eq!(parse_cyclotomic(8, "1/2*z + 1/2*z^-1").unwrap(), (&Cyclotomic::root(8, 1) + &Cyclotomic::root(8, -1)).scale(&half));
+        assert_eq!(
+            parse_cyclotomic(8, "1/2*z + 1/2*z^-1").unwrap(),
+            (&Cyclotomic::root(8, 1) + &Cyclotomic::root(8, -1)).scale(&half)
+        );
         assert_eq!(parse_cyclotomic(4, "-z").unwrap(), -&Cyclotomic::root(4, 1));
-        assert_eq!(parse_cyclotomic(4, "3 - 2z^3").unwrap(), &Cyclotomic::from_i64(4, 3) - &Cyclotomic::root(4, 3).scale(&weyl_num::Rational::from_i64(2)));
+        assert_eq!(
+            parse_cyclotomic(4, "3 - 2z^3").unwrap(),
+            &Cyclotomic::from_i64(4, 3)
+                - &Cyclotomic::root(4, 3).scale(&weyl_num::Rational::from_i64(2))
+        );
         assert!(parse_cyclotomic(4, "one").is_err());
         for (bad, message) in [
-            ("theory T\nobject A\ngenerator f : A -> B\n", "`B` is not an object"),
-            ("theory T\nobject A\ngenerator f : A -> A A\nrule r : f = A\n", "different boundaries"),
-            ("theory T\nobject A\ntheorem t : A = A by nothing\n", "is not a rule"),
-            ("theory T\nobject A\ninstance i in fibonacci\n  A = 1 + 1\n", "repeated summand"),
-            ("theory T\nobject A\ninstance i in fibonacci\n  A = σ\n", "is not a simple object"),
-            ("theory T\nobject A\ngenerator f : A A -> A A\ninstance i in fibonacci\n  A = τ\n  f : τ τ -> τ τ = 1\n", "several total charges"),
-            ("theory T\nobject A\ninstance i in nowhere\n", "unknown category"),
+            (
+                "theory T\nobject A\ngenerator f : A -> B\n",
+                "`B` is not an object",
+            ),
+            (
+                "theory T\nobject A\ngenerator f : A -> A A\nrule r : f = A\n",
+                "different boundaries",
+            ),
+            (
+                "theory T\nobject A\ntheorem t : A = A by nothing\n",
+                "is not a rule",
+            ),
+            (
+                "theory T\nobject A\ninstance i in fibonacci\n  A = 1 + 1\n",
+                "repeated summand",
+            ),
+            (
+                "theory T\nobject A\ninstance i in fibonacci\n  A = σ\n",
+                "is not a simple object",
+            ),
+            (
+                "theory T\nobject A\ngenerator f : A A -> A A\ninstance i in fibonacci\n  A = τ\n  f : τ τ -> τ τ = 1\n",
+                "several total charges",
+            ),
+            (
+                "theory T\nobject A\ninstance i in nowhere\n",
+                "unknown category",
+            ),
         ] {
             let error = parse_theory(bad).unwrap_err();
             assert!(error.contains(message), "{error}");

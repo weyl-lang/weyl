@@ -53,7 +53,8 @@ impl BoseWord {
 fn binomial(n: u16, k: u16) -> Rational {
     let mut out = Rational::one();
     for j in 0..k {
-        out = &(&out * &Rational::from_i64(i64::from(n - j))) / &Rational::from_i64(i64::from(j + 1));
+        out =
+            &(&out * &Rational::from_i64(i64::from(n - j))) / &Rational::from_i64(i64::from(j + 1));
     }
     out
 }
@@ -273,7 +274,11 @@ mod tests {
                 apply_state(&x, &apply_state(&y, &start)),
                 "product, case {case}"
             );
-            assert_eq!(x.mul(&y).adjoint(), y.adjoint().mul(&x.adjoint()), "case {case}");
+            assert_eq!(
+                x.mul(&y).adjoint(),
+                y.adjoint().mul(&x.adjoint()),
+                "case {case}"
+            );
         }
     }
 }

@@ -108,7 +108,11 @@ fn stage_a_hopping_matches_free_fermions_order_by_order() {
     }
     // ω(0) = 2(1 − x) exactly: every higher order cancels between the hops.
     for (k, c) in hs.omega_zero().iter().enumerate() {
-        assert_eq!(*c, FreeFermionOracle::exact_gap_coeff(k as u32), "gap order {k}");
+        assert_eq!(
+            *c,
+            FreeFermionOracle::exact_gap_coeff(k as u32),
+            "gap order {k}"
+        );
     }
 }
 
@@ -162,8 +166,15 @@ fn stage_b_reduces_to_stage_a_and_has_kappa_corrections() {
         }
         for (&d, terms) in &hs.terms {
             for k in 0..=ord {
-                let got = terms.get(&vec![k, 0, 0]).cloned().unwrap_or_else(Rational::zero);
-                assert_eq!(got, FreeFermionOracle::exact_hopping_coeff(d, k), "t_{d} at x^{k}");
+                let got = terms
+                    .get(&vec![k, 0, 0])
+                    .cloned()
+                    .unwrap_or_else(Rational::zero);
+                assert_eq!(
+                    got,
+                    FreeFermionOracle::exact_hopping_coeff(d, k),
+                    "t_{d} at x^{k}"
+                );
             }
         }
         // Each κ acts an even number of times in the vacuum and one-particle blocks: a
@@ -174,11 +185,20 @@ fn stage_b_reduces_to_stage_a_and_has_kappa_corrections() {
             }
         }
         // Second order in each κ: one virtual e (cost 2J) or a pair (cost 4J) per cell.
-        assert_eq!(vs.terms[&vec![0, 2, 0]], Rational::new_i64(-1, 2 * j).unwrap());
-        assert_eq!(vs.terms[&vec![0, 0, 2]], Rational::new_i64(-1, 4 * j).unwrap());
+        assert_eq!(
+            vs.terms[&vec![0, 2, 0]],
+            Rational::new_i64(-1, 2 * j).unwrap()
+        );
+        assert_eq!(
+            vs.terms[&vec![0, 0, 2]],
+            Rational::new_i64(-1, 4 * j).unwrap()
+        );
         // The boundary coupling changes from order x κ₁² on.
         let hop1 = &hs.terms[&1];
-        assert!(hop1.get(&vec![1, 2, 0]).is_some_and(|c| !c.is_zero()), "{hop1:?}");
+        assert!(
+            hop1.get(&vec![1, 2, 0]).is_some_and(|c| !c.is_zero()),
+            "{hop1:?}"
+        );
         assert!(hop1.get(&vec![1, 1, 0]).is_none());
     }
 }
@@ -307,7 +327,11 @@ fn assert_stage_a(report: &weylc::PipelineReport, order: u32) {
     }
     let gap = coeffs_of("Δ");
     for (k, c) in gap.iter().enumerate() {
-        assert_eq!(*c, FreeFermionOracle::exact_gap_coeff(k as u32), "Δ order {k}");
+        assert_eq!(
+            *c,
+            FreeFermionOracle::exact_gap_coeff(k as u32),
+            "Δ order {k}"
+        );
     }
 
     let estimate = |name: &str| {

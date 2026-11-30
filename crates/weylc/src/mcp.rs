@@ -17,8 +17,7 @@ use weyl_hir::{DeriveGraph, SirModel};
 use weyl_mcp::replay::{ReplayEntry, ReplayHeader, ReplayWriter, input_hash, read_log};
 use weyl_mcp::sha256::sha256_hex;
 use weyl_mcp::{
-    ACTION_SCHEMA_VERSION, ActionEnvelope, ActionHandler, ActionKind, SessionBudget,
-    TelemetryRecord,
+    ACTION_SCHEMA, ActionEnvelope, ActionHandler, ActionKind, SessionBudget, TelemetryRecord,
 };
 use weyl_oracle::Verdict;
 use weyl_syntax::{DiagCode, Diagnostic};
@@ -519,7 +518,7 @@ impl McpSession {
             )),
             "weyl.schedule.submit" => {
                 let action: ActionEnvelope = serde_json::from_value(args.clone())
-                    .map_err(|e| format!("not a {ACTION_SCHEMA_VERSION} action: {e}"))?;
+                    .map_err(|e| format!("not a {ACTION_SCHEMA} action: {e}"))?;
                 let run = self.submit(action).map_err(|r| r.0)?;
                 Ok(json!({ "run_id": run.run_id, "result": run.result }))
             }
@@ -534,9 +533,11 @@ impl McpSession {
                 let candidate = envelope
                     .as_object_mut()
                     .and_then(|o| o.remove("candidate"))
-                    .ok_or_else(|| "a rewrite proposal needs a `candidate` SIR model".to_string())?;
+                    .ok_or_else(|| {
+                        "a rewrite proposal needs a `candidate` SIR model".to_string()
+                    })?;
                 let action: ActionEnvelope = serde_json::from_value(envelope)
-                    .map_err(|e| format!("not a {ACTION_SCHEMA_VERSION} action: {e}"))?;
+                    .map_err(|e| format!("not a {ACTION_SCHEMA} action: {e}"))?;
                 let run = self.propose_rewrite(action, candidate).map_err(|r| r.0)?;
                 Ok(json!({ "run_id": run.run_id, "result": run.result }))
             }
@@ -582,9 +583,7 @@ pub fn tool_descriptors() -> Vec<Value> {
             "node": { "type": "string", "description": "A pass name; default: all nodes." }
         }
     });
-    let tool = |name: &str, description: &str, schema: Value| {
-        json!({ "name": name, "description": description, "inputSchema": schema })
-    };
+    let tool = |name: &str, description: &str, schema: Value| json!({ "name": name, "description": description, "inputSchema": schema });
     vec![
         tool(
             "weyl.graph.inspect",
@@ -603,7 +602,7 @@ pub fn tool_descriptors() -> Vec<Value> {
         ),
         tool(
             "weyl.schedule.submit",
-            "Submit a schedule (passes with parameters) as a weyl.action/v1 envelope. Returns the run id and the run's result.",
+            "Submit a schedule (passes with parameters) as a weyl.action envelope. Returns the run id and the run's result.",
             action,
         ),
         tool(
@@ -679,7 +678,10 @@ pub fn handle_request(session: &mut McpSession, request: &Value) -> Option<Value
         "tools/list" => Ok(json!({ "tools": tool_descriptors() })),
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
             // A refused or failed call is a tool result with `isError`, not a protocol error.
             Ok(match session.call_tool(name, &args) {
                 Ok(doc) => json!({
@@ -720,18 +722,21 @@ pub struct Replayed {
 /// must hash to the logged value.
 pub fn replay(log: impl BufRead) -> Result<Vec<Replayed>, String> {
     let (header, entries) = read_log(log)?;
-    let mut session =
-        McpSession::new(&header.source_name, &header.source, header.session_budget.clone())
-            .map_err(|diags| {
-                format!(
-                    "the logged program does not compile: {}",
-                    diags
-                        .iter()
-                        .map(|d| d.message.clone())
-                        .collect::<Vec<_>>()
-                        .join("; ")
-                )
-            })?;
+    let mut session = McpSession::new(
+        &header.source_name,
+        &header.source,
+        header.session_budget.clone(),
+    )
+    .map_err(|diags| {
+        format!(
+            "the logged program does not compile: {}",
+            diags
+                .iter()
+                .map(|d| d.message.clone())
+                .collect::<Vec<_>>()
+                .join("; ")
+        )
+    })?;
     // The log records what was spent the first time; a replay may be slower or faster, so
     // time is not rationed again. Actions and memory are.
     session.budget.wall_minutes = u64::MAX / 120_000;
@@ -757,7 +762,10 @@ pub fn replay(log: impl BufRead) -> Result<Vec<Replayed>, String> {
                 session.propose_rewrite(entry.action.clone(), candidate)
             }
             (ActionKind::RewritePropose, None) => {
-                return Err(format!("entry {}: a rewrite proposal without its candidate", entry.seq));
+                return Err(format!(
+                    "entry {}: a rewrite proposal without its candidate",
+                    entry.seq
+                ));
             }
         }
         .map_err(|refusal| format!("entry {}: refused on replay: {refusal}", entry.seq))?;

@@ -26,8 +26,7 @@ use weyl_types::{ExponentVector, Trunc};
 
 use crate::sort::{SortStats, SortingSink};
 use crate::stream::{
-    CasError, KirOp, MemBudget, Sector, SourceRef, SpillDir, Stream, StreamId, TermRecord,
-    TermSink,
+    CasError, KirOp, MemBudget, Sector, SourceRef, SpillDir, Stream, StreamId, TermRecord, TermSink,
 };
 
 /// Where the parameter exponents and the state bits sit in a monomial.
@@ -75,7 +74,11 @@ pub struct QTerm {
 }
 
 fn parity(a: &[u8], b: &[u8]) -> bool {
-    a.iter().zip(b).fold(0u32, |acc, (x, y)| acc ^ (x & y).count_ones()) & 1 == 1
+    a.iter()
+        .zip(b)
+        .fold(0u32, |acc, (x, y)| acc ^ (x & y).count_ones())
+        & 1
+        == 1
 }
 
 /// Instantiates SIR templates on a concrete cluster for [`KirOp::Load`].
@@ -218,7 +221,12 @@ impl<'a> KirMachine<'a> {
         Ok(StreamId(self.streams.len() as u32 - 1))
     }
 
-    fn check_len(&self, rec: &TermRecord<Fp>, expected: usize, what: &'static str) -> Result<(), CasError> {
+    fn check_len(
+        &self,
+        rec: &TermRecord<Fp>,
+        expected: usize,
+        what: &'static str,
+    ) -> Result<(), CasError> {
         if rec.mono.len() == expected {
             Ok(())
         } else {
@@ -232,11 +240,7 @@ impl<'a> KirMachine<'a> {
 
     /// The product of two coefficient vectors, times `i^quarter_turns` and the phases of
     /// the two factors: `(coefficients, imaginary)`.
-    fn phase_product(
-        a: &TermRecord<Fp>,
-        b: &TermRecord<Fp>,
-        negate: bool,
-    ) -> (Vec<Fp>, bool) {
+    fn phase_product(a: &TermRecord<Fp>, b: &TermRecord<Fp>, negate: bool) -> (Vec<Fp>, bool) {
         // i^{fa} · i^{fb}: both imaginary gives i² = −1.
         let both = a.is_imaginary() && b.is_imaginary();
         let coeff = a
@@ -323,7 +327,13 @@ impl<'a> KirMachine<'a> {
                     }
                 }
             }
-            KirOp::Project(a, Sector { quasiparticle_number, .. }) => {
+            KirOp::Project(
+                a,
+                Sector {
+                    quasiparticle_number,
+                    ..
+                },
+            ) => {
                 for rec in self.stream(*a)?.iter() {
                     self.check_len(rec, self.layout.state_len(), "state")?;
                     let keep = quasiparticle_number
@@ -390,7 +400,9 @@ impl<'a> KirMachine<'a> {
         let find = |imaginary: bool| {
             stream
                 .records
-                .binary_search_by(|r| (r.mono.as_slice(), r.is_imaginary()).cmp(&(&mono, imaginary)))
+                .binary_search_by(|r| {
+                    (r.mono.as_slice(), r.is_imaginary()).cmp(&(&mono, imaginary))
+                })
                 .map_or_else(|_| zero.clone(), |i| stream.records[i].coeff.clone())
         };
         Ok((find(false), find(true)))

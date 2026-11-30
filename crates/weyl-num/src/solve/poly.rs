@@ -133,7 +133,10 @@ impl Poly {
     }
 
     pub fn coefficient(&self, m: &Monomial) -> Cyclotomic {
-        self.terms.get(m).cloned().unwrap_or_else(|| Cyclotomic::zero(self.n))
+        self.terms
+            .get(m)
+            .cloned()
+            .unwrap_or_else(|| Cyclotomic::zero(self.n))
     }
 
     pub fn add_term(&mut self, m: Monomial, c: &Cyclotomic) {
@@ -201,7 +204,9 @@ impl Poly {
     /// The same polynomial with leading coefficient one.
     pub fn monic(&self) -> Self {
         match self.leading() {
-            Some((_, c)) if !c.is_one() => self.scale(&c.inv().expect("leading coefficients are nonzero")),
+            Some((_, c)) if !c.is_one() => {
+                self.scale(&c.inv().expect("leading coefficients are nonzero"))
+            }
             _ => self.clone(),
         }
     }
