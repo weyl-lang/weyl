@@ -27,6 +27,14 @@ jobs:
         with:
           persist-credentials: false
 
+      # Mathlib's build outputs plus an all-features debug build do not fit on the
+      # runner's default disk; the preinstalled SDKs below are not used here.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo docker image prune --all --force >/dev/null 2>&1 || true
+          df -h /
+
       - name: Install build and test dependencies
         run: |
           rustup update stable --no-self-update
