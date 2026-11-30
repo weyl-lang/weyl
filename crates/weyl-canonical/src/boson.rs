@@ -1,0 +1,279 @@
+//! Boson (CCR) normal form: `[a_i, a_j†] = δ_ij`.
+//!
+//! A word is a product over modes of `(a†)^p a^q`, modes ascending. Different modes
+//! commute; on one mode
+//! `(a†)^p a^q (a†)^r a^s = Σ_k k! C(q,k) C(r,k) (a†)^{p+r−k} a^{q+s−k}`.
+//! The algebra is the untruncated one: a `Boson<nmax>` space is a quotient that the
+//! numeric back end applies, never the symbolic kernel.
+
+use smallvec::SmallVec;
+use weyl_num::Rational;
+
+use crate::algebra::Grade;
+use crate::opalg::{Monomial, Poly};
+use crate::scalar::CRational;
+
+/// One mode's factor `(a†)^cre a^ann`, not both zero.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BoseFactor {
+    pub mode: u32,
+    pub cre: u16,
+    pub ann: u16,
+}
+
+/// A normal-ordered boson word.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct BoseWord {
+    factors: SmallVec<[BoseFactor; 4]>,
+}
+
+impl BoseWord {
+    /// `(a†_mode)^cre (a_mode)^ann`.
+    pub fn power(mode: u32, cre: u16, ann: u16) -> Self {
+        let mut factors = SmallVec::new();
+        if cre != 0 || ann != 0 {
+            factors.push(BoseFactor { mode, cre, ann });
+        }
+        Self { factors }
+    }
+
+    pub fn factors(&self) -> &[BoseFactor] {
+        &self.factors
+    }
+
+    /// Change of a U(1) charge that assigns `charge(mode)` to each quantum of a mode.
+    pub fn charge_change(&self, charge: impl Fn(u32) -> i64) -> i64 {
+        self.factors
+            .iter()
+            .map(|f| charge(f.mode) * (i64::from(f.cre) - i64::from(f.ann)))
+            .sum()
+    }
+}
+
+fn binomial(n: u16, k: u16) -> Rational {
+    let mut out = Rational::one();
+    for j in 0..k {
+        out = &(&out * &Rational::from_i64(i64::from(n - j))) / &Rational::from_i64(i64::from(j + 1));
+    }
+    out
+}
+
+impl Monomial for BoseWord {
+    fn identity() -> Self {
+        Self::default()
+    }
+
+    fn mul_into(&self, rhs: &Self, out: &mut Vec<(Self, CRational)>) {
+        // Partial products over the merged mode list.
+        let mut partial: Vec<(SmallVec<[BoseFactor; 4]>, Rational)> =
+            vec![(SmallVec::new(), Rational::one())];
+        let (mut i, mut j) = (0, 0);
+        while i < self.factors.len() || j < rhs.factors.len() {
+            let left = self.factors.get(i);
+            let right = rhs.factors.get(j);
+            match (left, right) {
+                (Some(l), Some(r)) if l.mode == r.mode => {
+                    let mut next = Vec::with_capacity(partial.len() * 2);
+                    let mut factorial = Rational::one();
+                    for k in 0..=l.ann.min(r.cre) {
+                        if k > 0 {
+                            factorial = &factorial * &Rational::from_i64(i64::from(k));
+                        }
+                        let weight = &(&factorial * &binomial(l.ann, k)) * &binomial(r.cre, k);
+                        let (cre, ann) = (l.cre + r.cre - k, l.ann + r.ann - k);
+                        for (factors, c) in &partial {
+                            let mut factors = factors.clone();
+                            if cre != 0 || ann != 0 {
+                                factors.push(BoseFactor {
+                                    mode: l.mode,
+                                    cre,
+                                    ann,
+                                });
+                            }
+                            next.push((factors, c * &weight));
+                        }
+                    }
+                    partial = next;
+                    i += 1;
+                    j += 1;
+                }
+                (Some(l), Some(r)) if l.mode < r.mode => {
+                    partial.iter_mut().for_each(|(f, _)| f.push(*l));
+                    i += 1;
+                }
+                (Some(l), None) => {
+                    partial.iter_mut().for_each(|(f, _)| f.push(*l));
+                    i += 1;
+                }
+                (_, Some(r)) => {
+                    partial.iter_mut().for_each(|(f, _)| f.push(*r));
+                    j += 1;
+                }
+                (None, None) => unreachable!("the loop condition holds"),
+            }
+        }
+        out.extend(
+            partial
+                .into_iter()
+                .map(|(factors, c)| (Self { factors }, CRational::real(c))),
+        );
+    }
+
+    fn adjoint(&self) -> (Self, CRational) {
+        let factors = self
+            .factors
+            .iter()
+            .map(|f| BoseFactor {
+                mode: f.mode,
+                cre: f.ann,
+                ann: f.cre,
+            })
+            .collect();
+        (Self { factors }, CRational::one())
+    }
+
+    fn grade(&self) -> Grade {
+        Grade::Even
+    }
+
+    fn support(&self) -> Vec<u32> {
+        self.factors.iter().map(|f| f.mode).collect()
+    }
+}
+
+/// Polynomials in boson creation and annihilation operators, normal-ordered.
+pub type BosePoly = Poly<BoseWord>;
+
+impl Poly<BoseWord> {
+    /// `a†_mode`.
+    pub fn create(mode: u32) -> Self {
+        Self::monomial(BoseWord::power(mode, 1, 0), CRational::one())
+    }
+
+    /// `a_mode`.
+    pub fn annihilate(mode: u32) -> Self {
+        Self::monomial(BoseWord::power(mode, 0, 1), CRational::one())
+    }
+
+    /// `n_mode = a†_mode a_mode`.
+    pub fn number(mode: u32) -> Self {
+        Self::monomial(BoseWord::power(mode, 1, 1), CRational::one())
+    }
+
+    /// Whether the operator commutes with the charge `Σ charge(mode) n_mode`.
+    pub fn conserves(&self, charge: impl Fn(u32) -> i64) -> bool {
+        self.terms().all(|(w, _)| w.charge_change(&charge) == 0)
+    }
+
+    /// Action on the unnormalized number state `Π_m (a†_m)^{occ[m]} |0⟩`, in the same
+    /// unnormalized basis (where `a e_n = n e_{n−1}` and `a† e_n = e_{n+1}`, so the
+    /// amplitudes stay rational): `(occupations, amplitude)` pairs, unmerged.
+    pub fn apply(&self, occ: &[u32]) -> Vec<(Vec<u32>, CRational)> {
+        let mut out = Vec::new();
+        'terms: for (word, coeff) in self.terms() {
+            let mut state = occ.to_vec();
+            let mut amp = Rational::one();
+            for f in word.factors() {
+                let m = f.mode as usize;
+                assert!(m < state.len(), "mode {m} is outside the given state");
+                for _ in 0..f.ann {
+                    if state[m] == 0 {
+                        continue 'terms;
+                    }
+                    amp = &amp * &Rational::from_i64(i64::from(state[m]));
+                    state[m] -= 1;
+                }
+                state[m] += u32::from(f.cre);
+            }
+            out.push((state, coeff.scale(&amp)));
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use weyl_num::DetRng;
+
+    use super::*;
+    use crate::opalg::OperatorAlgebra;
+
+    type State = BTreeMap<Vec<u32>, CRational>;
+
+    fn apply_state(op: &BosePoly, state: &State) -> State {
+        let mut out = State::new();
+        for (occ, amp) in state {
+            for (image, c) in op.apply(occ) {
+                let slot = out.entry(image).or_default();
+                *slot = &*slot + &(&c * amp);
+            }
+        }
+        out.retain(|_, c| !c.is_zero());
+        out
+    }
+
+    #[test]
+    fn ccr_relations_hold_in_normal_form() {
+        let (a, ad) = (BosePoly::annihilate(0), BosePoly::create(0));
+        let (b, bd) = (BosePoly::annihilate(1), BosePoly::create(1));
+        assert_eq!(a.commutator(&ad), BosePoly::identity());
+        assert!(a.commutator(&bd).is_zero());
+        assert!(a.commutator(&b).is_zero());
+        // [n, a†] = a†, [n, a] = −a.
+        let n = BosePoly::number(0);
+        assert_eq!(n.commutator(&ad), ad);
+        assert_eq!(n.commutator(&a), a.neg());
+        // a² (a†)² = (a†)² a² + 4 a† a + 2.
+        let lhs = a.pow(2).mul(&ad.pow(2));
+        let rhs = ad
+            .pow(2)
+            .mul(&a.pow(2))
+            .add(&n.scale(&CRational::from_i64(4)))
+            .add(&BosePoly::scalar(CRational::from_i64(2)));
+        assert_eq!(lhs, rhs);
+        // x = a + a† and p = −i(a − a†) are Hermitian with [x, p] = 2i.
+        let x = a.add(&ad);
+        let p = a.sub(&ad).scale(&-CRational::i());
+        assert!(x.is_hermitian() && p.is_hermitian());
+        assert_eq!(
+            x.commutator(&p),
+            BosePoly::scalar(CRational::i().scale(&Rational::from_i64(2)))
+        );
+        assert!(bd.mul(&a).add(&ad.mul(&b)).conserves(|_| 1));
+        assert!(!x.conserves(|_| 1));
+    }
+
+    #[test]
+    fn random_ccr_products_act_as_the_composition_on_number_states() {
+        let mut rng = DetRng::from_u64(0xB05E_0CC2);
+        let random = |rng: &mut DetRng| -> BosePoly {
+            let mut poly = BosePoly::zero();
+            for _ in 0..1 + rng.gen_range(3) {
+                let mut term = BosePoly::scalar(CRational::from_i64(rng.gen_range(5) as i64 - 2));
+                for _ in 0..rng.gen_range(5) {
+                    let mode = rng.gen_range(2) as u32;
+                    term = term.mul(&if rng.gen_range(2) == 1 {
+                        BosePoly::create(mode)
+                    } else {
+                        BosePoly::annihilate(mode)
+                    });
+                }
+                poly = poly.add(&term);
+            }
+            poly
+        };
+        for case in 0..120u64 {
+            let (x, y) = (random(&mut rng), random(&mut rng));
+            let occ = vec![rng.gen_range(5) as u32, rng.gen_range(5) as u32];
+            let start: State = [(occ, CRational::one())].into_iter().collect();
+            assert_eq!(
+                apply_state(&x.mul(&y), &start),
+                apply_state(&x, &apply_state(&y, &start)),
+                "product, case {case}"
+            );
+            assert_eq!(x.mul(&y).adjoint(), y.adjoint().mul(&x.adjoint()), "case {case}");
+        }
+    }
+}
