@@ -61,7 +61,12 @@ impl FromStr for Factor {
             _ => return Err(bad()),
         };
         let mut parts = site.splitn(3, ',');
-        let mut coord = || parts.next().and_then(|p| p.parse::<i32>().ok()).ok_or_else(bad);
+        let mut coord = || {
+            parts
+                .next()
+                .and_then(|p| p.parse::<i32>().ok())
+                .ok_or_else(bad)
+        };
         let (dx, dy) = (coord()?, coord()?);
         let sublattice = parts.next().ok_or_else(bad)?;
         Ok(Self {
@@ -217,7 +222,8 @@ impl PauliRule {
                     return out;
                 };
                 // i^k · (i^q · w) = i^{k+q} · w.
-                let inner: Vec<(u8, Id)> = egraph[child].nodes.iter().filter_map(scale_of).collect();
+                let inner: Vec<(u8, Id)> =
+                    egraph[child].nodes.iter().filter_map(scale_of).collect();
                 for (q, d) in inner {
                     let total = (k + q) & 3;
                     out.push(if total == 0 {
@@ -331,16 +337,17 @@ impl EGraph {
     /// Run the rule set to a fixpoint or until a bound is hit.
     pub fn saturate(&mut self, limits: Limits) {
         let trace = Arc::new(Mutex::new(std::mem::take(&mut self.applied)));
-        let rules: Vec<Rewrite<ENode, ()>> = [RULE_PAULI_MUL, RULE_SORT_DISJOINT, RULE_PHASE_FLATTEN]
-            .into_iter()
-            .map(|rule| {
-                let applier = PauliRule {
-                    rule,
-                    trace: Arc::clone(&trace),
-                };
-                Rewrite::new(rule, Composite, applier).expect("the rules bind no variables")
-            })
-            .collect();
+        let rules: Vec<Rewrite<ENode, ()>> =
+            [RULE_PAULI_MUL, RULE_SORT_DISJOINT, RULE_PHASE_FLATTEN]
+                .into_iter()
+                .map(|rule| {
+                    let applier = PauliRule {
+                        rule,
+                        trace: Arc::clone(&trace),
+                    };
+                    Rewrite::new(rule, Composite, applier).expect("the rules bind no variables")
+                })
+                .collect();
         let mut graph = std::mem::take(&mut self.graph);
         graph.rebuild();
         let runner = Runner::<ENode, ()>::default()

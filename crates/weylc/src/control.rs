@@ -9,6 +9,8 @@
 //! rings (`N = (2W + 2)·L ≤ 24`, so `L ≤ 4` at `W = 2`); it checks the reduction, not the
 //! series.
 
+#![cfg_attr(not(feature = "jit"), allow(unused_imports, dead_code))]
+
 use std::collections::BTreeMap;
 
 use smol_str::SmolStr;
@@ -58,7 +60,11 @@ fn lowest_ritz(alpha: &[f64], beta: &[f64]) -> f64 {
         let mut below = false;
         let mut d = 1.0f64;
         for i in 0..alpha.len() {
-            let off = if i == 0 { 0.0 } else { beta[i - 1] * beta[i - 1] };
+            let off = if i == 0 {
+                0.0
+            } else {
+                beta[i - 1] * beta[i - 1]
+            };
             d = alpha[i] - mid - off / if d == 0.0 { f64::MIN_POSITIVE } else { d };
             if d < 0.0 {
                 below = true;
@@ -74,6 +80,19 @@ fn lowest_ritz(alpha: &[f64], beta: &[f64]) -> f64 {
 /// the parameter point `at`, in the vacuum sector and in the one-particle sector of `band`
 /// (or, without a name, of the particle a symmetry separates from the vacuum), both at
 /// momentum zero.
+/// Without the `jit` feature there is no fast full-space matvec, so no control is made.
+#[cfg(not(feature = "jit"))]
+pub fn unreduced_control(
+    _hir: &HirModule,
+    _l: u32,
+    _w: u32,
+    _at: &BTreeMap<SmolStr, Rational>,
+    _band: Option<&SmolStr>,
+) -> Result<ControlReport, String> {
+    Err("weylc was built without the `jit` feature, which the unreduced control needs".into())
+}
+
+#[cfg(feature = "jit")]
 pub fn unreduced_control(
     hir: &HirModule,
     l: u32,
@@ -151,7 +170,9 @@ pub fn unreduced_control(
             let mut out = v.to_vec();
             for &(is_x, mask, e) in &conserved {
                 if is_x {
-                    out = (0..dim).map(|b| 0.5 * (out[b] + e * out[b ^ mask])).collect();
+                    out = (0..dim)
+                        .map(|b| 0.5 * (out[b] + e * out[b ^ mask]))
+                        .collect();
                 } else {
                     for (b, x) in out.iter_mut().enumerate() {
                         if ((b & mask).count_ones() % 2 == 1) != (e < 0.0) {
@@ -193,7 +214,9 @@ pub fn unreduced_control(
         let mut v = project(&start);
         let norm = dot(&v, &v).sqrt();
         if norm < 1e-9 {
-            return Err(format!("the sector of {reference:?} is empty in the full space"));
+            return Err(format!(
+                "the sector of {reference:?} is empty in the full space"
+            ));
         }
         v.iter_mut().for_each(|x| *x /= norm);
         let mut previous = vec![0.0; dim];

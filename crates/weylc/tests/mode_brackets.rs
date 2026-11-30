@@ -12,15 +12,22 @@ given  ω, t : real number
 ";
 
 fn session(body: &str) -> CompileSession {
-    CompileSession::from_source("test.weyl", &format!("{HEADER}{body}\n"))
+    CompileSession::from_source("test.weyl", format!("{HEADER}{body}\n"))
 }
 
 fn codes(body: &str) -> Vec<DiagCode> {
-    session(body).check().diagnostics.iter().map(|d| d.code).collect()
+    session(body)
+        .check()
+        .diagnostics
+        .iter()
+        .map(|d| d.code)
+        .collect()
 }
 
 fn explain(body: &str) -> String {
-    session(body).explain().unwrap_or_else(|d| panic!("rejected: {d:?}"))
+    session(body)
+        .explain()
+        .unwrap_or_else(|d| panic!("rejected: {d:?}"))
 }
 
 #[test]
@@ -48,9 +55,13 @@ fn dividing_by_a_canonical_commutator_is_allowed() {
 #[test]
 fn the_holstein_majorana_example_still_checks() {
     let src = include_str!("../../../examples/holstein_majorana_algebra.weyl");
-    let diags = CompileSession::from_source("holstein.weyl", src).check().diagnostics;
+    let diags = CompileSession::from_source("holstein.weyl", src)
+        .check()
+        .diagnostics;
     assert!(diags.is_empty(), "{diags:?}");
     let mutated = src.replace("≔ i t Σ_i η_i γ", "≔ t Σ_i η_i γ");
-    let diags = CompileSession::from_source("holstein.weyl", &mutated).check().diagnostics;
+    let diags = CompileSession::from_source("holstein.weyl", &mutated)
+        .check()
+        .diagnostics;
     assert!(diags.iter().any(|d| d.code == DiagCode::E0301), "{diags:?}");
 }

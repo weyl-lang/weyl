@@ -87,7 +87,13 @@ impl Toolchain {
     pub fn discover() -> Result<Self, AotError> {
         let mut candidates: Vec<[PathBuf; 3]> = llvm_dirs()
             .into_iter()
-            .map(|dir| [dir.join("mlir-opt"), dir.join("mlir-translate"), dir.join("clang")])
+            .map(|dir| {
+                [
+                    dir.join("mlir-opt"),
+                    dir.join("mlir-translate"),
+                    dir.join("clang"),
+                ]
+            })
             .collect();
         candidates.push(["mlir-opt".into(), "mlir-translate".into(), "clang".into()]);
         for [mlir_opt, mlir_translate, clang] in candidates {
@@ -107,7 +113,10 @@ impl Toolchain {
                 });
             }
         }
-        for (path, name) in [("mlir-opt", "mlir-opt"), ("mlir-translate", "mlir-translate")] {
+        for (path, name) in [
+            ("mlir-opt", "mlir-opt"),
+            ("mlir-translate", "mlir-translate"),
+        ] {
             if !runs(Path::new(path)) {
                 return Err(AotError::Missing(name));
             }
@@ -153,8 +162,18 @@ impl Toolchain {
 
     fn clang(&self, module: &Module, out: &Path, mode: &[&str]) -> Result<(), AotError> {
         let ir = self.llvm_ir(module)?;
-        let mut args = vec!["-x", "ir", "-", "-O2", "-fPIC", "-Wno-override-module", "-o"];
-        let out = out.to_str().ok_or_else(|| std::io::Error::other("the output path is not UTF-8"))?;
+        let mut args = vec![
+            "-x",
+            "ir",
+            "-",
+            "-O2",
+            "-fPIC",
+            "-Wno-override-module",
+            "-o",
+        ];
+        let out = out
+            .to_str()
+            .ok_or_else(|| std::io::Error::other("the output path is not UTF-8"))?;
         args.push(out);
         args.extend_from_slice(mode);
         Self::pipe(&self.clang, &args, &ir).map(|_| ())
@@ -220,10 +239,21 @@ mod tests {
         std::fs::write(&source, driver).unwrap();
         let exe = scratch.0.join("driver");
         let status = Command::new(&tools.clang)
-            .args([source.as_os_str(), object.as_os_str(), "-O0".as_ref(), "-lm".as_ref(), "-o".as_ref(), exe.as_os_str()])
+            .args([
+                source.as_os_str(),
+                object.as_os_str(),
+                "-O0".as_ref(),
+                "-lm".as_ref(),
+                "-o".as_ref(),
+                exe.as_os_str(),
+            ])
             .output()
             .unwrap();
-        assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stderr));
+        assert!(
+            status.status.success(),
+            "{}",
+            String::from_utf8_lossy(&status.stderr)
+        );
         let out = Command::new(&exe).output().unwrap();
         assert!(out.status.success());
         String::from_utf8(out.stdout)
@@ -254,12 +284,18 @@ mod tests {
         assert!(tools.version.contains("version"), "{}", tools.version);
         let series = TirKernel::SeriesTable {
             var: "x".to_string(),
-            coeffs: vec![Rational::new_i64(1, 2).unwrap(), Rational::new_i64(-3, 7).unwrap()],
+            coeffs: vec![
+                Rational::new_i64(1, 2).unwrap(),
+                Rational::new_i64(-3, 7).unwrap(),
+            ],
             err: ErrGrade::exact(),
         };
         let module = lower(&series, "f").unwrap();
         let lowered = tools.llvm_dialect(&module).unwrap();
-        assert!(lowered.contains("llvm.func @f") && !lowered.contains("scf.for"), "{lowered}");
+        assert!(
+            lowered.contains("llvm.func @f") && !lowered.contains("scf.for"),
+            "{lowered}"
+        );
         let ir = tools.llvm_ir(&module).unwrap();
         assert!(ir.contains("define double @f(double"), "{ir}");
     }
@@ -290,13 +326,19 @@ mod tests {
         let mut state = 7u64;
         let input: Vec<f64> = (0..dim)
             .map(|_| {
-                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 ((state >> 11) as f64 / (1u64 << 53) as f64) - 0.5
             })
             .collect();
         let mut it = Interpreter::new(&module);
-        let (a, b) = (it.add_buffer(Buffer::F64(input.clone())), it.add_buffer(Buffer::F64(vec![0.0; dim])));
-        it.call("h", &[RtValue::MemRef(a), RtValue::MemRef(b)]).unwrap();
+        let (a, b) = (
+            it.add_buffer(Buffer::F64(input.clone())),
+            it.add_buffer(Buffer::F64(vec![0.0; dim])),
+        );
+        it.call("h", &[RtValue::MemRef(a), RtValue::MemRef(b)])
+            .unwrap();
         let expected: Vec<u64> = it.f64_buffer(b).iter().map(|x| x.to_bits()).collect();
         assert_eq!(it.f64_buffer(b), kernel.apply_matvec_f64(&input).unwrap());
 
@@ -315,16 +357,24 @@ mod tests {
         let Some(tools) = toolchain() else { return };
         let series = TirKernel::SeriesTable {
             var: "x".to_string(),
-            coeffs: [(-1, 1), (0, 1), (-1, 4), (3, 64), (-7, 512), (11, 4096)].iter().map(|(n, d)| Rational::new_i64(*n, *d).unwrap()).collect(),
+            coeffs: [(-1, 1), (0, 1), (-1, 4), (3, 64), (-7, 512), (11, 4096)]
+                .iter()
+                .map(|(n, d)| Rational::new_i64(*n, *d).unwrap())
+                .collect(),
             err: ErrGrade::exact(),
         };
         let module = lower(&series, "e0").unwrap();
         let points = [0.0, 0.1, -0.37, 1.5, 3.25];
         let expected: Vec<u64> = points
             .iter()
-            .map(|x| match Interpreter::new(&module).call("e0", &[RtValue::F64(*x)]).unwrap()[0] {
-                RtValue::F64(v) => v.to_bits(),
-                other => panic!("{other:?}"),
+            .map(|x| {
+                match Interpreter::new(&module)
+                    .call("e0", &[RtValue::F64(*x)])
+                    .unwrap()[0]
+                {
+                    RtValue::F64(v) => v.to_bits(),
+                    other => panic!("{other:?}"),
+                }
             })
             .collect();
         let driver = format!(
@@ -351,8 +401,15 @@ mod tests {
             coeffs: vec![Rational::new_i64(1, 2).unwrap()],
             err: ErrGrade::exact(),
         };
-        let text = lower(&series, "f").unwrap().print().replacen("\"arith.mulf\"", "\"arith.muli\"", 1);
+        let text =
+            lower(&series, "f")
+                .unwrap()
+                .print()
+                .replacen("\"arith.mulf\"", "\"arith.muli\"", 1);
         let broken = crate::parse::parse_module(&text).unwrap();
-        assert!(matches!(tools.llvm_dialect(&broken), Err(AotError::Invalid(_))));
+        assert!(matches!(
+            tools.llvm_dialect(&broken),
+            Err(AotError::Invalid(_))
+        ));
     }
 }

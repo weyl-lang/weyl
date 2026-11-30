@@ -34,15 +34,29 @@ pub enum FfiError {
     #[error("there is no kernel {index}; there are {len}")]
     Index { index: usize, len: usize },
     #[error("the kernel is a {found}, not a {expected}")]
-    Kind { expected: &'static str, found: &'static str },
+    Kind {
+        expected: &'static str,
+        found: &'static str,
+    },
     #[error("expected {expected} numbers, got {found}")]
     Length { expected: usize, found: usize },
-    #[error("the kernel asks for double-double precision; this interface computes in double precision only")]
+    #[error(
+        "the kernel asks for double-double precision; this interface computes in double precision only"
+    )]
     Precision,
-    #[error("the matrix is not symmetric: entries ({row}, {col}) and ({col}, {row}) differ by {difference:e}")]
-    NotSymmetric { row: usize, col: usize, difference: f64 },
+    #[error(
+        "the matrix is not symmetric: entries ({row}, {col}) and ({col}, {row}) differ by {difference:e}"
+    )]
+    NotSymmetric {
+        row: usize,
+        col: usize,
+        difference: f64,
+    },
     #[error("{backend}: {message}")]
-    Backend { backend: &'static str, message: String },
+    Backend {
+        backend: &'static str,
+        message: String,
+    },
 }
 
 /// Compiled kernels, as `weylc dump-ir --emit tir-json` writes them.
@@ -66,7 +80,9 @@ impl Kernels {
     pub fn from_json(text: &str) -> Result<Self, FfiError> {
         match serde_json::from_str::<Vec<TirKernel>>(text) {
             Ok(list) => Ok(Self(list)),
-            Err(as_list) => serde_json::from_str::<TirKernel>(text).map(|one| Self(vec![one])).map_err(|_| FfiError::Json(as_list.to_string())),
+            Err(as_list) => serde_json::from_str::<TirKernel>(text)
+                .map(|one| Self(vec![one]))
+                .map_err(|_| FfiError::Json(as_list.to_string())),
         }
     }
 
@@ -83,7 +99,10 @@ impl Kernels {
     }
 
     pub fn get(&self, index: usize) -> Result<&TirKernel, FfiError> {
-        self.0.get(index).ok_or(FfiError::Index { index, len: self.0.len() })
+        self.0.get(index).ok_or(FfiError::Index {
+            index,
+            len: self.0.len(),
+        })
     }
 
     /// The dimension of a matvec kernel, the number of coefficients of a series, the
@@ -99,18 +118,37 @@ impl Kernels {
     /// What the kernel is, with the error grade the compiler attached to it.
     pub fn describe(&self, index: usize) -> Result<String, FfiError> {
         Ok(match self.get(index)? {
-            TirKernel::MatVec { basis, terms, precision } => {
-                format!("matvec on {} ({} states), {} Pauli terms, {precision:?}", basis.label, basis.dim(), terms.len())
+            TirKernel::MatVec {
+                basis,
+                terms,
+                precision,
+            } => {
+                format!(
+                    "matvec on {} ({} states), {} Pauli terms, {precision:?}",
+                    basis.label,
+                    basis.dim(),
+                    terms.len()
+                )
             }
-            TirKernel::SeriesTable { var, coeffs, err } => format!("series in {var}, {} coefficients, error {err:?}", coeffs.len()),
-            TirKernel::MultiSeriesTable { vars, terms, err } => format!("series in {}, {} terms, error {err:?}", vars.join(", "), terms.len()),
+            TirKernel::SeriesTable { var, coeffs, err } => format!(
+                "series in {var}, {} coefficients, error {err:?}",
+                coeffs.len()
+            ),
+            TirKernel::MultiSeriesTable { vars, terms, err } => format!(
+                "series in {}, {} terms, error {err:?}",
+                vars.join(", "),
+                terms.len()
+            ),
         })
     }
 
     /// A univariate series at `x`.
     pub fn eval(&self, index: usize, x: f64) -> Result<f64, FfiError> {
         let kernel = self.get(index)?;
-        kernel.eval_series_f64(x).ok_or(FfiError::Kind { expected: "series", found: kind(kernel) })
+        kernel.eval_series_f64(x).ok_or(FfiError::Kind {
+            expected: "series",
+            found: kind(kernel),
+        })
     }
 
     /// A multivariate series at a point.
@@ -118,27 +156,52 @@ impl Kernels {
         match self.get(index)? {
             TirKernel::MultiSeriesTable { vars, terms, .. } => {
                 if point.len() != vars.len() {
-                    return Err(FfiError::Length { expected: vars.len(), found: point.len() });
+                    return Err(FfiError::Length {
+                        expected: vars.len(),
+                        found: point.len(),
+                    });
                 }
-                Ok(terms.iter().map(|(exps, c)| exps.iter().zip(point).fold(c.to_f64(), |acc, (e, x)| acc * x.powi(*e as i32))).sum())
+                Ok(terms
+                    .iter()
+                    .map(|(exps, c)| {
+                        exps.iter()
+                            .zip(point)
+                            .fold(c.to_f64(), |acc, (e, x)| acc * x.powi(*e as i32))
+                    })
+                    .sum())
             }
             TirKernel::SeriesTable { .. } if point.len() == 1 => self.eval(index, point[0]),
-            other => Err(FfiError::Kind { expected: "multivariate series", found: kind(other) }),
+            other => Err(FfiError::Kind {
+                expected: "multivariate series",
+                found: kind(other),
+            }),
         }
     }
 
     /// `H · input` for a matvec kernel.
     pub fn apply(&self, index: usize, input: &[f64]) -> Result<Vec<f64>, FfiError> {
         let kernel = self.get(index)?;
-        let TirKernel::MatVec { basis, precision, .. } = kernel else {
-            return Err(FfiError::Kind { expected: "matvec kernel", found: kind(kernel) });
+        let TirKernel::MatVec {
+            basis, precision, ..
+        } = kernel
+        else {
+            return Err(FfiError::Kind {
+                expected: "matvec kernel",
+                found: kind(kernel),
+            });
         };
         if *precision != Precision::F64 {
             return Err(FfiError::Precision);
         }
         if input.len() != basis.dim() {
-            return Err(FfiError::Length { expected: basis.dim(), found: input.len() });
+            return Err(FfiError::Length {
+                expected: basis.dim(),
+                found: input.len(),
+            });
         }
-        kernel.apply_matvec_f64(input).ok_or(FfiError::Kind { expected: "real matvec kernel", found: "kernel with a complex action" })
+        kernel.apply_matvec_f64(input).ok_or(FfiError::Kind {
+            expected: "real matvec kernel",
+            found: "kernel with a complex action",
+        })
     }
 }

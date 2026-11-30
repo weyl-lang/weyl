@@ -18,7 +18,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use weyl_mcp::sha256::sha256_hex;
 use weyl_mcp::{
-    ACTION_SCHEMA_VERSION, ActionBudget, ActionEnvelope, ActionKind, PlannedStep, SessionBudget,
+    ACTION_SCHEMA, ActionBudget, ActionEnvelope, ActionKind, PlannedStep, SessionBudget,
 };
 use weyl_num::DetRng;
 
@@ -134,7 +134,10 @@ impl Policy for HeuristicPolicy {
         }
         let &(order, alt_order, size_l) = rungs.get(self.rung as usize)?;
         Some(vec![
-            step("cluster.eval", json!({ "order": order, "alt_order": alt_order })),
+            step(
+                "cluster.eval",
+                json!({ "order": order, "alt_order": alt_order }),
+            ),
             step("oracle.ed", json!({ "size_l": size_l + bump })),
         ])
     }
@@ -285,7 +288,7 @@ pub fn run_policy(
     while let Some(plan) = policy.next(target, &report.attempts) {
         let orders = Orders::of(&plan);
         let action = ActionEnvelope {
-            schema: ACTION_SCHEMA_VERSION.to_string(),
+            schema: ACTION_SCHEMA.to_string(),
             kind: ActionKind::ScheduleSubmit,
             graph: graph.clone(),
             plan,
@@ -370,7 +373,8 @@ pub fn evaluate(
     // Per orders: the first policy that published them, and its document.
     let mut reference: BTreeMap<Orders, (String, Value)> = BTreeMap::new();
     for policy in policies.iter_mut() {
-        let (report, published) = run_policy(source_name, source, &target, policy.as_mut(), budget)?;
+        let (report, published) =
+            run_policy(source_name, source, &target, policy.as_mut(), budget)?;
         for (orders, doc) in published {
             match reference.get(&orders) {
                 Some((first, expected)) if *expected != doc => conflicts.push(format!(
@@ -396,8 +400,15 @@ pub fn evaluate(
 pub fn render(eval: &Evaluation) -> String {
     let mut out = format!(
         "target: order {}, total order {}, ED on L = {}\n{:<16} {:>8} {:>10} {:>6} {:>8} {:>10}  published at target\n",
-        eval.target.order, eval.target.alt_order, eval.target.size_l,
-        "policy", "reached", "wall (s)", "plans", "refused", "rejected"
+        eval.target.order,
+        eval.target.alt_order,
+        eval.target.size_l,
+        "policy",
+        "reached",
+        "wall (s)",
+        "plans",
+        "refused",
+        "rejected"
     );
     for r in &eval.reports {
         out.push_str(&format!(
@@ -412,7 +423,9 @@ pub fn render(eval: &Evaluation) -> String {
         ));
     }
     if eval.consistent() {
-        out.push_str("published results: identical wherever two policies published the same orders\n");
+        out.push_str(
+            "published results: identical wherever two policies published the same orders\n",
+        );
     } else {
         for c in &eval.conflicts {
             out.push_str(&format!("CONFLICT: {c}\n"));

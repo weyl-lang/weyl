@@ -80,14 +80,21 @@ impl Kernels {
         let all = backends();
         let chosen = match backend {
             None => &all[0],
-            Some(name) => all.iter().find(|b| b.name().starts_with(name)).ok_or_else(|| PyValueError::new_err(format!("no solver `{name}` in this build")))?,
+            Some(name) => all
+                .iter()
+                .find(|b| b.name().starts_with(name))
+                .ok_or_else(|| {
+                    PyValueError::new_err(format!("no solver `{name}` in this build"))
+                })?,
         };
         chosen.eigenvalues(n, &a).map_err(raise)
     }
 
     /// The largest disagreement between the spectra computed by the compiled solvers.
     fn cross_check(&self, index: usize) -> PyResult<f64> {
-        cross_check(&self.0, index).map(|(_, worst)| worst).map_err(raise)
+        cross_check(&self.0, index)
+            .map(|(_, worst)| worst)
+            .map_err(raise)
     }
 }
 

@@ -152,13 +152,21 @@ fn groebner_fp(generators: &[FpPoly], p: u64, limits: GroebnerLimits) -> Option<
     }
     let mut reductions = 0;
     while let Some((_, i, j)) = pairs.pop_first() {
-        let lcm = basis[i].leading().expect("nonzero").0.lcm(basis[j].leading().expect("nonzero").0);
+        let lcm = basis[i]
+            .leading()
+            .expect("nonzero")
+            .0
+            .lcm(basis[j].leading().expect("nonzero").0);
         let pending = |a: usize, b: usize| {
             let (a, b) = (a.min(b), a.max(b));
             pairs.iter().any(|(_, x, y)| (*x, *y) == (a, b))
         };
         let redundant = (0..basis.len()).any(|k| {
-            k != i && k != j && basis[k].leading().expect("nonzero").0.divides(&lcm) && !pending(i, k) && !pending(j, k)
+            k != i
+                && k != j
+                && basis[k].leading().expect("nonzero").0.divides(&lcm)
+                && !pending(i, k)
+                && !pending(j, k)
         });
         if redundant {
             continue;
@@ -173,16 +181,29 @@ fn groebner_fp(generators: &[FpPoly], p: u64, limits: GroebnerLimits) -> Option<
         }
     }
     // Minimal and inter-reduced.
-    let leads: Vec<Monomial> = basis.iter().map(|g| g.leading().expect("nonzero").0.clone()).collect();
+    let leads: Vec<Monomial> = basis
+        .iter()
+        .map(|g| g.leading().expect("nonzero").0.clone())
+        .collect();
     let minimal: Vec<FpPoly> = basis
         .iter()
         .enumerate()
-        .filter(|(i, _)| !leads.iter().enumerate().any(|(j, m)| j != *i && m.divides(&leads[*i]) && (*m != leads[*i] || j < *i)))
+        .filter(|(i, _)| {
+            !leads
+                .iter()
+                .enumerate()
+                .any(|(j, m)| j != *i && m.divides(&leads[*i]) && (*m != leads[*i] || j < *i))
+        })
         .map(|(_, g)| g.clone())
         .collect();
     let mut out: Vec<FpPoly> = (0..minimal.len())
         .map(|i| {
-            let others: Vec<FpPoly> = minimal.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, g)| g.clone()).collect();
+            let others: Vec<FpPoly> = minimal
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .map(|(_, g)| g.clone())
+                .collect();
             minimal[i].normal_form(&others, p).monic(p)
         })
         .collect();
@@ -215,7 +236,10 @@ fn primitive_roots(n: u32, p: u64) -> Vec<u64> {
     fn gcd(a: u64, b: u64) -> u64 {
         if b == 0 { a } else { gcd(b, a % b) }
     }
-    (1..=n64).filter(|k| gcd(*k, n64) == 1).map(|k| pow(omega, k, p)).collect()
+    (1..=n64)
+        .filter(|k| gcd(*k, n64) == 1)
+        .map(|k| pow(omega, k, p))
+        .collect()
 }
 
 /// The image of a coefficient under `ζ ↦ ω`; `None` if a denominator vanishes mod `p`.
@@ -250,13 +274,19 @@ fn inverse_vandermonde(nodes: &[u64], p: u64) -> Vec<Vec<u64>> {
         .iter()
         .enumerate()
         .map(|(row, x)| {
-            let mut line: Vec<u64> = (0..d).scan(1u64, |power, _| Some(std::mem::replace(power, mul(*power, *x, p)))).collect();
+            let mut line: Vec<u64> = (0..d)
+                .scan(1u64, |power, _| {
+                    Some(std::mem::replace(power, mul(*power, *x, p)))
+                })
+                .collect();
             line.extend((0..d).map(|col| u64::from(col == row)));
             line
         })
         .collect();
     for col in 0..d {
-        let pivot = (col..d).find(|r| a[*r][col] != 0).expect("distinct nodes: the matrix is invertible");
+        let pivot = (col..d)
+            .find(|r| a[*r][col] != 0)
+            .expect("distinct nodes: the matrix is invertible");
         a.swap(col, pivot);
         let inv = mod_inv_u64(a[col][col], p).expect("nonzero pivot");
         for x in a[col].iter_mut() {
@@ -284,25 +314,40 @@ type Coordinates = Vec<Vec<Vec<u64>>>;
 
 /// The basis at one prime: its shape and coordinates. `Ok(None)` if the prime cannot be
 /// used; `Err` if the reduction limit was reached.
-fn basis_at_prime(generators: &[Poly], n: u32, p: u64, limits: GroebnerLimits) -> Result<Option<(Shape, Coordinates)>, ()> {
+fn basis_at_prime(
+    generators: &[Poly],
+    n: u32,
+    p: u64,
+    limits: GroebnerLimits,
+) -> Result<Option<(Shape, Coordinates)>, ()> {
     let roots = primitive_roots(n, p);
     let mut images: Vec<Vec<FpPoly>> = Vec::with_capacity(roots.len());
     for &omega in &roots {
-        let Some(embedded) = generators.iter().map(|g| embed_poly(g, omega, p)).collect::<Option<Vec<_>>>() else {
+        let Some(embedded) = generators
+            .iter()
+            .map(|g| embed_poly(g, omega, p))
+            .collect::<Option<Vec<_>>>()
+        else {
             return Ok(None);
         };
         images.push(groebner_fp(&embedded, p, limits).ok_or(())?);
     }
     // All embeddings must agree on which monomials lead; the support of the lifted
     // element is the union of the supports.
-    let leads = |basis: &[FpPoly]| -> Vec<Monomial> { basis.iter().map(|g| g.leading().expect("nonzero").0.clone()).collect() };
+    let leads = |basis: &[FpPoly]| -> Vec<Monomial> {
+        basis
+            .iter()
+            .map(|g| g.leading().expect("nonzero").0.clone())
+            .collect()
+    };
     let first = leads(&images[0]);
     if images.iter().any(|basis| leads(basis) != first) {
         return Ok(None);
     }
     let shape: Shape = (0..first.len())
         .map(|i| {
-            let support: BTreeSet<&Monomial> = images.iter().flat_map(|basis| basis[i].0.keys()).collect();
+            let support: BTreeSet<&Monomial> =
+                images.iter().flat_map(|basis| basis[i].0.keys()).collect();
             support.into_iter().cloned().collect()
         })
         .collect();
@@ -314,10 +359,17 @@ fn basis_at_prime(generators: &[Poly], n: u32, p: u64, limits: GroebnerLimits) -
             monomials
                 .iter()
                 .map(|m| {
-                    let values: Vec<u64> = images.iter().map(|basis| basis[i].0.get(m).copied().unwrap_or(0)).collect();
+                    let values: Vec<u64> = images
+                        .iter()
+                        .map(|basis| basis[i].0.get(m).copied().unwrap_or(0))
+                        .collect();
                     inverse
                         .iter()
-                        .map(|row| row.iter().zip(&values).fold(0u64, |acc, (a, v)| (acc + mul(*a, *v, p)) % p))
+                        .map(|row| {
+                            row.iter()
+                                .zip(&values)
+                                .fold(0u64, |acc, (a, v)| (acc + mul(*a, *v, p)) % p)
+                        })
                         .collect()
                 })
                 .collect()
@@ -329,7 +381,10 @@ fn basis_at_prime(generators: &[Poly], n: u32, p: u64, limits: GroebnerLimits) -
 /// The reduced Gröbner basis of the ideal generated by `generators`, computed through
 /// modular images and verified exactly. `None` if no verified basis was found within the
 /// limits; the caller then computes exactly.
-pub fn groebner_modular(generators: &[Poly], limits: GroebnerLimits) -> Option<(Vec<Poly>, ModularReport)> {
+pub fn groebner_modular(
+    generators: &[Poly],
+    limits: GroebnerLimits,
+) -> Option<(Vec<Poly>, ModularReport)> {
     let generators: Vec<&Poly> = generators.iter().filter(|g| !g.is_zero()).collect();
     let first = generators.first()?;
     let (n, vars) = (first.order(), first.vars());
@@ -360,7 +415,12 @@ pub fn groebner_modular(generators: &[Poly], limits: GroebnerLimits) -> Option<(
             None => {
                 residues = coordinates
                     .iter()
-                    .map(|element| element.iter().map(|c| c.iter().map(|x| BigUint::from(*x)).collect()).collect())
+                    .map(|element| {
+                        element
+                            .iter()
+                            .map(|c| c.iter().map(|x| BigUint::from(*x)).collect())
+                            .collect()
+                    })
                     .collect();
                 modulus = BigUint::from(p);
                 shape = Some(new_shape);
@@ -368,7 +428,11 @@ pub fn groebner_modular(generators: &[Poly], limits: GroebnerLimits) -> Option<(
             Some(known) => {
                 // The supports may differ where a coefficient vanishes modulo a prime;
                 // the leading monomials may not.
-                let leads = |s: &Shape| -> Vec<Monomial> { s.iter().map(|m| m.last().expect("nonzero").clone()).collect() };
+                let leads = |s: &Shape| -> Vec<Monomial> {
+                    s.iter()
+                        .map(|m| m.last().expect("nonzero").clone())
+                        .collect()
+                };
                 if leads(known) != leads(&new_shape) {
                     // One of the two is unlucky. Without knowing which, keep the images
                     // collected so far unless they are a single prime's.
@@ -387,24 +451,38 @@ pub fn groebner_modular(generators: &[Poly], limits: GroebnerLimits) -> Option<(
                 let merged: Shape = known
                     .iter()
                     .zip(&new_shape)
-                    .map(|(a, b)| a.iter().chain(b).cloned().collect::<BTreeSet<_>>().into_iter().collect())
+                    .map(|(a, b)| {
+                        a.iter()
+                            .chain(b)
+                            .cloned()
+                            .collect::<BTreeSet<_>>()
+                            .into_iter()
+                            .collect()
+                    })
                     .collect();
-                let inverse = mod_inv_u64(u64::try_from(&modulus % BigUint::from(p)).expect("reduced"), p).expect("distinct primes");
+                let inverse = mod_inv_u64(
+                    u64::try_from(&modulus % BigUint::from(p)).expect("reduced"),
+                    p,
+                )
+                .expect("distinct primes");
                 let mut next: Vec<Vec<Vec<BigUint>>> = Vec::with_capacity(merged.len());
                 for (i, monomials) in merged.iter().enumerate() {
                     let mut element = Vec::with_capacity(monomials.len());
                     for m in monomials {
-                        let old: Vec<BigUint> = known[i]
+                        let old: Vec<BigUint> = known[i].iter().position(|x| x == m).map_or_else(
+                            || vec![BigUint::zero(); degree],
+                            |at| residues[i][at].clone(),
+                        );
+                        let new: Vec<u64> = new_shape[i]
                             .iter()
                             .position(|x| x == m)
-                            .map_or_else(|| vec![BigUint::zero(); degree], |at| residues[i][at].clone());
-                        let new: Vec<u64> =
-                            new_shape[i].iter().position(|x| x == m).map_or_else(|| vec![0; degree], |at| coordinates[i][at].clone());
+                            .map_or_else(|| vec![0; degree], |at| coordinates[i][at].clone());
                         element.push(
                             old.iter()
                                 .zip(&new)
                                 .map(|(a, r)| {
-                                    let a_mod = u64::try_from(a % BigUint::from(p)).expect("reduced");
+                                    let a_mod =
+                                        u64::try_from(a % BigUint::from(p)).expect("reduced");
                                     let t = mul((r + p - a_mod) % p, inverse, p);
                                     a + &modulus * BigUint::from(t)
                                 })
@@ -483,17 +561,25 @@ mod tests {
             assert_eq!(roots.len(), totient(n));
             for w in &roots {
                 assert_eq!(pow(*w, u64::from(n), p), 1);
-                assert!((1..n).all(|k| pow(*w, u64::from(k), p) != 1), "order exactly {n}");
+                assert!(
+                    (1..n).all(|k| pow(*w, u64::from(k), p) != 1),
+                    "order exactly {n}"
+                );
             }
             // Interpolating the images of an element recovers its coordinates.
             let c = (0..totient(n)).fold(Cyclotomic::zero(n), |acc, k| {
-                &acc + &Cyclotomic::root(n, k as i64).scale(&Rational::new_i64(3 * k as i64 - 4, 7).unwrap())
+                &acc + &Cyclotomic::root(n, k as i64)
+                    .scale(&Rational::new_i64(3 * k as i64 - 4, 7).unwrap())
             });
             let values: Vec<u64> = roots.iter().map(|w| embed(&c, *w, p).unwrap()).collect();
             let inverse = inverse_vandermonde(&roots, p);
             for (k, row) in inverse.iter().enumerate() {
-                let coordinate = row.iter().zip(&values).fold(0u64, |acc, (a, v)| (acc + mul(*a, *v, p)) % p);
-                let expected = embed(&Cyclotomic::from_rational(n, c.coeffs()[k].clone()), 1, p).unwrap();
+                let coordinate = row
+                    .iter()
+                    .zip(&values)
+                    .fold(0u64, |acc, (a, v)| (acc + mul(*a, *v, p)) % p);
+                let expected =
+                    embed(&Cyclotomic::from_rational(n, c.coeffs()[k].clone()), 1, p).unwrap();
                 assert_eq!(coordinate, expected, "n = {n}, coordinate {k}");
             }
         }
@@ -509,14 +595,42 @@ mod tests {
         let systems: Vec<Vec<Poly>> = vec![
             // cyclic-3
             vec![
-                poly(1, 3, &[(int(1, 1), &[1]), (int(1, 1), &[0, 1]), (int(1, 1), &[0, 0, 1])]),
-                poly(1, 3, &[(int(1, 1), &[1, 1]), (int(1, 1), &[0, 1, 1]), (int(1, 1), &[1, 0, 1])]),
+                poly(
+                    1,
+                    3,
+                    &[
+                        (int(1, 1), &[1]),
+                        (int(1, 1), &[0, 1]),
+                        (int(1, 1), &[0, 0, 1]),
+                    ],
+                ),
+                poly(
+                    1,
+                    3,
+                    &[
+                        (int(1, 1), &[1, 1]),
+                        (int(1, 1), &[0, 1, 1]),
+                        (int(1, 1), &[1, 0, 1]),
+                    ],
+                ),
                 poly(1, 3, &[(int(1, 1), &[1, 1, 1]), (int(1, -1), &[])]),
             ],
             // denominators and large numbers
             vec![
-                poly(1, 2, &[(int(1, 7), &[2]), (third(1), &[1, 1]), (int(1, -1_000_003), &[])]),
-                poly(1, 2, &[(int(1, 5), &[0, 3]), (int(1, 11), &[1]), (third(1), &[])]),
+                poly(
+                    1,
+                    2,
+                    &[
+                        (int(1, 7), &[2]),
+                        (third(1), &[1, 1]),
+                        (int(1, -1_000_003), &[]),
+                    ],
+                ),
+                poly(
+                    1,
+                    2,
+                    &[(int(1, 5), &[0, 3]), (int(1, 11), &[1]), (third(1), &[])],
+                ),
             ],
             // Q(i): x² + i y, x y − (1 + i)
             vec![
@@ -525,20 +639,39 @@ mod tests {
             ],
             // Q(ζ₃): the idempotents of a twisted group algebra
             vec![
-                poly(3, 2, &[(int(3, 1), &[2]), (w.clone(), &[0, 1]), (third(3), &[])]),
-                poly(3, 2, &[(int(3, 1), &[0, 2]), (&w * &w, &[1]), (int(3, -2), &[])]),
+                poly(
+                    3,
+                    2,
+                    &[(int(3, 1), &[2]), (w.clone(), &[0, 1]), (third(3), &[])],
+                ),
+                poly(
+                    3,
+                    2,
+                    &[(int(3, 1), &[0, 2]), (&w * &w, &[1]), (int(3, -2), &[])],
+                ),
             ],
             // a curve
-            vec![poly(1, 3, &[(int(1, 1), &[1, 1, 0]), (int(1, -1), &[0, 0, 1])])],
+            vec![poly(
+                1,
+                3,
+                &[(int(1, 1), &[1, 1, 0]), (int(1, -1), &[0, 0, 1])],
+            )],
             // the unit ideal
-            vec![poly(4, 1, &[(int(4, 1), &[1])]), poly(4, 1, &[(int(4, 1), &[1]), (i.clone(), &[])])],
+            vec![
+                poly(4, 1, &[(int(4, 1), &[1])]),
+                poly(4, 1, &[(int(4, 1), &[1]), (i.clone(), &[])]),
+            ],
         ];
         for (k, system) in systems.iter().enumerate() {
             let exact = groebner_basis(system, GroebnerLimits::default()).unwrap();
-            let (modular, report) = groebner_modular(system, GroebnerLimits::default()).unwrap_or_else(|| panic!("system {k}"));
+            let (modular, report) = groebner_modular(system, GroebnerLimits::default())
+                .unwrap_or_else(|| panic!("system {k}"));
             assert_eq!(modular, exact, "system {k}");
             assert_eq!(report.embeddings, totient(system[0].order()));
-            assert!(report.primes.len() >= 2, "a lift is verified only after a second prime confirms it");
+            assert!(
+                report.primes.len() >= 2,
+                "a lift is verified only after a second prime confirms it"
+            );
         }
     }
 

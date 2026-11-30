@@ -32,7 +32,11 @@ fn toric_sir() -> (SirModel, weyl_hir::Lattice) {
 
 /// Stage A through `ORD` from the kernel, judged by the free-fermion oracle (layer 4):
 /// `Ok(None)` if every series passes, `Ok(Some(order))` with the lowest rejected order.
-fn layer4(sir: &SirModel, lattice: &weyl_hir::Lattice, tables: &PcutExpansion) -> Result<Option<u32>, ClusterError> {
+fn layer4(
+    sir: &SirModel,
+    lattice: &weyl_hir::Lattice,
+    tables: &PcutExpansion,
+) -> Result<Option<u32>, ClusterError> {
     let roles = ParamRoles::single("x", &["κ₁", "κ₂"], &["J"]);
     let vs = vacuum_energy_series(sir, lattice, &roles, ORD, tables, None)?;
     let hs = one_particle_series(sir, lattice, &roles, ORD, tables, &vs, None)?;
@@ -45,16 +49,25 @@ fn layer4(sir: &SirModel, lattice: &weyl_hir::Lattice, tables: &PcutExpansion) -
     // order 0 stands in for it, as the pipeline's offset subtraction would.
     let mut e0 = vs.per_cell.clone();
     e0[0] = FreeFermionOracle::exact_e0_coeff(0);
-    let mut claims = vec![Claim::FreeFermionGroundEnergy { observable: "e₀".into(), series: series(e0) }];
+    let mut claims = vec![Claim::FreeFermionGroundEnergy {
+        observable: "e₀".into(),
+        series: series(e0),
+    }];
     for (&delta, coeffs) in hs.hops.iter().filter(|(d, _)| **d >= 0) {
-        claims.push(Claim::FreeFermionHopping { observable: format!("t[{delta}]"), delta, series: series(coeffs.clone()) });
+        claims.push(Claim::FreeFermionHopping {
+            observable: format!("t[{delta}]"),
+            delta,
+            series: series(coeffs.clone()),
+        });
     }
     let mut worst: Option<u32> = None;
     for claim in &claims {
         match FreeFermionOracle.check(claim, &Budget::default()) {
             Verdict::Pass => {}
             Verdict::Fail(d) => {
-                let order = d.first_bad_order.expect("the closed form localizes every mismatch");
+                let order = d
+                    .first_bad_order
+                    .expect("the closed form localizes every mismatch");
                 worst = Some(worst.map_or(order, |w| w.min(order)));
             }
             Verdict::Inconclusive { reason } => panic!("{reason}"),
@@ -80,7 +93,10 @@ fn stage_b(
         integers: vec!["J".into()],
         fixed: Some([(SmolStr::new("J"), j)].into_iter().collect()),
     };
-    let tables = mutate(&PcutExpansion::with_order(&delta_q_values(sir, lattice, &roles)?, 5));
+    let tables = mutate(&PcutExpansion::with_order(
+        &delta_q_values(sir, lattice, &roles)?,
+        5,
+    ));
     let vs = vacuum_energy_series(sir, lattice, &roles, 5, &tables, None)?;
     let hs = one_particle_series(sir, lattice, &roles, 5, &tables, &vs, None)?;
     // Order 0 of the density is the unperturbed boundary energy per cell, −1.
@@ -115,7 +131,9 @@ fn layer5(hir: &weyl_hir::HirModule, j: i64, series: &[Terms; 3]) -> Option<u32>
         size_l: 8,
         height_w: 2,
         vars: VARS.iter().map(SmolStr::new).collect(),
-        fixed: [(SmolStr::new("J"), Rational::from_i64(j))].into_iter().collect(),
+        fixed: [(SmolStr::new("J"), Rational::from_i64(j))]
+            .into_iter()
+            .collect(),
         observables: vec![
             EdObservable {
                 name: "e₀".into(),
@@ -128,7 +146,10 @@ fn layer5(hir: &weyl_hir::HirModule, j: i64, series: &[Terms; 3]) -> Option<u32>
             gap("ω(π)", Momentum::Pi, &series[2]),
         ],
         band: None,
-        rays: vec![vec![q(1, 1), q(1, 1), q(1, 1)], vec![q(1, 2), q(1, 1), q(-1, 2)]],
+        rays: vec![
+            vec![q(1, 1), q(1, 1), q(1, 1)],
+            vec![q(1, 2), q(1, 1), q(-1, 2)],
+        ],
         t_values: default_t_values(),
         precision: weyl_tir::Precision::DoubleDouble,
     }));
@@ -168,7 +189,9 @@ fn stage_a_tables() -> PcutExpansion {
 fn clean_kernel_passes_both_layers() {
     let (sir, lattice) = toric_sir();
     assert_eq!(layer4(&sir, &lattice, &stage_a_tables()).unwrap(), None);
-    let hir = CompileSession::from_source("toric_boundary.weyl", TORIC).check().hir;
+    let hir = CompileSession::from_source("toric_boundary.weyl", TORIC)
+        .check()
+        .hir;
     for j in [1, 2] {
         let series = stage_b(&sir, &lattice, j, &|t| t.clone()).unwrap();
         assert_eq!(layer5(&hir, j, &series), None, "J = {j}");
@@ -208,7 +231,11 @@ fn flipped_coefficient_is_rejected_at_its_order_by_the_closed_form() {
         ));
         // …and without that check the oracle rejects them at order 4 all the same.
         let _unchecked = weyl_series::fault::past_self_checks();
-        assert_eq!(layer4(&sir, &lattice, &mutated).unwrap(), Some(4), "flipped C{m:?}");
+        assert_eq!(
+            layer4(&sir, &lattice, &mutated).unwrap(),
+            Some(4),
+            "flipped C{m:?}"
+        );
     }
     // A sequence that annihilates both the vacuum and a single particle is never
     // consulted in these blocks; flipping it changes no published number.
@@ -220,13 +247,21 @@ fn flipped_coefficient_is_rejected_at_its_order_by_the_closed_form() {
 #[test]
 fn flipped_coefficient_is_rejected_at_its_order_by_exact_diagonalization() {
     let (sir, lattice) = toric_sir();
-    let hir = CompileSession::from_source("toric_boundary.weyl", TORIC).check().hir;
+    let hir = CompileSession::from_source("toric_boundary.weyl", TORIC)
+        .check()
+        .hir;
     let clean = stage_b(&sir, &lattice, 2, &|t| t.clone()).unwrap();
     for m in [vec![-2, 2], vec![-4, 4], vec![-2, 0, 2], vec![-4, 2, 2]] {
-        let mutated =
-            stage_b(&sir, &lattice, 2, &|t| t.with_flipped_sign(&m).expect("an entry")).unwrap();
+        let mutated = stage_b(&sir, &lattice, 2, &|t| {
+            t.with_flipped_sign(&m).expect("an entry")
+        })
+        .unwrap();
         assert_eq!(lowest_difference(&clean, &mutated), Some(m.len() as u32));
-        assert_eq!(layer5(&hir, 2, &mutated), Some(m.len() as u32), "flipped C{m:?}");
+        assert_eq!(
+            layer5(&hir, 2, &mutated),
+            Some(m.len() as u32),
+            "flipped C{m:?}"
+        );
     }
 }
 
@@ -287,7 +322,9 @@ fn wrong_pauli_phase_entry_is_rejected_at_first_order() {
 fn missing_stabilizer_generator_is_rejected_where_the_damage_starts() {
     use weyl_series::fault::inject_past_self_checks;
     let (sir, lattice) = toric_sir();
-    let hir = CompileSession::from_source("toric_boundary.weyl", TORIC).check().hir;
+    let hir = CompileSession::from_source("toric_boundary.weyl", TORIC)
+        .check()
+        .hir;
     // Stage A: an operator that flips one P instead of two changes Q by an odd amount,
     // which the kernel's selection rule refuses outright.
     for nth in 0..3 {
@@ -315,6 +352,10 @@ fn missing_stabilizer_generator_is_rejected_where_the_damage_starts() {
             stage_b(&sir, &lattice, 1, &|t| t.clone()).unwrap()
         };
         let start = lowest_difference(&clean, &mutated).expect("the mutation changes the series");
-        assert_eq!(layer5(&hir, 1, &mutated), Some(start), "generator {nth} lost");
+        assert_eq!(
+            layer5(&hir, 1, &mutated),
+            Some(start),
+            "generator {nth} lost"
+        );
     }
 }

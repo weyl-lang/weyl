@@ -48,7 +48,10 @@ pub struct Centralizer {
 impl Centralizer {
     /// The value of irreducible character `irrep` of `Z(a)` at the element `g` of `G`.
     fn value(&self, irrep: usize, g: u32) -> &Cyclotomic {
-        let local = self.elements.binary_search(&g).expect("an element of the centralizer");
+        let local = self
+            .elements
+            .binary_search(&g)
+            .expect("an element of the centralizer");
         self.table.value(irrep, local as u32)
     }
 }
@@ -181,7 +184,10 @@ impl QuantumDouble {
     /// A readable label: flux class representative and charge index.
     pub fn anyon_name(&self, i: usize) -> String {
         let a = &self.anyons[i];
-        format!("[{}; {}]", self.centralizers[a.class].representative, a.irrep)
+        format!(
+            "[{}; {}]",
+            self.centralizers[a.class].representative, a.irrep
+        )
     }
 
     /// The vacuum: trivial flux, trivial charge.
@@ -195,7 +201,9 @@ impl QuantumDouble {
             .map(|i| {
                 (0..m)
                     .map(|j| {
-                        (0..m).fold(Cyclotomic::zero(self.n), |acc, k| &acc + &(&a[i][k] * &b[k][j]))
+                        (0..m).fold(Cyclotomic::zero(self.n), |acc, k| {
+                            &acc + &(&a[i][k] * &b[k][j])
+                        })
                     })
                     .collect()
             })
@@ -206,8 +214,9 @@ impl QuantumDouble {
     pub fn conjugate(&self, i: usize) -> Option<usize> {
         let row: Vec<Cyclotomic> = (0..self.n_anyons())
             .map(|j| {
-                (0..self.n_anyons())
-                    .fold(Cyclotomic::zero(self.n), |acc, k| &acc + &(&self.s[i][k] * &self.s[k][j]))
+                (0..self.n_anyons()).fold(Cyclotomic::zero(self.n), |acc, k| {
+                    &acc + &(&self.s[i][k] * &self.s[k][j])
+                })
             })
             .collect();
         let at = row.iter().position(Cyclotomic::is_one)?;
@@ -238,9 +247,14 @@ impl QuantumDouble {
         }
         for i in 0..m {
             // The first row is d_a / |G|.
-            let expected = Rational::new_i64(i64::from(self.anyons[i].dim), order).expect("|G| > 0");
+            let expected =
+                Rational::new_i64(i64::from(self.anyons[i].dim), order).expect("|G| > 0");
             if self.s[0][i].as_rational() != Some(expected) {
-                return Err(format!("S_{{1,{}}} = {} is not d/|G|", self.anyon_name(i), self.s[0][i]));
+                return Err(format!(
+                    "S_{{1,{}}} = {} is not d/|G|",
+                    self.anyon_name(i),
+                    self.s[0][i]
+                ));
             }
             for j in 0..m {
                 if self.s[i][j] != self.s[j][i] {
@@ -248,23 +262,32 @@ impl QuantumDouble {
                 }
             }
             if !self.t[i].pow(self.n).is_one() {
-                return Err(format!("T_{i} = {} is not an {}-th root of unity", self.t[i], self.n));
+                return Err(format!(
+                    "T_{i} = {} is not an {}-th root of unity",
+                    self.t[i], self.n
+                ));
             }
         }
         if !self.t[0].is_one() {
             return Err("the vacuum has nontrivial spin".to_string());
         }
         let identity = |i: usize, j: usize| {
-            if i == j { Cyclotomic::one(self.n) } else { Cyclotomic::zero(self.n) }
+            if i == j {
+                Cyclotomic::one(self.n)
+            } else {
+                Cyclotomic::zero(self.n)
+            }
         };
-        let s_dagger: Vec<Vec<Cyclotomic>> =
-            (0..m).map(|i| (0..m).map(|j| self.s[j][i].conj()).collect()).collect();
+        let s_dagger: Vec<Vec<Cyclotomic>> = (0..m)
+            .map(|i| (0..m).map(|j| self.s[j][i].conj()).collect())
+            .collect();
         let unitary = self.mat_mul(&self.s, &s_dagger);
         if (0..m).any(|i| (0..m).any(|j| unitary[i][j] != identity(i, j))) {
             return Err("S is not unitary".to_string());
         }
-        let st: Vec<Vec<Cyclotomic>> =
-            (0..m).map(|i| (0..m).map(|j| &self.s[i][j] * &self.t[j]).collect()).collect();
+        let st: Vec<Vec<Cyclotomic>> = (0..m)
+            .map(|i| (0..m).map(|j| &self.s[i][j] * &self.t[j]).collect())
+            .collect();
         let st3 = self.mat_mul(&self.mat_mul(&st, &st), &st);
         let s2 = self.mat_mul(&self.s, &self.s);
         if st3 != s2 {
@@ -275,7 +298,10 @@ impl QuantumDouble {
             let j = self
                 .conjugate(i)
                 .ok_or_else(|| format!("row {i} of S² is not a unit vector"))?;
-            if self.conjugate(j) != Some(i) || self.t[i] != self.t[j] || self.anyons[i].dim != self.anyons[j].dim {
+            if self.conjugate(j) != Some(i)
+                || self.t[i] != self.t[j]
+                || self.anyons[i].dim != self.anyons[j].dim
+            {
                 return Err(format!("charge conjugation is inconsistent at {i}"));
             }
         }
@@ -293,9 +319,9 @@ impl QuantumDouble {
             for j in i..m {
                 let mut dim = 0u64;
                 for k in 0..m {
-                    let nijk = self
-                        .fusion(i, j, k)
-                        .ok_or_else(|| format!("N_{{{i},{j}}}^{k} is not a non-negative integer"))?;
+                    let nijk = self.fusion(i, j, k).ok_or_else(|| {
+                        format!("N_{{{i},{j}}}^{k} is not a non-negative integer")
+                    })?;
                     if i == 0 && nijk != u32::from(j == k) {
                         return Err(format!("the vacuum is not the unit at ({j}, {k})"));
                     }
@@ -327,9 +353,10 @@ impl QuantumDouble {
                 let mut fixed = Cyclotomic::zero(self.n);
                 for &x in &cosets {
                     let x_inv = g.inverse(x);
-                    let (Some(h), Some(k)) =
-                        (local(g.conjugate(a, x_inv)), local(g.conjugate(zeta, x_inv)))
-                    else {
+                    let (Some(h), Some(k)) = (
+                        local(g.conjugate(a, x_inv)),
+                        local(g.conjugate(zeta, x_inv)),
+                    ) else {
                         continue;
                     };
                     let phase = Cyclotomic::root_of_unity(
@@ -367,13 +394,21 @@ impl QuantumDouble {
         if k[0] != 1 {
             return Err(format!("the vacuum appears {} times", k[0]));
         }
-        let dim: u64 = k.iter().zip(&self.anyons).map(|(k, a)| u64::from(*k) * u64::from(a.dim)).sum();
+        let dim: u64 = k
+            .iter()
+            .zip(&self.anyons)
+            .map(|(k, a)| u64::from(*k) * u64::from(a.dim))
+            .sum();
         if dim != u64::from(self.group.order) {
             return Err(format!("Σ K_a d_a = {dim}, expected {}", self.group.order));
         }
         for i in 0..m {
             if k[i] != 0 && !self.t[i].is_one() {
-                return Err(format!("{} has spin {} but appears in the algebra", self.anyon_name(i), self.t[i]));
+                return Err(format!(
+                    "{} has spin {} but appears in the algebra",
+                    self.anyon_name(i),
+                    self.t[i]
+                ));
             }
             let sk = (0..m).fold(Cyclotomic::zero(self.n), |acc, j| {
                 &acc + &self.s[i][j].scale(&Rational::from_i64(i64::from(k[j])))
@@ -413,7 +448,9 @@ impl QuantumDouble {
                 }
                 let multiplicities = self.multiplicities(&subgroup, &cocycle)?;
                 self.check_modular_invariant(&multiplicities).map_err(|e| {
-                    format!("the algebra of ({subgroup:?}, {class:?}) is not modular invariant: {e}")
+                    format!(
+                        "the algebra of ({subgroup:?}, {class:?}) is not modular invariant: {e}"
+                    )
                 })?;
                 out.push(LagrangianAlgebra {
                     subgroup: subgroup.clone(),
@@ -433,7 +470,11 @@ impl QuantumDouble {
         let r = self.centralizers[anyon.class].representative;
         self.classes[anyon.class]
             .iter()
-            .map(|c| (0..g.order).find(|p| g.conjugate(r, *p) == *c).expect("conjugate to the representative"))
+            .map(|c| {
+                (0..g.order)
+                    .find(|p| g.conjugate(r, *p) == *c)
+                    .expect("conjugate to the representative")
+            })
             .collect()
     }
 
@@ -446,7 +487,11 @@ impl QuantumDouble {
         for p in self.transversal(anyon) {
             for &z in &centralizer.elements {
                 let chi = centralizer.value(anyon.irrep, z);
-                out.add_term(g.conjugate(z, p), g.conjugate(centralizer.representative, p), chi);
+                out.add_term(
+                    g.conjugate(z, p),
+                    g.conjugate(centralizer.representative, p),
+                    chi,
+                );
             }
         }
         out
@@ -459,13 +504,18 @@ impl QuantumDouble {
         let centralizer = &self.centralizers[anyon.class];
         let norm = Cyclotomic::from_rational(
             self.n,
-            Rational::new_i64(i64::from(anyon.dim), i64::from(g.order)).expect("groups are not empty"),
+            Rational::new_i64(i64::from(anyon.dim), i64::from(g.order))
+                .expect("groups are not empty"),
         );
         let mut out = crate::ribbon::RibbonElement::zero(self.n);
         for p in self.transversal(anyon) {
             for &z in &centralizer.elements {
                 let chi = centralizer.value(anyon.irrep, z).conj();
-                out.add_term(g.conjugate(centralizer.representative, p), g.conjugate(z, p), &(&chi * &norm));
+                out.add_term(
+                    g.conjugate(centralizer.representative, p),
+                    g.conjugate(z, p),
+                    &(&chi * &norm),
+                );
             }
         }
         out
@@ -473,7 +523,10 @@ impl QuantumDouble {
 
     /// Ground-state degeneracy on a cylinder between two gapped boundaries: `Σ_a K_a K'_a`.
     pub fn cylinder_degeneracy(&self, k: &[u32], k_prime: &[u32]) -> u64 {
-        k.iter().zip(k_prime).map(|(a, b)| u64::from(*a) * u64::from(*b)).sum()
+        k.iter()
+            .zip(k_prime)
+            .map(|(a, b)| u64::from(*a) * u64::from(*b))
+            .sum()
     }
 }
 
@@ -499,9 +552,21 @@ mod tests {
             (z2z2(), 16, vec![1; 16]),
             (FinGroup::cyclic(3), 9, vec![1; 9]),
             (FinGroup::symmetric(3), 8, vec![1, 1, 2, 2, 2, 2, 3, 3]),
-            (FinGroup::dihedral(4), 22, [vec![1; 8], vec![2; 14]].concat()),
-            (FinGroup::quaternion(), 22, [vec![1; 8], vec![2; 14]].concat()),
-            (FinGroup::alternating(4), 14, vec![1, 1, 1, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4]),
+            (
+                FinGroup::dihedral(4),
+                22,
+                [vec![1; 8], vec![2; 14]].concat(),
+            ),
+            (
+                FinGroup::quaternion(),
+                22,
+                [vec![1; 8], vec![2; 14]].concat(),
+            ),
+            (
+                FinGroup::alternating(4),
+                14,
+                vec![1, 1, 1, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4],
+            ),
         ];
         for (group, anyons, dims) in cases {
             let name = group.name.clone();
@@ -523,7 +588,9 @@ mod tests {
         assert_eq!(spins, [q(1), q(1), q(1), q(-1)]);
         let half = |x: i64| Some(Rational::new_i64(x, 2).unwrap());
         let s: Vec<Vec<Option<Rational>>> =
-            d.s.iter().map(|row| row.iter().map(Cyclotomic::as_rational).collect()).collect();
+            d.s.iter()
+                .map(|row| row.iter().map(Cyclotomic::as_rational).collect())
+                .collect();
         assert_eq!(s[1], [half(1), half(1), half(-1), half(-1)]);
         assert_eq!(s[2], [half(1), half(-1), half(1), half(-1)]);
         assert_eq!(s[3], [half(1), half(-1), half(-1), half(1)]);
@@ -548,13 +615,19 @@ mod tests {
         }
         // A three-dimensional anyon squared contains every anyon of dimension ≤ 2 with
         // spin 1 … in total dimension 9.
-        let total: u32 = (0..8).map(|k| d.fusion(dim3[0], dim3[0], k).unwrap() * d.anyons[k].dim).sum();
+        let total: u32 = (0..8)
+            .map(|k| d.fusion(dim3[0], dim3[0], k).unwrap() * d.anyons[k].dim)
+            .sum();
         assert_eq!(total, 9);
         // Spins: the two 3-dimensional anyons are a boson and a fermion.
-        let spins: BTreeSet<Option<Rational>> = dim3.iter().map(|i| d.t[*i].as_rational()).collect();
+        let spins: BTreeSet<Option<Rational>> =
+            dim3.iter().map(|i| d.t[*i].as_rational()).collect();
         assert_eq!(spins.len(), 2);
         // The Z₃ fluxes carry spins 1, ζ₃, ζ₃².
-        let cubic = dim2.iter().filter(|i| d.t[**i].as_rational().is_none()).count();
+        let cubic = dim2
+            .iter()
+            .filter(|i| d.t[**i].as_rational().is_none())
+            .count();
         assert_eq!(cubic, 2);
     }
 
@@ -579,21 +652,32 @@ mod tests {
             assert_eq!(algebras.len(), count, "{name}");
             for algebra in &algebras {
                 d.check_modular_invariant(&algebra.multiplicities).unwrap();
-                assert!(algebra.cocycle.is_cocycle(&d.group.subgroup(&algebra.subgroup)));
+                assert!(
+                    algebra
+                        .cocycle
+                        .is_cocycle(&d.group.subgroup(&algebra.subgroup))
+                );
             }
             // The two canonical boundaries: H = 1 condenses all charges, H = G all fluxes.
             let charge = &algebras[0];
             assert_eq!(charge.subgroup, [0]);
             for (i, a) in d.anyons.iter().enumerate() {
                 let expected = if a.class == 0 { a.dim } else { 0 };
-                assert_eq!(charge.multiplicities[i], expected, "{name}: charge condensate");
+                assert_eq!(
+                    charge.multiplicities[i], expected,
+                    "{name}: charge condensate"
+                );
             }
             let flux = algebras
                 .iter()
                 .find(|a| a.subgroup.len() == order as usize && a.cocycle.is_trivial())
                 .unwrap();
             for (i, a) in d.anyons.iter().enumerate() {
-                assert_eq!(flux.multiplicities[i], u32::from(a.irrep == 0), "{name}: flux condensate");
+                assert_eq!(
+                    flux.multiplicities[i],
+                    u32::from(a.irrep == 0),
+                    "{name}: flux condensate"
+                );
             }
         }
     }
@@ -604,7 +688,12 @@ mod tests {
         // cocycles) the degeneracy Σ_a K_a K'_a is the number of simple H–K bimodule
         // objects: one for every double coset H x K and irreducible representation of
         // its stabilizer H ∩ xKx⁻¹. This count uses no modular data at all.
-        for group in [FinGroup::symmetric(3), FinGroup::dihedral(4), z2z2(), FinGroup::alternating(4)] {
+        for group in [
+            FinGroup::symmetric(3),
+            FinGroup::dihedral(4),
+            z2z2(),
+            FinGroup::alternating(4),
+        ] {
             let d = double(group);
             let g = &d.group;
             let algebras: Vec<LagrangianAlgebra> = d
@@ -670,42 +759,83 @@ mod duality_tests {
     use super::*;
     use crate::ribbon::RibbonElement;
 
-    fn combination(double: &QuantumDouble, coefficients: impl Fn(usize) -> Cyclotomic, of: impl Fn(usize) -> RibbonElement) -> RibbonElement {
-        (0..double.anyons.len()).fold(RibbonElement::zero(double.n), |acc, b| acc.add(&of(b).scale(&coefficients(b))))
+    fn combination(
+        double: &QuantumDouble,
+        coefficients: impl Fn(usize) -> Cyclotomic,
+        of: impl Fn(usize) -> RibbonElement,
+    ) -> RibbonElement {
+        (0..double.anyons.len()).fold(RibbonElement::zero(double.n), |acc, b| {
+            acc.add(&of(b).scale(&coefficients(b)))
+        })
     }
 
     #[test]
     fn probing_and_creating_operators_are_dual() {
-        for group in [FinGroup::cyclic(2), FinGroup::symmetric(3), FinGroup::dihedral(4), FinGroup::quaternion()] {
+        for group in [
+            FinGroup::cyclic(2),
+            FinGroup::symmetric(3),
+            FinGroup::dihedral(4),
+            FinGroup::quaternion(),
+        ] {
             let double = QuantumDouble::new(group.clone()).unwrap();
             let order = Cyclotomic::from_i64(double.n, i64::from(group.order));
-            let rational = |num: i64, den: i64| Cyclotomic::from_rational(double.n, Rational::new_i64(num, den).unwrap());
-            let m: Vec<RibbonElement> = (0..double.anyons.len()).map(|a| double.creating(a)).collect();
-            let p: Vec<RibbonElement> = (0..double.anyons.len()).map(|a| double.probing(a)).collect();
+            let rational = |num: i64, den: i64| {
+                Cyclotomic::from_rational(double.n, Rational::new_i64(num, den).unwrap())
+            };
+            let m: Vec<RibbonElement> = (0..double.anyons.len())
+                .map(|a| double.creating(a))
+                .collect();
+            let p: Vec<RibbonElement> = (0..double.anyons.len())
+                .map(|a| double.probing(a))
+                .collect();
             for a in 0..double.anyons.len() {
                 let dim = i64::from(double.anyons[a].dim);
                 // Eq. (40), traced: P = dim/|G| · S[M].
-                assert_eq!(p[a], m[a].s(&group).scale(&rational(dim, i64::from(group.order))), "{} anyon {a}", group.name);
+                assert_eq!(
+                    p[a],
+                    m[a].s(&group).scale(&rational(dim, i64::from(group.order))),
+                    "{} anyon {a}",
+                    group.name
+                );
                 // Eq. (66): S[M^a] = Σ_b S_{b,a} M^b, with the unitary S-matrix of D(G).
                 let unitary = combination(&double, |b| double.s[b][a].clone(), |b| m[b].clone());
-                assert_eq!(m[a].s(&group), unitary, "{}: Eq. (66) with the unitary S-matrix, anyon {a}", group.name);
+                assert_eq!(
+                    m[a].s(&group),
+                    unitary,
+                    "{}: Eq. (66) with the unitary S-matrix, anyon {a}",
+                    group.name
+                );
                 // Eq. (67): P^a = dim/|G| Σ_b S_{a,b} M^b.
-                let rhs = combination(&double, |b| double.s[a][b].clone(), |b| m[b].clone()).scale(&rational(dim, i64::from(group.order)));
+                let rhs = combination(&double, |b| double.s[a][b].clone(), |b| m[b].clone())
+                    .scale(&rational(dim, i64::from(group.order)));
                 assert_eq!(p[a], rhs, "{}: Eq. (67), anyon {a}", group.name);
                 // The inverse relation: M^a = Σ_b conj S_{a,b} S[M^b] = |G| Σ_b conj S_{a,b} P^b / dim_b.
                 let inverse = combination(&double, |b| double.s[a][b].conj(), |b| m[b].s(&group));
-                assert_eq!(m[a], inverse, "{}: the inverse of Eq. (66), anyon {a}", group.name);
+                assert_eq!(
+                    m[a], inverse,
+                    "{}: the inverse of Eq. (66), anyon {a}",
+                    group.name
+                );
                 let through_p = combination(
                     &double,
                     |b| &double.s[a][b].conj() * &rational(1, i64::from(double.anyons[b].dim)),
                     |b| p[b].clone(),
                 )
                 .scale(&order);
-                assert_eq!(m[a], through_p, "{}: Eq. (68), second form, anyon {a}", group.name);
+                assert_eq!(
+                    m[a], through_p,
+                    "{}: Eq. (68), second form, anyon {a}",
+                    group.name
+                );
                 // Eq. (68) as printed has |G| in front of Σ_b conj S_{a,b} S[M^b] as well;
                 // with the unitary S-matrix that is |G| times too large.
                 if group.order > 1 {
-                    assert_ne!(m[a], inverse.scale(&order), "{}: Eq. (68), first form as printed", group.name);
+                    assert_ne!(
+                        m[a],
+                        inverse.scale(&order),
+                        "{}: Eq. (68), first form as printed",
+                        group.name
+                    );
                 }
             }
             // Appendix D: a boundary of type K has |K\\G/K| sectors. The same number is
@@ -713,7 +843,9 @@ mod duality_tests {
             // of the orbits of K × K on G.
             for k in group.subgroups() {
                 let cosets = group.double_cosets(&k, &k) as u64;
-                let n = double.multiplicities(&k, &Cocycle::trivial(k.len() as u32)).unwrap();
+                let n = double
+                    .multiplicities(&k, &Cocycle::trivial(k.len() as u32))
+                    .unwrap();
                 let charges: u64 = double
                     .anyons
                     .iter()
@@ -725,9 +857,20 @@ mod duality_tests {
                 let fixed: u64 = k
                     .iter()
                     .flat_map(|a| k.iter().map(move |b| (*a, *b)))
-                    .map(|(a, b)| (0..group.order).filter(|v| group.multiply(group.multiply(a, *v), group.inverse(b)) == *v).count() as u64)
+                    .map(|(a, b)| {
+                        (0..group.order)
+                            .filter(|v| {
+                                group.multiply(group.multiply(a, *v), group.inverse(b)) == *v
+                            })
+                            .count() as u64
+                    })
                     .sum();
-                assert_eq!(cosets * (k.len() * k.len()) as u64, fixed, "{} K = {k:?}", group.name);
+                assert_eq!(
+                    cosets * (k.len() * k.len()) as u64,
+                    fixed,
+                    "{} K = {k:?}",
+                    group.name
+                );
             }
             // The probing operators are orthogonal idempotents of the ribbon algebra.
             for a in 0..double.anyons.len() {

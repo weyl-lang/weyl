@@ -34,7 +34,9 @@ impl Write for Shared {
 }
 
 fn golden_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("golden")
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("golden")
 }
 
 fn updating() -> bool {
@@ -49,7 +51,7 @@ fn record(stem: &Path, budget: SessionBudget, plans: &[Value]) {
     let mut results = String::new();
     for plan in plans {
         let action = serde_json::from_value(json!({
-            "schema": "weyl.action/v1",
+            "schema": "weyl.action",
             "kind": "schedule.submit",
             "graph": session.graph_id(),
             "plan": plan,
@@ -64,7 +66,11 @@ fn record(stem: &Path, budget: SessionBudget, plans: &[Value]) {
     drop(session);
     std::fs::create_dir_all(stem.parent().unwrap()).unwrap();
     std::fs::write(stem.with_extension("jsonl"), &*sink.0.lock().unwrap()).unwrap();
-    std::fs::write(stem.with_extension("sha256"), sha256_hex(results.as_bytes()) + "\n").unwrap();
+    std::fs::write(
+        stem.with_extension("sha256"),
+        sha256_hex(results.as_bytes()) + "\n",
+    )
+    .unwrap();
     std::fs::write(stem.with_extension("results.txt"), results).unwrap();
 }
 
@@ -77,14 +83,29 @@ fn check(stem: &Path) -> Vec<Value> {
     assert!(!replayed.is_empty());
     let mut text = String::new();
     for r in &replayed {
-        assert!(r.matches, "{}: action {} did not reproduce its logged hash", stem.display(), r.seq);
+        assert!(
+            r.matches,
+            "{}: action {} did not reproduce its logged hash",
+            stem.display(),
+            r.seq
+        );
         text.push_str(&r.result.to_string());
         text.push('\n');
     }
     let golden = std::fs::read_to_string(stem.with_extension("results.txt")).unwrap();
-    assert_eq!(text, golden, "{}: results differ from the golden text", stem.display());
+    assert_eq!(
+        text,
+        golden,
+        "{}: results differ from the golden text",
+        stem.display()
+    );
     let hash = std::fs::read_to_string(stem.with_extension("sha256")).unwrap();
-    assert_eq!(sha256_hex(text.as_bytes()), hash.trim(), "{}", stem.display());
+    assert_eq!(
+        sha256_hex(text.as_bytes()),
+        hash.trim(),
+        "{}",
+        stem.display()
+    );
     replayed.into_iter().map(|r| r.result).collect()
 }
 
@@ -129,7 +150,10 @@ fn golden_session_replays_byte_for_byte() {
         assert_eq!(r["status"], "completed");
         let verdicts = r["verdicts"].as_array().unwrap();
         assert_eq!(verdicts.len(), 2, "{verdicts:?}");
-        assert!(verdicts.iter().all(|v| v["verdict"] == "pass"), "{verdicts:?}");
+        assert!(
+            verdicts.iter().all(|v| v["verdict"] == "pass"),
+            "{verdicts:?}"
+        );
     }
     assert_eq!(results[0]["series"], results[1]["series"]);
     assert_eq!(results[0]["estimates"], results[1]["estimates"]);
@@ -145,7 +169,10 @@ fn a_golden_text_edited_by_hand_is_detected() {
     let hash = std::fs::read_to_string(stem.with_extension("sha256")).unwrap();
     assert_eq!(sha256_hex(golden.as_bytes()), hash.trim());
     let tampered = golden.replacen("-1/64", "-1/65", 1);
-    assert_ne!(tampered, golden, "the golden text has the Stage A coefficient −1/64");
+    assert_ne!(
+        tampered, golden,
+        "the golden text has the Stage A coefficient −1/64"
+    );
     assert_ne!(sha256_hex(tampered.as_bytes()), hash.trim());
 }
 

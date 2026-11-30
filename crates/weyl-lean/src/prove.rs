@@ -21,7 +21,7 @@ use weyl_mcp::sha256::sha256_hex;
 use crate::lean::{LeanProject, Severity, forbidden_word, foreign_axioms};
 use crate::translate::LeanStatement;
 
-pub const LOG_SCHEMA: &str = "weyl.lean-replay/v1";
+pub const LOG_SCHEMA: &str = "weyl.lean-replay";
 
 /// Limits on one proof attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,7 +55,10 @@ pub enum GoalState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Outcome {
     /// Lean's kernel accepted the proof; `axioms` is everything it rests on.
-    Proved { axioms: Vec<String>, source_sha256: String },
+    Proved {
+        axioms: Vec<String>,
+        source_sha256: String,
+    },
     /// The budget ran out or the proposer gave up; these goals remain.
     Open { goals: String },
     /// The proof was refused: an error, a forbidden word, or a foreign axiom.
@@ -106,8 +109,8 @@ impl ProofLog {
 
     pub fn from_jsonl(text: &str) -> Result<Self, String> {
         let mut lines = text.lines().filter(|l| !l.trim().is_empty());
-        let header: LogHeader =
-            serde_json::from_str(lines.next().ok_or("empty proof log")?).map_err(|e| format!("proof log header: {e}"))?;
+        let header: LogHeader = serde_json::from_str(lines.next().ok_or("empty proof log")?)
+            .map_err(|e| format!("proof log header: {e}"))?;
         if header.schema != LOG_SCHEMA {
             return Err(format!("unsupported proof log schema `{}`", header.schema));
         }
@@ -125,7 +128,9 @@ impl ProofLog {
     /// not an error are not distinguishable from the hashes alone, so replay re-applies
     /// every call and compares.
     pub fn calls(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.entries.iter().map(|e| (e.tool.as_str(), e.input.as_str()))
+        self.entries
+            .iter()
+            .map(|e| (e.tool.as_str(), e.input.as_str()))
     }
 }
 
@@ -144,7 +149,12 @@ pub struct Sandbox {
 }
 
 impl Sandbox {
-    pub fn new(project: &LeanProject, theorem: &str, statement: LeanStatement, budget: ProofBudget) -> Self {
+    pub fn new(
+        project: &LeanProject,
+        theorem: &str,
+        statement: LeanStatement,
+        budget: ProofBudget,
+    ) -> Self {
         let text = statement.signature();
         let (lean_toolchain, mathlib_rev) = project.versions();
         Self {
@@ -188,11 +198,16 @@ impl Sandbox {
     }
 
     pub fn exhausted(&self) -> bool {
-        self.steps >= self.budget.max_steps || self.started.elapsed() >= Duration::from_secs(self.budget.max_seconds)
+        self.steps >= self.budget.max_steps
+            || self.started.elapsed() >= Duration::from_secs(self.budget.max_seconds)
     }
 
     fn record<T: Serialize>(&mut self, tool: &str, input: &str, result: &T) {
-        let previous = self.log.entries.last().map_or("", |e| e.result_sha256.as_str());
+        let previous = self
+            .log
+            .entries
+            .last()
+            .map_or("", |e| e.result_sha256.as_str());
         let chained = serde_json::json!({
             "statement": self.log.header.statement_sha256,
             "previous": previous,
@@ -204,7 +219,11 @@ impl Sandbox {
             tool: tool.to_string(),
             input: input.to_string(),
             input_sha256: sha256_hex(chained.to_string().as_bytes()),
-            result_sha256: sha256_hex(serde_json::to_string(result).expect("plain data").as_bytes()),
+            result_sha256: sha256_hex(
+                serde_json::to_string(result)
+                    .expect("plain data")
+                    .as_bytes(),
+            ),
         };
         self.log.entries.push(entry);
     }
@@ -285,7 +304,10 @@ impl Sandbox {
     pub fn search_lemma(&mut self, query: &str, limit: usize) -> Result<Vec<String>, String> {
         let words: Vec<String> = query
             .split_whitespace()
-            .filter(|w| w.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '.'))
+            .filter(|w| {
+                w.chars()
+                    .all(|c| c.is_alphanumeric() || c == '_' || c == '.')
+            })
             .map(|w| format!("\"{}\"", w.to_lowercase()))
             .collect();
         let found = if words.is_empty() {
@@ -480,12 +502,21 @@ pub fn search(sandbox: &mut Sandbox, policy: &mut dyn TacticPolicy) -> Result<Pr
 }
 
 /// Re-run a logged session and require every result to hash to what was recorded.
-pub fn replay(project: &LeanProject, log: &ProofLog, statement: LeanStatement) -> Result<Outcome, String> {
+pub fn replay(
+    project: &LeanProject,
+    log: &ProofLog,
+    statement: LeanStatement,
+) -> Result<Outcome, String> {
     if statement.signature() != log.header.statement {
         return Err("the log was recorded for a different statement".to_string());
     }
     let (toolchain, rev) = project.versions();
-    if (toolchain.as_str(), rev.as_str()) != (log.header.lean_toolchain.as_str(), log.header.mathlib_rev.as_str()) {
+    if (toolchain.as_str(), rev.as_str())
+        != (
+            log.header.lean_toolchain.as_str(),
+            log.header.mathlib_rev.as_str(),
+        )
+    {
         return Err(format!(
             "the log was recorded with {} / Mathlib {}, this project pins {toolchain} / {rev}",
             log.header.lean_toolchain, log.header.mathlib_rev
@@ -510,7 +541,10 @@ pub fn replay(project: &LeanProject, log: &ProofLog, statement: LeanStatement) -
     }
     for (old, new) in log.entries.iter().zip(&sandbox.log().entries) {
         if old != new {
-            return Err(format!("entry {} ({}) does not reproduce", old.seq, old.tool));
+            return Err(format!(
+                "entry {} ({}) does not reproduce",
+                old.seq, old.tool
+            ));
         }
     }
     last.ok_or_else(|| "the log has no final check".to_string())

@@ -13,14 +13,21 @@ const TORIC: &str = include_str!("../../../examples/toric_boundary.weyl");
 
 fn point(j: i64, x: (i64, i64), k1: (i64, i64), k2: (i64, i64)) -> BTreeMap<SmolStr, Rational> {
     let q = |(n, d): (i64, i64)| Rational::new_i64(n, d).unwrap();
-    [("J", Rational::from_i64(j)), ("x", q(x)), ("κ₁", q(k1)), ("κ₂", q(k2))]
-        .into_iter()
-        .map(|(n, v)| (SmolStr::new(n), v))
-        .collect()
+    [
+        ("J", Rational::from_i64(j)),
+        ("x", q(x)),
+        ("κ₁", q(k1)),
+        ("κ₂", q(k2)),
+    ]
+    .into_iter()
+    .map(|(n, v)| (SmolStr::new(n), v))
+    .collect()
 }
 
 fn control(l: u32, at: &BTreeMap<SmolStr, Rational>) {
-    let hir = CompileSession::from_source("toric_boundary.weyl", TORIC).check().hir;
+    let hir = CompileSession::from_source("toric_boundary.weyl", TORIC)
+        .check()
+        .hir;
     let band = SmolStr::new("P");
     let report = unreduced_control(&hir, l, 2, at, Some(&band)).unwrap();
     assert_eq!(report.qubits as u32, 6 * l);

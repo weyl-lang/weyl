@@ -224,7 +224,11 @@ impl<W: Monomial> OperatorAlgebra for Poly<W> {
             return Self::zero();
         }
         Self {
-            terms: self.terms.iter().map(|(w, c)| (w.clone(), c * by)).collect(),
+            terms: self
+                .terms
+                .iter()
+                .map(|(w, c)| (w.clone(), c * by))
+                .collect(),
         }
     }
 

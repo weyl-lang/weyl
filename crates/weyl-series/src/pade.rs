@@ -60,7 +60,10 @@ impl fmt::Display for PadeError {
                 "a series known through order {known_order} is too short for a dlog-Padé approximant"
             ),
             Self::ZeroConstantTerm => {
-                write!(f, "the series vanishes at the origin; its logarithmic derivative has no power series")
+                write!(
+                    f,
+                    "the series vanishes at the origin; its logarithmic derivative has no power series"
+                )
             }
             Self::ConstantSeries => write!(
                 f,
@@ -325,7 +328,9 @@ fn reconstruct(d: &[Rational], l: usize, m: usize) -> Result<(Poly, Poly), Strin
         q = div_rem(&q, &g).0;
     }
     if q[0].is_zero() {
-        return Err("the denominator vanishes at the origin, so the series is not matched".to_string());
+        return Err(
+            "the denominator vanishes at the origin, so the series is not matched".to_string(),
+        );
     }
     let norm = Rational::one() / q[0].clone();
     p = scale(&p, &norm);
@@ -357,7 +362,10 @@ struct Unusable {
 
 impl From<String> for Unusable {
     fn from(reason: String) -> Self {
-        Self { reason, divergent: false }
+        Self {
+            reason,
+            divergent: false,
+        }
     }
 }
 
@@ -636,7 +644,12 @@ mod tests {
             Err(PadeError::TooShort { known_order: 1 })
         );
         assert_eq!(
-            dlog_pade(&[q(3, 1), Rational::zero(), Rational::zero(), Rational::zero()]),
+            dlog_pade(&[
+                q(3, 1),
+                Rational::zero(),
+                Rational::zero(),
+                Rational::zero()
+            ]),
             Err(PadeError::ConstantSeries)
         );
         // e^x: the log-derivative is 1, a polynomial; no approximant has a pole.
@@ -655,7 +668,13 @@ mod tests {
     fn divergent_gap_is_not_a_gap_closure() {
         // Δ = 1/(1 − x): D = 1/(1 − x), residue −1 at x = 1. The gap diverges there.
         let err = dlog_pade(&[q(1, 1), q(1, 1), q(1, 1)]).unwrap_err();
-        assert_eq!(err, PadeError::NoGapClosure { tried: 1, divergent: 1 });
+        assert_eq!(
+            err,
+            PadeError::NoGapClosure {
+                tried: 1,
+                divergent: 1
+            }
+        );
         assert!(err.to_string().contains("divergence"), "{err}");
         // Longer series of the same function: still no estimate.
         let err = dlog_pade(&vec![q(1, 1); 12]).unwrap_err();

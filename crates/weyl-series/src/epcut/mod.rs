@@ -95,7 +95,9 @@ impl<F: FlowField> Flow<F> {
         let mut out: Vec<Term<F>> = Vec::with_capacity(terms.len());
         for term in terms {
             match out.last_mut() {
-                Some(last) if last.mu == term.mu && last.p == term.p => last.coeff = last.coeff.add(&term.coeff),
+                Some(last) if last.mu == term.mu && last.p == term.p => {
+                    last.coeff = last.coeff.add(&term.coeff)
+                }
                 _ => out.push(term),
             }
         }
@@ -136,7 +138,10 @@ impl<F: FlowField> Flow<F> {
 
     /// The value at `ℓ = 0`.
     pub fn at_zero(&self) -> F {
-        self.terms.iter().filter(|t| t.p == 0).fold(F::zero(), |acc, t| acc.add(&t.coeff))
+        self.terms
+            .iter()
+            .filter(|t| t.p == 0)
+            .fold(F::zero(), |acc, t| acc.add(&t.coeff))
     }
 
     /// `lim_{ℓ→∞}`: every term must decay, or be constant.
@@ -145,11 +150,17 @@ impl<F: FlowField> Flow<F> {
         for t in &self.terms {
             if t.mu.is_zero() {
                 if t.p > 0 {
-                    return Err(EpcutError::Divergent(format!("a term ({}) · ℓ^{} without decay", t.coeff, t.p)));
+                    return Err(EpcutError::Divergent(format!(
+                        "a term ({}) · ℓ^{} without decay",
+                        t.coeff, t.p
+                    )));
                 }
                 out = out.add(&t.coeff);
             } else if t.mu.sign(order).map_err(EpcutError::Wall)? < 0 {
-                return Err(EpcutError::Divergent(format!("a term growing like e^(({}) ℓ)", t.mu.neg())));
+                return Err(EpcutError::Divergent(format!(
+                    "a term growing like e^(({}) ℓ)",
+                    t.mu.neg()
+                )));
             }
         }
         Ok(out)
@@ -174,7 +185,9 @@ impl<F: FlowField> Flow<F> {
             let alpha = mu.sub(a);
             if alpha.is_zero() {
                 for t in group {
-                    let inv = F::from_i64(i64::from(t.p) + 1).inv().expect("a positive integer");
+                    let inv = F::from_i64(i64::from(t.p) + 1)
+                        .inv()
+                        .expect("a positive integer");
                     raw.push(Term {
                         p: t.p + 1,
                         mu: a.clone(),
@@ -184,12 +197,17 @@ impl<F: FlowField> Flow<F> {
                 continue;
             }
             // Nonzero as an element of the field; it must not vanish inside the chamber.
-            alpha.sign(order).map_err(|why| EpcutError::Wall(format!("resonance: {why}")))?;
+            alpha
+                .sign(order)
+                .map_err(|why| EpcutError::Wall(format!("resonance: {why}")))?;
             let inv = alpha.inv().expect("nonzero");
             let p_max = group.last().expect("nonempty group").p;
             let mut c = F::zero();
             for r in (0..=p_max).rev() {
-                let b = group.iter().find(|t| t.p == r).map_or_else(F::zero, |t| t.coeff.clone());
+                let b = group
+                    .iter()
+                    .find(|t| t.p == r)
+                    .map_or_else(F::zero, |t| t.coeff.clone());
                 c = b.add(&c.mul(&F::from_i64(i64::from(r) + 1))).mul(&inv);
                 raw.push(Term {
                     p: r,
@@ -234,7 +252,11 @@ impl<F: FlowField> Solver<F> {
             return Ok(known.clone());
         }
         let total = seq.iter().fold(F::zero(), |acc, x| acc.add(x));
-        let a = if self.sign(&total)? < 0 { total.neg() } else { total };
+        let a = if self.sign(&total)? < 0 {
+            total.neg()
+        } else {
+            total
+        };
         let out = if seq.len() == 1 {
             Flow::exp(a)
         } else {
@@ -305,7 +327,9 @@ pub fn effective_hamiltonian<F: FlowField>(
 ) -> Result<Vec<Matrix<F>>, EpcutError> {
     let n = levels.len();
     if v.len() != n || v.iter().any(|row| row.len() != n) {
-        return Err(EpcutError::Shape(format!("the perturbation is not a {n} × {n} matrix")));
+        return Err(EpcutError::Shape(format!(
+            "the perturbation is not a {n} × {n} matrix"
+        )));
     }
     // T_d by the energy difference of row and column.
     let mut increments: Vec<F> = Vec::new();
@@ -401,14 +425,27 @@ mod tests {
             loop {
                 let seq: Vec<i32> = idx.iter().map(|i| alphabet[*i]).collect();
                 let reference = solve_flow_sequence(&seq);
-                let ours = solver.flow(&seq.iter().map(|m| q(i64::from(*m), 1)).collect::<Vec<_>>()).unwrap();
+                let ours = solver
+                    .flow(&seq.iter().map(|m| q(i64::from(*m), 1)).collect::<Vec<_>>())
+                    .unwrap();
                 assert_eq!(ours.terms().len(), reference.terms().len(), "{seq:?}");
                 for t in reference.terms() {
-                    let same = ours.terms().iter().find(|u| u.p == t.p && u.mu == q(i64::from(t.q), 1)).unwrap_or_else(|| panic!("{seq:?}"));
+                    let same = ours
+                        .terms()
+                        .iter()
+                        .find(|u| u.p == t.p && u.mu == q(i64::from(t.q), 1))
+                        .unwrap_or_else(|| panic!("{seq:?}"));
                     assert_eq!(same.coeff, t.coeff, "{seq:?}");
                 }
                 if seq.iter().sum::<i32>() == 0 {
-                    assert_eq!(solver.coefficient(&seq.iter().map(|m| q(i64::from(*m), 1)).collect::<Vec<_>>()).unwrap(), reference.limit_l_inf());
+                    assert_eq!(
+                        solver
+                            .coefficient(
+                                &seq.iter().map(|m| q(i64::from(*m), 1)).collect::<Vec<_>>()
+                            )
+                            .unwrap(),
+                        reference.limit_l_inf()
+                    );
                 }
                 checked += 1;
                 let mut at = 0;
@@ -427,12 +464,23 @@ mod tests {
 
     /// Rayleigh–Schrödinger perturbation theory for a nondegenerate level, by the textbook
     /// recursion with the reduced resolvent: an independent code path.
-    fn rayleigh_schroedinger<F: FlowField>(levels: &[F], v: &Matrix<F>, state: usize, max_order: usize) -> Vec<F> {
+    fn rayleigh_schroedinger<F: FlowField>(
+        levels: &[F],
+        v: &Matrix<F>,
+        state: usize,
+        max_order: usize,
+    ) -> Vec<F> {
         let n = levels.len();
         let apply = |x: &[F]| -> Vec<F> {
-            (0..n).map(|i| (0..n).fold(F::zero(), |acc, j| acc.add(&v[i][j].mul(&x[j])))).collect()
+            (0..n)
+                .map(|i| (0..n).fold(F::zero(), |acc, j| acc.add(&v[i][j].mul(&x[j]))))
+                .collect()
         };
-        let mut psi: Vec<Vec<F>> = vec![(0..n).map(|i| if i == state { F::one() } else { F::zero() }).collect()];
+        let mut psi: Vec<Vec<F>> = vec![
+            (0..n)
+                .map(|i| if i == state { F::one() } else { F::zero() })
+                .collect(),
+        ];
         let mut energies: Vec<F> = Vec::new();
         for order in 1..=max_order {
             let v_psi = apply(&psi[order - 1]);
@@ -445,7 +493,11 @@ mod tests {
                 }
             }
             for (i, x) in next.iter_mut().enumerate() {
-                *x = if i == state { F::zero() } else { x.mul(&levels[state].sub(&levels[i]).inv().unwrap()) };
+                *x = if i == state {
+                    F::zero()
+                } else {
+                    x.mul(&levels[state].sub(&levels[i]).inv().unwrap())
+                };
             }
             psi.push(next);
         }
@@ -466,7 +518,10 @@ mod tests {
     fn two_gaps_agree_with_rayleigh_schroedinger() {
         let levels = vec![c(0, 1), c(1, 1), j(), c(1, 1).add(&j())];
         let entries = [[0, 1, 2, 3], [1, 0, -1, 2], [2, -1, 1, 1], [3, 2, 1, -2]];
-        let v: Matrix<RatFn> = entries.iter().map(|row| row.iter().map(|x| c(*x, 1)).collect()).collect();
+        let v: Matrix<RatFn> = entries
+            .iter()
+            .map(|row| row.iter().map(|x| c(*x, 1)).collect())
+            .collect();
         let chamber = Chamber::new(q(1, 1), q(2, 1)).unwrap();
         let h_eff = effective_hamiltonian(&levels, &v, 5, &chamber).unwrap();
         for state in 0..4 {
@@ -482,12 +537,17 @@ mod tests {
             }
         }
         // Second order by hand: E₂ = −1/1 − 4/J − 9/(1 + J).
-        let by_hand = c(-1, 1).sub(&c(4, 1).mul(&j().inv().unwrap())).sub(&c(9, 1).mul(&c(1, 1).add(&j()).inv().unwrap()));
+        let by_hand = c(-1, 1)
+            .sub(&c(4, 1).mul(&j().inv().unwrap()))
+            .sub(&c(9, 1).mul(&c(1, 1).add(&j()).inv().unwrap()));
         assert_eq!(h_eff[1][0][0], by_hand);
         // The coefficients are functions of J: at J = 3/2 they are the rational computation.
         let at = q(3, 2);
         let levels_q: Vec<Rational> = levels.iter().map(|l| l.eval(&at).unwrap()).collect();
-        let v_q: Matrix<Rational> = entries.iter().map(|row| row.iter().map(|x| q(*x, 1)).collect()).collect();
+        let v_q: Matrix<Rational> = entries
+            .iter()
+            .map(|row| row.iter().map(|x| q(*x, 1)).collect())
+            .collect();
         let h_q = effective_hamiltonian(&levels_q, &v_q, 5, &()).unwrap();
         for k in 0..5 {
             for i in 0..4 {
@@ -500,13 +560,24 @@ mod tests {
     #[test]
     fn a_level_crossing_inside_the_chamber_is_a_wall() {
         let levels = vec![c(0, 1), c(1, 1), j()];
-        let v: Matrix<RatFn> = vec![vec![c(0, 1), c(1, 1), c(1, 1)], vec![c(1, 1), c(0, 1), c(1, 1)], vec![c(1, 1), c(1, 1), c(0, 1)]];
+        let v: Matrix<RatFn> = vec![
+            vec![c(0, 1), c(1, 1), c(1, 1)],
+            vec![c(1, 1), c(0, 1), c(1, 1)],
+            vec![c(1, 1), c(1, 1), c(0, 1)],
+        ];
         let crossing = Chamber::new(q(1, 2), q(3, 2)).unwrap();
-        let Err(EpcutError::Wall(why)) = effective_hamiltonian(&levels, &v, 3, &crossing) else { panic!("J = 1 is a crossing") };
-        assert_eq!(why, "1 + (-1)*J vanishes at J = 1, inside the chamber (1/2, 3/2)");
+        let Err(EpcutError::Wall(why)) = effective_hamiltonian(&levels, &v, 3, &crossing) else {
+            panic!("J = 1 is a crossing")
+        };
+        assert_eq!(
+            why,
+            "1 + (-1)*J vanishes at J = 1, inside the chamber (1/2, 3/2)"
+        );
         // On either side the computation goes through, with different results.
-        let below = effective_hamiltonian(&levels, &v, 3, &Chamber::new(q(1, 2), q(1, 1)).unwrap()).unwrap();
-        let above = effective_hamiltonian(&levels, &v, 3, &Chamber::new(q(1, 1), q(3, 2)).unwrap()).unwrap();
+        let below = effective_hamiltonian(&levels, &v, 3, &Chamber::new(q(1, 2), q(1, 1)).unwrap())
+            .unwrap();
+        let above = effective_hamiltonian(&levels, &v, 3, &Chamber::new(q(1, 1), q(3, 2)).unwrap())
+            .unwrap();
         for side in [&below, &above] {
             let expected = rayleigh_schroedinger(&levels, &v, 0, 3);
             for k in 0..3 {
@@ -522,7 +593,10 @@ mod tests {
         // Levels {0, 0, J, 2}: a doublet coupled to two different excited levels.
         let levels = vec![c(0, 1), c(0, 1), j(), c(2, 1)];
         let entries = [[0, 0, 1, 2], [0, 0, 3, -1], [1, 3, 0, 1], [2, -1, 1, 0]];
-        let v: Matrix<RatFn> = entries.iter().map(|row| row.iter().map(|x| c(*x, 1)).collect()).collect();
+        let v: Matrix<RatFn> = entries
+            .iter()
+            .map(|row| row.iter().map(|x| c(*x, 1)).collect())
+            .collect();
         let chamber = Chamber::new(q(2, 1), q(3, 1)).unwrap();
         let h_eff = effective_hamiltonian(&levels, &v, 4, &chamber).unwrap();
         for matrix in &h_eff {
@@ -553,7 +627,10 @@ mod tests {
                 let mut expected = c(0, 1);
                 for n in 2..4 {
                     for m in 2..4 {
-                        let term = v[a][n].mul(&v[n][m]).mul(&v[m][b]).mul(&levels[n].mul(&levels[m]).inv().unwrap());
+                        let term = v[a][n]
+                            .mul(&v[n][m])
+                            .mul(&v[m][b])
+                            .mul(&levels[n].mul(&levels[m]).inv().unwrap());
                         expected = expected.add(&term);
                     }
                 }

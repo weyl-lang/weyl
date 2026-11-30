@@ -166,7 +166,11 @@ pub fn vacuum_energy_by_kir(
     let dyn_ = &prep.models[0].1;
     let state_words = dyn_.words - 1;
     let layout = Layout {
-        vars: if roles.vars.len() > 1 { roles.vars.clone() } else { Vec::new() },
+        vars: if roles.vars.len() > 1 {
+            roles.vars.clone()
+        } else {
+            Vec::new()
+        },
         state_bytes: state_words * 8,
     };
     let q_terms: Vec<QTerm> = dyn_
@@ -179,9 +183,9 @@ pub fn vacuum_energy_by_kir(
         })
         .collect();
     let budget = MemBudget {
-        max_bytes: opts
-            .mem_bytes
-            .map_or(MemBudget::default().max_bytes, |b| b.min(usize::MAX as u64) as usize),
+        max_bytes: opts.mem_bytes.map_or(MemBudget::default().max_bytes, |b| {
+            b.min(usize::MAX as u64) as usize
+        }),
     };
     let spill = SpillDir {
         path: opts.spill.clone(),
@@ -212,9 +216,15 @@ pub fn vacuum_energy_by_kir(
             layout: &layout,
             primes: &primes,
         };
-        let mut machine =
-            KirMachine::new(layout.clone(), q_terms.clone(), &source, np, budget, spill.clone())
-                .with_threads(opts.workers());
+        let mut machine = KirMachine::new(
+            layout.clone(),
+            q_terms.clone(),
+            &source,
+            np,
+            budget,
+            spill.clone(),
+        )
+        .with_threads(opts.workers());
         let load = |index: usize| {
             KirOp::Load(SourceRef {
                 model_name: sir.name.clone(),
@@ -222,11 +232,16 @@ pub fn vacuum_energy_by_kir(
             })
         };
         let all = machine.run(&load(ALL_OPERATORS)).map_err(stream_err)?;
-        let first = machine.run(&load(CELL_ZERO_OPERATORS)).map_err(stream_err)?;
+        let first = machine
+            .run(&load(CELL_ZERO_OPERATORS))
+            .map_err(stream_err)?;
         let zero_state = vec![0u8; layout.state_bytes];
         let mut root = VecTermSink::new(np);
         let one: Vec<Fp> = primes.iter().map(|&p| Fp::one_in(p)).collect();
-        root.push(&one, &layout.state_mono(&vec![0u8; layout.vars.len()], &zero_state));
+        root.push(
+            &one,
+            &layout.state_mono(&vec![0u8; layout.vars.len()], &zero_state),
+        );
         let root = machine.insert(root.finish()).map_err(stream_err)?;
 
         let zeros: Vec<Fp> = plan
@@ -273,9 +288,13 @@ pub fn vacuum_energy_by_kir(
         let mut machine = walk.machine;
         machine.set_denominator(plan.bound.denominator.clone());
         let result = machine.insert(result.finish()).map_err(stream_err)?;
-        let KirValue::Table(table) = machine.exec(&KirOp::Reconstruct(result)).map_err(stream_err)?
+        let KirValue::Table(table) = machine
+            .exec(&KirOp::Reconstruct(result))
+            .map_err(stream_err)?
         else {
-            return Err(ClusterError::Stream("reconstruction returned a stream".to_string()));
+            return Err(ClusterError::Stream(
+                "reconstruction returned a stream".to_string(),
+            ));
         };
         for term in table {
             if term.imaginary {

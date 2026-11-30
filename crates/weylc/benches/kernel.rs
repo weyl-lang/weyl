@@ -40,7 +40,9 @@ fn merge_throughput(c: &mut Criterion) {
     group.throughput(Throughput::Elements(stream.len() as u64));
     group.sample_size(10);
     // One core, runs of 16 MiB: sorting, in-run merging and the 5-way loser-tree merge.
-    let budget = MemBudget { max_bytes: 32 << 20 };
+    let budget = MemBudget {
+        max_bytes: 32 << 20,
+    };
     group.bench_function("normalize_1M_terms_single_core", |b| {
         b.iter_batched(
             || stream.clone(),
@@ -61,7 +63,9 @@ fn pcut_tables(c: &mut Criterion) {
 }
 
 fn lanczos_step(c: &mut Criterion) {
-    let hir = CompileSession::from_source("toric_boundary.weyl", TORIC).check().hir;
+    let hir = CompileSession::from_source("toric_boundary.weyl", TORIC)
+        .check()
+        .hir;
     let (sir, _) = weyl_hir::lower_to_sir(&hir);
     let (l, w) = (10, 2);
     let q = |n: i64, d: i64| Rational::new_i64(n, d).unwrap();
@@ -79,7 +83,9 @@ fn lanczos_step(c: &mut Criterion) {
     let model = MicroModel::place(&sir, &hir.lattice, l as i32, w as i32).unwrap();
     let red = Reduced::new(&model, &at).unwrap();
     let sector = Sector::of(&red, &Reference::Vacuum, &at).unwrap();
-    let perm = sector.translation(red.translation.as_ref().unwrap()).unwrap();
+    let perm = sector
+        .translation(red.translation.as_ref().unwrap())
+        .unwrap();
     let basis = MomentumBasis::new(&perm, l as usize, Momentum::Zero).unwrap();
     let h = BlockHamiltonian::<Dd>::new(&red, &sector, &basis, &at).unwrap();
     let v = basis.project(&sector.reference_state::<Dd>(&red).unwrap());

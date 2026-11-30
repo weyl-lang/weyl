@@ -242,7 +242,7 @@ fn check_template_type(t: &TermTemplate) -> Result<(), RewriteRejection> {
                 t.name, t.orbit.region_class.0, op.supp.region.0
             )));
         }
-        if let GradeSet::Single(grade) = &op.grade {
+        if let GradeSet::Single(grade) = &op.reps.pauli {
             let from_type: BTreeMap<Site, PauliAxis> =
                 grade.factors.iter().map(|(k, v)| (k.clone(), *v)).collect();
             let from_local: BTreeMap<Site, PauliAxis> = word.into_iter().collect();

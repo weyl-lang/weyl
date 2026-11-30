@@ -9,9 +9,7 @@ use smol_str::SmolStr;
 use weyl_cas::{MemBudget, SpillDir, TermSink, VecTermSink, normalize};
 use weyl_hir::SirModel;
 use weyl_num::{Fp, PrimeId, Rational};
-use weyl_series::cluster::{
-    ParamRoles, delta_q_values, one_particle_series, vacuum_energy_series,
-};
+use weyl_series::cluster::{ParamRoles, delta_q_values, one_particle_series, vacuum_energy_series};
 use weyl_series::kir::{SeriesKey, StreamPlan, reconstruct, stream_amplitudes};
 use weyl_series::{Cluster, Expansion, Observable, PcutExpansion};
 use weylc::CompileSession;
@@ -72,7 +70,12 @@ fn compare(roles: &ParamRoles, order: u32) {
     let stream = normalize(raw.clone(), &MemBudget::default(), &SpillDir::default());
     assert!(stream.sorted);
     // The subtraction happened in the prime fields: like terms of the two clusters merged.
-    assert!(stream.len() < raw.len(), "{} vs {}", stream.len(), raw.len());
+    assert!(
+        stream.len() < raw.len(),
+        "{} vs {}",
+        stream.len(),
+        raw.len()
+    );
     let series = reconstruct(&stream, &plan).unwrap();
 
     // The same series from the linked search, orders ≥ 1.
@@ -86,22 +89,40 @@ fn compare(roles: &ParamRoles, order: u32) {
         for (mono, value) in by_monomial {
             if mono.iter().sum::<u32>() > 0 && !value.is_zero() {
                 expected.insert(
-                    SeriesKey::Hopping { delta: *delta, monomial: mono.clone() },
+                    SeriesKey::Hopping {
+                        delta: *delta,
+                        monomial: mono.clone(),
+                    },
                     value.clone(),
                 );
             }
         }
     }
-    assert!(expected.len() > 10, "a nontrivial series: {}", expected.len());
+    assert!(
+        expected.len() > 10,
+        "a nontrivial series: {}",
+        expected.len()
+    );
     assert_eq!(series, expected);
 
     // Normalization is a function of the multiset of terms: the order clusters are
     // streamed in does not change a byte of the result.
     let mut reversed = VecTermSink::new(plan.primes.len());
     for (a, w) in weighted.iter().rev() {
-        stream_amplitudes(a, *w, Observable::EffectiveHamiltonian, &plan, &mut reversed).unwrap();
+        stream_amplitudes(
+            a,
+            *w,
+            Observable::EffectiveHamiltonian,
+            &plan,
+            &mut reversed,
+        )
+        .unwrap();
     }
-    let again = normalize(reversed.finish(), &MemBudget::default(), &SpillDir::default());
+    let again = normalize(
+        reversed.finish(),
+        &MemBudget::default(),
+        &SpillDir::default(),
+    );
     assert_eq!(again, stream);
 }
 
@@ -149,7 +170,8 @@ fn the_expansion_trait_streams_a_cluster_in_any_field() {
             let r = n % num_bigint::BigUint::from(p.modulus());
             Fp::new(r.iter_u64_digits().next().unwrap_or(0), p)
         };
-        let mut expected = digit(value.numer().magnitude()) * weyl_num::Field::inv(digit(value.denom())).unwrap();
+        let mut expected =
+            digit(value.numer().magnitude()) * weyl_num::Field::inv(digit(value.denom())).unwrap();
         if value.numer().sign() == num_bigint::Sign::Minus {
             expected = -expected;
         }
@@ -158,7 +180,11 @@ fn the_expansion_trait_streams_a_cluster_in_any_field() {
 
     // One displacement only.
     let mut hop = VecTermSink::<Fp>::new(1);
-    tables.evaluate_on_cluster(&cluster, Observable::OneParticleHopping { delta: 1 }, &mut hop);
+    tables.evaluate_on_cluster(
+        &cluster,
+        Observable::OneParticleHopping { delta: 1 },
+        &mut hop,
+    );
     let hop = hop.finish();
     assert!(!hop.is_empty());
     assert!(hop.iter().all(|r| matches!(
@@ -193,7 +219,11 @@ fn stage_b_roles() -> ParamRoles {
     }
 }
 
-fn evaluate(roles: &ParamRoles, order: u32, opts: &EvalOpts) -> Result<(VacuumSeries, HoppingSeries), ClusterError> {
+fn evaluate(
+    roles: &ParamRoles,
+    order: u32,
+    opts: &EvalOpts,
+) -> Result<(VacuumSeries, HoppingSeries), ClusterError> {
     let (sir, lattice) = toric_sir();
     let tables = PcutExpansion::with_order(&delta_q_values(&sir, &lattice, roles)?, order);
     let vs = vacuum_energy_series_with(&sir, &lattice, roles, order, &tables, opts)?;
@@ -243,7 +273,11 @@ fn threads_and_primes_do_not_change_a_coefficient() {
                 ..EvalOpts::default()
             };
             let (vs2, hs2) = evaluate(&roles, 6, &opts).unwrap();
-            assert_eq!(published(&vs2, &hs2), reference, "{threads} threads, {shard:?}");
+            assert_eq!(
+                published(&vs2, &hs2),
+                reference,
+                "{threads} threads, {shard:?}"
+            );
             // The work counters are sums over the same search: they agree too.
             assert_eq!(vs2.stats.transitions, vs.stats.transitions);
         }
@@ -254,7 +288,11 @@ fn threads_and_primes_do_not_change_a_coefficient() {
         ..EvalOpts::default()
     };
     let (vs2, hs2) = evaluate(&roles, 6, &opts).unwrap();
-    assert!(vs2.primes_per_order[1..].iter().all(|&n| n >= 7), "{:?}", vs2.primes_per_order);
+    assert!(
+        vs2.primes_per_order[1..].iter().all(|&n| n >= 7),
+        "{:?}",
+        vs2.primes_per_order
+    );
     assert!(hs2.primes_per_order[1..].iter().all(|&n| n >= 7));
     assert!(vs.primes_per_order[1..].iter().any(|&n| n < 7));
     assert_eq!(published(&vs2, &hs2), reference);
@@ -267,7 +305,10 @@ fn a_memory_budget_too_small_for_the_search_is_an_error_not_a_wrong_series() {
         ..EvalOpts::default()
     };
     match evaluate(&stage_b_roles(), 6, &opts) {
-        Err(ClusterError::Memory { needed_bytes, limit_bytes }) => {
+        Err(ClusterError::Memory {
+            needed_bytes,
+            limit_bytes,
+        }) => {
             assert_eq!(limit_bytes, 4 << 10);
             assert!(needed_bytes > limit_bytes);
         }
@@ -294,20 +335,29 @@ fn kir_operators_reproduce_the_vacuum_series() {
         (stage_b_roles(), 4),
     ] {
         let (sir, lattice) = toric_sir();
-        let tables = PcutExpansion::with_order(&delta_q_values(&sir, &lattice, &roles).unwrap(), order);
+        let tables =
+            PcutExpansion::with_order(&delta_q_values(&sir, &lattice, &roles).unwrap(), order);
         let search = vacuum_energy_series(&sir, &lattice, &roles, order, &tables, None).unwrap();
-        let kir = vacuum_energy_by_kir(&sir, &lattice, &roles, order, &tables, &EvalOpts::default())
-            .unwrap();
+        let kir =
+            vacuum_energy_by_kir(&sir, &lattice, &roles, order, &tables, &EvalOpts::default())
+                .unwrap();
         assert_eq!(kir.reached, order);
-        assert!(kir.stats.ops > 10 && kir.stats.terms_peak > 1, "{:?}", kir.stats);
+        assert!(
+            kir.stats.ops > 10 && kir.stats.terms_peak > 1,
+            "{:?}",
+            kir.stats
+        );
         let expected: BTreeMap<Vec<u32>, Rational> = search
             .terms
             .iter()
             .filter(|(m, v)| m.iter().sum::<u32>() > 0 && !v.is_zero())
             .map(|(m, v)| (m.clone(), v.clone()))
             .collect();
-        let got: BTreeMap<Vec<u32>, Rational> =
-            kir.terms.into_iter().filter(|(_, v)| !v.is_zero()).collect();
+        let got: BTreeMap<Vec<u32>, Rational> = kir
+            .terms
+            .into_iter()
+            .filter(|(_, v)| !v.is_zero())
+            .collect();
         assert!(!expected.is_empty());
         assert_eq!(got, expected, "{:?}", roles.vars);
     }

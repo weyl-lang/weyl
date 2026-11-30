@@ -1220,18 +1220,50 @@ impl<'a> Parser<'a> {
             }
         } else if self.raw_kind() == Some(TokenKind::Pipe) {
             self.bump(); // `|`
-            while !self.at_eof() {
-                match self.raw_kind() {
-                    Some(TokenKind::RAngle | TokenKind::Newline) => break,
-                    Some(_) => self.bump(),
-                    None => break,
+            // Distinguish a ket `|ψ⟩` from a norm/absolute value `|x|`: the
+            // closer that comes first on this line decides.  Previously a
+            // `|x|` form consumed the rest of the line, swallowing e.g. the
+            // `= 1` of `claim |G| = 1`.
+            if self.first_closer_on_line() == Some(TokenKind::Pipe) {
+                while !self.at_eof() {
+                    match self.raw_kind() {
+                        Some(TokenKind::Pipe) => {
+                            self.bump();
+                            break;
+                        }
+                        Some(TokenKind::Newline) => break,
+                        Some(_) => self.bump(),
+                        None => break,
+                    }
                 }
-            }
-            if self.raw_kind() == Some(TokenKind::RAngle) {
-                self.bump();
+            } else {
+                while !self.at_eof() {
+                    match self.raw_kind() {
+                        Some(TokenKind::RAngle | TokenKind::Newline) => break,
+                        Some(_) => self.bump(),
+                        None => break,
+                    }
+                }
+                if self.raw_kind() == Some(TokenKind::RAngle) {
+                    self.bump();
+                }
             }
         }
         self.builder.finish_node();
+    }
+
+    /// The first of `|` or `⟩` occurring before the next newline, if any.
+    fn first_closer_on_line(&self) -> Option<TokenKind> {
+        let mut i = self.pos;
+        while i < self.tokens.len() {
+            match self.tokens[i].kind {
+                TokenKind::Pipe => return Some(TokenKind::Pipe),
+                TokenKind::RAngle => return Some(TokenKind::RAngle),
+                TokenKind::Newline => return None,
+                _ => i += 1,
+            }
+        }
+        None
     }
 
     fn has_token_before_newline(&self, target: TokenKind) -> bool {

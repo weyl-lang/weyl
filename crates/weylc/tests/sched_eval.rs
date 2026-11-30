@@ -22,7 +22,11 @@ fn step(node: &str, params: serde_json::Value) -> PlannedStep {
 /// oracles turn them away; what they publish is identical.
 #[test]
 fn every_scheduler_publishes_the_same_results() {
-    let target = Target { order: 6, alt_order: 4, size_l: 6 };
+    let target = Target {
+        order: 6,
+        alt_order: 4,
+        size_l: 6,
+    };
     // What an LLM session might have submitted: an over-eager first plan on a ring too
     // short for the residual protocol, then the target with more primes and shards.
     let recorded = RecordedPolicy::new(
@@ -61,12 +65,21 @@ fn every_scheduler_publishes_the_same_results() {
     let reference = heuristic.target_sha256.clone().unwrap();
     for report in &eval.reports {
         assert!(report.reached, "{report:?}");
-        assert_eq!(report.target_sha256.as_deref(), Some(reference.as_str()), "{}", report.policy);
+        assert_eq!(
+            report.target_sha256.as_deref(),
+            Some(reference.as_str()),
+            "{}",
+            report.policy
+        );
         assert_eq!(report.refused, 0, "{report:?}");
     }
     // The recorded session's first plan was rejected by the oracle, not published.
     let recorded = &eval.reports[3];
-    assert_eq!((recorded.plans, recorded.oracle_rejections), (2, 1), "{recorded:?}");
+    assert_eq!(
+        (recorded.plans, recorded.oracle_rejections),
+        (2, 1),
+        "{recorded:?}"
+    );
     assert!(!recorded.attempts[0].published);
     // The random schedulers did take other routes.
     let random_plans: u32 = eval.reports[1..3].iter().map(|r| r.plans).sum();
@@ -78,22 +91,35 @@ fn every_scheduler_publishes_the_same_results() {
 fn the_design_action_is_a_valid_plan() {
     let scheduler = HeuristicScheduler::new();
     for (node, params) in [
-        ("pcut.coeffs", json!({ "max_order": 12, "n_set": [-2, 0, 2], "energy_quantum": 2 })),
+        (
+            "pcut.coeffs",
+            json!({ "max_order": 12, "n_set": [-2, 0, 2], "energy_quantum": 2 }),
+        ),
         (
             "cluster.eval",
             json!({ "order": 12, "primes": 4, "shard": "by_cluster_length", "mem_gb": 64 }),
         ),
         ("oracle.free_fermion", json!({ "order": 12 })),
     ] {
-        scheduler.validate_step(node, &params).unwrap_or_else(|e| panic!("{node}: {e}"));
+        scheduler
+            .validate_step(node, &params)
+            .unwrap_or_else(|e| panic!("{node}: {e}"));
     }
-    assert!(scheduler.validate_step("cluster.eval", &json!({ "shard": "by_colour" })).is_err());
-    assert!(scheduler.validate_step("cluster.eval", &json!({ "coefficients": [1, 2] })).is_err());
+    assert!(
+        scheduler
+            .validate_step("cluster.eval", &json!({ "shard": "by_colour" }))
+            .is_err()
+    );
+    assert!(
+        scheduler
+            .validate_step("cluster.eval", &json!({ "coefficients": [1, 2] }))
+            .is_err()
+    );
 }
 
 fn submit(session: &mut McpSession, plan: serde_json::Value) -> serde_json::Value {
     let action = serde_json::from_value(json!({
-        "schema": "weyl.action/v1",
+        "schema": "weyl.action",
         "kind": "schedule.submit",
         "graph": session.graph_id(),
         "plan": plan,
@@ -107,7 +133,10 @@ fn submit(session: &mut McpSession, plan: serde_json::Value) -> serde_json::Valu
 /// The same action at an order the routine suite affords, run end to end.
 #[test]
 fn the_design_action_runs_and_its_statements_about_the_model_are_checked() {
-    let budget = SessionBudget { max_mem_gb: 16, ..SessionBudget::default() };
+    let budget = SessionBudget {
+        max_mem_gb: 16,
+        ..SessionBudget::default()
+    };
     let mut session = McpSession::new("toric_boundary.weyl", TORIC, budget).unwrap();
     let plan = |n_set: serde_json::Value, eps: u32, mem_gb: u32| {
         json!([

@@ -88,7 +88,11 @@ fn bits_of(ty: &Type) -> u32 {
 
 fn mask(ty: &Type, v: u128) -> u128 {
     let bits = bits_of(ty);
-    if bits >= 128 { v } else { v & ((1u128 << bits) - 1) }
+    if bits >= 128 {
+        v
+    } else {
+        v & ((1u128 << bits) - 1)
+    }
 }
 
 fn signed(ty: &Type, v: u128) -> i128 {
@@ -189,12 +193,20 @@ impl<'m> Interpreter<'m> {
             _ => false,
         };
         if args.len() != body.args.len()
-            || !args.iter().zip(&body.args).all(|(v, a)| matches_type(v, &a.ty))
+            || !args
+                .iter()
+                .zip(&body.args)
+                .all(|(v, a)| matches_type(v, &a.ty))
         {
             return Err(InterpError::BadArguments {
                 func: name.to_string(),
                 expected: body.args.len(),
-                types: body.args.iter().map(|a| a.ty.to_string()).collect::<Vec<_>>().join(", "),
+                types: body
+                    .args
+                    .iter()
+                    .map(|a| a.ty.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", "),
                 got: format!("{args:?}"),
             });
         }
@@ -359,7 +371,11 @@ impl<'m> Interpreter<'m> {
                 }))
             }
             "arith.select" => {
-                if matches!(arg(0), RtValue::Int(1)) { arg(1) } else { arg(2) }
+                if matches!(arg(0), RtValue::Int(1)) {
+                    arg(1)
+                } else {
+                    arg(2)
+                }
             }
             "arith.index_cast" | "arith.trunci" | "arith.extui" => wrap(int(0)),
             "arith.sitofp" => RtValue::F64(int(0) as u64 as i64 as f64),

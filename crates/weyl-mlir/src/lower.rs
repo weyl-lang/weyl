@@ -26,9 +26,13 @@ use crate::ir::{Builder, CmpI, Module, Type};
 pub enum LowerError {
     #[error("`{0}` is not a valid function name")]
     Name(String),
-    #[error("double-double kernels are not lowered: the MLIR subset here has no double-double arithmetic")]
+    #[error(
+        "double-double kernels are not lowered: the MLIR subset here has no double-double arithmetic"
+    )]
     DoubleDouble,
-    #[error("the sector basis has {0} qubits; basis states are stored as 64-bit words with a sign bit to spare")]
+    #[error(
+        "the sector basis has {0} qubits; basis states are stored as 64-bit words with a sign bit to spare"
+    )]
     TooManyQubits(u32),
 }
 
@@ -36,7 +40,11 @@ fn check_name(name: &str) -> Result<(), LowerError> {
     let ok = !name.is_empty()
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         && !name.starts_with(|c: char| c.is_ascii_digit());
-    if ok { Ok(()) } else { Err(LowerError::Name(name.to_string())) }
+    if ok {
+        Ok(())
+    } else {
+        Err(LowerError::Name(name.to_string()))
+    }
 }
 
 /// The module with the function `name` computing `kernel`.
@@ -61,7 +69,11 @@ pub fn lower_all(kernels: &[(&str, &TirKernel)]) -> Result<Module, LowerError> {
 
 fn lower_into(b: &mut Builder, kernel: &TirKernel, name: &str) -> Result<(), LowerError> {
     match kernel {
-        TirKernel::MatVec { basis, terms, precision } => {
+        TirKernel::MatVec {
+            basis,
+            terms,
+            precision,
+        } => {
             if *precision == Precision::DoubleDouble {
                 return Err(LowerError::DoubleDouble);
             }
@@ -69,7 +81,12 @@ fn lower_into(b: &mut Builder, kernel: &TirKernel, name: &str) -> Result<(), Low
                 return Err(LowerError::TooManyQubits(basis.n_qubits));
             }
             let dim = basis.dim();
-            let index_of: BTreeMap<u64, usize> = basis.states.iter().enumerate().map(|(i, s)| (*s, i)).collect();
+            let index_of: BTreeMap<u64, usize> = basis
+                .states
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (*s, i))
+                .collect();
             // Per term: the flip mask's table, the sign mask and the signed coefficient.
             let mut flips: Vec<u64> = Vec::new();
             let (mut groups, mut masks, mut coeffs) = (Vec::new(), Vec::new(), Vec::new());
@@ -105,11 +122,19 @@ fn lower_into(b: &mut Builder, kernel: &TirKernel, name: &str) -> Result<(), Low
             let n_terms = coeffs.len();
             let mut perm: Vec<i64> = Vec::with_capacity(flips.len() * dim);
             for xmask in &flips {
-                perm.extend(basis.states.iter().map(|ket| index_of.get(&(ket ^ xmask)).map_or(-1, |row| *row as i64)));
+                perm.extend(
+                    basis
+                        .states
+                        .iter()
+                        .map(|ket| index_of.get(&(ket ^ xmask)).map_or(-1, |row| *row as i64)),
+                );
             }
             let table = |suffix: &str| format!("{name}_{suffix}");
             if dim > 0 && n_terms > 0 {
-                b.global_i64(&table("states"), basis.states.iter().map(|s| *s as i64).collect());
+                b.global_i64(
+                    &table("states"),
+                    basis.states.iter().map(|s| *s as i64).collect(),
+                );
                 b.global_i64(&table("perm"), perm);
                 b.global_i64(&table("group"), groups);
                 b.global_i64(&table("mask"), masks);
@@ -164,7 +189,10 @@ fn lower_into(b: &mut Builder, kernel: &TirKernel, name: &str) -> Result<(), Low
             let n = coeffs.len();
             let table = format!("{name}_coeff");
             if n > 0 {
-                b.global_f64(&table, &coeffs.iter().map(|c| c.to_f64()).collect::<Vec<_>>());
+                b.global_f64(
+                    &table,
+                    &coeffs.iter().map(|c| c.to_f64()).collect::<Vec<_>>(),
+                );
             }
             b.func(name, &[Type::F64], &[Type::F64], &[], |b, args| {
                 let x = args[0];
@@ -191,49 +219,64 @@ fn lower_into(b: &mut Builder, kernel: &TirKernel, name: &str) -> Result<(), Low
             let (n_vars, n_terms) = (vars.len(), terms.len());
             let (coeff_table, exp_table) = (format!("{name}_coeff"), format!("{name}_exp"));
             if n_terms > 0 {
-                b.global_f64(&coeff_table, &terms.iter().map(|(_, c)| c.to_f64()).collect::<Vec<_>>());
+                b.global_f64(
+                    &coeff_table,
+                    &terms.iter().map(|(_, c)| c.to_f64()).collect::<Vec<_>>(),
+                );
                 if n_vars > 0 {
-                    b.global_i64(&exp_table, terms.iter().flat_map(|(e, _)| e.iter().map(|k| i64::from(*k))).collect());
+                    b.global_i64(
+                        &exp_table,
+                        terms
+                            .iter()
+                            .flat_map(|(e, _)| e.iter().map(|k| i64::from(*k)))
+                            .collect(),
+                    );
                 }
             }
-            b.func(name, &[Type::dyn_memref(Type::F64)], &[Type::F64], &[], |b, args| {
-                let xs = args[0];
-                // Cell 0 accumulates the sum, cell 1 the monomial of the current term.
-                let cells = b.alloca(Type::F64, 2);
-                let (sum, product) = (b.index(0), b.index(1));
-                let (zero, one) = (b.f64(0.0), b.f64(1.0));
-                b.store(zero, cells, sum);
-                if n_terms > 0 {
-                    let coeff = b.get_global(&coeff_table);
-                    let exps = (n_vars > 0).then(|| b.get_global(&exp_table));
-                    let width = b.index(n_vars as i64);
-                    let from = b.index(0);
-                    b.for_n(n_terms as u64, |b, t| {
-                        b.store(one, cells, product);
-                        if let Some(exps) = exps {
-                            let row = b.bin("arith.muli", t, width);
-                            b.for_n(n_vars as u64, |b, v| {
-                                let at = b.bin("arith.addi", row, v);
-                                let power = b.load(exps, at);
-                                let power = b.cast("arith.index_cast", power, Type::Index);
-                                let x = b.load(xs, v);
-                                b.for_range(from, power, |b, _| {
-                                    let p = b.load(cells, product);
-                                    let p = b.bin("arith.mulf", p, x);
-                                    b.store(p, cells, product);
+            b.func(
+                name,
+                &[Type::dyn_memref(Type::F64)],
+                &[Type::F64],
+                &[],
+                |b, args| {
+                    let xs = args[0];
+                    // Cell 0 accumulates the sum, cell 1 the monomial of the current term.
+                    let cells = b.alloca(Type::F64, 2);
+                    let (sum, product) = (b.index(0), b.index(1));
+                    let (zero, one) = (b.f64(0.0), b.f64(1.0));
+                    b.store(zero, cells, sum);
+                    if n_terms > 0 {
+                        let coeff = b.get_global(&coeff_table);
+                        let exps = (n_vars > 0).then(|| b.get_global(&exp_table));
+                        let width = b.index(n_vars as i64);
+                        let from = b.index(0);
+                        b.for_n(n_terms as u64, |b, t| {
+                            b.store(one, cells, product);
+                            if let Some(exps) = exps {
+                                let row = b.bin("arith.muli", t, width);
+                                b.for_n(n_vars as u64, |b, v| {
+                                    let at = b.bin("arith.addi", row, v);
+                                    let power = b.load(exps, at);
+                                    let power = b.cast("arith.index_cast", power, Type::Index);
+                                    let x = b.load(xs, v);
+                                    b.for_range(from, power, |b, _| {
+                                        let p = b.load(cells, product);
+                                        let p = b.bin("arith.mulf", p, x);
+                                        b.store(p, cells, product);
+                                    });
                                 });
-                            });
-                        }
-                        let c = b.load(coeff, t);
-                        let p = b.load(cells, product);
-                        let value = b.bin("arith.mulf", c, p);
-                        let acc = b.load(cells, sum);
-                        let acc = b.bin("arith.addf", acc, value);
-                        b.store(acc, cells, sum);
-                    });
-                }
-                vec![b.load(cells, sum)]
-            });
+                            }
+                            let c = b.load(coeff, t);
+                            let p = b.load(cells, product);
+                            let value = b.bin("arith.mulf", c, p);
+                            let acc = b.load(cells, sum);
+                            let acc = b.bin("arith.addf", acc, value);
+                            b.store(acc, cells, sum);
+                        });
+                    }
+                    vec![b.load(cells, sum)]
+                },
+            );
         }
     }
     Ok(())
@@ -278,7 +321,15 @@ mod tests {
         let mut it = Interpreter::new(module);
         let input_handle = it.add_buffer(Buffer::F64(input.to_vec()));
         let output_handle = it.add_buffer(Buffer::F64(vec![f64::NAN; input.len()]));
-        let returned = it.call(name, &[RtValue::MemRef(input_handle), RtValue::MemRef(output_handle)]).unwrap();
+        let returned = it
+            .call(
+                name,
+                &[
+                    RtValue::MemRef(input_handle),
+                    RtValue::MemRef(output_handle),
+                ],
+            )
+            .unwrap();
         assert!(returned.is_empty());
         it.f64_buffer(output_handle).to_vec()
     }
@@ -287,7 +338,9 @@ mod tests {
         let mut state = seed;
         (0..dim)
             .map(|_| {
-                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 ((state >> 11) as f64 / (1u64 << 53) as f64) - 0.5
             })
             .collect()
@@ -318,7 +371,10 @@ mod tests {
             let v = vector(8, seed);
             let expected = full.apply_matvec_f64(&v).unwrap();
             let got = run_matvec(&module, "h_full", &v);
-            assert_eq!(got.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), expected.iter().map(|x| x.to_bits()).collect::<Vec<_>>());
+            assert_eq!(
+                got.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                expected.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+            );
         }
         // A sector: the even-parity states. Terms that leave it are dropped there.
         let even = TirKernel::MatVec {
@@ -332,21 +388,30 @@ mod tests {
         };
         let module = checked(&even, "h_even");
         let v = vector(4, 9);
-        assert_eq!(run_matvec(&module, "h_even", &v), even.apply_matvec_f64(&v).unwrap());
+        assert_eq!(
+            run_matvec(&module, "h_even", &v),
+            even.apply_matvec_f64(&v).unwrap()
+        );
         // No terms: the zero operator.
         let empty = TirKernel::MatVec {
             basis: SectorBasis::full(2),
             terms: Vec::new(),
             precision: Precision::F64,
         };
-        assert_eq!(run_matvec(&checked(&empty, "h_zero"), "h_zero", &[1.0, 2.0, 3.0, 4.0]), [0.0; 4]);
+        assert_eq!(
+            run_matvec(&checked(&empty, "h_zero"), "h_zero", &[1.0, 2.0, 3.0, 4.0]),
+            [0.0; 4]
+        );
     }
 
     #[test]
     fn series_agree_with_the_reference() {
         let series = TirKernel::SeriesTable {
             var: "x".to_string(),
-            coeffs: [(-1, 1), (0, 1), (-1, 4), (3, 64), (-7, 512)].iter().map(|(n, d)| Rational::new_i64(*n, *d).unwrap()).collect(),
+            coeffs: [(-1, 1), (0, 1), (-1, 4), (3, 64), (-7, 512)]
+                .iter()
+                .map(|(n, d)| Rational::new_i64(*n, *d).unwrap())
+                .collect(),
             err: ErrGrade::exact(),
         };
         let module = checked(&series, "e0");
@@ -361,14 +426,25 @@ mod tests {
             err: ErrGrade::exact(),
         };
         let module = checked(&empty, "nothing");
-        assert_eq!(Interpreter::new(&module).call("nothing", &[RtValue::F64(2.0)]).unwrap(), [RtValue::F64(0.0)]);
+        assert_eq!(
+            Interpreter::new(&module)
+                .call("nothing", &[RtValue::F64(2.0)])
+                .unwrap(),
+            [RtValue::F64(0.0)]
+        );
 
         let multi = TirKernel::multi_series(
             vec!["x".to_string(), "y".to_string()],
-            vec![(vec![0, 0], Rational::new_i64(-1, 1).unwrap()), (vec![2, 0], Rational::new_i64(-1, 4).unwrap()), (vec![1, 3], Rational::new_i64(5, 9).unwrap())],
+            vec![
+                (vec![0, 0], Rational::new_i64(-1, 1).unwrap()),
+                (vec![2, 0], Rational::new_i64(-1, 4).unwrap()),
+                (vec![1, 3], Rational::new_i64(5, 9).unwrap()),
+            ],
             ErrGrade::exact(),
         );
-        let TirKernel::MultiSeriesTable { terms, .. } = &multi else { panic!() };
+        let TirKernel::MultiSeriesTable { terms, .. } = &multi else {
+            panic!()
+        };
         let module = checked(&multi, "e_xy");
         let (x, y) = (0.3f64, -1.25f64);
         let mut expected = 0.0;
@@ -383,7 +459,10 @@ mod tests {
         }
         let mut it = Interpreter::new(&module);
         let xs = it.add_buffer(Buffer::F64(vec![x, y]));
-        assert_eq!(it.call("e_xy", &[RtValue::MemRef(xs)]).unwrap(), [RtValue::F64(expected)]);
+        assert_eq!(
+            it.call("e_xy", &[RtValue::MemRef(xs)]).unwrap(),
+            [RtValue::F64(expected)]
+        );
     }
 
     #[test]

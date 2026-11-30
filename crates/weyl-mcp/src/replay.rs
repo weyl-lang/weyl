@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::sha256::sha256_hex;
 use crate::{ActionEnvelope, SessionBudget};
 
-pub const REPLAY_SCHEMA_VERSION: &str = "weyl.replay/v1";
+pub const REPLAY_SCHEMA: &str = "weyl.replay";
 
 /// First line of a log: what the session was started on.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -28,7 +28,7 @@ pub struct ReplayHeader {
 impl ReplayHeader {
     pub fn new(source_name: &str, source: &str, session_budget: SessionBudget) -> Self {
         Self {
-            schema: REPLAY_SCHEMA_VERSION.to_string(),
+            schema: REPLAY_SCHEMA.to_string(),
             source_name: source_name.to_string(),
             source: source.to_string(),
             source_sha256: sha256_hex(source.as_bytes()),
@@ -97,9 +97,9 @@ pub fn read_log(input: impl BufRead) -> Result<(ReplayHeader, Vec<ReplayEntry>),
         .map_err(|e| e.to_string())?;
     let header: ReplayHeader =
         serde_json::from_str(&first).map_err(|e| format!("replay log header: {e}"))?;
-    if header.schema != REPLAY_SCHEMA_VERSION {
+    if header.schema != REPLAY_SCHEMA {
         return Err(format!(
-            "unsupported replay schema `{}`, expected `{REPLAY_SCHEMA_VERSION}`",
+            "unsupported replay schema `{}`, expected `{REPLAY_SCHEMA}`",
             header.schema
         ));
     }
@@ -130,11 +130,11 @@ pub fn read_log(input: impl BufRead) -> Result<(ReplayHeader, Vec<ReplayEntry>),
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ACTION_SCHEMA_VERSION, ActionBudget, ActionKind};
+    use crate::{ACTION_SCHEMA, ActionBudget, ActionKind};
 
     fn action() -> ActionEnvelope {
         ActionEnvelope {
-            schema: ACTION_SCHEMA_VERSION.into(),
+            schema: ACTION_SCHEMA.into(),
             kind: ActionKind::ScheduleSubmit,
             graph: "g@000000".into(),
             plan: vec![],

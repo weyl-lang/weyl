@@ -35,14 +35,21 @@ pub fn dense_matrix(kernels: &Kernels, index: usize) -> Result<(usize, Vec<f64>)
 
 pub(crate) fn check_symmetric(n: usize, a: &[f64]) -> Result<(), FfiError> {
     if a.len() != n * n {
-        return Err(FfiError::Length { expected: n * n, found: a.len() });
+        return Err(FfiError::Length {
+            expected: n * n,
+            found: a.len(),
+        });
     }
     let scale = a.iter().fold(1.0f64, |acc, x| acc.max(x.abs()));
     for row in 0..n {
         for col in 0..row {
             let difference = (a[row * n + col] - a[col * n + row]).abs();
             if difference.is_nan() || difference > 1e-12 * scale {
-                return Err(FfiError::NotSymmetric { row, col, difference });
+                return Err(FfiError::NotSymmetric {
+                    row,
+                    col,
+                    difference,
+                });
             }
         }
     }
@@ -62,7 +69,12 @@ impl SymmetricEigen for Jacobi {
     fn eigenvalues(&self, n: usize, a: &[f64]) -> Result<Vec<f64>, FfiError> {
         check_symmetric(n, a)?;
         let mut a = a.to_vec();
-        let off = |a: &[f64]| -> f64 { (0..n).flat_map(|i| (0..n).filter(move |j| *j != i).map(move |j| (i, j))).map(|(i, j)| a[i * n + j] * a[i * n + j]).sum() };
+        let off = |a: &[f64]| -> f64 {
+            (0..n)
+                .flat_map(|i| (0..n).filter(move |j| *j != i).map(move |j| (i, j)))
+                .map(|(i, j)| a[i * n + j] * a[i * n + j])
+                .sum()
+        };
         let scale: f64 = a.iter().map(|x| x * x).sum::<f64>().max(f64::MIN_POSITIVE);
         for _sweep in 0..100 {
             if off(&a) <= 1e-30 * scale {

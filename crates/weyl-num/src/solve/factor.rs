@@ -47,7 +47,10 @@ mod fp {
     pub fn sub(a: &[u64], b: &[u64], p: u64) -> Vec<u64> {
         let mut out = vec![0; a.len().max(b.len())];
         for (i, x) in out.iter_mut().enumerate() {
-            let (l, r) = (a.get(i).copied().unwrap_or(0), b.get(i).copied().unwrap_or(0));
+            let (l, r) = (
+                a.get(i).copied().unwrap_or(0),
+                b.get(i).copied().unwrap_or(0),
+            );
             *x = (l + p - r) % p;
         }
         trim(out)
@@ -125,7 +128,10 @@ mod fp {
         }
         assert_eq!(r0.len(), 1, "the polynomials are coprime");
         let inv = mod_inv_u64(r0[0], p).expect("nonzero");
-        (s0.iter().map(|x| mul_mod(*x, inv, p)).collect(), t0.iter().map(|x| mul_mod(*x, inv, p)).collect())
+        (
+            s0.iter().map(|x| mul_mod(*x, inv, p)).collect(),
+            t0.iter().map(|x| mul_mod(*x, inv, p)).collect(),
+        )
     }
 
     pub fn pow_rem(base: &[u64], mut exp: u64, m: &[u64], p: u64) -> Vec<u64> {
@@ -142,7 +148,13 @@ mod fp {
     }
 
     pub fn derivative(a: &[u64], p: u64) -> Vec<u64> {
-        trim(a.iter().enumerate().skip(1).map(|(i, x)| mul_mod(*x, i as u64 % p, p)).collect())
+        trim(
+            a.iter()
+                .enumerate()
+                .skip(1)
+                .map(|(i, x)| mul_mod(*x, i as u64 % p, p))
+                .collect(),
+        )
     }
 
     /// The irreducible factors of a monic squarefree polynomial, for an odd prime `p`.
@@ -180,7 +192,9 @@ mod fp {
             // A pseudo-random polynomial of degree below deg g.
             let r: Vec<u64> = (0..g.len() - 1)
                 .map(|_| {
-                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    seed = seed
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
                     (seed >> 11) % p
                 })
                 .collect();
@@ -284,7 +298,11 @@ fn z_primitive(a: &[BigInt]) -> ZPoly {
     if c.is_zero() {
         return Vec::new();
     }
-    let sign = if a.last().is_some_and(Signed::is_negative) { -c } else { c };
+    let sign = if a.last().is_some_and(Signed::is_negative) {
+        -c
+    } else {
+        c
+    };
     a.iter().map(|x| x / &sign).collect()
 }
 
@@ -316,7 +334,11 @@ fn z_div_exact(a: &[BigInt], b: &[BigInt]) -> Option<ZPoly> {
 
 fn to_fp(a: &[BigInt], p: u64) -> Vec<u64> {
     let m = BigInt::from(p);
-    fp::trim(a.iter().map(|x| x.mod_floor(&m).to_u64().expect("reduced")).collect())
+    fp::trim(
+        a.iter()
+            .map(|x| x.mod_floor(&m).to_u64().expect("reduced"))
+            .collect(),
+    )
 }
 
 fn from_fp(a: &[u64]) -> ZPoly {
@@ -325,13 +347,26 @@ fn from_fp(a: &[u64]) -> ZPoly {
 
 /// One quadratic Hensel step: from `f ≡ g·h`, `s·g + t·h ≡ 1 (mod m)` with `h` monic to
 /// the same modulo `m²`.
-fn hensel_step(f: &[BigInt], g: &[BigInt], h: &[BigInt], s: &[BigInt], t: &[BigInt], m: &BigInt) -> (ZPoly, ZPoly, ZPoly, ZPoly) {
+fn hensel_step(
+    f: &[BigInt],
+    g: &[BigInt],
+    h: &[BigInt],
+    s: &[BigInt],
+    t: &[BigInt],
+    m: &BigInt,
+) -> (ZPoly, ZPoly, ZPoly, ZPoly) {
     let m2 = m * m;
     let e = z_mod(&z_sub(f, &z_mul(g, h)), &m2);
     let (q, r) = z_div_rem_monic(&z_mul(s, &e), h, &m2);
     let g_new = z_mod(&z_add(&z_add(g, &z_mul(t, &e)), &z_mul(&q, g)), &m2);
     let h_new = z_mod(&z_add(h, &r), &m2);
-    let b = z_mod(&z_sub(&z_add(&z_mul(s, &g_new), &z_mul(t, &h_new)), &[BigInt::one()]), &m2);
+    let b = z_mod(
+        &z_sub(
+            &z_add(&z_mul(s, &g_new), &z_mul(t, &h_new)),
+            &[BigInt::one()],
+        ),
+        &m2,
+    );
     let (c, d) = z_div_rem_monic(&z_mul(s, &b), &h_new, &m2);
     let s_new = z_mod(&z_sub(s, &d), &m2);
     let t_new = z_mod(&z_sub(&z_sub(t, &z_mul(t, &b)), &z_mul(&c, &g_new)), &m2);
@@ -339,7 +374,12 @@ fn hensel_step(f: &[BigInt], g: &[BigInt], h: &[BigInt], s: &[BigInt], t: &[BigI
 }
 
 /// Lift the monic factors of a monic `f` modulo `p` to factors modulo `p^(2^steps)`.
-fn hensel_lift(f_monic: &dyn Fn(&BigInt) -> ZPoly, factors: &[Vec<u64>], p: u64, steps: u32) -> Vec<ZPoly> {
+fn hensel_lift(
+    f_monic: &dyn Fn(&BigInt) -> ZPoly,
+    factors: &[Vec<u64>],
+    p: u64,
+    steps: u32,
+) -> Vec<ZPoly> {
     let mut out = Vec::with_capacity(factors.len());
     // Split off one factor at a time: f = h · (the rest), then recurse on the rest.
     let mut target: Box<dyn Fn(&BigInt) -> ZPoly + '_> = Box::new(|m| f_monic(m));
@@ -352,10 +392,13 @@ fn hensel_lift(f_monic: &dyn Fn(&BigInt) -> ZPoly, factors: &[Vec<u64>], p: u64,
             out.push(target(&modulus));
             break;
         }
-        let rest = factors[i + 1..].iter().fold(vec![1u64], |acc, g| fp::mul(&acc, g, p));
+        let rest = factors[i + 1..]
+            .iter()
+            .fold(vec![1u64], |acc, g| fp::mul(&acc, g, p));
         let (s, t) = fp::bezout(&rest, factor, p);
         // g = the rest, h = this factor (monic), s·g + t·h = 1.
-        let (mut g, mut h, mut s, mut t) = (from_fp(&rest), from_fp(factor), from_fp(&s), from_fp(&t));
+        let (mut g, mut h, mut s, mut t) =
+            (from_fp(&rest), from_fp(factor), from_fp(&s), from_fp(&t));
         let mut modulus = BigInt::from(p);
         for _ in 0..steps {
             let f = target(&(&modulus * &modulus));
@@ -371,10 +414,14 @@ fn hensel_lift(f_monic: &dyn Fn(&BigInt) -> ZPoly, factors: &[Vec<u64>], p: u64,
 
 fn symmetric(a: &[BigInt], m: &BigInt) -> ZPoly {
     let half = m / 2;
-    z_trim(a.iter().map(|x| {
-        let r = x.mod_floor(m);
-        if r > half { r - m } else { r }
-    }).collect())
+    z_trim(
+        a.iter()
+            .map(|x| {
+                let r = x.mod_floor(m);
+                if r > half { r - m } else { r }
+            })
+            .collect(),
+    )
 }
 
 pub(super) fn combinations(n: usize, k: usize) -> Vec<Vec<usize>> {
@@ -429,7 +476,10 @@ fn factor_squarefree_integer(f: &[BigInt]) -> Option<Vec<ZPoly>> {
         }
         tried += 1;
         let factors = fp::factor(&image, p);
-        if best.as_ref().is_none_or(|(_, known)| factors.len() < known.len()) {
+        if best
+            .as_ref()
+            .is_none_or(|(_, known)| factors.len() < known.len())
+        {
             best = Some((p, factors));
         }
         if best.as_ref().is_some_and(|(_, known)| known.len() == 1) {
@@ -452,7 +502,9 @@ fn factor_squarefree_integer(f: &[BigInt]) -> Option<Vec<ZPoly>> {
     let lead_for = lead.clone();
     let f_owned = f.to_vec();
     let f_monic = move |m: &BigInt| -> ZPoly {
-        let inv = lead_for.modinv(m).expect("the prime does not divide the leading coefficient");
+        let inv = lead_for
+            .modinv(m)
+            .expect("the prime does not divide the leading coefficient");
         z_mod(&f_owned.iter().map(|x| x * &inv).collect::<Vec<_>>(), m)
     };
     let mut pool = hensel_lift(&f_monic, &modular, p, steps);
@@ -463,7 +515,9 @@ fn factor_squarefree_integer(f: &[BigInt]) -> Option<Vec<ZPoly>> {
         let mut found = None;
         for subset in combinations(pool.len(), size) {
             let lc = rest.last().expect("nonzero").clone();
-            let product = subset.iter().fold(vec![lc], |acc, i| z_mod(&z_mul(&acc, &pool[*i]), &modulus));
+            let product = subset
+                .iter()
+                .fold(vec![lc], |acc, i| z_mod(&z_mul(&acc, &pool[*i]), &modulus));
             let candidate = z_primitive(&symmetric(&product, &modulus));
             if candidate.len() < 2 {
                 continue;
@@ -527,13 +581,30 @@ fn u_shift(f: &UniPoly, a: &Cyclotomic) -> UniPoly {
 
 /// A polynomial with rational coefficients as a primitive integer polynomial.
 fn to_integer(f: &UniPoly) -> Option<ZPoly> {
-    let rationals: Vec<Rational> = f.coeffs.iter().map(Cyclotomic::as_rational).collect::<Option<_>>()?;
-    let denominator = rationals.iter().fold(BigInt::one(), |acc, r| acc.lcm(&BigInt::from(r.denom().clone())));
-    Some(z_primitive(&rationals.iter().map(|r| r.numer() * &denominator / BigInt::from(r.denom().clone())).collect::<Vec<_>>()))
+    let rationals: Vec<Rational> = f
+        .coeffs
+        .iter()
+        .map(Cyclotomic::as_rational)
+        .collect::<Option<_>>()?;
+    let denominator = rationals.iter().fold(BigInt::one(), |acc, r| {
+        acc.lcm(&BigInt::from(r.denom().clone()))
+    });
+    Some(z_primitive(
+        &rationals
+            .iter()
+            .map(|r| r.numer() * &denominator / BigInt::from(r.denom().clone()))
+            .collect::<Vec<_>>(),
+    ))
 }
 
 fn from_integer(n: u32, f: &[BigInt]) -> UniPoly {
-    UniPoly::new(n, f.iter().map(|x| Cyclotomic::from_rational(n, Rational::from_bigint(x.clone()))).collect()).monic()
+    UniPoly::new(
+        n,
+        f.iter()
+            .map(|x| Cyclotomic::from_rational(n, Rational::from_bigint(x.clone())))
+            .collect(),
+    )
+    .monic()
 }
 
 /// The squarefree decomposition `f = c · ∏ g_i^i` (Yun): the pairs `(g_i, i)` with `g_i`
@@ -556,7 +627,9 @@ pub fn squarefree_decomposition(f: &UniPoly) -> Vec<(UniPoly, usize)> {
         let zero = Cyclotomic::zero(f.n);
         let diff = UniPoly::new(
             f.n,
-            (0..len).map(|k| c.coeffs.get(k).unwrap_or(&zero) - b_prime.coeffs.get(k).unwrap_or(&zero)).collect(),
+            (0..len)
+                .map(|k| c.coeffs.get(k).unwrap_or(&zero) - b_prime.coeffs.get(k).unwrap_or(&zero))
+                .collect(),
         );
         let a = b.gcd(&diff);
         if a.degree() > 0 {
@@ -582,17 +655,29 @@ fn factor_squarefree(f: &UniPoly) -> Option<Vec<UniPoly>> {
     if totient(n) == 1
         && let Some(integer) = to_integer(&f)
     {
-        return Some(factor_squarefree_integer(&integer)?.iter().map(|g| from_integer(n, g)).collect());
+        return Some(
+            factor_squarefree_integer(&integer)?
+                .iter()
+                .map(|g| from_integer(n, g))
+                .collect(),
+        );
     }
-    let units: Vec<i64> = (1..=i64::from(n)).filter(|k| k.gcd(&i64::from(n)) == 1).collect();
+    let units: Vec<i64> = (1..=i64::from(n))
+        .filter(|k| k.gcd(&i64::from(n)) == 1)
+        .collect();
     let zeta = Cyclotomic::root(n, 1);
     for s in 0..64i64 {
         let shift = zeta.scale(&Rational::from_i64(-s));
         let shifted = u_shift(&f, &shift);
         // The norm: the product over the Galois group.
-        let norm = units.iter().fold(UniPoly::new(n, vec![Cyclotomic::one(n)]), |acc, k| {
-            u_mul(&acc, &UniPoly::new(n, shifted.coeffs.iter().map(|c| c.galois(*k)).collect()))
-        });
+        let norm = units
+            .iter()
+            .fold(UniPoly::new(n, vec![Cyclotomic::one(n)]), |acc, k| {
+                u_mul(
+                    &acc,
+                    &UniPoly::new(n, shifted.coeffs.iter().map(|c| c.galois(*k)).collect()),
+                )
+            });
         if norm.gcd(&norm.derivative()).degree() > 0 {
             continue;
         }
@@ -602,7 +687,10 @@ fn factor_squarefree(f: &UniPoly) -> Option<Vec<UniPoly>> {
             return Some(vec![f]);
         }
         let back = zeta.scale(&Rational::from_i64(s));
-        let factors: Vec<UniPoly> = pieces.iter().map(|piece| u_shift(&shifted.gcd(&from_integer(n, piece)), &back)).collect();
+        let factors: Vec<UniPoly> = pieces
+            .iter()
+            .map(|piece| u_shift(&shifted.gcd(&from_integer(n, piece)), &back))
+            .collect();
         return Some(factors);
     }
     None
@@ -618,11 +706,19 @@ pub fn factor_univariate(f: &UniPoly) -> Option<Vec<(UniPoly, usize)>> {
         }
     }
     // The product is the input, up to its leading coefficient.
-    let product = out.iter().fold(UniPoly::new(f.n, vec![Cyclotomic::one(f.n)]), |acc, (g, e)| {
-        (0..*e).fold(acc, |acc, _| u_mul(&acc, g))
+    let product = out.iter().fold(
+        UniPoly::new(f.n, vec![Cyclotomic::one(f.n)]),
+        |acc, (g, e)| (0..*e).fold(acc, |acc, _| u_mul(&acc, g)),
+    );
+    assert!(
+        f.degree() == 0 || product == f.monic(),
+        "a factorization does not multiply back to its input"
+    );
+    out.sort_by(|a, b| {
+        a.0.degree()
+            .cmp(&b.0.degree())
+            .then_with(|| format!("{:?}", a.0.coeffs).cmp(&format!("{:?}", b.0.coeffs)))
     });
-    assert!(f.degree() == 0 || product == f.monic(), "a factorization does not multiply back to its input");
-    out.sort_by(|a, b| a.0.degree().cmp(&b.0.degree()).then_with(|| format!("{:?}", a.0.coeffs).cmp(&format!("{:?}", b.0.coeffs))));
     Some(out)
 }
 
@@ -658,8 +754,15 @@ pub fn factor_multivariate(f: &Poly) -> Option<Vec<(Poly, usize)>> {
         return Some(Vec::new());
     }
     // The variables that occur, and a base larger than every exponent of f.
-    let used: Vec<usize> = (0..vars).filter(|i| f.terms().any(|(m, _)| m.0[*i] > 0)).collect();
-    let base = f.terms().flat_map(|(m, _)| m.0.iter().copied()).max().unwrap_or(0) as usize + 1;
+    let used: Vec<usize> = (0..vars)
+        .filter(|i| f.terms().any(|(m, _)| m.0[*i] > 0))
+        .collect();
+    let base = f
+        .terms()
+        .flat_map(|(m, _)| m.0.iter().copied())
+        .max()
+        .unwrap_or(0) as usize
+        + 1;
     let mut weights = Vec::with_capacity(used.len());
     let mut weight = 1usize;
     for _ in &used {
@@ -669,7 +772,12 @@ pub fn factor_multivariate(f: &Poly) -> Option<Vec<(Poly, usize)>> {
             return None;
         }
     }
-    let encode = |m: &Monomial| -> usize { used.iter().zip(&weights).map(|(i, w)| m.0[*i] as usize * w).sum() };
+    let encode = |m: &Monomial| -> usize {
+        used.iter()
+            .zip(&weights)
+            .map(|(i, w)| m.0[*i] as usize * w)
+            .sum()
+    };
     let decode = |mut e: usize| -> Monomial {
         let mut m = vec![0u16; vars];
         for i in &used {
@@ -683,7 +791,10 @@ pub fn factor_multivariate(f: &Poly) -> Option<Vec<(Poly, usize)>> {
         image[encode(m)] = c.clone();
     }
     let univariate = factor_univariate(&UniPoly::new(n, image))?;
-    let mut pool: Vec<UniPoly> = univariate.iter().flat_map(|(g, e)| std::iter::repeat_n(g.clone(), *e)).collect();
+    let mut pool: Vec<UniPoly> = univariate
+        .iter()
+        .flat_map(|(g, e)| std::iter::repeat_n(g.clone(), *e))
+        .collect();
     if pool.len() > RECOMBINATION_LIMIT {
         return None;
     }
@@ -693,7 +804,11 @@ pub fn factor_multivariate(f: &Poly) -> Option<Vec<(Poly, usize)>> {
     while 2 * size <= pool.len() {
         let mut hit = None;
         for subset in combinations(pool.len(), size) {
-            let product = subset.iter().fold(UniPoly::new(n, vec![Cyclotomic::one(n)]), |acc, i| u_mul(&acc, &pool[*i]));
+            let product = subset
+                .iter()
+                .fold(UniPoly::new(n, vec![Cyclotomic::one(n)]), |acc, i| {
+                    u_mul(&acc, &pool[*i])
+                });
             let mut candidate = Poly::zero(n, vars);
             for (e, c) in product.coeffs.iter().enumerate() {
                 candidate.add_term(decode(e), c);
@@ -727,9 +842,20 @@ pub fn factor_multivariate(f: &Poly) -> Option<Vec<(Poly, usize)>> {
             None => out.push((g, 1)),
         }
     }
-    let product = out.iter().fold(Poly::constant(n, vars, Cyclotomic::one(n)), |acc, (g, e)| (0..*e).fold(acc, |acc, _| acc.mul(g)));
-    assert_eq!(product, f.monic(), "a factorization does not multiply back to its input");
-    out.sort_by(|a, b| a.0.degree().cmp(&b.0.degree()).then_with(|| a.0.to_string().cmp(&b.0.to_string())));
+    let product = out.iter().fold(
+        Poly::constant(n, vars, Cyclotomic::one(n)),
+        |acc, (g, e)| (0..*e).fold(acc, |acc, _| acc.mul(g)),
+    );
+    assert_eq!(
+        product,
+        f.monic(),
+        "a factorization does not multiply back to its input"
+    );
+    out.sort_by(|a, b| {
+        a.0.degree()
+            .cmp(&b.0.degree())
+            .then_with(|| a.0.to_string().cmp(&b.0.to_string()))
+    });
     Some(out)
 }
 
@@ -738,7 +864,10 @@ mod tests {
     use super::*;
 
     fn uni(n: u32, coeffs: &[i64]) -> UniPoly {
-        UniPoly::new(n, coeffs.iter().map(|c| Cyclotomic::from_i64(n, *c)).collect())
+        UniPoly::new(
+            n,
+            coeffs.iter().map(|c| Cyclotomic::from_i64(n, *c)).collect(),
+        )
     }
 
     fn degrees(factors: &[(UniPoly, usize)]) -> Vec<(usize, usize)> {
@@ -748,16 +877,35 @@ mod tests {
     #[test]
     fn over_the_rationals() {
         // (x − 1)(x + 2)(x² + 1)(x² − 2)
-        let f = [uni(1, &[-1, 1]), uni(1, &[2, 1]), uni(1, &[1, 0, 1]), uni(1, &[-2, 0, 1])].iter().fold(uni(1, &[1]), |acc, g| u_mul(&acc, g));
-        assert_eq!(degrees(&factor_univariate(&f).unwrap()), [(1, 1), (1, 1), (2, 1), (2, 1)]);
+        let f = [
+            uni(1, &[-1, 1]),
+            uni(1, &[2, 1]),
+            uni(1, &[1, 0, 1]),
+            uni(1, &[-2, 0, 1]),
+        ]
+        .iter()
+        .fold(uni(1, &[1]), |acc, g| u_mul(&acc, g));
+        assert_eq!(
+            degrees(&factor_univariate(&f).unwrap()),
+            [(1, 1), (1, 1), (2, 1), (2, 1)]
+        );
         // x⁴ + 1 is irreducible over Q although it splits modulo every prime.
-        assert_eq!(degrees(&factor_univariate(&uni(1, &[1, 0, 0, 0, 1])).unwrap()), [(4, 1)]);
+        assert_eq!(
+            degrees(&factor_univariate(&uni(1, &[1, 0, 0, 0, 1])).unwrap()),
+            [(4, 1)]
+        );
         // Swinnerton-Dyer: the minimal polynomial of √2 + √3, many modular factors.
-        assert_eq!(degrees(&factor_univariate(&uni(1, &[1, 0, -10, 0, 1])).unwrap()), [(4, 1)]);
+        assert_eq!(
+            degrees(&factor_univariate(&uni(1, &[1, 0, -10, 0, 1])).unwrap()),
+            [(4, 1)]
+        );
         // x¹² − 1 = Φ₁ Φ₂ Φ₃ Φ₄ Φ₆ Φ₁₂
         let mut x12 = vec![0i64; 13];
         (x12[0], x12[12]) = (-1, 1);
-        assert_eq!(degrees(&factor_univariate(&uni(1, &x12)).unwrap()), [(1, 1), (1, 1), (2, 1), (2, 1), (2, 1), (4, 1)]);
+        assert_eq!(
+            degrees(&factor_univariate(&uni(1, &x12)).unwrap()),
+            [(1, 1), (1, 1), (2, 1), (2, 1), (2, 1), (4, 1)]
+        );
         // Multiplicities and a non-monic input with large coefficients.
         let g = u_mul(&uni(1, &[3, 7]), &uni(1, &[3, 7]));
         let h = u_mul(&g, &uni(1, &[-1_000_003, 0, 0, 5]));
@@ -768,16 +916,40 @@ mod tests {
     #[test]
     fn over_cyclotomic_fields() {
         // x² + 1 splits over Q(i), x⁴ + 1 into two quadratics, x² − 2 stays irreducible.
-        assert_eq!(degrees(&factor_univariate(&uni(4, &[1, 0, 1])).unwrap()), [(1, 1), (1, 1)]);
-        assert_eq!(degrees(&factor_univariate(&uni(4, &[1, 0, 0, 0, 1])).unwrap()), [(2, 1), (2, 1)]);
-        assert_eq!(degrees(&factor_univariate(&uni(4, &[-2, 0, 1])).unwrap()), [(2, 1)]);
+        assert_eq!(
+            degrees(&factor_univariate(&uni(4, &[1, 0, 1])).unwrap()),
+            [(1, 1), (1, 1)]
+        );
+        assert_eq!(
+            degrees(&factor_univariate(&uni(4, &[1, 0, 0, 0, 1])).unwrap()),
+            [(2, 1), (2, 1)]
+        );
+        assert_eq!(
+            degrees(&factor_univariate(&uni(4, &[-2, 0, 1])).unwrap()),
+            [(2, 1)]
+        );
         // Over Q(ζ₈) both split completely: √2 = ζ₈ + ζ₈⁻¹.
-        assert_eq!(degrees(&factor_univariate(&uni(8, &[1, 0, 0, 0, 1])).unwrap()), [(1, 1); 4]);
-        assert_eq!(degrees(&factor_univariate(&uni(8, &[-2, 0, 1])).unwrap()), [(1, 1), (1, 1)]);
+        assert_eq!(
+            degrees(&factor_univariate(&uni(8, &[1, 0, 0, 0, 1])).unwrap()),
+            [(1, 1); 4]
+        );
+        assert_eq!(
+            degrees(&factor_univariate(&uni(8, &[-2, 0, 1])).unwrap()),
+            [(1, 1), (1, 1)]
+        );
         // x² + x + 1 over Q(ζ₃), x² + 3 too (√−3 = 2ζ₃ + 1), x³ − 2 not.
-        assert_eq!(degrees(&factor_univariate(&uni(3, &[1, 1, 1])).unwrap()), [(1, 1), (1, 1)]);
-        assert_eq!(degrees(&factor_univariate(&uni(3, &[3, 0, 1])).unwrap()), [(1, 1), (1, 1)]);
-        assert_eq!(degrees(&factor_univariate(&uni(3, &[-2, 0, 0, 1])).unwrap()), [(3, 1)]);
+        assert_eq!(
+            degrees(&factor_univariate(&uni(3, &[1, 1, 1])).unwrap()),
+            [(1, 1), (1, 1)]
+        );
+        assert_eq!(
+            degrees(&factor_univariate(&uni(3, &[3, 0, 1])).unwrap()),
+            [(1, 1), (1, 1)]
+        );
+        assert_eq!(
+            degrees(&factor_univariate(&uni(3, &[-2, 0, 0, 1])).unwrap()),
+            [(3, 1)]
+        );
         // Coefficients outside Q: (x − i)(x² − i) over Q(i); x² − i has no root there.
         let i = Cyclotomic::root(4, 1);
         let f = u_mul(
@@ -806,18 +978,44 @@ mod tests {
         let f = a.mul(&b).mul(&b).mul(&c);
         let factors = factor_multivariate(&f).unwrap();
         assert_eq!(factors.len(), 3);
-        assert!(factors.contains(&(b.monic(), 2)) && factors.contains(&(a.monic(), 1)) && factors.contains(&(c.monic(), 1)));
+        assert!(
+            factors.contains(&(b.monic(), 2))
+                && factors.contains(&(a.monic(), 1))
+                && factors.contains(&(c.monic(), 1))
+        );
         // x² + y² is irreducible over Q and splits over Q(i).
-        assert_eq!(factor_multivariate(&poly(1, 2, &[(1, &[2]), (1, &[0, 2])])).unwrap().len(), 1);
+        assert_eq!(
+            factor_multivariate(&poly(1, 2, &[(1, &[2]), (1, &[0, 2])]))
+                .unwrap()
+                .len(),
+            1
+        );
         let split = factor_multivariate(&poly(4, 2, &[(1, &[2]), (1, &[0, 2])])).unwrap();
         assert_eq!(split.len(), 2);
         assert!(split.iter().all(|(g, e)| g.degree() == 1 && *e == 1));
         // x² − y³ and x y − z² are irreducible.
-        assert_eq!(factor_multivariate(&poly(1, 2, &[(1, &[2]), (-1, &[0, 3])])).unwrap().len(), 1);
-        assert_eq!(factor_multivariate(&poly(1, 3, &[(1, &[1, 1]), (-1, &[0, 0, 2])])).unwrap().len(), 1);
-        assert!(factor_multivariate(&poly(1, 2, &[(7, &[])])).unwrap().is_empty());
+        assert_eq!(
+            factor_multivariate(&poly(1, 2, &[(1, &[2]), (-1, &[0, 3])]))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            factor_multivariate(&poly(1, 3, &[(1, &[1, 1]), (-1, &[0, 0, 2])]))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            factor_multivariate(&poly(1, 2, &[(7, &[])]))
+                .unwrap()
+                .is_empty()
+        );
         // Too large for the substitution: not decided.
-        assert_eq!(factor_multivariate(&poly(1, 4, &[(1, &[9, 9, 9, 9]), (1, &[])])), None);
+        assert_eq!(
+            factor_multivariate(&poly(1, 4, &[(1, &[9, 9, 9, 9]), (1, &[])])),
+            None
+        );
     }
 
     #[test]
@@ -825,6 +1023,9 @@ mod tests {
         let a = poly(1, 2, &[(1, &[1, 1]), (-1, &[])]);
         let b = poly(1, 2, &[(1, &[1]), (1, &[0, 1])]);
         assert_eq!(divide_exact(&a.mul(&b), &a), Some(b.clone()));
-        assert_eq!(divide_exact(&a.mul(&b).add(&poly(1, 2, &[(1, &[])])), &a), None);
+        assert_eq!(
+            divide_exact(&a.mul(&b).add(&poly(1, 2, &[(1, &[])])), &a),
+            None
+        );
     }
 }

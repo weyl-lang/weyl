@@ -16,8 +16,12 @@ fn main() -> Result<(), String> {
         .iter()
         .find(|c| c.name == *claim)
         .ok_or_else(|| format!("no claim named `{claim}`"))?;
-    let group = library::instance(group).ok_or_else(|| format!("`{group}` is not a known finite group"))?;
+    let group =
+        library::instance(group).ok_or_else(|| format!("`{group}` is not a known finite group"))?;
     let cases = eval::evaluate_claim(&theorem, claim, &group)?;
-    print!("{}", translate::instance_source(&theorem, claim, &group, &cases)?.0);
+    print!(
+        "{}",
+        translate::instance_source(&theorem, claim, &group, &cases)?.0
+    );
     Ok(())
 }

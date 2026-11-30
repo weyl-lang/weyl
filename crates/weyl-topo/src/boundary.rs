@@ -82,7 +82,10 @@ impl BoundarySolutions {
 }
 
 /// Solve the consistency conditions of `D(G)` in the whole ribbon algebra.
-pub fn solve_boundary(group: &FinGroup, limits: GroebnerLimits) -> Result<BoundarySolutions, String> {
+pub fn solve_boundary(
+    group: &FinGroup,
+    limits: GroebnerLimits,
+) -> Result<BoundarySolutions, String> {
     let n = group.exponent();
     let order = group.order;
     let equations = boundary_equations(group, n);
@@ -171,7 +174,12 @@ mod tests {
     /// Every orbit of solutions contains exactly one constructed boundary, and conversely.
     fn check(group: &FinGroup, expected: usize) -> BoundarySolutions {
         let solved = solve_boundary(group, GroebnerLimits::default()).unwrap();
-        assert!(solved.is_complete(), "{}: {:?}", group.name, solved.raw.notes);
+        assert!(
+            solved.is_complete(),
+            "{}: {:?}",
+            group.name,
+            solved.raw.notes
+        );
         assert_eq!(solved.orbits.len(), expected, "{}", group.name);
         let constructed = constructed_boundaries(group).unwrap();
         assert_eq!(constructed.len(), expected, "{}", group.name);
@@ -181,12 +189,18 @@ mod tests {
                 .orbits
                 .iter()
                 .position(|orbit| orbit.iter().any(|i| solved.elements[*i] == *element))
-                .unwrap_or_else(|| panic!("{}: ({subgroup:?}, {class:?}) is not among the solutions", group.name));
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{}: ({subgroup:?}, {class:?}) is not among the solutions",
+                        group.name
+                    )
+                });
             assert!(!matched[at], "two constructed boundaries in one orbit");
             matched[at] = true;
             // The orbit is the set of conjugates of the subgroup.
-            let conjugates: std::collections::BTreeSet<Vec<u32>> =
-                (0..group.order).map(|x| group.conjugate_subgroup(subgroup, x)).collect();
+            let conjugates: std::collections::BTreeSet<Vec<u32>> = (0..group.order)
+                .map(|x| group.conjugate_subgroup(subgroup, x))
+                .collect();
             assert_eq!(solved.orbits[at].len(), conjugates.len());
         }
         assert!(matched.iter().all(|m| *m));
@@ -232,8 +246,9 @@ mod tests {
         assert_eq!(equations.len(), 3 * 36 + 1);
         // Each constructed boundary is a zero of all of them; a perturbed one is not.
         for (_, _, element) in constructed_boundaries(&g).unwrap() {
-            let point: Vec<Cyclotomic> =
-                (0..36u32).map(|i| element.coefficient(i / 6, i % 6)).collect();
+            let point: Vec<Cyclotomic> = (0..36u32)
+                .map(|i| element.coefficient(i / 6, i % 6))
+                .collect();
             assert!(equations.iter().all(|e| e.eval(&point).is_zero()));
             let mut wrong = point.clone();
             wrong[7] = &wrong[7] + &Cyclotomic::one(n);
@@ -252,7 +267,11 @@ mod research {
 
     fn report(group: FinGroup) {
         let start = std::time::Instant::now();
-        let enumerated = QuantumDouble::new(group.clone()).unwrap().lagrangian_algebras().unwrap().len();
+        let enumerated = QuantumDouble::new(group.clone())
+            .unwrap()
+            .lagrangian_algebras()
+            .unwrap()
+            .len();
         let constructed = constructed_boundaries(&group).unwrap();
         match solve_boundary(&group, GroebnerLimits::default()) {
             Ok(solved) => {
@@ -275,7 +294,10 @@ mod research {
                     start.elapsed()
                 );
             }
-            Err(e) => eprintln!("{}: (H, ω) pairs {enumerated}; solve failed: {e}", group.name),
+            Err(e) => eprintln!(
+                "{}: (H, ω) pairs {enumerated}; solve failed: {e}",
+                group.name
+            ),
         }
     }
 
@@ -283,7 +305,10 @@ mod research {
     #[ignore = "research report, not a pass condition"]
     fn solutions_beyond_the_acceptance_set() {
         report(FinGroup::cyclic(6));
-        report(FinGroup::direct_product(&FinGroup::cyclic(3), &FinGroup::cyclic(3)));
+        report(FinGroup::direct_product(
+            &FinGroup::cyclic(3),
+            &FinGroup::cyclic(3),
+        ));
         report(FinGroup::quaternion());
         report(FinGroup::dihedral(4));
         report(FinGroup::alternating(4));

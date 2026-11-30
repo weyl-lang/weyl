@@ -5,7 +5,19 @@ use weyl_num::Cyclotomic;
 pub(crate) type Matrix = Vec<Vec<Cyclotomic>>;
 
 pub(crate) fn identity(n: u32, size: usize) -> Matrix {
-    (0..size).map(|i| (0..size).map(|j| if i == j { Cyclotomic::one(n) } else { Cyclotomic::zero(n) }).collect()).collect()
+    (0..size)
+        .map(|i| {
+            (0..size)
+                .map(|j| {
+                    if i == j {
+                        Cyclotomic::one(n)
+                    } else {
+                        Cyclotomic::zero(n)
+                    }
+                })
+                .collect()
+        })
+        .collect()
 }
 
 pub(crate) fn invert(n: u32, m: &Matrix) -> Option<Matrix> {
@@ -15,7 +27,13 @@ pub(crate) fn invert(n: u32, m: &Matrix) -> Option<Matrix> {
         .enumerate()
         .map(|(i, row)| {
             let mut row = row.clone();
-            row.extend((0..size).map(|j| if i == j { Cyclotomic::one(n) } else { Cyclotomic::zero(n) }));
+            row.extend((0..size).map(|j| {
+                if i == j {
+                    Cyclotomic::one(n)
+                } else {
+                    Cyclotomic::zero(n)
+                }
+            }));
             row
         })
         .collect();
@@ -49,7 +67,17 @@ pub(crate) fn multiply(n: u32, a: &Matrix, b: &Matrix) -> Matrix {
     a.iter()
         .map(|row| {
             (0..cols)
-                .map(|j| row.iter().zip(b).fold(Cyclotomic::zero(n), |acc, (x, b_row)| if x.is_zero() || b_row[j].is_zero() { acc } else { &acc + &(x * &b_row[j]) }))
+                .map(|j| {
+                    row.iter()
+                        .zip(b)
+                        .fold(Cyclotomic::zero(n), |acc, (x, b_row)| {
+                            if x.is_zero() || b_row[j].is_zero() {
+                                acc
+                            } else {
+                                &acc + &(x * &b_row[j])
+                            }
+                        })
+                })
                 .collect()
         })
         .collect()
@@ -63,7 +91,6 @@ pub(crate) struct Echelon {
 }
 
 impl Echelon {
-
     /// Add a vector to the span; `false` if it was already in it.
     pub(crate) fn insert(&mut self, mut v: Vec<Cyclotomic>) -> bool {
         for (pivot, row) in &self.rows {
@@ -77,7 +104,9 @@ impl Echelon {
                 }
             }
         }
-        let Some(pivot) = v.iter().position(|x| !x.is_zero()) else { return false };
+        let Some(pivot) = v.iter().position(|x| !x.is_zero()) else {
+            return false;
+        };
         let inv = v[pivot].inv().expect("nonzero");
         for x in v.iter_mut() {
             if !x.is_zero() {
@@ -132,9 +161,17 @@ impl Frame {
             }
         }
         let pivots = echelon.pivots();
-        let restricted: Matrix = pivots.iter().map(|p| vectors.iter().map(|v| v[*p].clone()).collect()).collect();
+        let restricted: Matrix = pivots
+            .iter()
+            .map(|p| vectors.iter().map(|v| v[*p].clone()).collect())
+            .collect();
         let inverse = invert(n, &restricted)?;
-        Some(Self { n, vectors, pivots, inverse })
+        Some(Self {
+            n,
+            vectors,
+            pivots,
+            inverse,
+        })
     }
 
     /// The coordinates of `target`, or `None` if it is not in the span.
@@ -142,10 +179,29 @@ impl Frame {
         let coordinates: Vec<Cyclotomic> = self
             .inverse
             .iter()
-            .map(|row| row.iter().zip(&self.pivots).fold(Cyclotomic::zero(self.n), |acc, (x, p)| if x.is_zero() || target[*p].is_zero() { acc } else { &acc + &(x * &target[*p]) }))
+            .map(|row| {
+                row.iter()
+                    .zip(&self.pivots)
+                    .fold(Cyclotomic::zero(self.n), |acc, (x, p)| {
+                        if x.is_zero() || target[*p].is_zero() {
+                            acc
+                        } else {
+                            &acc + &(x * &target[*p])
+                        }
+                    })
+            })
             .collect();
         let exact = target.iter().enumerate().all(|(i, t)| {
-            let sum = coordinates.iter().zip(&self.vectors).fold(Cyclotomic::zero(self.n), |acc, (c, v)| if c.is_zero() || v[i].is_zero() { acc } else { &acc + &(c * &v[i]) });
+            let sum = coordinates.iter().zip(&self.vectors).fold(
+                Cyclotomic::zero(self.n),
+                |acc, (c, v)| {
+                    if c.is_zero() || v[i].is_zero() {
+                        acc
+                    } else {
+                        &acc + &(c * &v[i])
+                    }
+                },
+            );
             sum == *t
         });
         exact.then_some(coordinates)
@@ -170,7 +226,9 @@ mod tests {
         assert_eq!(basis[0][..2], [q(1), q(0)]);
         assert_eq!(basis[1][..2], [q(0), q(1)]);
         let frame = Frame::new(4, vectors.clone()).unwrap();
-        let target: Vec<Cyclotomic> = (0..3).map(|k| &(&i * &vectors[0][k]) - &vectors[1][k]).collect();
+        let target: Vec<Cyclotomic> = (0..3)
+            .map(|k| &(&i * &vectors[0][k]) - &vectors[1][k])
+            .collect();
         assert_eq!(frame.coordinates(&target), Some(vec![i.clone(), q(-1)]));
         assert_eq!(frame.coordinates(&[q(0), q(0), q(1)]), None);
         assert!(Frame::new(4, vec![vectors[0].clone(), vectors[0].clone()]).is_none());

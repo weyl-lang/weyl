@@ -49,7 +49,9 @@ fn collect(terms: impl IntoIterator<Item = (usize, Cyclotomic)>) -> Sparse {
             }
         }
     }
-    sum.into_iter().filter(|(_, value)| !value.is_zero()).collect()
+    sum.into_iter()
+        .filter(|(_, value)| !value.is_zero())
+        .collect()
 }
 
 /// An irreducible module of `D(G)`.
@@ -75,22 +77,40 @@ impl QuantumDouble {
         let g = &self.group;
         let anyon = &self.anyons[anyon];
         let (class, centralizer) = (&self.classes[anyon.class], &self.centralizers[anyon.class]);
-        let representation = MatrixIrrep::construct(&g.subgroup(&centralizer.elements), &centralizer.table, anyon.irrep)?;
+        let representation = MatrixIrrep::construct(
+            &g.subgroup(&centralizer.elements),
+            &centralizer.table,
+            anyon.irrep,
+        )?;
         let degree = representation.degree;
         let transversal: Vec<u32> = class
             .iter()
-            .map(|c| (0..g.order).find(|p| g.conjugate(centralizer.representative, *p) == *c).expect("conjugate to the representative"))
+            .map(|c| {
+                (0..g.order)
+                    .find(|p| g.conjugate(centralizer.representative, *p) == *c)
+                    .expect("conjugate to the representative")
+            })
             .collect();
         let mut action = Vec::with_capacity(g.order as usize);
         for x in 0..g.order {
             let mut columns = Vec::with_capacity(class.len() * degree);
             for (at, c) in class.iter().enumerate() {
-                let to = class.binary_search(&g.conjugate(*c, x)).expect("classes are closed under conjugation");
+                let to = class
+                    .binary_search(&g.conjugate(*c, x))
+                    .expect("classes are closed under conjugation");
                 let z = g.multiply(g.inverse(transversal[to]), g.multiply(x, transversal[at]));
-                let local = centralizer.elements.binary_search(&z).map_err(|_| "a transversal does not conjugate to the representative")?;
+                let local = centralizer
+                    .elements
+                    .binary_search(&z)
+                    .map_err(|_| "a transversal does not conjugate to the representative")?;
                 let matrix = representation.matrix(local as u32);
                 for i in 0..degree {
-                    columns.push((0..degree).filter(|j| !matrix[*j][i].is_zero()).map(|j| (to * degree + j, matrix[j][i].clone())).collect());
+                    columns.push(
+                        (0..degree)
+                            .filter(|j| !matrix[*j][i].is_zero())
+                            .map(|j| (to * degree + j, matrix[j][i].clone()))
+                            .collect(),
+                    );
                 }
             }
             action.push(columns);
@@ -98,7 +118,10 @@ impl QuantumDouble {
         Ok(Module {
             dim: class.len() * degree,
             degree,
-            flux: class.iter().flat_map(|c| std::iter::repeat_n(*c, degree)).collect(),
+            flux: class
+                .iter()
+                .flat_map(|c| std::iter::repeat_n(*c, degree))
+                .collect(),
             transversal,
             action,
         })
@@ -122,18 +145,31 @@ impl QuantumDouble {
     fn vertices(&self, a: &Module, b: &Module, c: &Module) -> Vec<Vertex> {
         let g = &self.group;
         let r = c.flux[0];
-        let sector: Vec<usize> = (0..a.dim * b.dim).filter(|index| g.multiply(a.flux[index / b.dim], b.flux[index % b.dim]) == r).collect();
+        let sector: Vec<usize> = (0..a.dim * b.dim)
+            .filter(|index| g.multiply(a.flux[index / b.dim], b.flux[index % b.dim]) == r)
+            .collect();
         if sector.is_empty() {
             return Vec::new();
         }
-        let position: FxHashMap<usize, usize> = sector.iter().enumerate().map(|(s, index)| (*index, s)).collect();
+        let position: FxHashMap<usize, usize> = sector
+            .iter()
+            .enumerate()
+            .map(|(s, index)| (*index, s))
+            .collect();
         let centralizer = g.centralizer(r);
         // Row 0 of π(z⁻¹), for every z of the centralizer.
         let first_rows: Vec<Vec<Cyclotomic>> = centralizer
             .iter()
             .map(|z| {
                 let back = &c.action[g.inverse(*z) as usize];
-                (0..c.degree).map(|k| back[k].iter().find(|(row, _)| *row == 0).map_or_else(|| Cyclotomic::zero(self.n), |(_, value)| value.clone())).collect()
+                (0..c.degree)
+                    .map(|k| {
+                        back[k]
+                            .iter()
+                            .find(|(row, _)| *row == 0)
+                            .map_or_else(|| Cyclotomic::zero(self.n), |(_, value)| value.clone())
+                    })
+                    .collect()
             })
             .collect();
         // Σ_z ρ(z) |s⟩⟨0| π(z⁻¹) for every s spans the Z(r)-maps π → sector: a map that
@@ -160,7 +196,12 @@ impl QuantumDouble {
                 let mut columns = Vec::with_capacity(c.dim);
                 for q in &c.transversal {
                     for k in 0..c.degree {
-                        let at_r: Sparse = sector.iter().enumerate().filter(|(s, _)| !map[s * c.degree + k].is_zero()).map(|(s, index)| (*index, map[s * c.degree + k].clone())).collect();
+                        let at_r: Sparse = sector
+                            .iter()
+                            .enumerate()
+                            .filter(|(s, _)| !map[s * c.degree + k].is_zero())
+                            .map(|(s, index)| (*index, map[s * c.degree + k].clone()))
+                            .collect();
                         columns.push(self.act(a, b, *q, &at_r));
                     }
                 }
@@ -170,7 +211,11 @@ impl QuantumDouble {
     }
 
     /// The coordinates of `targets` in the basis `basis` of sparse vectors.
-    fn coordinates(&self, basis: &[Sparse], targets: &[Sparse]) -> Result<Vec<Vec<Cyclotomic>>, String> {
+    fn coordinates(
+        &self,
+        basis: &[Sparse],
+        targets: &[Sparse],
+    ) -> Result<Vec<Vec<Cyclotomic>>, String> {
         let mut support: BTreeMap<usize, usize> = BTreeMap::new();
         for (index, _) in basis.iter().flatten() {
             let next = support.len();
@@ -183,10 +228,24 @@ impl QuantumDouble {
             }
             Some(out)
         };
-        let frame = Frame::new(self.n, basis.iter().map(|v| dense(v).expect("in its own support")).collect()).ok_or("trees of module maps are linearly dependent")?;
+        let frame = Frame::new(
+            self.n,
+            basis
+                .iter()
+                .map(|v| dense(v).expect("in its own support"))
+                .collect(),
+        )
+        .ok_or("trees of module maps are linearly dependent")?;
         targets
             .iter()
-            .map(|target| dense(target).and_then(|t| frame.coordinates(&t)).ok_or_else(|| "a tree of module maps is not in the span of the regrouped trees".to_string()))
+            .map(|target| {
+                dense(target)
+                    .and_then(|t| frame.coordinates(&t))
+                    .ok_or_else(|| {
+                        "a tree of module maps is not in the span of the regrouped trees"
+                            .to_string()
+                    })
+            })
             .collect()
     }
 
@@ -194,7 +253,11 @@ impl QuantumDouble {
     /// vacuum, otherwise `c<class>r<irrep>`, flux class and charge by index.
     pub fn simple_name(&self, anyon: usize) -> String {
         let a = &self.anyons[anyon];
-        if anyon == self.vacuum() { "1".to_string() } else { format!("c{}r{}", a.class, a.irrep) }
+        if anyon == self.vacuum() {
+            "1".to_string()
+        } else {
+            format!("c{}r{}", a.class, a.irrep)
+        }
     }
 
     /// The braided fusion category `D(G)`: every anyon a simple object, in the order of
@@ -206,7 +269,11 @@ impl QuantumDouble {
     /// The symmetric fusion category `Rep(G)`: the pure charges of `D(G)`, in the order
     /// of the character table of `G`.
     pub fn charge_fusion_data(&self) -> Result<FusionData, String> {
-        self.fusion_data_on(&(0..self.n_anyons()).filter(|a| self.anyons[*a].class == 0).collect::<Vec<_>>())
+        self.fusion_data_on(
+            &(0..self.n_anyons())
+                .filter(|a| self.anyons[*a].class == 0)
+                .collect::<Vec<_>>(),
+        )
     }
 
     /// The braided fusion subcategory of `D(G)` on the given anyons, which must start
@@ -216,7 +283,10 @@ impl QuantumDouble {
         if anyons.first() != Some(&self.vacuum()) {
             return Err("the first simple object must be the vacuum".to_string());
         }
-        let modules: Vec<Module> = anyons.iter().map(|a| self.module(*a)).collect::<Result<_, _>>()?;
+        let modules: Vec<Module> = anyons
+            .iter()
+            .map(|a| self.module(*a))
+            .collect::<Result<_, _>>()?;
         // homs[a][b][c]: the vertices c → a ⊗ b.
         let mut homs: Vec<Vec<Vec<Vec<Vertex>>>> = Vec::with_capacity(size);
         for a in 0..size {
@@ -224,7 +294,12 @@ impl QuantumDouble {
             for b in 0..size {
                 for other in (0..self.n_anyons()).filter(|x| !anyons.contains(x)) {
                     if self.fusion(anyons[a], anyons[b], other) != Some(0) {
-                        return Err(format!("not closed under fusion: {} ⊗ {} contains {}", self.simple_name(anyons[a]), self.simple_name(anyons[b]), self.simple_name(other)));
+                        return Err(format!(
+                            "not closed under fusion: {} ⊗ {} contains {}",
+                            self.simple_name(anyons[a]),
+                            self.simple_name(anyons[b]),
+                            self.simple_name(other)
+                        ));
                     }
                 }
                 let mut entry = Vec::with_capacity(size);
@@ -258,7 +333,11 @@ impl QuantumDouble {
                         for e in 0..size {
                             for (alpha, top) in homs[a][b][e].iter().enumerate() {
                                 for (beta, bottom) in homs[e][c][d].iter().enumerate() {
-                                    let terms = bottom[0].iter().flat_map(|(index, value)| top[index / dim(c)].iter().map(move |(i, w)| (i * dim(c) + index % dim(c), value * w)));
+                                    let terms = bottom[0].iter().flat_map(|(index, value)| {
+                                        top[index / dim(c)].iter().map(move |(i, w)| {
+                                            (i * dim(c) + index % dim(c), value * w)
+                                        })
+                                    });
                                     left.push((e, alpha, beta));
                                     left_vectors.push(collect(terms));
                                 }
@@ -269,7 +348,11 @@ impl QuantumDouble {
                         for x in 0..size {
                             for (mu, top) in homs[b][c][x].iter().enumerate() {
                                 for (nu, bottom) in homs[a][x][d].iter().enumerate() {
-                                    let terms = bottom[0].iter().flat_map(|(index, value)| top[index % dim(x)].iter().map(move |(j, w)| ((index / dim(x)) * dim(b) * dim(c) + j, value * w)));
+                                    let terms = bottom[0].iter().flat_map(|(index, value)| {
+                                        top[index % dim(x)].iter().map(move |(j, w)| {
+                                            ((index / dim(x)) * dim(b) * dim(c) + j, value * w)
+                                        })
+                                    });
                                     right.push((x, mu, nu));
                                     right_vectors.push(collect(terms));
                                 }
@@ -307,13 +390,17 @@ impl QuantumDouble {
                         .map(|alpha| {
                             let terms = alpha[0].iter().flat_map(|(index, value)| {
                                 let x = index / dim(b);
-                                modules[b].action[modules[a].flux[x] as usize][index % dim(b)].iter().map(move |(y, w)| (y * dim(a) + x, value * w))
+                                modules[b].action[modules[a].flux[x] as usize][index % dim(b)]
+                                    .iter()
+                                    .map(move |(y, w)| (y * dim(a) + x, value * w))
                             });
                             collect(terms)
                         })
                         .collect();
-                    let basis: Vec<Sparse> = homs[b][a][c].iter().map(|alpha| alpha[0].clone()).collect();
-                    for (alpha, row) in self.coordinates(&basis, &braided)?.into_iter().enumerate() {
+                    let basis: Vec<Sparse> =
+                        homs[b][a][c].iter().map(|alpha| alpha[0].clone()).collect();
+                    for (alpha, row) in self.coordinates(&basis, &braided)?.into_iter().enumerate()
+                    {
                         for (alpha_prime, value) in row.into_iter().enumerate() {
                             if !value.is_zero() {
                                 r.insert(([a, b, c], alpha, alpha_prime), value);
@@ -326,7 +413,13 @@ impl QuantumDouble {
 
         let names: Vec<String> = anyons.iter().map(|a| self.simple_name(*a)).collect();
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        FusionData::with_multiplicities(self.n, &refs, |a, b, c| homs[a][b][c].len(), f, Some(r)).map_err(|e| format!("the symbols of D({}) are inconsistent: {e}", self.group.name))
+        FusionData::with_multiplicities(self.n, &refs, |a, b, c| homs[a][b][c].len(), f, Some(r))
+            .map_err(|e| {
+                format!(
+                    "the symbols of D({}) are inconsistent: {e}",
+                    self.group.name
+                )
+            })
     }
 }
 
@@ -338,7 +431,9 @@ mod tests {
     use weyl_num::Rational;
 
     fn trace(n: u32, data: &FusionData, a: usize, b: usize, c: usize) -> Cyclotomic {
-        (0..data.multiplicity(a, b, c)).fold(Cyclotomic::zero(n), |acc, v| &acc + &data.r(a, b, c, v, v).unwrap())
+        (0..data.multiplicity(a, b, c)).fold(Cyclotomic::zero(n), |acc, v| {
+            &acc + &data.r(a, b, c, v, v).unwrap()
+        })
     }
 
     /// The twists and the monodromy from `R` agree with `T` of the modular data.
@@ -349,10 +444,16 @@ mod tests {
             // θ_a = 1/d_a Σ_c d_c tr R^{aa}_c.
             let mut sum = Cyclotomic::zero(n);
             for &c in data.product(a, a) {
-                sum = &sum + &trace(n, data, a, a, c).scale(&Rational::from_i64(i64::from(double.anyons[c].dim)));
+                sum = &sum
+                    + &trace(n, data, a, a, c)
+                        .scale(&Rational::from_i64(i64::from(double.anyons[c].dim)));
             }
             let twist = sum.scale(&Rational::new_i64(1, i64::from(double.anyons[a].dim)).unwrap());
-            assert_eq!(twist, double.t[a], "{}: twist of {}", double.group.name, data.names[a]);
+            assert_eq!(
+                twist, double.t[a],
+                "{}: twist of {}",
+                double.group.name, data.names[a]
+            );
         }
         for a in 0..size {
             for b in 0..size {
@@ -362,9 +463,20 @@ mod tests {
                     let count = data.multiplicity(a, b, c);
                     for x in 0..count {
                         for z in 0..count {
-                            let entry = (0..count).fold(Cyclotomic::zero(n), |acc, y| &acc + &(&data.r(a, b, c, x, y).unwrap() * &data.r(b, a, c, y, z).unwrap()));
-                            let wanted = if x == z { expected.clone() } else { Cyclotomic::zero(n) };
-                            assert_eq!(entry, wanted, "{}: monodromy of {} and {} in {}", double.group.name, data.names[a], data.names[b], data.names[c]);
+                            let entry = (0..count).fold(Cyclotomic::zero(n), |acc, y| {
+                                &acc + &(&data.r(a, b, c, x, y).unwrap()
+                                    * &data.r(b, a, c, y, z).unwrap())
+                            });
+                            let wanted = if x == z {
+                                expected.clone()
+                            } else {
+                                Cyclotomic::zero(n)
+                            };
+                            assert_eq!(
+                                entry, wanted,
+                                "{}: monodromy of {} and {} in {}",
+                                double.group.name, data.names[a], data.names[b], data.names[c]
+                            );
                         }
                     }
                 }
@@ -397,12 +509,18 @@ mod tests {
         check_against_modular_data(&double, &data);
         // Non-abelian: some F-matrix is larger than 1 × 1, and the braid group acts
         // non-commutatively on three anyons of dimension 2.
-        let c = (0..8).find(|i| double.anyons[*i].dim == 2 && double.anyons[*i].class != 0).unwrap();
+        let c = (0..8)
+            .find(|i| double.anyons[*i].dim == 2 && double.anyons[*i].class != 0)
+            .unwrap();
         assert_eq!(data.channels(c, c, c, c).0.len(), 3);
         let sigma = data.braid(c, c, false).unwrap();
         let s1 = data.whisker(&[], &sigma, &[c]).unwrap();
         let s2 = data.whisker(&[c], &sigma, &[]).unwrap();
-        let chain = |ms: &[&Morphism]| ms[1..].iter().fold(ms[0].clone(), |acc, m| data.compose(&acc, m).unwrap());
+        let chain = |ms: &[&Morphism]| {
+            ms[1..]
+                .iter()
+                .fold(ms[0].clone(), |acc, m| data.compose(&acc, m).unwrap())
+        };
         assert_eq!(chain(&[&s1, &s2, &s1]), chain(&[&s2, &s1, &s2]));
         assert_ne!(chain(&[&s1, &s2]), chain(&[&s2, &s1]));
     }
@@ -425,14 +543,26 @@ mod tests {
         assert!(data.has_multiplicities());
         check_against_modular_data(&double, &data);
         // Multiplicities occur among dyons too, not only among the charges of Rep(A₄).
-        let dyonic = (0..14).any(|a| (0..14).any(|b| (0..14).any(|c| double.anyons[a].class != 0 && double.anyons[c].class != 0 && data.multiplicity(a, b, c) > 1)));
+        let dyonic = (0..14).any(|a| {
+            (0..14).any(|b| {
+                (0..14).any(|c| {
+                    double.anyons[a].class != 0
+                        && double.anyons[c].class != 0
+                        && data.multiplicity(a, b, c) > 1
+                })
+            })
+        });
         assert!(dyonic);
         // Yang–Baxter for a flux of dimension 4, through F-matrices with vertex labels.
         let flux = (0..14).find(|a| double.anyons[*a].dim == 4).unwrap();
         let sigma = data.braid(flux, flux, false).unwrap();
         let s1 = data.whisker(&[], &sigma, &[flux]).unwrap();
         let s2 = data.whisker(&[flux], &sigma, &[]).unwrap();
-        let chain = |ms: &[&Morphism]| ms[1..].iter().fold(ms[0].clone(), |acc, m| data.compose(&acc, m).unwrap());
+        let chain = |ms: &[&Morphism]| {
+            ms[1..]
+                .iter()
+                .fold(ms[0].clone(), |acc, m| data.compose(&acc, m).unwrap())
+        };
         assert_eq!(chain(&[&s1, &s2, &s1]), chain(&[&s2, &s1, &s2]));
         assert_ne!(chain(&[&s1, &s2]), chain(&[&s2, &s1]));
     }
@@ -444,7 +574,12 @@ mod tests {
         assert_eq!(data.simples(), 4);
         let three = 3;
         // 3 ⊗ 3 = 1 + 1' + 1'' + 2 · 3.
-        assert_eq!((0..4).map(|c| data.multiplicity(three, three, c)).collect::<Vec<_>>(), [1, 1, 1, 2]);
+        assert_eq!(
+            (0..4)
+                .map(|c| data.multiplicity(three, three, c))
+                .collect::<Vec<_>>(),
+            [1, 1, 1, 2]
+        );
         assert!(data.has_multiplicities());
         assert_eq!(data.states(&[three, three], three).len(), 2);
         assert_eq!(data.channels(three, three, three, three).0.len(), 3 + 4);
@@ -456,7 +591,10 @@ mod tests {
             assert_eq!(data.r(three, three, c, 0, 0).unwrap(), Cyclotomic::one(n));
         }
         let sigma = data.braid(three, three, false).unwrap();
-        assert_eq!(data.compose(&sigma, &sigma).unwrap(), data.identity(&[three, three]));
+        assert_eq!(
+            data.compose(&sigma, &sigma).unwrap(),
+            data.identity(&[three, three])
+        );
         assert_eq!(sigma, data.braid(three, three, true).unwrap());
         // Vertices: dual bases, a resolution of the identity, and an ambiguity that must
         // be named.
@@ -466,13 +604,28 @@ mod tests {
         for c in 0..4 {
             for v in 0..data.multiplicity(three, three, c) {
                 for w in 0..data.multiplicity(three, three, c) {
-                    let bubble = data.compose(&data.split_at(c, three, three, v).unwrap(), &data.fuse_at(three, three, c, w).unwrap()).unwrap();
-                    assert_eq!(bubble.blocks.get(&c).map(|m| m[0][0].clone()), (v == w).then(|| Cyclotomic::one(n)));
+                    let bubble = data
+                        .compose(
+                            &data.split_at(c, three, three, v).unwrap(),
+                            &data.fuse_at(three, three, c, w).unwrap(),
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        bubble.blocks.get(&c).map(|m| m[0][0].clone()),
+                        (v == w).then(|| Cyclotomic::one(n))
+                    );
                 }
-                let projector = data.compose(&data.fuse_at(three, three, c, v).unwrap(), &data.split_at(c, three, three, v).unwrap()).unwrap();
+                let projector = data
+                    .compose(
+                        &data.fuse_at(three, three, c, v).unwrap(),
+                        &data.split_at(c, three, three, v).unwrap(),
+                    )
+                    .unwrap();
                 for (charge, block) in projector.blocks {
                     match sum.get_mut(&charge) {
-                        Some(known) => known.iter_mut().zip(&block).for_each(|(row, add)| row.iter_mut().zip(add).for_each(|(x, y)| *x = &*x + y)),
+                        Some(known) => known.iter_mut().zip(&block).for_each(|(row, add)| {
+                            row.iter_mut().zip(add).for_each(|(x, y)| *x = &*x + y)
+                        }),
                         None => {
                             sum.insert(charge, block);
                         }
@@ -489,11 +642,26 @@ mod tests {
                     for x in 0..4 {
                         let split = data.split_at(total, a, b, v).unwrap();
                         let first = data.whisker(&[], &split, &[x]).unwrap();
-                        let cross_b = data.whisker(&[a], &data.braid(b, x, false).unwrap(), &[]).unwrap();
-                        let cross_a = data.whisker(&[], &data.braid(a, x, false).unwrap(), &[b]).unwrap();
-                        let lhs = data.compose(&data.compose(&first, &cross_b).unwrap(), &cross_a).unwrap();
-                        let rhs = data.compose(&data.braid(total, x, false).unwrap(), &data.whisker(&[x], &split, &[]).unwrap()).unwrap();
-                        assert_eq!(lhs, rhs, "{} {} {} {} vertex {v}", data.names[a], data.names[b], data.names[total], data.names[x]);
+                        let cross_b = data
+                            .whisker(&[a], &data.braid(b, x, false).unwrap(), &[])
+                            .unwrap();
+                        let cross_a = data
+                            .whisker(&[], &data.braid(a, x, false).unwrap(), &[b])
+                            .unwrap();
+                        let lhs = data
+                            .compose(&data.compose(&first, &cross_b).unwrap(), &cross_a)
+                            .unwrap();
+                        let rhs = data
+                            .compose(
+                                &data.braid(total, x, false).unwrap(),
+                                &data.whisker(&[x], &split, &[]).unwrap(),
+                            )
+                            .unwrap();
+                        assert_eq!(
+                            lhs, rhs,
+                            "{} {} {} {} vertex {v}",
+                            data.names[a], data.names[b], data.names[total], data.names[x]
+                        );
                     }
                 }
             }
@@ -501,10 +669,17 @@ mod tests {
         // Interchange and Yang–Baxter on four and three strands.
         let left = data.whisker(&[], &sigma, &[three, three]).unwrap();
         let right = data.whisker(&[three, three], &sigma, &[]).unwrap();
-        assert_eq!(data.compose(&left, &right).unwrap(), data.compose(&right, &left).unwrap());
+        assert_eq!(
+            data.compose(&left, &right).unwrap(),
+            data.compose(&right, &left).unwrap()
+        );
         let s1 = data.whisker(&[], &sigma, &[three]).unwrap();
         let s2 = data.whisker(&[three], &sigma, &[]).unwrap();
-        let chain = |ms: &[&Morphism]| ms[1..].iter().fold(ms[0].clone(), |acc, m| data.compose(&acc, m).unwrap());
+        let chain = |ms: &[&Morphism]| {
+            ms[1..]
+                .iter()
+                .fold(ms[0].clone(), |acc, m| data.compose(&acc, m).unwrap())
+        };
         assert_eq!(chain(&[&s1, &s2, &s1]), chain(&[&s2, &s1, &s2]));
     }
 
@@ -512,11 +687,18 @@ mod tests {
     fn subcategories_must_be_closed() {
         let double = QuantumDouble::new(FinGroup::symmetric(3)).unwrap();
         let flux = (0..8).find(|i| double.anyons[*i].class != 0).unwrap();
-        assert!(double.fusion_data_on(&[0, flux]).unwrap_err().contains("not closed"));
+        assert!(
+            double
+                .fusion_data_on(&[0, flux])
+                .unwrap_err()
+                .contains("not closed")
+        );
         assert!(double.fusion_data_on(&[flux]).is_err());
         // The pure charges of S₃ form Rep(S₃), and its abelian part Rep(Z₂).
         assert_eq!(double.charge_fusion_data().unwrap().simples(), 3);
-        let sign = (1..8).find(|i| double.anyons[*i].class == 0 && double.anyons[*i].dim == 1).unwrap();
+        let sign = (1..8)
+            .find(|i| double.anyons[*i].class == 0 && double.anyons[*i].dim == 1)
+            .unwrap();
         assert_eq!(double.fusion_data_on(&[0, sign]).unwrap().simples(), 2);
     }
 }

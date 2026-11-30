@@ -21,7 +21,10 @@ pub enum Type {
     Int(u32),
     Index,
     /// A rank-1 `memref`, with a static length or `?`.
-    MemRef { elem: Box<Type>, len: Option<u64> },
+    MemRef {
+        elem: Box<Type>,
+        len: Option<u64>,
+    },
 }
 
 impl Type {
@@ -65,10 +68,7 @@ impl fmt::Display for Type {
             Self::Int(bits) => write!(f, "i{bits}"),
             Self::Index => write!(f, "index"),
             Self::MemRef { elem, len: None } => write!(f, "memref<?x{elem}>"),
-            Self::MemRef {
-                elem,
-                len: Some(n),
-            } => write!(f, "memref<{n}x{elem}>"),
+            Self::MemRef { elem, len: Some(n) } => write!(f, "memref<{n}x{elem}>"),
         }
     }
 }
@@ -94,7 +94,10 @@ pub struct ValueDef {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Attr {
     /// `42 : i64`.
-    Int { value: i128, ty: Type },
+    Int {
+        value: i128,
+        ty: Type,
+    },
     /// An `f64` by its IEEE bit pattern, printed as `0x… : f64` so that it is exact.
     Float(u64),
     Str(String),
@@ -102,9 +105,15 @@ pub enum Attr {
     SymRef(String),
     Type(Type),
     /// `(inputs) -> (results)`.
-    FuncType { inputs: Vec<Type>, results: Vec<Type> },
+    FuncType {
+        inputs: Vec<Type>,
+        results: Vec<Type>,
+    },
     /// `dense<[…]> : tensor<NxiK>`.
-    DenseInt { values: Vec<i64>, elem: Type },
+    DenseInt {
+        values: Vec<i64>,
+        elem: Type,
+    },
     /// `dense<[…]> : tensor<Nxf64>`, elements by bit pattern.
     DenseFloat(Vec<u64>),
     /// `array<i32: …>` (operand segment sizes).
@@ -493,7 +502,10 @@ impl Builder {
     pub fn emit(&mut self, name: &str, operands: &[ValueId], attrs: &[(&str, Attr)]) {
         let mut op = Op::new(name);
         op.operands = operands.to_vec();
-        op.attrs = attrs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
+        op.attrs = attrs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect();
         self.push(op);
     }
 
@@ -509,7 +521,10 @@ impl Builder {
         let mut op = Op::new(name);
         op.operands = operands.to_vec();
         op.results = vec![ValueDef { id, ty }];
-        op.attrs = attrs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
+        op.attrs = attrs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect();
         self.push(op);
         id
     }
@@ -651,7 +666,8 @@ impl Builder {
         );
         let mut op = Op::new("memref.global");
         op.attrs.insert("sym_name".into(), Attr::str(name));
-        op.attrs.insert("sym_visibility".into(), Attr::str("private"));
+        op.attrs
+            .insert("sym_visibility".into(), Attr::str("private"));
         op.attrs.insert("type".into(), Attr::Type(ty));
         op.attrs.insert("initial_value".into(), init);
         op.attrs.insert("constant".into(), Attr::Unit);
@@ -677,7 +693,11 @@ impl Builder {
 
     /// The memref of a global defined earlier.
     pub fn get_global(&mut self, name: &str) -> ValueId {
-        let ty = self.globals.get(name).expect("global defined before use").clone();
+        let ty = self
+            .globals
+            .get(name)
+            .expect("global defined before use")
+            .clone();
         self.value(
             "memref.get_global",
             &[],
@@ -708,7 +728,10 @@ impl Builder {
             b.emit("func.return", &returned, &[]);
         });
         let mut op = Op::new("func.func");
-        op.attrs = attrs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
+        op.attrs = attrs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect();
         op.attrs.insert("sym_name".into(), Attr::str(name));
         op.attrs.insert(
             "function_type".into(),

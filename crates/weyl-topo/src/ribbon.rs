@@ -68,7 +68,10 @@ impl RibbonElement {
     }
 
     pub fn coefficient(&self, g: u32, h: u32) -> Cyclotomic {
-        self.terms.get(&(g, h)).cloned().unwrap_or_else(|| Cyclotomic::zero(self.n))
+        self.terms
+            .get(&(g, h))
+            .cloned()
+            .unwrap_or_else(|| Cyclotomic::zero(self.n))
     }
 
     pub fn add_term(&mut self, g: u32, h: u32, c: &Cyclotomic) {
@@ -210,7 +213,11 @@ mod tests {
 
     #[test]
     fn modular_maps_are_permutations_with_the_stated_relations() {
-        for group in [FinGroup::cyclic(4), FinGroup::symmetric(3), FinGroup::quaternion()] {
+        for group in [
+            FinGroup::cyclic(4),
+            FinGroup::symmetric(3),
+            FinGroup::quaternion(),
+        ] {
             let n = group.exponent();
             for g in 0..group.order {
                 for h in 0..group.order {
@@ -233,7 +240,10 @@ mod tests {
             }
             // S is not an algebra map (Eq. 39): a counterexample exists in every group.
             let (a, b) = (RibbonElement::basis(n, 0, 1), RibbonElement::basis(n, 0, 1));
-            assert_ne!(a.mul(&b, &group).s(&group), a.s(&group).mul(&b.s(&group), &group));
+            assert_ne!(
+                a.mul(&b, &group).s(&group),
+                a.s(&group).mul(&b.s(&group), &group)
+            );
             let omega = RibbonElement::vacuum(n, &group);
             assert_eq!(omega.mul(&omega, &group), omega);
         }
@@ -243,15 +253,25 @@ mod tests {
     fn every_boundary_of_the_acceptance_groups_is_consistent() {
         // Theorem V.5's A_H and Theorem V.7's alt_μ terms
         // satisfy the four conditions for all (H, ω) of Z₂, Z₂ × Z₂ and S₃.
-        for (group, expected) in [(FinGroup::cyclic(2), 2), (z2z2(), 6), (FinGroup::symmetric(3), 4)] {
+        for (group, expected) in [
+            (FinGroup::cyclic(2), 2),
+            (z2z2(), 6),
+            (FinGroup::symmetric(3), 4),
+        ] {
             let n = group.exponent();
             let mut found = Vec::new();
             for subgroup in group.subgroup_classes() {
                 let h = group.subgroup(&subgroup);
                 let cohomology = SecondCohomology::compute(&h).unwrap();
                 for class in cohomology.classes() {
-                    let a = RibbonElement::boundary(n, &subgroup, &cohomology.cocycle(&class)).unwrap();
-                    assert_eq!(a.check_boundary(&group), Ok(()), "{} {subgroup:?} {class:?}", group.name);
+                    let a =
+                        RibbonElement::boundary(n, &subgroup, &cohomology.cocycle(&class)).unwrap();
+                    assert_eq!(
+                        a.check_boundary(&group),
+                        Ok(()),
+                        "{} {subgroup:?} {class:?}",
+                        group.name
+                    );
                     // Conjugate subgroups give consistent elements too.
                     for x in 0..group.order {
                         assert_eq!(a.conjugated(&group, x).check_boundary(&group), Ok(()));
@@ -295,11 +315,16 @@ mod tests {
         let f = |a, b| RibbonElement::basis(2, a, b);
         // 2·F[1,1]: not idempotent.
         assert_eq!(
-            f(0, 0).scale(&Cyclotomic::from_i64(2, 2)).check_boundary(&g),
+            f(0, 0)
+                .scale(&Cyclotomic::from_i64(2, 2))
+                .check_boundary(&g),
             Err(Inconsistency::NotIdempotent)
         );
         // Zero is idempotent but does not absorb the vacuum.
-        assert_eq!(RibbonElement::zero(2).check_boundary(&g), Err(Inconsistency::VacuumNotAbsorbed));
+        assert_eq!(
+            RibbonElement::zero(2).check_boundary(&g),
+            Err(Inconsistency::VacuumNotAbsorbed)
+        );
         // F[1,1] + F[x,1]: idempotent, absorbs Ω, but S moves F[x,1] to F[1,x].
         let mut a = f(0, 0);
         a.add_term(1, 0, &one);
@@ -309,11 +334,18 @@ mod tests {
         let mut fermion = RibbonElement::zero(2);
         for a in 0..2u32 {
             for b in 0..2u32 {
-                let sign = if a == 1 && b == 1 { -&half } else { half.clone() };
+                let sign = if a == 1 && b == 1 {
+                    -&half
+                } else {
+                    half.clone()
+                };
                 fermion.add_term(a, b, &sign);
             }
         }
         assert_eq!(fermion.mul(&fermion, &g), fermion);
-        assert_eq!(fermion.check_boundary(&g), Err(Inconsistency::NotTInvariant));
+        assert_eq!(
+            fermion.check_boundary(&g),
+            Err(Inconsistency::NotTInvariant)
+        );
     }
 }

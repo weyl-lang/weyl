@@ -15,7 +15,9 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use weyl_egraph::diagram::{Origin, Proof, SearchFailure, SearchLimits, Step, Theory, parse_theory, search};
+use weyl_egraph::diagram::{
+    Origin, Proof, SearchFailure, SearchLimits, Step, Theory, parse_theory, search,
+};
 use weyl_lean::diagram::{check_proof, export_proof};
 use weyl_lean::lean::LeanProject;
 
@@ -27,7 +29,11 @@ pub enum Verdict {
     /// A chain was found and replayed; Lean was not asked.
     Derived { steps: usize, rules: Vec<String> },
     /// The chain was checked by Lean's kernel; the axioms it rests on.
-    Proved { steps: usize, rules: Vec<String>, axioms: Vec<String> },
+    Proved {
+        steps: usize,
+        rules: Vec<String>,
+        axioms: Vec<String>,
+    },
     /// A chain was found and replayed, but Lean did not accept its export.
     LeanRejected { steps: usize, error: String },
     /// No chain within the bounds.
@@ -56,7 +62,9 @@ pub struct DiagramReport {
 impl DiagramReport {
     /// Whether nothing was refuted or rejected and every statement has a chain.
     pub fn success(&self) -> bool {
-        self.statements.iter().all(|(_, v, _, _)| matches!(v, Verdict::Derived { .. } | Verdict::Proved { .. }))
+        self.statements
+            .iter()
+            .all(|(_, v, _, _)| matches!(v, Verdict::Derived { .. } | Verdict::Proved { .. }))
     }
 }
 
@@ -66,7 +74,9 @@ pub fn run(text: &str, options: &DiagramOptions) -> Result<DiagramReport, String
     let signature = &theory.signature;
     let mut models = Vec::new();
     for instance in &theory.instances {
-        let violated = instance.violated(signature, &theory.rules).map_err(|e| format!("instance {}: {e}", instance.name))?;
+        let violated = instance
+            .violated(signature, &theory.rules)
+            .map_err(|e| format!("instance {}: {e}", instance.name))?;
         models.push((instance.name.clone(), violated));
     }
     let project = options.lean.then(LeanProject::discover);
@@ -81,8 +91,12 @@ pub fn run(text: &str, options: &DiagramOptions) -> Result<DiagramReport, String
             if !violated.is_empty() {
                 continue;
             }
-            let lhs = instance.evaluate(signature, &theorem.lhs).map_err(|e| format!("{}: {e}", theorem.name))?;
-            let rhs = instance.evaluate(signature, &theorem.rhs).map_err(|e| format!("{}: {e}", theorem.name))?;
+            let lhs = instance
+                .evaluate(signature, &theorem.lhs)
+                .map_err(|e| format!("{}: {e}", theorem.name))?;
+            let rhs = instance
+                .evaluate(signature, &theorem.rhs)
+                .map_err(|e| format!("{}: {e}", theorem.name))?;
             if lhs == rhs {
                 agree.push(instance.name.clone());
             } else {
@@ -91,29 +105,57 @@ pub fn run(text: &str, options: &DiagramOptions) -> Result<DiagramReport, String
             }
         }
         if let Some(instance) = refuted {
-            statements.push((theorem.name.clone(), Verdict::Refuted { instance }, None, agree));
+            statements.push((
+                theorem.name.clone(),
+                Verdict::Refuted { instance },
+                None,
+                agree,
+            ));
             continue;
         }
         // `by r1, r2` restricts the axioms; the laws of the braiding stay available.
         let allowed: Option<Vec<usize>> = (!theorem.using.is_empty()).then(|| {
             (0..theory.rules.len())
-                .filter(|i| !matches!(theory.rules[*i].origin, Origin::Axiom) || theorem.using.contains(&theory.rules[*i].name))
+                .filter(|i| {
+                    !matches!(theory.rules[*i].origin, Origin::Axiom)
+                        || theorem.using.contains(&theory.rules[*i].name)
+                })
                 .collect()
         });
-        let found = search(signature, &theory.rules, allowed.as_deref(), &theorem.lhs, &theorem.rhs, options.limits);
+        let found = search(
+            signature,
+            &theory.rules,
+            allowed.as_deref(),
+            &theorem.lhs,
+            &theorem.rhs,
+            options.limits,
+        );
         let proof = match found {
             Ok(proof) => proof,
             Err(failure) => {
                 let why = match failure {
-                    SearchFailure::Exhausted { states } => format!("no derivation within the bounds ({states} diagrams, all that are reachable)"),
-                    SearchFailure::Budget { states } => format!("no derivation among the first {states} diagrams"),
-                    SearchFailure::Boundary => "the two sides have different boundaries".to_string(),
+                    SearchFailure::Exhausted { states } => format!(
+                        "no derivation within the bounds ({states} diagrams, all that are reachable)"
+                    ),
+                    SearchFailure::Budget { states } => {
+                        format!("no derivation among the first {states} diagrams")
+                    }
+                    SearchFailure::Boundary => {
+                        "the two sides have different boundaries".to_string()
+                    }
                 };
                 statements.push((theorem.name.clone(), Verdict::Open { why }, None, agree));
                 continue;
             }
         };
-        proof.proves(signature, &theory.rules, &theorem.rhs).map_err(|e| format!("{}: the derivation found does not replay: {e}", theorem.name))?;
+        proof
+            .proves(signature, &theory.rules, &theorem.rhs)
+            .map_err(|e| {
+                format!(
+                    "{}: the derivation found does not replay: {e}",
+                    theorem.name
+                )
+            })?;
         let steps = proof.steps.len();
         let mut rules: Vec<String> = proof
             .steps
@@ -125,31 +167,47 @@ pub fn run(text: &str, options: &DiagramOptions) -> Result<DiagramReport, String
             .collect();
         rules.sort();
         rules.dedup();
-        let mut verdict = Verdict::Derived { steps, rules: rules.clone() };
+        let mut verdict = Verdict::Derived {
+            steps,
+            rules: rules.clone(),
+        };
         if options.lean || options.emit.is_some() {
             let export = export_proof(signature, &theory.rules, &theorem.name, &proof)?;
             if let Some(dir) = &options.emit {
                 std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
                 let path = dir.join(format!("{}.lean", export.theorem));
-                std::fs::write(&path, &export.source).map_err(|e| format!("{}: {e}", path.display()))?;
+                std::fs::write(&path, &export.source)
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
             }
             if let Some(project) = &project {
                 verdict = match check_proof(project, &export) {
-                    Ok(axioms) => Verdict::Proved { steps, rules, axioms },
+                    Ok(axioms) => Verdict::Proved {
+                        steps,
+                        rules,
+                        axioms,
+                    },
                     Err(error) => Verdict::LeanRejected { steps, error },
                 };
             }
         }
         statements.push((theorem.name.clone(), verdict, Some(proof), agree));
     }
-    Ok(DiagramReport { theory, models, statements })
+    Ok(DiagramReport {
+        theory,
+        models,
+        statements,
+    })
 }
 
 /// The report as text.
 pub fn render(report: &DiagramReport) -> String {
     let mut out = String::new();
     let theory = &report.theory;
-    let axioms = theory.rules.iter().filter(|r| matches!(r.origin, Origin::Axiom)).count();
+    let axioms = theory
+        .rules
+        .iter()
+        .filter(|r| matches!(r.origin, Origin::Axiom))
+        .count();
     let _ = writeln!(
         out,
         "theory {}: {} object(s), {} generator(s), {} rule(s){}",
@@ -157,35 +215,72 @@ pub fn render(report: &DiagramReport) -> String {
         theory.signature.objects.len(),
         theory.signature.generators.len(),
         axioms,
-        if theory.signature.braided { format!(", braided ({} laws of the braiding)", theory.rules.len() - axioms) } else { String::new() }
+        if theory.signature.braided {
+            format!(
+                ", braided ({} laws of the braiding)",
+                theory.rules.len() - axioms
+            )
+        } else {
+            String::new()
+        }
     );
     for (name, violated) in &report.models {
         if violated.is_empty() {
             let _ = writeln!(out, "instance {name}: a model (every rule holds exactly)");
         } else {
-            let _ = writeln!(out, "instance {name}: NOT a model, it violates {}; not used", violated.join(", "));
+            let _ = writeln!(
+                out,
+                "instance {name}: NOT a model, it violates {}; not used",
+                violated.join(", ")
+            );
         }
     }
     for (name, verdict, proof, agree) in &report.statements {
-        let checked = if agree.is_empty() { String::new() } else { format!("; holds in {}", agree.join(", ")) };
+        let checked = if agree.is_empty() {
+            String::new()
+        } else {
+            format!("; holds in {}", agree.join(", "))
+        };
         match verdict {
             Verdict::Refuted { instance } => {
-                let _ = writeln!(out, "theorem {name}: REFUTED: the two sides differ in the model {instance}");
+                let _ = writeln!(
+                    out,
+                    "theorem {name}: REFUTED: the two sides differ in the model {instance}"
+                );
             }
             Verdict::Derived { steps, rules } => {
-                let _ = writeln!(out, "theorem {name}: derived in {steps} step(s) using {}; replayed, not checked by Lean{checked}", list(rules));
+                let _ = writeln!(
+                    out,
+                    "theorem {name}: derived in {steps} step(s) using {}; replayed, not checked by Lean{checked}",
+                    list(rules)
+                );
             }
-            Verdict::Proved { steps, rules, axioms } => {
+            Verdict::Proved {
+                steps,
+                rules,
+                axioms,
+            } => {
                 let _ = writeln!(
                     out,
                     "theorem {name}: PROVED for every {}monoidal category: {steps} step(s) using {}, checked by Lean (axioms: {}){checked}",
-                    if theory.signature.braided { "braided " } else { "" },
+                    if theory.signature.braided {
+                        "braided "
+                    } else {
+                        ""
+                    },
                     list(rules),
-                    if axioms.is_empty() { "none".to_string() } else { axioms.join(", ") }
+                    if axioms.is_empty() {
+                        "none".to_string()
+                    } else {
+                        axioms.join(", ")
+                    }
                 );
             }
             Verdict::LeanRejected { steps, error } => {
-                let _ = writeln!(out, "theorem {name}: a derivation of {steps} step(s) replays, but Lean REJECTED its export: {error}");
+                let _ = writeln!(
+                    out,
+                    "theorem {name}: a derivation of {steps} step(s) replays, but Lean REJECTED its export: {error}"
+                );
             }
             Verdict::Open { why } => {
                 let _ = writeln!(out, "theorem {name}: open: {why}{checked}");
@@ -198,9 +293,18 @@ pub fn render(report: &DiagramReport) -> String {
                 let how = match i.checked_sub(1).map(|k| proof.steps[k]) {
                     None => String::new(),
                     Some(Step::Exchange { .. }) => "   [exchange]".to_string(),
-                    Some(Step::Rule { rule, reversed, .. }) => format!("   [{}{}]", if reversed { "← " } else { "" }, theory.rules[rule].name),
+                    Some(Step::Rule { rule, reversed, .. }) => format!(
+                        "   [{}{}]",
+                        if reversed { "← " } else { "" },
+                        theory.rules[rule].name
+                    ),
                 };
-                let _ = writeln!(out, "    {} {}{how}", if i == 0 { " " } else { "=" }, theory.signature.show(diagram));
+                let _ = writeln!(
+                    out,
+                    "    {} {}{how}",
+                    if i == 0 { " " } else { "=" },
+                    theory.signature.show(diagram)
+                );
             }
         }
     }
@@ -208,5 +312,9 @@ pub fn render(report: &DiagramReport) -> String {
 }
 
 fn list(rules: &[String]) -> String {
-    if rules.is_empty() { "the interchange law alone".to_string() } else { rules.join(", ") }
+    if rules.is_empty() {
+        "the interchange law alone".to_string()
+    } else {
+        rules.join(", ")
+    }
 }

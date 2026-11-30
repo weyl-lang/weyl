@@ -42,7 +42,11 @@ fn fixture() -> Kernels {
         coeffs: vec![q(1, 1), q(-1, 2), q(3, 8)],
         err: Default::default(),
     };
-    let multi = TirKernel::multi_series(vec!["x".to_string(), "y".to_string()], [(vec![1, 0], q(2, 1)), (vec![1, 2], q(-1, 3))], Default::default());
+    let multi = TirKernel::multi_series(
+        vec!["x".to_string(), "y".to_string()],
+        [(vec![1, 0], q(2, 1)), (vec![1, 2], q(-1, 3))],
+        Default::default(),
+    );
     Kernels::new(vec![series, matvec, multi])
 }
 
@@ -51,18 +55,38 @@ fn kernels_round_trip_and_evaluate() {
     let kernels = fixture();
     let again = Kernels::from_json(&kernels.to_json()).unwrap();
     assert_eq!(again, kernels);
-    assert_eq!((again.len(), again.size(0).unwrap(), again.size(1).unwrap(), again.size(2).unwrap()), (3, 3, 16, 2));
+    assert_eq!(
+        (
+            again.len(),
+            again.size(0).unwrap(),
+            again.size(1).unwrap(),
+            again.size(2).unwrap()
+        ),
+        (3, 3, 16, 2)
+    );
     assert_eq!(again.eval(0, 2.0).unwrap(), 1.0 - 1.0 + 1.5);
     assert!((again.eval_at(2, &[3.0, 2.0]).unwrap() - (6.0 - 4.0)).abs() < 1e-12);
     assert!(again.describe(1).unwrap().contains("16 states"));
     // One kernel alone is accepted too; other text is not.
     let single = serde_json::to_string(kernels.get(0).unwrap()).unwrap();
     assert_eq!(Kernels::from_json(&single).unwrap().len(), 1);
-    assert!(matches!(Kernels::from_json("{\"what\": 1}"), Err(FfiError::Json(_))));
+    assert!(matches!(
+        Kernels::from_json("{\"what\": 1}"),
+        Err(FfiError::Json(_))
+    ));
     // Errors are values.
     assert!(matches!(again.eval(1, 0.0), Err(FfiError::Kind { .. })));
-    assert!(matches!(again.apply(1, &[0.0; 3]), Err(FfiError::Length { expected: 16, found: 3 })));
-    assert!(matches!(again.get(7), Err(FfiError::Index { index: 7, len: 3 })));
+    assert!(matches!(
+        again.apply(1, &[0.0; 3]),
+        Err(FfiError::Length {
+            expected: 16,
+            found: 3
+        })
+    ));
+    assert!(matches!(
+        again.get(7),
+        Err(FfiError::Index { index: 7, len: 3 })
+    ));
     let precise = match kernels.get(1).unwrap().clone() {
         TirKernel::MatVec { basis, terms, .. } => TirKernel::MatVec {
             basis,
@@ -71,7 +95,10 @@ fn kernels_round_trip_and_evaluate() {
         },
         _ => unreachable!(),
     };
-    assert_eq!(Kernels::new(vec![precise]).apply(0, &[0.0; 16]), Err(FfiError::Precision));
+    assert_eq!(
+        Kernels::new(vec![precise]).apply(0, &[0.0; 16]),
+        Err(FfiError::Precision)
+    );
 }
 
 /// The ground energy of the open chain by its free-fermion solution is not needed
@@ -94,8 +121,18 @@ fn dense_solvers_agree() {
     // A matrix that is not symmetric is refused by every solver, as a value.
     for backend in backends() {
         let error = backend.eigenvalues(2, &[0.0, 1.0, 2.0, 0.0]).unwrap_err();
-        assert!(matches!(error, FfiError::NotSymmetric { .. } | FfiError::Backend { .. }), "{}: {error}", backend.name());
-        assert!(matches!(backend.eigenvalues(2, &[1.0]), Err(FfiError::Length { .. } | FfiError::Backend { .. })));
+        assert!(
+            matches!(
+                error,
+                FfiError::NotSymmetric { .. } | FfiError::Backend { .. }
+            ),
+            "{}: {error}",
+            backend.name()
+        );
+        assert!(matches!(
+            backend.eigenvalues(2, &[1.0]),
+            Err(FfiError::Length { .. } | FfiError::Backend { .. })
+        ));
         assert_eq!(backend.eigenvalues(1, &[4.5]).unwrap(), [4.5]);
     }
 }
@@ -118,29 +155,58 @@ fn cxx_exceptions_arrive_as_errors() {
     let values = solved.eigenvalues().unwrap();
     assert!((values[0] + 1.0).abs() < 1e-14 && (values[1] - 1.0).abs() < 1e-14);
     let vector = solved.eigenvector(1).unwrap();
-    assert!((vector[0].abs() - 0.5f64.sqrt()).abs() < 1e-14 && (vector[0] - vector[1]).abs() < 1e-14);
-    assert!(solved.eigenvector(2).unwrap_err().to_string().contains("no eigenvector 2"));
+    assert!(
+        (vector[0].abs() - 0.5f64.sqrt()).abs() < 1e-14 && (vector[0] - vector[1]).abs() < 1e-14
+    );
+    assert!(
+        solved
+            .eigenvector(2)
+            .unwrap_err()
+            .to_string()
+            .contains("no eigenvector 2")
+    );
 }
 
 /// The newest `cdylib` cargo built for this package that exports `symbol`. Cargo keeps
 /// one per feature set, in directories next to this test's own.
 fn shared_library(symbol: &str) -> PathBuf {
     let exe = std::env::current_exe().unwrap();
-    let mut candidates: Vec<PathBuf> = exe.ancestors().map(|dir| dir.join("libweyl_ffi.so")).collect();
+    let mut candidates: Vec<PathBuf> = exe
+        .ancestors()
+        .map(|dir| dir.join("libweyl_ffi.so"))
+        .collect();
     for dir in exe.ancestors().skip(2).take(2) {
         if let Ok(entries) = std::fs::read_dir(dir) {
-            candidates.extend(entries.flatten().flat_map(|e| [e.path().join("libweyl_ffi.so"), e.path().join("out/libweyl_ffi.so")]));
+            candidates.extend(entries.flatten().flat_map(|e| {
+                [
+                    e.path().join("libweyl_ffi.so"),
+                    e.path().join("out/libweyl_ffi.so"),
+                ]
+            }));
         }
     }
     candidates
         .into_iter()
-        .filter(|path| std::fs::read(path).is_ok_and(|bytes| bytes.windows(symbol.len()).any(|w| w == symbol.as_bytes())))
+        .filter(|path| {
+            std::fs::read(path)
+                .is_ok_and(|bytes| bytes.windows(symbol.len()).any(|w| w == symbol.as_bytes()))
+        })
         .max_by_key(|path| std::fs::metadata(path).and_then(|m| m.modified()).ok())
-        .unwrap_or_else(|| panic!("no libweyl_ffi.so exporting {symbol} near {}", exe.display()))
+        .unwrap_or_else(|| {
+            panic!(
+                "no libweyl_ffi.so exporting {symbol} near {}",
+                exe.display()
+            )
+        })
 }
 
 fn compiler() -> Option<&'static str> {
-    ["cc", "clang", "clang-23", "gcc"].into_iter().find(|c| Command::new(c).arg("--version").output().is_ok_and(|o| o.status.success()))
+    ["cc", "clang", "clang-23", "gcc"].into_iter().find(|c| {
+        Command::new(c)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    })
 }
 
 #[test]
@@ -214,9 +280,18 @@ int main(void) {{
         .arg(format!("-Wl,-rpath,{}", lib_dir.display()))
         .output()
         .unwrap();
-    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
     let ran = Command::new(&exe).output().unwrap();
-    assert!(ran.status.success(), "exit {:?}: {}", ran.status.code(), String::from_utf8_lossy(&ran.stderr));
+    assert!(
+        ran.status.success(),
+        "exit {:?}: {}",
+        ran.status.code(),
+        String::from_utf8_lossy(&ran.stderr)
+    );
     assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "ok");
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -258,8 +333,18 @@ for bad, kind in [(lambda: ks.eval(1, 0.0), ValueError), (lambda: ks.size(9), In
         raise AssertionError("no exception")
 print("ok", len(names))
 "#;
-    let ran = Command::new("python3").arg("-I").arg("-c").arg(script).arg(&dir).output().unwrap();
-    assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
+    let ran = Command::new("python3")
+        .arg("-I")
+        .arg("-c")
+        .arg(script)
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        ran.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
     assert!(String::from_utf8_lossy(&ran.stdout).starts_with("ok"));
     let _ = std::fs::remove_dir_all(dir);
 }

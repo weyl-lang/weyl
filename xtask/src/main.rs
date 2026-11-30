@@ -294,30 +294,44 @@ fn bench_gate(update: bool) -> Result<()> {
     }
     let measured = read_bench_medians(&criterion_dir)?;
     if measured.is_empty() {
-        bail!("cargo bench produced no results under {}", criterion_dir.display());
+        bail!(
+            "cargo bench produced no results under {}",
+            criterion_dir.display()
+        );
     }
     let baseline_path = root.join(BENCH_BASELINE);
     if update {
         std::fs::create_dir_all(baseline_path.parent().context("baseline directory")?)?;
-        std::fs::write(&baseline_path, serde_json::to_string_pretty(&measured)? + "\n")?;
-        println!("Wrote {} ({} benchmarks).", baseline_path.display(), measured.len());
+        std::fs::write(
+            &baseline_path,
+            serde_json::to_string_pretty(&measured)? + "\n",
+        )?;
+        println!(
+            "Wrote {} ({} benchmarks).",
+            baseline_path.display(),
+            measured.len()
+        );
         return Ok(());
     }
-    let baseline: std::collections::BTreeMap<String, f64> = serde_json::from_str(
-        &std::fs::read_to_string(&baseline_path).with_context(|| {
+    let baseline: std::collections::BTreeMap<String, f64> =
+        serde_json::from_str(&std::fs::read_to_string(&baseline_path).with_context(|| {
             format!(
                 "no baseline at {}; record one with `cargo run -p xtask -- bench-gate --update`",
                 baseline_path.display()
             )
-        })?,
-    )?;
+        })?)?;
     let mut failures = Vec::new();
     for (id, &base) in &baseline {
         match measured.get(id) {
             None => failures.push(format!("`{id}` is in the baseline but was not measured")),
             Some(&now) => {
                 let change = now / base - 1.0;
-                println!("{id}: {:.3} ms, baseline {:.3} ms ({:+.1} %)", now / 1e6, base / 1e6, change * 100.0);
+                println!(
+                    "{id}: {:.3} ms, baseline {:.3} ms ({:+.1} %)",
+                    now / 1e6,
+                    base / 1e6,
+                    change * 100.0
+                );
                 if change > BENCH_TOLERANCE {
                     failures.push(format!(
                         "`{id}` is {:.1} % slower than its baseline",
@@ -328,12 +342,18 @@ fn bench_gate(update: bool) -> Result<()> {
         }
     }
     for id in measured.keys().filter(|id| !baseline.contains_key(*id)) {
-        failures.push(format!("`{id}` has no baseline entry (rerun with --update)"));
+        failures.push(format!(
+            "`{id}` has no baseline entry (rerun with --update)"
+        ));
     }
     if !failures.is_empty() {
         bail!("Bench gate FAILED:\n  {}", failures.join("\n  "));
     }
-    println!("Bench gate PASSED: {} benchmarks within {:.0} % of the baseline.", baseline.len(), BENCH_TOLERANCE * 100.0);
+    println!(
+        "Bench gate PASSED: {} benchmarks within {:.0} % of the baseline.",
+        baseline.len(),
+        BENCH_TOLERANCE * 100.0
+    );
     Ok(())
 }
 

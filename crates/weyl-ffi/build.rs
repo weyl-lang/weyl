@@ -8,7 +8,8 @@ fn main() {
 
     #[cfg(feature = "eigen")]
     {
-        let include = std::env::var("WEYL_EIGEN_INCLUDE").unwrap_or_else(|_| "/usr/include/eigen3".to_string());
+        let include = std::env::var("WEYL_EIGEN_INCLUDE")
+            .unwrap_or_else(|_| "/usr/include/eigen3".to_string());
         assert!(
             std::path::Path::new(&include).join("Eigen/Dense").is_file(),
             "feature `eigen`: no Eigen headers at {include}; set WEYL_EIGEN_INCLUDE"

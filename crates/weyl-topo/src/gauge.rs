@@ -80,7 +80,9 @@ impl GaugeLattice {
             n_vertices: ((w + 1) * l) as usize,
             edges,
             plaquettes,
-            vertex_boundary: (0..=w).flat_map(|r| (0..l).map(move |_| boundary(r))).collect(),
+            vertex_boundary: (0..=w)
+                .flat_map(|r| (0..l).map(move |_| boundary(r)))
+                .collect(),
             edge_boundary,
         }
     }
@@ -125,7 +127,11 @@ impl GaugeLattice {
         let mut counter = vec![0usize; n_edges];
         'all: loop {
             let config: Vec<u32> = counter.iter().zip(&choices).map(|(i, c)| c[*i]).collect();
-            if self.plaquettes.iter().all(|p| self.holonomy(group, &config, p) == 0) {
+            if self
+                .plaquettes
+                .iter()
+                .all(|p| self.holonomy(group, &config, p) == 0)
+            {
                 index.insert(config.clone(), configs.len());
                 configs.push(config);
             }
@@ -155,7 +161,9 @@ impl GaugeLattice {
                     }
                     let mut moved = config.clone();
                     self.transform(group, &mut moved, v, x);
-                    let j = *index.get(&moved).expect("gauge transformations preserve the constraints");
+                    let j = *index
+                        .get(&moved)
+                        .expect("gauge transformations preserve the constraints");
                     let (a, b) = (find(&mut parent, i), find(&mut parent, j));
                     if a != b {
                         parent[a] = b;
@@ -163,7 +171,9 @@ impl GaugeLattice {
                 }
             }
         }
-        (0..configs.len()).filter(|i| find(&mut parent, *i) == *i).count()
+        (0..configs.len())
+            .filter(|i| find(&mut parent, *i) == *i)
+            .count()
     }
 
     /// `A_v^g`: the gauge transformation by `g` at `v` as an operator.
@@ -181,10 +191,18 @@ impl GaugeLattice {
     }
 
     /// The vertex term: the average of `A_v^g` over `G`, or over the boundary subgroup.
-    pub fn vertex_term(&self, group: &FinGroup, n: u32, v: u32, boundaries: &[Vec<u32>]) -> QuditOp {
+    pub fn vertex_term(
+        &self,
+        group: &FinGroup,
+        n: u32,
+        v: u32,
+        boundaries: &[Vec<u32>],
+    ) -> QuditOp {
         let all: Vec<u32> = (0..group.order).collect();
         let over = Self::allowed(boundaries, self.vertex_boundary[v as usize], &all);
-        average(group, n, over, |g| self.vertex_transformation(group, n, v, g))
+        average(group, n, over, |g| {
+            self.vertex_transformation(group, n, v, g)
+        })
     }
 
     /// The plaquette term: the projector onto trivial holonomy.
@@ -201,9 +219,14 @@ impl GaugeLattice {
                 config[*e as usize] = *g;
             }
             if self.holonomy(group, &config, path) == 0 {
-                terms.push(distinct.iter().zip(&counter).fold(QuditOp::identity(n), |acc, (e, g)| {
-                    acc.mul(group, &QuditOp::delta(n, *e, *g))
-                }));
+                terms.push(
+                    distinct
+                        .iter()
+                        .zip(&counter)
+                        .fold(QuditOp::identity(n), |acc, (e, g)| {
+                            acc.mul(group, &QuditOp::delta(n, *e, *g))
+                        }),
+                );
             }
             for c in counter.iter_mut() {
                 *c += 1;
@@ -218,16 +241,34 @@ impl GaugeLattice {
     }
 
     /// The boundary edge term `T_l^K = Σ_{k ∈ K} δ_k`.
-    pub fn edge_term(&self, group: &FinGroup, n: u32, e: u32, boundaries: &[Vec<u32>]) -> Option<QuditOp> {
+    pub fn edge_term(
+        &self,
+        group: &FinGroup,
+        n: u32,
+        e: u32,
+        boundaries: &[Vec<u32>],
+    ) -> Option<QuditOp> {
         let b = self.edge_boundary[e as usize]?;
-        Some(sum(group, n, boundaries[b].iter().map(|k| QuditOp::delta(n, e, *k))))
+        Some(sum(
+            group,
+            n,
+            boundaries[b].iter().map(|k| QuditOp::delta(n, e, *k)),
+        ))
     }
 
     /// Every term of `H = −Σ A_v − Σ B_p − Σ A_v^K − Σ T_l^K`, labelled.
-    pub fn hamiltonian_terms(&self, group: &FinGroup, n: u32, boundaries: &[Vec<u32>]) -> Vec<(String, QuditOp)> {
+    pub fn hamiltonian_terms(
+        &self,
+        group: &FinGroup,
+        n: u32,
+        boundaries: &[Vec<u32>],
+    ) -> Vec<(String, QuditOp)> {
         let mut out = Vec::new();
         for v in 0..self.n_vertices as u32 {
-            out.push((format!("A_v[{v}]"), self.vertex_term(group, n, v, boundaries)));
+            out.push((
+                format!("A_v[{v}]"),
+                self.vertex_term(group, n, v, boundaries),
+            ));
         }
         for p in 0..self.plaquettes.len() {
             out.push((format!("B_p[{p}]"), self.plaquette_term(group, n, p)));
@@ -242,7 +283,12 @@ impl GaugeLattice {
 
     /// `Tr ∏ terms`: the degeneracy computed from the operators themselves. Exponential
     /// in the number of edges; for the smallest lattices only.
-    pub fn degeneracy_from_operators(&self, group: &FinGroup, n: u32, boundaries: &[Vec<u32>]) -> Cyclotomic {
+    pub fn degeneracy_from_operators(
+        &self,
+        group: &FinGroup,
+        n: u32,
+        boundaries: &[Vec<u32>],
+    ) -> Cyclotomic {
         let sites: Vec<u32> = (0..self.edges.len() as u32).collect();
         let product = self
             .hamiltonian_terms(group, n, boundaries)
@@ -270,7 +316,10 @@ mod tests {
             assert_eq!(lattice.edges.len() as u32, (w + 1) * l + w * l);
             assert_eq!(lattice.plaquettes.len() as u32, w * l);
             // Euler characteristic of a cylinder is 0.
-            assert_eq!(lattice.n_vertices + lattice.plaquettes.len(), lattice.edges.len());
+            assert_eq!(
+                lattice.n_vertices + lattice.plaquettes.len(),
+                lattice.edges.len()
+            );
             // Every plaquette is a closed path.
             for path in &lattice.plaquettes {
                 let end = |(e, f): (u32, bool)| {
@@ -288,7 +337,11 @@ mod tests {
     fn hamiltonian_terms_are_commuting_projectors() {
         // A_v^g is a unitary representation; A_v, B_p, A_v^K, T_l^K are
         // projectors; all terms commute. Checked on operators for every boundary type.
-        for (group, l, w) in [(FinGroup::cyclic(2), 2, 1), (FinGroup::symmetric(3), 1, 1), (FinGroup::symmetric(3), 1, 2)] {
+        for (group, l, w) in [
+            (FinGroup::cyclic(2), 2, 1),
+            (FinGroup::symmetric(3), 1, 1),
+            (FinGroup::symmetric(3), 1, 2),
+        ] {
             let n = group.exponent();
             let lattice = GaugeLattice::cylinder(l, w);
             for v in 0..lattice.n_vertices as u32 {
@@ -297,7 +350,10 @@ mod tests {
                     assert!(a.is_unitary(&group));
                     for h in 0..group.order {
                         let b = lattice.vertex_transformation(&group, n, v, h);
-                        assert_eq!(a.mul(&group, &b), lattice.vertex_transformation(&group, n, v, group.multiply(g, h)));
+                        assert_eq!(
+                            a.mul(&group, &b),
+                            lattice.vertex_transformation(&group, n, v, group.multiply(g, h))
+                        );
                     }
                 }
             }
@@ -307,11 +363,19 @@ mod tests {
                     let boundaries = [k.clone(), k2.clone()];
                     let terms = lattice.hamiltonian_terms(&group, n, &boundaries);
                     for (name, term) in &terms {
-                        assert!(term.is_projector(&group), "{}: {name} for {k:?}", group.name);
+                        assert!(
+                            term.is_projector(&group),
+                            "{}: {name} for {k:?}",
+                            group.name
+                        );
                     }
                     for (i, (na, a)) in terms.iter().enumerate() {
                         for (nb, b) in &terms[i + 1..] {
-                            assert!(a.commutes_with(&group, b), "{}: [{na}, {nb}] for {k:?}, {k2:?}", group.name);
+                            assert!(
+                                a.commutes_with(&group, b),
+                                "{}: [{na}, {nb}] for {k:?}, {k2:?}",
+                                group.name
+                            );
                         }
                     }
                 }
@@ -329,7 +393,9 @@ mod tests {
         let z3 = group.subgroup_classes()[2].clone();
         assert_eq!(z3.len(), 3);
         let vertex = lattice.vertex_term(&group, n, 0, &[z3.clone(), z3.clone()]);
-        let good = lattice.edge_term(&group, n, 0, &[z3.clone(), z3.clone()]).unwrap();
+        let good = lattice
+            .edge_term(&group, n, 0, &[z3.clone(), z3.clone()])
+            .unwrap();
         assert!(vertex.commutes_with(&group, &good));
         // A transposition together with the identity is a subgroup, but not one that the
         // Z₃ vertex term preserves.
@@ -340,7 +406,11 @@ mod tests {
 
     #[test]
     fn degeneracy_from_orbits_agrees_with_the_trace_of_the_projector() {
-        for (group, l, w) in [(FinGroup::cyclic(2), 2, 1), (FinGroup::cyclic(2), 1, 2), (FinGroup::symmetric(3), 1, 1)] {
+        for (group, l, w) in [
+            (FinGroup::cyclic(2), 2, 1),
+            (FinGroup::cyclic(2), 1, 2),
+            (FinGroup::symmetric(3), 1, 1),
+        ] {
             let n = group.exponent();
             let lattice = GaugeLattice::cylinder(l, w);
             for k in group.subgroups() {
@@ -348,7 +418,12 @@ mod tests {
                     let boundaries = [k.clone(), k2.clone()];
                     let orbits = lattice.ground_state_degeneracy(&group, &boundaries);
                     let trace = lattice.degeneracy_from_operators(&group, n, &boundaries);
-                    assert_eq!(trace.as_rational(), Some(Rational::from_i64(orbits as i64)), "{} {k:?} {k2:?}", group.name);
+                    assert_eq!(
+                        trace.as_rational(),
+                        Some(Rational::from_i64(orbits as i64)),
+                        "{} {k:?} {k2:?}",
+                        group.name
+                    );
                 }
             }
         }
@@ -363,14 +438,22 @@ mod tests {
             let double = QuantumDouble::new(group.clone()).unwrap();
             let trivial = |k: &[u32]| crate::cohomology::Cocycle::trivial(k.len() as u32);
             let subgroups = group.subgroups();
-            let multiplicities: Vec<Vec<u32>> =
-                subgroups.iter().map(|k| double.multiplicities(k, &trivial(k)).unwrap()).collect();
-            let shapes: &[(u32, u32)] = if group.order <= 4 { &[(1, 1), (2, 1), (1, 2), (2, 2)] } else { &[(1, 1), (2, 1), (1, 2)] };
+            let multiplicities: Vec<Vec<u32>> = subgroups
+                .iter()
+                .map(|k| double.multiplicities(k, &trivial(k)).unwrap())
+                .collect();
+            let shapes: &[(u32, u32)] = if group.order <= 4 {
+                &[(1, 1), (2, 1), (1, 2), (2, 2)]
+            } else {
+                &[(1, 1), (2, 1), (1, 2)]
+            };
             for (i, k) in subgroups.iter().enumerate() {
                 for (j, k2) in subgroups.iter().enumerate() {
-                    let expected = double.cylinder_degeneracy(&multiplicities[i], &multiplicities[j]) as usize;
+                    let expected =
+                        double.cylinder_degeneracy(&multiplicities[i], &multiplicities[j]) as usize;
                     for &(l, w) in shapes {
-                        let found = GaugeLattice::cylinder(l, w).ground_state_degeneracy(&group, &[k.clone(), k2.clone()]);
+                        let found = GaugeLattice::cylinder(l, w)
+                            .ground_state_degeneracy(&group, &[k.clone(), k2.clone()]);
                         assert_eq!(found, expected, "{} {k:?} {k2:?} on {l}×{w}", group.name);
                     }
                 }

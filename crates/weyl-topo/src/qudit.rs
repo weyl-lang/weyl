@@ -92,7 +92,10 @@ impl QuditOp {
         Self {
             n,
             sites: vec![site],
-            terms: entries.into_iter().map(|e| (vec![e], one.clone())).collect(),
+            terms: entries
+                .into_iter()
+                .map(|e| (vec![e], one.clone()))
+                .collect(),
         }
     }
 
@@ -155,15 +158,29 @@ impl QuditOp {
         if self.sites == sites {
             return self.clone();
         }
-        let slot: Vec<Option<usize>> = sites.iter().map(|s| self.sites.binary_search(s).ok()).collect();
-        debug_assert_eq!(slot.iter().flatten().count(), self.sites.len(), "the new support contains the old");
+        let slot: Vec<Option<usize>> = sites
+            .iter()
+            .map(|s| self.sites.binary_search(s).ok())
+            .collect();
+        debug_assert_eq!(
+            slot.iter().flatten().count(),
+            self.sites.len(),
+            "the new support contains the old"
+        );
         Self {
             n: self.n,
             sites: sites.to_vec(),
             terms: self
                 .terms
                 .iter()
-                .map(|(term, c)| (slot.iter().map(|s| s.map_or((0, ANY), |i| term[i])).collect(), c.clone()))
+                .map(|(term, c)| {
+                    (
+                        slot.iter()
+                            .map(|s| s.map_or((0, ANY), |i| term[i]))
+                            .collect(),
+                        c.clone(),
+                    )
+                })
                 .collect(),
         }
     }
@@ -177,7 +194,11 @@ impl QuditOp {
             let mut pattern: Vec<u32> = term.iter().map(|(_, k)| *k).collect();
             let open: Vec<usize> = (0..pattern.len()).filter(|i| pattern[*i] == ANY).collect();
             for_each_completion(&mut pattern, &open, group.order, &mut |ks| {
-                accumulate(&mut out, shifts.iter().copied().zip(ks.iter().copied()).collect(), c);
+                accumulate(
+                    &mut out,
+                    shifts.iter().copied().zip(ks.iter().copied()).collect(),
+                    c,
+                );
             });
         }
         out
@@ -204,10 +225,16 @@ impl QuditOp {
         }
         for (shifts, patterns) in by_shift {
             // The sites some term projects on.
-            let mut fixed: Vec<usize> = (0..width).filter(|i| patterns.iter().any(|(p, _)| p[*i] != ANY)).collect();
+            let mut fixed: Vec<usize> = (0..width)
+                .filter(|i| patterns.iter().any(|(p, _)| p[*i] != ANY))
+                .collect();
             let mut table: BTreeMap<Vec<u32>, Cyclotomic> = BTreeMap::new();
             for (mut pattern, c) in patterns {
-                let open: Vec<usize> = fixed.iter().copied().filter(|i| pattern[*i] == ANY).collect();
+                let open: Vec<usize> = fixed
+                    .iter()
+                    .copied()
+                    .filter(|i| pattern[*i] == ANY)
+                    .collect();
                 for_each_completion(&mut pattern, &open, group.order, &mut |ks| {
                     accumulate(&mut table, fixed.iter().map(|i| ks[*i]).collect(), &c);
                 });
@@ -227,8 +254,14 @@ impl QuditOp {
                         })
                         .or_insert((1, c, true));
                 }
-                if reduced.values().all(|(count, _, same)| *count == group.order && *same) {
-                    table = reduced.into_iter().map(|(rest, (_, c, _))| (rest, c.clone())).collect();
+                if reduced
+                    .values()
+                    .all(|(count, _, same)| *count == group.order && *same)
+                {
+                    table = reduced
+                        .into_iter()
+                        .map(|(rest, (_, c, _))| (rest, c.clone()))
+                        .collect();
                     fixed.remove(at);
                 } else {
                     at += 1;
@@ -247,7 +280,9 @@ impl QuditOp {
             self.sites.clear();
             return self;
         }
-        let keep: Vec<usize> = (0..width).filter(|i| self.terms.keys().any(|t| t[*i] != (0, ANY))).collect();
+        let keep: Vec<usize> = (0..width)
+            .filter(|i| self.terms.keys().any(|t| t[*i] != (0, ANY)))
+            .collect();
         if keep.len() < width {
             self.sites = keep.iter().map(|i| self.sites[*i]).collect();
             self.terms = std::mem::take(&mut self.terms)
@@ -274,7 +309,11 @@ impl QuditOp {
         Self {
             n: self.n,
             sites: self.sites.clone(),
-            terms: self.terms.iter().map(|(t, c)| (t.clone(), c * by)).collect(),
+            terms: self
+                .terms
+                .iter()
+                .map(|(t, c)| (t.clone(), c * by))
+                .collect(),
         }
     }
 
@@ -289,9 +328,18 @@ impl QuditOp {
     /// δ_{h'⁻¹k}`. On the other sites a term of either factor is carried over as it is.
     pub fn mul(&self, group: &FinGroup, rhs: &Self) -> Self {
         let sites = self.union(rhs);
-        let place = |op: &Self| -> Vec<Option<usize>> { sites.iter().map(|s| op.sites.binary_search(s).ok()).collect() };
+        let place = |op: &Self| -> Vec<Option<usize>> {
+            sites
+                .iter()
+                .map(|s| op.sites.binary_search(s).ok())
+                .collect()
+        };
         let (in_a, in_b) = (place(self), place(rhs));
-        let shared: Vec<(usize, usize)> = in_a.iter().zip(&in_b).filter_map(|(a, b)| Some(((*a)?, (*b)?))).collect();
+        let shared: Vec<(usize, usize)> = in_a
+            .iter()
+            .zip(&in_b)
+            .filter_map(|(a, b)| Some(((*a)?, (*b)?)))
+            .collect();
         // Index the right factor by the basis state it leaves on the shared sites, where
         // it leaves a definite one.
         type Entry<'a> = (&'a Vec<(u32, u32)>, &'a Cyclotomic);
@@ -301,35 +349,39 @@ impl QuditOp {
             if shared.iter().any(|(_, j)| term[*j].1 == ANY) {
                 open.push((term, c));
             } else {
-                let output: Vec<u32> = shared.iter().map(|(_, j)| group.multiply(term[*j].0, term[*j].1)).collect();
+                let output: Vec<u32> = shared
+                    .iter()
+                    .map(|(_, j)| group.multiply(term[*j].0, term[*j].1))
+                    .collect();
                 by_output.entry(output).or_default().push((term, c));
             }
         }
         let mut terms: BTreeMap<Vec<(u32, u32)>, Cyclotomic> = BTreeMap::new();
-        let mut combine = |term: &Vec<(u32, u32)>, c: &Cyclotomic, term2: &Vec<(u32, u32)>, c2: &Cyclotomic| {
-            let mut key: Vec<(u32, u32)> = Vec::with_capacity(sites.len());
-            for (a, b) in in_a.iter().zip(&in_b) {
-                key.push(match (a, b) {
-                    (Some(i), Some(j)) => {
-                        let ((h, k), (h2, k2)) = (term[*i], term2[*j]);
-                        let projection = if k == ANY {
-                            k2
-                        } else if k2 == ANY {
-                            group.multiply(group.inverse(h2), k)
-                        } else if k == group.multiply(h2, k2) {
-                            k2
-                        } else {
-                            return;
-                        };
-                        (group.multiply(h, h2), projection)
-                    }
-                    (Some(i), None) => term[*i],
-                    (None, Some(j)) => term2[*j],
-                    (None, None) => unreachable!("a site of the union is in one of the two"),
-                });
-            }
-            accumulate(&mut terms, key, &(c * c2));
-        };
+        let mut combine =
+            |term: &Vec<(u32, u32)>, c: &Cyclotomic, term2: &Vec<(u32, u32)>, c2: &Cyclotomic| {
+                let mut key: Vec<(u32, u32)> = Vec::with_capacity(sites.len());
+                for (a, b) in in_a.iter().zip(&in_b) {
+                    key.push(match (a, b) {
+                        (Some(i), Some(j)) => {
+                            let ((h, k), (h2, k2)) = (term[*i], term2[*j]);
+                            let projection = if k == ANY {
+                                k2
+                            } else if k2 == ANY {
+                                group.multiply(group.inverse(h2), k)
+                            } else if k == group.multiply(h2, k2) {
+                                k2
+                            } else {
+                                return;
+                            };
+                            (group.multiply(h, h2), projection)
+                        }
+                        (Some(i), None) => term[*i],
+                        (None, Some(j)) => term2[*j],
+                        (None, None) => unreachable!("a site of the union is in one of the two"),
+                    });
+                }
+                accumulate(&mut terms, key, &(c * c2));
+            };
         for (term, c) in &self.terms {
             if shared.iter().any(|(i, _)| term[*i].1 == ANY) {
                 for (term2, c2) in &rhs.terms {
@@ -361,7 +413,16 @@ impl QuditOp {
                 .map(|(term, c)| {
                     let key = term
                         .iter()
-                        .map(|(h, k)| (group.inverse(*h), if *k == ANY { ANY } else { group.multiply(*h, *k) }))
+                        .map(|(h, k)| {
+                            (
+                                group.inverse(*h),
+                                if *k == ANY {
+                                    ANY
+                                } else {
+                                    group.multiply(*h, *k)
+                                },
+                            )
+                        })
                         .collect();
                     (key, c.conj())
                 })
@@ -392,7 +453,10 @@ impl QuditOp {
 
     /// The trace over the qudits at `sites` (which must contain the support).
     pub fn trace(&self, group: &FinGroup, sites: &[u32]) -> Cyclotomic {
-        assert!(self.sites.iter().all(|s| sites.contains(s)), "the trace is over the support at least");
+        assert!(
+            self.sites.iter().all(|s| sites.contains(s)),
+            "the trace is over the support at least"
+        );
         let order = i64::from(group.order);
         let outside = (sites.len() - self.sites.len()) as u32;
         let mut total = Cyclotomic::zero(self.n);
@@ -436,9 +500,12 @@ impl QuditOp {
             .expect("F_p has an element of order n");
         let reduce = |c: &Cyclotomic| -> u64 {
             c.coeffs().iter().rev().fold(0u64, |acc, q| {
-                let num = u64::try_from(q.numer().clone() % p as i64 + p as i64).expect("non-negative") % p;
+                let num = u64::try_from(q.numer().clone() % p as i64 + p as i64)
+                    .expect("non-negative")
+                    % p;
                 let den = u64::try_from(q.denom().clone() % p).expect("fits");
-                (acc * omega + num * mod_inv_u64(den, p).expect("p does not divide a denominator")) % p
+                (acc * omega + num * mod_inv_u64(den, p).expect("p does not divide a denominator"))
+                    % p
             })
         };
         let mut matrix = vec![vec![0u64; dim]; dim];
@@ -457,12 +524,16 @@ impl QuditOp {
 
 /// `Σ_i ops[i]`.
 pub fn sum(group: &FinGroup, n: u32, ops: impl IntoIterator<Item = QuditOp>) -> QuditOp {
-    ops.into_iter().fold(QuditOp::zero(n), |acc, op| acc.add(group, &op))
+    ops.into_iter()
+        .fold(QuditOp::zero(n), |acc, op| acc.add(group, &op))
 }
 
 /// `1/|S| Σ_{g ∈ S} ops(g)`: a group average.
 pub fn average(group: &FinGroup, n: u32, over: &[u32], ops: impl Fn(u32) -> QuditOp) -> QuditOp {
-    let norm = Cyclotomic::from_rational(n, Rational::new_i64(1, over.len() as i64).expect("not empty"));
+    let norm = Cyclotomic::from_rational(
+        n,
+        Rational::new_i64(1, over.len() as i64).expect("not empty"),
+    );
     sum(group, n, over.iter().map(|g| ops(*g))).scale(&norm)
 }
 
@@ -483,7 +554,11 @@ mod tests {
 
     #[test]
     fn single_site_relations() {
-        for g in [FinGroup::cyclic(3), FinGroup::symmetric(3), FinGroup::quaternion()] {
+        for g in [
+            FinGroup::cyclic(3),
+            FinGroup::symmetric(3),
+            FinGroup::quaternion(),
+        ] {
             let n = g.exponent();
             let id = QuditOp::identity(n);
             for a in 0..g.order {
@@ -492,23 +567,41 @@ mod tests {
                 assert_eq!(la.adjoint(&g), QuditOp::left(&g, n, 0, g.inverse(a)));
                 for b in 0..g.order {
                     // Both are representations, and left commutes with right.
-                    assert_eq!(la.mul(&g, &QuditOp::left(&g, n, 0, b)), QuditOp::left(&g, n, 0, g.multiply(a, b)));
-                    assert_eq!(ra.mul(&g, &QuditOp::right(&g, n, 0, b)), QuditOp::right(&g, n, 0, g.multiply(a, b)));
+                    assert_eq!(
+                        la.mul(&g, &QuditOp::left(&g, n, 0, b)),
+                        QuditOp::left(&g, n, 0, g.multiply(a, b))
+                    );
+                    assert_eq!(
+                        ra.mul(&g, &QuditOp::right(&g, n, 0, b)),
+                        QuditOp::right(&g, n, 0, g.multiply(a, b))
+                    );
                     assert!(la.commutes_with(&g, &QuditOp::right(&g, n, 0, b)));
                     // L^a δ_b = δ_{ab} L^a.
                     let db = QuditOp::delta(n, 0, b);
-                    assert_eq!(la.mul(&g, &db), QuditOp::delta(n, 0, g.multiply(a, b)).mul(&g, &la));
+                    assert_eq!(
+                        la.mul(&g, &db),
+                        QuditOp::delta(n, 0, g.multiply(a, b)).mul(&g, &la)
+                    );
                     // Left multiplications commute exactly when the elements do.
-                    assert_eq!(la.commutes_with(&g, &QuditOp::left(&g, n, 0, b)), g.commute(a, b));
+                    assert_eq!(
+                        la.commutes_with(&g, &QuditOp::left(&g, n, 0, b)),
+                        g.commute(a, b)
+                    );
                     assert_eq!(db.mul(&g, &QuditOp::delta(n, 0, a)).is_zero(), a != b);
                 }
                 assert!(QuditOp::delta(n, 0, a).is_projector(&g));
             }
             // Σ_k δ_k = 1, and L^1 = 1: the support is trimmed.
-            assert_eq!(sum(&g, n, (0..g.order).map(|k| QuditOp::delta(n, 0, k))), id);
+            assert_eq!(
+                sum(&g, n, (0..g.order).map(|k| QuditOp::delta(n, 0, k))),
+                id
+            );
             assert_eq!(QuditOp::left(&g, n, 5, 0), id);
             assert!(QuditOp::left(&g, n, 5, 0).sites().is_empty());
-            assert_eq!(id.trace(&g, &[0, 1]).as_rational(), Some(Rational::from_i64(i64::from(g.order).pow(2))));
+            assert_eq!(
+                id.trace(&g, &[0, 1]).as_rational(),
+                Some(Rational::from_i64(i64::from(g.order).pow(2)))
+            );
             // Operators on different sites commute and their supports add.
             let two = QuditOp::left(&g, n, 0, 1).mul(&g, &QuditOp::delta(n, 3, 1));
             assert_eq!(two.sites(), [0, 3]);
@@ -531,12 +624,21 @@ mod tests {
         assert_eq!(x.mul(&g, &y), z.scale(&i));
         assert_eq!(y.mul(&g, &z), x.scale(&i));
         assert_eq!(z.mul(&g, &x), y.scale(&i));
-        assert_eq!(x.mul(&g, &z), z.mul(&g, &x).scale(&Cyclotomic::from_i64(4, -1)));
+        assert_eq!(
+            x.mul(&g, &z),
+            z.mul(&g, &x).scale(&Cyclotomic::from_i64(4, -1))
+        );
         // The toric-code star and plaquette on shared edges 1, 2 commute.
-        let star = [0, 1, 2].iter().fold(id.clone(), |acc, s| acc.mul(&g, &QuditOp::pauli(&g, n, *s, 'X').unwrap()));
-        let plaq = [1, 2, 3].iter().fold(id.clone(), |acc, s| acc.mul(&g, &QuditOp::pauli(&g, n, *s, 'Z').unwrap()));
+        let star = [0, 1, 2].iter().fold(id.clone(), |acc, s| {
+            acc.mul(&g, &QuditOp::pauli(&g, n, *s, 'X').unwrap())
+        });
+        let plaq = [1, 2, 3].iter().fold(id.clone(), |acc, s| {
+            acc.mul(&g, &QuditOp::pauli(&g, n, *s, 'Z').unwrap())
+        });
         assert!(star.commutes_with(&g, &plaq));
-        let odd = [2, 3].iter().fold(id.clone(), |acc, s| acc.mul(&g, &QuditOp::pauli(&g, n, *s, 'Z').unwrap()));
+        let odd = [2, 3].iter().fold(id.clone(), |acc, s| {
+            acc.mul(&g, &QuditOp::pauli(&g, n, *s, 'Z').unwrap())
+        });
         assert!(!star.commutes_with(&g, &odd));
         assert!(QuditOp::pauli(&FinGroup::cyclic(3), 3, 0, 'X').is_none());
     }
@@ -545,21 +647,43 @@ mod tests {
     fn normal_form_products_agree_with_dense_matrices() {
         // A.10.2 cross-check: the product rule against matrices built from the action on
         // basis states, for random-looking operators on two and three sites.
-        for g in [FinGroup::symmetric(3), FinGroup::dihedral(4), FinGroup::quaternion()] {
+        for g in [
+            FinGroup::symmetric(3),
+            FinGroup::dihedral(4),
+            FinGroup::quaternion(),
+        ] {
             let n = g.exponent();
             let zeta = Cyclotomic::root(n, 1);
             let a = QuditOp::left(&g, n, 0, 1)
                 .mul(&g, &QuditOp::right(&g, n, 1, 2))
                 .add(&g, &QuditOp::delta(n, 1, 3).scale(&zeta))
-                .add(&g, &QuditOp::left(&g, n, 2, 3).mul(&g, &QuditOp::delta(n, 0, 2)));
+                .add(
+                    &g,
+                    &QuditOp::left(&g, n, 2, 3).mul(&g, &QuditOp::delta(n, 0, 2)),
+                );
             let b = QuditOp::right(&g, n, 0, 3)
                 .mul(&g, &QuditOp::left(&g, n, 1, 1))
-                .sub(&g, &QuditOp::delta(n, 0, 1).mul(&g, &QuditOp::left(&g, n, 2, 2)).scale(&zeta.pow(2)));
+                .sub(
+                    &g,
+                    &QuditOp::delta(n, 0, 1)
+                        .mul(&g, &QuditOp::left(&g, n, 2, 2))
+                        .scale(&zeta.pow(2)),
+                );
             let sites = [0, 1, 2];
             let (p, ma) = a.dense_mod_p(&g, &sites);
             let (_, mb) = b.dense_mod_p(&g, &sites);
-            assert_eq!(a.mul(&g, &b).dense_mod_p(&g, &sites).1, mat_mul(&ma, &mb, p), "{}", g.name);
-            assert_eq!(b.mul(&g, &a).dense_mod_p(&g, &sites).1, mat_mul(&mb, &ma, p), "{}", g.name);
+            assert_eq!(
+                a.mul(&g, &b).dense_mod_p(&g, &sites).1,
+                mat_mul(&ma, &mb, p),
+                "{}",
+                g.name
+            );
+            assert_eq!(
+                b.mul(&g, &a).dense_mod_p(&g, &sites).1,
+                mat_mul(&mb, &ma, p),
+                "{}",
+                g.name
+            );
             assert!(!a.commutes_with(&g, &b));
             // The adjoint is the conjugate transpose: for the real permutation part,
             // the transpose.

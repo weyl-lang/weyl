@@ -66,7 +66,11 @@ impl Network {
             }
             width = w.len();
         }
-        if width != 1 { bad("does not end in a single output") } else { Ok(()) }
+        if width != 1 {
+            bad("does not end in a single output")
+        } else {
+            Ok(())
+        }
     }
 
     /// The pre-activations of every layer.
@@ -74,7 +78,11 @@ impl Network {
         let mut pre = Vec::with_capacity(self.weights.len());
         let mut current = input.to_vec();
         for (l, (w, b)) in self.weights.iter().zip(&self.biases).enumerate() {
-            let z: Vec<f64> = w.iter().zip(b).map(|(row, bias)| row.iter().zip(&current).map(|(x, y)| x * y).sum::<f64>() + bias).collect();
+            let z: Vec<f64> = w
+                .iter()
+                .zip(b)
+                .map(|(row, bias)| row.iter().zip(&current).map(|(x, y)| x * y).sum::<f64>() + bias)
+                .collect();
             if l + 1 < self.weights.len() {
                 current = z.iter().map(|x| self.activation.value(*x)).collect();
             }
@@ -104,12 +112,26 @@ impl Network {
                     *acc += w * d;
                 }
             }
-            delta = if l > 0 { back.iter().zip(&pre[l - 1]).map(|(g, z)| g * self.activation.derivative(*z)).collect() } else { back };
+            delta = if l > 0 {
+                back.iter()
+                    .zip(&pre[l - 1])
+                    .map(|(g, z)| g * self.activation.derivative(*z))
+                    .collect()
+            } else {
+                back
+            };
         }
         let mut params = Vec::new();
         if parameters {
             for l in 0..layers {
-                let activations: Vec<f64> = if l == 0 { input.to_vec() } else { pre[l - 1].iter().map(|z| self.activation.value(*z)).collect() };
+                let activations: Vec<f64> = if l == 0 {
+                    input.to_vec()
+                } else {
+                    pre[l - 1]
+                        .iter()
+                        .map(|z| self.activation.value(*z))
+                        .collect()
+                };
                 for d in &by_layer[l] {
                     params.extend(activations.iter().map(|a| a * d));
                 }
@@ -156,7 +178,10 @@ impl Descriptor {
         }
         let (eta, mu) = self.radial[k];
         let x = std::f64::consts::PI * r / self.cutoff;
-        let (cut, d_cut) = (0.5 * (x.cos() + 1.0), -0.5 * std::f64::consts::PI / self.cutoff * x.sin());
+        let (cut, d_cut) = (
+            0.5 * (x.cos() + 1.0),
+            -0.5 * std::f64::consts::PI / self.cutoff * x.sin(),
+        );
         let gauss = (-eta * (r - mu) * (r - mu)).exp();
         (gauss * cut, gauss * (-2.0 * eta * (r - mu) * cut + d_cut))
     }
@@ -186,7 +211,11 @@ impl Descriptor {
 }
 
 fn distance(a: &[f64; 3], b: &[f64; 3]) -> f64 {
-    a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum::<f64>().sqrt()
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y) * (x - y))
+        .sum::<f64>()
+        .sqrt()
 }
 
 /// A committee: several independently fitted models of the same shape.
@@ -224,11 +253,30 @@ impl Committee {
             return bad("a committee needs at least one member".to_string());
         }
         let positive = |x: f64| x.is_finite() && x > 0.0;
-        if !positive(self.descriptor.cutoff) || self.descriptor.radial.is_empty() || self.descriptor.radial.iter().any(|(eta, mu)| !(positive(*eta) && mu.is_finite())) {
-            return bad("the descriptor needs a positive cutoff and radial functions with η > 0".to_string());
+        if !positive(self.descriptor.cutoff)
+            || self.descriptor.radial.is_empty()
+            || self
+                .descriptor
+                .radial
+                .iter()
+                .any(|(eta, mu)| !(positive(*eta) && mu.is_finite()))
+        {
+            return bad(
+                "the descriptor needs a positive cutoff and radial functions with η > 0"
+                    .to_string(),
+            );
         }
-        if self.ranges.len() != self.species.len() || self.ranges.iter().any(|r| r.len() != width || r.iter().any(|(lo, hi)| lo.is_nan() || hi.is_nan() || lo > hi)) {
-            return bad(format!("expected {} ranges of {width} components", self.species.len()));
+        if self.ranges.len() != self.species.len()
+            || self.ranges.iter().any(|r| {
+                r.len() != width
+                    || r.iter()
+                        .any(|(lo, hi)| lo.is_nan() || hi.is_nan() || lo > hi)
+            })
+        {
+            return bad(format!(
+                "expected {} ranges of {width} components",
+                self.species.len()
+            ));
         }
         for member in &self.members {
             if member.len() != self.species.len() {
@@ -242,7 +290,8 @@ impl Committee {
     }
 
     pub fn from_json(text: &str) -> Result<Self, NeuralError> {
-        let committee: Self = serde_json::from_str(text).map_err(|e| NeuralError::Format(e.to_string()))?;
+        let committee: Self =
+            serde_json::from_str(text).map_err(|e| NeuralError::Format(e.to_string()))?;
         committee.check()?;
         Ok(committee)
     }
@@ -253,12 +302,27 @@ impl Committee {
 
     fn validate(&self, configuration: &Configuration) -> Result<(), NeuralError> {
         if configuration.species.len() != configuration.positions.len() {
-            return Err(NeuralError::Shape("species and positions differ in length".to_string()));
+            return Err(NeuralError::Shape(
+                "species and positions differ in length".to_string(),
+            ));
         }
-        if let Some(s) = configuration.species.iter().find(|s| **s >= self.species.len()) {
-            return Err(NeuralError::Shape(format!("species {s} is unknown to `{}`, which has {}", self.name, self.species.len())));
+        if let Some(s) = configuration
+            .species
+            .iter()
+            .find(|s| **s >= self.species.len())
+        {
+            return Err(NeuralError::Shape(format!(
+                "species {s} is unknown to `{}`, which has {}",
+                self.name,
+                self.species.len()
+            )));
         }
-        if configuration.positions.iter().flatten().any(|x| !x.is_finite()) {
+        if configuration
+            .positions
+            .iter()
+            .flatten()
+            .any(|x| !x.is_finite())
+        {
             return Err(NeuralError::Shape("a coordinate is not finite".to_string()));
         }
         for i in 0..configuration.atoms() {
@@ -287,11 +351,19 @@ impl Committee {
 
     /// The first descriptor component that lies outside its training range by more
     /// than `margin` range widths: `(atom, component, value, low, high)`.
-    pub fn out_of_domain(&self, configuration: &Configuration, margin: f64) -> Option<(usize, usize, f64, f64, f64)> {
+    pub fn out_of_domain(
+        &self,
+        configuration: &Configuration,
+        margin: f64,
+    ) -> Option<(usize, usize, f64, f64, f64)> {
         self.validate(configuration).ok()?;
         let descriptors = self.descriptor.of(configuration, self.species.len());
         for (atom, descriptor) in descriptors.iter().enumerate() {
-            for (component, (x, (lo, hi))) in descriptor.iter().zip(&self.ranges[configuration.species[atom]]).enumerate() {
+            for (component, (x, (lo, hi))) in descriptor
+                .iter()
+                .zip(&self.ranges[configuration.species[atom]])
+                .enumerate()
+            {
                 let slack = margin * (hi - lo);
                 if *x < lo - slack || *x > hi + slack {
                     return Some((atom, component, *x, *lo, *hi));
@@ -302,7 +374,12 @@ impl Committee {
     }
 
     /// One member's energy and forces.
-    fn member(&self, member: &[Network], configuration: &Configuration, descriptors: &[Vec<f64>]) -> (f64, Vec<[f64; 3]>) {
+    fn member(
+        &self,
+        member: &[Network],
+        configuration: &Configuration,
+        descriptors: &[Vec<f64>],
+    ) -> (f64, Vec<[f64; 3]>) {
         let k = self.descriptor.radial.len();
         let atoms = configuration.atoms();
         let mut energy = 0.0;
@@ -339,7 +416,11 @@ impl Committee {
     pub fn predict(&self, configuration: &Configuration) -> Result<Prediction, NeuralError> {
         self.validate(configuration)?;
         let descriptors = self.descriptor.of(configuration, self.species.len());
-        let results: Vec<(f64, Vec<[f64; 3]>)> = self.members.iter().map(|m| self.member(m, configuration, &descriptors)).collect();
+        let results: Vec<(f64, Vec<[f64; 3]>)> = self
+            .members
+            .iter()
+            .map(|m| self.member(m, configuration, &descriptors))
+            .collect();
         let count = results.len() as f64;
         let energy = results.iter().map(|r| r.0).sum::<f64>() / count;
         let energy_variance = results.iter().map(|r| (r.0 - energy).powi(2)).sum::<f64>() / count;
@@ -350,7 +431,11 @@ impl Committee {
             for axis in 0..3 {
                 let mean = results.iter().map(|r| r.1[atom][axis]).sum::<f64>() / count;
                 forces[atom][axis] = mean;
-                force_variance[atom][axis] = results.iter().map(|r| (r.1[atom][axis] - mean).powi(2)).sum::<f64>() / count;
+                force_variance[atom][axis] = results
+                    .iter()
+                    .map(|r| (r.1[atom][axis] - mean).powi(2))
+                    .sum::<f64>()
+                    / count;
             }
         }
         Ok(Prediction {

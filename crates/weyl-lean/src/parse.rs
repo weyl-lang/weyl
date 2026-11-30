@@ -74,7 +74,9 @@ enum Tok {
 fn tokenize(text: &str) -> Result<Vec<Tok>, ParseError> {
     let chars: Vec<char> = text.chars().collect();
     let ident_start = |c: char| c.is_alphabetic() && c != 'Σ' && c != '∑';
-    let ident_rest = |c: char| c.is_alphanumeric() && c != 'Σ' || ('₀'..='₉').contains(&c) || c == '\'' || c == '′';
+    let ident_rest = |c: char| {
+        c.is_alphanumeric() && c != 'Σ' || ('₀'..='₉').contains(&c) || c == '\'' || c == '′'
+    };
     let mut out = Vec::new();
     let mut i = 0;
     while i < chars.len() {
@@ -130,7 +132,11 @@ fn tokenize(text: &str) -> Result<Vec<Tok>, ParseError> {
                 i += 1;
             }
             let digits: String = chars[start..i].iter().collect();
-            out.push(Tok::Number(digits.parse().map_err(|_| ParseError::new("a number is too large"))?));
+            out.push(Tok::Number(
+                digits
+                    .parse()
+                    .map_err(|_| ParseError::new("a number is too large"))?,
+            ));
         } else if ident_start(c) {
             let start = i;
             i += 1;
@@ -234,7 +240,10 @@ impl Parser<'_> {
 
     fn group_product(&mut self) -> Result<GroupTerm, ParseError> {
         let mut product = self.group_atom()?;
-        while matches!(self.peek(), Some(Tok::Number(1) | Tok::Ident(_) | Tok::LParen)) {
+        while matches!(
+            self.peek(),
+            Some(Tok::Number(1) | Tok::Ident(_) | Tok::LParen)
+        ) {
             product = product.times(self.group_atom()?);
         }
         Ok(product)
@@ -253,7 +262,10 @@ impl Parser<'_> {
             self.expect(Tok::In, "`∈`")?;
             let domain = self.ident("a group or subgroup")?;
             if !self.is_domain(&domain) {
-                return Err(ParseError::unbound(&domain, "a group or subgroup parameter"));
+                return Err(ParseError::unbound(
+                    &domain,
+                    "a group or subgroup parameter",
+                ));
             }
             binders.extend(vars.into_iter().map(|v| (v, domain.clone())));
             if !self.eat(&Tok::Comma) {
@@ -266,7 +278,9 @@ impl Parser<'_> {
         let body = (|| {
             // `alt_μ(h₁, h₂)` in front of the basis element.
             let mut alt = None;
-            if matches!(self.peek(), Some(Tok::Ident(w)) if w == "alt") && self.toks.get(self.pos + 1) == Some(&Tok::Underscore) {
+            if matches!(self.peek(), Some(Tok::Ident(w)) if w == "alt")
+                && self.toks.get(self.pos + 1) == Some(&Tok::Underscore)
+            {
                 self.pos += 2;
                 let mu = self.ident("a cocycle after `alt_`")?;
                 if !self.scope.cocycles.contains(&mu) {
@@ -291,7 +305,9 @@ impl Parser<'_> {
                 g,
                 h,
             }))),
-            other => Err(ParseError::new(format!("a sum runs over basis elements `F[g, h]`, not `{other}`"))),
+            other => Err(ParseError::new(format!(
+                "a sum runs over basis elements `F[g, h]`, not `{other}`"
+            ))),
         }
     }
 
@@ -301,7 +317,10 @@ impl Parser<'_> {
             Some(Tok::Number(1)) => {
                 // 1/|N| Σ …
                 self.pos += 1;
-                self.expect(Tok::Slash, "`/` (a term cannot start with a number other than `1/|…|`)")?;
+                self.expect(
+                    Tok::Slash,
+                    "`/` (a term cannot start with a number other than `1/|…|`)",
+                )?;
                 self.expect(Tok::Bar, "`|`")?;
                 let name = self.ident("a group or subgroup")?;
                 if !self.is_domain(&name) {
@@ -356,7 +375,10 @@ impl Parser<'_> {
 
     fn product(&mut self) -> Result<Term, ParseError> {
         let mut product = self.factor()?;
-        while matches!(self.peek(), Some(Tok::Ident(_) | Tok::LParen | Tok::Sigma | Tok::Number(1))) {
+        while matches!(
+            self.peek(),
+            Some(Tok::Ident(_) | Tok::LParen | Tok::Sigma | Tok::Number(1))
+        ) {
             product = product.times(self.factor()?);
         }
         Ok(product)
@@ -403,7 +425,9 @@ fn equation(toks: &[Tok], scope: &Scope) -> Result<Prop, ParseError> {
     let ribbon = |side: &[Tok]| parse_with(side, scope, |p| p.product());
     let (a, b) = (ribbon(lhs)?, ribbon(rhs)?);
     if a.sort() != b.sort() {
-        return Err(ParseError::new("an equation between a basis label and an algebra element"));
+        return Err(ParseError::new(
+            "an equation between a basis label and an algebra element",
+        ));
     }
     a.sort().map_err(ParseError::new)?;
     Ok(Prop::Eq(a, b))
@@ -420,7 +444,8 @@ pub fn parse_term(text: &str, scope: &Scope) -> Result<Term, ParseError> {
 }
 
 fn split_on_word<'a>(toks: &'a [Tok], word: &str) -> Vec<&'a [Tok]> {
-    toks.split(|t| matches!(t, Tok::Ident(w) if w == word)).collect()
+    toks.split(|t| matches!(t, Tok::Ident(w) if w == word))
+        .collect()
 }
 
 fn split_top_level_commas(toks: &[Tok]) -> Vec<&[Tok]> {
@@ -458,9 +483,14 @@ fn duration_minutes(toks: &[Tok]) -> Result<u32, ParseError> {
             let per = match unit.as_str() {
                 "h" | "hour" | "hours" => 60,
                 "min" | "minute" | "minutes" => 1,
-                _ => return Err(ParseError::new(format!("`{unit}` is not a unit of time (h, min)"))),
+                _ => {
+                    return Err(ParseError::new(format!(
+                        "`{unit}` is not a unit of time (h, min)"
+                    )));
+                }
             };
-            u32::try_from(n * per).map_err(|_| ParseError::new("a proof budget that long is not representable"))
+            u32::try_from(n * per)
+                .map_err(|_| ParseError::new("a proof budget that long is not representable"))
         }
         _ => Err(ParseError::new("expected a duration such as `2 h`")),
     }
@@ -473,11 +503,18 @@ pub fn parse_theorem(text: &str, default_name: &str) -> Result<Theorem, ParseErr
         .strip_prefix("theorem")
         .ok_or_else(|| ParseError::new("a theorem starts with `theorem`"))?;
     // Comments run from `--` to the end of the line.
-    let lines: Vec<&str> = body.lines().map(|l| l.split("--").next().unwrap_or("").trim()).collect();
+    let lines: Vec<&str> = body
+        .lines()
+        .map(|l| l.split("--").next().unwrap_or("").trim())
+        .collect();
     // The header: `NAME:` on the first line, or nothing.
     let first = lines.first().copied().unwrap_or("");
     let (name, rest_of_first) = match first.split_once(':') {
-        Some((head, tail)) if !head.trim().is_empty() && head.split_whitespace().count() == 1 && !head.contains("for") => {
+        Some((head, tail))
+            if !head.trim().is_empty()
+                && head.split_whitespace().count() == 1
+                && !head.contains("for") =>
+        {
             (head.trim().to_string(), tail.trim())
         }
         _ => (default_name.to_string(), first),
@@ -488,14 +525,21 @@ pub fn parse_theorem(text: &str, default_name: &str) -> Result<Theorem, ParseErr
         if line.is_empty() {
             continue;
         }
-        match CLAUSES.iter().find(|c| line.starts_with(**c) && !line[c.len()..].starts_with(char::is_alphanumeric)) {
+        match CLAUSES
+            .iter()
+            .find(|c| line.starts_with(**c) && !line[c.len()..].starts_with(char::is_alphanumeric))
+        {
             Some(clause) => clauses.push((clause, line[clause.len()..].trim().to_string())),
             None => match clauses.last_mut() {
                 Some((_, text)) => {
                     text.push(' ');
                     text.push_str(line);
                 }
-                None => return Err(ParseError::new(format!("expected `for all …`, found `{line}`"))),
+                None => {
+                    return Err(ParseError::new(format!(
+                        "expected `for all …`, found `{line}`"
+                    )));
+                }
             },
         }
     }
@@ -511,7 +555,9 @@ pub fn parse_theorem(text: &str, default_name: &str) -> Result<Theorem, ParseErr
     let mut proof_given = false;
     for (clause, text) in clauses {
         if clause != "for all" && scope.group.is_empty() {
-            return Err(ParseError::new("a theorem needs `for all G : finite group` before anything else"));
+            return Err(ParseError::new(
+                "a theorem needs `for all G : finite group` before anything else",
+            ));
         }
         match clause {
             "for all" => {
@@ -520,7 +566,10 @@ pub fn parse_theorem(text: &str, default_name: &str) -> Result<Theorem, ParseErr
                 }
                 for part in text.split(',') {
                     let (param, kind) = part.split_once(':').ok_or_else(|| ParseError {
-                        message: format!("`{}` does not say what it ranges over; write `G : finite group`", part.trim()),
+                        message: format!(
+                            "`{}` does not say what it ranges over; write `G : finite group`",
+                            part.trim()
+                        ),
                         unbound: None,
                         not_a_kind: true,
                     })?;
@@ -535,8 +584,9 @@ pub fn parse_theorem(text: &str, default_name: &str) -> Result<Theorem, ParseErr
                     } else if let Some(of) = kind_text.strip_prefix("abelian subgroup of ") {
                         scope.subgroups.push(param.clone());
                         Kind::AbelianSubgroupOf(of.trim().to_string())
-                    } else if let Some(on) =
-                        kind_text.strip_prefix("2-cocycle on ").and_then(|r| r.strip_suffix(" valued in U(1)"))
+                    } else if let Some(on) = kind_text
+                        .strip_prefix("2-cocycle on ")
+                        .and_then(|r| r.strip_suffix(" valued in U(1)"))
                     {
                         scope.cocycles.push(param.clone());
                         Kind::Cocycle(on.trim().to_string())
@@ -554,7 +604,8 @@ pub fn parse_theorem(text: &str, default_name: &str) -> Result<Theorem, ParseErr
             }
             "define" => {
                 let toks = tokenize(&text)?;
-                let (Some(Tok::Ident(name)), Some(Tok::Define)) = (toks.first(), toks.get(1)) else {
+                let (Some(Tok::Ident(name)), Some(Tok::Define)) = (toks.first(), toks.get(1))
+                else {
                     return Err(ParseError::new("expected `define NAME ≔ term`"));
                 };
                 let term = parse_with(&toks[2..], &scope, |p| p.product())?;
@@ -565,13 +616,16 @@ pub fn parse_theorem(text: &str, default_name: &str) -> Result<Theorem, ParseErr
                 let mut inner = scope.clone();
                 let mut hypotheses = Vec::new();
                 let mut rest: &[Tok] = &toks;
-                if matches!(toks.as_slice(), [Tok::Ident(a), Tok::Ident(b), ..] if a == "for" && b == "all") {
-                    let colon = toks
-                        .iter()
-                        .position(|t| *t == Tok::Colon)
-                        .ok_or_else(|| ParseError::new("expected `:` after the quantifier of a claim"))?;
+                if matches!(toks.as_slice(), [Tok::Ident(a), Tok::Ident(b), ..] if a == "for" && b == "all")
+                {
+                    let colon = toks.iter().position(|t| *t == Tok::Colon).ok_or_else(|| {
+                        ParseError::new("expected `:` after the quantifier of a claim")
+                    })?;
                     let prefix = &toks[2..colon];
-                    let with = prefix.iter().position(|t| matches!(t, Tok::Ident(w) if w == "with")).unwrap_or(prefix.len());
+                    let with = prefix
+                        .iter()
+                        .position(|t| matches!(t, Tok::Ident(w) if w == "with"))
+                        .unwrap_or(prefix.len());
                     let quantifier = &prefix[..with];
                     let at = quantifier
                         .iter()
@@ -586,7 +640,12 @@ pub fn parse_theorem(text: &str, default_name: &str) -> Result<Theorem, ParseErr
                     }
                     match &quantifier[at + 1..] {
                         [Tok::Ident(g)] if *g == scope.group => {}
-                        _ => return Err(ParseError::new(format!("claims quantify over elements of `{}`", scope.group))),
+                        _ => {
+                            return Err(ParseError::new(format!(
+                                "claims quantify over elements of `{}`",
+                                scope.group
+                            )));
+                        }
                     }
                     if with < prefix.len() {
                         for piece in split_on_word(&prefix[with + 1..], "and") {
@@ -618,11 +677,17 @@ pub fn parse_theorem(text: &str, default_name: &str) -> Result<Theorem, ParseErr
                         _ if word(1, "within") => ProofSource::Auto {
                             minutes: duration_minutes(&toks[2..])?,
                         },
-                        _ => return Err(ParseError::new("expected `prove automatically within <duration>`")),
+                        _ => {
+                            return Err(ParseError::new(
+                                "expected `prove automatically within <duration>`",
+                            ));
+                        }
                     }
                 } else if clause == "by" && word(0, "axiom") && word(1, "cite") {
                     match &toks[2..] {
-                        [Tok::LParen, Tok::Text(cite), Tok::RParen] => ProofSource::Axiom { cite: cite.clone() },
+                        [Tok::LParen, Tok::Text(cite), Tok::RParen] => {
+                            ProofSource::Axiom { cite: cite.clone() }
+                        }
                         _ => return Err(ParseError::new("expected `by axiom cite(\"…\")`")),
                     }
                 } else {
@@ -637,14 +702,22 @@ pub fn parse_theorem(text: &str, default_name: &str) -> Result<Theorem, ParseErr
                 let inside = flat
                     .strip_prefix(&format!("on {} ∈ {{", scope.group))
                     .and_then(|rest| rest.strip_suffix('}'))
-                    .ok_or_else(|| ParseError::new(format!("expected `falsify on {} ∈ {{…}}`", scope.group)))?;
-                theorem.falsify = inside.split(',').map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).collect();
+                    .ok_or_else(|| {
+                        ParseError::new(format!("expected `falsify on {} ∈ {{…}}`", scope.group))
+                    })?;
+                theorem.falsify = inside
+                    .split(',')
+                    .map(|n| n.trim().to_string())
+                    .filter(|n| !n.is_empty())
+                    .collect();
             }
             _ => unreachable!("only listed clauses are collected"),
         }
     }
     if theorem.params.is_empty() {
-        return Err(ParseError::new("a theorem needs `for all G : finite group`"));
+        return Err(ParseError::new(
+            "a theorem needs `for all G : finite group`",
+        ));
     }
     theorem.validate().map_err(ParseError::new)?;
     Ok(theorem)
@@ -679,20 +752,34 @@ mod tests {
             text,
             "1/|H| Σ_{h₁, h₂ ∈ H} F[h₁, h₂] 1/|H| Σ_{h₁, h₂ ∈ H} F[h₁, h₂] = 1/|H| Σ_{h₁, h₂ ∈ H} F[h₁, h₂]"
         );
-        assert!(theorem.claims[1].conclusion.to_string().ends_with("= 1/|G| Σ_{h ∈ G} F[1, h]"));
-        assert!(theorem.claims[3].conclusion.to_string().starts_with("T[1/|H| Σ"));
+        assert!(
+            theorem.claims[1]
+                .conclusion
+                .to_string()
+                .ends_with("= 1/|G| Σ_{h ∈ G} F[1, h]")
+        );
+        assert!(
+            theorem.claims[3]
+                .conclusion
+                .to_string()
+                .starts_with("T[1/|H| Σ")
+        );
     }
 
     #[test]
     fn printed_theorems_parse_back() {
         for theorem in library::all() {
             let text = theorem.to_string();
-            let parsed = parse_theorem(&text, "unnamed").unwrap_or_else(|e| panic!("{}: {e}\n{text}", theorem.name));
+            let parsed = parse_theorem(&text, "unnamed")
+                .unwrap_or_else(|e| panic!("{}: {e}\n{text}", theorem.name));
             assert_eq!(parsed.params, theorem.params);
             assert_eq!(parsed.falsify, theorem.falsify);
             assert_eq!(parsed.proof, theorem.proof);
             let props = |t: &Theorem| -> Vec<(Vec<Prop>, Prop)> {
-                t.claims.iter().map(|c| (c.hypotheses.clone(), c.conclusion.clone())).collect()
+                t.claims
+                    .iter()
+                    .map(|c| (c.hypotheses.clone(), c.conclusion.clone()))
+                    .collect()
             };
             assert_eq!(props(&parsed), props(&theorem), "{}", theorem.name);
         }
@@ -707,10 +794,15 @@ mod tests {
         };
         assert_eq!(
             parse_equation("g h = h g", &scope).unwrap(),
-            Prop::GroupEq(GroupTerm::var("g").times(GroupTerm::var("h")), GroupTerm::var("h").times(GroupTerm::var("g")))
+            Prop::GroupEq(
+                GroupTerm::var("g").times(GroupTerm::var("h")),
+                GroupTerm::var("h").times(GroupTerm::var("g"))
+            )
         );
         assert_eq!(
-            parse_term("S[T[F[g⁻¹, (g h)⁻¹ 1]]]", &scope).unwrap().to_string(),
+            parse_term("S[T[F[g⁻¹, (g h)⁻¹ 1]]]", &scope)
+                .unwrap()
+                .to_string(),
             "S[T[F[g⁻¹, (g h)⁻¹ 1]]]"
         );
         // An unbound name is reported as such.
@@ -719,33 +811,64 @@ mod tests {
         assert!(parse_equation("F[g, h] = g", &scope).is_err());
         assert!(parse_term("F[g, h", &scope).is_err());
         // Unknowns are terms only where the scope declares them.
-        assert_eq!(parse_term("a", &scope).unwrap_err().unbound.as_deref(), Some("a"));
+        assert_eq!(
+            parse_term("a", &scope).unwrap_err().unbound.as_deref(),
+            Some("a")
+        );
         let solving = Scope {
             unknowns: vec!["a".to_string()],
             ..scope.clone()
         };
         let props = parse_equations("a a = a,  a Ω = Ω, S[a] = a and T[a] = a", &solving).unwrap();
         assert_eq!(props.len(), 4);
-        assert_eq!(props[1], Prop::Eq(Term::Unknown("a".into()).times(Term::Vacuum), Term::Vacuum));
+        assert_eq!(
+            props[1],
+            Prop::Eq(Term::Unknown("a".into()).times(Term::Vacuum), Term::Vacuum)
+        );
     }
 
     #[test]
     fn malformed_theorems_are_refused_with_a_reason() {
         let cases = [
-            ("theorem t:\n  claim S[F[g, h]] = F[g, h]", "needs `for all G : finite group`"),
-            ("theorem t:\n  for all G = S₃\n  claim A = A", "does not say what it ranges over"),
-            ("theorem t:\n  for all G : finite group, x : small parameter\n  claim A = A", "not a kind"),
-            ("theorem t:\n  for all G : finite group\n  claim  A[H] = Ω", "`H` is not a subgroup parameter"),
-            ("theorem t:\n  for all G : finite group\n  prove automatically within 2 parsecs", "not a unit of time"),
+            (
+                "theorem t:\n  claim S[F[g, h]] = F[g, h]",
+                "needs `for all G : finite group`",
+            ),
+            (
+                "theorem t:\n  for all G = S₃\n  claim A = A",
+                "does not say what it ranges over",
+            ),
+            (
+                "theorem t:\n  for all G : finite group, x : small parameter\n  claim A = A",
+                "not a kind",
+            ),
+            (
+                "theorem t:\n  for all G : finite group\n  claim  A[H] = Ω",
+                "`H` is not a subgroup parameter",
+            ),
+            (
+                "theorem t:\n  for all G : finite group\n  prove automatically within 2 parsecs",
+                "not a unit of time",
+            ),
             ("theorem t:\n  for all G : finite group", "claims nothing"),
-            ("theorem t:\n  for all G : finite group\n  define A ≔ Σ_{h ∈ K} F[h, h]\n  claim A = A", "`K` is not a group or subgroup"),
-            ("theorem t:\n  for all G : finite group\n  claim for all g ∈ G: F[g, g] = Ω", "between a basis label and an algebra element"),
+            (
+                "theorem t:\n  for all G : finite group\n  define A ≔ Σ_{h ∈ K} F[h, h]\n  claim A = A",
+                "`K` is not a group or subgroup",
+            ),
+            (
+                "theorem t:\n  for all G : finite group\n  claim for all g ∈ G: F[g, g] = Ω",
+                "between a basis label and an algebra element",
+            ),
         ];
         for (text, reason) in cases {
             let err = parse_theorem(text, "t").unwrap_err();
             assert!(err.message.contains(reason), "{text}\n→ {}", err.message);
         }
-        assert!(parse_theorem("theorem t:\n  for all G = S₃\n  claim A = A", "t").unwrap_err().not_a_kind);
+        assert!(
+            parse_theorem("theorem t:\n  for all G = S₃\n  claim A = A", "t")
+                .unwrap_err()
+                .not_a_kind
+        );
         // Axioms by citation, and a theorem without a name.
         let cited = parse_theorem(
             "theorem for all G : finite group\n  claim for all g, h ∈ G: S[S[S[S[F[g, h]]]]] = F[g, h]\n  by axiom cite(\"Kitaev 2003\")",
@@ -753,6 +876,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cited.name, "line_12");
-        assert_eq!(cited.proof, ProofSource::Axiom { cite: "Kitaev 2003".to_string() });
+        assert_eq!(
+            cited.proof,
+            ProofSource::Axiom {
+                cite: "Kitaev 2003".to_string()
+            }
+        );
     }
 }

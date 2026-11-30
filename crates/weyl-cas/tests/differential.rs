@@ -16,11 +16,15 @@ fn random_stream(seed: u64, n: usize, alphabet: u64, max_len: u64) -> Stream<Fp>
     let mut rng = DetRng::from_u64(seed);
     let mut sink = VecTermSink::new(K);
     let coeffs = |v: i64| -> Vec<Fp> {
-        (0..K).map(|i| Fp::from_i64(v * (i as i64 + 1), PrimeId(i as u16))).collect()
+        (0..K)
+            .map(|i| Fp::from_i64(v * (i as i64 + 1), PrimeId(i as u16)))
+            .collect()
     };
     for _ in 0..n {
         let len = rng.next_u64() % (max_len + 1);
-        let mono: Vec<u8> = (0..len).map(|_| ((rng.next_u64() % alphabet) as u8).wrapping_mul(37)).collect();
+        let mono: Vec<u8> = (0..len)
+            .map(|_| ((rng.next_u64() % alphabet) as u8).wrapping_mul(37))
+            .collect();
         let imaginary = rng.next_u64().is_multiple_of(3);
         let v = (rng.next_u64() % 7) as i64 - 3;
         sink.push_flagged(&coeffs(v), &mono, imaginary);
@@ -40,7 +44,13 @@ fn spill_dir(tag: &str) -> std::path::PathBuf {
 
 #[test]
 fn sort_merge_agrees_with_the_hash_table_reference() {
-    for (seed, n, alphabet, max_len) in [(1, 0, 3, 4), (2, 1, 3, 4), (3, 5_000, 3, 5), (4, 20_000, 7, 9), (5, 3_000, 2, 70)] {
+    for (seed, n, alphabet, max_len) in [
+        (1, 0, 3, 4),
+        (2, 1, 3, 4),
+        (3, 5_000, 3, 5),
+        (4, 20_000, 7, 9),
+        (5, 3_000, 2, 70),
+    ] {
         let stream = random_stream(seed, n, alphabet, max_len);
         let reference = normalize_naive(stream.clone());
         let sorted = normalize(stream, &MemBudget::default(), &SpillDir::default());
@@ -49,23 +59,39 @@ fn sort_merge_agrees_with_the_hash_table_reference() {
         assert_eq!(sorted, reference, "seed {seed}");
         assert_eq!(wire_bytes(&sorted), wire_bytes(&reference));
         // Strictly increasing keys: sorted, and no like terms left.
-        let keys: Vec<_> = sorted.iter().map(|r| (r.mono.clone(), r.is_imaginary())).collect();
+        let keys: Vec<_> = sorted
+            .iter()
+            .map(|r| (r.mono.clone(), r.is_imaginary()))
+            .collect();
         assert!(keys.windows(2).all(|w| w[0] < w[1]));
-        assert!(sorted.iter().all(|r| r.coeff.iter().any(|c| c.value() != 0)));
+        assert!(
+            sorted
+                .iter()
+                .all(|r| r.coeff.iter().any(|c| c.value() != 0))
+        );
     }
 }
 
 #[test]
 fn spill_path_agrees_with_the_in_memory_path() {
     let stream = random_stream(11, 30_000, 5, 8);
-    let (in_memory, stats) =
-        normalize_with(stream.clone(), &MemBudget::default(), &SpillDir::default(), 1).unwrap();
+    let (in_memory, stats) = normalize_with(
+        stream.clone(),
+        &MemBudget::default(),
+        &SpillDir::default(),
+        1,
+    )
+    .unwrap();
     assert_eq!((stats.runs, stats.spilled_runs), (1, 0));
 
     // A 16 KiB budget: 8 KiB buffers, runs spilled as soon as 8 KiB of them exist.
     let dir = spill_dir("spill");
-    let tight = MemBudget { max_bytes: 16 << 10 };
-    let spill = SpillDir { path: Some(dir.clone()) };
+    let tight = MemBudget {
+        max_bytes: 16 << 10,
+    };
+    let spill = SpillDir {
+        path: Some(dir.clone()),
+    };
     let (spilled, stats) = normalize_with(stream.clone(), &tight, &spill, 1).unwrap();
     assert!(stats.runs > 100, "{stats:?}");
     // All but the runs that still fit the 8 KiB left beside the buffer.
@@ -92,7 +118,12 @@ fn more_runs_than_the_merge_fan_in_take_several_passes() {
     let reference = normalize_naive(stream.clone());
     let dir = spill_dir("passes");
     let budget = MemBudget { max_bytes: 2 << 10 };
-    for spill in [SpillDir { path: Some(dir.clone()) }, SpillDir::default()] {
+    for spill in [
+        SpillDir {
+            path: Some(dir.clone()),
+        },
+        SpillDir::default(),
+    ] {
         let (out, stats) = normalize_with(stream.clone(), &budget, &spill, 1).unwrap();
         assert!(stats.runs > 256 && stats.merge_passes >= 1, "{stats:?}");
         assert_eq!(wire_bytes(&out), wire_bytes(&reference));
@@ -118,8 +149,16 @@ fn one_four_and_sixty_four_threads_are_byte_identical() {
 fn the_sink_normalizes_while_terms_are_generated() {
     // The generator never holds the raw stream: 400 000 raw terms over 64 monomials.
     let dir = spill_dir("sink");
-    let budget = MemBudget { max_bytes: 64 << 10 };
-    let mut sink = SortingSink::<Fp>::new(K, &budget, &SpillDir { path: Some(dir.clone()) });
+    let budget = MemBudget {
+        max_bytes: 64 << 10,
+    };
+    let mut sink = SortingSink::<Fp>::new(
+        K,
+        &budget,
+        &SpillDir {
+            path: Some(dir.clone()),
+        },
+    );
     let mut expected = [0i64; 64];
     let mut rng = DetRng::from_u64(7);
     for _ in 0..400_000 {
@@ -151,7 +190,10 @@ fn malformed_terms_are_errors() {
     sink.push(&[Fp::from_i64(1, p)], b"a");
     assert!(matches!(
         sink.finish_with_stats(),
-        Err(weyl_cas::CasError::WidthMismatch { expected: 2, got: 1 })
+        Err(weyl_cas::CasError::WidthMismatch {
+            expected: 2,
+            got: 1
+        })
     ));
     // One slot, two primes.
     let mut sink = SortingSink::<Fp>::new(1, &MemBudget::default(), &SpillDir::default());

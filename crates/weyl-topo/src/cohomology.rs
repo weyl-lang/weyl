@@ -158,7 +158,9 @@ impl SecondCohomology {
                     }
                 }
             }
-            let Some((mut pr, mut pc, _)) = best else { break };
+            let Some((mut pr, mut pc, _)) = best else {
+                break;
+            };
             loop {
                 d.swap(t, pr);
                 if pc != t {
@@ -233,7 +235,8 @@ impl SecondCohomology {
         };
         for (i, &di) in diagonal.iter().enumerate() {
             if di > 1 {
-                out.invariants.push(u32::try_from(di).map_err(|_| overflow())?);
+                out.invariants
+                    .push(u32::try_from(di).map_err(|_| overflow())?);
                 out.columns.push(v.iter().map(|row| row[i]).collect());
                 out.rows.push(v_inv[i].clone());
             }
@@ -242,7 +245,9 @@ impl SecondCohomology {
         for class in out.classes() {
             let cocycle = out.cocycle(&class);
             if !cocycle.is_cocycle(group) {
-                return Err(format!("the representative of class {class:?} is not a cocycle"));
+                return Err(format!(
+                    "the representative of class {class:?} is not a cocycle"
+                ));
             }
             if out.class_of(&cocycle).as_ref() != Some(&class) {
                 return Err(format!("class {class:?} is not recognized as itself"));
@@ -276,7 +281,11 @@ impl SecondCohomology {
 
     /// The representative of the class with the given exponents.
     pub fn cocycle(&self, class: &[u32]) -> Cocycle {
-        assert_eq!(class.len(), self.invariants.len(), "one exponent per cyclic factor");
+        assert_eq!(
+            class.len(),
+            self.invariants.len(),
+            "one exponent per cyclic factor"
+        );
         let n = self.order;
         let m = n - 1;
         let den = self.invariants.iter().fold(1u32, |acc, d| num_lcm(acc, *d));

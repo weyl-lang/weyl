@@ -16,10 +16,10 @@
 use std::collections::BTreeMap;
 
 use num_bigint::{BigInt, BigUint};
-use weyl_cas::{MemBudget, SortingSink, SpillDir, Stream, TermSink};
-use weyl_hir::lattice::Lattice;
-use weyl_hir::SirModel;
 use num_traits::{One, Zero};
+use weyl_cas::{MemBudget, SortingSink, SpillDir, Stream, TermSink};
+use weyl_hir::SirModel;
+use weyl_hir::lattice::Lattice;
 use weyl_num::{Field, Fp, PrimeId, PrimePlan, PriorBound, Rational};
 
 use crate::cluster::{
@@ -227,7 +227,11 @@ fn embed_integer<F: Field>(n: &BigInt) -> F {
             power = power * two;
         }
     }
-    if n.sign() == num_bigint::Sign::Minus { -acc } else { acc }
+    if n.sign() == num_bigint::Sign::Minus {
+        -acc
+    } else {
+        acc
+    }
 }
 
 impl PcutExpansion {
@@ -247,7 +251,9 @@ impl PcutExpansion {
     /// The amplitudes of the bound model on a chain cluster of `c.length` cells.
     pub fn cluster_amplitudes(&self, c: &Cluster) -> Result<SegmentAmplitudes, ClusterError> {
         let ctx = self.context().ok_or_else(|| {
-            ClusterError::Unsupported("no model is bound to the expansion (call `bind`)".to_string())
+            ClusterError::Unsupported(
+                "no model is bound to the expansion (call `bind`)".to_string(),
+            )
         })?;
         segment_amplitudes(
             &ctx.sir,
@@ -287,11 +293,13 @@ impl PcutExpansion {
         let weight = Rational::from_i64(c.embedding_factor);
         for (key, value) in terms_of(&amps, obs) {
             let v = value * &weight;
-            let den = embed_integer::<F>(&BigInt::from(v.denom().clone())).inv().ok_or_else(|| {
-                ClusterError::Overflow(
-                    "a denominator vanishes in the coefficient field".to_string(),
-                )
-            })?;
+            let den = embed_integer::<F>(&BigInt::from(v.denom().clone()))
+                .inv()
+                .ok_or_else(|| {
+                    ClusterError::Overflow(
+                        "a denominator vanishes in the coefficient field".to_string(),
+                    )
+                })?;
             sink.push(&[embed_integer::<F>(v.numer()) * den], &key.encode());
         }
         Ok(())
@@ -326,12 +334,18 @@ pub fn push_term(
     sink: &mut dyn TermSink<Fp>,
 ) -> Result<(), ClusterError> {
     if !key.encodable() {
-        return Err(ClusterError::Stream(format!("{key:?} does not fit a series key")));
+        return Err(ClusterError::Stream(format!(
+            "{key:?} does not fit a series key"
+        )));
     }
     let d = plan.denominator(key.order()).ok_or_else(|| {
-        ClusterError::Stream(format!("the plan has no denominator for order {}", key.order()))
+        ClusterError::Stream(format!(
+            "the plan has no denominator for order {}",
+            key.order()
+        ))
     })?;
-    let scaled = &(value * &Rational::from_i64(weight)) * &Rational::from_bigint(BigInt::from(d.clone()));
+    let scaled =
+        &(value * &Rational::from_i64(weight)) * &Rational::from_bigint(BigInt::from(d.clone()));
     if !scaled.is_integer() {
         return Err(ClusterError::Overflow(format!(
             "an order-{} amplitude is not a multiple of 1/D_k",
@@ -366,9 +380,9 @@ pub(crate) fn subtract_shards(
     let t0 = std::time::Instant::now();
     let plan = StreamPlan::for_order(order, bound, &[1, -1], opts.min_primes)?;
     let budget = MemBudget {
-        max_bytes: opts
-            .mem_bytes
-            .map_or(MemBudget::default().max_bytes, |b| b.min(usize::MAX as u64) as usize),
+        max_bytes: opts.mem_bytes.map_or(MemBudget::default().max_bytes, |b| {
+            b.min(usize::MAX as u64) as usize
+        }),
     };
     let spill = SpillDir {
         path: opts.spill.clone(),
@@ -404,7 +418,9 @@ pub(crate) fn subtract_shards(
     for (key, value) in reconstruct(&stream, &plan)? {
         let slot = |m: &Vec<u32>| {
             index.get(m).copied().ok_or_else(|| {
-                ClusterError::Stream(format!("the stream returned a monomial {m:?} of another order"))
+                ClusterError::Stream(format!(
+                    "the stream returned a monomial {m:?} of another order"
+                ))
             })
         };
         match key {
@@ -462,9 +478,18 @@ mod tests {
         let keys = [
             SeriesKey::Vacuum(vec![2, 0, 0]),
             SeriesKey::Vacuum(vec![2, 1, 1]),
-            SeriesKey::Hopping { delta: -3, monomial: vec![3, 0, 0] },
-            SeriesKey::Hopping { delta: 0, monomial: vec![0, 2, 1] },
-            SeriesKey::Hopping { delta: 2, monomial: vec![2, 0, 0] },
+            SeriesKey::Hopping {
+                delta: -3,
+                monomial: vec![3, 0, 0],
+            },
+            SeriesKey::Hopping {
+                delta: 0,
+                monomial: vec![0, 2, 1],
+            },
+            SeriesKey::Hopping {
+                delta: 2,
+                monomial: vec![2, 0, 0],
+            },
         ];
         let encoded: Vec<Vec<u8>> = keys.iter().map(SeriesKey::encode).collect();
         for (key, bytes) in keys.iter().zip(&encoded) {
