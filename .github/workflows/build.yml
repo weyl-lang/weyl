@@ -1,0 +1,106 @@
+name: Build
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  workspace:
+    name: Workspace build and tests
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      WEYL_PYTHON: /usr/bin/python3
+      PYO3_PYTHON: /usr/bin/python3
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install build and test dependencies
+        run: |
+          rustup update stable --no-self-update
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libeigen3-dev libclang-dev liblapack-dev libblas-dev python3-dev python3-numpy python3-scipy
+
+      - name: Restore Cargo downloads
+        id: cargo-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-downloads-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-downloads-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Fetch locked Rust dependencies
+        run: cargo +stable fetch --locked --target "$(rustc +stable --print host-tuple)"
+
+      - name: Save Cargo downloads
+        if: steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
+      - name: Restore Weyl Lean build outputs
+        id: lean-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: lean/.lake/build
+          key: lean-build-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain', 'lean/lake-manifest.json', 'lean/lakefile.toml') }}-${{ hashFiles('lean/WeylLib.lean', 'lean/WeylLib/**/*.lean') }}
+          restore-keys: lean-build-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain', 'lean/lake-manifest.json', 'lean/lakefile.toml') }}-
+
+      - name: Restore Mathlib artifacts and build WeylLib
+        uses: leanprover/lean-action@v1
+        with:
+          lake-package-directory: lean
+          auto-config: false
+          build: true
+          use-github-cache: false
+          use-mathlib-cache: true
+
+      - name: Save Weyl Lean build outputs
+        if: steps.lean-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: lean/.lake/build
+          key: ${{ steps.lean-cache.outputs.cache-primary-key }}
+
+      - name: Enable compiler caching
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Check crate layers and run workspace tests
+        env:
+          RUSTC_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: "true"
+          CXX: sccache c++
+        run: |
+          cargo +stable run --locked -p xtask -- check-layers
+          cargo +stable test --locked --workspace --all-features
+
+  dependencies:
+    name: Dependency advisories and sources
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          arguments: --locked --all-features
+          command: check advisories sources
