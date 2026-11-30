@@ -1,0 +1,19 @@
+[package]
+name = "weyl-jit-clif"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cranelift-codegen.workspace = true
+cranelift-frontend.workspace = true
+cranelift-jit.workspace = true
+cranelift-module.workspace = true
+cranelift-native.workspace = true
+thiserror.workspace = true
+weyl-canonical = { path = "../weyl-canonical" }
+weyl-num = { path = "../weyl-num" }
+weyl-tir = { path = "../weyl-tir" }
+
+[dev-dependencies]
+weyl-types = { path = "../weyl-types" }
