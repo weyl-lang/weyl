@@ -1,0 +1,17 @@
+model  spinless two-orbital dimer with a crystal field
+
+units  U = 1
+given  Λ : open chain of 2 sites
+given  a, b : fermion on vertices(Λ)
+given  U : energy
+given  t_a, t_b, t_ab : small parameter
+
+define H₀ ≔ 3 U Σ_i a†_i a_i b†_i b_i + (2/3) U Σ_i b†_i b_i
+define V  ≔ − t_a Σ_i (a†_i a_{i+1} + a†_{i+1} a_i) − t_b Σ_i (b†_i b_{i+1} + b†_{i+1} b_i) − t_ab Σ_i (a†_i b_{i+1} + b†_{i+1} a_i + b†_i a_{i+1} + a†_{i+1} b_i)
+define H  ≔ H₀ + V
+
+claim  H : Hermitian
+
+expand H_eff ≔ SW of H around H₀ to total order 4 in (t_a, t_b, t_ab)
+
+compare H_eff with exact spectrum

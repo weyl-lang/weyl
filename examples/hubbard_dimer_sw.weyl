@@ -1,0 +1,18 @@
+model  Hubbard dimer: superexchange by a Schrieffer-Wolff expansion
+
+units  U = 1
+given  Λ : open chain of 2 sites
+given  c↑, c↓ : fermion on vertices(Λ)
+given  U : energy
+given  t : small parameter
+
+define H₀ ≔ U Σ_i c↑†_i c↑_i c↓†_i c↓_i
+define V  ≔ − t Σ_i (c↑†_i c↑_{i+1} + c↑†_{i+1} c↑_i + c↓†_i c↓_{i+1} + c↓†_{i+1} c↓_i)
+define H  ≔ H₀ + V
+
+claim  H : Hermitian
+claim  [c↑†_i c↑_i c↓†_i c↓_i, c↑†_i c↑_i] = 0
+
+expand H_eff ≔ SW of H around H₀ to O(t⁵)
+
+compare H_eff with exact spectrum

@@ -1,0 +1,16 @@
+model  boundaries of the quantum double D(G) from the consistency conditions
+
+given  G : finite group
+given  a : unknown coefficients of Ribbon(G)
+
+solve for a such that  a a = a,  a Ω = Ω,  S[a] = a,  T[a] = a   modulo G   for G ∈ {ℤ₂, S₃}
+
+theorem ssb_boundary:
+  for all G : finite group,  H : subgroup of G
+  define A ≔ 1/|H| Σ_{h₁, h₂ ∈ H} F[h₁, h₂]        -- F[g, h] is the basis of Ribbon(G)
+  define Ω ≔ 1/|G| Σ_{h ∈ G} F[1, h]
+  claim  A A = A
+  claim  A Ω = Ω
+  claim  S[A] = A   and   T[A] = A
+  prove automatically within 2 h
+  falsify on G ∈ {S₃, D₄, Q₈, A₄}

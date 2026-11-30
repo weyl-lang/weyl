@@ -1,0 +1,36 @@
+# A commutative algebra in a braided monoidal category, and the electric boundary of the
+# toric code as a model of it: A = 1 ⊕ e in D(Z₂) with all structure constants 1.
+theory CommutativeAlgebra braided
+object A
+generator mu : A A -> A
+generator eta : -> A
+rule assoc : (mu * A) ; mu = (A * mu) ; mu
+rule unit_left : (eta * A) ; mu = A
+rule unit_right : (A * eta) ; mu = A
+rule comm : braid[A,A] ; mu = mu
+
+# Consequences of the axioms, each for every braided monoidal category.
+theorem unit_twice : (eta * eta) ; mu = eta
+theorem four_fold : ((mu * A) ; mu) * A ; mu = A * (A * mu ; mu) ; mu
+theorem twisted_product : (braid[A,A] * A) ; (mu * A) ; mu = (mu * A) ; mu
+theorem inner_swap : (A * braid[A,A]) ; (mu * A) ; mu = (mu * A) ; mu
+theorem under_crossing : unbraid[A,A] ; mu = mu
+# Not a consequence: a product is not a coproduct read backwards.
+theorem false_unit : (A * eta) = (eta * A)
+
+instance electric in double 2
+  A = 1 + e
+  eta : -> 1 = 1
+  mu : 1 1 -> 1 = 1
+  mu : 1 e -> e = 1
+  mu : e 1 -> e = 1
+  mu : e e -> 1 = 1
+
+# 1 ⊕ em is an algebra but not a commutative one: em is a fermion.
+instance fermionic in double 2
+  A = 1 + em
+  eta : -> 1 = 1
+  mu : 1 1 -> 1 = 1
+  mu : 1 em -> em = 1
+  mu : em 1 -> em = 1
+  mu : em em -> 1 = 1

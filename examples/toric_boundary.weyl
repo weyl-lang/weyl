@@ -1,0 +1,40 @@
+model  Z₂ toric code with a rough boundary
+
+given  Λ  : square lattice on a cylinder (circumference L, height W)
+given  ∂Λ : boundary of Λ at y = 0 with dangling edges d_i
+given  ∂top : smooth termination of Λ at y = W -- 几何与截断星按 2.1 定义
+given  σ  : qubit on edges(Λ)
+given  J  : positive integer                  -- 假设 A3：整数 J 保证 H₀ 谱等间距
+given  x, κ₁, κ₂ : small parameter                 -- 展开变量
+
+define A_v ≔ ∏_{l ∋ v} σˣ_l                    for v ∈ vertices(Λ)
+define B_p ≔ ∏_{l ∈ ∂p} σᶻ_l                   for p ∈ plaquettes(Λ)
+define P_i ≔ σᶻ_{d_i} σᶻ_{h_i} σᶻ_{d_{i+1}}      for i ∈ cells(∂Λ)
+
+given  𝒞 : topological order D(ℤ₂)
+           with  e ↔ A_v = −1,   m ↔ B_p = −1 or P_i = −1
+
+define H₀ ≔ − J Σ_v A_v − J Σ_p B_p − Σ_i P_i
+define V  ≔ − x Σ_i σˣ_{d_i} − κ₁ Σ_i σᶻ_{d_i} − κ₂ Σ_i σᶻ_{h_i}
+define H  ≔ H₀ + V
+
+claim  H : Hermitian, local
+claim  [A_v, B_p] = 0   and   [P_i, σˣ_{d_i}]₊ = 0
+claim  ∂Λ condenses {1, e}   at x = 0, κ₁ = 0, κ₂ = 0
+claim  ∂top condenses {1, m} at x = 0, κ₁ = 0, κ₂ = 0
+
+expand H_eff ≔ pCUT of H around H₀
+       to O(x¹⁵) at κ₁ = κ₂ = 0,  to total order 10 in (x, κ₁, κ₂) otherwise
+       in the sector where every conserved A_v, B_p equals +1
+
+define E_bulk ≔ −J (2W + 1) L
+define e₀   ≔ (⟨vac| H_eff |vac⟩ − E_bulk) / L
+define ω(k) ≔ one-particle dispersion of H_eff
+define Δ    ≔ ω(0)
+estimate (x_c, zν) from Δ by dlog-Padé in x
+
+compare H_eff with free fermions at κ₁ = κ₂ = 0                     -- Stage A：全阶有理数逐项比对
+compare H_eff through total order 10 with exact diagonalization on L = 12, W = 2
+        by vacuum sector (k = 0, W_e^top = +1)
+        and one-particle sector (k, W_e^top = −1)
+        using double-double arithmetic, residual protocol of section 6.7
