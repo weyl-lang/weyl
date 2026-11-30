@@ -1,0 +1,21 @@
+[package]
+name = "weyl-series"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+weyl-cas = { path = "../weyl-cas" }
+weyl-hir = { path = "../weyl-hir" }
+weyl-num = { path = "../weyl-num" }
+weyl-syntax = { path = "../weyl-syntax" }
+weyl-types = { path = "../weyl-types" }
+weyl-topo = { path = "../weyl-topo" }
+weyl-canonical = { path = "../weyl-canonical" }
+rustc-hash.workspace = true
+smol_str.workspace = true
+smallvec.workspace = true
+num-bigint.workspace = true
+num-traits.workspace = true
+num-integer.workspace = true
