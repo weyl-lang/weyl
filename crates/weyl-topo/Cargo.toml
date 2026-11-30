@@ -1,0 +1,14 @@
+[package]
+name = "weyl-topo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rustc-hash.workspace = true
+serde.workspace = true
+smallvec.workspace = true
+weyl-canonical = { path = "../weyl-canonical" }
+weyl-num = { path = "../weyl-num" }
+thiserror = { workspace = true }
+weyl-syntax = { path = "../weyl-syntax" }
