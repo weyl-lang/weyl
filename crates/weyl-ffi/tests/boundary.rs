@@ -1,0 +1,265 @@
+//! The boundary from both sides: Rust API, the C interface driven by a C program, the
+//! foreign eigensolvers, and the Python module — each where its feature and its
+//! toolchain are present.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use weyl_canonical::{PauliAxis, PauliWord, Phase};
+use weyl_ffi::dense::{Jacobi, SymmetricEigen, backends, cross_check, dense_matrix};
+use weyl_ffi::{FfiError, Kernels};
+use weyl_num::Rational;
+use weyl_tir::{PauliTerm, Precision, SectorBasis, TirKernel};
+
+fn term(num: i64, den: i64, spec: &[(u32, PauliAxis)]) -> PauliTerm {
+    let (phase, word) = PauliWord::from_factors(spec.iter().copied());
+    assert_eq!(phase, Phase::default());
+    PauliTerm {
+        coeff: Rational::new_i64(num, den).unwrap(),
+        phase,
+        word,
+    }
+}
+
+/// The transverse-field Ising chain on four sites with open ends, h = 1/2, a series
+/// table and a two-variable series.
+fn fixture() -> Kernels {
+    let mut terms = Vec::new();
+    for i in 0..3 {
+        terms.push(term(-1, 1, &[(i, PauliAxis::Z), (i + 1, PauliAxis::Z)]));
+    }
+    for i in 0..4 {
+        terms.push(term(-1, 2, &[(i, PauliAxis::X)]));
+    }
+    let matvec = TirKernel::MatVec {
+        basis: SectorBasis::full(4),
+        terms,
+        precision: Precision::F64,
+    };
+    let q = |n, d| Rational::new_i64(n, d).unwrap();
+    let series = TirKernel::SeriesTable {
+        var: "x".to_string(),
+        coeffs: vec![q(1, 1), q(-1, 2), q(3, 8)],
+        err: Default::default(),
+    };
+    let multi = TirKernel::multi_series(vec!["x".to_string(), "y".to_string()], [(vec![1, 0], q(2, 1)), (vec![1, 2], q(-1, 3))], Default::default());
+    Kernels::new(vec![series, matvec, multi])
+}
+
+#[test]
+fn kernels_round_trip_and_evaluate() {
+    let kernels = fixture();
+    let again = Kernels::from_json(&kernels.to_json()).unwrap();
+    assert_eq!(again, kernels);
+    assert_eq!((again.len(), again.size(0).unwrap(), again.size(1).unwrap(), again.size(2).unwrap()), (3, 3, 16, 2));
+    assert_eq!(again.eval(0, 2.0).unwrap(), 1.0 - 1.0 + 1.5);
+    assert!((again.eval_at(2, &[3.0, 2.0]).unwrap() - (6.0 - 4.0)).abs() < 1e-12);
+    assert!(again.describe(1).unwrap().contains("16 states"));
+    // One kernel alone is accepted too; other text is not.
+    let single = serde_json::to_string(kernels.get(0).unwrap()).unwrap();
+    assert_eq!(Kernels::from_json(&single).unwrap().len(), 1);
+    assert!(matches!(Kernels::from_json("{\"what\": 1}"), Err(FfiError::Json(_))));
+    // Errors are values.
+    assert!(matches!(again.eval(1, 0.0), Err(FfiError::Kind { .. })));
+    assert!(matches!(again.apply(1, &[0.0; 3]), Err(FfiError::Length { expected: 16, found: 3 })));
+    assert!(matches!(again.get(7), Err(FfiError::Index { index: 7, len: 3 })));
+    let precise = match kernels.get(1).unwrap().clone() {
+        TirKernel::MatVec { basis, terms, .. } => TirKernel::MatVec {
+            basis,
+            terms,
+            precision: Precision::DoubleDouble,
+        },
+        _ => unreachable!(),
+    };
+    assert_eq!(Kernels::new(vec![precise]).apply(0, &[0.0; 16]), Err(FfiError::Precision));
+}
+
+/// The ground energy of the open chain by its free-fermion solution is not needed
+/// here: the solvers only have to agree with one another and with the trace identities.
+#[test]
+fn dense_solvers_agree() {
+    let kernels = fixture();
+    let (n, a) = dense_matrix(&kernels, 1).unwrap();
+    assert_eq!(n, 16);
+    let reference = Jacobi.eigenvalues(n, &a).unwrap();
+    // Tr H = 0 and Tr H² = 16 · (3 · 1 + 4 · 1/4).
+    assert!(reference.iter().sum::<f64>().abs() < 1e-10);
+    assert!((reference.iter().map(|x| x * x).sum::<f64>() - 64.0).abs() < 1e-9);
+    assert!(reference.windows(2).all(|w| w[0] <= w[1]));
+    let (spectra, worst) = cross_check(&kernels, 1).unwrap();
+    assert_eq!(spectra.len(), backends().len());
+    assert!(worst < 1e-10, "{worst:e}");
+    let expected = 1 + usize::from(cfg!(feature = "eigen")) + usize::from(cfg!(feature = "lapack"));
+    assert_eq!(spectra.len(), expected);
+    // A matrix that is not symmetric is refused by every solver, as a value.
+    for backend in backends() {
+        let error = backend.eigenvalues(2, &[0.0, 1.0, 2.0, 0.0]).unwrap_err();
+        assert!(matches!(error, FfiError::NotSymmetric { .. } | FfiError::Backend { .. }), "{}: {error}", backend.name());
+        assert!(matches!(backend.eigenvalues(2, &[1.0]), Err(FfiError::Length { .. } | FfiError::Backend { .. })));
+        assert_eq!(backend.eigenvalues(1, &[4.5]).unwrap(), [4.5]);
+    }
+}
+
+#[cfg(feature = "eigen")]
+#[test]
+fn cxx_exceptions_arrive_as_errors() {
+    use weyl_ffi::eigen::{Decomposition, version};
+    assert!(version().starts_with("3."), "{}", version());
+    // Thrown in C++ (std::invalid_argument), received in Rust as Err.
+    let error = Decomposition::new(2, &[1.0, 2.0, 3.0]).err().unwrap();
+    assert!(error.to_string().contains("expected 4 entries"), "{error}");
+    let error = Decomposition::new(2, &[0.0, 1.0, 2.0, 0.0]).err().unwrap();
+    assert!(error.to_string().contains("not symmetric"), "{error}");
+    let error = Decomposition::new(1, &[f64::NAN]).err().unwrap();
+    assert!(error.to_string().contains("not finite"), "{error}");
+    // The opaque handle answers questions; std::out_of_range is an error too.
+    let solved = Decomposition::new(2, &[0.0, 1.0, 1.0, 0.0]).unwrap();
+    assert_eq!(solved.dim(), 2);
+    let values = solved.eigenvalues().unwrap();
+    assert!((values[0] + 1.0).abs() < 1e-14 && (values[1] - 1.0).abs() < 1e-14);
+    let vector = solved.eigenvector(1).unwrap();
+    assert!((vector[0].abs() - 0.5f64.sqrt()).abs() < 1e-14 && (vector[0] - vector[1]).abs() < 1e-14);
+    assert!(solved.eigenvector(2).unwrap_err().to_string().contains("no eigenvector 2"));
+}
+
+/// The newest `cdylib` cargo built for this package that exports `symbol`. Cargo keeps
+/// one per feature set, in directories next to this test's own.
+fn shared_library(symbol: &str) -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let mut candidates: Vec<PathBuf> = exe.ancestors().map(|dir| dir.join("libweyl_ffi.so")).collect();
+    for dir in exe.ancestors().skip(2).take(2) {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            candidates.extend(entries.flatten().flat_map(|e| [e.path().join("libweyl_ffi.so"), e.path().join("out/libweyl_ffi.so")]));
+        }
+    }
+    candidates
+        .into_iter()
+        .filter(|path| std::fs::read(path).is_ok_and(|bytes| bytes.windows(symbol.len()).any(|w| w == symbol.as_bytes())))
+        .max_by_key(|path| std::fs::metadata(path).and_then(|m| m.modified()).ok())
+        .unwrap_or_else(|| panic!("no libweyl_ffi.so exporting {symbol} near {}", exe.display()))
+}
+
+fn compiler() -> Option<&'static str> {
+    ["cc", "clang", "clang-23", "gcc"].into_iter().find(|c| Command::new(c).arg("--version").output().is_ok_and(|o| o.status.success()))
+}
+
+#[test]
+fn a_c_program_uses_the_library() {
+    let library = shared_library("weyl_kernel_eval_at");
+    let Some(cc) = compiler() else {
+        eprintln!("skipped: no C compiler");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("weyl-ffi-c-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let json = fixture().to_json();
+    let source = format!(
+        r#"#include "weyl.h"
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+static const char *JSON = {json:?};
+
+int main(void) {{
+  if (weyl_abi_version() != WEYL_ABI_VERSION) return 1;
+  char *error = NULL;
+  if (weyl_kernels_from_json("[1, 2", &error) != NULL || error == NULL) return 2;
+  weyl_string_free(error);
+  if (weyl_kernels_from_json(NULL, NULL) != NULL) return 3;
+  weyl_kernels *ks = weyl_kernels_from_json(JSON, &error);
+  if (ks == NULL) {{ fprintf(stderr, "%s\n", error); return 4; }}
+  if (weyl_kernels_len(ks) != 3) return 5;
+  if (weyl_kernel_kind(ks, 0) != WEYL_KIND_SERIES || weyl_kernel_kind(ks, 1) != WEYL_KIND_MATVEC || weyl_kernel_kind(ks, 2) != WEYL_KIND_MULTI_SERIES) return 6;
+  if (weyl_kernel_kind(ks, 9) != WEYL_E_INDEX || weyl_kernel_kind(NULL, 0) != WEYL_E_NULL) return 7;
+  double value = 0.0;
+  if (weyl_kernel_eval(ks, 0, 2.0, &value) != 0 || fabs(value - 1.5) > 1e-15) return 8;
+  if (weyl_kernel_eval(ks, 1, 2.0, &value) != WEYL_E_KIND || weyl_kernel_eval(ks, 0, 2.0, NULL) != WEYL_E_NULL) return 9;
+  double point[2] = {{3.0, 2.0}};
+  if (weyl_kernel_eval_at(ks, 2, point, 2, &value) != 0 || fabs(value - 2.0) > 1e-12) return 10;
+  if (weyl_kernel_eval_at(ks, 2, point, 1, &value) != WEYL_E_LENGTH) return 11;
+  /* H on the all-up state |0000>: -3 on the diagonal, -1/2 to each single flip. */
+  size_t n = weyl_kernel_size(ks, 1);
+  if (n != 16) return 12;
+  double in[16] = {{0}}, out[16];
+  in[0] = 1.0;
+  if (weyl_kernel_apply(ks, 1, in, out, n) != 0) return 13;
+  if (fabs(out[0] + 3.0) > 1e-15 || fabs(out[1] + 0.5) > 1e-15 || fabs(out[8] + 0.5) > 1e-15 || fabs(out[3]) > 1e-15) return 14;
+  if (weyl_kernel_apply(ks, 1, in, out, 15) != WEYL_E_LENGTH) return 15;
+  char *text = weyl_kernel_describe(ks, 1);
+  if (text == NULL || strstr(text, "16 states") == NULL) return 16;
+  weyl_string_free(text);
+  if (weyl_kernel_describe(ks, 9) != NULL) return 17;
+  weyl_kernels_free(ks);
+  weyl_kernels_free(NULL);
+  weyl_string_free(NULL);
+  puts("ok");
+  return 0;
+}}
+"#
+    );
+    let (c_file, exe) = (dir.join("use_weyl.c"), dir.join("use_weyl"));
+    std::fs::write(&c_file, source).unwrap();
+    let include = Path::new(env!("CARGO_MANIFEST_DIR")).join("include");
+    let lib_dir = library.parent().unwrap();
+    let built = Command::new(cc)
+        .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-I"])
+        .arg(&include)
+        .arg(&c_file)
+        .arg("-o")
+        .arg(&exe)
+        .arg("-L")
+        .arg(lib_dir)
+        .args(["-lweyl_ffi", "-lm"])
+        .arg(format!("-Wl,-rpath,{}", lib_dir.display()))
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let ran = Command::new(&exe).output().unwrap();
+    assert!(ran.status.success(), "exit {:?}: {}", ran.status.code(), String::from_utf8_lossy(&ran.stderr));
+    assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "ok");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(feature = "python")]
+#[test]
+fn python_imports_the_module() {
+    let library = shared_library("PyInit_weyl");
+    let dir = std::env::temp_dir().join(format!("weyl-ffi-py-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(&library, dir.join("weyl.so")).unwrap();
+    std::fs::write(dir.join("kernels.json"), fixture().to_json()).unwrap();
+    let script = r#"
+import sys, math
+sys.path.insert(0, sys.argv[1])
+import weyl
+ks = weyl.Kernels.from_json(open(sys.argv[1] + "/kernels.json").read())
+assert len(ks) == 3 and ks.size(1) == 16 and weyl.ABI_VERSION == 1
+assert ks.eval(0, 2.0) == 1.5
+assert abs(ks.eval_at(2, [3.0, 2.0]) - 2.0) < 1e-12
+out = ks.apply(1, [1.0] + [0.0] * 15)
+assert out[0] == -3.0 and out[1] == -0.5 and out[3] == 0.0
+m = ks.matrix(1)
+assert len(m) == 16 and all(m[i][j] == m[j][i] for i in range(16) for j in range(16))
+names = weyl.backends()
+assert names[0].startswith("jacobi")
+spectra = [ks.spectrum(1, n.split(" ")[0]) for n in names]
+assert all(abs(a - b) < 1e-10 for s in spectra for a, b in zip(s, spectra[0]))
+assert abs(sum(x * x for x in spectra[0]) - 64.0) < 1e-9
+assert ks.cross_check(1) < 1e-10
+for bad, kind in [(lambda: ks.eval(1, 0.0), ValueError), (lambda: ks.size(9), IndexError),
+                  (lambda: ks.apply(1, [0.0]), ValueError), (lambda: weyl.Kernels.from_json("nope"), ValueError),
+                  (lambda: ks.spectrum(1, "nosuch"), ValueError)]:
+    try:
+        bad()
+    except kind:
+        pass
+    else:
+        raise AssertionError("no exception")
+print("ok", len(names))
+"#;
+    let ran = Command::new("python3").arg("-I").arg("-c").arg(script).arg(&dir).output().unwrap();
+    assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
+    assert!(String::from_utf8_lossy(&ran.stdout).starts_with("ok"));
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -1,0 +1,134 @@
+//! Dense symmetric eigensolvers: independent implementations to check one another and
+//! the matrix-free path.
+
+use weyl_tir::TirKernel;
+
+use crate::{FfiError, Kernels};
+
+/// A solver for the eigenvalues of a real symmetric matrix.
+pub trait SymmetricEigen {
+    fn name(&self) -> &'static str;
+    /// The eigenvalues of the `n × n` matrix `a` (row-major), increasing.
+    fn eigenvalues(&self, n: usize, a: &[f64]) -> Result<Vec<f64>, FfiError>;
+}
+
+/// The matrix of a matvec kernel, row-major, obtained by applying it to the basis; the
+/// kernel must be real and symmetric.
+pub fn dense_matrix(kernels: &Kernels, index: usize) -> Result<(usize, Vec<f64>), FfiError> {
+    let n = match kernels.get(index)? {
+        TirKernel::MatVec { basis, .. } => basis.dim(),
+        _ => return kernels.apply(index, &[]).map(|_| (0, Vec::new())),
+    };
+    let mut a = vec![0.0; n * n];
+    let mut unit = vec![0.0; n];
+    for j in 0..n {
+        unit[j] = 1.0;
+        let column = kernels.apply(index, &unit)?;
+        unit[j] = 0.0;
+        for (i, x) in column.iter().enumerate() {
+            a[i * n + j] = *x;
+        }
+    }
+    check_symmetric(n, &a)?;
+    Ok((n, a))
+}
+
+pub(crate) fn check_symmetric(n: usize, a: &[f64]) -> Result<(), FfiError> {
+    if a.len() != n * n {
+        return Err(FfiError::Length { expected: n * n, found: a.len() });
+    }
+    let scale = a.iter().fold(1.0f64, |acc, x| acc.max(x.abs()));
+    for row in 0..n {
+        for col in 0..row {
+            let difference = (a[row * n + col] - a[col * n + row]).abs();
+            if difference.is_nan() || difference > 1e-12 * scale {
+                return Err(FfiError::NotSymmetric { row, col, difference });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Cyclic Jacobi rotations: slow, short, and written here, as the reference the
+/// foreign solvers are compared with.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Jacobi;
+
+impl SymmetricEigen for Jacobi {
+    fn name(&self) -> &'static str {
+        "jacobi (built in)"
+    }
+
+    fn eigenvalues(&self, n: usize, a: &[f64]) -> Result<Vec<f64>, FfiError> {
+        check_symmetric(n, a)?;
+        let mut a = a.to_vec();
+        let off = |a: &[f64]| -> f64 { (0..n).flat_map(|i| (0..n).filter(move |j| *j != i).map(move |j| (i, j))).map(|(i, j)| a[i * n + j] * a[i * n + j]).sum() };
+        let scale: f64 = a.iter().map(|x| x * x).sum::<f64>().max(f64::MIN_POSITIVE);
+        for _sweep in 0..100 {
+            if off(&a) <= 1e-30 * scale {
+                let mut values: Vec<f64> = (0..n).map(|i| a[i * n + i]).collect();
+                values.sort_by(f64::total_cmp);
+                return Ok(values);
+            }
+            for p in 0..n {
+                for q in p + 1..n {
+                    let apq = a[p * n + q];
+                    if apq == 0.0 {
+                        continue;
+                    }
+                    let theta = (a[q * n + q] - a[p * n + p]) / (2.0 * apq);
+                    let t = theta.signum() / (theta.abs() + (theta * theta + 1.0).sqrt());
+                    let t = if theta == 0.0 { 1.0 } else { t };
+                    let c = 1.0 / (t * t + 1.0).sqrt();
+                    let s = t * c;
+                    for k in 0..n {
+                        let (akp, akq) = (a[k * n + p], a[k * n + q]);
+                        a[k * n + p] = c * akp - s * akq;
+                        a[k * n + q] = s * akp + c * akq;
+                    }
+                    for k in 0..n {
+                        let (apk, aqk) = (a[p * n + k], a[q * n + k]);
+                        a[p * n + k] = c * apk - s * aqk;
+                        a[q * n + k] = s * apk + c * aqk;
+                    }
+                }
+            }
+        }
+        Err(FfiError::Backend {
+            backend: "jacobi",
+            message: "no convergence in 100 sweeps".to_string(),
+        })
+    }
+}
+
+/// A solver's name and the eigenvalues it found.
+pub type Spectrum = (&'static str, Vec<f64>);
+
+/// Every solver compiled into this build, the built-in one first.
+pub fn backends() -> Vec<Box<dyn SymmetricEigen>> {
+    #[allow(unused_mut)]
+    let mut out: Vec<Box<dyn SymmetricEigen>> = vec![Box::new(Jacobi)];
+    #[cfg(feature = "eigen")]
+    out.push(Box::new(crate::eigen::Eigen));
+    #[cfg(feature = "lapack")]
+    out.push(Box::new(crate::lapack::Lapack));
+    out
+}
+
+/// The spectrum of a matvec kernel by every compiled solver, and the largest
+/// disagreement between any two of them. This is a consistency check between
+/// independent implementations; the numbers are not exact results.
+pub fn cross_check(kernels: &Kernels, index: usize) -> Result<(Vec<Spectrum>, f64), FfiError> {
+    let (n, a) = dense_matrix(kernels, index)?;
+    let mut spectra = Vec::new();
+    for backend in backends() {
+        spectra.push((backend.name(), backend.eigenvalues(n, &a)?));
+    }
+    let mut worst = 0.0f64;
+    for (_, values) in &spectra[1..] {
+        for (x, y) in values.iter().zip(&spectra[0].1) {
+            worst = worst.max((x - y).abs());
+        }
+    }
+    Ok((spectra, worst))
+}
