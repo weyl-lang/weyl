@@ -1,0 +1,772 @@
+//! The LLM sandbox (`weylc mcp`).
+//!
+//! An [`McpSession`] holds one program and answers the seven sandbox tools. A client can
+//! read statistics, submit schedules within the passes' parameter schemas, and propose
+//! SIR rewrites that take effect only after the trusted equivalence check. There is no
+//! tool that writes a term or a coefficient. Every action is validated and budget-checked
+//! before it reaches the Pass Manager, and every accepted action is appended to the
+//! replay log, from which [`replay`] reproduces the run without a client.
+//!
+//! [`serve`] speaks the Model Context Protocol over a line-delimited JSON-RPC stream.
+
+use std::io::{BufRead, Write};
+use std::time::Instant;
+
+use serde_json::{Value, json};
+use weyl_hir::{DeriveGraph, SirModel};
+use weyl_mcp::replay::{ReplayEntry, ReplayHeader, ReplayWriter, input_hash, read_log};
+use weyl_mcp::sha256::sha256_hex;
+use weyl_mcp::{
+    ACTION_SCHEMA_VERSION, ActionEnvelope, ActionHandler, ActionKind, SessionBudget,
+    TelemetryRecord,
+};
+use weyl_oracle::Verdict;
+use weyl_syntax::{DiagCode, Diagnostic};
+
+use crate::driver::{CompileSession, PipelineReport, PlanOverrides};
+use crate::pass::{HeuristicScheduler, coefficient_cache_dir};
+
+/// One accepted action and what it produced.
+#[derive(Debug, Clone)]
+pub struct RunRecord {
+    pub run_id: String,
+    pub kind: ActionKind,
+    pub telemetry: Vec<TelemetryRecord>,
+    /// The canonical result document: everything the run determined, and nothing that
+    /// depends on the clock.
+    pub result: Value,
+    pub result_sha256: String,
+    pub graph: Option<DeriveGraph>,
+}
+
+/// Why an action was refused. Refused actions are not logged and cost nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal(pub String);
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+pub struct McpSession {
+    compile: CompileSession,
+    source_name: String,
+    source_sha256: String,
+    graph_id: String,
+    budget: SessionBudget,
+    actions_used: u32,
+    wall_ms_used: u64,
+    cpu_ms_used: u64,
+    runs: Vec<RunRecord>,
+    /// The templates in force: the lowered ones, or an accepted rewrite of them.
+    sir: SirModel,
+    base_graph: DeriveGraph,
+    rewrites_accepted: u32,
+    log: Option<ReplayWriter<Box<dyn Write + Send>>>,
+    /// Proof sessions of the Lean backend.
+    lean: crate::lean_tools::LeanTools,
+}
+
+/// CPU time of this process so far, in milliseconds (user + system).
+fn process_cpu_ms() -> Option<u64> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    // Fields after the parenthesised command name; utime and stime are the 14th and 15th.
+    let rest = stat.rsplit_once(')')?.1;
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    let ticks: u64 = fields.get(11)?.parse::<u64>().ok()? + fields.get(12)?.parse::<u64>().ok()?;
+    // The kernel reports these in units of 1/100 s on every supported Linux configuration.
+    Some(ticks * 10)
+}
+
+fn dir_bytes(path: &std::path::Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|e| match e.metadata() {
+            Ok(m) if m.is_dir() => dir_bytes(&e.path()),
+            Ok(m) => m.len(),
+            Err(_) => 0,
+        })
+        .sum()
+}
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn verdict_json(v: &Verdict) -> Value {
+    match v {
+        Verdict::Pass => json!({ "verdict": "pass" }),
+        Verdict::Fail(d) => json!({
+            "verdict": "fail",
+            "observable": d.observable,
+            "message": d.message,
+            "residual_slope": d.residual_slope,
+            "expected_slope": d.expected_slope,
+            "first_bad_order": d.first_bad_order,
+        }),
+        Verdict::Inconclusive { reason } => json!({ "verdict": "inconclusive", "reason": reason }),
+    }
+}
+
+fn nodes_json(graph: &DeriveGraph) -> Vec<Value> {
+    graph
+        .nodes
+        .iter()
+        .map(|(_, n)| {
+            json!({
+                "label": n.label,
+                "pass": n.pass,
+                "state": n.state,
+                "err": n.out_err.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// The canonical result of a pipeline run.
+fn result_document(run_id: &str, outcome: &Result<PipelineReport, Vec<Diagnostic>>) -> Value {
+    match outcome {
+        Ok(report) => json!({
+            "run_id": run_id,
+            "status": "completed",
+            "nodes": nodes_json(&report.graph),
+            "series": report.series.iter().map(|s| json!({
+                "name": s.name,
+                "source": s.source,
+                "at": s.fixed,
+                "series": s.kernel.format_series(),
+            })).collect::<Vec<_>>(),
+            "estimates": report.estimates.iter().map(|e| json!({
+                "name": e.name,
+                "exact": e.exact.as_ref().map(ToString::to_string),
+                "value": e.value,
+                "spread": e.spread,
+                "family_size": e.family_size,
+                "method": e.method,
+                "err": e.err.to_string(),
+            })).collect::<Vec<_>>(),
+            "verdicts": report.verdicts.iter().map(|(oracle, v)| {
+                let mut doc = verdict_json(v);
+                doc["oracle"] = json!(oracle);
+                doc
+            }).collect::<Vec<_>>(),
+            "pending": report.telemetry.iter()
+                .filter(|r| r.status == "needs_more")
+                .map(|r| json!({ "node": r.node, "hints": r.hints }))
+                .collect::<Vec<_>>(),
+        }),
+        Err(diags) => json!({
+            "run_id": run_id,
+            "status": "failed",
+            "diagnostics": diags.iter().map(|d| json!({
+                "code": format!("{:?}", d.code),
+                "message": d.message,
+                "notes": d.notes,
+            })).collect::<Vec<_>>(),
+        }),
+    }
+}
+
+impl McpSession {
+    /// Start a session on a program. The program must type-check.
+    pub fn new(
+        source_name: &str,
+        source: &str,
+        budget: SessionBudget,
+    ) -> Result<Self, Vec<Diagnostic>> {
+        let compile = CompileSession::from_source(source_name, source);
+        let (sir, base_graph) = compile.lower_sir()?;
+        let source_sha256 = sha256_hex(source.as_bytes());
+        let stem = std::path::Path::new(source_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("program");
+        Ok(Self {
+            graph_id: format!("{stem}@{}", &source_sha256[..6]),
+            compile,
+            source_name: source_name.to_string(),
+            source_sha256,
+            budget,
+            actions_used: 0,
+            wall_ms_used: 0,
+            cpu_ms_used: 0,
+            runs: Vec::new(),
+            sir,
+            base_graph,
+            rewrites_accepted: 0,
+            log: None,
+            lean: crate::lean_tools::LeanTools::default(),
+        })
+    }
+
+    /// Append every accepted action to `out` from now on.
+    pub fn log_to(&mut self, out: Box<dyn Write + Send>) -> std::io::Result<()> {
+        let header = ReplayHeader::new(
+            &self.source_name,
+            self.compile.source_text(),
+            self.budget.clone(),
+        );
+        self.log = Some(ReplayWriter::start(out, &header)?);
+        Ok(())
+    }
+
+    pub fn graph_id(&self) -> &str {
+        &self.graph_id
+    }
+
+    pub fn runs(&self) -> &[RunRecord] {
+        &self.runs
+    }
+
+    fn wall_ms_left(&self) -> u64 {
+        self.budget
+            .wall_minutes
+            .saturating_mul(60_000)
+            .saturating_sub(self.wall_ms_used)
+    }
+
+    fn cpu_ms_left(&self) -> u64 {
+        ((self.budget.cpu_hours * 3_600_000.0) as u64).saturating_sub(self.cpu_ms_used)
+    }
+
+    fn disk_bytes_used(&self) -> u64 {
+        coefficient_cache_dir().map_or(0, |d| dir_bytes(&d))
+    }
+
+    pub fn budget_status(&self) -> Value {
+        json!({
+            "cpu_hours": { "limit": self.budget.cpu_hours, "left": self.cpu_ms_left() as f64 / 3_600_000.0 },
+            "wall_minutes": { "limit": self.budget.wall_minutes, "left": self.wall_ms_left() as f64 / 60_000.0 },
+            "memory_gb": { "limit": self.budget.max_mem_gb },
+            "disk_gb": {
+                "limit": self.budget.max_disk_gb,
+                "used": self.disk_bytes_used() as f64 / (1u64 << 30) as f64,
+            },
+            "actions": { "limit": self.budget.max_actions, "left": self.budget.max_actions - self.actions_used },
+        })
+    }
+
+    /// The checks every action passes before anything runs: schema, graph identity, and
+    /// the session's remaining budget. Returns the budget the action will run under.
+    fn admit(&self, action: &ActionEnvelope) -> Result<SessionBudget, Refusal> {
+        action.validate().map_err(Refusal)?;
+        if action.graph != self.graph_id {
+            return Err(Refusal(format!(
+                "the action addresses graph `{}`, this session holds `{}`",
+                action.graph, self.graph_id
+            )));
+        }
+        if self.actions_used >= self.budget.max_actions {
+            return Err(Refusal(format!(
+                "the session's {} actions are used up",
+                self.budget.max_actions
+            )));
+        }
+        let wall_left = self.wall_ms_left() / 60_000;
+        let wall = action.budget.wall_minutes.unwrap_or(wall_left);
+        if wall > wall_left {
+            return Err(Refusal(format!(
+                "the action asks for {wall} wall-clock minutes; {wall_left} are left"
+            )));
+        }
+        let cpu_left = self.cpu_ms_left() as f64 / 3_600_000.0;
+        let cpu = action.budget.cpu_hours.unwrap_or(cpu_left);
+        if cpu > cpu_left {
+            return Err(Refusal(format!(
+                "the action asks for {cpu} CPU hours; {cpu_left:.3} are left"
+            )));
+        }
+        let mem = action.budget.max_mem_gb.unwrap_or(self.budget.max_mem_gb);
+        if mem > self.budget.max_mem_gb {
+            return Err(Refusal(format!(
+                "the action asks for {mem} GB of memory; the session allows {}",
+                self.budget.max_mem_gb
+            )));
+        }
+        if self.disk_bytes_used() >> 30 >= u64::from(self.budget.max_disk_gb) {
+            return Err(Refusal(format!(
+                "the session's {} GB of disk are used up",
+                self.budget.max_disk_gb
+            )));
+        }
+        if wall == 0 || cpu <= 0.0 {
+            return Err(Refusal("no wall-clock or CPU time is left".to_string()));
+        }
+        Ok(SessionBudget {
+            cpu_hours: cpu,
+            wall_minutes: wall,
+            max_mem_gb: mem,
+            max_actions: self.budget.max_actions - self.actions_used,
+            max_disk_gb: self.budget.max_disk_gb,
+        })
+    }
+
+    /// Book an accepted action: budget, log, run list.
+    fn record(
+        &mut self,
+        action: ActionEnvelope,
+        candidate: Option<Value>,
+        result: Value,
+        telemetry: Vec<TelemetryRecord>,
+        graph: Option<DeriveGraph>,
+        started: (Instant, Option<u64>),
+    ) -> Result<&RunRecord, Refusal> {
+        let run_id = result["run_id"].as_str().unwrap_or_default().to_string();
+        let result_sha256 = sha256_hex(result.to_string().as_bytes());
+        let previous = self
+            .runs
+            .last()
+            .map_or(String::new(), |r| r.result_sha256.clone());
+        let entry = ReplayEntry {
+            seq: self.runs.len() as u64 + 1,
+            unix_ms: unix_ms(),
+            input_sha256: input_hash(&self.source_sha256, &previous, &action, candidate.as_ref()),
+            action: action.clone(),
+            candidate,
+            run_id: run_id.clone(),
+            result_sha256: result_sha256.clone(),
+        };
+        if let Some(log) = &mut self.log {
+            log.append(&entry)
+                .map_err(|e| Refusal(format!("the replay log could not be written: {e}")))?;
+        }
+        let wall = started.0.elapsed().as_millis() as u64;
+        self.wall_ms_used += wall;
+        // Without a CPU clock, charge every core for the whole wall time.
+        self.cpu_ms_used += match (started.1, process_cpu_ms()) {
+            (Some(before), Some(after)) => after.saturating_sub(before),
+            _ => wall * std::thread::available_parallelism().map_or(1, |n| n.get() as u64),
+        };
+        self.actions_used += 1;
+        self.runs.push(RunRecord {
+            run_id,
+            kind: action.kind,
+            telemetry,
+            result,
+            result_sha256,
+            graph,
+        });
+        Ok(self.runs.last().expect("just pushed"))
+    }
+
+    fn next_run_id(&self) -> String {
+        format!("r-{:06}", self.runs.len() + 1)
+    }
+
+    /// `weyl.schedule.submit`: validate a plan, run it, and return its record.
+    pub fn submit(&mut self, action: ActionEnvelope) -> Result<&RunRecord, Refusal> {
+        if action.kind != ActionKind::ScheduleSubmit {
+            return Err(Refusal("not a schedule.submit action".to_string()));
+        }
+        let budget = self.admit(&action)?;
+        let scheduler = HeuristicScheduler::new();
+        let mut overrides = PlanOverrides::new();
+        for step in &action.plan {
+            scheduler
+                .validate_step(&step.node, &step.params)
+                .map_err(Refusal)?;
+            if !self
+                .base_graph
+                .nodes
+                .iter()
+                .any(|(_, n)| n.pass == step.node.as_str())
+            {
+                return Err(Refusal(format!(
+                    "the derivation graph has no `{}` node",
+                    step.node
+                )));
+            }
+            if overrides
+                .insert(step.node.clone(), step.params.clone())
+                .is_some()
+            {
+                return Err(Refusal(format!(
+                    "the plan lists `{}` more than once",
+                    step.node
+                )));
+            }
+        }
+        let started = (Instant::now(), process_cpu_ms());
+        let run_id = self.next_run_id();
+        let outcome = self
+            .compile
+            .run_pipeline_as(&run_id, &overrides, budget, Some(&self.sir));
+        let result = result_document(&run_id, &outcome);
+        let (telemetry, graph) = match outcome {
+            Ok(report) => (report.telemetry, Some(report.graph)),
+            Err(_) => (Vec::new(), None),
+        };
+        self.record(action, None, result, telemetry, graph, started)
+    }
+
+    /// `weyl.rewrite.propose`: the candidate replaces the session's templates only if the
+    /// trusted checker finds it identical to them in normal form. A rejected proposal is
+    /// still an accepted action (it is logged and counted); it changes nothing.
+    pub fn propose_rewrite(
+        &mut self,
+        action: ActionEnvelope,
+        candidate: Value,
+    ) -> Result<&RunRecord, Refusal> {
+        if action.kind != ActionKind::RewritePropose {
+            return Err(Refusal("not a rewrite.propose action".to_string()));
+        }
+        self.admit(&action)?;
+        let model: SirModel = serde_json::from_value(candidate.clone())
+            .map_err(|e| Refusal(format!("the candidate is not a SIR model: {e}")))?;
+        let started = (Instant::now(), process_cpu_ms());
+        let run_id = self.next_run_id();
+        let rewriter = weyl_egraph::SirRewriter::new();
+        let result = match rewriter.accept_candidate(&self.sir, &model) {
+            Ok(proof) => {
+                let before = self.sir.terms.len();
+                self.sir = model;
+                self.rewrites_accepted += 1;
+                json!({
+                    "run_id": run_id,
+                    "status": "accepted",
+                    "check": "normal forms identical; geometry, topological data and ΔQ selection rules preserved",
+                    "rules": proof.rules_applied(),
+                    "templates_before": before,
+                    "templates_after": self.sir.terms.len(),
+                })
+            }
+            Err(rejection) => json!({
+                "run_id": run_id,
+                "status": "rejected",
+                "reason": rejection.to_string(),
+            }),
+        };
+        self.record(action, Some(candidate), result, Vec::new(), None, started)
+    }
+
+    fn latest_graph(&self) -> &DeriveGraph {
+        self.runs
+            .iter()
+            .rev()
+            .find_map(|r| r.graph.as_ref())
+            .unwrap_or(&self.base_graph)
+    }
+
+    fn find_run(&self, args: &Value) -> Result<Option<&RunRecord>, String> {
+        match args.get("run_id").and_then(Value::as_str) {
+            Some(id) => self
+                .runs
+                .iter()
+                .find(|r| r.run_id == id)
+                .map(Some)
+                .ok_or_else(|| format!("no run `{id}` in this session")),
+            None => Ok(self
+                .runs
+                .iter()
+                .rev()
+                .find(|r| r.kind == ActionKind::ScheduleSubmit)),
+        }
+    }
+
+    /// Answer one tool call. `Err` is a refusal or a malformed request; nothing ran.
+    pub fn call_tool(&mut self, name: &str, args: &Value) -> Result<Value, String> {
+        match name {
+            "weyl.graph.inspect" => {
+                let graph = self.latest_graph();
+                let labels: Vec<&str> = graph.nodes.iter().map(|(_, n)| n.label.as_str()).collect();
+                let index_of = |id| graph.nodes.iter().position(|(i, _)| i == id);
+                let mut doc = json!({
+                    "graph": self.graph_id,
+                    "nodes": nodes_json(graph),
+                    "edges": graph.edges.iter().filter_map(|(a, b, kind)| {
+                        Some(json!({ "from": labels[index_of(*a)?], "to": labels[index_of(*b)?], "kind": kind }))
+                    }).collect::<Vec<_>>(),
+                    "verdicts": self.find_run(&Value::Null)?.map(|r| r.result["verdicts"].clone()),
+                    "rewrites_accepted": self.rewrites_accepted,
+                });
+                if args.get("templates").and_then(Value::as_bool) == Some(true) {
+                    doc["sir"] = serde_json::to_value(&self.sir).map_err(|e| e.to_string())?;
+                }
+                Ok(doc)
+            }
+            "weyl.ir.stats" => {
+                let node = args.get("node").and_then(Value::as_str);
+                let run = self.find_run(args)?;
+                let records: Vec<Value> = run
+                    .map(|r| r.telemetry.as_slice())
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|r| node.is_none_or(|n| r.node == n))
+                    .map(|r| json!({ "node": r.node, "status": r.status, "ir": r.ir, "timing_ms": r.timing_ms }))
+                    .collect();
+                Ok(json!({
+                    "run_id": run.map(|r| r.run_id.clone()),
+                    "sir": {
+                        "templates": self.sir.terms.len(),
+                        "cost": weyl_egraph::model_cost(&self.sir),
+                    },
+                    "nodes": records,
+                }))
+            }
+            "weyl.passes.list" => Ok(json!(
+                HeuristicScheduler::new()
+                    .available_passes()
+                    .into_iter()
+                    .map(|d| json!({ "name": d.name, "params_schema": d.params_schema }))
+                    .collect::<Vec<_>>()
+            )),
+            "weyl.schedule.submit" => {
+                let action: ActionEnvelope = serde_json::from_value(args.clone())
+                    .map_err(|e| format!("not a {ACTION_SCHEMA_VERSION} action: {e}"))?;
+                let run = self.submit(action).map_err(|r| r.0)?;
+                Ok(json!({ "run_id": run.run_id, "result": run.result }))
+            }
+            "weyl.run.telemetry" => {
+                let run = self
+                    .find_run(args)?
+                    .ok_or_else(|| "no run has been submitted yet".to_string())?;
+                Ok(json!({ "run_id": run.run_id, "records": run.telemetry }))
+            }
+            "weyl.rewrite.propose" => {
+                let mut envelope = args.clone();
+                let candidate = envelope
+                    .as_object_mut()
+                    .and_then(|o| o.remove("candidate"))
+                    .ok_or_else(|| "a rewrite proposal needs a `candidate` SIR model".to_string())?;
+                let action: ActionEnvelope = serde_json::from_value(envelope)
+                    .map_err(|e| format!("not a {ACTION_SCHEMA_VERSION} action: {e}"))?;
+                let run = self.propose_rewrite(action, candidate).map_err(|r| r.0)?;
+                Ok(json!({ "run_id": run.run_id, "result": run.result }))
+            }
+            "weyl.budget.status" => Ok(self.budget_status()),
+            lean if crate::lean_tools::LEAN_TOOLS.contains(&lean) => self.lean.call(lean, args),
+            other => Err(format!("no tool named `{other}`")),
+        }
+    }
+}
+
+impl ActionHandler for McpSession {
+    fn inspect_graph(&self) -> &DeriveGraph {
+        self.latest_graph()
+    }
+
+    fn submit_action(
+        &mut self,
+        action: ActionEnvelope,
+    ) -> Result<Vec<TelemetryRecord>, Diagnostic> {
+        self.submit(action)
+            .map(|run| run.telemetry.clone())
+            .map_err(|refusal| {
+                Diagnostic::error(DiagCode::E0330, format!("action refused: {refusal}"))
+            })
+    }
+}
+
+/// The sandbox tools with the JSON Schemas of their arguments.
+pub fn tool_descriptors() -> Vec<Value> {
+    let action = serde_json::to_value(schemars::schema_for!(ActionEnvelope)).unwrap_or_default();
+    let mut proposal = action.clone();
+    proposal["properties"]["candidate"] = json!({
+        "description": "The complete proposed SIR model, in the form `weyl.graph.inspect` returns with `templates: true`.",
+        "type": "object"
+    });
+    if let Some(required) = proposal["required"].as_array_mut() {
+        required.push(json!("candidate"));
+    }
+    let run_filter = json!({
+        "type": "object",
+        "properties": {
+            "run_id": { "type": "string", "description": "Default: the latest run." },
+            "node": { "type": "string", "description": "A pass name; default: all nodes." }
+        }
+    });
+    let tool = |name: &str, description: &str, schema: Value| {
+        json!({ "name": name, "description": description, "inputSchema": schema })
+    };
+    vec![
+        tool(
+            "weyl.graph.inspect",
+            "Read the derivation graph: nodes, states, error tags and oracle verdicts. With `templates: true`, also the SIR model in force.",
+            json!({ "type": "object", "properties": { "templates": { "type": "boolean" } } }),
+        ),
+        tool(
+            "weyl.ir.stats",
+            "Read SIR/KIR statistics of a node: term counts, peak memory, spill volume, cluster count.",
+            run_filter.clone(),
+        ),
+        tool(
+            "weyl.passes.list",
+            "List the available passes with the JSON Schema of their parameters.",
+            json!({ "type": "object", "properties": {} }),
+        ),
+        tool(
+            "weyl.schedule.submit",
+            "Submit a schedule (passes with parameters) as a weyl.action/v1 envelope. Returns the run id and the run's result.",
+            action,
+        ),
+        tool(
+            "weyl.run.telemetry",
+            "Read the telemetry records of a run.",
+            run_filter,
+        ),
+        tool(
+            "weyl.rewrite.propose",
+            "Propose a rewritten SIR model. It takes effect only if the trusted checker proves it identical to the current model in normal form; numerical agreement is never accepted as proof.",
+            proposal,
+        ),
+        tool(
+            "weyl.budget.status",
+            "Read the remaining CPU time, wall-clock time, memory, disk and action quota.",
+            json!({ "type": "object", "properties": {} }),
+        ),
+    ]
+    .into_iter()
+    .chain(crate::lean_tools::tool_descriptors())
+    .collect()
+}
+
+const PROTOCOL_VERSION: &str = "2025-06-18";
+
+/// Serve the session over line-delimited JSON-RPC 2.0 (the MCP stdio transport) until the
+/// input ends.
+pub fn serve(
+    session: &mut McpSession,
+    input: impl BufRead,
+    mut output: impl Write,
+) -> std::io::Result<()> {
+    for line in input.lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let reply = match serde_json::from_str::<Value>(&line) {
+            Ok(request) => handle_request(session, &request),
+            Err(e) => Some(json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32700, "message": format!("parse error: {e}") },
+            })),
+        };
+        if let Some(reply) = reply {
+            writeln!(output, "{reply}")?;
+            output.flush()?;
+        }
+    }
+    Ok(())
+}
+
+/// One JSON-RPC message in, at most one out (notifications get no reply).
+pub fn handle_request(session: &mut McpSession, request: &Value) -> Option<Value> {
+    let id = request.get("id").cloned();
+    let method = request.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = request.get("params").cloned().unwrap_or(Value::Null);
+    let outcome: Result<Value, (i64, String)> = match method {
+        "initialize" => Ok(json!({
+            "protocolVersion": params
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or(PROTOCOL_VERSION),
+            "capabilities": { "tools": { "listChanged": false } },
+            "serverInfo": { "name": "weylc", "version": env!("CARGO_PKG_VERSION") },
+            "instructions": format!(
+                "Weyl compiler sandbox for graph `{}`. Tools read statistics, submit schedules and propose rewrites; none writes a term or a coefficient.",
+                session.graph_id()
+            ),
+        })),
+        "ping" => Ok(json!({})),
+        "tools/list" => Ok(json!({ "tools": tool_descriptors() })),
+        "tools/call" => {
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            // A refused or failed call is a tool result with `isError`, not a protocol error.
+            Ok(match session.call_tool(name, &args) {
+                Ok(doc) => json!({
+                    "content": [{ "type": "text", "text": doc.to_string() }],
+                    "structuredContent": doc,
+                    "isError": false,
+                }),
+                Err(message) => json!({
+                    "content": [{ "type": "text", "text": message }],
+                    "isError": true,
+                }),
+            })
+        }
+        m if m.starts_with("notifications/") => return None,
+        other => Err((-32601, format!("method `{other}` not found"))),
+    };
+    // A request without an id is a notification: it gets no reply.
+    let id = id?;
+    Some(match outcome {
+        Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+        Err((code, message)) => {
+            json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+        }
+    })
+}
+
+/// What a replay found for one logged action.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Replayed {
+    pub seq: u64,
+    pub run_id: String,
+    pub result: Value,
+    pub matches: bool,
+}
+
+/// Re-execute a replay log without a client (`weylc replay`). Every action
+/// goes through the same validation as when it was first accepted, and its result document
+/// must hash to the logged value.
+pub fn replay(log: impl BufRead) -> Result<Vec<Replayed>, String> {
+    let (header, entries) = read_log(log)?;
+    let mut session =
+        McpSession::new(&header.source_name, &header.source, header.session_budget.clone())
+            .map_err(|diags| {
+                format!(
+                    "the logged program does not compile: {}",
+                    diags
+                        .iter()
+                        .map(|d| d.message.clone())
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                )
+            })?;
+    // The log records what was spent the first time; a replay may be slower or faster, so
+    // time is not rationed again. Actions and memory are.
+    session.budget.wall_minutes = u64::MAX / 120_000;
+    session.budget.cpu_hours = f64::MAX / 1e9;
+    let mut out = Vec::new();
+    let mut previous = String::new();
+    for entry in entries {
+        let expected_input = input_hash(
+            &header.source_sha256,
+            &previous,
+            &entry.action,
+            entry.candidate.as_ref(),
+        );
+        if expected_input != entry.input_sha256 {
+            return Err(format!(
+                "entry {}: the input hash does not match the log's history",
+                entry.seq
+            ));
+        }
+        let run = match (&entry.action.kind, entry.candidate.clone()) {
+            (ActionKind::ScheduleSubmit, _) => session.submit(entry.action.clone()),
+            (ActionKind::RewritePropose, Some(candidate)) => {
+                session.propose_rewrite(entry.action.clone(), candidate)
+            }
+            (ActionKind::RewritePropose, None) => {
+                return Err(format!("entry {}: a rewrite proposal without its candidate", entry.seq));
+            }
+        }
+        .map_err(|refusal| format!("entry {}: refused on replay: {refusal}", entry.seq))?;
+        previous.clone_from(&run.result_sha256);
+        out.push(Replayed {
+            seq: entry.seq,
+            run_id: run.run_id.clone(),
+            result: run.result.clone(),
+            matches: run.result_sha256 == entry.result_sha256 && run.run_id == entry.run_id,
+        });
+    }
+    Ok(out)
+}

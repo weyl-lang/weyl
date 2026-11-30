@@ -1,0 +1,2417 @@
+//! Pass trait (`Pass`), execution context (`PassCx`), and built-in deterministic
+//! heuristic scheduler.
+
+use std::time::Instant;
+
+use schemars::JsonSchema;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use weyl_egraph::SirRewriter;
+
+use smol_str::SmolStr;
+use weyl_hir::{
+    DeriveGraph, Extent, GivenIdentity, HirModule, Item, NodeState, ParamPoly, PassNode, SirModel,
+};
+use weyl_mcp::{
+    IrStats, OracleTelemetry, SessionBudget, TELEMETRY_SCHEMA_VERSION, TelemetryRecord, TimingStats,
+};
+use weyl_num::Rational;
+use weyl_oracle::{Budget, Claim, EdOracle, FreeFermionOracle, Oracle, Verdict};
+use weyl_series::cluster::{
+    ClusterError, EvalOpts, ParamRoles, delta_q_values, one_particle_series_with,
+    vacuum_energy_series_with,
+};
+use weyl_series::pade::{PadeError, dlog_pade};
+use weyl_series::{ExpandOpts, Expansion, PcutExpansion};
+use weyl_syntax::{DiagCode, Diagnostic};
+use weyl_tir::{Precision, TirKernel};
+use weyl_types::{Err, Trunc};
+
+/// Outcome returned by a [`Pass::run`] invocation.
+#[derive(Debug, Clone)]
+// One outcome exists per executed node, so the size of the telemetry record is no burden.
+#[allow(clippy::large_enum_variant)]
+pub enum PassOutcome {
+    Done { telemetry: TelemetryRecord },
+    NeedsMore { hint: String },
+    Failed(Diagnostic),
+}
+
+/// What a computed series is the series of.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeriesKind {
+    /// A vacuum-energy density `(⟨vac|H_eff|vac⟩ − E_ref)/L`.
+    VacuumDensity,
+    /// The hopping amplitude `t_δ` of a one-particle dispersion.
+    Hopping { dispersion: String, delta: i32 },
+    /// A one-particle dispersion at momentum `0` or `π`.
+    DispersionPoint { dispersion: String, momentum: String },
+}
+
+/// A series produced by the pipeline, under the name the program gave it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NamedSeries {
+    pub name: String,
+    /// The `expand` it derives from.
+    pub source: String,
+    /// The values the positive-integer parameters were fixed at; empty when the series
+    /// holds for all of them.
+    pub fixed: BTreeMap<String, i64>,
+    pub kind: SeriesKind,
+    pub kernel: TirKernel,
+}
+
+/// An extrapolated number with its measured uncertainty.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Estimate {
+    pub name: String,
+    pub value: f64,
+    /// Spread of the approximant family; enters the epistemic component.
+    pub spread: f64,
+    /// The value as a rational, when the whole family agrees on one.
+    pub exact: Option<String>,
+    /// Distinct approximants behind the estimate.
+    pub family_size: usize,
+    pub method: String,
+    pub err: Err,
+}
+
+/// Shared execution context passed to compiler passes.
+#[derive(Debug)]
+pub struct PassCx {
+    pub run_id: String,
+    pub hir: HirModule,
+    pub sir: SirModel,
+    pub tir_kernels: Vec<TirKernel>,
+    pub series: Vec<NamedSeries>,
+    pub estimates: Vec<Estimate>,
+    pub verdicts: Vec<(String, Verdict)>,
+    pub telemetry: Vec<TelemetryRecord>,
+    pub budget: SessionBudget,
+    /// Effective Hamiltonians produced by `sw.expand`.
+    pub effective: Vec<weyl_hir::EffectiveHamiltonian>,
+}
+
+impl PassCx {
+    pub fn new(hir: HirModule, sir: SirModel, budget: SessionBudget) -> Self {
+        Self {
+            run_id: "r-000001".to_string(),
+            hir,
+            sir,
+            tir_kernels: Vec::new(),
+            series: Vec::new(),
+            estimates: Vec::new(),
+            verdicts: Vec::new(),
+            telemetry: Vec::new(),
+            budget,
+            effective: Vec::new(),
+        }
+    }
+}
+
+/// Core compiler pass abstraction whose parameter space is exposed as a JSON Schema
+/// for both the built-in scheduler and LLM MCP agents.
+pub trait Pass {
+    const NAME: &'static str;
+    type Params: Serialize + DeserializeOwned + JsonSchema;
+
+    fn run(&self, node: &mut PassNode, cx: &mut PassCx, p: &Self::Params) -> PassOutcome;
+}
+
+// =============================================================================
+// Built-in Phase 1 M0 Passes
+// =============================================================================
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct PcutCoeffsParams {
+    #[serde(default = "default_order")]
+    pub max_order: u32,
+    /// The ΔQ selection rule the plan assumes. It is not a choice: the kernel derives the
+    /// rule from the model, and a plan that states a different one is rejected.
+    #[serde(default)]
+    pub n_set: Option<Vec<i32>>,
+    /// The energy quantum `ε₀` the plan assumes; checked against the model like `n_set`.
+    #[serde(default)]
+    pub energy_quantum: Option<u32>,
+}
+
+fn default_order() -> u32 {
+    4
+}
+
+/// The ΔQ selection rule of the model's perturbation, from the SIR tags derived by the
+/// type checker; the Stage A rule when no template carries a fixed-integer rule.
+pub fn sir_delta_q(sir: &SirModel) -> Vec<i32> {
+    let mut dq: Vec<i32> = sir
+        .terms
+        .iter()
+        .filter(|t| !t.tags.is_unperturbed)
+        .flat_map(|t| t.tags.allowed_delta_q.iter().copied())
+        .collect();
+    dq.sort_unstable();
+    dq.dedup();
+    if dq.is_empty() { vec![-2, 0, 2] } else { dq }
+}
+
+pub struct PcutCoeffsPass;
+
+impl Pass for PcutCoeffsPass {
+    const NAME: &'static str = "pcut.coeffs";
+    type Params = PcutCoeffsParams;
+
+    fn run(&self, node: &mut PassNode, cx: &mut PassCx, p: &Self::Params) -> PassOutcome {
+        let t0 = Instant::now();
+        // Canonical templates: the rewrite takes effect only with a proof the trusted
+        // normal-form checker accepted; otherwise `simplify` hands the model back unchanged.
+        let rewriter = SirRewriter::new();
+        let (simplified, proof) = rewriter.simplify(&cx.sir);
+        if let Some(obj) = node.params.as_object_mut() {
+            obj.insert(
+                "rewrite_verified".to_string(),
+                serde_json::json!(proof.verified),
+            );
+            obj.insert(
+                "rewrite_rules".to_string(),
+                serde_json::json!(proof.rules_applied()),
+            );
+        }
+        cx.sir = simplified;
+
+        // What a plan states about the model is checked, never adopted.
+        let derived = sir_delta_q(&cx.sir);
+        if let Some(n_set) = &p.n_set
+            && weyl_series::canonical_delta_q(n_set) != weyl_series::canonical_delta_q(&derived)
+        {
+            return pcut_failure(
+                node,
+                DiagCode::E0412,
+                format!(
+                    "the plan states the selection rule ΔQ ∈ {n_set:?}; the model's is {derived:?}"
+                ),
+            );
+        }
+        let mut opts = ExpandOpts {
+            max_order: p.max_order,
+            allowed_delta_q: derived,
+            ..Default::default()
+        };
+        match primary_roles(&cx.hir)
+            .map(|roles| weyl_series::cluster::energy_quantum(&cx.sir, &cx.hir.lattice, &roles))
+        {
+            Some(Ok(eps)) => {
+                if let Some(stated) = p.energy_quantum
+                    && i64::from(stated) != eps
+                {
+                    return pcut_failure(
+                        node,
+                        DiagCode::E0412,
+                        format!(
+                            "the plan states the energy quantum ε₀ = {stated}; the model's is {eps}"
+                        ),
+                    );
+                }
+                if let Ok(eps) = u32::try_from(eps) {
+                    opts.energy_quantum = eps;
+                }
+            }
+            // No strip to read ε₀ from: a stated value cannot be confirmed.
+            _ if p.energy_quantum.is_some() => {
+                return pcut_failure(
+                    node,
+                    DiagCode::E0412,
+                    "the plan states an energy quantum, but the model has no single-variable expansion to derive it from".to_string(),
+                );
+            }
+            _ => {}
+        }
+        let mut expansion = PcutExpansion::new();
+        match expansion.prepare(&cx.sir, &opts) {
+            Ok(plan) => {
+                node.state = NodeState::Done;
+                let mut rec = TelemetryRecord::done(
+                    &cx.run_id,
+                    Self::NAME,
+                    &node.out_err,
+                    t0.elapsed().as_millis() as u64,
+                );
+                rec.ir = IrStats {
+                    layer: "SIR".to_string(),
+                    terms_peak: plan.estimated_sequences,
+                    bytes_peak: 0,
+                    spill_bytes: 0,
+                    clusters: plan.n_clusters as u32,
+                };
+                PassOutcome::Done { telemetry: rec }
+            }
+            Err(diag) => {
+                node.state = NodeState::Failed;
+                PassOutcome::Failed(diag)
+            }
+        }
+    }
+}
+
+/// How `cluster.eval` cuts up the one-particle block (see [`weyl_series::cluster::Shard`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ShardParam {
+    /// One search per order that counts the linked sequences directly.
+    #[default]
+    Linked,
+    /// One shard per cluster length, subtracted by the term-stream kernel.
+    ByClusterLength,
+}
+
+impl From<ShardParam> for weyl_series::cluster::Shard {
+    fn from(s: ShardParam) -> Self {
+        match s {
+            ShardParam::Linked => Self::Linked,
+            ShardParam::ByClusterLength => Self::ByClusterLength,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ClusterEvalParams {
+    /// Highest order to evaluate; defaults to the order below the expansion's truncation.
+    #[serde(default)]
+    pub order: Option<u32>,
+    /// Number of reconstruction primes every order uses at least. The a-priori bound of
+    /// each order may require more and is never undercut; fewer than 4 is raised to 4.
+    #[serde(default = "default_primes")]
+    pub primes: usize,
+    /// How the one-particle block is sharded. Does not change a coefficient.
+    #[serde(default)]
+    pub shard: ShardParam,
+    /// Memory this node may use, in GiB; at most the session's. The state search fails
+    /// rather than exceed it, and the term-stream kernel spills.
+    #[serde(default)]
+    pub mem_gb: Option<u32>,
+    /// Worker threads; default: all cores. Does not change a coefficient.
+    #[serde(default)]
+    pub threads: Option<usize>,
+    /// Wall-clock limit in milliseconds; defaults to the session budget. When it passes,
+    /// the series stops at the last complete order and the error tag says so.
+    #[serde(default)]
+    pub deadline_ms: Option<u64>,
+    /// Highest total order of the multi-parameter expansion (`to total order N in (…)
+    /// otherwise`); defaults to the program's, and `0` skips that expansion.
+    #[serde(default)]
+    pub alt_order: Option<u32>,
+    /// Values at which the positive-integer parameters are fixed, one run each, for the
+    /// multi-parameter expansion, whose coefficients depend on them.
+    #[serde(default = "default_integer_values")]
+    pub integer_values: Vec<i64>,
+}
+
+fn default_primes() -> usize {
+    4
+}
+
+fn default_integer_values() -> Vec<i64> {
+    vec![1, 2]
+}
+
+/// The highest complete total order of a total-degree truncation in several variables.
+fn total_order(trunc: &Trunc) -> Option<(Vec<SmolStr>, u32)> {
+    let vars = trunc.vars.vars.clone();
+    let first = trunc.generators.first()?.total_degree();
+    if vars.len() < 2 || first == 0 || trunc.generators.iter().any(|g| g.total_degree() != first)
+    {
+        return None;
+    }
+    let names: Vec<&str> = vars.iter().map(SmolStr::as_str).collect();
+    (*trunc == Trunc::total_trunc(&names, first)).then_some((vars, first - 1))
+}
+
+/// Directory for persisted pCUT coefficient tables: `$WEYL_CACHE_DIR`, else
+/// `$XDG_CACHE_HOME/weyl`, else `~/.cache/weyl`.
+pub fn coefficient_cache_dir() -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    let nonempty = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
+    nonempty("WEYL_CACHE_DIR")
+        .map(PathBuf::from)
+        .or_else(|| nonempty("XDG_CACHE_HOME").map(|d| PathBuf::from(d).join("weyl")))
+        .or_else(|| nonempty("HOME").map(|h| PathBuf::from(h).join(".cache").join("weyl")))
+}
+
+/// The expansion variable and the highest complete order of a single-variable truncation
+/// `O(x^N)`.
+fn single_var_order(trunc: &Trunc) -> Option<(SmolStr, u32)> {
+    match (trunc.vars.vars.as_slice(), trunc.generators.as_slice()) {
+        ([var], [generator]) => {
+            let n = *generator.0.first()?;
+            (n >= 1).then(|| (var.clone(), n - 1))
+        }
+        _ => None,
+    }
+}
+
+/// The roles of the parameters in the program's first single-variable expansion: that
+/// variable expands, the other small parameters are zero, the integers stay symbolic.
+fn primary_roles(hir: &HirModule) -> Option<ParamRoles> {
+    let var = hir.items.iter().find_map(|(_, item)| match item {
+        Item::Expand(e) => single_var_order(&e.primary_trunc).map(|(var, _)| var),
+        _ => None,
+    })?;
+    let mut small: Vec<SmolStr> = Vec::new();
+    let mut integers: Vec<SmolStr> = Vec::new();
+    for (_, item) in hir.items.iter() {
+        let Item::Given(g) = item else { continue };
+        match g.identity {
+            GivenIdentity::SmallParameter => small.extend(g.names.iter().cloned()),
+            GivenIdentity::PositiveInteger => integers.extend(g.names.iter().cloned()),
+            _ => {}
+        }
+    }
+    Some(ParamRoles {
+        zeroed: small.iter().filter(|n| **n != var).cloned().collect(),
+        vars: vec![var],
+        integers,
+        fixed: None,
+    })
+}
+
+fn pcut_failure(node: &mut PassNode, code: DiagCode, msg: String) -> PassOutcome {
+    node.state = NodeState::Failed;
+    PassOutcome::Failed(Diagnostic::error(code, msg))
+}
+
+/// Evaluate `poly` at integer values of its parameters.
+fn eval_poly_at(poly: &ParamPoly, values: &BTreeMap<SmolStr, i64>) -> Option<Rational> {
+    let mut acc = Rational::zero();
+    for (mono, c) in &poly.terms {
+        let mut term = c.clone();
+        for (v, &e) in mono {
+            let n = Rational::from_i64(*values.get(v)?);
+            for _ in 0..e {
+                term = &term * &n;
+            }
+        }
+        acc = acc + term;
+    }
+    Some(acc)
+}
+
+/// `cluster.eval`: the vacuum-energy series of the expansion named by the node, computed from
+/// the model's own SIR by linked-cluster evaluation on a periodic strip and reconstructed
+/// exactly from a-priori prime plans.
+pub struct ClusterEvalPass;
+
+impl Pass for ClusterEvalPass {
+    const NAME: &'static str = "cluster.eval";
+    type Params = ClusterEvalParams;
+
+    fn run(&self, node: &mut PassNode, cx: &mut PassCx, p: &Self::Params) -> PassOutcome {
+        let t0 = Instant::now();
+        let Some(exp) = cx.hir.items.iter().find_map(|(_, item)| match item {
+            Item::Expand(e) if e.name == node.label => Some(e.clone()),
+            _ => None,
+        }) else {
+            return pcut_failure(
+                node,
+                DiagCode::E0412,
+                format!("no `expand {} ≔ …` declaration to evaluate", node.label),
+            );
+        };
+        let Some((var, trunc_order)) = single_var_order(&exp.primary_trunc) else {
+            return pcut_failure(
+                node,
+                DiagCode::E0412,
+                format!(
+                    "cluster evaluation needs a single-variable truncation O(x^N); `{}` is truncated at {}",
+                    exp.name, exp.primary_trunc
+                ),
+            );
+        };
+        let order = p.order.unwrap_or(trunc_order).min(trunc_order);
+
+        // Every other small parameter is set to zero; positive integers must drop out.
+        let mut small: Vec<SmolStr> = Vec::new();
+        let mut integers: Vec<SmolStr> = Vec::new();
+        for (_, item) in cx.hir.items.iter() {
+            let Item::Given(g) = item else { continue };
+            match g.identity {
+                GivenIdentity::SmallParameter => small.extend(g.names.iter().cloned()),
+                GivenIdentity::PositiveInteger => integers.extend(g.names.iter().cloned()),
+                _ => {}
+            }
+        }
+        let roles = ParamRoles {
+            vars: vec![var.clone()],
+            zeroed: small.iter().filter(|n| **n != var).cloned().collect(),
+            integers: integers.clone(),
+            fixed: None,
+        };
+
+        // The selection rule is read off the instantiated strip.
+        let delta_q = match delta_q_values(&cx.sir, &cx.hir.lattice, &roles) {
+            Ok(dq) => dq,
+            Err(e) => {
+                return pcut_failure(
+                    node,
+                    DiagCode::E0412,
+                    format!("cluster evaluation of `{}` failed: {e}", exp.name),
+                );
+            }
+        };
+        let (tables, cache) = match coefficient_cache_dir()
+            .map(|dir| PcutExpansion::load_or_compute(&dir, &delta_q, order))
+        {
+            Some(Ok(t)) => (t, "persisted"),
+            _ => (PcutExpansion::with_order(&delta_q, order), "computed"),
+        };
+
+        let budget_ms = p
+            .deadline_ms
+            .unwrap_or(cx.budget.wall_minutes.saturating_mul(60_000));
+        let deadline = t0.checked_add(std::time::Duration::from_millis(budget_ms));
+        let mem_gb = p.mem_gb.unwrap_or(cx.budget.max_mem_gb);
+        if mem_gb == 0 || mem_gb > cx.budget.max_mem_gb {
+            return pcut_failure(
+                node,
+                DiagCode::E0412,
+                format!(
+                    "`cluster.eval` asks for {mem_gb} GB of memory; the session allows {}",
+                    cx.budget.max_mem_gb
+                ),
+            );
+        }
+        let eval = EvalOpts {
+            deadline,
+            min_primes: p.primes,
+            shard: p.shard.into(),
+            mem_bytes: Some(u64::from(mem_gb) << 30),
+            threads: p.threads.filter(|&t| t > 0),
+            spill: coefficient_cache_dir().map(|d| d.join("spill")),
+        };
+        // Work of every evaluation of this node, for the telemetry.
+        let mut work = weyl_series::cluster::EvalStats::default();
+        let series = match vacuum_energy_series_with(
+            &cx.sir,
+            &cx.hir.lattice,
+            &roles,
+            order,
+            &tables,
+            &eval,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                let code = match e {
+                    ClusterError::Stabilizer(_) => DiagCode::E0413,
+                    _ => DiagCode::E0412,
+                };
+                return pcut_failure(
+                    node,
+                    code,
+                    format!("cluster evaluation of `{}` failed: {e}", exp.name),
+                );
+            }
+        };
+        work.absorb(&series.stats);
+        if let Some(k) = series.primes_per_order[1..]
+            .iter()
+            .position(|&n| n < p.primes)
+        {
+            return pcut_failure(
+                node,
+                DiagCode::E0412,
+                format!(
+                    "order {} was reconstructed from {} primes, fewer than the required {}",
+                    k + 1,
+                    series.primes_per_order[k + 1],
+                    p.primes
+                ),
+            );
+        }
+
+        // Order 0: the declared density's offset at each tested assignment, or the energy
+        // relative to the unperturbed vacuum when no density is declared.
+        let lc = i64::from(series.strip.lc);
+        let symbol = |e: &Option<Extent>| match e {
+            Some(Extent::Symbol(s)) => Some(s.clone()),
+            _ => None,
+        };
+        let density = weyl_hir::query::vacuum_densities(&cx.hir)
+            .into_iter()
+            .find(|d| d.operator == exp.name);
+        let (observable, order0) = match &density {
+            Some(d) => {
+                if symbol(&cx.hir.lattice.circumference).as_ref() != Some(&d.per) {
+                    return pcut_failure(
+                        node,
+                        DiagCode::E0412,
+                        format!(
+                            "`{}` divides by `{}`, which is not the lattice circumference",
+                            d.name, d.per
+                        ),
+                    );
+                }
+                let mut values: Option<Rational> = None;
+                for (assign, e_ref) in &series.e_ref {
+                    let mut at = assign.clone();
+                    at.insert(d.per.clone(), lc);
+                    if let Some(h) = symbol(&cx.hir.lattice.height) {
+                        at.insert(h, i64::from(series.strip.wc));
+                    }
+                    let Some(offset) = eval_poly_at(&d.offset, &at) else {
+                        return pcut_failure(
+                            node,
+                            DiagCode::E0412,
+                            format!(
+                                "the offset of `{}` depends on parameters other than the lattice extents and {:?}",
+                                d.name, roles.integers
+                            ),
+                        );
+                    };
+                    let e0 = (Rational::from_i64(*e_ref) + Rational::from_i64(-1) * offset)
+                        * Rational::new_i64(1, lc).expect("strip has at least one cell");
+                    match &values {
+                        Some(v) if *v != e0 => {
+                            return pcut_failure(
+                                node,
+                                DiagCode::E0412,
+                                format!(
+                                    "the order-0 value of `{}` is {v} at {:?} but {e0} at {assign:?}; it is not independent of {:?}",
+                                    d.name, series.e_ref[0].0, roles.integers
+                                ),
+                            );
+                        }
+                        _ => values = Some(e0),
+                    }
+                }
+                (d.name.to_string(), values.unwrap_or_else(Rational::zero))
+            }
+            None => (
+                format!("(E₀({var}) − E₀(0)) / L of {}", exp.name),
+                Rational::zero(),
+            ),
+        };
+        let mut coeffs = series.per_cell.clone();
+        coeffs[0] = order0;
+
+        let err = Err::perturbative(Trunc::box_trunc(&[(var.as_str(), series.reached + 1)]));
+        node.out_err = err.clone();
+        if let Some(obj) = node.params.as_object_mut() {
+            obj.insert("observable".to_string(), serde_json::json!(observable));
+            obj.insert(
+                "zeroed".to_string(),
+                serde_json::json!(roles.zeroed.iter().map(SmolStr::as_str).collect::<Vec<_>>()),
+            );
+            obj.insert(
+                "independent_of".to_string(),
+                serde_json::json!(
+                    roles
+                        .integers
+                        .iter()
+                        .map(SmolStr::as_str)
+                        .collect::<Vec<_>>()
+                ),
+            );
+            obj.insert("requested_order".to_string(), serde_json::json!(order));
+            obj.insert(
+                "reached_order".to_string(),
+                serde_json::json!(series.reached),
+            );
+            obj.insert(
+                "strip".to_string(),
+                serde_json::json!({
+                    "cells": series.strip.lc,
+                    "rows": series.strip.wc + 1,
+                    "qubits": series.n_qubits,
+                    "perturbation_ops": series.n_ops,
+                }),
+            );
+            obj.insert("epsilon_0".to_string(), serde_json::json!(series.epsilon_0));
+            obj.insert(
+                "primes_per_order".to_string(),
+                serde_json::json!(series.primes_per_order),
+            );
+            obj.insert(
+                "denominators".to_string(),
+                serde_json::json!(series.denominators),
+            );
+            obj.insert("coefficient_tables".to_string(), serde_json::json!(cache));
+            obj.insert(
+                "wall_ms_per_order".to_string(),
+                serde_json::json!(series.stats.wall_ms_per_order),
+            );
+        }
+        let vacuum_kernel = TirKernel::SeriesTable {
+            var: var.to_string(),
+            coeffs,
+            err: err.clone(),
+        };
+        cx.tir_kernels.push(vacuum_kernel.clone());
+        cx.series.push(NamedSeries {
+            name: observable.clone(),
+            source: exp.name.to_string(),
+            fixed: BTreeMap::new(),
+            kind: SeriesKind::VacuumDensity,
+            kernel: vacuum_kernel,
+        });
+
+        // One-particle block, when the program defines a dispersion of this operator.
+        let mut hopping_reached = None;
+        let dispersions: Vec<_> = weyl_hir::query::dispersions(&cx.hir)
+            .into_iter()
+            .filter(|d| d.operator == exp.name)
+            .collect();
+        if !dispersions.is_empty() {
+            let hops = match one_particle_series_with(
+                &cx.sir,
+                &cx.hir.lattice,
+                &roles,
+                series.reached,
+                &tables,
+                &series,
+                &eval,
+            ) {
+                Ok(h) => {
+                    work.absorb(&h.stats);
+                    h
+                }
+                Err(e) => {
+                    return pcut_failure(
+                        node,
+                        DiagCode::E0412,
+                        format!(
+                            "one-particle block of `{}` (needed by `{}`) failed: {e}",
+                            exp.name, dispersions[0].name
+                        ),
+                    );
+                }
+            };
+            let hop_err = Err::perturbative(Trunc::box_trunc(&[(var.as_str(), hops.reached + 1)]));
+            let table = |coeffs: Vec<Rational>| TirKernel::SeriesTable {
+                var: var.to_string(),
+                coeffs,
+                err: hop_err.clone(),
+            };
+            let points = weyl_hir::query::dispersion_points(&cx.hir);
+            for d in &dispersions {
+                // t_δ = t_{−δ} was verified by the evaluator; one series per |δ|.
+                for (&delta, coeffs) in hops.hops.iter().filter(|(d, _)| **d >= 0) {
+                    let kernel = table(coeffs.clone());
+                    cx.tir_kernels.push(kernel.clone());
+                    cx.series.push(NamedSeries {
+                        name: format!("{}.t[{delta}]", d.name),
+                        source: exp.name.to_string(),
+                        fixed: BTreeMap::new(),
+                        kind: SeriesKind::Hopping {
+                            dispersion: d.name.to_string(),
+                            delta,
+                        },
+                        kernel,
+                    });
+                }
+                for pt in points.iter().filter(|pt| pt.function == d.name) {
+                    let (coeffs, momentum) = match pt.momentum {
+                        weyl_hir::query::Momentum::Zero => (hops.omega_zero(), "0"),
+                        weyl_hir::query::Momentum::Pi => (hops.omega_pi(), "π"),
+                    };
+                    let kernel = table(coeffs);
+                    cx.tir_kernels.push(kernel.clone());
+                    cx.series.push(NamedSeries {
+                        name: pt.name.to_string(),
+                        source: exp.name.to_string(),
+                        fixed: BTreeMap::new(),
+                        kind: SeriesKind::DispersionPoint {
+                            dispersion: d.name.to_string(),
+                            momentum: momentum.to_string(),
+                        },
+                        kernel,
+                    });
+                }
+            }
+            if let Some(obj) = node.params.as_object_mut() {
+                obj.insert(
+                    "one_particle".to_string(),
+                    serde_json::json!({
+                        "band": hops.band.as_str(),
+                        "band_row": hops.band_row,
+                        "reached_order": hops.reached,
+                        "max_displacement": hops.hops.keys().next_back().copied().unwrap_or(0),
+                        "strip": { "cells": hops.strip.lc, "rows": hops.strip.wc + 1, "qubits": hops.n_qubits },
+                        "primes_per_order": hops.primes_per_order,
+                        "wall_ms_per_order": hops.stats.wall_ms_per_order,
+                    }),
+                );
+            }
+            // The effective operator as a whole is known only as far as its weakest block.
+            if hops.reached < series.reached {
+                node.out_err = hop_err;
+            }
+            hopping_reached = Some(hops.reached);
+        }
+
+        // The multi-parameter expansion (`to total order N in (…) otherwise`), at each fixed
+        // value of the integer parameters: its coefficients depend on them through the
+        // selection rule.
+        let mut alt_hints = Vec::new();
+        if let Some(alt) = &exp.alt_trunc {
+            let Some((vars, alt_trunc_order)) = total_order(alt) else {
+                return pcut_failure(
+                    node,
+                    DiagCode::E0412,
+                    format!(
+                        "the multi-parameter truncation {alt} of `{}` is not a total-order truncation",
+                        exp.name
+                    ),
+                );
+            };
+            if let Some(v) = vars.iter().find(|v| !small.contains(v)) {
+                return pcut_failure(
+                    node,
+                    DiagCode::E0412,
+                    format!("`{v}` in the truncation of `{}` is not a small parameter", exp.name),
+                );
+            }
+            let alt_order = p.alt_order.unwrap_or(alt_trunc_order).min(alt_trunc_order);
+            let mut runs = Vec::new();
+            for &value in p.integer_values.iter().filter(|_| alt_order > 0) {
+                let at: BTreeMap<SmolStr, i64> =
+                    integers.iter().map(|n| (n.clone(), value)).collect();
+                let fixed: BTreeMap<String, i64> =
+                    at.iter().map(|(n, v)| (n.to_string(), *v)).collect();
+                let label = fixed
+                    .iter()
+                    .map(|(n, v)| format!("{n} = {v}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let roles = ParamRoles {
+                    vars: vars.clone(),
+                    zeroed: small.iter().filter(|n| !vars.contains(n)).cloned().collect(),
+                    integers: integers.clone(),
+                    fixed: Some(at.clone()),
+                };
+                let fail = |node: &mut PassNode, e: ClusterError| {
+                    pcut_failure(
+                        node,
+                        DiagCode::E0412,
+                        format!(
+                            "cluster evaluation of `{}` in ({}) at {label} failed: {e}",
+                            exp.name,
+                            vars.join(", ")
+                        ),
+                    )
+                };
+                let delta_q = match delta_q_values(&cx.sir, &cx.hir.lattice, &roles) {
+                    Ok(dq) => dq,
+                    Err(e) => return fail(node, e),
+                };
+                let tables = match coefficient_cache_dir()
+                    .map(|dir| PcutExpansion::load_or_compute(&dir, &delta_q, alt_order))
+                {
+                    Some(Ok(t)) => t,
+                    _ => PcutExpansion::with_order(&delta_q, alt_order),
+                };
+                let vac = match vacuum_energy_series_with(
+                    &cx.sir,
+                    &cx.hir.lattice,
+                    &roles,
+                    alt_order,
+                    &tables,
+                    &eval,
+                ) {
+                    Ok(v) => {
+                        work.absorb(&v.stats);
+                        v
+                    }
+                    Err(e) => return fail(node, e),
+                };
+                let var_names: Vec<String> = vars.iter().map(SmolStr::to_string).collect();
+                let name_refs: Vec<&str> = var_names.iter().map(String::as_str).collect();
+                let err_through = |reached: u32| {
+                    Err::perturbative(Trunc::total_trunc(&name_refs, reached + 1))
+                };
+                let suffix = if label.is_empty() {
+                    String::new()
+                } else {
+                    format!(" @ {label}")
+                };
+
+                // Order 0 of the density at this point: (E_ref − offset) / L_c.
+                let mut vac_terms = vac.terms.clone();
+                if let Some(d) = &density {
+                    let mut values: BTreeMap<SmolStr, i64> = at.clone();
+                    values.insert(d.per.clone(), i64::from(vac.strip.lc));
+                    if let Some(h) = symbol(&cx.hir.lattice.height) {
+                        values.insert(h, i64::from(vac.strip.wc));
+                    }
+                    let Some(offset) = eval_poly_at(&d.offset, &values) else {
+                        return pcut_failure(
+                            node,
+                            DiagCode::E0412,
+                            format!(
+                                "the offset of `{}` depends on parameters other than the lattice extents and {integers:?}",
+                                d.name
+                            ),
+                        );
+                    };
+                    let e_ref = vac.e_ref.first().map_or(0, |(_, e)| *e);
+                    let e0 = (Rational::from_i64(e_ref) + Rational::from_i64(-1) * offset)
+                        * Rational::new_i64(1, i64::from(vac.strip.lc))
+                            .expect("strip has at least one cell");
+                    vac_terms.insert(vec![0; vars.len()], e0);
+                } else {
+                    vac_terms.insert(vec![0; vars.len()], Rational::zero());
+                }
+                let vac_kernel =
+                    TirKernel::multi_series(var_names.clone(), vac_terms, err_through(vac.reached));
+                cx.tir_kernels.push(vac_kernel.clone());
+                cx.series.push(NamedSeries {
+                    name: format!("{observable}{suffix}"),
+                    source: exp.name.to_string(),
+                    fixed: fixed.clone(),
+                    kind: SeriesKind::VacuumDensity,
+                    kernel: vac_kernel,
+                });
+
+                let mut hop_reached = None;
+                if !dispersions.is_empty() {
+                    let hops = match one_particle_series_with(
+                        &cx.sir,
+                        &cx.hir.lattice,
+                        &roles,
+                        vac.reached,
+                        &tables,
+                        &vac,
+                        &eval,
+                    ) {
+                        Ok(h) => {
+                            work.absorb(&h.stats);
+                            h
+                        }
+                        Err(e) => return fail(node, e),
+                    };
+                    let points = weyl_hir::query::dispersion_points(&cx.hir);
+                    for d in &dispersions {
+                        for (&delta, terms) in hops.terms.iter().filter(|(d, _)| **d >= 0) {
+                            let kernel = TirKernel::multi_series(
+                                var_names.clone(),
+                                terms.clone(),
+                                err_through(hops.reached),
+                            );
+                            cx.tir_kernels.push(kernel.clone());
+                            cx.series.push(NamedSeries {
+                                name: format!("{}.t[{delta}]{suffix}", d.name),
+                                source: exp.name.to_string(),
+                                fixed: fixed.clone(),
+                                kind: SeriesKind::Hopping {
+                                    dispersion: d.name.to_string(),
+                                    delta,
+                                },
+                                kernel,
+                            });
+                        }
+                        for pt in points.iter().filter(|pt| pt.function == d.name) {
+                            let (terms, momentum) = match pt.momentum {
+                                weyl_hir::query::Momentum::Zero => (hops.omega_zero_terms(), "0"),
+                                weyl_hir::query::Momentum::Pi => (hops.omega_pi_terms(), "π"),
+                            };
+                            let kernel = TirKernel::multi_series(
+                                var_names.clone(),
+                                terms,
+                                err_through(hops.reached),
+                            );
+                            cx.tir_kernels.push(kernel.clone());
+                            cx.series.push(NamedSeries {
+                                name: format!("{}{suffix}", pt.name),
+                                source: exp.name.to_string(),
+                                fixed: fixed.clone(),
+                                kind: SeriesKind::DispersionPoint {
+                                    dispersion: d.name.to_string(),
+                                    momentum: momentum.to_string(),
+                                },
+                                kernel,
+                            });
+                        }
+                    }
+                    hop_reached = Some(hops.reached);
+                    if hops.reached < alt_order {
+                        alt_hints.push(format!(
+                            "deadline reached: one-particle block in ({}) at {label} complete through total order {} of {alt_order}",
+                            vars.join(", "),
+                            hops.reached
+                        ));
+                    }
+                }
+                if vac.reached < alt_order {
+                    alt_hints.push(format!(
+                        "deadline reached: vacuum energy in ({}) at {label} complete through total order {} of {alt_order}",
+                        vars.join(", "),
+                        vac.reached
+                    ));
+                }
+                runs.push(serde_json::json!({
+                    "at": fixed,
+                    "delta_q": delta_q,
+                    "epsilon_0": vac.epsilon_0,
+                    "requested_order": alt_order,
+                    "vacuum_reached_order": vac.reached,
+                    "one_particle_reached_order": hop_reached,
+                    "strip": { "cells": vac.strip.lc, "rows": vac.strip.wc + 1, "qubits": vac.n_qubits },
+                    "vacuum_wall_ms_per_order": vac.stats.wall_ms_per_order,
+                }));
+            }
+            if let Some(obj) = node.params.as_object_mut() {
+                obj.insert(
+                    "multi_parameter".to_string(),
+                    serde_json::json!({
+                        "vars": vars.iter().map(SmolStr::as_str).collect::<Vec<_>>(),
+                        "runs": runs,
+                    }),
+                );
+            }
+        }
+
+        node.state = NodeState::Done;
+        let mut rec = TelemetryRecord::done(
+            &cx.run_id,
+            Self::NAME,
+            &err,
+            t0.elapsed().as_millis() as u64,
+        );
+        rec.ir = IrStats {
+            layer: "KIR".to_string(),
+            terms_peak: work.states_peak.max(work.stream_terms),
+            bytes_peak: work.states_peak * 16,
+            spill_bytes: work.spill_bytes,
+            // The ring of the vacuum block, and every chain segment of the band block.
+            clusters: 1 + work.segments,
+        };
+        rec.timing_ms.normalize_ms = work.normalize_ms;
+        if series.reached < order {
+            rec.hints.push(format!(
+                "deadline reached: series complete through order {} of {order}",
+                series.reached
+            ));
+        }
+        if let Some(r) = hopping_reached.filter(|r| *r < order) {
+            rec.hints.push(format!(
+                "deadline reached: one-particle block complete through order {r} of {order}"
+            ));
+        }
+        rec.hints.extend(alt_hints);
+        rec.err = weyl_mcp::err_value(&node.out_err);
+        PassOutcome::Done { telemetry: rec }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct OracleParams {
+    #[serde(default)]
+    pub target: String,
+    #[serde(default)]
+    pub reference: String,
+    /// Compare through this order only; default: every order the series has.
+    #[serde(default)]
+    pub order: Option<u32>,
+}
+
+/// A series cut after `order`, its error tag unchanged (the tag bounds what was computed,
+/// and a prefix of it was computed too).
+fn through_order(kernel: &TirKernel, order: Option<u32>) -> TirKernel {
+    match (kernel, order) {
+        (TirKernel::SeriesTable { var, coeffs, err }, Some(order)) => TirKernel::SeriesTable {
+            var: var.clone(),
+            coeffs: coeffs.iter().take(order as usize + 1).cloned().collect(),
+            err: err.clone(),
+        },
+        _ => kernel.clone(),
+    }
+}
+
+pub struct FreeFermionOraclePass;
+
+impl Pass for FreeFermionOraclePass {
+    const NAME: &'static str = "oracle.free_fermion";
+    type Params = OracleParams;
+
+    fn run(&self, node: &mut PassNode, cx: &mut PassCx, p: &Self::Params) -> PassOutcome {
+        let t0 = Instant::now();
+        // Every series of the compared operator that the closed form covers: the vacuum
+        // density and each hopping amplitude. All of them are compared, term by term.
+        let claims: Vec<Claim> = cx
+            .series
+            .iter()
+            .filter(|s| p.target.is_empty() || s.source == p.target)
+            // The closed form is the κ₁ = κ₂ = 0 model, which holds for every J.
+            .filter(|s| s.fixed.is_empty() && matches!(s.kernel, TirKernel::SeriesTable { .. }))
+            .filter_map(|s| match &s.kind {
+                SeriesKind::VacuumDensity => Some(Claim::FreeFermionGroundEnergy {
+                    observable: s.name.clone(),
+                    series: through_order(&s.kernel, p.order),
+                }),
+                SeriesKind::Hopping { delta, .. } => Some(Claim::FreeFermionHopping {
+                    observable: s.name.clone(),
+                    delta: *delta,
+                    series: through_order(&s.kernel, p.order),
+                }),
+                SeriesKind::DispersionPoint { .. } => None,
+            })
+            .collect();
+        if claims.is_empty() {
+            node.state = NodeState::Failed;
+            return PassOutcome::Failed(Diagnostic::error(
+                DiagCode::E0330,
+                format!(
+                    "no series of `{}` is available for the free-fermion comparison",
+                    p.target
+                ),
+            ));
+        }
+
+        let oracle = FreeFermionOracle;
+        let mut compared = Vec::new();
+        let mut verdict = Verdict::Pass;
+        for claim in &claims {
+            let name = match claim {
+                Claim::FreeFermionGroundEnergy { observable, .. }
+                | Claim::FreeFermionHopping { observable, .. } => observable.clone(),
+                Claim::ExactDiagonalization(_) => unreachable!("built above"),
+            };
+            match oracle.check(claim, &Budget::default()) {
+                Verdict::Pass => compared.push(name),
+                // Every series is compared; the failure reported is the one at the
+                // lowest order, which is where the damage starts.
+                Verdict::Fail(diag) => {
+                    let earlier = match &verdict {
+                        Verdict::Fail(best) => {
+                            diag.first_bad_order.unwrap_or(u32::MAX)
+                                < best.first_bad_order.unwrap_or(u32::MAX)
+                        }
+                        _ => true,
+                    };
+                    if earlier {
+                        verdict = Verdict::Fail(diag);
+                    }
+                }
+                other => {
+                    if verdict.is_pass() {
+                        verdict = other;
+                    }
+                }
+            }
+        }
+        cx.verdicts
+            .push((oracle.name().to_string(), verdict.clone()));
+        if let Some(obj) = node.params.as_object_mut() {
+            obj.insert("compared".to_string(), serde_json::json!(compared));
+        }
+
+        let wall_ms = t0.elapsed().as_millis() as u64;
+        match verdict {
+            Verdict::Pass => {
+                node.state = NodeState::Done;
+                let rec = TelemetryRecord {
+                    schema: TELEMETRY_SCHEMA_VERSION.to_string(),
+                    run_id: cx.run_id.clone(),
+                    node: Self::NAME.to_string(),
+                    status: "pass".to_string(),
+                    ir: IrStats {
+                        layer: "TIR".to_string(),
+                        ..Default::default()
+                    },
+                    timing_ms: TimingStats {
+                        wall_ms,
+                        normalize_ms: 0,
+                    },
+                    err: weyl_mcp::err_value(&node.out_err),
+                    oracle: Some(OracleTelemetry {
+                        kind: "free_fermion".to_string(),
+                        verdict: "pass".to_string(),
+                        observable: compared.join(", "),
+                        residual_slope: None,
+                        expected_slope: None,
+                        first_bad_order: None,
+                        sectors: None,
+                        precision: Some("exact rational".to_string()),
+                        size_l: None,
+                        comparisons: None,
+                        unreduced_control: None,
+                    }),
+                    hints: Vec::new(),
+                };
+                PassOutcome::Done { telemetry: rec }
+            }
+            Verdict::Fail(diag) => {
+                node.state = NodeState::Failed;
+                PassOutcome::Failed(diag.to_compiler_diagnostic())
+            }
+            Verdict::Inconclusive { reason } => {
+                node.state = NodeState::Done;
+                PassOutcome::NeedsMore { hint: reason }
+            }
+        }
+    }
+}
+
+/// Parameters of the ED comparison. Unset fields come from the `compare` statement.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct EdOracleParams {
+    #[serde(default)]
+    pub target: String,
+    #[serde(default)]
+    pub reference: String,
+    /// The full text of the `compare` statement.
+    #[serde(default)]
+    pub raw: String,
+    /// Ring circumference; default: `L = …` of the statement.
+    #[serde(default)]
+    pub size_l: Option<u32>,
+    /// Cylinder height; default: `W = …` of the statement.
+    #[serde(default)]
+    pub height_w: Option<u32>,
+    /// `"f64"` or `"double-double"`; default: what the statement names, else double-double.
+    #[serde(default)]
+    pub precision: Option<String>,
+    /// Ray directions, one rational per expansion variable (`"1"`, `"-1/2"`).
+    #[serde(default)]
+    pub rays: Option<Vec<Vec<String>>>,
+    /// Wall-clock limit of the whole comparison; default: the session budget.
+    #[serde(default)]
+    pub max_wall_ms: Option<u64>,
+    /// Ring length of the unreduced control that checks the oracle's stabilizer reduction
+    /// against the full microscopic Hamiltonian; default 3, `0` skips the control. The
+    /// full basis limits it to `(2W + 2)·L ≤ 24` qubits.
+    #[serde(default)]
+    pub control_size: Option<u32>,
+}
+
+/// The first unsigned integer after `key =` in `text`.
+/// A symmetry eigenvalue a comparison states for one of its sectors
+/// (`by vacuum sector (k = 0, W_e^top = +1) and one-particle sector (k, W_e^top = −1)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StatedSymmetry {
+    one_particle: bool,
+    name: String,
+    value: i8,
+}
+
+/// The symmetry statements of a comparison's text. Momentum entries (`k`, `k = 0`) are
+/// not symmetry statements: the momenta compared are fixed by the observables.
+fn stated_symmetries(raw: &str) -> Vec<StatedSymmetry> {
+    let mut out = Vec::new();
+    for (key, one_particle) in [("vacuum sector", false), ("one-particle sector", true)] {
+        let Some(i) = raw.find(key) else { continue };
+        let Some(body) = raw[i + key.len()..].trim_start().strip_prefix('(') else {
+            continue;
+        };
+        let Some(end) = body.find(')') else { continue };
+        for part in body[..end].split(',') {
+            let Some((name, value)) = part.split_once('=') else {
+                continue;
+            };
+            let name = name.trim();
+            let value = value.trim().trim_start_matches('+');
+            let (negative, digits) = match value.strip_prefix(['−', '-']) {
+                Some(rest) => (true, rest.trim()),
+                None => (false, value),
+            };
+            if name == "k" || digits != "1" {
+                continue;
+            }
+            out.push(StatedSymmetry {
+                one_particle,
+                name: name.to_string(),
+                value: if negative { -1 } else { 1 },
+            });
+        }
+    }
+    out
+}
+
+/// The loop a symmetry name denotes: `W_e^top` and `W_e^bottom` are the `σᶻ` Wilson loops
+/// along the horizontal edges of the top and bottom rows.
+fn named_loop(name: &str) -> Option<weyl_oracle::micro::ZLoop> {
+    use weyl_oracle::micro::{LoopRow, ZLoop};
+    let row = match name {
+        "W_e^top" => LoopRow::Top,
+        "W_e^bottom" => LoopRow::Bottom,
+        _ => return None,
+    };
+    Some(ZLoop {
+        name: name.to_string(),
+        sublattice: SmolStr::new("h"),
+        row,
+    })
+}
+
+/// The telemetry key of a named loop (`W_e^top` is `wilson_top`).
+fn loop_key(name: &str) -> String {
+    match name.strip_prefix("W_e^") {
+        Some(row) => format!("wilson_{row}"),
+        None => name.to_string(),
+    }
+}
+
+/// The sectors of a report in the telemetry's form: the vacuum sector and the excitation
+/// sector, each with its momentum and the eigenvalue of every named loop.
+fn sectors_json(sectors: &[weyl_oracle::protocol::SectorReport]) -> serde_json::Value {
+    use weyl_oracle::ed::{Momentum, Reference};
+    let momentum = |m: Momentum| match m {
+        Momentum::Zero => "0",
+        Momentum::Pi => "pi",
+    };
+    let mut out = serde_json::Map::new();
+    for (key, particle) in [("vacuum", false), ("excitation", true)] {
+        let members: Vec<_> = sectors
+            .iter()
+            .filter(|s| matches!(s.reference, Reference::Particle { .. }) == particle)
+            .collect();
+        let Some(first) = members.first() else { continue };
+        let mut doc = serde_json::Map::new();
+        let momenta: Vec<&str> = members.iter().map(|s| momentum(s.momentum)).collect();
+        doc.insert(
+            "momentum".to_string(),
+            match momenta.as_slice() {
+                [one] => serde_json::json!(one),
+                many => serde_json::json!(many),
+            },
+        );
+        for (name, value) in &first.loops {
+            doc.insert(loop_key(name), serde_json::json!(value));
+        }
+        if let Reference::Particle { template } = &first.reference {
+            doc.insert("band".to_string(), serde_json::json!(template));
+        }
+        doc.insert(
+            "symmetry_eigenvalues".to_string(),
+            serde_json::json!(first.symmetry_values),
+        );
+        doc.insert(
+            "dimension".to_string(),
+            serde_json::json!(members.iter().map(|s| s.dimension).collect::<Vec<_>>()),
+        );
+        out.insert(key.to_string(), serde_json::Value::Object(doc));
+    }
+    serde_json::Value::Object(out)
+}
+
+/// Why the sectors the oracle diagonalized in are not the ones the comparison states, if
+/// they are not.
+fn sector_mismatch(
+    stated: &[StatedSymmetry],
+    sectors: &[weyl_oracle::protocol::SectorReport],
+) -> Option<String> {
+    use weyl_oracle::ed::Reference;
+    for st in stated {
+        let kind = if st.one_particle { "one-particle" } else { "vacuum" };
+        for sector in sectors
+            .iter()
+            .filter(|s| matches!(s.reference, Reference::Particle { .. }) == st.one_particle)
+        {
+            match sector.loops.iter().find(|(n, _)| *n == st.name) {
+                Some((_, Some(v))) if *v == st.value => {}
+                Some((_, Some(v))) => {
+                    return Some(format!(
+                        "the comparison states {} = {:+} in the {kind} sector; the sector of the oracle's reference state has {} = {v:+}",
+                        st.name, st.value, st.name
+                    ));
+                }
+                _ => {
+                    return Some(format!(
+                        "the comparison states {} = {:+} in the {kind} sector, but {} is not a symmetry of the Hamiltonian on this cylinder",
+                        st.name, st.value, st.name
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn number_after(text: &str, key: &str) -> Option<u32> {
+    let mut rest = text;
+    while let Some(i) = rest.find(key) {
+        let before_ok = rest[..i]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric() && c != '_');
+        let tail = rest[i + key.len()..].trim_start();
+        if before_ok && let Some(value) = tail.strip_prefix('=') {
+            let digits: String = value
+                .trim_start()
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            if let Ok(n) = digits.parse() {
+                return Some(n);
+            }
+        }
+        rest = &rest[i + key.len()..];
+    }
+    None
+}
+
+fn parse_rational(text: &str) -> Option<Rational> {
+    let (n, d) = match text.trim().split_once('/') {
+        Some((n, d)) => (n.trim().parse().ok()?, d.trim().parse().ok()?),
+        None => (text.trim().parse().ok()?, 1i64),
+    };
+    Rational::new_i64(n, d).ok()
+}
+
+/// The default rays for `n` expansion variables: the diagonal, and a second direction
+/// with unequal weights and one sign flipped, so that terms odd in a variable and terms
+/// of different composition cannot cancel on both.
+fn default_rays(n: usize) -> Vec<Vec<Rational>> {
+    let q = |a: i64, b: i64| Rational::new_i64(a, b).expect("nonzero denominator");
+    let diagonal = vec![q(1, 1); n];
+    let skew: Vec<Rational> = (0..n)
+        .map(|i| match i {
+            0 => q(1, 2),
+            i if i % 2 == 1 => q(1, 1),
+            _ => q(-1, 1),
+        })
+        .collect();
+    if n <= 1 { vec![diagonal] } else { vec![diagonal, skew] }
+}
+
+pub struct EdOraclePass;
+
+impl Pass for EdOraclePass {
+    const NAME: &'static str = "oracle.ed";
+    type Params = EdOracleParams;
+
+    fn run(&self, node: &mut PassNode, cx: &mut PassCx, p: &Self::Params) -> PassOutcome {
+        use weyl_oracle::EdRequest;
+        use weyl_oracle::ed::Momentum;
+        use weyl_oracle::protocol::{EdObservable, EdQuantity, RayStatus, default_t_values};
+
+        let t0 = Instant::now();
+        let lattice = &cx.hir.lattice;
+        let symbol = |e: &Option<Extent>| match e {
+            Some(Extent::Symbol(s)) => Some(s.to_string()),
+            _ => None,
+        };
+        let size_l = p.size_l.or_else(|| {
+            symbol(&lattice.circumference).and_then(|s| number_after(&p.raw, &s))
+        });
+        let height_w = p
+            .height_w
+            .or_else(|| symbol(&lattice.height).and_then(|s| number_after(&p.raw, &s)));
+        let precision = match p.precision.as_deref() {
+            Some("f64") => Precision::F64,
+            Some(_) => Precision::DoubleDouble,
+            None if p.raw.contains("f64") && !p.raw.contains("double-double") => Precision::F64,
+            None => Precision::DoubleDouble,
+        };
+        let precision_name = match precision {
+            Precision::F64 => "f64",
+            Precision::DoubleDouble => "double-double",
+        };
+
+        // The multi-parameter series of the compared operator, grouped by the values of
+        // the fixed parameters. The single-variable series are the free-fermion oracle's.
+        let mut groups: BTreeMap<BTreeMap<String, i64>, Vec<&NamedSeries>> = BTreeMap::new();
+        for s in cx.series.iter().filter(|s| {
+            (p.target.is_empty() || s.source == p.target)
+                && matches!(s.kernel, TirKernel::MultiSeriesTable { .. })
+        }) {
+            groups.entry(s.fixed.clone()).or_default().push(s);
+        }
+        let densities = weyl_hir::query::vacuum_densities(&cx.hir);
+
+        let budget_ms = p
+            .max_wall_ms
+            .unwrap_or(cx.budget.wall_minutes.saturating_mul(60_000));
+        let max_mem_bytes = u64::from(cx.budget.max_mem_gb) << 29; // half the session's memory
+        let oracle = EdOracle;
+        // The sectors the comparison states, and the loops they are stated with. Without a
+        // statement the report still names the top Wilson loop.
+        let stated = stated_symmetries(&p.raw);
+        let mut loop_names: Vec<String> = stated.iter().map(|s| s.name.clone()).collect();
+        if loop_names.is_empty() {
+            loop_names.push("W_e^top".to_string());
+        }
+        loop_names.dedup();
+        let unknown_loop = loop_names.iter().find(|n| named_loop(n).is_none()).cloned();
+        let z_loops: Vec<_> = loop_names.iter().filter_map(|n| named_loop(n)).collect();
+        let mut verdict = match (size_l, height_w) {
+            _ if unknown_loop.is_some() => Verdict::Inconclusive {
+                reason: format!(
+                    "the comparison names the symmetry `{}`, which the oracle cannot construct (known: W_e^top, W_e^bottom)",
+                    unknown_loop.unwrap_or_default()
+                ),
+            },
+            _ if groups.is_empty() => Verdict::Inconclusive {
+                reason: format!(
+                    "no multi-parameter series of `{}` to compare with exact diagonalization",
+                    p.target
+                ),
+            },
+            (Some(_), Some(_)) => Verdict::Pass,
+            _ => Verdict::Inconclusive {
+                reason: "the comparison does not state the cylinder size (`on L = …, W = …`)"
+                    .to_string(),
+            },
+        };
+        let mut comparisons = Vec::new();
+        let mut controls: Vec<serde_json::Value> = Vec::new();
+        let mut sectors = serde_json::Value::Null;
+        let mut observables_done: Vec<String> = Vec::new();
+        let mut worst: Option<(f64, f64, Option<u32>)> = None;
+        if verdict.is_pass() {
+            let (size_l, height_w) = (size_l.expect("checked"), height_w.expect("checked"));
+            let n_groups = groups.len() as u64;
+            for (index, (fixed, members)) in groups.iter().enumerate() {
+                let vars: Vec<SmolStr> = match &members[0].kernel {
+                    TirKernel::MultiSeriesTable { vars, .. } => {
+                        vars.iter().map(SmolStr::new).collect()
+                    }
+                    _ => unreachable!("filtered above"),
+                };
+                let mut observables = Vec::new();
+                let mut has_pi = false;
+                for s in members {
+                    let quantity = match &s.kind {
+                        SeriesKind::VacuumDensity => densities
+                            .iter()
+                            .find(|d| d.operator == s.source)
+                            .map(|d| EdQuantity::VacuumDensity {
+                                offset: d.offset.clone(),
+                            }),
+                        SeriesKind::DispersionPoint { momentum, .. } if momentum == "0" => {
+                            Some(EdQuantity::Gap {
+                                momentum: Momentum::Zero,
+                            })
+                        }
+                        SeriesKind::DispersionPoint { .. } if size_l % 2 == 0 => {
+                            has_pi = true;
+                            Some(EdQuantity::Gap {
+                                momentum: Momentum::Pi,
+                            })
+                        }
+                        _ => None,
+                    };
+                    if let Some(quantity) = quantity {
+                        observables.push(EdObservable {
+                            name: s.name.clone(),
+                            quantity,
+                            series: s.kernel.clone(),
+                        });
+                    }
+                }
+                // ω(π) = Σ_δ (−1)^δ t_δ tests every hopping amplitude with alternating
+                // weights; build it from the amplitudes when the program did not.
+                let hops: Vec<(&NamedSeries, i32)> = members
+                    .iter()
+                    .filter_map(|s| match &s.kind {
+                        SeriesKind::Hopping { delta, .. } => Some((*s, *delta)),
+                        _ => None,
+                    })
+                    .collect();
+                if !has_pi && size_l % 2 == 0 && !hops.is_empty() {
+                    let mut terms: BTreeMap<Vec<u32>, Rational> = BTreeMap::new();
+                    let mut err = None;
+                    let mut dispersion = String::new();
+                    for (s, delta) in &hops {
+                        let TirKernel::MultiSeriesTable { terms: t, err: e, .. } = &s.kernel
+                        else {
+                            continue;
+                        };
+                        if let SeriesKind::Hopping { dispersion: d, .. } = &s.kind {
+                            dispersion.clone_from(d);
+                        }
+                        err.get_or_insert_with(|| e.clone());
+                        let weight = Rational::from_i64(
+                            if *delta == 0 { 1 } else { 2 } * if delta % 2 == 0 { 1 } else { -1 },
+                        );
+                        for (exps, c) in t {
+                            let slot = terms.entry(exps.clone()).or_insert_with(Rational::zero);
+                            *slot = slot.clone() + c.clone() * weight.clone();
+                        }
+                    }
+                    if let Some(err) = err {
+                        let label: Vec<String> =
+                            fixed.iter().map(|(n, v)| format!("{n} = {v}")).collect();
+                        observables.push(EdObservable {
+                            name: format!("{dispersion}(π) @ {}", label.join(", ")),
+                            quantity: EdQuantity::Gap {
+                                momentum: Momentum::Pi,
+                            },
+                            series: TirKernel::multi_series(
+                                vars.iter().map(SmolStr::to_string).collect(),
+                                terms,
+                                err,
+                            ),
+                        });
+                    }
+                }
+                let rays = match &p.rays {
+                    Some(rays) => {
+                        let parsed: Option<Vec<Vec<Rational>>> = rays
+                            .iter()
+                            .map(|r| r.iter().map(|x| parse_rational(x)).collect())
+                            .collect();
+                        match parsed {
+                            Some(r) => r,
+                            None => {
+                                verdict = Verdict::Inconclusive {
+                                    reason: "a ray component is not a rational number".to_string(),
+                                };
+                                break;
+                            }
+                        }
+                    }
+                    None => default_rays(vars.len()),
+                };
+                // The unreduced control: before the reduction is used at this point of the
+                // fixed parameters, its sector energies are checked against the compiled
+                // microscopic Hamiltonian on a small ring.
+                let control_l = p.control_size.unwrap_or(3);
+                if control_l > 0 {
+                    let mut at: BTreeMap<SmolStr, Rational> = fixed
+                        .iter()
+                        .map(|(n, v)| (SmolStr::new(n), Rational::from_i64(*v)))
+                        .collect();
+                    for v in &vars {
+                        at.insert(v.clone(), Rational::new_i64(1, 8).expect("nonzero"));
+                    }
+                    for (extent, value) in [
+                        (&lattice.circumference, control_l),
+                        (&lattice.height, height_w),
+                    ] {
+                        if let Some(Extent::Symbol(s)) = extent {
+                            at.insert(s.clone(), Rational::from_i64(i64::from(value)));
+                        }
+                    }
+                    match crate::control::unreduced_control(&cx.hir, control_l, height_w, &at, None)
+                    {
+                        Ok(report) => {
+                            let agrees = report.max_difference < crate::control::CONTROL_TOLERANCE;
+                            controls.push(serde_json::json!({ "at": fixed, "agrees": agrees, "report": report }));
+                            if !agrees {
+                                verdict = Verdict::Inconclusive {
+                                    reason: format!(
+                                        "the oracle's stabilizer reduction disagrees with the unreduced Hamiltonian on L = {control_l}, W = {height_w} by {:.2e}; no comparison of the series is made with it",
+                                        report.max_difference
+                                    ),
+                                };
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            verdict = Verdict::Inconclusive {
+                                reason: format!(
+                                    "the unreduced control on L = {control_l}, W = {height_w} could not run: {e}"
+                                ),
+                            };
+                            break;
+                        }
+                    }
+                }
+                let spent = t0.elapsed().as_millis() as u64;
+                // Each group gets an equal share of what is left.
+                let share = budget_ms.saturating_sub(spent) / (n_groups - index as u64);
+                let claim = Claim::ExactDiagonalization(Box::new(EdRequest {
+                    hir: cx.hir.clone(),
+                    size_l,
+                    height_w,
+                    vars,
+                    fixed: fixed
+                        .iter()
+                        .map(|(n, v)| (SmolStr::new(n), Rational::from_i64(*v)))
+                        .collect(),
+                    observables,
+                    band: None,
+                    rays,
+                    t_values: default_t_values(),
+                    precision,
+                    z_loops: z_loops.clone(),
+                }));
+                let budget = Budget {
+                    max_wall_ms: share,
+                    max_mem_bytes,
+                    ..Budget::default()
+                };
+                let (v, report) = oracle.check_with_report(&claim, &budget);
+                if let Some(report) = &report {
+                    sectors = sectors_json(&report.sectors);
+                    // A comparison in other sectors than the stated ones is not the
+                    // comparison the program asks for, whatever its residuals say.
+                    if let Some(reason) = sector_mismatch(&stated, &report.sectors) {
+                        verdict = Verdict::Inconclusive { reason };
+                        break;
+                    }
+                    for o in &report.outcomes {
+                        if o.status == RayStatus::Pass && !observables_done.contains(&o.observable)
+                        {
+                            observables_done.push(o.observable.clone());
+                        }
+                        if o.status == RayStatus::Fail && worst.is_none() {
+                            worst = Some((
+                                o.fitted_slope.unwrap_or(f64::NAN),
+                                o.expected_slope,
+                                o.first_bad_order,
+                            ));
+                        }
+                        comparisons.push(serde_json::json!({
+                            "at": fixed,
+                            "observable": o.observable,
+                            "ray": o.ray,
+                            "known_order": o.known_order,
+                            "expected_slope": o.expected_slope,
+                            "fitted_slope": o.fitted_slope,
+                            "fit_window_t": o.window,
+                            "residuals": o.residuals,
+                            "status": o.status,
+                            "first_bad_order": o.first_bad_order,
+                            "note": o.note,
+                            "finite_size": format!(
+                                "ring of {} cells; conclusive only while the first omitted order stays below it",
+                                report.size_l
+                            ),
+                            "effective_qubits": report.effective_qubits,
+                            "lanczos_iterations_max": report.lanczos_iterations_max,
+                            "wall_ms": report.wall_ms,
+                        }));
+                    }
+                }
+                match v {
+                    Verdict::Pass => {}
+                    Verdict::Fail(_) => {
+                        verdict = v;
+                        break;
+                    }
+                    Verdict::Inconclusive { .. } => {
+                        if verdict.is_pass() {
+                            verdict = v;
+                        }
+                    }
+                }
+            }
+        }
+        cx.verdicts
+            .push((oracle.name().to_string(), verdict.clone()));
+        if let Some(obj) = node.params.as_object_mut() {
+            obj.insert("compared".to_string(), serde_json::json!(observables_done));
+            obj.insert("comparisons".to_string(), serde_json::json!(comparisons));
+            obj.insert("unreduced_control".to_string(), serde_json::json!(controls));
+        }
+
+        let status = match &verdict {
+            Verdict::Pass => "pass",
+            Verdict::Fail(_) => "oracle_failed",
+            Verdict::Inconclusive { .. } => "inconclusive",
+        };
+        let (residual_slope, expected_slope, first_bad_order) = match worst {
+            Some((s, e, o)) => (Some(s), Some(e), o),
+            None => (None, None, None),
+        };
+        let rec = TelemetryRecord {
+            schema: TELEMETRY_SCHEMA_VERSION.to_string(),
+            run_id: cx.run_id.clone(),
+            node: Self::NAME.to_string(),
+            status: status.to_string(),
+            ir: IrStats {
+                layer: "TIR".to_string(),
+                ..Default::default()
+            },
+            timing_ms: TimingStats {
+                wall_ms: t0.elapsed().as_millis() as u64,
+                normalize_ms: 0,
+            },
+            err: weyl_mcp::err_value(&node.out_err),
+            oracle: Some(OracleTelemetry {
+                kind: "ed".to_string(),
+                verdict: status.to_string(),
+                observable: match &verdict {
+                    Verdict::Fail(d) => d.observable.clone(),
+                    _ => p.target.clone(),
+                },
+                residual_slope,
+                expected_slope,
+                first_bad_order,
+                sectors: (!sectors.is_null()).then_some(sectors),
+                precision: Some(precision_name.to_string()),
+                size_l,
+                comparisons: (!comparisons.is_empty()).then(|| serde_json::json!(comparisons)),
+                unreduced_control: (!controls.is_empty()).then(|| serde_json::json!(controls)),
+            }),
+            hints: match &verdict {
+                Verdict::Inconclusive { reason } => vec![reason.clone()],
+                Verdict::Fail(d) => d.hints.clone(),
+                Verdict::Pass => vec![
+                    "agreement of finite-size numerical values with the series; no error tag is upgraded"
+                        .to_string(),
+                ],
+            },
+        };
+        match verdict {
+            Verdict::Fail(mut diag) => {
+                node.state = NodeState::Failed;
+                cx.telemetry.push(rec);
+                // Every comparison made, so the failing one can be read against the rest.
+                for c in &comparisons {
+                    diag.hints.push(format!(
+                        "{} on ray ({}): {} (slope {}, expected {})",
+                        c["observable"].as_str().unwrap_or("?"),
+                        c["ray"]
+                            .as_array()
+                            .map(|r| r.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", "))
+                            .unwrap_or_default(),
+                        c["status"].as_str().unwrap_or("?"),
+                        c["fitted_slope"].as_f64().map_or("none".to_string(), |s| format!("{s:.2}")),
+                        c["expected_slope"],
+                    ));
+                    if c["status"] == "fail" {
+                        diag.hints.push(format!("  (t, |residual|, error): {}", c["residuals"]));
+                    }
+                }
+                PassOutcome::Failed(diag.to_compiler_diagnostic())
+            }
+            _ => {
+                node.state = NodeState::Done;
+                PassOutcome::Done { telemetry: rec }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct DlogPadeParams {
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub var: String,
+}
+
+pub struct DlogPadePass;
+
+impl Pass for DlogPadePass {
+    const NAME: &'static str = "series.dlog_pade";
+    type Params = DlogPadeParams;
+
+    fn run(&self, node: &mut PassNode, cx: &mut PassCx, p: &Self::Params) -> PassOutcome {
+        let t0 = Instant::now();
+        let source = if p.source.is_empty() {
+            node.label.to_string()
+        } else {
+            p.source.clone()
+        };
+        let pending = |node: &mut PassNode, why: String| {
+            node.state = NodeState::Pending;
+            PassOutcome::NeedsMore {
+                hint: format!("dlog-Padé estimate from `{source}` not produced: {why}"),
+            }
+        };
+        let Some(input) = cx.series.iter().find(|s| s.name == source).cloned() else {
+            return pending(
+                node,
+                "no series of that name was computed (it must be a dispersion at a fixed momentum, such as ω(0))".to_string(),
+            );
+        };
+        let TirKernel::SeriesTable { var, coeffs, err } = &input.kernel else {
+            return pending(node, "the source is not a series".to_string());
+        };
+        if !p.var.is_empty() && p.var != *var {
+            return pending(
+                node,
+                format!("the series is in `{var}`, not in `{}`", p.var),
+            );
+        }
+        let est = match dlog_pade(coeffs) {
+            Ok(est) => est,
+            Err(e @ PadeError::TooShort { .. }) => return pending(node, e.to_string()),
+            Err(e) => {
+                node.state = NodeState::Failed;
+                return PassOutcome::Failed(Diagnostic::error(
+                    DiagCode::E0330,
+                    format!("dlog-Padé estimate from `{source}` failed: {e}"),
+                ));
+            }
+        };
+
+        // The targets are `(x_c, zν)` in that order. The estimate inherits the truncation of
+        // its input and always keeps the extrapolation source, spread or no spread.
+        let out_err = Err {
+            trunc: err.trunc.clone(),
+            epi: node.out_err.epi.clone(),
+        };
+        let names: Vec<&str> = node.label.split(',').collect();
+        let values = [
+            (est.x_c, est.x_c_spread, est.exact.as_ref().map(|e| e.0.to_string())),
+            (est.z_nu, est.z_nu_spread, est.exact.as_ref().map(|e| e.1.to_string())),
+        ];
+        for (name, (value, spread, exact)) in names.iter().zip(values) {
+            cx.estimates.push(Estimate {
+                name: name.trim().to_string(),
+                value,
+                spread,
+                exact,
+                family_size: est.family.len(),
+                method: "dlog-Padé".to_string(),
+                err: out_err.clone(),
+            });
+        }
+        if let Some(obj) = node.params.as_object_mut() {
+            obj.insert("known_order".to_string(), serde_json::json!(est.known_order));
+            obj.insert("x_c".to_string(), serde_json::json!(est.x_c));
+            obj.insert("z_nu".to_string(), serde_json::json!(est.z_nu));
+            obj.insert("x_c_spread".to_string(), serde_json::json!(est.x_c_spread));
+            obj.insert("z_nu_spread".to_string(), serde_json::json!(est.z_nu_spread));
+            obj.insert(
+                "family".to_string(),
+                serde_json::json!(
+                    est.family
+                        .iter()
+                        .map(|a| serde_json::json!({
+                            "requested": a.requested.len(),
+                            "degrees": [a.numerator.len().saturating_sub(1), a.denominator.len() - 1],
+                            "pole": a.pole,
+                            "residue": a.residue,
+                        }))
+                        .collect::<Vec<_>>()
+                ),
+            );
+            obj.insert("rejected".to_string(), serde_json::json!(est.rejected.len()));
+        }
+        node.out_err = out_err.clone();
+        node.state = NodeState::Done;
+        let mut rec = TelemetryRecord::done(
+            &cx.run_id,
+            Self::NAME,
+            &out_err,
+            t0.elapsed().as_millis() as u64,
+        );
+        rec.ir.layer = "TIR".to_string();
+        for r in est.rejected.iter().take(4) {
+            rec.hints
+                .push(format!("[{}/{}] rejected: {}", r.l, r.m, r.reason));
+        }
+        PassOutcome::Done { telemetry: rec }
+    }
+}
+
+/// Parameters of a runtime threshold gate `require uncertainty of T < ε`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct UncertaintyGateParams {
+    #[serde(default)]
+    pub target: String,
+    /// The threshold as written (`10⁻³`, `1e-3`, `5·10⁻⁴`).
+    #[serde(default)]
+    pub threshold: String,
+    /// `"fallback"` when the statement has an `otherwise` clause, else `"error"`.
+    #[serde(default)]
+    pub on_violation: String,
+}
+
+/// Parameters of the fallback a violated gate runs.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct FallbackParams {
+    /// The `otherwise` clause as written.
+    #[serde(default)]
+    pub action: String,
+    /// The gated quantity.
+    #[serde(default)]
+    pub reruns: String,
+    /// Orders added per round by `expand to higher order`.
+    #[serde(default = "default_fallback_step")]
+    pub step: u32,
+    /// Rounds after which a still violated gate is a hard error.
+    #[serde(default = "default_fallback_rounds")]
+    pub max_rounds: u32,
+}
+
+fn default_fallback_step() -> u32 {
+    2
+}
+
+fn default_fallback_rounds() -> u32 {
+    3
+}
+
+impl Default for FallbackParams {
+    fn default() -> Self {
+        Self {
+            action: String::new(),
+            reruns: String::new(),
+            step: default_fallback_step(),
+            max_rounds: default_fallback_rounds(),
+        }
+    }
+}
+
+pub const GATE_UNCERTAINTY: &str = "gate.uncertainty";
+pub const GATE_FALLBACK: &str = "gate.fallback";
+pub const ORACLE_CHECK: &str = "oracle.check";
+
+/// A threshold literal: `0.001`, `1e-3`, `10⁻³`, `10^-3`, `5·10⁻⁴`.
+pub fn parse_threshold(text: &str) -> Option<f64> {
+    let mut plain = String::new();
+    for c in text.trim().chars() {
+        match c {
+            '⁰' => plain.push('0'),
+            '¹' => plain.push('1'),
+            '²' => plain.push('2'),
+            '³' => plain.push('3'),
+            '⁴' => plain.push('4'),
+            '⁵' => plain.push('5'),
+            '⁶' => plain.push('6'),
+            '⁷' => plain.push('7'),
+            '⁸' => plain.push('8'),
+            '⁹' => plain.push('9'),
+            '⁻' | '−' => plain.push('-'),
+            '⁺' => plain.push('+'),
+            '^' | ' ' => {}
+            '·' | '×' => plain.push('*'),
+            c => plain.push(c),
+        }
+    }
+    let value = match plain.split_once('*') {
+        Some((mantissa, power)) => {
+            mantissa.trim().parse::<f64>().ok()? * power_of_ten(power)?
+        }
+        None => match power_of_ten(&plain) {
+            Some(v) if plain.starts_with("10") && plain.len() > 2 && !plain.contains('.') => v,
+            _ => plain.parse::<f64>().ok()?,
+        },
+    };
+    value.is_finite().then_some(value)
+}
+
+/// `10<exponent>` with the caret already removed (`10-3`).
+fn power_of_ten(text: &str) -> Option<f64> {
+    let exponent: i32 = text.trim().strip_prefix("10")?.parse().ok()?;
+    Some(10f64.powi(exponent))
+}
+
+/// The runtime uncertainty of an estimated quantity: the spread of its approximant
+/// family (zero when every approximant gives the same exact value).
+fn runtime_uncertainty(cx: &PassCx, target: &str) -> Option<f64> {
+    cx.estimates.iter().find(|e| e.name == target).map(|e| {
+        if e.exact.is_some() { 0.0 } else { e.spread.abs() }
+    })
+}
+
+/// Metadata + JSON Schema for each registered pass (exposed via `weyl.passes.list`).
+#[derive(Debug, Clone, Serialize)]
+pub struct PassDescriptor {
+    pub name: &'static str,
+    pub params_schema: serde_json::Value,
+}
+
+/// Built-in sequential deterministic heuristic scheduler.
+#[derive(Debug, Default)]
+pub struct HeuristicScheduler;
+
+impl HeuristicScheduler {
+    pub fn new() -> Self {
+        Self
+    }
+
+    /// List all registered passes with their parameter JSON Schemas.
+    pub fn available_passes(&self) -> Vec<PassDescriptor> {
+        vec![
+            PassDescriptor {
+                name: PcutCoeffsPass::NAME,
+                params_schema: serde_json::to_value(schemars::schema_for!(PcutCoeffsParams))
+                    .unwrap_or_default(),
+            },
+            PassDescriptor {
+                name: ClusterEvalPass::NAME,
+                params_schema: serde_json::to_value(schemars::schema_for!(ClusterEvalParams))
+                    .unwrap_or_default(),
+            },
+            PassDescriptor {
+                name: DlogPadePass::NAME,
+                params_schema: serde_json::to_value(schemars::schema_for!(DlogPadeParams))
+                    .unwrap_or_default(),
+            },
+            PassDescriptor {
+                name: FreeFermionOraclePass::NAME,
+                params_schema: serde_json::to_value(schemars::schema_for!(OracleParams))
+                    .unwrap_or_default(),
+            },
+            PassDescriptor {
+                name: EdOraclePass::NAME,
+                params_schema: serde_json::to_value(schemars::schema_for!(EdOracleParams))
+                    .unwrap_or_default(),
+            },
+            PassDescriptor {
+                name: crate::sw_pass::SwExpandPass::NAME,
+                params_schema: serde_json::to_value(schemars::schema_for!(
+                    crate::sw_pass::SwExpandParams
+                ))
+                .unwrap_or_default(),
+            },
+            PassDescriptor {
+                name: crate::sw_pass::SwSpectrumOraclePass::NAME,
+                params_schema: serde_json::to_value(schemars::schema_for!(
+                    crate::sw_pass::SwOracleParams
+                ))
+                .unwrap_or_default(),
+            },
+            PassDescriptor {
+                name: GATE_UNCERTAINTY,
+                params_schema: serde_json::to_value(schemars::schema_for!(UncertaintyGateParams))
+                    .unwrap_or_default(),
+            },
+            PassDescriptor {
+                name: GATE_FALLBACK,
+                params_schema: serde_json::to_value(schemars::schema_for!(FallbackParams))
+                    .unwrap_or_default(),
+            },
+        ]
+    }
+
+    /// Check one planned step against the registered passes: the pass must exist, every
+    /// parameter must be one its schema declares, and the values must have the schema's
+    /// types. This is the whole parameter space an action can reach.
+    pub fn validate_step(&self, pass: &str, params: &serde_json::Value) -> Result<(), String> {
+        let Some(descriptor) = self.available_passes().into_iter().find(|d| d.name == pass)
+        else {
+            return Err(format!("no pass named `{pass}`"));
+        };
+        let Some(given) = params.as_object() else {
+            return Err(format!("the parameters of `{pass}` must be a JSON object"));
+        };
+        let known = descriptor.params_schema["properties"].as_object();
+        for key in given.keys() {
+            if !known.is_some_and(|k| k.contains_key(key)) {
+                return Err(format!("`{pass}` has no parameter `{key}`"));
+            }
+        }
+        let typed = match pass {
+            PcutCoeffsPass::NAME => {
+                serde_json::from_value::<PcutCoeffsParams>(params.clone()).map(drop)
+            }
+            ClusterEvalPass::NAME => {
+                serde_json::from_value::<ClusterEvalParams>(params.clone()).map(drop)
+            }
+            DlogPadePass::NAME => serde_json::from_value::<DlogPadeParams>(params.clone()).map(drop),
+            FreeFermionOraclePass::NAME => {
+                serde_json::from_value::<OracleParams>(params.clone()).map(drop)
+            }
+            EdOraclePass::NAME => serde_json::from_value::<EdOracleParams>(params.clone()).map(drop),
+            crate::sw_pass::SwExpandPass::NAME => {
+                serde_json::from_value::<crate::sw_pass::SwExpandParams>(params.clone()).map(drop)
+            }
+            crate::sw_pass::SwSpectrumOraclePass::NAME => {
+                serde_json::from_value::<crate::sw_pass::SwOracleParams>(params.clone()).map(drop)
+            }
+            GATE_UNCERTAINTY => {
+                serde_json::from_value::<UncertaintyGateParams>(params.clone()).map(drop)
+            }
+            GATE_FALLBACK => serde_json::from_value::<FallbackParams>(params.clone()).map(drop),
+            _ => Ok(()),
+        };
+        typed.map_err(|e| format!("parameters of `{pass}`: {e}"))
+    }
+
+    /// Run the executor of one node.
+    fn run_node(&self, graph: &mut DeriveGraph, id: weyl_hir::NodeId, cx: &mut PassCx) -> PassOutcome {
+        let node = &mut graph.nodes[id];
+        node.state = NodeState::Running;
+        match node.pass.as_str() {
+            PcutCoeffsPass::NAME => {
+                let params: PcutCoeffsParams =
+                    serde_json::from_value(node.params.clone()).unwrap_or_default();
+                PcutCoeffsPass.run(node, cx, &params)
+            }
+            ClusterEvalPass::NAME => {
+                let params: ClusterEvalParams =
+                    serde_json::from_value(node.params.clone()).unwrap_or_default();
+                ClusterEvalPass.run(node, cx, &params)
+            }
+            DlogPadePass::NAME => {
+                let params: DlogPadeParams =
+                    serde_json::from_value(node.params.clone()).unwrap_or_default();
+                DlogPadePass.run(node, cx, &params)
+            }
+            FreeFermionOraclePass::NAME => {
+                let params: OracleParams =
+                    serde_json::from_value(node.params.clone()).unwrap_or_default();
+                FreeFermionOraclePass.run(node, cx, &params)
+            }
+            EdOraclePass::NAME => {
+                let params: EdOracleParams =
+                    serde_json::from_value(node.params.clone()).unwrap_or_default();
+                EdOraclePass.run(node, cx, &params)
+            }
+            crate::sw_pass::SwExpandPass::NAME => {
+                let params: crate::sw_pass::SwExpandParams =
+                    serde_json::from_value(node.params.clone()).unwrap_or_default();
+                crate::sw_pass::SwExpandPass.run(node, cx, &params)
+            }
+            crate::sw_pass::SwSpectrumOraclePass::NAME => {
+                let params: crate::sw_pass::SwOracleParams =
+                    serde_json::from_value(node.params.clone()).unwrap_or_default();
+                crate::sw_pass::SwSpectrumOraclePass.run(node, cx, &params)
+            }
+            ORACLE_CHECK => {
+                // A comparison against a reference no oracle of this build implements. It
+                // is reported as undecided, never as passed.
+                let reference = node.params["reference"].as_str().unwrap_or("").to_string();
+                let target = node.params["target"].as_str().unwrap_or("").to_string();
+                let reason = format!(
+                    "no oracle for the reference `{reference}`; available: free fermions (exact, at vanishing κ) and exact diagonalization (finite size)"
+                );
+                cx.verdicts.push((
+                    ORACLE_CHECK.to_string(),
+                    Verdict::Inconclusive {
+                        reason: reason.clone(),
+                    },
+                ));
+                node.state = NodeState::Done;
+                let mut rec = TelemetryRecord::done(&cx.run_id, ORACLE_CHECK, &node.out_err, 0);
+                rec.status = "inconclusive".to_string();
+                rec.oracle = Some(OracleTelemetry {
+                    kind: "none".to_string(),
+                    verdict: "inconclusive".to_string(),
+                    observable: target,
+                    residual_slope: None,
+                    expected_slope: None,
+                    first_bad_order: None,
+                    sectors: None,
+                    precision: None,
+                    size_l: None,
+                    comparisons: None,
+                    unreduced_control: None,
+                });
+                rec.hints.push(reason);
+                PassOutcome::Done { telemetry: rec }
+            }
+            other => {
+                // No executor is registered for this pass: never report it as done.
+                let other = other.to_string();
+                node.state = NodeState::Pending;
+                PassOutcome::NeedsMore {
+                    hint: format!(
+                        "no executor for pass `{other}` in this build; node `{}` left pending",
+                        node.label
+                    ),
+                }
+            }
+        }
+    }
+
+    fn settle(
+        &self,
+        graph: &DeriveGraph,
+        id: weyl_hir::NodeId,
+        cx: &mut PassCx,
+        outcome: PassOutcome,
+    ) -> Result<(), Vec<Diagnostic>> {
+        match outcome {
+            PassOutcome::Done { telemetry } => cx.telemetry.push(telemetry),
+            PassOutcome::NeedsMore { hint } => {
+                let node = &graph.nodes[id];
+                let mut rec =
+                    TelemetryRecord::done(&cx.run_id, node.pass.as_str(), &node.out_err, 0);
+                rec.status = "needs_more".to_string();
+                rec.hints.push(hint);
+                cx.telemetry.push(rec);
+            }
+            PassOutcome::Failed(diag) => return Err(vec![diag]),
+        }
+        Ok(())
+    }
+
+    /// Execute all pending nodes in `graph` sequentially in topological order; stop on failure.
+    pub fn run_all(&self, graph: &mut DeriveGraph, cx: &mut PassCx) -> Result<(), Vec<Diagnostic>> {
+        let node_ids: Vec<_> = graph.nodes.iter().map(|(id, _)| id).collect();
+        for &id in &node_ids {
+            if graph.nodes[id].state == NodeState::Done {
+                continue;
+            }
+            match graph.nodes[id].pass.as_str() {
+                GATE_UNCERTAINTY => self.run_uncertainty_gate(graph, id, &node_ids, cx)?,
+                // A fallback runs only from its gate, which also settles its state.
+                GATE_FALLBACK => {}
+                _ => {
+                    let outcome = self.run_node(graph, id, cx);
+                    self.settle(graph, id, cx, outcome)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A runtime threshold gate. When the measured uncertainty violates
+    /// the threshold, the gate is suspended and its `otherwise` fallback runs, after
+    /// which the gate is evaluated again; without a fallback the violation is a hard error.
+    fn run_uncertainty_gate(
+        &self,
+        graph: &mut DeriveGraph,
+        gate: weyl_hir::NodeId,
+        order: &[weyl_hir::NodeId],
+        cx: &mut PassCx,
+    ) -> Result<(), Vec<Diagnostic>> {
+        let t0 = Instant::now();
+        let p: UncertaintyGateParams =
+            serde_json::from_value(graph.nodes[gate].params.clone()).unwrap_or_default();
+        let hard = |message: String| vec![Diagnostic::error(DiagCode::E0331, message)];
+        let Some(threshold) = parse_threshold(&p.threshold) else {
+            graph.nodes[gate].state = NodeState::Failed;
+            return Err(hard(format!(
+                "the threshold `{}` of `require uncertainty of {}` is not a number",
+                p.threshold, p.target
+            )));
+        };
+        let fallback = graph
+            .edges
+            .iter()
+            .find(|(from, _, kind)| *from == gate && *kind == weyl_hir::ValueKind::Fallback)
+            .map(|(_, to, _)| *to);
+        let fp: FallbackParams = fallback
+            .and_then(|f| serde_json::from_value(graph.nodes[f].params.clone()).ok())
+            .unwrap_or_default();
+        let mut rounds = 0u32;
+        let mut history: Vec<f64> = Vec::new();
+        loop {
+            let Some(measured) = runtime_uncertainty(cx, &p.target) else {
+                graph.nodes[gate].state = NodeState::Failed;
+                return Err(hard(format!(
+                    "`require uncertainty of {} < {}`: no estimate of `{}` was produced, so its uncertainty is unknown",
+                    p.target, p.threshold, p.target
+                )));
+            };
+            history.push(measured);
+            if measured < threshold {
+                graph.nodes[gate].state = NodeState::Done;
+                if let Some(obj) = graph.nodes[gate].params.as_object_mut() {
+                    obj.insert("measured".to_string(), serde_json::json!(measured));
+                    obj.insert("fallback_rounds".to_string(), serde_json::json!(rounds));
+                }
+                let mut rec = TelemetryRecord::done(
+                    &cx.run_id,
+                    GATE_UNCERTAINTY,
+                    &graph.nodes[gate].out_err,
+                    t0.elapsed().as_millis() as u64,
+                );
+                rec.status = "pass".to_string();
+                rec.hints.push(format!(
+                    "uncertainty of {} is {measured:.3e} < {threshold:.3e} after {rounds} fallback round(s)",
+                    p.target
+                ));
+                cx.telemetry.push(rec);
+                if let Some(f) = fallback {
+                    graph.nodes[f].state = NodeState::Done;
+                    let mut rec =
+                        TelemetryRecord::done(&cx.run_id, GATE_FALLBACK, &graph.nodes[f].out_err, 0);
+                    rec.status = if rounds == 0 { "not_needed" } else { "done" }.to_string();
+                    cx.telemetry.push(rec);
+                }
+                return Ok(());
+            }
+            let violated = format!(
+                "`require uncertainty of {} < {}` is violated: the measured uncertainty is {measured:.3e}",
+                p.target, p.threshold
+            );
+            let Some(f) = fallback else {
+                graph.nodes[gate].state = NodeState::Failed;
+                return Err(hard(violated));
+            };
+            if rounds >= fp.max_rounds {
+                graph.nodes[gate].state = NodeState::Failed;
+                graph.nodes[f].state = NodeState::Failed;
+                return Err(vec![
+                    Diagnostic::error(DiagCode::E0331, violated).with_note(format!(
+                        "the fallback `{}` ran {rounds} time(s); uncertainties measured: {}",
+                        fp.action,
+                        history
+                            .iter()
+                            .map(|u| format!("{u:.3e}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )),
+                ]);
+            }
+            // Suspend the gate and run the fallback.
+            graph.nodes[gate].state = NodeState::Pending;
+            let mut rec =
+                TelemetryRecord::done(&cx.run_id, GATE_UNCERTAINTY, &graph.nodes[gate].out_err, 0);
+            rec.status = "suspended".to_string();
+            rec.hints.push(violated.clone());
+            cx.telemetry.push(rec);
+            self.run_fallback(graph, gate, f, &fp, order, cx)
+                .map_err(|mut diags| {
+                    if let Some(d) = diags.first_mut() {
+                        *d = d.clone().with_note(violated.clone());
+                    }
+                    diags
+                })?;
+            rounds += 1;
+        }
+    }
+
+    /// One round of a gate's fallback. `expand to higher order` raises the order of every
+    /// expansion by the fallback's step and reruns what was derived from them.
+    fn run_fallback(
+        &self,
+        graph: &mut DeriveGraph,
+        gate: weyl_hir::NodeId,
+        fallback: weyl_hir::NodeId,
+        fp: &FallbackParams,
+        order: &[weyl_hir::NodeId],
+        cx: &mut PassCx,
+    ) -> Result<(), Vec<Diagnostic>> {
+        let action = fp.action.to_lowercase();
+        if !(action.contains("higher order") || action.contains("expand")) {
+            graph.nodes[fallback].state = NodeState::Failed;
+            return Err(vec![Diagnostic::error(
+                DiagCode::E0331,
+                format!(
+                    "the fallback `{}` has no executor in this build (available: `expand to higher order`)",
+                    fp.action
+                ),
+            )]);
+        }
+        graph.nodes[fallback].state = NodeState::Running;
+        let before_gate: Vec<weyl_hir::NodeId> =
+            order.iter().copied().take_while(|id| *id != gate).collect();
+        let mut raised = Vec::new();
+        for &id in &before_gate {
+            let node = &mut graph.nodes[id];
+            if node.pass != ClusterEvalPass::NAME {
+                continue;
+            }
+            let current = node.params["order"]
+                .as_u64()
+                .or_else(|| node.params["requested_order"].as_u64());
+            let Some(current) = current else {
+                continue;
+            };
+            let next = current as u32 + fp.step.max(1);
+            if let Some(obj) = node.params.as_object_mut() {
+                obj.insert("order".to_string(), serde_json::json!(next));
+            }
+            raised.push(next);
+        }
+        if raised.is_empty() {
+            graph.nodes[fallback].state = NodeState::Failed;
+            return Err(vec![Diagnostic::error(
+                DiagCode::E0331,
+                format!("the fallback `{}` found no expansion to extend", fp.action),
+            )]);
+        }
+        // Everything derived so far is rederived from the longer series.
+        cx.series.clear();
+        cx.tir_kernels.clear();
+        cx.estimates.clear();
+        cx.verdicts.clear();
+        for &id in &before_gate {
+            let pass = graph.nodes[id].pass.clone();
+            if matches!(pass.as_str(), GATE_UNCERTAINTY | GATE_FALLBACK | "gate.truncation") {
+                continue;
+            }
+            let outcome = self.run_node(graph, id, cx);
+            self.settle(graph, id, cx, outcome)?;
+        }
+        let mut rec =
+            TelemetryRecord::done(&cx.run_id, GATE_FALLBACK, &graph.nodes[fallback].out_err, 0);
+        rec.status = "ran".to_string();
+        rec.hints
+            .push(format!("`{}`: expansions extended to order {raised:?}", fp.action));
+        cx.telemetry.push(rec);
+        graph.nodes[fallback].state = NodeState::Pending;
+        Ok(())
+    }
+}
