@@ -14,6 +14,8 @@ define J(k) ≔ 2 t_J (cos(k_x a) − cos(k_y a))
 define Δ(k) ≔ 2 J(k)
 
 claim  Δ : B₁g of 4/mmm
+claim  Δ : B₁g at M of 4/mmm
+claim  Δ : Ag at X of 4/mmm
 claim  Δ(k) = 0  on  k_x = ± k_y
 claim  M_z = 0
 claim  σ_[xy] = 0

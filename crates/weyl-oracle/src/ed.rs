@@ -411,12 +411,14 @@ impl Sector {
             (self.expand(g) == b).then_some(g)
         };
         let constant = image(0)?;
-        let columns: Option<Vec<u64>> = (0..self.nf).map(|i| image(1 << i).map(|g| g ^ constant)).collect();
+        let columns: Option<Vec<u64>> = (0..self.nf)
+            .map(|i| image(1 << i).map(|g| g ^ constant))
+            .collect();
         let columns = columns?;
         let affine = Affine { columns, constant };
-        Some(
-            par_fill(self.dim(), 0u32, |f| affine.apply(f as u64) as u32),
-        )
+        Some(par_fill(self.dim(), 0u32, |f| {
+            affine.apply(f as u64) as u32
+        }))
     }
 
     /// The unperturbed eigenstate of this sector's reference: the basis state satisfying
@@ -431,8 +433,9 @@ impl Sector {
                 (form, constant ^ (e < 0))
             })
             .collect();
-        let f0 = solve_f2(&conditions)
-            .ok_or_else(|| "the unperturbed Z-type terms cannot all be satisfied in this sector".to_string())?;
+        let f0 = solve_f2(&conditions).ok_or_else(|| {
+            "the unperturbed Z-type terms cannot all be satisfied in this sector".to_string()
+        })?;
         let mut v = vec![R::ZERO; self.dim()];
         v[f0 as usize] = R::ONE;
         for &(_, i, e) in self.reference.iter().filter(|(is_x, _, _)| *is_x) {
@@ -627,7 +630,9 @@ impl MomentumProjector {
     /// `perm` is translation by one cell and `period` the number of cells.
     pub fn new(perm: Vec<u32>, period: usize, momentum: Momentum) -> Result<Self, String> {
         if momentum == Momentum::Pi && period % 2 == 1 {
-            return Err(format!("momentum π does not exist on a ring of {period} cells"));
+            return Err(format!(
+                "momentum π does not exist on a ring of {period} cells"
+            ));
         }
         // T^period must be the identity.
         let ok = par_map(perm.len().div_ceil(CHUNK), perm.len(), |c| {
@@ -665,7 +670,10 @@ impl MomentumProjector {
             let prev = cur;
             cur = par_fill(prev.len(), R::ZERO, |g| prev[inverse[g] as usize]);
             let minus = self.momentum == Momentum::Pi && j % 2 == 1;
-            par_update(&mut acc, |i, a| if minus { *a - cur[i] } else { *a + cur[i] });
+            par_update(
+                &mut acc,
+                |i, a| if minus { *a - cur[i] } else { *a + cur[i] },
+            );
         }
         let inv = R::ONE / R::from_f64(self.period as f64);
         scale(&mut acc, inv);
@@ -699,10 +707,14 @@ impl MomentumBasis {
     /// `perm` is translation by one cell and `period` the number of cells.
     pub fn new(perm: &[u32], period: usize, momentum: Momentum) -> Result<Self, String> {
         if momentum == Momentum::Pi && period % 2 == 1 {
-            return Err(format!("momentum π does not exist on a ring of {period} cells"));
+            return Err(format!(
+                "momentum π does not exist on a ring of {period} cells"
+            ));
         }
         if period > 255 {
-            return Err(format!("a ring of {period} cells exceeds the 255 the orbit table holds"));
+            return Err(format!(
+                "a ring of {period} cells exceeds the 255 the orbit table holds"
+            ));
         }
         let dim = perm.len();
         let mut index = vec![NONE; dim];
@@ -724,7 +736,9 @@ impl MomentumBasis {
                     break;
                 }
                 if seen[g] || length > period {
-                    return Err("translation of the sector is not a permutation of period L".to_string());
+                    return Err(
+                        "translation of the sector is not a permutation of period L".to_string()
+                    );
                 }
             }
             if !period.is_multiple_of(length) {
@@ -847,7 +861,11 @@ impl<R: Real> LinOp<R> for BlockHamiltonian<'_, R> {
 fn jacobi<R: Real>(mut a: Vec<Vec<R>>) -> (Vec<R>, Vec<Vec<R>>) {
     let n = a.len();
     let mut v: Vec<Vec<R>> = (0..n)
-        .map(|i| (0..n).map(|j| if i == j { R::ONE } else { R::ZERO }).collect())
+        .map(|i| {
+            (0..n)
+                .map(|j| if i == j { R::ONE } else { R::ZERO })
+                .collect()
+        })
         .collect();
     let scale: f64 = a
         .iter()
@@ -896,7 +914,11 @@ fn jacobi<R: Real>(mut a: Vec<Vec<R>>) -> (Vec<R>, Vec<Vec<R>>) {
         }
     }
     let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&i, &j| a[i][i].partial_cmp(&a[j][j]).unwrap_or(std::cmp::Ordering::Equal));
+    order.sort_by(|&i, &j| {
+        a[i][i]
+            .partial_cmp(&a[j][j])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     let values = order.iter().map(|&i| a[i][i]).collect();
     let vectors = (0..n)
         .map(|r| order.iter().map(|&i| v[r][i]).collect())

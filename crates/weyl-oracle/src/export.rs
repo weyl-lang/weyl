@@ -11,8 +11,8 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 use smol_str::SmolStr;
-use weyl_hir::lattice::{Extent, Lattice};
 use weyl_hir::SirModel;
+use weyl_hir::lattice::{Extent, Lattice};
 use weyl_num::Rational;
 
 use crate::ed::{
@@ -21,7 +21,7 @@ use crate::ed::{
 use crate::micro::{MicroModel, Reduced, eval_poly};
 use crate::protocol::isolated_particle;
 
-pub const MODEL_SCHEMA: &str = "weyl.ed-model/v1";
+pub const MODEL_SCHEMA: &str = "weyl.ed-model";
 
 /// A solver for exported models that uses numpy and scipy only.
 pub const SOLVER_SCRIPT: &str = include_str!("solve_ed.py");
@@ -117,7 +117,9 @@ pub fn export_model(
             let start = basis.project(&sector.reference_state::<f64>(&red)?);
             let e = lowest_eigenvalue(&h, start, None, &LanczosOpts::default())?;
             if !e.converged {
-                return Err(format!("the oracle's solver did not converge in the {name} sector"));
+                return Err(format!(
+                    "the oracle's solver did not converge in the {name} sector"
+                ));
             }
             let key = match momentum {
                 Momentum::Zero => "0",

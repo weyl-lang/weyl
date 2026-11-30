@@ -25,7 +25,10 @@ fn toric() -> (weyl_hir::SirModel, weyl_hir::Lattice) {
     let parsed = weyl_syntax::parse(TORIC, file);
     let elab = weyl_hir::elaborate(&parsed.syntax(), file);
     assert!(
-        !elab.diagnostics.iter().any(weyl_syntax::Diagnostic::is_error),
+        !elab
+            .diagnostics
+            .iter()
+            .any(weyl_syntax::Diagnostic::is_error),
         "{:?}",
         elab.diagnostics
     );
@@ -61,7 +64,11 @@ impl Full {
         let mut out = vec![0.0; v.len()];
         for &(c, flip, sign) in &self.terms {
             for (b, &amp) in v.iter().enumerate() {
-                let s = if (b & sign).count_ones() % 2 == 1 { -c } else { c };
+                let s = if (b & sign).count_ones() % 2 == 1 {
+                    -c
+                } else {
+                    c
+                };
                 out[b ^ flip] += s * amp;
             }
         }
@@ -112,7 +119,11 @@ fn reference_lowest(h: &Full, project: &dyn Fn(&[f64]) -> Vec<f64>) -> f64 {
             let mut count = 0;
             let mut d = 1.0f64;
             for i in 0..m {
-                let off = if i == 0 { 0.0 } else { beta[i - 1] * beta[i - 1] };
+                let off = if i == 0 {
+                    0.0
+                } else {
+                    beta[i - 1] * beta[i - 1]
+                };
                 d = alpha[i] - mid - off / if d == 0.0 { 1e-300 } else { d };
                 if d < 0.0 {
                     count += 1;
@@ -162,7 +173,11 @@ fn setup(l: i32, w: i32, at: &BTreeMap<SmolStr, Rational>) -> Setup {
         .filter(|(t, _)| active.iter().all(|(u, _)| !anti(t, u)))
         .map(|(t, c)| {
             let is_x = t.css_type() == Some(CssType::X);
-            (is_x, (t.x | t.z) as usize, if *c < 0.0 { 1.0 } else { -1.0 })
+            (
+                is_x,
+                (t.x | t.z) as usize,
+                if *c < 0.0 { 1.0 } else { -1.0 },
+            )
         })
         .collect();
     let wilson_top = (0..l).fold(0usize, |acc, x| {
@@ -187,11 +202,7 @@ impl Setup {
         let l = self.model.l as usize;
         // Translation as a permutation of basis states.
         let perm: Vec<usize> = (0..1usize << n)
-            .map(|b| {
-                (0..n).fold(0usize, |acc, q| {
-                    acc | (b >> q & 1) << self.model.shift[q]
-                })
-            })
+            .map(|b| (0..n).fold(0usize, |acc, q| acc | (b >> q & 1) << self.model.shift[q]))
             .collect();
         move |v: &[f64]| {
             let mut out = v.to_vec();
@@ -202,7 +213,11 @@ impl Setup {
                         .collect();
                 } else {
                     for (b, x) in out.iter_mut().enumerate() {
-                        let value = if (b & mask).count_ones() % 2 == 1 { -1.0 } else { 1.0 };
+                        let value = if (b & mask).count_ones() % 2 == 1 {
+                            -1.0
+                        } else {
+                            1.0
+                        };
                         if value != e {
                             *x = 0.0;
                         }
@@ -210,7 +225,11 @@ impl Setup {
                 }
             }
             for (b, x) in out.iter_mut().enumerate() {
-                let value = if (b & self.wilson_top).count_ones() % 2 == 1 { -1.0 } else { 1.0 };
+                let value = if (b & self.wilson_top).count_ones() % 2 == 1 {
+                    -1.0
+                } else {
+                    1.0
+                };
                 if value != wilson {
                     *x = 0.0;
                 }
@@ -270,7 +289,10 @@ fn check(l: i32, w: i32, at: &BTreeMap<SmolStr, Rational>) {
     let s = setup(l, w, at);
     let red = Reduced::new(&s.model, at).unwrap();
     // Deep stars and all plaquettes are conserved: W·L of each; two qubits per cell remain.
-    assert_eq!((red.rank_x, red.rank_z), ((w * l) as usize, (w * l) as usize));
+    assert_eq!(
+        (red.rank_x, red.rank_z),
+        ((w * l) as usize, (w * l) as usize)
+    );
     assert_eq!(red.n_eff, 2 * l as usize);
 
     let particle = Reference::Particle {
@@ -285,7 +307,11 @@ fn check(l: i32, w: i32, at: &BTreeMap<SmolStr, Rational>) {
     }
     for (reference, momentum, wilson, pi) in cases {
         let (reduced, symmetry, err) = reduced_energy(&s, at, &reference, momentum);
-        assert_eq!(f64::from(symmetry), wilson, "{reference:?} sits at W_top = {wilson}");
+        assert_eq!(
+            f64::from(symmetry),
+            wilson,
+            "{reference:?} sits at W_top = {wilson}"
+        );
         let exact = reference_lowest(&s.full, &s.projector(wilson, pi));
         assert!(
             (reduced - exact).abs() < 1e-9,
@@ -315,7 +341,10 @@ fn reduction_is_independent_of_the_height() {
     let bulk = |l: i64, w: i64| -(2.0 * (2 * w + 1) as f64 * l as f64);
     let e1 = reduced_energy(&setup(3, 1, &at), &at, &Reference::Vacuum, Momentum::Zero).0;
     let e2 = reduced_energy(&setup(3, 2, &at), &at, &Reference::Vacuum, Momentum::Zero).0;
-    assert!(((e1 - bulk(3, 1)) - (e2 - bulk(3, 2))).abs() < 1e-12, "{e1} {e2}");
+    assert!(
+        ((e1 - bulk(3, 1)) - (e2 - bulk(3, 2))).abs() < 1e-12,
+        "{e1} {e2}"
+    );
 }
 
 #[test]

@@ -18,10 +18,23 @@
 //!    dividing each component by its `m`, and the block-diagonal part is the `m = 0`
 //!    component.
 //!
+//! With a symmetry group (an [`OrbitFrame`]), `H₀` is invariant and each `V_j` transforms
+//! by a one-dimensional representation `χ_j` (`g·V_j = χ_j(g) V_j`). Every operator of the
+//! recursion at order `x^e` then transforms by `χ^e = Π_j χ_j^{e_j}`: that is the selection
+//! rule, and the recursion is written in it. Such an operator is kept only by its
+//! coefficients on one representative per orbit of monomials: a *seed* `a` stands for
+//! `R_χ(a) = |G|⁻¹ Σ_g χ(g)* g·a`. Since `[A, R_ψ(b)] = R_{χψ}([A, b])` when `A` transforms
+//! by `χ`, a commutator multiplies the full generator by a seed and folds the product back
+//! onto representatives, about `|G|` times fewer products than on full operators; every
+//! monomial whose orbit cannot carry `χ^e` (its stabilizer acts on it by another phase)
+//! is dropped as soon as it is produced. The coefficients of `H_eff` on representatives
+//! come out directly.
+//!
 //! All arithmetic is exact in `ℚ(i)`. The result is checked inside the routine
 //! (components reassemble `V`, `S` is anti-Hermitian, `H_eff` is Hermitian and commutes
 //! with `H₀`); the tests add an independent isospectrality check against dense matrices.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -32,6 +45,26 @@ use weyl_types::Trunc;
 
 /// Exponent vector of a monomial in the perturbation parameters.
 pub type Exponent = Vec<u8>;
+
+/// A one-dimensional representation of the group of a frame, `g ↦ χ(g)`, by element
+/// index; empty for [`FullFrame`].
+pub type Character = Vec<CRational>;
+
+/// `χ ψ`, pointwise.
+pub fn character_product(a: &Character, b: &Character) -> Character {
+    a.iter().zip(b).map(|(x, y)| x * y).collect()
+}
+
+/// `Π_j χ_j^{e_j}`: how an operator at order `x^e` transforms.
+pub fn character_at(trivial: &Character, characters: &[Character], e: &[u8]) -> Character {
+    let mut out = trivial.clone();
+    for (chi, k) in characters.iter().zip(e) {
+        for _ in 0..*k {
+            out = character_product(&out, chi);
+        }
+    }
+    out
+}
 
 /// An operator resolved by energy transfer: `m ↦ X_m` with `[H₀, X_m] = m X_m`.
 pub type Spectral<W> = BTreeMap<Rational, Poly<W>>;
@@ -74,11 +107,20 @@ pub enum SwError {
     NoPerturbation,
     /// The energy transfers of a perturbation are not all rational, so the energy
     /// denominators leave `ℚ`.
-    IrrationalSpectrum { parameter: SmolStr, degree: usize, rational_roots: usize },
+    IrrationalSpectrum {
+        parameter: SmolStr,
+        degree: usize,
+        rational_roots: usize,
+    },
     /// The Krylov space of a perturbation under `ad_{H₀}` did not close.
     TooManyTransfers { parameter: SmolStr, limit: usize },
     /// An intermediate operator outgrew [`SwOptions::max_terms`].
     Budget { order: u32, terms: usize },
+    /// `H₀` is not invariant under the group of the frame.
+    NotInvariant { what: String },
+    /// A perturbation does not transform by a one-dimensional representation of the group
+    /// of the frame.
+    NotCovariant { what: String },
     /// A built-in consistency check failed; the result must not be used.
     Internal(String),
 }
@@ -88,7 +130,11 @@ impl fmt::Display for SwError {
         match self {
             Self::NotHermitian { what } => write!(f, "{what} is not Hermitian"),
             Self::NoPerturbation => write!(f, "no perturbation was given"),
-            Self::IrrationalSpectrum { parameter, degree, rational_roots } => write!(
+            Self::IrrationalSpectrum {
+                parameter,
+                degree,
+                rational_roots,
+            } => write!(
                 f,
                 "the perturbation in `{parameter}` connects {degree} energy levels of H₀ but only {rational_roots} of the energy differences are rational; the Schrieffer–Wolff denominators would not be rational numbers"
             ),
@@ -99,6 +145,13 @@ impl fmt::Display for SwError {
             Self::Budget { order, terms } => write!(
                 f,
                 "an operator at order {order} has {terms} terms, above the configured limit"
+            ),
+            Self::NotInvariant { what } => {
+                write!(f, "{what} is not invariant under the symmetry group")
+            }
+            Self::NotCovariant { what } => write!(
+                f,
+                "{what} does not transform by a one-dimensional representation of the symmetry group"
             ),
             Self::Internal(msg) => write!(f, "internal consistency check failed: {msg}"),
         }
@@ -118,6 +171,15 @@ pub struct SwResult<W: Monomial> {
     pub generator: BTreeMap<Exponent, Poly<W>>,
     /// The energy transfers of each perturbation, ascending.
     pub transfers: Vec<Vec<Rational>>,
+    /// `H_eff` order by order on orbit representatives (`h_eff[e] = R_{χ^e}(seeds[e])`);
+    /// without a group, the same as `h_eff`.
+    pub seeds: BTreeMap<Exponent, Poly<W>>,
+    /// `χ_j` of each perturbation, `g·V_j = χ_j(g) V_j` (empty entries without a group).
+    pub characters: Vec<Character>,
+    /// Order of the group the recursion ran in (1 without one).
+    pub frame_order: usize,
+    /// Largest number of terms of any operator the recursion stored.
+    pub peak_terms: usize,
 }
 
 impl<W: Monomial> SwResult<W> {
@@ -149,7 +211,176 @@ impl<W: Monomial> SwResult<W> {
 
     /// `H_eff − H₀` with the parameters set to `values`, through the kept order.
     pub fn h_eff_correction(&self, values: &[Rational]) -> Poly<W> {
-        (1..=self.order).fold(Poly::zero(), |acc, d| acc.add(&self.h_eff_at_degree(d, values)))
+        (1..=self.order).fold(Poly::zero(), |acc, d| {
+            acc.add(&self.h_eff_at_degree(d, values))
+        })
+    }
+}
+
+/// The coordinates the recursion works in.
+pub trait Frame<W: Monomial> {
+    /// The order of the group (1 for full operators).
+    fn order(&self) -> usize;
+    /// The trivial character.
+    fn trivial(&self) -> Character;
+    /// `χ` with `g·op = χ(g) op` for every element, or `None` when `op` is not of that form.
+    fn character_of(&self, op: &Poly<W>) -> Option<Character>;
+    /// The seed of `op`, which need not transform by `chi`: the seed of `R_χ(op)`.
+    fn reduce(&self, op: Poly<W>, chi: &Character) -> Result<Poly<W>, SwError>;
+    /// The operator `R_χ(seed)` a seed stands for.
+    fn expand(&self, seed: &Poly<W>, chi: &Character) -> Poly<W>;
+}
+
+/// Full operators, no group.
+pub struct FullFrame;
+
+impl<W: Monomial> Frame<W> for FullFrame {
+    fn order(&self) -> usize {
+        1
+    }
+    fn trivial(&self) -> Character {
+        Vec::new()
+    }
+    fn character_of(&self, _: &Poly<W>) -> Option<Character> {
+        Some(Vec::new())
+    }
+    fn reduce(&self, op: Poly<W>, _: &Character) -> Result<Poly<W>, SwError> {
+        Ok(op)
+    }
+    fn expand(&self, seed: &Poly<W>, _: &Character) -> Poly<W> {
+        seed.clone()
+    }
+}
+
+/// `(character index, monomial) ↦ (representative, phase)`, or `None` when it projects to 0.
+type CanonicalCache<W> = BTreeMap<(usize, W), Option<(W, CRational)>>;
+
+/// A finite group of linear automorphisms that map every monomial to a multiple of a
+/// monomial (signed permutations of modes, phases), given by `act(g, w) = g·w`.
+///
+/// Each orbit of monomials is represented by its least element `r`. A monomial `w` with
+/// `h·w = μ r` satisfies `R_χ(w) = χ(h)* μ R_χ(r)`; when the stabilizer of `r` acts on it
+/// by a phase other than `χ`, `R_χ(r) = 0` and the orbit carries nothing that transforms
+/// by `χ`.
+pub struct OrbitFrame<W: Monomial, F: Fn(usize, &W) -> Poly<W>> {
+    order: usize,
+    act: F,
+    /// The characters met so far; the cache is keyed by their index.
+    characters: RefCell<Vec<Character>>,
+    canonical: RefCell<CanonicalCache<W>>,
+}
+
+impl<W: Monomial, F: Fn(usize, &W) -> Poly<W>> OrbitFrame<W, F> {
+    /// `act(g, ·)` for `g < order` must be the elements of a group, `act(0, ·)` included.
+    pub fn new(order: usize, act: F) -> Self {
+        assert!(order >= 1, "a group has at least one element");
+        Self {
+            order,
+            act,
+            characters: RefCell::new(Vec::new()),
+            canonical: RefCell::new(BTreeMap::new()),
+        }
+    }
+
+    fn character_index(&self, chi: &Character) -> usize {
+        let mut known = self.characters.borrow_mut();
+        if let Some(i) = known.iter().position(|c| c == chi) {
+            return i;
+        }
+        known.push(chi.clone());
+        known.len() - 1
+    }
+
+    fn act_on(&self, g: usize, op: &Poly<W>) -> Poly<W> {
+        let mut terms = Vec::with_capacity(op.n_terms());
+        for (w, c) in op.terms() {
+            for (image, d) in (self.act)(g, w).terms() {
+                terms.push((image.clone(), c * d));
+            }
+        }
+        Poly::from_terms(terms)
+    }
+
+    /// `(r, μ)` with `R_χ(w) = μ R_χ(r)`, or `None` when `R_χ(w) = 0`.
+    fn canonical(&self, w: &W, chi: &Character) -> Result<Option<(W, CRational)>, SwError> {
+        let key = (self.character_index(chi), w.clone());
+        if let Some(hit) = self.canonical.borrow().get(&key) {
+            return Ok(hit.clone());
+        }
+        let mut images = Vec::with_capacity(self.order);
+        for (g, chi_g) in chi.iter().enumerate().take(self.order) {
+            let image = (self.act)(g, w);
+            let mut terms = image.terms();
+            let (Some((word, c)), None) = (terms.next(), terms.next()) else {
+                return Err(SwError::Internal(
+                    "a group element does not map a monomial to a monomial".into(),
+                ));
+            };
+            images.push((word.clone(), &chi_g.conj() * c));
+        }
+        let rep = images
+            .iter()
+            .map(|(word, _)| word)
+            .min()
+            .expect("order ≥ 1")
+            .clone();
+        let mut phases = images
+            .iter()
+            .filter(|(word, _)| *word == rep)
+            .map(|(_, c)| c);
+        let first = phases.next().expect("the least image occurs").clone();
+        let out = phases.all(|c| *c == first).then_some((rep, first));
+        self.canonical.borrow_mut().insert(key, out.clone());
+        Ok(out)
+    }
+}
+
+impl<W: Monomial, F: Fn(usize, &W) -> Poly<W>> Frame<W> for OrbitFrame<W, F> {
+    fn order(&self) -> usize {
+        self.order
+    }
+
+    fn trivial(&self) -> Character {
+        vec![CRational::one(); self.order]
+    }
+
+    fn character_of(&self, op: &Poly<W>) -> Option<Character> {
+        let Some((w0, c0)) = op.terms().next() else {
+            return Some(self.trivial());
+        };
+        let inv = c0.inv()?;
+        (0..self.order)
+            .map(|g| {
+                let image = self.act_on(g, op);
+                let chi = &image.coeff(w0) * &inv;
+                (image == op.scale(&chi)).then_some(chi)
+            })
+            .collect()
+    }
+
+    fn reduce(&self, op: Poly<W>, chi: &Character) -> Result<Poly<W>, SwError> {
+        let mut terms = Vec::with_capacity(op.n_terms());
+        for (w, c) in op.terms() {
+            if let Some((rep, mu)) = self.canonical(w, chi)? {
+                terms.push((rep, c * &mu));
+            }
+        }
+        Ok(Poly::from_terms(terms))
+    }
+
+    fn expand(&self, seed: &Poly<W>, chi: &Character) -> Poly<W> {
+        let weight = CRational::real(Rational::new_i64(1, self.order as i64).expect("order ≥ 1"));
+        let mut terms = Vec::with_capacity(seed.n_terms() * self.order);
+        for (w, c) in seed.terms() {
+            let c = c * &weight;
+            for (g, chi_g) in chi.iter().enumerate().take(self.order) {
+                let c = &c * &chi_g.conj();
+                for (image, d) in (self.act)(g, w).terms() {
+                    terms.push((image.clone(), &c * d));
+                }
+            }
+        }
+        Poly::from_terms(terms)
     }
 }
 
@@ -164,6 +395,20 @@ pub fn spectral_decompose<W: Monomial>(
     parameter: &SmolStr,
     max_transfers: usize,
 ) -> Result<Spectral<W>, SwError> {
+    decompose_in(&FullFrame, &Vec::new(), h0, v, parameter, max_transfers)
+}
+
+/// [`spectral_decompose`] of a seed transforming by `chi`: `ad_{H₀}` acts on seeds since
+/// `H₀` is invariant.
+fn decompose_in<W: Monomial, Fr: Frame<W>>(
+    frame: &Fr,
+    chi: &Character,
+    h0: &Poly<W>,
+    v: &Poly<W>,
+    parameter: &SmolStr,
+    max_transfers: usize,
+) -> Result<Spectral<W>, SwError> {
+    let ad = |x: &Poly<W>| frame.reduce(h0.commutator(x), chi);
     if v.is_zero() {
         return Ok(Spectral::new());
     }
@@ -199,7 +444,7 @@ pub fn spectral_decompose<W: Monomial>(
         let inv = lead.inv().expect("a stored coefficient is nonzero");
         let expansion = combo.iter().map(|c| c * &inv).collect();
         echelon.push((pivot, rest.scale(&inv), expansion));
-        krylov.push(h0.commutator(&krylov[k]));
+        krylov.push(ad(&krylov[k])?);
     };
 
     let degree = minimal.len() - 1;
@@ -242,7 +487,7 @@ pub fn spectral_decompose<W: Monomial>(
         for (c, vk) in numer.iter().zip(&krylov) {
             component = component.add(&vk.scale(&CRational::real(c / &denom)));
         }
-        if h0.commutator(&component) != component.scale(&CRational::real(m.clone())) {
+        if ad(&component)? != component.scale(&CRational::real(m.clone())) {
             return Err(SwError::Internal(format!(
                 "the component of `{parameter}` at energy transfer {m} is not an eigen-operator"
             )));
@@ -352,37 +597,72 @@ pub fn schrieffer_wolff<W: Monomial>(
     problem: &SwProblem<W>,
     opts: &SwOptions,
 ) -> Result<SwResult<W>, SwError> {
+    schrieffer_wolff_in(&FullFrame, problem, opts)
+}
+
+/// The expansion with every operator kept as a seed in `frame`. `H₀` must be invariant
+/// under its group ([`SwError::NotInvariant`] otherwise) and every perturbation must
+/// transform by a one-dimensional representation ([`SwError::NotCovariant`]). The returned
+/// `h_eff` and `generator` are full operators.
+pub fn schrieffer_wolff_in<W: Monomial, Fr: Frame<W>>(
+    frame: &Fr,
+    problem: &SwProblem<W>,
+    opts: &SwOptions,
+) -> Result<SwResult<W>, SwError> {
     assert!(opts.order <= 200, "exponents are stored in a byte");
     if !problem.h0.is_hermitian() {
-        return Err(SwError::NotHermitian { what: "H₀".into() });
+        return Err(SwError::NotHermitian {
+            what: "H₀".into()
+        });
     }
     if problem.perturbations.is_empty() {
         return Err(SwError::NoPerturbation);
     }
+    let trivial = frame.trivial();
+    if frame.character_of(&problem.h0).as_ref() != Some(&trivial) {
+        return Err(SwError::NotInvariant {
+            what: "H₀".into()
+        });
+    }
     let n_vars = problem.perturbations.len();
     let mut v: BTreeMap<Exponent, Poly<W>> = BTreeMap::new();
     let mut names: BTreeMap<Exponent, SmolStr> = BTreeMap::new();
+    let mut characters = Vec::with_capacity(n_vars);
     for (j, (name, op)) in problem.perturbations.iter().enumerate() {
+        let what = format!("the perturbation in `{name}`");
         if !op.is_hermitian() {
-            return Err(SwError::NotHermitian {
-                what: format!("the perturbation in `{name}`"),
-            });
+            return Err(SwError::NotHermitian { what });
         }
+        let Some(chi) = frame.character_of(op) else {
+            return Err(SwError::NotCovariant { what });
+        };
+        let seed = frame.reduce(op.clone(), &chi)?;
+        if frame.expand(&seed, &chi) != *op {
+            return Err(SwError::Internal(format!(
+                "the seed of {what} does not reassemble it"
+            )));
+        }
+        characters.push(chi);
         let mut e = vec![0u8; n_vars];
         e[j] = 1;
         names.insert(e.clone(), name.clone());
-        v.insert(e, op.clone());
+        v.insert(e, seed);
     }
+    let grade = |e: &[u8]| character_at(&trivial, &characters, e);
 
     let zero = Rational::zero();
-    // s[e]: generator; c[k][e]: the order-e part of ad_S^k (H₀ + V), k ≥ 1. Products are
-    // taken on whole operators; only W_e is resolved by energy transfer, which is all
-    // the homological equation needs.
+    // Seeds throughout: s[e] the generator, c[k][e] the order-e part of ad_S^k (H₀ + V),
+    // k ≥ 1, w the right-hand side. `s_full` holds R(s[e]), the left factor of every
+    // commutator. Only W_e is resolved by energy transfer, which is all the homological
+    // equation needs.
     let mut s: BTreeMap<Exponent, Poly<W>> = BTreeMap::new();
+    let mut s_full: BTreeMap<Exponent, Poly<W>> = BTreeMap::new();
     let mut c: Vec<BTreeMap<Exponent, Poly<W>>> = vec![BTreeMap::new(); opts.order as usize + 1];
     let mut h_eff: BTreeMap<Exponent, Poly<W>> = BTreeMap::new();
     let mut transfers = vec![Vec::new(); n_vars];
-    let over_budget = |order: u32, op: &Poly<W>| {
+    let mut peak = 0usize;
+    let mut track = |order: u32, op: &Poly<W>| {
+        peak = peak.max(op.n_terms());
         (op.n_terms() > opts.max_terms).then(|| SwError::Budget {
             order,
             terms: op.n_terms(),
@@ -390,18 +670,21 @@ pub fn schrieffer_wolff<W: Monomial>(
     };
 
     for n in 1..=opts.order {
-        let mut solved: Vec<(Exponent, Poly<W>, Poly<W>)> = Vec::new();
+        let mut solved: Vec<(Exponent, Poly<W>, Poly<W>, Character)> = Vec::new();
         let mut nested: Vec<(usize, Exponent, Poly<W>)> = Vec::new();
         for e in exponents(n_vars, n) {
+            // Everything at order x^e transforms by χ^e.
+            let chi = grade(&e);
             // ad_S (V) without the unknown S_e, which only enters through [S_e, H₀].
             let mut c1 = Poly::zero();
-            for (a, s_a) in &s {
+            for (a, s_a) in &s_full {
                 if let Some(b) = exponent_sub(&e, a)
                     && let Some(v_b) = v.get(&b)
                 {
                     c1 = c1.add(&s_a.commutator(v_b));
                 }
             }
+            let c1 = frame.reduce(c1, &chi)?;
             let mut w = c1.clone();
             if let Some(v_e) = v.get(&e) {
                 w = w.add(v_e);
@@ -410,24 +693,25 @@ pub fn schrieffer_wolff<W: Monomial>(
             for k in 2..=n as usize {
                 factorial = &factorial * &Rational::from_i64(k as i64);
                 let mut ck = Poly::zero();
-                for (a, s_a) in &s {
+                for (a, s_a) in &s_full {
                     if let Some(b) = exponent_sub(&e, a)
                         && let Some(prev) = c[k - 1].get(&b)
                     {
                         ck = ck.add(&s_a.commutator(prev));
                     }
                 }
+                let ck = frame.reduce(ck, &chi)?;
                 let weight = CRational::real(factorial.inv().expect("k! is nonzero"));
                 w = w.add(&ck.scale(&weight));
-                if let Some(err) = over_budget(n, &ck) {
+                if let Some(err) = track(n, &ck) {
                     return Err(err);
                 }
                 nested.push((k, e.clone(), ck));
             }
-            if let Some(err) = over_budget(n, &w) {
+            if let Some(err) = track(n, &w) {
                 return Err(err);
             }
-            solved.push((e, w, c1));
+            solved.push((e, w, c1, chi));
         }
         for (k, e, ck) in nested {
             if !ck.is_zero() {
@@ -435,7 +719,7 @@ pub fn schrieffer_wolff<W: Monomial>(
             }
         }
         // Solve [H₀, S_e] = od(W_e) for every exponent of this degree, then publish.
-        for (e, w, c1) in solved {
+        for (e, w, c1, chi) in solved {
             let label = names.get(&e).cloned().unwrap_or_else(|| {
                 let parts: Vec<String> = problem
                     .perturbations
@@ -446,7 +730,7 @@ pub fn schrieffer_wolff<W: Monomial>(
                     .collect();
                 SmolStr::new(parts.join("·"))
             });
-            let parts = spectral_decompose(&problem.h0, &w, &label, opts.max_transfers)?;
+            let parts = decompose_in(frame, &chi, &problem.h0, &w, &label, opts.max_transfers)?;
             if n == 1
                 && let Some(j) = e.iter().position(|k| *k == 1)
             {
@@ -469,12 +753,17 @@ pub fn schrieffer_wolff<W: Monomial>(
                 c[1].insert(e.clone(), c1);
             }
             if !s_e.is_zero() {
+                let full = frame.expand(&s_e, &chi);
+                if let Some(err) = track(n, &full) {
+                    return Err(err);
+                }
+                s_full.insert(e.clone(), full);
                 s.insert(e, s_e);
             }
         }
     }
 
-    let generator = s;
+    let generator = s_full;
     for (e, op) in &generator {
         if !op.is_anti_hermitian() {
             return Err(SwError::Internal(format!(
@@ -483,6 +772,11 @@ pub fn schrieffer_wolff<W: Monomial>(
             )));
         }
     }
+    let seeds = h_eff;
+    let h_eff: BTreeMap<Exponent, Poly<W>> = seeds
+        .iter()
+        .map(|(e, seed)| (e.clone(), frame.expand(seed, &grade(e))))
+        .collect();
     for (e, op) in &h_eff {
         if !op.is_hermitian() || !op.commutes_with(&problem.h0) {
             return Err(SwError::Internal(format!(
@@ -492,11 +786,19 @@ pub fn schrieffer_wolff<W: Monomial>(
         }
     }
     Ok(SwResult {
-        vars: problem.perturbations.iter().map(|(n, _)| n.clone()).collect(),
+        vars: problem
+            .perturbations
+            .iter()
+            .map(|(n, _)| n.clone())
+            .collect(),
         order: opts.order,
         h_eff,
         generator,
         transfers,
+        seeds,
+        characters,
+        frame_order: frame.order(),
+        peak_terms: peak,
     })
 }
 
@@ -645,7 +947,11 @@ mod tests {
         for (d, want) in (1..=6).zip(expected) {
             let m = sector_matrix(&result.h_eff_at_degree(d, &[q(1, 1)]), &[ud, du]);
             assert_eq!(m[0][0], m[1][1]);
-            assert_eq!(&m[0][0] + &m[0][0], real(want, 1), "singlet energy at order {d}");
+            assert_eq!(
+                &m[0][0] + &m[0][0],
+                real(want, 1),
+                "singlet energy at order {d}"
+            );
             // The triplet combination has energy zero: a + b = 0 or a − b = 0.
             assert!(
                 (&m[0][0] + &m[0][1]).is_zero() || (&m[0][0] - &m[0][1]).is_zero(),
@@ -669,7 +975,9 @@ mod tests {
             .add(&sz(0).mul(&sz(1)))
             .sub(&dens(0).mul(&dens(1)).scale(&real(1, 4)))
             .scale(&real(4, 1));
-        let singly = states_with(4, |s| (s & 3).count_ones() == 1 && (s >> 2).count_ones() == 1);
+        let singly = states_with(4, |s| {
+            (s & 3).count_ones() == 1 && (s >> 2).count_ones() == 1
+        });
         assert_eq!(
             sector_matrix(&result.h_eff_at_degree(2, &[q(1, 1)]), &singly),
             sector_matrix(&exchange, &singly)
@@ -698,6 +1006,110 @@ mod tests {
         }
     }
 
+    /// The group of the Hubbard dimer generated by the site swap `P` and the spin rotation
+    /// `S: c↑ ↦ c↓, c↓ ↦ −c↑`, as signed permutations of the four modes.
+    fn dimer_group() -> Vec<[(u32, i64); 4]> {
+        let p = [(2, 1), (3, 1), (0, 1), (1, 1)];
+        let s = [(1, 1), (0, -1), (3, 1), (2, -1)];
+        let mut elements = vec![[(0, 1), (1, 1), (2, 1), (3, 1)]];
+        let mut k = 0;
+        while k < elements.len() {
+            for generator in [p, s] {
+                let g = elements[k];
+                let h: [(u32, i64); 4] = std::array::from_fn(|m| {
+                    let (a, sa) = g[m];
+                    let (b, sb) = generator[a as usize];
+                    (b, sa * sb)
+                });
+                if !elements.contains(&h) {
+                    elements.push(h);
+                }
+            }
+            k += 1;
+        }
+        elements
+    }
+
+    fn act(g: &[(u32, i64); 4], w: &weyl_canonical::FermiWord) -> FermiPoly {
+        let mut out = FermiPoly::identity();
+        for &m in w.creators() {
+            let (to, sign) = g[m as usize];
+            out = out.mul(&FermiPoly::create(to).scale(&real(sign, 1)));
+        }
+        for &m in w.annihilators() {
+            let (to, sign) = g[m as usize];
+            out = out.mul(&FermiPoly::annihilate(to).scale(&real(sign, 1)));
+        }
+        out
+    }
+
+    #[test]
+    fn the_expansion_on_orbit_representatives_agrees_with_full_operators() {
+        let problem = hubbard_dimer();
+        let opts = SwOptions {
+            order: 6,
+            ..SwOptions::default()
+        };
+        let full = schrieffer_wolff(&problem, &opts).unwrap();
+        let group = dimer_group();
+        assert_eq!(group.len(), 8);
+        let frame = OrbitFrame::new(group.len(), |g, w| act(&group[g], w));
+        let reduced = schrieffer_wolff_in(&frame, &problem, &opts).unwrap();
+        assert_eq!(reduced.frame_order, 8);
+        assert_eq!(reduced.h_eff, full.h_eff);
+        assert_eq!(reduced.generator, full.generator);
+        assert_eq!(reduced.transfers, full.transfers);
+        // Each order of H_eff is stored on far fewer monomials than it has.
+        for (e, seed) in &reduced.seeds {
+            assert!(seed.n_terms() * 2 <= full.h_eff[e].n_terms(), "order {e:?}");
+            assert_eq!(frame.expand(seed, &frame.trivial()), full.h_eff[e]);
+        }
+        assert!(reduced.peak_terms < full.peak_terms);
+
+        // A Zeeman field is odd under the spin rotation S, a staggered potential under the
+        // site exchange P: each transforms by a character, and every order x^e by χ^e.
+        let n = FermiPoly::number;
+        let zeeman = n(0).sub(&n(1)).add(&n(2)).sub(&n(3));
+        let staggered = n(0).add(&n(1)).sub(&n(2)).sub(&n(3));
+        let mut broken = problem.clone();
+        broken.perturbations.push(("h".into(), zeeman));
+        broken.perturbations.push(("d".into(), staggered));
+        let opts = SwOptions {
+            order: 4,
+            ..SwOptions::default()
+        };
+        let full = schrieffer_wolff(&broken, &opts).unwrap();
+        let reduced = schrieffer_wolff_in(&frame, &broken, &opts).unwrap();
+        assert_eq!(reduced.h_eff, full.h_eff);
+        assert_eq!(reduced.generator, full.generator);
+        let trivial = frame.trivial();
+        assert_eq!(reduced.characters[0], trivial);
+        assert_ne!(reduced.characters[1], trivial);
+        assert_ne!(reduced.characters[2], trivial);
+        for (e, seed) in &reduced.seeds {
+            let chi = character_at(&trivial, &reduced.characters, e);
+            assert_eq!(frame.character_of(&full.h_eff[e]), Some(chi.clone()));
+            assert_eq!(frame.expand(seed, &chi), full.h_eff[e]);
+        }
+        // The Zeeman field commutes with H₀ and the hopping, so it stays at first order;
+        // the staggered potential dresses the exchange, t²d, odd under P.
+        assert!(
+            full.h_eff
+                .keys()
+                .all(|e| e[1] == 0 || e == &vec![0u8, 1, 0])
+        );
+        assert!(full.h_eff.contains_key(&vec![2u8, 0, 1]));
+
+        // A potential on one mode is no eigen-operator of P: the frame refuses it instead
+        // of symmetrizing it away.
+        let mut lopsided = problem.clone();
+        lopsided.perturbations.push(("w".into(), n(0)));
+        assert!(matches!(
+            schrieffer_wolff_in(&frame, &lopsided, &opts),
+            Err(SwError::NotCovariant { .. })
+        ));
+    }
+
     #[test]
     fn two_orbital_model_with_incommensurate_scales_is_block_diagonalized() {
         let problem = two_orbital();
@@ -716,7 +1128,10 @@ mod tests {
             result.transfers[2],
             vec![q(-11, 3), q(-7, 3), q(-2, 3), q(2, 3), q(7, 3), q(11, 3)]
         );
-        assert_eq!(result.trunc(), Trunc::total_trunc(&["t_a", "t_b", "t_ab"], 5));
+        assert_eq!(
+            result.trunc(),
+            Trunc::total_trunc(&["t_a", "t_b", "t_ab"], 5)
+        );
         // Total particle number is conserved order by order.
         assert!(result.h_eff.values().all(|op| op.conserves(|_| 1)));
         // A mixed third-order term exists: t_a t_ab² processes do not cancel.
@@ -748,7 +1163,12 @@ mod tests {
             let pair = |orb: u32| FermiPoly::create(m(orb, 0)).mul(&FermiPoly::create(m(orb, 1)));
             let pair_hop = pair(0).mul(&pair(1).adjoint());
             h0 = h0
-                .add(&n(m(0, 0)).mul(&n(m(0, 1))).add(&n(m(1, 0)).mul(&n(m(1, 1)))).scale(&u))
+                .add(
+                    &n(m(0, 0))
+                        .mul(&n(m(0, 1)))
+                        .add(&n(m(1, 0)).mul(&n(m(1, 1))))
+                        .scale(&u),
+                )
                 .add(&dens(0).mul(&dens(1)).scale(&u_prime))
                 .sub(
                     &spin_dot
@@ -851,7 +1271,10 @@ mod tests {
             Err(SwError::NotHermitian { .. })
         ));
         // H₀ = X₀ + Z₀ has the irrational level spacing 2√2.
-        let (x, z) = (PauliPoly::pauli(0, PauliAxis::X), PauliPoly::pauli(0, PauliAxis::Z));
+        let (x, z) = (
+            PauliPoly::pauli(0, PauliAxis::X),
+            PauliPoly::pauli(0, PauliAxis::Z),
+        );
         let irrational = SwProblem {
             h0: x.add(&z),
             perturbations: vec![("g".into(), z)],

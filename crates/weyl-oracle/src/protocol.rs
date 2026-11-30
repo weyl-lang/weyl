@@ -98,10 +98,18 @@ pub struct SectorReport {
 
 /// The default `t` values: seven points spanning the window `[0.01, 0.15]`.
 pub fn default_t_values() -> Vec<Rational> {
-    [(1, 100), (1, 64), (1, 40), (1, 25), (1, 16), (1, 10), (3, 20)]
-        .into_iter()
-        .map(|(n, d)| Rational::new_i64(n, d).expect("nonzero denominator"))
-        .collect()
+    [
+        (1, 100),
+        (1, 64),
+        (1, 40),
+        (1, 25),
+        (1, 16),
+        (1, 10),
+        (3, 20),
+    ]
+    .into_iter()
+    .map(|(n, d)| Rational::new_i64(n, d).expect("nonzero denominator"))
+    .collect()
 }
 
 /// How one observable fared on one ray.
@@ -267,7 +275,9 @@ fn judge(
             .collect();
         let (lo, hi) = extrapolated
             .iter()
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &a| (lo.min(a), hi.max(a)));
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &a| {
+                (lo.min(a), hi.max(a))
+            });
         let scale = lo.abs().max(hi.abs());
         if scale > 0.0 && hi - lo <= 0.3 * scale {
             let a = extrapolated[0];
@@ -332,7 +342,12 @@ pub fn isolated_particle(
 ) -> Result<SmolStr, String> {
     let vacuum = Sector::of(red, &Reference::Vacuum, at)?;
     let mut names: Vec<SmolStr> = Vec::new();
-    for t in red.x_terms.iter().chain(&red.z_terms).filter(|t| t.unperturbed) {
+    for t in red
+        .x_terms
+        .iter()
+        .chain(&red.z_terms)
+        .filter(|t| t.unperturbed)
+    {
         if !names.contains(&t.template) {
             names.push(t.template.clone());
         }
@@ -340,8 +355,14 @@ pub fn isolated_particle(
     let isolated: Vec<SmolStr> = names
         .into_iter()
         .filter(|name| {
-            Sector::of(red, &Reference::Particle { template: name.clone() }, at)
-                .is_ok_and(|s| s.symmetry_values != vacuum.symmetry_values)
+            Sector::of(
+                red,
+                &Reference::Particle {
+                    template: name.clone(),
+                },
+                at,
+            )
+            .is_ok_and(|s| s.symmetry_values != vacuum.symmetry_values)
         })
         .collect();
     match isolated.as_slice() {
@@ -592,7 +613,9 @@ fn run<R: Real>(claim: &EdClaim, budget: &Budget) -> (Verdict, Option<EdReport>)
                     EdQuantity::VacuumDensity { offset } => {
                         let offset = match eval_poly(offset, &at) {
                             Ok(v) => v,
-                            Err(e) => return inconclusive(format!("offset of `{}`: {e}", obs.name)),
+                            Err(e) => {
+                                return inconclusive(format!("offset of `{}`: {e}", obs.name));
+                            }
                         };
                         let cells = R::from_f64(f64::from(claim.size_l));
                         (
@@ -622,11 +645,7 @@ fn run<R: Real>(claim: &EdClaim, budget: &Budget) -> (Verdict, Option<EdReport>)
     }
     report.wall_ms = t0.elapsed().as_millis() as u64;
 
-    let verdict = if let Some(bad) = report
-        .outcomes
-        .iter()
-        .find(|o| o.status == RayStatus::Fail)
-    {
+    let verdict = if let Some(bad) = report.outcomes.iter().find(|o| o.status == RayStatus::Fail) {
         Verdict::Fail(OracleDiag {
             oracle: "oracle.ed".to_string(),
             observable: bad.observable.clone(),
@@ -700,7 +719,10 @@ mod tests {
     fn omitted_order_respects_parity_patterns() {
         let z = Rational::zero;
         // 1 + x² + x⁴: odd orders vanish, so after order 4 the next is 6.
-        assert_eq!(first_omitted_order(&[q(1, 1), z(), q(1, 1), z(), q(1, 1)]), 6);
+        assert_eq!(
+            first_omitted_order(&[q(1, 1), z(), q(1, 1), z(), q(1, 1)]),
+            6
+        );
         // After order 5 of the same series the next is 6 as well.
         assert_eq!(
             first_omitted_order(&[q(1, 1), z(), q(1, 1), z(), q(1, 1), z()]),
@@ -720,7 +742,13 @@ mod tests {
         assert!((pass.fitted_slope.unwrap() - 7.0).abs() < 0.05);
 
         // A wrong order-4 coefficient leaves a t⁴ residual.
-        let fail = judge("e", &ray, &coeffs, 12, residuals(|t| 0.5 * t.powi(4) + 3.0 * t.powi(7)));
+        let fail = judge(
+            "e",
+            &ray,
+            &coeffs,
+            12,
+            residuals(|t| 0.5 * t.powi(4) + 3.0 * t.powi(7)),
+        );
         assert_eq!(fail.status, RayStatus::Fail);
         assert_eq!(fail.first_bad_order, Some(4));
     }
@@ -730,7 +758,13 @@ mod tests {
         let coeffs = vec![q(1, 1); 5]; // next order 5
         let ray = [q(1, 1)];
         // A large t⁶ correction bends the slope at the upper end of the window.
-        let out = judge("e", &ray, &coeffs, 12, residuals(|t| t.powi(5) * (1.0 + 60.0 * t)));
+        let out = judge(
+            "e",
+            &ray,
+            &coeffs,
+            12,
+            residuals(|t| t.powi(5) * (1.0 + 60.0 * t)),
+        );
         assert_eq!(out.status, RayStatus::Pass, "{}", out.note);
         assert!(out.window.unwrap().1 < 0.15);
     }
@@ -752,12 +786,24 @@ mod tests {
         let coeffs = vec![q(1, 1); 6]; // known through order 5, next is 6
         let ray = [q(1, 1)];
         // t⁶(0.45 − 18 t): the residual changes sign near t = 0.025.
-        let ok = judge("e", &ray, &coeffs, 12, residuals(|t| t.powi(6) * (0.45 - 18.0 * t)));
+        let ok = judge(
+            "e",
+            &ray,
+            &coeffs,
+            12,
+            residuals(|t| t.powi(6) * (0.45 - 18.0 * t)),
+        );
         assert_eq!(ok.status, RayStatus::Pass, "{}", ok.note);
         assert!(ok.note.contains("compete"));
         // A wrong order 5 that changes sign against a legitimate order 6 is not passed,
         // and not localized either.
-        let mixed = judge("e", &ray, &coeffs, 12, residuals(|t| t.powi(6) - 0.02 * t.powi(5)));
+        let mixed = judge(
+            "e",
+            &ray,
+            &coeffs,
+            12,
+            residuals(|t| t.powi(6) - 0.02 * t.powi(5)),
+        );
         assert_eq!(mixed.status, RayStatus::Inconclusive, "{}", mixed.note);
         // A wrong order 4 that dominates is a failure with its order.
         let bad = judge(

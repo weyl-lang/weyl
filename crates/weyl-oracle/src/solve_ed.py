@@ -3,7 +3,7 @@
 
     python3 solve_ed.py ed_model.json
 
-The model (schema `weyl.ed-model/v1`) is a Hamiltonian on `n_eff` effective qubits,
+The model (schema `weyl.ed-model`) is a Hamiltonian on `n_eff` effective qubits,
 
     H = constant + sum_z c_z Z~^{mask} + sum_x c_x X~^{mask},
 
@@ -118,7 +118,7 @@ def lowest(matrix):
 def main(path):
     with open(path, encoding="utf-8") as handle:
         model = json.load(handle)
-    if model.get("schema") != "weyl.ed-model/v1":
+    if model.get("schema") != "weyl.ed-model":
         raise SystemExit(f"unsupported schema {model.get('schema')!r}")
     worst = 0.0
     for sector in model["sectors"]:

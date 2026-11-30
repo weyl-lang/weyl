@@ -7,7 +7,14 @@
 //!
 //! 1. every coefficient of `H_eff` commutes with `H₀`;
 //! 2. `Tr H(t)^k = Tr H_eff(t)^k` through `t^order` for `k = 1 … K`, along several rays
-//!    `x_j = r_j t` in parameter space, separately in every symmetry block.
+//!    `x_j = r_j t` in parameter space, separately in every symmetry block;
+//! 3. when the model declares symmetries, the same identities weighted by them:
+//!    `Tr g·H(t)^k = Tr g·H_eff(t)^k` for every linear element `g` of the finite group,
+//!    times `(S⃗²)^m` when spin rotations are declared. `e^S` commutes with every
+//!    symmetry of `H₀` and `V`, so these hold, and together they compare the spectrum
+//!    irrep by irrep: an `H_eff` with the right levels in the wrong irreps (or spin
+//!    multiplets) fails. The symmetry actions on Fock space are rebuilt here from the
+//!    images of the modes, not taken from the expansion.
 //!
 //! Arithmetic is exact modulo 63-bit primes `p ≡ 1 (mod 4)` (so that `i` exists), at
 //! more than one prime: a rational identity that fails is caught unless every prime
@@ -15,7 +22,7 @@
 //! sufficient; together with block diagonality they pin the spectrum sector by sector
 //! up to the tested power.
 
-use weyl_hir::{EffectiveHamiltonian, FermiSwModel, FermiTerm};
+use weyl_hir::{EffectiveHamiltonian, FermiSwModel, FermiTerm, SymmetryGenerator};
 use weyl_num::{PRIMES_63, Rational, mod_inv_u64};
 
 use crate::{OracleDiag, Verdict};
@@ -29,10 +36,16 @@ pub struct SwSpectrumReport {
     pub rays: usize,
     pub primes: usize,
     pub comparisons: u64,
+    /// The most symmetry weights (`g·(S⃗²)^m`, the identity included) used in one block.
+    pub weights: usize,
 }
 
 /// Blocks above this dimension are not multiplied out.
 const MAX_BLOCK: usize = 512;
+/// Symmetry weights are built for blocks up to this dimension, and at most this many
+/// group elements are enumerated.
+const MAX_WEIGHTED_BLOCK: usize = 128;
+const MAX_ELEMENTS: usize = 64;
 const MAX_POWER: u32 = 4;
 
 fn mul(a: u64, b: u64, p: u64) -> u64 {
@@ -140,7 +153,213 @@ fn block_matrix(terms: &[FermiTerm], states: &[u64], p: u64, i_unit: u64) -> Res
     Ok(m)
 }
 
-/// Connected components of Fock space under the terms of `H₀` and `V`.
+/// A sparse vector on Fock space: `(state, coefficient mod p)`.
+type Sparse = Vec<(u64, u64)>;
+
+fn push(out: &mut Sparse, state: u64, c: u64, p: u64) {
+    if c == 0 {
+        return;
+    }
+    match out.iter_mut().find(|(s, _)| *s == state) {
+        Some(slot) => slot.1 = add(slot.1, c, p),
+        None => out.push((state, c)),
+    }
+}
+
+fn apply_term(term: &FermiTerm, coeff: u64, v: &Sparse, p: u64) -> Sparse {
+    let mut out = Sparse::new();
+    for &(s, c) in v {
+        if let Some((image, negative)) = act(term, s) {
+            let x = mul(c, coeff, p);
+            push(&mut out, image, if negative { (p - x) % p } else { x }, p);
+        }
+    }
+    out
+}
+
+fn single(create: Vec<u32>, annihilate: Vec<u32>) -> FermiTerm {
+    FermiTerm {
+        re: Rational::one(),
+        im: Rational::zero(),
+        create,
+        annihilate,
+    }
+}
+
+/// A linear symmetry that fixes the vacuum, as `c†_m ↦ Σ_n u*_{mn} c†_n` modulo `p`.
+struct FockAction {
+    name: String,
+    creators: Vec<Vec<(u32, u64)>>,
+}
+
+impl FockAction {
+    /// From the declared images `c_m ↦ Σ_n u_{mn} c_n`; `None` for an antilinear
+    /// generator or an image that is not a combination of annihilators.
+    fn new(g: &SymmetryGenerator, n_modes: usize, p: u64, i_unit: u64) -> Option<Self> {
+        if g.antilinear {
+            return None;
+        }
+        let mut creators: Vec<Vec<(u32, u64)>> =
+            (0..n_modes as u32).map(|m| vec![(m, 1)]).collect();
+        for (m, image) in &g.images {
+            let mut row = Vec::new();
+            for t in image {
+                if !t.create.is_empty() || t.annihilate.len() != 1 {
+                    return None;
+                }
+                let (re, im) = (residue(&t.re, p)?, residue(&t.im, p)?);
+                // The creator picks up the complex conjugate.
+                row.push((t.annihilate[0], add(re, (p - mul(im, i_unit, p)) % p, p)));
+            }
+            *creators.get_mut(*m as usize)? = row;
+        }
+        Some(Self {
+            name: g.name.to_string(),
+            creators,
+        })
+    }
+
+    /// `g |s⟩ = (g c†_{m₁}) ⋯ (g c†_{m_k}) |0⟩`, applied right to left.
+    fn image(&self, state: u64, p: u64) -> Sparse {
+        let mut v: Sparse = vec![(0, 1)];
+        for m in (0..64u32).rev().filter(|m| state >> m & 1 == 1) {
+            let mut next = Sparse::new();
+            for &(n, c) in &self.creators[m as usize] {
+                for (s, x) in apply_term(&single(vec![n], vec![]), c, &v, p) {
+                    push(&mut next, s, x, p);
+                }
+            }
+            v = next;
+        }
+        v
+    }
+}
+
+/// `S⃗² = S^z(S^z + 1) + S⁻S⁺` on a basis state.
+fn casimir_image(doublets: &[(u32, u32)], state: u64, p: u64) -> Sparse {
+    let two_sz = doublets.iter().fold(0i64, |acc, &(u, d)| {
+        acc + i64::from((state >> u & 1) as u8) - i64::from((state >> d & 1) as u8)
+    });
+    let diag = residue(
+        &Rational::new_i64(two_sz * (two_sz + 2), 4).expect("nonzero"),
+        p,
+    )
+    .expect("4 is invertible");
+    let mut out = Sparse::new();
+    push(&mut out, state, diag, p);
+    let v: Sparse = vec![(state, 1)];
+    for &(ui, di) in doublets {
+        let raised = apply_term(&single(vec![ui], vec![di]), 1, &v, p);
+        for &(uj, dj) in doublets {
+            for (s, x) in apply_term(&single(vec![dj], vec![uj]), 1, &raised, p) {
+                push(&mut out, s, x, p);
+            }
+        }
+    }
+    out
+}
+
+/// The matrix of a map given on basis states, or `None` if it leaves the span.
+fn dense(states: &[u64], f: impl Fn(u64) -> Sparse) -> Option<Matrix> {
+    let n = states.len();
+    let mut m = vec![0u64; n * n];
+    for (col, &s) in states.iter().enumerate() {
+        for (image, c) in f(s) {
+            let row = states.binary_search(&image).ok()?;
+            m[row * n + col] = c;
+        }
+    }
+    Some(m)
+}
+
+/// The symmetry weights on a block: the identity, every element of the group generated
+/// by the linear generators (up to `MAX_ELEMENTS`) that commutes with every perturbation
+/// `v` on the block, and their products with `(S⃗²)^m`. An element under which a
+/// perturbation changes sign does not commute with `H`, so `Tr g·H^k` is not an invariant
+/// of the expansion; the subgroup fixing every `V_j` is.
+fn weights(
+    model: &FermiSwModel,
+    states: &[u64],
+    v: &[Matrix],
+    p: u64,
+    i_unit: u64,
+) -> Vec<(String, Matrix)> {
+    let n = states.len();
+    let identity: Matrix = (0..n * n).map(|i| u64::from(i % (n + 1) == 0)).collect();
+    let mut elements: Vec<(String, Matrix)> = vec![("1".into(), identity)];
+    if n > MAX_WEIGHTED_BLOCK {
+        return elements;
+    }
+    let gens: Vec<(String, Matrix)> = model
+        .symmetry
+        .iter()
+        .flat_map(|sym| &sym.generators)
+        .filter_map(|g| FockAction::new(g, model.modes.len(), p, i_unit))
+        .filter_map(|g| Some((g.name.clone(), dense(states, |s| g.image(s, p))?)))
+        .collect();
+    let mut frontier = 0;
+    while frontier < elements.len() && elements.len() < MAX_ELEMENTS {
+        let (word, m) = elements[frontier].clone();
+        for (name, g) in &gens {
+            let prod = matmul(g, &m, n, p);
+            if !elements.iter().any(|(_, e)| *e == prod) && elements.len() < MAX_ELEMENTS {
+                let word = if word == "1" {
+                    name.clone()
+                } else {
+                    format!("{name}·{word}")
+                };
+                elements.push((word, prod));
+            }
+        }
+        frontier += 1;
+    }
+    elements.retain(|(_, g)| {
+        v.iter()
+            .all(|vj| matmul(g, vj, n, p) == matmul(vj, g, n, p))
+    });
+    let Some(spin) = &model.spin else {
+        return elements;
+    };
+    let Some(c2) = dense(states, |s| casimir_image(&spin.doublets, s, p)) else {
+        return elements;
+    };
+    let mut out = elements.clone();
+    let mut power = c2.clone();
+    for m in 1..=spin.doublets.len().div_ceil(2).min(3) {
+        let label = if m == 1 {
+            "S⃗²".to_string()
+        } else {
+            format!("(S⃗²)^{m}")
+        };
+        for (word, g) in &elements {
+            let w = if word == "1" {
+                label.clone()
+            } else {
+                format!("{label}·{word}")
+            };
+            out.push((w, matmul(&power, g, n, p)));
+        }
+        power = matmul(&power, &c2, n, p);
+    }
+    out
+}
+
+/// `Tr(A B)` without forming the product.
+fn trace_of_product(a: &Matrix, b: &Matrix, n: usize, p: u64) -> u64 {
+    let mut t = 0;
+    for i in 0..n {
+        for j in 0..n {
+            let (x, y) = (a[i * n + j], b[j * n + i]);
+            if x != 0 && y != 0 {
+                t = add(t, mul(x, y, p), p);
+            }
+        }
+    }
+    t
+}
+
+/// Connected components of Fock space under the terms of `H₀` and `V` and the declared
+/// symmetries.
 fn blocks(model: &FermiSwModel) -> Vec<Vec<u64>> {
     let dim = 1usize << model.modes.len();
     let mut parent: Vec<u32> = (0..dim as u32).collect();
@@ -158,7 +377,44 @@ fn blocks(model: &FermiSwModel) -> Vec<Vec<u64>> {
     for term in all_terms {
         for state in 0..dim as u64 {
             if let Some((image, _)) = act(term, state) {
-                let (a, b) = (find(&mut parent, state as u32), find(&mut parent, image as u32));
+                let (a, b) = (
+                    find(&mut parent, state as u32),
+                    find(&mut parent, image as u32),
+                );
+                if a != b {
+                    parent[a as usize] = b;
+                }
+            }
+        }
+    }
+    // Merge blocks that the declared symmetries connect (S may flip S^z, P may swap two
+    // blocks), so that the weighted traces see whole orbits. Only the support matters.
+    let p = PRIMES_63.iter().copied().find(|p| p % 4 == 1);
+    if let Some((p, i_unit)) = p.and_then(|p| Some((p, imaginary_unit(p)?))) {
+        let actions: Vec<FockAction> = model
+            .symmetry
+            .iter()
+            .flat_map(|sym| &sym.generators)
+            .filter_map(|g| FockAction::new(g, model.modes.len(), p, i_unit))
+            .collect();
+        for state in 0..dim as u64 {
+            let mut images: Vec<u64> = actions
+                .iter()
+                .flat_map(|g| g.image(state, p))
+                .map(|(s, _)| s)
+                .collect();
+            if let Some(spin) = &model.spin {
+                images.extend(
+                    casimir_image(&spin.doublets, state, p)
+                        .into_iter()
+                        .map(|(s, _)| s),
+                );
+            }
+            for image in images {
+                let (a, b) = (
+                    find(&mut parent, state as u32),
+                    find(&mut parent, image as u32),
+                );
                 if a != b {
                     parent[a as usize] = b;
                 }
@@ -183,7 +439,8 @@ fn fail(observable: &str, message: String, first_bad_order: Option<u32>) -> Verd
         first_bad_order,
         precision: Default::default(),
         hints: vec![
-            "the check rebuilds H and H_eff as Fock-space matrices and does not use the generator".to_string(),
+            "the check rebuilds H and H_eff as Fock-space matrices and does not use the generator"
+                .to_string(),
         ],
     })
 }
@@ -215,7 +472,12 @@ pub fn check_sw_spectrum(
         .collect();
     report.rays = rays.len();
 
-    let primes: Vec<u64> = PRIMES_63.iter().copied().filter(|p| p % 4 == 1).take(2).collect();
+    let primes: Vec<u64> = PRIMES_63
+        .iter()
+        .copied()
+        .filter(|p| p % 4 == 1)
+        .take(2)
+        .collect();
     report.primes = primes.len();
     if primes.is_empty() {
         let reason = "no prime ≡ 1 (mod 4) in the prime table".to_string();
@@ -230,7 +492,10 @@ pub fn check_sw_spectrum(
             let n = states.len();
             let build = |terms: &[FermiTerm]| block_matrix(terms, states, p, i_unit);
             let Ok(h0) = build(&model.h0) else {
-                return (fail(name, "H₀ leaves its own symmetry block".into(), None), report);
+                return (
+                    fail(name, "H₀ leaves its own symmetry block".into(), None),
+                    report,
+                );
             };
             let mut v = Vec::new();
             for (_, terms) in &model.perturbations {
@@ -242,6 +507,8 @@ pub fn check_sw_spectrum(
                     }
                 }
             }
+            let weights = weights(model, states, &v, p, i_unit);
+            report.weights = report.weights.max(weights.len());
             let mut eff: Vec<(&Vec<u8>, Matrix)> = Vec::new();
             for (exponent, terms) in &effective.terms {
                 let degree: u32 = exponent.iter().map(|k| u32::from(*k)).sum();
@@ -284,10 +551,9 @@ pub fn check_sw_spectrum(
                     if degree > order {
                         continue;
                     }
-                    let weight = exponent
-                        .iter()
-                        .zip(ray)
-                        .fold(1u64, |acc, (k, r)| mul(acc, pow(*r % p, u64::from(*k), p), p));
+                    let weight = exponent.iter().zip(ray).fold(1u64, |acc, (k, r)| {
+                        mul(acc, pow(*r % p, u64::from(*k), p), p)
+                    });
                     for (slot, x) in dressed[degree].iter_mut().zip(m) {
                         *slot = add(*slot, mul(*x, weight, p), p);
                     }
@@ -307,16 +573,24 @@ pub fn check_sw_spectrum(
                     }
                     out
                 };
-                let trace = |m: &Matrix| (0..n).fold(0u64, |acc, i| add(acc, m[i * n + i], p));
                 let (mut pb, mut pd) = (bare.clone(), dressed.clone());
                 for power in 1..=MAX_POWER {
-                    for (d, dressed_d) in pd.iter().enumerate() {
-                        report.comparisons += 1;
-                        let lhs = pb.get(d).map_or(0, &trace);
-                        if lhs != trace(dressed_d) {
-                            let msg = format!(
-                                "Tr H^{power} and Tr H_eff^{power} differ at order {d} in a block of dimension {n}: the effective Hamiltonian is not unitarily equivalent to H at that order"
-                            );
+                    for (word, w) in &weights {
+                        for (d, dressed_d) in pd.iter().enumerate() {
+                            report.comparisons += 1;
+                            let lhs = pb.get(d).map_or(0, |m| trace_of_product(w, m, n, p));
+                            if lhs == trace_of_product(w, dressed_d, n, p) {
+                                continue;
+                            }
+                            let msg = if word == "1" {
+                                format!(
+                                    "Tr H^{power} and Tr H_eff^{power} differ at order {d} in a block of dimension {n}: the effective Hamiltonian is not unitarily equivalent to H at that order"
+                                )
+                            } else {
+                                format!(
+                                    "Tr {word}·H^{power} and Tr {word}·H_eff^{power} differ at order {d} in a block of dimension {n}: the levels of the effective Hamiltonian sit in the wrong irreps of the symmetry at that order"
+                                )
+                            };
                             return (fail(name, msg, Some(d as u32)), report);
                         }
                     }
@@ -335,4 +609,138 @@ pub fn check_sw_spectrum(
         return (Verdict::Inconclusive { reason }, report);
     }
     (Verdict::Pass, report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use weyl_hir::{ClusterSymmetry, SpinRotations};
+
+    fn term(c: i64, create: &[u32], annihilate: &[u32]) -> FermiTerm {
+        FermiTerm {
+            re: Rational::from_i64(c),
+            im: Rational::zero(),
+            create: create.to_vec(),
+            annihilate: annihilate.to_vec(),
+        }
+    }
+
+    fn model(modes: usize, v: Vec<FermiTerm>) -> FermiSwModel {
+        FermiSwModel {
+            name: "H_eff".into(),
+            modes: (0..modes).map(|m| format!("c_{m}").into()).collect(),
+            h0: vec![],
+            perturbations: vec![("t".into(), v)],
+            order: 1,
+            symmetry: None,
+            spin: None,
+        }
+    }
+
+    fn effective(model: &FermiSwModel, first: Vec<FermiTerm>) -> EffectiveHamiltonian {
+        EffectiveHamiltonian {
+            name: "H_eff".into(),
+            vars: vec!["t".into()],
+            order: 1,
+            modes: model.modes.clone(),
+            terms: vec![(vec![1], first)],
+            transfers: vec![],
+            reduced: None,
+        }
+    }
+
+    #[test]
+    fn levels_in_the_wrong_irrep_are_caught() {
+        // Two sites, H₀ = 0: H_eff = V exactly. The bonding orbital (even under the site
+        // exchange P) is at −1, the antibonding one (odd) at +1.
+        let hop = vec![term(-1, &[0], &[1]), term(-1, &[1], &[0])];
+        let mut m = model(2, hop.clone());
+        let flipped: Vec<FermiTerm> = hop
+            .iter()
+            .map(|t| term(1, &t.create, &t.annihilate))
+            .collect();
+        // −V has the same spectrum: without the symmetry the traces cannot tell.
+        assert!(
+            check_sw_spectrum(&m, &effective(&m, flipped.clone()))
+                .0
+                .is_pass()
+        );
+        m.symmetry = Some(ClusterSymmetry {
+            group: "P".into(),
+            generators: vec![SymmetryGenerator {
+                name: "P".into(),
+                antilinear: false,
+                images: vec![(0, vec![term(1, &[], &[1])]), (1, vec![term(1, &[], &[0])])],
+            }],
+        });
+        let (verdict, report) = check_sw_spectrum(&m, &effective(&m, hop));
+        assert!(verdict.is_pass(), "{verdict:?}");
+        assert_eq!(report.weights, 2);
+        match check_sw_spectrum(&m, &effective(&m, flipped)).0 {
+            Verdict::Fail(d) => assert!(d.message.contains("Tr P·H^1"), "{}", d.message),
+            other => panic!("expected a failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn levels_in_the_wrong_spin_multiplet_are_caught() {
+        // Modes 0 = c↑₁, 1 = c↓₁, 2 = c↑₂, 3 = c↓₂. V = S₁·S₂: singlet −¾, triplet ¼.
+        // The term (create [a, b], annihilate [c, d]) is c†_a c†_b c_c c_d.
+        let n = |a: u32, b: u32| term(1, &[a, b], &[b, a]);
+        let quarter = |t: FermiTerm, q: i64| FermiTerm {
+            re: &t.re * &Rational::new_i64(q, 4).unwrap(),
+            ..t
+        };
+        // S^z₁S^z₂ = ¼(n↑₁ − n↓₁)(n↑₂ − n↓₂), with n_a n_b = c†_a c†_b c_b c_a.
+        let szsz = vec![
+            quarter(n(0, 2), 1),
+            quarter(n(1, 3), 1),
+            quarter(n(0, 3), -1),
+            quarter(n(1, 2), -1),
+        ];
+        // ½(S⁺₁S⁻₂ + S⁻₁S⁺₂): c†↑₁c↓₁ c†↓₂c↑₂ = c†↑₁c†↓₂ c↑₂c↓₁, and its adjoint.
+        let flip = |a: u32, b: u32, c: u32, d: u32| FermiTerm {
+            re: Rational::new_i64(1, 2).unwrap(),
+            ..term(0, &[a, b], &[c, d])
+        };
+        let mut heisenberg = szsz.clone();
+        heisenberg.push(flip(0, 3, 2, 1));
+        heisenberg.push(flip(1, 2, 3, 0));
+        // The same levels in every block, but diagonal: −¾ on |↑,↓⟩, ¼ on |↓,↑⟩.
+        // ½(n↓₁n↑₂ − n↑₁n↓₂) restricted to singly occupied sites, so that it vanishes
+        // outside half filling: n_A for a set A of modes is c†_A c_{reverse A}.
+        let nn = |modes: &[u32], c: i64| {
+            let rev: Vec<u32> = modes.iter().rev().copied().collect();
+            FermiTerm {
+                re: Rational::new_i64(c, 2).unwrap(),
+                ..term(0, modes, &rev)
+            }
+        };
+        let mut ising = szsz;
+        ising.extend([
+            nn(&[1, 2], 1),
+            nn(&[0, 1, 2], -1),
+            nn(&[1, 2, 3], -1),
+            nn(&[0, 3], -1),
+            nn(&[0, 1, 3], 1),
+            nn(&[0, 2, 3], 1),
+        ]);
+        let mut m = model(4, heisenberg.clone());
+        assert!(
+            check_sw_spectrum(&m, &effective(&m, ising.clone()))
+                .0
+                .is_pass()
+        );
+        m.spin = Some(SpinRotations {
+            group: "𝒮".into(),
+            doublets: vec![(0, 1), (2, 3)],
+        });
+        let (verdict, report) = check_sw_spectrum(&m, &effective(&m, heisenberg));
+        assert!(verdict.is_pass(), "{verdict:?}");
+        assert_eq!(report.weights, 2);
+        match check_sw_spectrum(&m, &effective(&m, ising)).0 {
+            Verdict::Fail(d) => assert!(d.message.contains("Tr S⃗²·H^1"), "{}", d.message),
+            other => panic!("expected a failure, got {other:?}"),
+        }
+    }
 }
