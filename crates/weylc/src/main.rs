@@ -389,13 +389,14 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
                             print!("{}", weylc::sw_pass::format_effective(eff));
                         }
                         for e in &report.estimates {
-                            match &e.exact {
-                                Some(exact) => println!(
-                                    "{} = {exact} (exact for all {} distinct approximant(s); {})",
+                            match &e.agreed_rational {
+                                Some(rational) => println!(
+                                    "{} ≈ {rational} (all {} distinct approximant(s) agree on this rational value; \
+                                     agreement is not an error bound; {})",
                                     e.name, e.family_size, e.err
                                 ),
                                 None => println!(
-                                    "{} ≈ {:.6} ± {:.1e} (spread of {} approximants; {})",
+                                    "{} ≈ {:.6}, approximant spread {:.1e} over {} approximants (a diagnostic, not an error bound; {})",
                                     e.name, e.value, e.spread, e.family_size, e.err
                                 ),
                             }

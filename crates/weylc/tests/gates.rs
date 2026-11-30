@@ -1,6 +1,5 @@
 //! Runtime threshold gates and their fallbacks.
 
-use weyl_hir::NodeState;
 use weyl_syntax::DiagCode;
 use weylc::{CompileSession, PlanOverrides, parse_threshold};
 
@@ -14,16 +13,6 @@ fn run(extra: &str, fallback: serde_json::Value) -> Result<weylc::PipelineReport
     plan.insert("gate.fallback".into(), fallback);
     CompileSession::from_source("gated.weyl", source)
         .run_pipeline_with(&plan, weyl_mcp::SessionBudget::default())
-}
-
-fn node<'a>(report: &'a weylc::PipelineReport, pass: &str) -> &'a weyl_hir::PassNode {
-    report
-        .graph
-        .nodes
-        .iter()
-        .map(|(_, n)| n)
-        .find(|n| n.pass == pass)
-        .unwrap_or_else(|| panic!("no {pass} node"))
 }
 
 #[test]
@@ -41,28 +30,46 @@ fn thresholds_parse_in_every_written_form() {
 }
 
 #[test]
-fn satisfied_gate_passes_and_its_fallback_is_not_run() {
-    let report = run(
+fn zero_spread_estimate_does_not_satisfy_a_threshold() {
+    // Stage A through order 4: one approximant, spread 0, agreed rational value 1. Family
+    // agreement is not an error bound, so the gate does not hold.
+    let diags = run("require uncertainty of x_c < 10⁻³", serde_json::json!({})).unwrap_err();
+    assert_eq!(diags[0].code, DiagCode::E0331);
+    let message = &diags[0].message;
+    assert!(message.contains("is not satisfied"), "{message}");
+    assert!(message.contains("no certified error bound"), "{message}");
+    assert!(message.contains("not an error bound"), "{message}");
+    assert!(message.contains("spread 0.000e0"), "{message}");
+    assert!(message.contains("1 distinct approximant"), "{message}");
+    assert!(diags[0].notes.is_empty());
+}
+
+#[test]
+fn zero_spread_estimate_runs_the_fallback_and_then_fails() {
+    // Formerly the gate passed with `measured = 0` and the fallback was not run.
+    let diags = run(
         "require uncertainty of x_c < 10⁻³ otherwise expand to higher order",
-        serde_json::json!({}),
+        serde_json::json!({ "step": 1, "max_rounds": 1 }),
     )
-    .unwrap();
-    let gate = node(&report, "gate.uncertainty");
-    assert_eq!(gate.state, NodeState::Done);
-    assert_eq!(gate.params["measured"], 0.0);
-    assert_eq!(gate.params["fallback_rounds"], 0);
-    assert_eq!(node(&report, "gate.fallback").state, NodeState::Done);
-    let status = |name: &str| {
-        report
-            .telemetry
-            .iter()
-            .find(|r| r.node == name)
-            .map(|r| r.status.clone())
-    };
-    assert_eq!(status("gate.uncertainty").as_deref(), Some("pass"));
-    assert_eq!(status("gate.fallback").as_deref(), Some("not_needed"));
-    // The expansion was not touched.
-    assert_eq!(node(&report, "cluster.eval").params["order"], 4);
+    .unwrap_err();
+    assert_eq!(diags[0].code, DiagCode::E0331);
+    assert!(diags[0].message.contains("not an error bound"), "{}", diags[0].message);
+    let note = diags[0].notes.join("\n");
+    assert!(note.contains("ran 1 time(s)"), "{note}");
+    assert_eq!(note.matches("spread ").count(), 2, "{note}");
+}
+
+#[test]
+fn truncated_series_cannot_certify_an_absurd_threshold() {
+    // PROBLEMS.md entry 1: the toric example cut to O(x³) used to satisfy 10⁻³⁰⁰.
+    let source = format!("{TORIC}\nrequire uncertainty of x_c < 10⁻³⁰⁰\n");
+    let mut plan = PlanOverrides::new();
+    plan.insert("cluster.eval".into(), serde_json::json!({ "order": 2, "alt_order": 0 }));
+    let diags = CompileSession::from_source("absurd.weyl", source)
+        .run_pipeline_with(&plan, weyl_mcp::SessionBudget::default())
+        .unwrap_err();
+    assert_eq!(diags[0].code, DiagCode::E0331);
+    assert!(diags[0].message.contains("not an error bound"), "{}", diags[0].message);
 }
 
 #[test]
@@ -70,7 +77,7 @@ fn violated_gate_without_fallback_is_a_hard_error() {
     // An uncertainty is never below zero, so this gate cannot hold.
     let diags = run("require uncertainty of x_c < 0", serde_json::json!({})).unwrap_err();
     assert_eq!(diags[0].code, DiagCode::E0331);
-    assert!(diags[0].message.contains("is violated"), "{}", diags[0].message);
+    assert!(diags[0].message.contains("is not satisfied"), "{}", diags[0].message);
     assert!(diags[0].notes.is_empty());
 }
 
@@ -85,7 +92,7 @@ fn violated_gate_runs_its_fallback_until_the_round_limit() {
     let note = diags[0].notes.join("\n");
     assert!(note.contains("ran 2 time(s)"), "{note}");
     // Three measurements: before the fallback and after each of its two rounds.
-    assert_eq!(note.matches("e0").count() + note.matches("e-").count(), 3, "{note}");
+    assert_eq!(note.matches("spread ").count(), 3, "{note}");
 }
 
 #[test]

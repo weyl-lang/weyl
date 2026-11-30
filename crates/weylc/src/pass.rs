@@ -63,19 +63,34 @@ pub struct NamedSeries {
     pub kernel: TirKernel,
 }
 
-/// An extrapolated number with its measured uncertainty.
+/// An extrapolated number with what is known about its error.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Estimate {
     pub name: String,
     pub value: f64,
-    /// Spread of the approximant family; enters the epistemic component.
+    /// Spread of the approximant family: a diagnostic of how well the approximants agree,
+    /// not an error bound. Zero for a single approximant and whenever the family agrees.
     pub spread: f64,
-    /// The value as a rational, when the whole family agrees on one.
-    pub exact: Option<String>,
+    /// The rational value every approximant of the family agrees on, if any. Agreement of
+    /// rational approximants in exact arithmetic, not physical exactness.
+    pub agreed_rational: Option<String>,
     /// Distinct approximants behind the estimate.
     pub family_size: usize,
     pub method: String,
     pub err: Err,
+    /// An error bound justified independently of the approximant family. Only this can
+    /// satisfy `require uncertainty of T < ε`; no pass produces one yet.
+    pub certified_bound: Option<CertifiedBound>,
+}
+
+/// A bound on `|estimate − true value|` with what justifies it: a rigorous remainder
+/// estimate, an independent exact or numerical solution with its own error control, and
+/// the like. Agreement among approximants built from the same finite series does not
+/// qualify.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CertifiedBound {
+    pub bound: f64,
+    pub source: String,
 }
 
 /// Shared execution context passed to compiler passes.
@@ -1836,18 +1851,20 @@ impl Pass for DlogPadePass {
         };
         let names: Vec<&str> = node.label.split(',').collect();
         let values = [
-            (est.x_c, est.x_c_spread, est.exact.as_ref().map(|e| e.0.to_string())),
-            (est.z_nu, est.z_nu_spread, est.exact.as_ref().map(|e| e.1.to_string())),
+            (est.x_c, est.x_c_spread, est.agreed_rational.as_ref().map(|e| e.0.to_string())),
+            (est.z_nu, est.z_nu_spread, est.agreed_rational.as_ref().map(|e| e.1.to_string())),
         ];
-        for (name, (value, spread, exact)) in names.iter().zip(values) {
+        for (name, (value, spread, agreed_rational)) in names.iter().zip(values) {
             cx.estimates.push(Estimate {
                 name: name.trim().to_string(),
                 value,
                 spread,
-                exact,
+                agreed_rational,
                 family_size: est.family.len(),
                 method: "dlog-Padé".to_string(),
                 err: out_err.clone(),
+                // The spread of approximants from one finite series bounds nothing.
+                certified_bound: None,
             });
         }
         if let Some(obj) = node.params.as_object_mut() {
@@ -1982,12 +1999,83 @@ fn power_of_ten(text: &str) -> Option<f64> {
     Some(10f64.powi(exponent))
 }
 
-/// The runtime uncertainty of an estimated quantity: the spread of its approximant
-/// family (zero when every approximant gives the same exact value).
-fn runtime_uncertainty(cx: &PassCx, target: &str) -> Option<f64> {
-    cx.estimates.iter().find(|e| e.name == target).map(|e| {
-        if e.exact.is_some() { 0.0 } else { e.spread.abs() }
+/// What a run knows about the error of an estimated quantity.
+#[derive(Debug, Clone, PartialEq)]
+enum UncertaintyEvidence {
+    /// An independently justified bound on the error.
+    Certified { bound: f64, source: String },
+    /// Only the spread of the approximant family is known: a diagnostic, not a bound.
+    SpreadOnly { spread: f64, family_size: usize },
+}
+
+/// The evidence about the uncertainty of `target`, or `None` without an estimate of it.
+/// Agreement of the approximant family, exact rational agreement included, never counts
+/// as a certified bound.
+fn runtime_uncertainty(cx: &PassCx, target: &str) -> Option<UncertaintyEvidence> {
+    cx.estimates.iter().find(|e| e.name == target).map(|e| match &e.certified_bound {
+        Some(b) => UncertaintyEvidence::Certified {
+            bound: b.bound.abs(),
+            source: b.source.clone(),
+        },
+        None => UncertaintyEvidence::SpreadOnly {
+            spread: e.spread.abs(),
+            family_size: e.family_size,
+        },
     })
+}
+
+/// Whether `evidence` satisfies `require uncertainty of target < threshold`: `Ok` with
+/// the certified bound, or `Err` with a record for the history and the reason it does not.
+fn judge_uncertainty(
+    evidence: &UncertaintyEvidence,
+    target: &str,
+    threshold_text: &str,
+    threshold: f64,
+) -> Result<(f64, String), (String, String)> {
+    let requirement = format!("`require uncertainty of {target} < {threshold_text}`");
+    match evidence {
+        UncertaintyEvidence::Certified { bound, source } if *bound < threshold => {
+            Ok((*bound, source.clone()))
+        }
+        UncertaintyEvidence::Certified { bound, source } => Err((
+            format!("bound {bound:.3e}"),
+            format!(
+                "{requirement} is violated: the certified error bound is {bound:.3e} ({source})"
+            ),
+        )),
+        UncertaintyEvidence::SpreadOnly { spread, family_size } => Err((
+            format!("spread {spread:.3e}"),
+            format!(
+                "{requirement} is not satisfied: there is no certified error bound for `{target}`. \
+                 The spread {spread:.3e} of its {family_size} distinct approximant(s) is a diagnostic \
+                 of how well the rational approximants agree, not an error bound, and family \
+                 agreement alone cannot certify an uncertainty"
+            ),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod uncertainty_tests {
+    use super::{UncertaintyEvidence, judge_uncertainty};
+
+    #[test]
+    fn zero_spread_never_satisfies_a_threshold() {
+        let spread = UncertaintyEvidence::SpreadOnly { spread: 0.0, family_size: 1 };
+        let (record, why) = judge_uncertainty(&spread, "x_c", "10⁻³", 1e-3).unwrap_err();
+        assert_eq!(record, "spread 0.000e0");
+        assert!(why.contains("not an error bound"), "{why}");
+        assert!(why.contains("1 distinct approximant"), "{why}");
+    }
+
+    #[test]
+    fn only_a_certified_bound_below_the_threshold_satisfies_it() {
+        let ok = UncertaintyEvidence::Certified { bound: 1e-4, source: "test".into() };
+        assert_eq!(judge_uncertainty(&ok, "x_c", "10⁻³", 1e-3), Ok((1e-4, "test".to_string())));
+        let big = UncertaintyEvidence::Certified { bound: 1e-2, source: "test".into() };
+        let (_, why) = judge_uncertainty(&big, "x_c", "10⁻³", 1e-3).unwrap_err();
+        assert!(why.contains("is violated"), "{why}");
+    }
 }
 
 /// Metadata + JSON Schema for each registered pass (exposed via `weyl.passes.list`).
@@ -2234,9 +2322,11 @@ impl HeuristicScheduler {
         Ok(())
     }
 
-    /// A runtime threshold gate. When the measured uncertainty violates
-    /// the threshold, the gate is suspended and its `otherwise` fallback runs, after
-    /// which the gate is evaluated again; without a fallback the violation is a hard error.
+    /// A runtime threshold gate. It holds only on a certified error bound below the
+    /// threshold; the spread of an approximant family is a diagnostic and never satisfies
+    /// it, however small. When the gate does not hold, it is suspended and its `otherwise`
+    /// fallback runs, after which the gate is evaluated again; without a fallback, or once
+    /// the fallback's rounds are spent, it is a hard error.
     fn run_uncertainty_gate(
         &self,
         graph: &mut DeriveGraph,
@@ -2264,47 +2354,56 @@ impl HeuristicScheduler {
             .and_then(|f| serde_json::from_value(graph.nodes[f].params.clone()).ok())
             .unwrap_or_default();
         let mut rounds = 0u32;
-        let mut history: Vec<f64> = Vec::new();
+        let mut history: Vec<String> = Vec::new();
         loop {
-            let Some(measured) = runtime_uncertainty(cx, &p.target) else {
+            let Some(evidence) = runtime_uncertainty(cx, &p.target) else {
                 graph.nodes[gate].state = NodeState::Failed;
                 return Err(hard(format!(
                     "`require uncertainty of {} < {}`: no estimate of `{}` was produced, so its uncertainty is unknown",
                     p.target, p.threshold, p.target
                 )));
             };
-            history.push(measured);
-            if measured < threshold {
-                graph.nodes[gate].state = NodeState::Done;
-                if let Some(obj) = graph.nodes[gate].params.as_object_mut() {
-                    obj.insert("measured".to_string(), serde_json::json!(measured));
-                    obj.insert("fallback_rounds".to_string(), serde_json::json!(rounds));
-                }
-                let mut rec = TelemetryRecord::done(
-                    &cx.run_id,
-                    GATE_UNCERTAINTY,
-                    &graph.nodes[gate].out_err,
-                    t0.elapsed().as_millis() as u64,
-                );
-                rec.status = "pass".to_string();
-                rec.hints.push(format!(
-                    "uncertainty of {} is {measured:.3e} < {threshold:.3e} after {rounds} fallback round(s)",
-                    p.target
-                ));
-                cx.telemetry.push(rec);
-                if let Some(f) = fallback {
-                    graph.nodes[f].state = NodeState::Done;
-                    let mut rec =
-                        TelemetryRecord::done(&cx.run_id, GATE_FALLBACK, &graph.nodes[f].out_err, 0);
-                    rec.status = if rounds == 0 { "not_needed" } else { "done" }.to_string();
-                    cx.telemetry.push(rec);
-                }
-                return Ok(());
+            if let Some(obj) = graph.nodes[gate].params.as_object_mut() {
+                let (bound, spread) = match &evidence {
+                    UncertaintyEvidence::Certified { bound, .. } => (Some(*bound), None),
+                    UncertaintyEvidence::SpreadOnly { spread, .. } => (None, Some(*spread)),
+                };
+                obj.insert("certified_bound".to_string(), serde_json::json!(bound));
+                obj.insert("approximant_spread".to_string(), serde_json::json!(spread));
+                obj.insert("fallback_rounds".to_string(), serde_json::json!(rounds));
             }
-            let violated = format!(
-                "`require uncertainty of {} < {}` is violated: the measured uncertainty is {measured:.3e}",
-                p.target, p.threshold
-            );
+            let violated = match judge_uncertainty(&evidence, &p.target, &p.threshold, threshold) {
+                Err((record, violated)) => {
+                    history.push(record);
+                    violated
+                }
+                Ok((measured, source)) => {
+                    graph.nodes[gate].state = NodeState::Done;
+                    if let Some(obj) = graph.nodes[gate].params.as_object_mut() {
+                        obj.insert("measured".to_string(), serde_json::json!(measured));
+                    }
+                    let mut rec = TelemetryRecord::done(
+                        &cx.run_id,
+                        GATE_UNCERTAINTY,
+                        &graph.nodes[gate].out_err,
+                        t0.elapsed().as_millis() as u64,
+                    );
+                    rec.status = "pass".to_string();
+                    rec.hints.push(format!(
+                        "certified uncertainty of {} is {measured:.3e} < {threshold:.3e} ({source}) after {rounds} fallback round(s)",
+                        p.target
+                    ));
+                    cx.telemetry.push(rec);
+                    if let Some(f) = fallback {
+                        graph.nodes[f].state = NodeState::Done;
+                        let mut rec =
+                            TelemetryRecord::done(&cx.run_id, GATE_FALLBACK, &graph.nodes[f].out_err, 0);
+                        rec.status = if rounds == 0 { "not_needed" } else { "done" }.to_string();
+                        cx.telemetry.push(rec);
+                    }
+                    return Ok(());
+                }
+            };
             let Some(f) = fallback else {
                 graph.nodes[gate].state = NodeState::Failed;
                 return Err(hard(violated));
@@ -2314,13 +2413,9 @@ impl HeuristicScheduler {
                 graph.nodes[f].state = NodeState::Failed;
                 return Err(vec![
                     Diagnostic::error(DiagCode::E0331, violated).with_note(format!(
-                        "the fallback `{}` ran {rounds} time(s); uncertainties measured: {}",
+                        "the fallback `{}` ran {rounds} time(s); measured: {}",
                         fp.action,
-                        history
-                            .iter()
-                            .map(|u| format!("{u:.3e}"))
-                            .collect::<Vec<_>>()
-                            .join(", ")
+                        history.join(", ")
                     )),
                 ]);
             }

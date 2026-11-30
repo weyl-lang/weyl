@@ -319,7 +319,9 @@ fn assert_stage_a(report: &weylc::PipelineReport, order: u32) {
     };
     for name in ["x_c", "zν"] {
         let e = estimate(name);
-        assert_eq!(e.exact.as_deref(), Some("1"), "{name}");
+        // The approximants agree on 1; that is not a certified bound.
+        assert_eq!(e.agreed_rational.as_deref(), Some("1"), "{name}");
+        assert_eq!(e.certified_bound, None, "{name}");
         assert_eq!(e.value, 1.0);
         assert_eq!(e.spread, 0.0);
         // A vanishing spread does not remove the extrapolation source from the tag.

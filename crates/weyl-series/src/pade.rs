@@ -14,8 +14,22 @@
 //! - Approximants that coincide after reduction are counted once.
 //!
 //! Poles and residues are then located numerically; approximants with a pole–zero pair
-//! close to or inside the physical region are defective and dropped. The spread of the
-//! remaining family is the epistemic uncertainty of the estimate.
+//! close to or inside the physical region are defective and dropped.
+//!
+//! Singularity classification is kept apart from gap closure. Only a positive residue
+//! describes a closing gap: `Δ ∼ (x_c − x)^p` gives `D ∼ p/(x − x_c)`, residue `+p > 0`.
+//! A nonpositive residue at the nearest positive real pole is a divergence
+//! (`Δ = 1/(1 − x)` gives `D = 1/(1 − x)`, residue −1). Such an approximant is rejected
+//! with a reason that names the divergence; it is not skipped in favour of a farther
+//! positive-residue pole, because a function that diverges at `x₁` has no meaningful
+//! continuation along the real axis to a gap closure at `x₂ > x₁` within this
+//! approximant. Disqualifying is the conservative choice.
+//!
+//! The spread of the surviving family, and the rational value they may all agree on, are
+//! diagnostics of how well the rational approximants agree with one another. They are not
+//! error bounds on the physical critical point: a finite series is matched by infinitely
+//! many functions (`1 − x` and `1 − x + x¹⁶` agree through order 15, yet the second has no
+//! real zero), so family agreement cannot certify a physical uncertainty.
 
 use std::fmt;
 
@@ -33,6 +47,9 @@ pub enum PadeError {
     ConstantSeries,
     /// No approximant has a pole on the positive real axis.
     NoPhysicalPole { tried: usize },
+    /// Approximants do have a nearest positive real pole, but every one with such a pole
+    /// has a nonpositive residue there: the singularity is a divergence, not a gap closure.
+    NoGapClosure { tried: usize, divergent: usize },
 }
 
 impl fmt::Display for PadeError {
@@ -52,6 +69,12 @@ impl fmt::Display for PadeError {
             Self::NoPhysicalPole { tried } => write!(
                 f,
                 "none of the {tried} distinct approximants has a pole on the positive real axis"
+            ),
+            Self::NoGapClosure { tried, divergent } => write!(
+                f,
+                "none of the {tried} distinct approximants describes a closing gap: in {divergent} of them \
+                 the nearest positive real pole of Δ′/Δ has a nonpositive residue, so the singularity \
+                 there is a divergence of the gap, not a gap closure"
             ),
         }
     }
@@ -217,10 +240,11 @@ pub struct Approximant {
     pub denominator: Vec<Rational>,
     /// The physical pole: the smallest positive real root of `Q`.
     pub pole: f64,
-    /// The residue of `P/Q` there.
+    /// The residue of `P/Q` there; always positive for a member of the family.
     pub residue: f64,
-    /// The pole and residue as exact rationals, when `Q` is linear.
-    pub exact: Option<(Rational, Rational)>,
+    /// The pole and residue of this rational function as rationals, when `Q` is linear.
+    /// Exact arithmetic on the approximant; says nothing about the physical value.
+    pub rational: Option<(Rational, Rational)>,
 }
 
 /// A requested approximant that does not enter the estimate, and why.
@@ -238,11 +262,16 @@ pub struct DlogPade {
     pub x_c: f64,
     /// Median residue there.
     pub z_nu: f64,
-    /// Largest deviation from the median among those requests; zero when they all agree.
+    /// Largest deviation from the median among those requests; zero when they all agree,
+    /// and always zero for a single surviving approximant. A diagnostic of agreement among
+    /// the rational approximants, not an error bound on the physical value.
     pub x_c_spread: f64,
     pub z_nu_spread: f64,
-    /// `(x_c, zν)` exactly, when every member of the family agrees on a rational pole.
-    pub exact: Option<(Rational, Rational)>,
+    /// The rational pole and residue every member of the family agrees on, if any. This is
+    /// agreement of the rational approximants computed in exact arithmetic, not physical
+    /// exactness: a different function with the same series through the known orders can
+    /// have another critical point, or none.
+    pub agreed_rational: Option<(Rational, Rational)>,
     pub family: Vec<Approximant>,
     pub rejected: Vec<Rejected>,
     /// Highest order of the input series.
@@ -319,8 +348,22 @@ const DEFECT_TOLERANCE: f64 = 1e-3;
 /// Imaginary part, relative to the modulus, below which a root counts as real.
 const REAL_TOLERANCE: f64 = 1e-9;
 
-/// The physical pole and residue of `P/Q`, or why the approximant is unusable.
-fn physical_pole(p: &Poly, q: &Poly) -> Result<(f64, f64), String> {
+/// Why an approximant does not enter the gap-closing family.
+struct Unusable {
+    reason: String,
+    /// The nearest positive real pole is a divergence (nonpositive residue).
+    divergent: bool,
+}
+
+impl From<String> for Unusable {
+    fn from(reason: String) -> Self {
+        Self { reason, divergent: false }
+    }
+}
+
+/// The physical pole and residue of `P/Q`, or why the approximant is unusable. The
+/// physical pole is the smallest positive real pole; it must have a positive residue.
+fn physical_pole(p: &Poly, q: &Poly) -> Result<(f64, f64), Unusable> {
     let (pf, qf) = (to_f64(p), to_f64(q));
     let poles = roots(&qf);
     let zeros = roots(&pf);
@@ -330,7 +373,7 @@ fn physical_pole(p: &Poly, q: &Poly) -> Result<(f64, f64), String> {
         .map(|z| z.0)
         .fold(f64::INFINITY, f64::min);
     if !pole.is_finite() {
-        return Err("no pole on the positive real axis".to_string());
+        return Err("no pole on the positive real axis".to_string().into());
     }
     // A pole with a zero next to it, at or inside the physical radius, is a defect.
     for z in &poles {
@@ -345,15 +388,28 @@ fn physical_pole(p: &Poly, q: &Poly) -> Result<(f64, f64), String> {
             return Err(format!(
                 "defect: a pole and a zero nearly cancel at {:.6}{:+.6}i",
                 z.0, z.1
-            ));
+            )
+            .into());
         }
     }
     let num = eval_f64(&pf, (pole, 0.0)).0;
     let den = eval_f64(&derivative(&qf), (pole, 0.0)).0;
     if den == 0.0 {
-        return Err("the physical pole is not simple".to_string());
+        return Err("the physical pole is not simple".to_string().into());
     }
-    Ok((pole, num / den))
+    let residue = num / den;
+    // A closing gap Δ ∼ (x_c − x)^p has residue +p > 0. The nearest positive real
+    // singularity decides: a farther positive-residue pole is not used instead.
+    if residue.is_nan() || residue <= 0.0 {
+        return Err(Unusable {
+            reason: format!(
+                "divergence, not a gap closure: the nearest positive real pole {pole:.6} has residue \
+                 {residue:.6} ≤ 0, so the gap diverges or stays finite there instead of closing"
+            ),
+            divergent: true,
+        });
+    }
+    Ok((pole, residue))
 }
 
 /// Estimate `(x_c, zν)` from the series of a gap, `series[k]` being the coefficient of `x^k`.
@@ -374,6 +430,7 @@ pub fn dlog_pade(series: &[Rational]) -> Result<DlogPade, PadeError> {
 
     let mut family: Vec<Approximant> = Vec::new();
     let mut rejected = Vec::new();
+    let mut divergent = 0usize;
     for m in 1..=top {
         for l in 0..=top - m {
             let reject = |reason: String| Rejected {
@@ -402,7 +459,7 @@ pub fn dlog_pade(series: &[Rational]) -> Result<DlogPade, PadeError> {
             match physical_pole(&p, &q) {
                 Ok((pole, residue)) => {
                     // Linear denominator 1 + q₁x: pole −1/q₁, residue P(pole)/q₁, exactly.
-                    let exact = (degree(&q) == Some(1)).then(|| {
+                    let rational = (degree(&q) == Some(1)).then(|| {
                         let x = -(Rational::one() / q[1].clone());
                         let mut value = Rational::zero();
                         for c in p.iter().rev() {
@@ -417,16 +474,22 @@ pub fn dlog_pade(series: &[Rational]) -> Result<DlogPade, PadeError> {
                         denominator: q,
                         pole,
                         residue,
-                        exact,
+                        rational,
                     });
                 }
-                Err(reason) => rejected.push(reject(reason)),
+                Err(why) => {
+                    divergent += usize::from(why.divergent);
+                    rejected.push(reject(why.reason));
+                }
             }
         }
     }
     if family.is_empty() {
-        return Err(PadeError::NoPhysicalPole {
-            tried: rejected.len(),
+        let tried = rejected.len();
+        return Err(if divergent > 0 {
+            PadeError::NoGapClosure { tried, divergent }
+        } else {
+            PadeError::NoPhysicalPole { tried }
         });
     }
 
@@ -461,11 +524,11 @@ pub fn dlog_pade(series: &[Rational]) -> Result<DlogPade, PadeError> {
     let z_nu = median(poles.iter().map(|p| p.1).collect());
     let x_c_spread = poles.iter().map(|p| (p.0 - x_c).abs()).fold(0.0, f64::max);
     let z_nu_spread = poles.iter().map(|p| (p.1 - z_nu).abs()).fold(0.0, f64::max);
-    let exact = family[0]
-        .exact
+    let agreed_rational = family[0]
+        .rational
         .clone()
-        .filter(|e| family.iter().all(|a| a.exact.as_ref() == Some(e)));
-    let (x_c, z_nu) = match &exact {
+        .filter(|e| family.iter().all(|a| a.rational.as_ref() == Some(e)));
+    let (x_c, z_nu) = match &agreed_rational {
         Some((x, r)) => (x.to_f64(), r.to_f64()),
         None => (x_c, z_nu),
     };
@@ -474,7 +537,7 @@ pub fn dlog_pade(series: &[Rational]) -> Result<DlogPade, PadeError> {
         z_nu,
         x_c_spread,
         z_nu_spread,
-        exact,
+        agreed_rational,
         family,
         rejected,
         known_order,
@@ -509,7 +572,7 @@ mod tests {
         series[0] = q(2, 1);
         series[1] = q(-2, 1);
         let est = dlog_pade(&series).unwrap();
-        assert_eq!(est.exact, Some((q(1, 1), q(1, 1))));
+        assert_eq!(est.agreed_rational, Some((q(1, 1), q(1, 1))));
         assert_eq!(est.x_c, 1.0);
         assert_eq!(est.z_nu, 1.0);
         assert_eq!(est.x_c_spread, 0.0);
@@ -526,7 +589,7 @@ mod tests {
     fn pure_power_law_is_recovered_exactly() {
         let series = power_law(&q(3, 2), &q(5, 8), 9);
         let est = dlog_pade(&series).unwrap();
-        assert_eq!(est.exact, Some((q(3, 2), q(5, 8))));
+        assert_eq!(est.agreed_rational, Some((q(3, 2), q(5, 8))));
         assert_eq!(est.family.len(), 1);
     }
 
@@ -556,7 +619,7 @@ mod tests {
         let quad = vec![q(1, 1), Rational::zero(), q(1, 7)];
         let series: Vec<Rational> = mul(&mul(&lin, &exp), &quad).into_iter().take(13).collect();
         let est = dlog_pade(&series).unwrap();
-        assert!(est.exact.is_none());
+        assert!(est.agreed_rational.is_none());
         assert!((est.x_c - 1.0).abs() < 1e-3, "x_c = {}", est.x_c);
         assert!((est.z_nu - 1.0).abs() < 1e-2, "zν = {}", est.z_nu);
         assert!(est.x_c_spread > 0.0);
@@ -586,6 +649,69 @@ mod tests {
             dlog_pade(&exp),
             Err(PadeError::NoPhysicalPole { .. })
         ));
+    }
+
+    #[test]
+    fn divergent_gap_is_not_a_gap_closure() {
+        // Δ = 1/(1 − x): D = 1/(1 − x), residue −1 at x = 1. The gap diverges there.
+        let err = dlog_pade(&[q(1, 1), q(1, 1), q(1, 1)]).unwrap_err();
+        assert_eq!(err, PadeError::NoGapClosure { tried: 1, divergent: 1 });
+        assert!(err.to_string().contains("divergence"), "{err}");
+        // Longer series of the same function: still no estimate.
+        let err = dlog_pade(&vec![q(1, 1); 12]).unwrap_err();
+        assert!(matches!(err, PadeError::NoGapClosure { .. }), "{err}");
+    }
+
+    #[test]
+    fn a_nearer_divergence_disqualifies_a_farther_closure() {
+        // Δ = (1 − x/2)^{1/2} / (1 − x): a divergence at 1 and a closure at 2. Every
+        // approximant has the divergence as its nearest positive pole; none is re-read at
+        // the farther closing pole, so there is no estimate.
+        let a = power_law(&q(2, 1), &q(1, 2), 10);
+        let b = vec![q(1, 1); 11];
+        let series: Vec<Rational> = mul(&a, &b).into_iter().take(11).collect();
+        match dlog_pade(&series).unwrap_err() {
+            PadeError::NoGapClosure { tried, divergent } => assert_eq!(tried, divergent),
+            e => panic!("{e}"),
+        }
+    }
+
+    #[test]
+    fn a_farther_divergence_does_not_disturb_the_closure() {
+        // Δ = (1 − x) / (1 − x/3): closure at 1 with residue +1, divergence at 3 beyond it.
+        let a = vec![q(1, 1), q(-1, 1)];
+        let b = power_law(&q(3, 1), &q(-1, 1), 10);
+        let series: Vec<Rational> = mul(&a, &b).into_iter().take(11).collect();
+        let est = dlog_pade(&series).unwrap();
+        assert_eq!(est.agreed_rational, None);
+        assert!((est.x_c - 1.0).abs() < 1e-9, "x_c = {}", est.x_c);
+        assert!((est.z_nu - 1.0).abs() < 1e-9, "zν = {}", est.z_nu);
+        assert!(est.family.iter().all(|a| a.residue > 0.0));
+    }
+
+    #[test]
+    fn matching_series_do_not_establish_a_gap_closure() {
+        // 1 − x and 1 − x + x¹⁶ agree through order 14; the second has no nonnegative real
+        // zero, yet the family is a single approximant with zero spread. The agreed rational
+        // value describes the approximants, not the physics.
+        let mut series = vec![Rational::zero(); 15];
+        series[0] = q(1, 1);
+        series[1] = q(-1, 1);
+        let est = dlog_pade(&series).unwrap();
+        assert_eq!(est.family.len(), 1);
+        assert_eq!(est.x_c_spread, 0.0);
+        assert_eq!(est.agreed_rational, Some((q(1, 1), q(1, 1))));
+    }
+
+    #[test]
+    fn short_series_without_a_real_zero_gives_a_single_zero_spread_approximant() {
+        // Δ = 1 − x + x²/3 has no real zero. Through order 2 only [0/1] exists:
+        // −1/(1 − x/3), pole 3 with residue +3, spread 0 by construction.
+        let est = dlog_pade(&[q(1, 1), q(-1, 1), q(1, 3)]).unwrap();
+        assert_eq!(est.family.len(), 1);
+        assert_eq!(est.agreed_rational, Some((q(3, 1), q(3, 1))));
+        assert_eq!(est.x_c_spread, 0.0);
+        assert_eq!(est.z_nu_spread, 0.0);
     }
 
     #[test]
