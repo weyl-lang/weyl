@@ -1,0 +1,13 @@
+[package]
+name = "weyl-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+weyl-hir = { path = "../weyl-hir" }
+weyl-syntax = { path = "../weyl-syntax" }
+weyl-types = { path = "../weyl-types" }
