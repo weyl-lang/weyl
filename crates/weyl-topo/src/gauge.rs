@@ -33,6 +33,76 @@ pub struct GaugeLattice {
 }
 
 impl GaugeLattice {
+    /// Periodic honeycomb with edges x: A(x,y)→B(x,y),
+    /// y: A(x,y)→B(x-1,y), z: A(x,y)→B(x,y-1).
+    pub fn honeycomb_torus(lx: u32, ly: u32) -> Self {
+        assert!(lx >= 1 && ly >= 1);
+        let cell = |x: u32, y: u32| (y % ly) * lx + x % lx;
+        let edge = |x, y, k| 3 * cell(x, y) + k;
+        let mut edges = Vec::new();
+        let mut plaquettes = Vec::new();
+        for y in 0..ly {
+            for x in 0..lx {
+                let a = 2 * cell(x, y);
+                edges.extend([
+                    (a, a + 1),
+                    (a, 2 * cell(x + lx - 1, y) + 1),
+                    (a, 2 * cell(x, y + ly - 1) + 1),
+                ]);
+                plaquettes.push(vec![
+                    (edge(x, y, 0), true),
+                    (edge(x + 1, y, 1), false),
+                    (edge(x + 1, y, 2), true),
+                    (edge(x + 1, y + ly - 1, 0), false),
+                    (edge(x + 1, y + ly - 1, 1), true),
+                    (edge(x, y, 2), false),
+                ]);
+            }
+        }
+        Self {
+            n_vertices: (2 * lx * ly) as usize,
+            vertex_boundary: vec![None; (2 * lx * ly) as usize],
+            edge_boundary: vec![None; edges.len()],
+            edges,
+            plaquettes,
+        }
+    }
+
+    /// Incident edge ends, including both ends of a loop.
+    pub fn vertex_edges(&self, v: u32) -> Vec<(u32, bool)> {
+        assert!((v as usize) < self.n_vertices);
+        self.edges
+            .iter()
+            .enumerate()
+            .flat_map(|(e, &(a, b))| {
+                [
+                    (a == v).then_some((e as u32, true)),
+                    (b == v).then_some((e as u32, false)),
+                ]
+                .into_iter()
+                .flatten()
+            })
+            .collect()
+    }
+
+    /// Outer legs in boundary traversal order. The boundary must be a simple cycle
+    /// in a trivalent graph; collapsed one-cell periods need not have outer legs.
+    pub fn plaquette_outer_legs(&self, p: usize) -> Vec<(u32, bool)> {
+        let path = &self.plaquettes[p];
+        path.iter()
+            .map(|&(e, forward)| {
+                let (a, b) = self.edges[e as usize];
+                let legs: Vec<_> = self
+                    .vertex_edges(if forward { a } else { b })
+                    .into_iter()
+                    .filter(|(leg, _)| !path.iter().any(|(edge, _)| edge == leg))
+                    .collect();
+                assert_eq!(legs.len(), 1, "boundary vertex must have one outer leg");
+                legs[0]
+            })
+            .collect()
+    }
+
     /// A cylinder: `w + 1` rings of `l` vertices joined by `w` rows of rungs. Ring `0` is
     /// boundary component 0 and ring `w` is component 1.
     pub fn cylinder(l: u32, w: u32) -> Self {
@@ -116,11 +186,38 @@ impl GaugeLattice {
     pub fn ground_state_degeneracy(&self, group: &FinGroup, boundaries: &[Vec<u32>]) -> usize {
         let all: Vec<u32> = (0..group.order).collect();
         let n_edges = self.edges.len();
+        // On a closed complex, fix a spanning forest to identity. Residual gauge
+        // transformations are simultaneous conjugations in each connected component.
+        let closed = self.vertex_boundary.iter().all(Option::is_none)
+            && self.edge_boundary.iter().all(Option::is_none);
+        let mut component: Vec<usize> = (0..self.n_vertices).collect();
+        let mut tree = vec![false; n_edges];
+        if closed {
+            for (e, &(a, b)) in self.edges.iter().enumerate() {
+                let (ca, cb) = (component[a as usize], component[b as usize]);
+                if ca != cb {
+                    tree[e] = true;
+                    for c in &mut component {
+                        if *c == cb {
+                            *c = ca;
+                        }
+                    }
+                }
+            }
+        }
+        let identity = [0];
         // Enumerate edge labellings within the boundary restrictions.
         let choices: Vec<&[u32]> = self
             .edge_boundary
             .iter()
-            .map(|b| Self::allowed(boundaries, *b, &all))
+            .enumerate()
+            .map(|(e, b)| {
+                if tree[e] {
+                    identity.as_slice()
+                } else {
+                    Self::allowed(boundaries, *b, &all)
+                }
+            })
             .collect();
         let mut index: BTreeMap<Vec<u32>, usize> = BTreeMap::new();
         let mut configs: Vec<Vec<u32>> = Vec::new();
@@ -160,7 +257,18 @@ impl GaugeLattice {
                         continue;
                     }
                     let mut moved = config.clone();
-                    self.transform(group, &mut moved, v, x);
+                    if closed {
+                        if component[v as usize] != v as usize {
+                            continue;
+                        }
+                        for (e, &(a, _)) in self.edges.iter().enumerate() {
+                            if component[a as usize] == v as usize {
+                                moved[e] = group.conjugate(moved[e], x);
+                            }
+                        }
+                    } else {
+                        self.transform(group, &mut moved, v, x);
+                    }
                     let j = *index
                         .get(&moved)
                         .expect("gauge transformations preserve the constraints");
@@ -303,6 +411,71 @@ mod tests {
     use super::*;
     use crate::double::QuantumDouble;
     use weyl_num::Rational;
+
+    #[test]
+    fn honeycomb_geometry_and_torus_degeneracy() {
+        for (lx, ly) in [(1, 1), (1, 3), (3, 1), (2, 2), (3, 4)] {
+            let lat = GaugeLattice::honeycomb_torus(lx, ly);
+            assert_eq!(lat.n_vertices, (2 * lx * ly) as usize);
+            assert_eq!(lat.edges.len(), (3 * lx * ly) as usize);
+            assert_eq!(lat.plaquettes.len(), (lx * ly) as usize);
+            assert_eq!(lat.n_vertices + lat.plaquettes.len(), lat.edges.len());
+            assert!(lat.vertex_boundary.iter().all(Option::is_none));
+            assert!(lat.edge_boundary.iter().all(Option::is_none));
+            for v in 0..lat.n_vertices as u32 {
+                assert_eq!(lat.vertex_edges(v).len(), 3);
+            }
+            let mut incidence = vec![(0, 0); lat.edges.len()];
+            for (p, path) in lat.plaquettes.iter().enumerate() {
+                assert_eq!(path.len(), 6);
+                for (i, &(e, f)) in path.iter().enumerate() {
+                    if f {
+                        incidence[e as usize].0 += 1;
+                    } else {
+                        incidence[e as usize].1 += 1;
+                    }
+                    let (a, b) = lat.edges[e as usize];
+                    let (next, nf) = path[(i + 1) % 6];
+                    let (c, d) = lat.edges[next as usize];
+                    assert_eq!(if f { b } else { a }, if nf { c } else { d });
+                }
+                if lx >= 2 && ly >= 2 {
+                    assert_eq!(
+                        path.iter()
+                            .map(|(e, _)| e)
+                            .collect::<std::collections::BTreeSet<_>>()
+                            .len(),
+                        6
+                    );
+                    let legs = lat.plaquette_outer_legs(p);
+                    assert_eq!(legs.len(), 6);
+                    for (&(edge, forward), &(leg, outgoing)) in path.iter().zip(&legs) {
+                        let (a, b) = lat.edges[edge as usize];
+                        let (c, d) = lat.edges[leg as usize];
+                        assert_eq!(if forward { a } else { b }, if outgoing { c } else { d });
+                        assert!(!path.iter().any(|(e, _)| *e == leg));
+                    }
+                }
+            }
+            assert!(incidence.iter().all(|&counts| counts == (1, 1)));
+        }
+        for group in [FinGroup::cyclic(2), FinGroup::symmetric(3)] {
+            let expected = QuantumDouble::new(group.clone()).unwrap().anyons.len();
+            assert_eq!(expected, if group.order == 2 { 4 } else { 8 });
+            for (lx, ly) in [(1, 1), (2, 2)] {
+                assert_eq!(
+                    GaugeLattice::honeycomb_torus(lx, ly).ground_state_degeneracy(&group, &[]),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic]
+    fn honeycomb_requires_nonzero_periods() {
+        GaugeLattice::honeycomb_torus(0, 2);
+    }
 
     fn z2z2() -> FinGroup {
         FinGroup::direct_product(&FinGroup::cyclic(2), &FinGroup::cyclic(2))

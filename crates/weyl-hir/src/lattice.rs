@@ -1,6 +1,6 @@
 //! Structure expansion and affine index reduction.
 //!
-//! A [`Lattice`] is built from the `given` declarations: the square-lattice unit cell, which
+//! A [`Lattice`] is built from the `given` declarations: the declared unit cell, which
 //! directions are periodic or open, and how each open end terminates. It answers the questions
 //! the type checker needs without ever instantiating a system of size `L`:
 //!
@@ -103,13 +103,137 @@ impl std::fmt::Display for IndexError {
     }
 }
 
-/// Square lattice with qubits on edges.
-///
-/// Sublattices per unit cell: the horizontal edge `h` leaving the vertex to the right, the
-/// vertical edge `u` leaving it upwards, and the dangling edges of a rough end on its
-/// boundary row.
+/// Geometry of one translation cell.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LatticeKind {
+    Square,
+    Honeycomb,
+}
+
+/// Inclusive lower row and upper row relative to the strip height.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SublatticeSpec {
+    pub name: SmolStr,
+    pub first_row: i32,
+    pub last_row_offset: i32,
+    pub on_boundary_line: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StarSpec {
+    pub name: SmolStr,
+    pub incident: Vec<(CellOffset, SmolStr)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaquetteSpec {
+    pub name: SmolStr,
+    pub boundary: Vec<(CellOffset, SmolStr)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnitCell {
+    pub kind: LatticeKind,
+    pub sublattices: Vec<SublatticeSpec>,
+    pub stars: Vec<StarSpec>,
+    pub plaquettes: Vec<PlaquetteSpec>,
+}
+
+fn entries(sites: &[(i32, i32, &str)]) -> Vec<(CellOffset, SmolStr)> {
+    sites
+        .iter()
+        .map(|&(x, y, s)| (CellOffset::new(x, y), SmolStr::new(s)))
+        .collect()
+}
+
+impl Default for UnitCell {
+    fn default() -> Self {
+        Self::square()
+    }
+}
+
+impl UnitCell {
+    pub fn square() -> Self {
+        Self {
+            kind: LatticeKind::Square,
+            sublattices: vec![
+                SublatticeSpec {
+                    name: "h".into(),
+                    first_row: 0,
+                    last_row_offset: 0,
+                    on_boundary_line: true,
+                },
+                SublatticeSpec {
+                    name: "u".into(),
+                    first_row: 0,
+                    last_row_offset: -1,
+                    on_boundary_line: false,
+                },
+            ],
+            stars: vec![StarSpec {
+                name: "v".into(),
+                incident: entries(&[(0, -1, "u"), (0, 0, "h"), (-1, 0, "h"), (0, 0, "u")]),
+            }],
+            plaquettes: vec![PlaquetteSpec {
+                name: "p".into(),
+                boundary: entries(&[(0, 0, "h"), (0, 0, "u"), (0, 1, "h"), (1, 0, "u")]),
+            }],
+        }
+    }
+    /// Edges x: A(x,y)–B(x,y), y: A(x,y)–B(x-1,y),
+    /// z: A(x,y)–B(x,y-1). Open strips retain vertex rows 0 through W.
+    pub fn honeycomb() -> Self {
+        Self {
+            kind: LatticeKind::Honeycomb,
+            sublattices: vec![
+                SublatticeSpec {
+                    name: "x".into(),
+                    first_row: 0,
+                    last_row_offset: 0,
+                    on_boundary_line: true,
+                },
+                SublatticeSpec {
+                    name: "y".into(),
+                    first_row: 0,
+                    last_row_offset: 0,
+                    on_boundary_line: true,
+                },
+                SublatticeSpec {
+                    name: "z".into(),
+                    first_row: 1,
+                    last_row_offset: 0,
+                    on_boundary_line: false,
+                },
+            ],
+            stars: vec![
+                StarSpec {
+                    name: "A".into(),
+                    incident: entries(&[(0, 0, "x"), (0, 0, "y"), (0, 0, "z")]),
+                },
+                StarSpec {
+                    name: "B".into(),
+                    incident: entries(&[(0, 0, "x"), (1, 0, "y"), (0, 1, "z")]),
+                },
+            ],
+            plaquettes: vec![PlaquetteSpec {
+                name: "p".into(),
+                boundary: entries(&[
+                    (0, 1, "x"),
+                    (1, 1, "y"),
+                    (1, 1, "z"),
+                    (1, 0, "x"),
+                    (1, 0, "y"),
+                    (0, 1, "z"),
+                ]),
+            }],
+        }
+    }
+}
+
+/// Edge lattice with a declarative unit cell and row-based boundary regions.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Lattice {
+    pub unit_cell: UnitCell,
     pub name: SmolStr,
     pub topology: Topology,
     pub circumference: Option<Extent>,
@@ -149,6 +273,11 @@ impl Lattice {
                         lat.name = n.clone();
                     }
                     let lower = description.to_lowercase();
+                    lat.unit_cell = if lower.contains("honeycomb") || lower.contains("hexagonal") {
+                        UnitCell::honeycomb()
+                    } else {
+                        UnitCell::square()
+                    };
                     lat.topology = if lower.contains("torus") {
                         Topology::Torus
                     } else if lower.contains("cylinder") || lower.contains("strip") {
@@ -238,7 +367,12 @@ impl Lattice {
 
     /// Every sublattice label carrying a qubit.
     pub fn edge_sublattices(&self) -> Vec<SmolStr> {
-        let mut out = vec![SmolStr::new("h"), SmolStr::new("u")];
+        let mut out: Vec<_> = self
+            .unit_cell
+            .sublattices
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
         for end in [self.bottom.as_ref(), self.top.as_ref()] {
             if let Some(d) = Self::dangling(end)
                 && !out.contains(d)
@@ -250,23 +384,21 @@ impl Lattice {
     }
 
     pub fn is_sublattice(&self, label: &str) -> bool {
-        label == "h" || label == "u" || self.region_of_label(label).is_some()
+        self.unit_cell.sublattices.iter().any(|s| s.name == label)
+            || self.region_of_label(label).is_some()
     }
 
     /// Whether the site `label` exists in row `y` of a reference strip of height `w`.
     pub fn site_exists(&self, label: &str, y: i32, w: i32) -> bool {
-        if !self.open_y() {
-            return label == "h" || label == "u";
+        if let Some(spec) = self.unit_cell.sublattices.iter().find(|s| s.name == label) {
+            return !self.open_y() || (spec.first_row..=w + spec.last_row_offset).contains(&y);
         }
-        match label {
-            "h" => (0..=w).contains(&y),
-            "u" => (0..w).contains(&y),
-            _ => match self.region_of_label(label) {
+        self.open_y()
+            && match self.region_of_label(label) {
                 Some(BOTTOM) => y == 0,
                 Some(TOP) => y == w,
                 _ => false,
-            },
-        }
+            }
     }
 
     // ---------------------------------------------------------------------
@@ -345,47 +477,62 @@ impl Lattice {
     // Index reduction
     // ---------------------------------------------------------------------
 
-    fn build(axis: PauliAxis, sites: &[(i32, i32, &str)]) -> PauliGrade {
+    fn build(axis: PauliAxis, sites: &[(CellOffset, SmolStr)]) -> PauliGrade {
         PauliGrade {
-            factors: sites
-                .iter()
-                .map(|&(x, y, lbl)| ((CellOffset::new(x, y), SmolStr::new(lbl)), axis))
-                .collect(),
+            factors: sites.iter().cloned().map(|site| (site, axis)).collect(),
         }
     }
 
-    /// `l ∋ v`: the edges incident to a vertex, per region class. Four edges in the bulk; on a
-    /// boundary row the two horizontal edges, the inward vertical edge and the dangling edge
-    /// of a rough end.
+    /// Star of the first vertex sublattice (square v, honeycomb A).
     pub fn star(&self, axis: PauliAxis) -> BTreeMap<RegionClassId, PauliGrade> {
-        let bulk = Self::build(
-            axis,
-            &[(0, -1, "u"), (0, 0, "h"), (-1, 0, "h"), (0, 0, "u")],
-        );
-        if !self.open_y() {
-            return BTreeMap::from([(BULK, bulk)]);
-        }
-        let mut bottom = vec![(0, 0, "h"), (-1, 0, "h"), (0, 0, "u")];
-        if let Some(d) = Self::dangling(self.bottom.as_ref()) {
-            bottom.push((0, 0, d.as_str()));
-        }
-        let mut top = vec![(0, -1, "u"), (0, 0, "h"), (-1, 0, "h")];
-        if let Some(d) = Self::dangling(self.top.as_ref()) {
-            top.push((0, 0, d.as_str()));
-        }
-        BTreeMap::from([
-            (BULK, bulk),
-            (BOTTOM, Self::build(axis, &bottom)),
-            (TOP, Self::build(axis, &top)),
-        ])
+        self.star_for(self.unit_cell.stars[0].name.as_str(), axis)
+            .expect("unit cell star")
     }
 
-    /// `l ∈ ∂p`: the four edges around a plaquette, the same in every plaquette row.
+    /// Select a vertex sublattice, including both A and B of the honeycomb.
+    pub fn star_for(
+        &self,
+        name: &str,
+        axis: PauliAxis,
+    ) -> Option<BTreeMap<RegionClassId, PauliGrade>> {
+        let spec = self.unit_cell.stars.iter().find(|s| s.name == name)?;
+        let mut result = BTreeMap::from([(BULK, Self::build(axis, &spec.incident))]);
+        if self.open_y() {
+            let w = self.ref_height(1);
+            for (region, row, end) in [
+                (BOTTOM, 0, self.bottom.as_ref()),
+                (TOP, w, self.top.as_ref()),
+            ] {
+                let mut sites: Vec<_> = spec
+                    .incident
+                    .iter()
+                    .filter(|(off, s)| self.site_exists(s, row + off.0[1], w))
+                    .cloned()
+                    .collect();
+                if sites.len() < spec.incident.len() {
+                    if let Some(d) = Self::dangling(end) {
+                        sites.push((CellOffset::new(0, 0), d.clone()));
+                    }
+                }
+                result.insert(region, Self::build(axis, &sites));
+            }
+        }
+        Some(result)
+    }
+
+    /// Boundary of the first plaquette sublattice.
     pub fn plaquette(&self, axis: PauliAxis) -> BTreeMap<RegionClassId, PauliGrade> {
-        BTreeMap::from([(
-            BULK,
-            Self::build(axis, &[(0, 0, "h"), (0, 0, "u"), (0, 1, "h"), (1, 0, "u")]),
-        )])
+        self.plaquette_for(self.unit_cell.plaquettes[0].name.as_str(), axis)
+            .expect("unit cell plaquette")
+    }
+
+    pub fn plaquette_for(
+        &self,
+        name: &str,
+        axis: PauliAxis,
+    ) -> Option<BTreeMap<RegionClassId, PauliGrade>> {
+        let spec = self.unit_cell.plaquettes.iter().find(|p| p.name == name)?;
+        Some(BTreeMap::from([(BULK, Self::build(axis, &spec.boundary))]))
     }
 
     /// Reduce a symbolic site such as `d_{i+1}` to "cell offset + sublattice".
@@ -453,7 +600,11 @@ impl Lattice {
         };
         let mut out = Vec::new();
         for x in 0..nx {
-            out.push((x, y, SmolStr::new("h")));
+            for spec in &self.unit_cell.sublattices {
+                if spec.on_boundary_line && self.site_exists(&spec.name, y, w) {
+                    out.push((x, y, spec.name.clone()));
+                }
+            }
             if let Some(d) = Self::dangling(end) {
                 out.push((x, y, d.clone()));
             }
@@ -483,6 +634,80 @@ mod tests {
     use super::*;
     use crate::hir::{GivenDecl, GivenIdentity};
     use weyl_types::Kind;
+
+    #[test]
+    fn unit_cells_drive_stars_plaquettes_and_regions() {
+        let square = UnitCell::square();
+        assert_eq!(
+            square.stars[0].incident,
+            entries(&[(0, -1, "u"), (0, 0, "h"), (-1, 0, "h"), (0, 0, "u")])
+        );
+        assert_eq!(
+            square.plaquettes[0].boundary,
+            entries(&[(0, 0, "h"), (0, 0, "u"), (0, 1, "h"), (1, 0, "u")])
+        );
+        for topology in [Topology::Torus, Topology::Cylinder] {
+            let lat = Lattice {
+                unit_cell: UnitCell::honeycomb(),
+                topology,
+                ..Lattice::default()
+            };
+            assert_eq!(
+                lat.edge_sublattices(),
+                vec![SmolStr::new("x"), "y".into(), "z".into()]
+            );
+            for name in ["A", "B"] {
+                let stars = lat.star_for(name, PauliAxis::X).unwrap();
+                assert_eq!(stars[&BULK].factors.len(), 3);
+                if topology == Topology::Cylinder {
+                    assert_eq!(
+                        stars[&BOTTOM].factors.len(),
+                        if name == "A" { 2 } else { 3 }
+                    );
+                    assert_eq!(stars[&TOP].factors.len(), if name == "A" { 3 } else { 2 });
+                    assert!(lat.check_placement(&stars[&BOTTOM], 0, 3).is_ok());
+                    assert!(lat.check_placement(&stars[&TOP], 3, 3).is_ok());
+                }
+            }
+            let p = lat.plaquette(PauliAxis::Z);
+            assert_eq!(p[&BULK].factors.len(), 6);
+            assert!(lat.check_placement(&p[&BULK], 0, 3).is_ok());
+            assert_eq!(
+                lat.region_classes(2).len(),
+                if topology == Topology::Torus { 1 } else { 5 }
+            );
+            for (region, row) in lat.region_classes(2) {
+                assert_eq!(lat.region_of_row(row, lat.ref_height(2), 2), region.id);
+            }
+            assert_eq!(lat.site_exists("z", 0, 3), topology == Topology::Torus);
+            assert!(lat.site_exists("z", 3, 3));
+            assert!(!lat.site_exists("h", 1, 3));
+            let site = SiteExpr::Indexed {
+                prefix: "z".into(),
+                var: "i".into(),
+                delta: -1,
+            };
+            assert_eq!(
+                lat.reduce_site(&site).unwrap(),
+                (CellOffset::new(-1, 0), "z".into())
+            );
+            assert!(lat.star_for("missing", PauliAxis::X).is_none());
+            assert_eq!(lat.boundary_line_sites(false, 2, 3).len(), 4);
+        }
+        for description in ["honeycomb torus", "hexagonal cylinder"] {
+            let items = [Item::Given(GivenDecl {
+                names: vec!["Λ".into()],
+                kind: Kind::Lattice,
+                identity: GivenIdentity::Lattice {
+                    description: description.into(),
+                },
+            })];
+            assert_eq!(
+                Lattice::from_items(items.iter()).unit_cell.kind,
+                LatticeKind::Honeycomb
+            );
+        }
+    }
 
     fn cylinder() -> Lattice {
         let items = [
