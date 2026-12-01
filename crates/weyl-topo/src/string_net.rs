@@ -73,6 +73,26 @@ pub struct PlaquetteBlocks {
     columns: BTreeMap<Configuration, Columns>,
 }
 
+impl PlaquetteBlocks {
+    /// Index face-frame sector operators on the slots `0..len` by input column.
+    /// Identity slots are restored so that every key spells whole configurations.
+    pub(crate) fn from_sectors(sectors: BTreeMap<Configuration, MatrixUnitOp>, len: usize) -> Self {
+        let sites: Vec<_> = (0..len as u32).collect();
+        let columns = sectors
+            .iter()
+            .map(|(legs, op)| {
+                let mut by_input: Columns = BTreeMap::new();
+                for (key, c) in op.entries_on(&sites) {
+                    let (row, col) = split(&key);
+                    by_input.entry(col).or_default().push((row, c));
+                }
+                (legs.clone(), by_input)
+            })
+            .collect();
+        Self { sectors, columns }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct StringNetReport {
     pub vertices: usize,
@@ -83,7 +103,7 @@ pub struct StringNetReport {
     pub ground_state_degeneracy: Cyclotomic,
 }
 
-fn configurations(dim: u32, size: usize) -> Vec<Configuration> {
+pub(crate) fn configurations(dim: u32, size: usize) -> Vec<Configuration> {
     (0..size).fold(vec![vec![]], |out, _| {
         out.into_iter()
             .flat_map(|v| {
@@ -255,7 +275,7 @@ impl StringNet {
         self.category.dual(a as usize) as u32
     }
 
-    fn oriented(&self, a: u32, forward: bool) -> u32 {
+    pub(crate) fn oriented(&self, a: u32, forward: bool) -> u32 {
         if forward { a } else { self.dual(a) }
     }
 
@@ -301,7 +321,7 @@ impl StringNet {
         acc.inv().expect("admissible vertices rotate invertibly")
     }
 
-    fn frame(&self, face: &Face, inner: &[u32], outer: &[u32]) -> Cyclotomic {
+    pub(crate) fn frame(&self, face: &Face, inner: &[u32], outer: &[u32]) -> Cyclotomic {
         Self::triples(inner, outer)
             .zip(&face.rotations)
             .fold(self.one(), |acc, (v, &k)| &acc * &self.frame_factor(v, k))
@@ -416,7 +436,6 @@ impl StringNet {
             .ok_or("zero total quantum dimension")?;
         let sites: Vec<_> = (0..len as u32).collect();
         let mut sectors = BTreeMap::new();
-        let mut columns = BTreeMap::new();
         for legs in configurations(self.simples(), len) {
             let b =
                 (0..self.category.simples()).fold(MatrixUnitOp::zero(n, self.simples()), |b, s| {
@@ -453,19 +472,13 @@ impl StringNet {
                     "metric Hermiticity fails in outer sector {legs:?} at {col:?} -> {row:?}"
                 ));
             }
-            let mut by_input: Columns = BTreeMap::new();
-            for (key, c) in entries {
-                let (row, col) = split(&key);
-                by_input.entry(col).or_default().push((row, c));
-            }
-            columns.insert(legs.clone(), by_input);
             sectors.insert(legs, b);
         }
-        Ok(PlaquetteBlocks { sectors, columns })
+        Ok(PlaquetteBlocks::from_sectors(sectors, len))
     }
 
     /// Face-frame labels of a lattice configuration: (inner, outer).
-    fn read(&self, face: &Face, config: &[u32]) -> (Configuration, Configuration) {
+    pub(crate) fn read(&self, face: &Face, config: &[u32]) -> (Configuration, Configuration) {
         (
             face.boundary
                 .iter()
@@ -480,7 +493,7 @@ impl StringNet {
 
     /// The column of B_p at a lattice configuration, in canonical vertex frames.
     /// Outer legs are never boundary edges, so the loop leaves the sector unchanged.
-    fn apply(&self, blocks: &PlaquetteBlocks, face: &Face, config: &[u32]) -> Column {
+    pub(crate) fn apply(&self, blocks: &PlaquetteBlocks, face: &Face, config: &[u32]) -> Column {
         let (inner, outer) = self.read(face, config);
         let Some(column) = blocks.columns.get(&outer).and_then(|b| b.get(&inner)) else {
             return vec![];

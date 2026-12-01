@@ -1,0 +1,5 @@
+model Broken Fibonacci virtual symmetry
+
+define A, O ≔ StringNetPEPS(Fibonacci)
+define O_bad ≔ perturb(O[τ], 2)
+claim O_bad pulls through A

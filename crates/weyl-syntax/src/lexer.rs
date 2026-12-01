@@ -252,6 +252,8 @@ pub fn lex(src: &str) -> Vec<LexToken<'_>> {
             '‖' => Some((TokenKind::DoublePipe, TokenForm::Canonical)),
             ':' => Some((TokenKind::Colon, TokenForm::Canonical)),
             ',' => Some((TokenKind::Comma, TokenForm::Canonical)),
+            ';' => Some((TokenKind::Semicolon, TokenForm::Canonical)),
+            '≁' => Some((TokenKind::NotSimilar, TokenForm::Canonical)),
             '.' => Some((TokenKind::Dot, TokenForm::Canonical)),
             '=' => Some((TokenKind::Eq, TokenForm::Canonical)),
             '≈' => Some((TokenKind::Approx, TokenForm::Canonical)),

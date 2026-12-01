@@ -1,0 +1,33 @@
+model Exact string-net PEPS, MPO associators, and finite-depth LU witnesses
+
+given Λ : honeycomb lattice on a torus (circumference 2, height 2)
+define A, O ≔ StringNetPEPS(Fibonacci)
+define A_ds, O_ds ≔ StringNetPEPS(Vec_ℤ₂^ω)
+define A_z3, O_z3 ≔ StringNetPEPS(Vec_ℤ₃^ω)
+define A_g ≔ GInjectivePEPS(S₃)
+
+claim O[τ] pulls through A
+claim O_ds[1] pulls through A_ds
+claim O_a O_b = Σ_c N_ab^c O_c
+claim O_ds_a O_ds_b = Σ_c N_ab^c O_ds_c
+claim PEPS(Fibonacci) is ground state of LevinWen(Fibonacci, Λ)
+claim PEPS(Vec_ℤ₂^ω) is ground state of LevinWen(Vec_ℤ₂^ω, Λ)
+claim class of MPO(Vec_ℤ₂^ω) in H³(ℤ₂, U(1)) = [1]
+claim class of MPO(Vec_ℤ₃^ω) in H³(ℤ₃, U(1)) = [1]
+claim A_g : G-injective
+-- Integer labels follow the finite-group multiplication table; 0 is the identity.
+define K ≔ {0}
+define K′ ≔ {0,1,2,3,4,5}
+claim cylinder degeneracy of A_g with boundaries K, K′ = 1
+claim double coset rank of A_g with boundaries K, K′ = 1
+-- Stabilizer sectors distinguish full cylinder degeneracy from double-coset rank.
+claim cylinder degeneracy of A_g with boundaries K′, K′ = 3
+claim double coset rank of A_g with boundaries K′, K′ = 1
+
+-- Layers are separated by semicolons; gates within a layer have disjoint sites.
+define U ≔ LUCircuit([H(0), H(1)]; [CNOT(0,1)])
+define H₀ ≔ Z(0)
+define H₁ ≔ X(0) * X(1)
+claim U : depth 2 unitary
+claim U H₀ U† = H₁
+claim D(ℤ₂) ≁_LU D^ω(ℤ₂)

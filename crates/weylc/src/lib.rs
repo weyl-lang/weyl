@@ -15,6 +15,7 @@ pub mod pass;
 pub mod sched_eval;
 pub mod string_net_model;
 pub mod sw_pass;
+pub mod tensor_model;
 
 pub use driver::{CheckOutput, CompileSession, PipelineReport, PlanOverrides};
 pub use pass::{
