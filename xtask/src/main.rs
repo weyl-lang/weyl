@@ -36,8 +36,8 @@ fn crate_layer(name: &str) -> Option<u8> {
         "weyl-num" | "weyl-syntax" => Some(0),
         // Layer 1 · Algebraic & topological primitives
         "weyl-canonical" | "weyl-topo" => Some(1),
-        // Layer 2 · Type system & error lattice
-        "weyl-types" => Some(2),
+        // Layer 2 · Type system, representation layer & error lattice
+        "weyl-types" | "weyl-rep" => Some(2),
         // Layer 3 · Frontend IR (HIR + SIR)
         "weyl-hir" => Some(3),
         // Layer 4 · Symbolic middle-end
