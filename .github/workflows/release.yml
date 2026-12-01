@@ -1,0 +1,133 @@
+name: Release
+
+# Pushing a tag `vX.Y.Z` builds weylc for every supported platform and publishes the
+# archives, with SHA-256 checksums, as a GitHub release. The install scripts on
+# weyl-lang.org download from the latest release.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to (re)build, e.g. v0.1.0
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # musl: one static binary that runs on any Linux, including old cluster glibc.
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-24.04, archive: tar.gz }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm, archive: tar.gz }
+          - { target: aarch64-apple-darwin, os: macos-15, archive: tar.gz }
+          - { target: x86_64-apple-darwin, os: macos-15, archive: tar.gz, cross: true }
+          - { target: x86_64-pc-windows-msvc, os: windows-2025, archive: zip }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+
+      - name: Check that the tag matches the workspace version
+        shell: bash
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          if [ "v$version" != "$TAG" ]; then
+            echo "tag $TAG does not match workspace version $version" >&2
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Install the Rust toolchain
+        shell: bash
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add ${{ matrix.target }}
+
+      - name: Install musl tools
+        if: contains(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Build weylc
+        shell: bash
+        run: cargo build --locked --profile dist -p weylc --target ${{ matrix.target }}
+
+      - name: Smoke test
+        if: ${{ !matrix.cross }}
+        shell: bash
+        run: |
+          exe=target/${{ matrix.target }}/dist/weylc
+          "$exe" --version
+          "$exe" check examples/toric_boundary.weyl
+          "$exe" explain examples/hubbard_dimer_sw.weyl
+
+      - name: Package
+        id: package
+        shell: bash
+        run: |
+          name="weylc-$VERSION-${{ matrix.target }}"
+          mkdir -p "dist/$name/bin" "dist/$name/lean"
+          ext=""; [[ "${{ matrix.target }}" == *windows* ]] && ext=".exe"
+          cp "target/${{ matrix.target }}/dist/weylc$ext" "dist/$name/bin/"
+          cp -R examples "dist/$name/"
+          # The Lean project sources only; Mathlib and build outputs are fetched by
+          # `lake exe cache get && lake build` on the user's machine.
+          cp -R lean/WeylLib lean/WeylLib.lean lean/lakefile.toml lean/lake-manifest.json \
+                lean/lean-toolchain "dist/$name/lean/"
+          cp LICENSE README.md "dist/$name/"
+          cd dist
+          if [ "${{ matrix.archive }}" = zip ]; then
+            7z a -tzip "$name.zip" "$name" >/dev/null
+            asset="$name.zip"
+          else
+            tar -czf "$name.tar.gz" "$name"
+            asset="$name.tar.gz"
+          fi
+          if command -v sha256sum >/dev/null; then sha256sum "$asset" > "$asset.sha256"
+          else shasum -a 256 "$asset" > "$asset.sha256"; fi
+          echo "asset=$asset" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: ${{ matrix.target }}
+          path: |
+            dist/${{ steps.package.outputs.asset }}
+            dist/${{ steps.package.outputs.asset }}.sha256
+          if-no-files-found: error
+
+  publish:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create or update the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd dist
+          cat *.sha256 > SHA256SUMS
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" --clobber ./*
+          else
+            # Not a prerelease: the install scripts follow /releases/latest, which skips them.
+            gh release create "$TAG" --verify-tag --title "Weyl ${TAG#v}" --generate-notes ./*
+          fi
