@@ -207,6 +207,46 @@ impl FusionData {
         self.names.len()
     }
 
+    /// Replace one associator entry and reconstruct through the same exact coherence
+    /// checks as user-supplied fusion data. Invalid data never produce a category.
+    pub fn with_f_symbol(&self, key: FKey, value: Cyclotomic) -> Result<Self, FusionError> {
+        if value.order() != self.n || key.0.iter().any(|&a| a >= self.simples()) {
+            return Err(FusionError::Shape(
+                "invalid F-symbol field or object label".into(),
+            ));
+        }
+        let [a, b, c, d] = key.0;
+        let (left, right) = self.channels(a, b, c, d);
+        if !left.contains(&key.1) || !right.contains(&key.2) {
+            return Err(FusionError::Shape(
+                "F-symbol refers to a forbidden fusion channel".into(),
+            ));
+        }
+        let mut f: BTreeMap<_, _> = self
+            .f
+            .iter()
+            .flat_map(|(&(abcd, left), row)| {
+                row.iter()
+                    .map(move |(right, c)| ((abcd, left, *right), c.clone()))
+            })
+            .collect();
+        f.insert(key, value);
+        let r = self.r.as_ref().map(|matrices| {
+            matrices
+                .iter()
+                .flat_map(|(&abc, (m, _))| {
+                    m.iter().enumerate().flat_map(move |(i, row)| {
+                        row.iter()
+                            .enumerate()
+                            .map(move |(j, c)| ((abc, i, j), c.clone()))
+                    })
+                })
+                .collect()
+        });
+        let names: Vec<_> = self.names.iter().map(String::as_str).collect();
+        Self::with_multiplicities(self.n, &names, |a, b, c| self.mult[a][b][c], f, r)
+    }
+
     /// The simple objects in `a ⊗ b`.
     pub fn product(&self, a: Simple, b: Simple) -> &[Simple] {
         &self.fusion[a][b]

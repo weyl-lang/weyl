@@ -50,6 +50,7 @@ pub struct ExactProgram {
     pub theorems: Vec<(Theorem, Span)>,
     /// The lattice model over the group parameter, if the program has one.
     pub gauge: crate::gauge_model::GaugeProgram,
+    pub string_net: crate::string_net_model::StringNetProgram,
     /// Whether the program has no perturbative part (`expand`, `estimate`, `compare`).
     pub pure: bool,
     pub diagnostics: Vec<Diagnostic>,
@@ -57,7 +58,10 @@ pub struct ExactProgram {
 
 impl ExactProgram {
     pub fn is_empty(&self) -> bool {
-        self.solves.is_empty() && self.theorems.is_empty() && !self.gauge.active
+        self.solves.is_empty()
+            && self.theorems.is_empty()
+            && !self.gauge.active
+            && !self.string_net.active
     }
 }
 
@@ -131,6 +135,15 @@ fn with_kinds(raw: &str, declared: &[String], program: &ExactProgram) -> String 
 
 /// The static analysis of the exact-layer statements of a parsed program.
 pub fn analyze(root: &SyntaxNode, file: FileId) -> ExactProgram {
+    let string_net = crate::string_net_model::analyze(root, file);
+    if string_net.active {
+        return ExactProgram {
+            diagnostics: string_net.diagnostics.clone(),
+            string_net,
+            pure: true,
+            ..Default::default()
+        };
+    }
     let mut out = ExactProgram {
         pure: true,
         ..ExactProgram::default()
@@ -1107,6 +1120,7 @@ pub fn render(program: &ExactProgram, report: &ExactReport) -> String {
     use weyl_lean::prove::Outcome;
     use weyl_lean::{ClaimStatus, TheoremStatus};
     let mut out = crate::gauge_model::render(&program.gauge);
+    out.push_str(&crate::string_net_model::render(&program.string_net));
     for ((name, found), theorem) in report.operator_theorems.iter().zip(&program.gauge.theorems) {
         let instances = if theorem.falsify.is_empty() {
             "any instance (none named)".to_string()

@@ -166,6 +166,12 @@ impl MatrixUnitOp {
         }
         terms
     }
+    /// Matrix entries on an explicitly ordered superset of the canonical support.
+    pub fn entries_on(&self, sites: &[u32]) -> Terms {
+        assert!(sites.windows(2).all(|w| w[0] < w[1]));
+        assert!(self.sites.iter().all(|s| sites.binary_search(s).is_ok()));
+        self.expanded(sites)
+    }
     /// Tensor product on disjoint named supports.
     pub fn tensor_product(&self, rhs: &Self) -> Self {
         assert!(self.sites.iter().all(|s| !rhs.sites.contains(s)));
@@ -207,6 +213,31 @@ impl MatrixUnitOp {
                     &row * c == &d.conj() * &col
                 })
             })
+    }
+    /// The first matrix unit |I⟩⟨J| violating `weight(I) B_IJ = conj(B_JI) weight(J)`,
+    /// with configurations spelled on `sites`, a sorted superset of the support, so
+    /// that the callback always sees whole configurations. Weights must be real and
+    /// nonzero; a stored entry whose transpose is absent is a defect in both directions.
+    pub fn config_metric_defect(
+        &self,
+        sites: &[u32],
+        weight: impl Fn(&[u32]) -> Cyclotomic,
+    ) -> Option<Key> {
+        let entries = self.entries_on(sites);
+        let valid = |w: &Cyclotomic| w.order() == self.n && !w.is_zero() && w.conj() == *w;
+        entries
+            .iter()
+            .find(|(term, coefficient)| {
+                let transposed: Key = term.iter().map(|&(i, j)| (j, i)).collect();
+                let (row, col): (Vec<_>, Vec<_>) = term.iter().copied().unzip();
+                let (wi, wj) = (weight(&row), weight(&col));
+                !(valid(&wi)
+                    && valid(&wj)
+                    && entries
+                        .get(&transposed)
+                        .is_some_and(|reverse| &wi * *coefficient == &reverse.conj() * &wj))
+            })
+            .map(|(term, _)| term.clone())
     }
     /// `B† η B = η`, checked as `(η⁻¹ B† η) B = 1`. In finite dimension this already makes
     /// `η⁻¹ B† η` the two-sided inverse, so `B η⁻¹ B† = η⁻¹` follows.
@@ -482,6 +513,41 @@ mod tests {
         assert_eq!(swap.sites(), &sites[..6]);
         assert!(swap.is_metric_unitary(&metric));
         assert!(swap.is_metric_hermitian(&metric));
+    }
+
+    #[test]
+    fn configuration_metric_checks_correlated_weights() {
+        let phi = &Cyclotomic::root(10, 1) + &Cyclotomic::root(10, -1);
+        let t = phi.inv().unwrap();
+        let op = MatrixUnitOp::from_terms(
+            10,
+            2,
+            vec![3, 8],
+            [
+                (vec![(0, 1), (0, 1)], Cyclotomic::one(10)),
+                (vec![(1, 0), (1, 0)], t),
+            ],
+        );
+        let weight = |a: &[u32]| {
+            if a == [1, 1] {
+                phi.clone()
+            } else {
+                Cyclotomic::one(10)
+            }
+        };
+        assert_eq!(op.config_metric_defect(&[3, 8], weight), None);
+        assert!(!op.is_metric_hermitian(&[Cyclotomic::one(10), Cyclotomic::one(10)]));
+        assert!(
+            op.config_metric_defect(&[3, 8], |_| Cyclotomic::zero(10))
+                .is_some()
+        );
+        // A one-site entry is spelled on both sites; its transpose is missing.
+        let broken = op.add(&MatrixUnitOp::ket_bra(10, 2, 3, 0, 1));
+        assert!(broken.config_metric_defect(&[3, 8], weight).is_some());
+        assert!(
+            op.config_metric_defect(&[3, 5, 8], |a| weight(&[a[0], a[2]]))
+                .is_none()
+        );
     }
 
     fn as_qudit(op: &MatrixUnitOp, group: &FinGroup) -> QuditOp {

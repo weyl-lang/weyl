@@ -1,0 +1,8 @@
+model  Reject an incoherent Fibonacci associator
+
+given  𝒞 : fusion category Fibonacci with F[τ, τ, τ, τ, 1, 1] = 2
+given  Λ : honeycomb lattice on a torus (circumference 2, height 2)
+given  q : StringNet<𝒞> on edges(Λ)
+define H ≔ LevinWen(𝒞, Λ)
+
+claim  dim ground space of H = 4
