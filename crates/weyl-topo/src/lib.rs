@@ -13,16 +13,23 @@ pub mod gauge;
 pub mod group;
 pub mod irrep;
 mod linalg;
+mod modular;
+pub mod twisted_double;
+pub use twisted_double::TwistedQuantumDouble;
 pub mod matrix_unit;
 pub mod point_group;
 pub mod qudit;
 pub mod ribbon;
+pub mod spt;
 pub mod stabilizer;
 pub mod string_net;
+pub use spt::SptModel;
 
 pub use anyon::{AbelianDouble, AnyonId, AnyonSubgroup, AnyonTheory, FusionResult, RootOfUnity};
 pub use character::CharacterTable;
-pub use cohomology::{Cocycle, SecondCohomology};
+pub use cohomology::{
+    Cocycle, GroupCohomology, NCocycle, SecondCohomology, trivializes_on_subgroup,
+};
 pub use double::{DoubleAnyon, LagrangianAlgebra, QuantumDouble};
 pub use fusion::FusionData;
 pub use gauge::GaugeLattice;

@@ -130,6 +130,47 @@ fn accumulate<K: Ord>(into: &mut BTreeMap<K, Cyclotomic>, key: K, value: Cycloto
 }
 
 impl FusionData {
+    /// The pointed category Vec_G^ω, checked with the full pentagon equations.
+    pub fn vec_group_twisted(
+        group: &crate::FinGroup,
+        omega: &crate::cohomology::NCocycle,
+    ) -> Result<Self, FusionError> {
+        if omega.degree != 3 || !omega.is_cocycle(group) {
+            return Err(FusionError::Shape(
+                "expected a normalized group 3-cocycle".into(),
+            ));
+        }
+        let names: Vec<_> = (0..group.order).map(|a| a.to_string()).collect();
+        let refs: Vec<_> = names.iter().map(String::as_str).collect();
+        let mut f = BTreeMap::new();
+        for a in 0..group.order {
+            for b in 0..group.order {
+                for c in 0..group.order {
+                    let ab = group.multiply(a, b);
+                    let bc = group.multiply(b, c);
+                    f.insert(
+                        [
+                            a as usize,
+                            b as usize,
+                            c as usize,
+                            group.multiply(ab, c) as usize,
+                            ab as usize,
+                            bc as usize,
+                        ],
+                        Cyclotomic::root(omega.den, i64::from(omega.value(&[a, b, c]))),
+                    );
+                }
+            }
+        }
+        Self::new(
+            omega.den,
+            &refs,
+            |a, b| vec![group.multiply(a as u32, b as u32) as usize],
+            f,
+            None,
+        )
+    }
+
     /// Build and verify a multiplicity-free category. `fusion(a, b)` lists `a ⊗ b`; `f`
     /// holds the F-symbols that are not `1`, keyed `[a, b, c, d, e, f]`; `r` the
     /// R-symbols keyed `[a, b, c]`.

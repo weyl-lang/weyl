@@ -95,7 +95,7 @@ impl CompileSession {
         let exact = crate::exact::analyze(&parsed.syntax(), self.file_id);
         // A lattice model over a group parameter lives on `Qudit<G>`; the Pauli front
         // end has nothing to say about it, and `gauge_model` reads every statement.
-        if !exact.gauge.active && !exact.string_net.active {
+        if !exact.gauge.active && !exact.string_net.active && !exact.cohomology.active {
             diagnostics.extend(elab.diagnostics);
         }
         diagnostics.extend(exact.diagnostics.iter().cloned());
@@ -128,6 +128,9 @@ impl CompileSession {
             return Err(checked.diagnostics);
         }
         let mut out = String::new();
+        if checked.exact.cohomology.active {
+            return Ok(crate::cohomology_model::render(&checked.exact.cohomology));
+        }
         if checked.exact.string_net.active {
             return Ok(crate::string_net_model::render(&checked.exact.string_net));
         }

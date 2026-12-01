@@ -2014,6 +2014,9 @@ dependencies = [
 name = "weyl-topo"
 version = "0.1.0"
 dependencies = [
+ "num-bigint",
+ "num-integer",
+ "num-traits",
  "rustc-hash",
  "serde",
  "smallvec",

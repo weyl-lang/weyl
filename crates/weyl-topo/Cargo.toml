@@ -12,3 +12,6 @@ weyl-canonical = { path = "../weyl-canonical" }
 weyl-num = { path = "../weyl-num" }
 thiserror = { workspace = true }
 weyl-syntax = { path = "../weyl-syntax" }
+num-bigint.workspace = true
+num-integer.workspace = true
+num-traits.workspace = true

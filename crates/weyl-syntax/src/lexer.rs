@@ -255,6 +255,8 @@ pub fn lex(src: &str) -> Vec<LexToken<'_>> {
             '.' => Some((TokenKind::Dot, TokenForm::Canonical)),
             '=' => Some((TokenKind::Eq, TokenForm::Canonical)),
             '≈' => Some((TokenKind::Approx, TokenForm::Canonical)),
+            '~' => Some((TokenKind::Cohomologous, TokenForm::Canonical)),
+            '×' => Some((TokenKind::Cross, TokenForm::Canonical)),
             '+' => Some((TokenKind::Plus, TokenForm::Canonical)),
             '−' => Some((TokenKind::Minus, TokenForm::Canonical)),
             '-' => Some((TokenKind::Minus, TokenForm::AsciiFallback)),
