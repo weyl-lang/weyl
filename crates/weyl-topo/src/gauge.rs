@@ -34,7 +34,9 @@ pub struct GaugeLattice {
 
 impl GaugeLattice {
     /// Periodic honeycomb with edges x: A(x,y)→B(x,y),
-    /// y: A(x,y)→B(x-1,y), z: A(x,y)→B(x,y-1).
+    /// y: A(x,y)→B(x-1,y), z: A(x,y)→B(x,y-1). Edge `3·cell + k` is the k-th of x, y, z.
+    /// Hexagon `cell(x,y)` visits A(x,y), B(x,y), A(x+1,y), B(x+1,y-1), A(x+1,y-1),
+    /// B(x,y-1): clockwise when the cell vectors (x̂, ŷ) are positively oriented.
     pub fn honeycomb_torus(lx: u32, ly: u32) -> Self {
         assert!(lx >= 1 && ly >= 1);
         let cell = |x: u32, y: u32| (y % ly) * lx + x % lx;
@@ -85,8 +87,13 @@ impl GaugeLattice {
             .collect()
     }
 
-    /// Outer legs in boundary traversal order. The boundary must be a simple cycle
-    /// in a trivalent graph; collapsed one-cell periods need not have outer legs.
+    /// The outer legs of plaquette `p`: `legs[i]` is the edge, not on the boundary, at the
+    /// vertex where `plaquettes[p][i]` starts in traversal order. Its flag is `true` when
+    /// that vertex is the leg's source (the leg points outwards).
+    ///
+    /// Panics unless every boundary vertex has exactly one other edge, as on a trivalent
+    /// graph whose plaquette boundary is a simple cycle (a honeycomb torus with both
+    /// periods at least 2, not one with a period of 1).
     pub fn plaquette_outer_legs(&self, p: usize) -> Vec<(u32, bool)> {
         let path = &self.plaquettes[p];
         path.iter()

@@ -181,7 +181,11 @@ impl UnitCell {
         }
     }
     /// Edges x: A(x,y)–B(x,y), y: A(x,y)–B(x-1,y),
-    /// z: A(x,y)–B(x,y-1). Open strips retain vertex rows 0 through W.
+    /// z: A(x,y)–B(x,y-1). Open strips retain vertex rows 0 through W, ending in zigzag
+    /// edges: z is absent from row 0, so A has degree 2 on the bottom row and B on the top.
+    /// The hexagon is anchored at its lowest row: the one at `(x, y)` here is hexagon
+    /// `cell(x, y+1)` of `weyl_topo::GaugeLattice::honeycomb_torus`, and plaquette rows are
+    /// 0 through W-1.
     pub fn honeycomb() -> Self {
         Self {
             kind: LatticeKind::Honeycomb,
@@ -483,7 +487,8 @@ impl Lattice {
         }
     }
 
-    /// Star of the first vertex sublattice (square v, honeycomb A).
+    /// Star of the first vertex sublattice. Families on cells with several vertex
+    /// sublattices (honeycomb A/B) are rejected with E0201 before reaching here.
     pub fn star(&self, axis: PauliAxis) -> BTreeMap<RegionClassId, PauliGrade> {
         self.star_for(self.unit_cell.stars[0].name.as_str(), axis)
             .expect("unit cell star")
@@ -509,10 +514,10 @@ impl Lattice {
                     .filter(|(off, s)| self.site_exists(s, row + off.0[1], w))
                     .cloned()
                     .collect();
-                if sites.len() < spec.incident.len() {
-                    if let Some(d) = Self::dangling(end) {
-                        sites.push((CellOffset::new(0, 0), d.clone()));
-                    }
+                if sites.len() < spec.incident.len()
+                    && let Some(d) = Self::dangling(end)
+                {
+                    sites.push((CellOffset::new(0, 0), d.clone()));
                 }
                 result.insert(region, Self::build(axis, &sites));
             }

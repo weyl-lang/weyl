@@ -3,7 +3,9 @@ use std::collections::BTreeMap;
 use weyl_canonical::OperatorAlgebra;
 use weyl_num::Cyclotomic;
 
-type Terms = BTreeMap<Vec<(u32, u32)>, Cyclotomic>;
+/// One matrix unit `(i, j)`, meaning `|i⟩⟨j|`, per support site, in site order.
+type Key = Vec<(u32, u32)>;
+type Terms = BTreeMap<Key, Cyclotomic>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatrixUnitOp {
@@ -62,46 +64,66 @@ impl MatrixUnitOp {
         sites: Vec<u32>,
         terms: impl IntoIterator<Item = (Vec<(u32, u32)>, Cyclotomic)>,
     ) -> Self {
-        let mut out = Self::zero(n, dim);
+        assert!(n > 0 && dim > 0);
         let mut order: Vec<_> = (0..sites.len()).collect();
         order.sort_by_key(|&i| sites[i]);
-        out.sites = order.iter().map(|&i| sites[i]).collect();
-        assert!(out.sites.windows(2).all(|w| w[0] != w[1]));
+        let sorted: Vec<_> = order.iter().map(|&i| sites[i]).collect();
+        assert!(sorted.windows(2).all(|w| w[0] != w[1]));
+        let mut combined = Terms::new();
         for (term, c) in terms {
             assert_eq!(term.len(), sites.len());
             assert_eq!(c.order(), n);
             assert!(term.iter().all(|&(i, j)| i < dim && j < dim));
-            accumulate(&mut out.terms, order.iter().map(|&i| term[i]).collect(), c);
+            accumulate(&mut combined, order.iter().map(|&i| term[i]).collect(), c);
         }
+        Self::canonical(n, dim, sorted, combined)
+    }
+    /// Remove identity tensor factors from sorted sites and combined nonzero terms.
+    /// Whether a site is an identity factor does not depend on the other sites, so one
+    /// pass in site order reaches the unique minimal support.
+    fn canonical(n: u32, dim: u32, mut sites: Vec<u32>, mut terms: Terms) -> Self {
         let mut at = 0;
-        while at < out.sites.len() && !out.terms.is_empty() {
-            let mut reduced: BTreeMap<Vec<(u32, u32)>, (u32, Cyclotomic)> = BTreeMap::new();
-            let mut identity = true;
-            for (term, c) in &out.terms {
-                if term[at].0 != term[at].1 {
-                    identity = false;
-                    break;
+        while at < sites.len() && !terms.is_empty() {
+            match Self::strip_identity(&terms, at, dim) {
+                Some(reduced) => {
+                    terms = reduced;
+                    sites.remove(at);
                 }
-                let mut rest = term.clone();
-                rest.remove(at);
-                let entry = reduced.entry(rest).or_insert((0, c.clone()));
-                entry.0 += 1;
-                if entry.1 != *c {
-                    identity = false;
-                    break;
-                }
-            }
-            if identity && reduced.values().all(|(count, _)| *count == dim) {
-                out.terms = reduced.into_iter().map(|(t, (_, c))| (t, c)).collect();
-                out.sites.remove(at);
-            } else {
-                at += 1;
+                None => at += 1,
             }
         }
-        if out.terms.is_empty() {
-            out.sites.clear();
+        if terms.is_empty() {
+            sites.clear();
         }
-        out
+        Self {
+            n,
+            dim,
+            sites,
+            terms,
+        }
+    }
+    /// `Some(A)` when the operator is `A ⊗ 1` on slot `at`.
+    fn strip_identity(terms: &Terms, at: usize, dim: u32) -> Option<Terms> {
+        if !terms.len().is_multiple_of(dim as usize) {
+            return None;
+        }
+        let mut reduced: BTreeMap<Vec<(u32, u32)>, (u32, &Cyclotomic)> = BTreeMap::new();
+        for (term, c) in terms {
+            if term[at].0 != term[at].1 {
+                return None;
+            }
+            let mut rest = term.clone();
+            rest.remove(at);
+            let entry = reduced.entry(rest).or_insert((0, c));
+            if entry.1 != c {
+                return None;
+            }
+            entry.0 += 1;
+        }
+        reduced
+            .into_iter()
+            .map(|(t, (count, c))| (count == dim).then(|| (t, c.clone())))
+            .collect()
     }
     pub fn order(&self) -> u32 {
         self.n
@@ -151,44 +173,69 @@ impl MatrixUnitOp {
     }
     pub fn trace(&self, total_sites: usize) -> Cyclotomic {
         assert!(total_sites >= self.sites.len());
-        let mut result = Cyclotomic::zero(self.n);
-        for (t, c) in &self.terms {
-            if t.iter().all(|(i, j)| i == j) {
-                result = &result + c;
-            }
-        }
-        for _ in self.sites.len()..total_sites {
-            result = &result * &Cyclotomic::from_i64(self.n, self.dim.into());
-        }
-        result
+        let diagonal = self
+            .terms
+            .iter()
+            .filter(|(t, _)| t.iter().all(|(i, j)| i == j))
+            .fold(Cyclotomic::zero(self.n), |acc, (_, c)| &acc + c);
+        let idle = u32::try_from(total_sites - self.sites.len()).expect("site count fits u32");
+        &diagonal * &Cyclotomic::from_i64(self.n, self.dim.into()).pow(idle)
     }
-    fn metric_operator(&self, metric: &[Cyclotomic]) -> Option<Self> {
-        if metric.len() != self.dim as usize
-            || metric
-                .iter()
-                .any(|c| c.order() != self.n || c.is_zero() || c.conj() != *c)
-        {
-            return None;
-        }
-        Some(self.sites.iter().fold(self.identity_like(), |op, &s| {
-            op.tensor_product(&Self::diag(self.n, self.dim, s, metric))
-        }))
-    }
-    /// Checks η_i B_ij = conjugate(B_ji) η_j on the full support.
     /// A metric must be real, nonsingular, and have one entry per local state.
-    pub fn is_metric_hermitian(&self, metric: &[Cyclotomic]) -> bool {
-        let Some(eta) = self.metric_operator(metric) else {
-            return false;
-        };
-        eta.mul(self) == self.adjoint().mul(&eta)
+    fn is_valid_metric(&self, metric: &[Cyclotomic]) -> bool {
+        metric.len() == self.dim as usize
+            && metric
+                .iter()
+                .all(|c| c.order() == self.n && !c.is_zero() && c.conj() == *c)
     }
+    /// `(η_I, η_J)` for the matrix unit `|I⟩⟨J|`, with `η = ⊗_s diag(metric)`.
+    fn metric_weights(metric: &[Cyclotomic], term: &[(u32, u32)]) -> (Cyclotomic, Cyclotomic) {
+        let n = metric[0].order();
+        term.iter().fold(
+            (Cyclotomic::one(n), Cyclotomic::one(n)),
+            |(row, col), &(i, j)| (&row * &metric[i as usize], &col * &metric[j as usize]),
+        )
+    }
+    /// `η B = B† η`, i.e. `η_I B_IJ = conj(B_JI) η_J`, checked entrywise in `O(|terms|)`.
+    /// Sites outside the support contribute a common nonzero factor, so the support suffices.
+    pub fn is_metric_hermitian(&self, metric: &[Cyclotomic]) -> bool {
+        self.is_valid_metric(metric)
+            && self.terms.iter().all(|(t, c)| {
+                let transposed: Vec<_> = t.iter().map(|&(i, j)| (j, i)).collect();
+                self.terms.get(&transposed).is_some_and(|d| {
+                    let (row, col) = Self::metric_weights(metric, t);
+                    &row * c == &d.conj() * &col
+                })
+            })
+    }
+    /// `B† η B = η`, checked as `(η⁻¹ B† η) B = 1`. In finite dimension this already makes
+    /// `η⁻¹ B† η` the two-sided inverse, so `B η⁻¹ B† = η⁻¹` follows.
     pub fn is_metric_unitary(&self, metric: &[Cyclotomic]) -> bool {
-        let Some(eta) = self.metric_operator(metric) else {
+        if !self.is_valid_metric(metric) {
             return false;
+        }
+        // (η⁻¹ B† η)_IJ = conj(B_JI) η_J / η_I: one entry per term of B, same support.
+        let twisted = Self {
+            terms: self
+                .terms
+                .iter()
+                .map(|(t, c)| {
+                    let (row, col) = Self::metric_weights(metric, t);
+                    let entry = &(&c.conj() * &row) * &col.inv().expect("nonsingular metric");
+                    (t.iter().map(|&(i, j)| (j, i)).collect(), entry)
+                })
+                .collect(),
+            ..self.clone_shape()
         };
-        let inverse: Vec<_> = metric.iter().map(|c| c.inv().unwrap()).collect();
-        let inv = self.metric_operator(&inverse).unwrap();
-        self.adjoint().mul(&eta).mul(self) == eta && self.mul(&inv).mul(&self.adjoint()) == inv
+        twisted.mul(self) == self.identity_like()
+    }
+    fn clone_shape(&self) -> Self {
+        Self {
+            n: self.n,
+            dim: self.dim,
+            sites: self.sites.clone(),
+            terms: Terms::new(),
+        }
     }
 }
 
@@ -208,26 +255,29 @@ impl OperatorAlgebra for MatrixUnitOp {
     }
     fn add(&self, rhs: &Self) -> Self {
         let sites = self.union(rhs);
-        Self::from_terms(
-            self.n,
-            self.dim,
-            sites.clone(),
-            self.expanded(&sites)
-                .into_iter()
-                .chain(rhs.expanded(&sites)),
-        )
+        let mut terms = self.expanded(&sites);
+        for (t, c) in rhs.expanded(&sites) {
+            accumulate(&mut terms, t, c);
+        }
+        Self::canonical(self.n, self.dim, sites, terms)
     }
     fn neg(&self) -> Self {
         self.scale(&Cyclotomic::from_i64(self.n, -1))
     }
+    /// Scaling by a nonzero factor keeps the support minimal.
     fn scale(&self, by: &Cyclotomic) -> Self {
         assert_eq!(by.order(), self.n);
-        Self::from_terms(
-            self.n,
-            self.dim,
-            self.sites.clone(),
-            self.terms.iter().map(|(t, c)| (t.clone(), c * by)),
-        )
+        if by.is_zero() {
+            return self.zero_like();
+        }
+        Self {
+            terms: self
+                .terms
+                .iter()
+                .map(|(t, c)| (t.clone(), c * by))
+                .collect(),
+            ..self.clone_shape()
+        }
     }
     fn mul(&self, rhs: &Self) -> Self {
         let sites = self.union(rhs);
@@ -240,35 +290,42 @@ impl OperatorAlgebra for MatrixUnitOp {
                 )
             })
             .collect();
-        let mut terms = BTreeMap::new();
+        // Index rhs by its row indices on the shared sites, so each lhs term meets only
+        // the rhs terms it contracts with: cost follows the output, not |lhs|·|rhs|.
+        let shared: Vec<_> = slots.iter().filter_map(|&(i, j)| Some((i?, j?))).collect();
+        let mut by_row: BTreeMap<Vec<u32>, Vec<(&Key, &Cyclotomic)>> = BTreeMap::new();
+        for (b, cb) in &rhs.terms {
+            let key = shared.iter().map(|&(_, j)| b[j].0).collect();
+            by_row.entry(key).or_default().push((b, cb));
+        }
+        let mut terms = Terms::new();
         for (a, ca) in &self.terms {
-            for (b, cb) in &rhs.terms {
-                let mut t = Vec::new();
-                for &(i, j) in &slots {
-                    match (i, j) {
-                        (Some(i), Some(j)) if a[i].1 == b[j].0 => t.push((a[i].0, b[j].1)),
-                        (Some(_), Some(_)) => break,
-                        (Some(i), None) => t.push(a[i]),
-                        (None, Some(j)) => t.push(b[j]),
-                        _ => unreachable!(),
-                    }
-                }
-                if t.len() == sites.len() {
-                    accumulate(&mut terms, t, ca * cb);
-                }
+            let key: Vec<_> = shared.iter().map(|&(i, _)| a[i].1).collect();
+            for &(b, cb) in by_row.get(&key).into_iter().flatten() {
+                let t = slots
+                    .iter()
+                    .map(|&slot| match slot {
+                        (Some(i), Some(j)) => (a[i].0, b[j].1),
+                        (Some(i), None) => a[i],
+                        (None, Some(j)) => b[j],
+                        (None, None) => unreachable!("slots come from the union"),
+                    })
+                    .collect();
+                accumulate(&mut terms, t, ca * cb);
             }
         }
-        Self::from_terms(self.n, self.dim, sites, terms)
+        Self::canonical(self.n, self.dim, sites, terms)
     }
+    /// Transposition keeps keys distinct and the support minimal.
     fn adjoint(&self) -> Self {
-        Self::from_terms(
-            self.n,
-            self.dim,
-            self.sites.clone(),
-            self.terms
+        Self {
+            terms: self
+                .terms
                 .iter()
-                .map(|(t, c)| (t.iter().map(|&(i, j)| (j, i)).collect(), c.conj())),
-        )
+                .map(|(t, c)| (t.iter().map(|&(i, j)| (j, i)).collect(), c.conj()))
+                .collect(),
+            ..self.clone_shape()
+        }
     }
 }
 
@@ -390,6 +447,41 @@ mod tests {
         let phase = MatrixUnitOp::identity(10, 2).scale(&Cyclotomic::root(10, 1));
         assert!(phase.is_metric_unitary(&metric));
         assert!(!phase.is_metric_hermitian(&metric));
+    }
+
+    #[test]
+    fn metric_checks_stay_sparse_on_twelve_sites() {
+        // `η = ⊗ diag(1, 2, 2)` on 12 sites has 3¹² terms; the checks never build it.
+        let n = 4;
+        let c = |k| Cyclotomic::from_i64(n, k);
+        let metric = [c(1), c(2), c(2)];
+        let sites: Vec<u32> = (0..12).collect();
+        let up = vec![(1, 0); 12];
+        let down = vec![(0, 1); 12];
+        // η_I B_IJ = conj(B_JI) η_J with η_I = 2¹², η_J = 1.
+        let b =
+            MatrixUnitOp::from_terms(n, 3, sites.clone(), [(up.clone(), c(1)), (down, c(4096))]);
+        assert!(b.is_metric_hermitian(&metric));
+        assert!(!b.is_hermitian());
+        let one_sided = MatrixUnitOp::from_terms(n, 3, sites.clone(), [(up, c(1))]);
+        assert!(!one_sided.is_metric_hermitian(&metric));
+        // A swap of the two weight-2 states on every site preserves η. A unitary has at
+        // least d^k terms on its support, so this check is kept to six sites.
+        let swap = (0..6).fold(MatrixUnitOp::identity(n, 3), |op, s| {
+            op.tensor_product(&MatrixUnitOp::from_terms(
+                n,
+                3,
+                vec![s],
+                [
+                    (vec![(0, 0)], c(1)),
+                    (vec![(1, 2)], c(1)),
+                    (vec![(2, 1)], c(1)),
+                ],
+            ))
+        });
+        assert_eq!(swap.sites(), &sites[..6]);
+        assert!(swap.is_metric_unitary(&metric));
+        assert!(swap.is_metric_hermitian(&metric));
     }
 
     fn as_qudit(op: &MatrixUnitOp, group: &FinGroup) -> QuditOp {
