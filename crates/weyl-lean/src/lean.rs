@@ -120,11 +120,19 @@ pub struct LeanProject {
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 impl LeanProject {
-    /// The project at `WEYL_LEAN_DIR`, or `lean/` of the repository this crate was built
-    /// from.
+    /// The project at `WEYL_LEAN_DIR`; else `lean/` beside the `bin/` that holds the
+    /// running executable (the layout of a release archive); else `lean/` of the
+    /// repository this crate was built from.
     pub fn discover() -> Self {
+        let installed = || {
+            let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+            let dir = exe.parent()?.parent()?.join("lean");
+            dir.join("lakefile.toml").is_file().then_some(dir)
+        };
         let dir = std::env::var_os("WEYL_LEAN_DIR")
+            .filter(|v| !v.is_empty())
             .map(PathBuf::from)
+            .or_else(installed)
             .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lean"));
         Self { dir }
     }
@@ -148,16 +156,20 @@ impl LeanProject {
             .join(".lake/packages/mathlib/.lake/build/lib")
             .is_dir()
         {
-            return Some(
-                "Mathlib is not built: run `lake exe cache get` in the Lean project".to_string(),
-            );
+            return Some(format!(
+                "Mathlib is not built: run `lake exe cache get` in {}",
+                self.dir.display()
+            ));
         }
         if !self
             .dir
             .join(".lake/build/lib/lean/WeylLib.olean")
             .is_file()
         {
-            return Some("WeylLib is not built: run `lake build` in the Lean project".to_string());
+            return Some(format!(
+                "WeylLib is not built: run `lake build` in {}",
+                self.dir.display()
+            ));
         }
         match Command::new("lake").arg("--version").output() {
             Ok(out) if out.status.success() => None,

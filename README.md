@@ -89,7 +89,20 @@ but not implemented with a *Draft* badge.
 
 ## Install
 
-Weyl needs a recent stable Rust toolchain (edition 2024).
+Prebuilt `weylc` for Linux (x86_64, aarch64; static), macOS (Apple silicon, Intel) and
+Windows (x86_64):
+
+```console
+$ curl -fsSL https://www.weyl-lang.org/install.sh | sh        # macOS, Linux
+PS> irm https://www.weyl-lang.org/install.ps1 | iex           # Windows PowerShell
+$ weylc check ~/.weyl/examples/toric_boundary.weyl
+```
+
+The script installs into `~/.weyl` (`bin/weylc`, `examples/`, `lean/`) and adds
+`~/.weyl/bin` to `PATH`; set `WEYL_VERSION` or `WEYL_HOME` to change what or where.
+Archives and checksums are on the [releases page](https://github.com/weyl-lang/weyl/releases).
+
+To build from source, use a recent stable Rust toolchain (edition 2024):
 
 ```console
 $ git clone https://github.com/weyl-lang/weyl.git
@@ -103,7 +116,7 @@ The default build is pure Rust. Optional pieces need more:
 
 | Feature | Requirement |
 | --- | --- |
-| `weylc theorem`, `weylc diagram --lean` | Lean 4 via `elan`; run `lake exe cache get && lake build` in `lean/` |
+| `weylc theorem`, `weylc diagram --lean` | Lean 4 via `elan`; run `lake exe cache get && lake build` in `~/.weyl/lean` (or `lean/` of a checkout; override with `WEYL_LEAN_DIR`) |
 | `weylc export-ed` cross-check script | Python 3 with NumPy and SciPy |
 | `weyl-ffi` features `eigen`, `lapack`, `python` | Eigen headers and a C++17 compiler; libclang and LAPACK; Python development files |
 
