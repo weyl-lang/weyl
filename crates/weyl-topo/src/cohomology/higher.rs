@@ -1,0 +1,922 @@
+//! Normalized bar cochains and integral Smith reduction, with explicit basis maps.
+use super::Cocycle;
+use crate::group::FinGroup;
+use num_bigint::BigInt;
+use num_integer::Integer;
+use num_traits::{One, Signed, ToPrimitive, Zero};
+
+type Matrix = Vec<Vec<BigInt>>;
+
+#[derive(Debug, Clone)]
+pub struct NCocycle {
+    pub degree: usize,
+    pub order: u32,
+    pub den: u32,
+    pub values: Vec<u32>,
+}
+
+// A cochain is a function into U(1), so equality is exact equality of phases,
+// including when a trivialization needs a larger root-of-unity denominator.
+impl PartialEq for NCocycle {
+    fn eq(&self, other: &Self) -> bool {
+        self.same_phases(other)
+            || (self.degree == other.degree
+                && self.order == other.order
+                && self.den == other.den
+                && self.values == other.values)
+    }
+}
+impl Eq for NCocycle {}
+
+pub(crate) fn tuples(order: u32, degree: usize) -> impl Iterator<Item = Vec<u32>> {
+    (0..(order as usize).pow(degree as u32)).map(move |mut i| {
+        let mut a = vec![0; degree];
+        for x in a.iter_mut().rev() {
+            *x = (i % order as usize) as u32;
+            i /= order as usize;
+        }
+        a
+    })
+}
+fn index(a: &[u32], base: u32) -> usize {
+    a.iter().fold(0, |i, x| i * base as usize + *x as usize)
+}
+fn faces(g: &FinGroup, a: &[u32]) -> Vec<(Vec<u32>, i32)> {
+    let mut out = vec![(a[1..].to_vec(), 1)];
+    for i in 0..a.len() - 1 {
+        let mut b = a.to_vec();
+        b[i] = g.multiply(a[i], a[i + 1]);
+        b.remove(i + 1);
+        out.push((b, if i % 2 == 0 { -1 } else { 1 }));
+    }
+    out.push((
+        a[..a.len() - 1].to_vec(),
+        if a.len().is_multiple_of(2) { 1 } else { -1 },
+    ));
+    out
+}
+impl NCocycle {
+    pub fn trivial(order: u32, degree: usize) -> Self {
+        assert!(order > 0);
+        Self {
+            degree,
+            order,
+            den: 1,
+            values: vec![0; (order as usize).pow(degree as u32)],
+        }
+    }
+    pub fn value(&self, args: &[u32]) -> u32 {
+        assert_eq!(args.len(), self.degree);
+        assert!(args.iter().all(|x| *x < self.order));
+        self.values[index(args, self.order)]
+    }
+    fn valid(&self, g: &FinGroup) -> bool {
+        self.order == g.order
+            && self.den > 0
+            && u32::try_from(self.degree)
+                .ok()
+                .and_then(|d| (self.order as usize).checked_pow(d))
+                == Some(self.values.len())
+            && self.values.iter().all(|v| *v < self.den)
+    }
+    pub fn is_cocycle(&self, group: &FinGroup) -> bool {
+        self.valid(group)
+            && tuples(self.order, self.degree).all(|a| !a.contains(&0) || self.value(&a) == 0)
+            && self.coboundary(group).values.iter().all(|v| *v == 0)
+    }
+    pub fn coboundary(&self, group: &FinGroup) -> Self {
+        assert!(self.valid(group), "invalid cochain");
+        let values = tuples(self.order, self.degree + 1)
+            .map(|a| {
+                faces(group, &a).iter().fold(0i64, |v, (b, s)| {
+                    (v + i64::from(*s) * i64::from(self.value(b))).rem_euclid(i64::from(self.den))
+                }) as u32
+            })
+            .collect();
+        Self {
+            degree: self.degree + 1,
+            order: self.order,
+            den: self.den,
+            values,
+        }
+    }
+    pub fn restrict(&self, subgroup: &[u32]) -> Self {
+        assert!(
+            subgroup.first() == Some(&0)
+                && subgroup.windows(2).all(|x| x[0] < x[1])
+                && subgroup.iter().all(|x| *x < self.order),
+            "restriction needs a sorted element list starting with the identity"
+        );
+        Self {
+            degree: self.degree,
+            order: subgroup.len() as u32,
+            den: self.den,
+            values: tuples(subgroup.len() as u32, self.degree)
+                .map(|a| self.value(&a.iter().map(|i| subgroup[*i as usize]).collect::<Vec<_>>()))
+                .collect(),
+        }
+    }
+    pub fn slant(&self, group: &FinGroup, g: u32, centralizer: &[u32]) -> Cocycle {
+        assert_eq!(self.degree, 3);
+        assert!(self.is_cocycle(group));
+        assert_eq!(centralizer, group.centralizer(g));
+        let result = Cocycle {
+            order: centralizer.len() as u32,
+            den: self.den,
+            values: centralizer
+                .iter()
+                .flat_map(|&a| {
+                    centralizer.iter().map(move |&b| {
+                        (i64::from(self.value(&[g, a, b])) + i64::from(self.value(&[a, b, g]))
+                            - i64::from(self.value(&[a, g, b])))
+                        .rem_euclid(i64::from(self.den)) as u32
+                    })
+                })
+                .collect(),
+        };
+        assert!(result.is_cocycle(&group.subgroup(centralizer)));
+        result
+    }
+    /// Equality of phases, independent of the chosen root-of-unity denominator.
+    pub fn same_phases(&self, other: &Self) -> bool {
+        self.order == other.order
+            && self.degree == other.degree
+            && self.den > 0
+            && other.den > 0
+            && self.values.len() == other.values.len()
+            && self.values.iter().zip(&other.values).all(|(a, b)| {
+                u64::from(*a) * u64::from(other.den) == u64::from(*b) * u64::from(self.den)
+            })
+    }
+}
+
+fn bar(g: &FinGroup, degree: usize) -> Matrix {
+    let m = g.order - 1;
+    let cols = (m as usize).pow(degree as u32);
+    tuples(m, degree + 1)
+        .map(|a| {
+            let a: Vec<_> = a.iter().map(|x| x + 1).collect();
+            let mut row = vec![BigInt::zero(); cols];
+            for (b, s) in faces(g, &a) {
+                if !b.contains(&0) {
+                    let b: Vec<_> = b.iter().map(|x| x - 1).collect();
+                    row[index(&b, m)] += s;
+                }
+            }
+            row
+        })
+        .collect()
+}
+fn identity(n: usize) -> Matrix {
+    (0..n)
+        .map(|i| (0..n).map(|j| BigInt::from(i == j)).collect())
+        .collect()
+}
+struct Smith {
+    d: Vec<BigInt>,
+    v: Matrix,
+    inverse: Matrix,
+    rhs: Vec<BigInt>,
+}
+/// U A V = D. The optional right-hand side is transformed by U without storing U.
+fn smith(mut a: Matrix, cols: usize, mut rhs: Vec<BigInt>) -> Smith {
+    let mut v = identity(cols);
+    let mut inverse = v.clone();
+    let mut diagonal = Vec::new();
+    for t in 0..a.len().min(cols) {
+        let best = (t..a.len())
+            .flat_map(|r| (t..cols).map(move |c| (r, c)))
+            .filter(|&(r, c)| !a[r][c].is_zero())
+            .min_by_key(|&(r, c)| a[r][c].abs());
+        let Some((mut pr, mut pc)) = best else { break };
+        loop {
+            a.swap(t, pr);
+            if !rhs.is_empty() {
+                rhs.swap(t, pr);
+            }
+            for row in &mut a {
+                row.swap(t, pc);
+            }
+            for row in &mut v {
+                row.swap(t, pc);
+            }
+            inverse.swap(t, pc);
+            let pivot = a[t][t].clone();
+            let source = a[t].clone();
+            for r in t + 1..a.len() {
+                let q = &a[r][t] / &pivot;
+                if !q.is_zero() {
+                    for c in t..cols {
+                        a[r][c] -= &q * &source[c];
+                    }
+                    if !rhs.is_empty() {
+                        let x = &q * &rhs[t];
+                        rhs[r] -= x;
+                    }
+                }
+            }
+            for c in t + 1..cols {
+                let q = &a[t][c] / &pivot;
+                if q.is_zero() {
+                    continue;
+                }
+                for row in &mut a {
+                    let x = &q * &row[t];
+                    row[c] -= x;
+                }
+                for row in &mut v {
+                    let x = &q * &row[t];
+                    row[c] -= x;
+                }
+                let source = inverse[c].clone();
+                for (x, s) in inverse[t].iter_mut().zip(source) {
+                    *x += &q * s;
+                }
+            }
+            if let Some(r) = (t + 1..a.len()).find(|&r| !a[r][t].is_zero()) {
+                pr = r;
+                pc = t;
+                continue;
+            }
+            if let Some(c) = (t + 1..cols).find(|&c| !a[t][c].is_zero()) {
+                pr = t;
+                pc = c;
+                continue;
+            }
+            // Make the pivot divide the entire remaining block (Smith, not just diagonal form).
+            if let Some((r, _)) = (t + 1..a.len())
+                .flat_map(|r| (t + 1..cols).map(move |c| (r, c)))
+                .find(|&(r, c)| !(&a[r][c] % &pivot).is_zero())
+            {
+                let source = a[r].clone();
+                for (x, s) in a[t].iter_mut().zip(source) {
+                    *x += s;
+                }
+                if !rhs.is_empty() {
+                    let x = rhs[r].clone();
+                    rhs[t] += x;
+                }
+                pr = t;
+                pc = t;
+                continue;
+            }
+            break;
+        }
+        if a[t][t].is_negative() {
+            for x in &mut a[t] {
+                *x = -x.clone();
+            }
+            if !rhs.is_empty() {
+                rhs[t] = -rhs[t].clone();
+            }
+        }
+        diagonal.push(a[t][t].clone());
+    }
+    Smith {
+        d: diagonal,
+        v,
+        inverse,
+        rhs,
+    }
+}
+
+/// Find independent cyclic factors from the multiplication table, including relabelings.
+fn abelian_coordinates(g: &FinGroup) -> Option<(Vec<u32>, Vec<Vec<u32>>)> {
+    fn extend(
+        g: &FinGroup,
+        orders: Vec<u32>,
+        elements: Vec<(u32, Vec<u32>)>,
+    ) -> Option<(Vec<u32>, Vec<Vec<u32>>)> {
+        if elements.len() == g.order as usize {
+            let mut coords = vec![vec![]; g.order as usize];
+            for (e, c) in elements {
+                coords[e as usize] = c;
+            }
+            return Some((orders, coords));
+        }
+        let mut candidates: Vec<_> = (1..g.order).collect();
+        candidates.sort_by_key(|a| std::cmp::Reverse(g.element_order(*a)));
+        for a in candidates {
+            let m = g.element_order(a);
+            if elements.len() * m as usize > g.order as usize {
+                continue;
+            }
+            let mut next = Vec::new();
+            let mut seen = std::collections::BTreeSet::new();
+            for (e, c) in &elements {
+                for i in 0..m {
+                    let v = g.multiply(*e, g.power(a, i64::from(i)));
+                    let mut cs = c.clone();
+                    cs.push(i);
+                    seen.insert(v);
+                    next.push((v, cs));
+                }
+            }
+            if seen.len() != next.len() {
+                continue;
+            }
+            let mut os = orders.clone();
+            os.push(m);
+            if let Some(result) = extend(g, os, next) {
+                return Some(result);
+            }
+        }
+        None
+    }
+    extend(g, vec![], vec![(0, vec![])])
+}
+
+#[derive(Debug, Clone)]
+pub struct GroupCohomology {
+    group: FinGroup,
+    degree: usize,
+    invariants: Vec<u32>,
+    columns: Matrix,
+    rows: Matrix,
+    cyclic: Option<Vec<u32>>,
+    explicit: Option<Vec<NCocycle>>,
+    /// For explicit generators: the Smith basis and the generators' classes in it.
+    classifier: std::sync::OnceLock<Result<Box<Classifier>, String>>,
+}
+#[derive(Debug, Clone)]
+struct Classifier {
+    bar: GroupCohomology,
+    images: Vec<Vec<u32>>,
+}
+impl GroupCohomology {
+    pub fn compute(group: &FinGroup, degree: usize) -> Result<Self, String> {
+        if degree == 0 {
+            return Err("H⁰(G,U(1)) is U(1), not a finite group".into());
+        }
+        let power = u32::try_from(degree).map_err(|_| "degree exceeds address space")?;
+        if (group.order as usize)
+            .checked_pow(power)
+            .is_none_or(|n| n > 2_000_000)
+        {
+            return Err("cochain table exceeds two million entries".into());
+        }
+        if !group.validate() {
+            return Err("invalid group".into());
+        }
+        if let Some(generator) = (0..group.order).find(|a| group.element_order(*a) == group.order) {
+            let mut coords = vec![0; group.order as usize];
+            for i in 0..group.order {
+                coords[group.power(generator, i64::from(i)) as usize] = i;
+            }
+            let mut out = Self {
+                group: group.clone(),
+                degree,
+                invariants: vec![],
+                columns: vec![],
+                rows: vec![],
+                cyclic: Some(coords.clone()),
+                explicit: Some(vec![]),
+                classifier: Default::default(),
+            };
+            if degree % 2 == 1 && group.order > 1 {
+                let m = group.order;
+                let values = tuples(m, degree)
+                    .map(|a| {
+                        a[1..]
+                            .chunks(2)
+                            .fold(u64::from(coords[a[0] as usize]), |v, p| {
+                                v * u64::from((coords[p[0] as usize] + coords[p[1] as usize]) / m)
+                                    % u64::from(m)
+                            }) as u32
+                    })
+                    .collect();
+                out.invariants.push(m);
+                out.explicit.as_mut().unwrap().push(NCocycle {
+                    degree,
+                    order: m,
+                    den: m,
+                    values,
+                });
+            }
+            return Ok(out);
+        }
+        if degree == 3 && group.is_abelian() {
+            let (orders, coords) =
+                abelian_coordinates(group).ok_or("failed to decompose abelian group")?;
+            let mut inv = Vec::new();
+            let mut generators = Vec::new();
+            let mut add = |d: u32, den: u32, f: &dyn Fn(&[Vec<u32>]) -> u32| {
+                if d > 1 {
+                    inv.push(d);
+                    generators.push(NCocycle {
+                        degree: 3,
+                        order: group.order,
+                        den,
+                        values: tuples(group.order, 3)
+                            .map(|a| {
+                                f(&a.iter()
+                                    .map(|x| coords[*x as usize].clone())
+                                    .collect::<Vec<_>>())
+                                    % den
+                            })
+                            .collect(),
+                    });
+                }
+            };
+            for i in 0..orders.len() {
+                let m = orders[i];
+                add(m, m, &|a| a[0][i] * ((a[1][i] + a[2][i]) / m));
+                for j in i + 1..orders.len() {
+                    let n = orders[j];
+                    add(m.gcd(&n), n, &|a| a[0][j] * ((a[1][i] + a[2][i]) / m));
+                    for (k, &p) in orders.iter().enumerate().skip(j + 1) {
+                        let d = m.gcd(&n).gcd(&p);
+                        add(d, d, &|a| {
+                            ((u64::from(a[0][i]) * u64::from(a[1][j]) * u64::from(a[2][k]))
+                                % u64::from(d)) as u32
+                        });
+                    }
+                }
+            }
+            let mut factors: Vec<_> = inv.into_iter().zip(generators).collect();
+            factors.sort_by_key(|(d, _)| *d);
+            let (inv, generators): (Vec<_>, Vec<_>) = factors.into_iter().unzip();
+            if generators.iter().any(|w| !w.is_cocycle(group)) {
+                return Err("abelian representative failed cocycle identity".into());
+            }
+            return Ok(Self {
+                group: group.clone(),
+                degree,
+                invariants: inv,
+                columns: vec![],
+                rows: vec![],
+                cyclic: None,
+                explicit: Some(generators),
+                classifier: Default::default(),
+            });
+        }
+        Self::compute_bar(group, degree)
+    }
+    fn compute_bar(group: &FinGroup, degree: usize) -> Result<Self, String> {
+        let power = u32::try_from(degree).map_err(|_| "degree exceeds address space")?;
+        let cols = (group.order as usize - 1)
+            .checked_pow(power)
+            .ok_or("bar resolution exceeds address space")?;
+        let rows = cols
+            .checked_mul(group.order as usize - 1)
+            .ok_or("bar resolution exceeds address space")?;
+        if cols.checked_mul(rows).is_none_or(|x| x > 20_000_000) {
+            return Err("bar resolution exceeds the 20 million entry budget".into());
+        }
+        let s = smith(bar(group, degree), cols, vec![]);
+        let mut out = Self {
+            group: group.clone(),
+            degree,
+            invariants: vec![],
+            columns: vec![],
+            rows: vec![],
+            cyclic: None,
+            explicit: None,
+            classifier: Default::default(),
+        };
+        for (i, d) in s.d.iter().enumerate() {
+            if d > &BigInt::one() {
+                out.invariants
+                    .push(d.to_u32().ok_or("cohomology invariant exceeds u32")?);
+                out.columns.push(s.v.iter().map(|r| r[i].clone()).collect());
+                out.rows.push(s.inverse[i].clone());
+            }
+        }
+        for i in 0..out.invariants.len() {
+            let w = out.generator(i)?;
+            if !w.is_cocycle(group) {
+                return Err("Smith representative failed cocycle identity".into());
+            }
+        }
+        Ok(out)
+    }
+    pub fn invariants(&self) -> &[u32] {
+        &self.invariants
+    }
+    pub fn size(&self) -> u64 {
+        self.invariants.iter().fold(1u64, |a, d| {
+            a.checked_mul(u64::from(*d))
+                .expect("cohomology order exceeds u64")
+        })
+    }
+    /// Zero-based index of a cyclic factor.
+    pub fn generator(&self, k: usize) -> Result<NCocycle, String> {
+        if k >= self.invariants.len() {
+            return Err("generator index out of range".into());
+        }
+        let mut class = vec![0; self.invariants.len()];
+        class[k] = 1;
+        Ok(self.cocycle(&class))
+    }
+    pub fn cocycle(&self, class: &[u32]) -> NCocycle {
+        assert_eq!(class.len(), self.invariants.len());
+        if let Some(gens) = &self.explicit {
+            let den = gens.iter().fold(1u32, |a, g| a.lcm(&g.den));
+            let values = (0..(self.group.order as usize).pow(self.degree as u32))
+                .map(|at| {
+                    gens.iter().zip(class).fold(0u64, |v, (g, k)| {
+                        (v + u64::from(*k) * u64::from(g.values[at]) * u64::from(den / g.den))
+                            % u64::from(den)
+                    }) as u32
+                })
+                .collect();
+            return NCocycle {
+                degree: self.degree,
+                order: self.group.order,
+                den,
+                values,
+            };
+        }
+        let den = self.invariants.iter().fold(1u32, |a, d| a.lcm(d));
+        let values = tuples(self.group.order, self.degree)
+            .map(|a| {
+                if a.contains(&0) {
+                    return 0;
+                }
+                let b: Vec<_> = a.iter().map(|x| x - 1).collect();
+                let at = index(&b, self.group.order - 1);
+                class
+                    .iter()
+                    .enumerate()
+                    .fold(BigInt::zero(), |s, (i, k)| {
+                        s + BigInt::from(*k) * &self.columns[i][at] * (den / self.invariants[i])
+                    })
+                    .mod_floor(&BigInt::from(den))
+                    .to_u32()
+                    .unwrap()
+            })
+            .collect();
+        NCocycle {
+            degree: self.degree,
+            order: self.group.order,
+            den,
+            values,
+        }
+    }
+    /// Coordinates of the class of `w` in the cyclic factors. `Err` when `w` is not a
+    /// normalized cocycle of this degree on this group, or when the Smith classifier
+    /// needed for explicit (Künneth) generators exceeds the bar-resolution budget.
+    pub fn class_of(&self, w: &NCocycle) -> Result<Vec<u32>, String> {
+        if w.degree != self.degree || !w.is_cocycle(&self.group) {
+            return Err(format!(
+                "not a normalized {}-cocycle on {}",
+                self.degree, self.group.name
+            ));
+        }
+        let inexact = || "class coordinate is not integral".to_string();
+        if let Some(coords) = &self.cyclic {
+            if self.invariants.is_empty() {
+                return Ok(vec![]);
+            }
+            let generator = coords.iter().position(|x| *x == 1).ok_or_else(inexact)? as u32;
+            let total =
+                tuples(self.group.order, (self.degree - 1) / 2).fold(BigInt::zero(), |sum, bs| {
+                    let mut args = vec![generator];
+                    for b in bs {
+                        args.extend([b, generator]);
+                    }
+                    sum + w.value(&args)
+                }) * self.group.order;
+            let (q, r) = total.div_rem(&BigInt::from(w.den));
+            return if r.is_zero() {
+                Ok(vec![
+                    q.mod_floor(&BigInt::from(self.group.order))
+                        .to_u32()
+                        .unwrap(),
+                ])
+            } else {
+                Err(inexact())
+            };
+        }
+        if let Some(gens) = &self.explicit {
+            // Classify in a Smith basis, then solve the finite change of generators over Z.
+            let Classifier { bar, images } = &**self
+                .classifier
+                .get_or_init(|| {
+                    let bar = Self::compute_bar(&self.group, self.degree)
+                        .map_err(|e| format!("cannot classify on {}: {e}", self.group.name))?;
+                    let images = gens
+                        .iter()
+                        .map(|g| bar.class_of(g))
+                        .collect::<Result<_, _>>()?;
+                    Ok(Box::new(Classifier { bar, images }))
+                })
+                .as_ref()
+                .map_err(Clone::clone)?;
+            let target = bar.class_of(w)?;
+            let k = gens.len();
+            let r = target.len();
+            let matrix = (0..r)
+                .map(|i| {
+                    (0..k + r)
+                        .map(|j| {
+                            if j < k {
+                                BigInt::from(images[j][i])
+                            } else if j - k == i {
+                                -BigInt::from(bar.invariants[i])
+                            } else {
+                                BigInt::zero()
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            let s = smith(
+                matrix,
+                k + r,
+                target.into_iter().map(BigInt::from).collect(),
+            );
+            let y: Vec<_> = s
+                .rhs
+                .iter()
+                .zip(&s.d)
+                .map(|(v, d)| {
+                    let (q, r) = v.div_rem(d);
+                    r.is_zero().then_some(q).ok_or_else(inexact)
+                })
+                .collect::<Result<_, _>>()?;
+            return Ok((0..k)
+                .map(|i| {
+                    s.v[i]
+                        .iter()
+                        .zip(&y)
+                        .fold(BigInt::zero(), |a, (v, y)| a + v * y)
+                        .mod_floor(&BigInt::from(self.invariants[i]))
+                        .to_u32()
+                        .unwrap()
+                })
+                .collect());
+        }
+        let entries: Vec<_> = tuples(self.group.order - 1, self.degree)
+            .map(|a| w.value(&a.iter().map(|x| x + 1).collect::<Vec<_>>()))
+            .collect();
+        self.rows
+            .iter()
+            .zip(&self.invariants)
+            .map(|(row, d)| {
+                let s = row
+                    .iter()
+                    .zip(&entries)
+                    .fold(BigInt::zero(), |a, (r, x)| a + r * BigInt::from(*x))
+                    * BigInt::from(*d);
+                let (q, r) = s.div_rem(&BigInt::from(w.den));
+                r.is_zero()
+                    .then(|| q.mod_floor(&BigInt::from(*d)).to_u32().unwrap())
+                    .ok_or_else(inexact)
+            })
+            .collect()
+    }
+    pub fn are_cohomologous(&self, a: &NCocycle, b: &NCocycle) -> Result<bool, String> {
+        Ok(self.class_of(a)? == self.class_of(b)?)
+    }
+}
+
+pub fn trivializes_on_subgroup(
+    omega: &NCocycle,
+    group: &FinGroup,
+    subgroup: &[u32],
+) -> Result<Option<NCocycle>, String> {
+    if omega.degree != 3 || !omega.is_cocycle(group) {
+        return Err("expected a normalized 3-cocycle".into());
+    }
+    if !group.is_subgroup(subgroup) {
+        return Err("expected a sorted subgroup containing identity 0".into());
+    }
+    let g = group.subgroup(subgroup);
+    let w = omega.restrict(subgroup);
+    let cols = (g.order as usize - 1).pow(2);
+    let rhs = tuples(g.order - 1, 3)
+        .map(|a| BigInt::from(w.value(&a.iter().map(|x| x + 1).collect::<Vec<_>>())))
+        .collect();
+    let s = smith(bar(&g, 2), cols, rhs);
+    if s.rhs
+        .iter()
+        .skip(s.d.len())
+        .any(|r| !r.mod_floor(&BigInt::from(w.den)).is_zero())
+    {
+        return Ok(None);
+    }
+    let den =
+        s.d.iter()
+            .fold(BigInt::from(w.den), |a, d| a.lcm(&(d * w.den)));
+    let den_u32 = den.to_u32().ok_or("witness denominator exceeds u32")?;
+    let coords: Vec<_> =
+        s.d.iter()
+            .zip(&s.rhs)
+            .map(|(d, r)| r * (&den / (d * w.den)))
+            .collect();
+    let mut psi = NCocycle::trivial(g.order, 2);
+    psi.den = den_u32;
+    for a in tuples(g.order - 1, 2) {
+        let i = index(&a, g.order - 1);
+        let full: Vec<_> = a.iter().map(|x| x + 1).collect();
+        psi.values[index(&full, g.order)] = s.v[i]
+            .iter()
+            .zip(&coords)
+            .fold(BigInt::zero(), |t, (v, x)| t + v * x)
+            .mod_floor(&den)
+            .to_u32()
+            .unwrap();
+    }
+    // Reduce the representation when possible, keeping the input denominator for exact equality.
+    if den_u32.is_multiple_of(w.den) {
+        let scale = den_u32 / w.den;
+        if psi.values.iter().all(|v| v % scale == 0) {
+            psi.den = w.den;
+            for v in &mut psi.values {
+                *v /= scale;
+            }
+        }
+    }
+    if !psi.coboundary(&g).same_phases(&w) {
+        return Err("boundary witness failed coboundary identity".into());
+    }
+    Ok(Some(psi))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn trivialization_can_require_more_roots_of_unity() {
+        let g = FinGroup::direct_product(&FinGroup::cyclic(2), &FinGroup::cyclic(2));
+        let beta = crate::cohomology::SecondCohomology::compute(&g)
+            .unwrap()
+            .cocycle(&[1]);
+        let psi = NCocycle {
+            degree: 2,
+            order: g.order,
+            den: 4,
+            values: beta.values,
+        };
+        let mut w = psi.coboundary(&g);
+        assert!(w.values.iter().all(|x| x % 2 == 0));
+        w.den /= 2;
+        for x in &mut w.values {
+            *x /= 2;
+        }
+        let witness = trivializes_on_subgroup(&w, &g, &[0, 1, 2, 3])
+            .unwrap()
+            .unwrap();
+        assert_eq!(witness.coboundary(&g), w);
+        assert_eq!(
+            GroupCohomology::compute(&g, 3).unwrap().class_of(&w),
+            Ok(vec![0; 3])
+        );
+    }
+
+    #[test]
+    fn cyclic_periodicity_and_abelian_kunneth_generators() {
+        for degree in 1..=6 {
+            let g = FinGroup::cyclic(3);
+            let h = GroupCohomology::compute(&g, degree).unwrap();
+            assert_eq!(h.size(), if degree % 2 == 1 { 3 } else { 1 });
+            if degree % 2 == 1 {
+                let w = h.generator(0).unwrap();
+                assert!(w.is_cocycle(&g));
+                assert_eq!(h.class_of(&w), Ok(vec![1]));
+            }
+        }
+        let z2 = FinGroup::cyclic(2);
+        for g in [
+            FinGroup::direct_product(&FinGroup::cyclic(4), &z2),
+            FinGroup::direct_product(&FinGroup::direct_product(&z2, &z2), &z2),
+        ] {
+            let h = GroupCohomology::compute(&g, 3).unwrap();
+            assert_eq!(h.size(), if g.exponent() == 4 { 16 } else { 128 });
+            for k in 0..h.size() {
+                let mut remainder = k;
+                let class: Vec<_> = h
+                    .invariants()
+                    .iter()
+                    .map(|d| {
+                        let c = (remainder % u64::from(*d)) as u32;
+                        remainder /= u64::from(*d);
+                        c
+                    })
+                    .collect();
+                let w = h.cocycle(&class);
+                assert!(w.is_cocycle(&g));
+                assert_eq!(h.class_of(&w), Ok(class));
+            }
+        }
+        let g = FinGroup::dihedral(4);
+        let h = GroupCohomology::compute(&g, 3).unwrap();
+        assert_eq!(h.invariants(), [2, 2, 4]);
+        for i in 0..3 {
+            let mut class = vec![0; 3];
+            class[i] = 1;
+            assert_eq!(h.class_of(&h.generator(i).unwrap()), Ok(class));
+        }
+    }
+
+    #[test]
+    fn higher_groups_and_representatives() {
+        let z2 = FinGroup::cyclic(2);
+        let v4 = FinGroup::direct_product(&z2, &z2);
+        for (g, n, expected) in [
+            (z2.clone(), 3, vec![2]),
+            (FinGroup::cyclic(3), 3, vec![3]),
+            (v4.clone(), 3, vec![2, 2, 2]),
+            (FinGroup::symmetric(3), 3, vec![6]),
+            (z2, 4, vec![]),
+            (v4, 4, vec![2, 2]),
+        ] {
+            let h = GroupCohomology::compute(&g, n).unwrap();
+            assert_eq!(h.invariants(), expected, "{} H{n}", g.name);
+            for k in 0..h.invariants.len() {
+                let w = h.generator(k).unwrap();
+                assert!(w.is_cocycle(&g));
+                let mut c = vec![0; expected.len()];
+                c[k] = 1;
+                assert_eq!(h.class_of(&w), Ok(c));
+            }
+            let mut cochain = NCocycle::trivial(g.order, n - 1);
+            cochain.den = 5;
+            for a in tuples(g.order, n - 1) {
+                if !a.contains(&0) {
+                    cochain.values[index(&a, g.order)] = (index(&a, g.order) % 5) as u32;
+                }
+            }
+            assert_eq!(
+                h.class_of(&cochain.coboundary(&g)),
+                Ok(vec![0; expected.len()])
+            );
+            if n == 3 {
+                let all: Vec<_> = (0..g.order).collect();
+                let w = cochain.coboundary(&g);
+                let psi = trivializes_on_subgroup(&w, &g, &all).unwrap().unwrap();
+                assert_eq!(psi.coboundary(&g), w);
+                for k in 0..expected.len() {
+                    let w = h.generator(k).unwrap();
+                    assert!(trivializes_on_subgroup(&w, &g, &all).unwrap().is_none());
+                    let psi = trivializes_on_subgroup(&w, &g, &[0]).unwrap().unwrap();
+                    assert_eq!(psi.coboundary(&g.subgroup(&[0])), w.restrict(&[0]));
+                }
+            }
+        }
+    }
+
+    /// Every class survives the addition of a coboundary with a different denominator,
+    /// on the cyclic (periodic), Künneth and Smith paths alike.
+    #[test]
+    fn classes_are_invariant_under_coboundaries() {
+        let shift = |w: &NCocycle, g: &FinGroup, seed: usize| {
+            let mut c = NCocycle::trivial(g.order, w.degree - 1);
+            c.den = 12;
+            for a in tuples(g.order, w.degree - 1).filter(|a| !a.contains(&0)) {
+                let i = index(&a, g.order);
+                c.values[i] = ((i * i + 7 * i + 13 * seed) % 12) as u32;
+            }
+            let d = c.coboundary(g);
+            let den = w.den.lcm(&d.den);
+            NCocycle {
+                values: w
+                    .values
+                    .iter()
+                    .zip(&d.values)
+                    .map(|(x, y)| (x * (den / w.den) + y * (den / d.den)) % den)
+                    .collect(),
+                den,
+                ..w.clone()
+            }
+        };
+        for (g, n) in [
+            (FinGroup::cyclic(3), 5),
+            (FinGroup::cyclic(4), 5),
+            (
+                FinGroup::direct_product(&FinGroup::cyclic(4), &FinGroup::cyclic(2)),
+                3,
+            ),
+            (FinGroup::symmetric(3), 3),
+        ] {
+            let h = GroupCohomology::compute(&g, n).unwrap();
+            for k in 0..h.size() {
+                let mut r = k;
+                let class: Vec<_> = h
+                    .invariants()
+                    .iter()
+                    .map(|d| {
+                        let c = (r % u64::from(*d)) as u32;
+                        r /= u64::from(*d);
+                        c
+                    })
+                    .collect();
+                let w = shift(&h.cocycle(&class), &g, k as usize);
+                assert_eq!(h.class_of(&w), Ok(class), "{} H{n}", g.name);
+            }
+        }
+    }
+
+    #[test]
+    fn classifier_budget_is_an_error_not_a_class() {
+        let z4 = FinGroup::cyclic(4);
+        let g = FinGroup::direct_product(&z4, &z4);
+        let h = GroupCohomology::compute(&g, 3).unwrap();
+        assert_eq!(h.invariants(), [4, 4, 4]);
+        let w = h.generator(0).unwrap();
+        assert!(w.is_cocycle(&g));
+        assert!(h.class_of(&w).unwrap_err().contains("budget"));
+        assert!(h.are_cohomologous(&w, &w).is_err());
+    }
+}

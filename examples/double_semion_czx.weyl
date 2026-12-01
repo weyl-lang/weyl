@@ -1,0 +1,24 @@
+model Double Semion, group-cohomology SPT, and CZX boundary symmetry
+
+ω ≔ generator 1 of H³(ℤ₂, U(1))
+𝒞 ≔ D^ω(ℤ₂)
+define K ≔ {1}
+given Λ : honeycomb lattice on a torus (circumference 2, height 2)
+define H_dw ≔ LevinWen(Vec_ℤ₂^ω, Λ)
+define H_spt ≔ SPT(ℤ₂, ω)
+-- The bulk symmetry is on-site; the edge action derived from ω is CZX (up to on-site Z).
+define U_edge ≔ EdgeSymmetry(ω, 4)
+define ψ ≔ trivialization of ω on K
+
+claim ω ~ ω
+claim boundary K admissible for D^ω(ℤ₂)
+claim ∂Λ condenses (K, ψ)
+claim H_dw : Hermitian
+claim all terms of H_dw commute
+claim dim ground space of H_dw = 4
+claim H_spt : Hermitian
+claim all terms of H_spt commute
+claim dim ground space of H_spt = 1
+claim [U_g, H_spt] = 0
+claim g ↦ U_g : representation of ℤ₂
+claim U_edge² = I

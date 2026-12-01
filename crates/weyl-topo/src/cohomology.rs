@@ -418,3 +418,6 @@ mod tests {
         assert!(!broken.is_cocycle(&v4));
     }
 }
+
+mod higher;
+pub use higher::{GroupCohomology, NCocycle, trivializes_on_subgroup};

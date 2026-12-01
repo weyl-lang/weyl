@@ -103,6 +103,10 @@ pub enum TokenKind {
     Eq,
     /// `≈` or `~=`
     Approx,
+    /// `~`, equality of cohomology classes.
+    Cohomologous,
+    /// `×`, a direct product of groups.
+    Cross,
     /// `+`
     Plus,
     /// `−` (Unicode minus) or `-` (ASCII minus)
@@ -217,6 +221,8 @@ impl TokenKind {
             Self::Act => Some("▷"),
             Self::RBracketPlus => Some("]₊"),
             Self::Approx => Some("≈"),
+            Self::Cohomologous => Some("~"),
+            Self::Cross => Some("×"),
             Self::Cdot => Some("·"),
             Self::Le => Some("≤"),
             Self::Ge => Some("≥"),

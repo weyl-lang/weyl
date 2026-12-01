@@ -109,10 +109,22 @@ impl<'a> Parser<'a> {
         None
     }
 
+    fn is_bare_definition_at(&self, at: usize) -> bool {
+        self.tokens
+            .get(at)
+            .is_some_and(|t| t.kind == TokenKind::Ident)
+            && self
+                .tokens
+                .iter()
+                .skip(at + 1)
+                .find(|t| t.kind != TokenKind::Whitespace)
+                .is_some_and(|t| t.kind == TokenKind::ColonEq)
+    }
+
     /// Check whether advancing across trivia reaches a NEW top-level statement boundary.
     ///
     /// A statement boundary occurs at EOF, or after a newline when the next non-trivia token
-    /// is one of the 12 statement-leading keywords, or after a blank line.
+    /// is a statement-leading keyword or bare definition, or after a blank line.
     fn at_stmt_boundary(&self) -> bool {
         let mut i = self.pos;
         let mut newlines = 0usize;
@@ -127,7 +139,7 @@ impl<'a> Parser<'a> {
                     if newlines >= 2 {
                         return true;
                     }
-                    if newlines >= 1 && k.is_stmt_keyword() {
+                    if newlines >= 1 && (k.is_stmt_keyword() || self.is_bare_definition_at(i)) {
                         return true;
                     }
                     return false;
@@ -207,6 +219,9 @@ impl<'a> Parser<'a> {
                 Some(TokenKind::KwUnits) => self.parse_simple_stmt(SyntaxKind::UnitsStmt),
                 Some(TokenKind::KwGiven) => self.parse_given_stmt(),
                 Some(TokenKind::KwDefine) => self.parse_define_stmt(),
+                Some(TokenKind::Ident) if self.is_bare_definition_at(self.pos) => {
+                    self.parse_define_stmt()
+                }
                 Some(TokenKind::KwClaim) => self.parse_claim_stmt(),
                 Some(TokenKind::KwCheck) => self.parse_simple_stmt(SyntaxKind::CheckStmt),
                 Some(TokenKind::KwRequire) => self.parse_simple_stmt(SyntaxKind::RequireStmt),
@@ -275,7 +290,12 @@ impl<'a> Parser<'a> {
                     indented = false;
                     i += 1;
                 }
-                k => return newlines >= 2 || (newlines >= 1 && !indented && k.is_stmt_keyword()),
+                k => {
+                    return newlines >= 2
+                        || (newlines >= 1
+                            && !indented
+                            && (k.is_stmt_keyword() || self.is_bare_definition_at(i)));
+                }
             }
         }
         true
@@ -402,7 +422,9 @@ impl<'a> Parser<'a> {
     /// `define <lhs> ≔ <rhs> [for <binder> ∈ <domain>]`
     fn parse_define_stmt(&mut self) {
         self.builder.start_node(SyntaxKind::DefineStmt);
-        self.bump(); // `define`
+        if self.raw_kind() == Some(TokenKind::KwDefine) {
+            self.bump(); // optional `define`
+        }
         self.eat_stmt_trivia();
 
         // LHS: PostfixAtom optionally followed by `(args)` like `ω(k)`
@@ -555,7 +577,7 @@ impl<'a> Parser<'a> {
                 }
                 self.builder.finish_node();
             }
-            Some(TokenKind::Eq | TokenKind::Approx) => {
+            Some(TokenKind::Eq | TokenKind::Approx | TokenKind::Cohomologous) => {
                 // `claim [A_v, B_p] = 0`
                 self.builder.start_node(SyntaxKind::Clause);
                 self.bump();
@@ -728,6 +750,7 @@ impl<'a> Parser<'a> {
         self.parse_unary_or_bigop();
         while let Some(
             TokenKind::Slash
+            | TokenKind::Cross
             | TokenKind::Star
             | TokenKind::Cdot
             | TokenKind::Tensor

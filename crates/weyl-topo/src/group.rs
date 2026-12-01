@@ -389,6 +389,19 @@ impl FinGroup {
         (0..self.order).filter(|x| self.commute(a, *x)).collect()
     }
 
+    /// Whether `elements` is a sorted list, starting with the identity `0`, closed under
+    /// products — the form `subgroup` and the cohomology restrictions take.
+    pub fn is_subgroup(&self, elements: &[u32]) -> bool {
+        elements.first() == Some(&0)
+            && elements.windows(2).all(|x| x[0] < x[1])
+            && elements.iter().all(|x| *x < self.order)
+            && elements.iter().all(|a| {
+                elements
+                    .iter()
+                    .all(|b| elements.binary_search(&self.multiply(*a, *b)).is_ok())
+            })
+    }
+
     /// The subgroup on the sorted element list `elements` as a group of its own; element
     /// `i` of the result is `elements[i]`.
     pub fn subgroup(&self, elements: &[u32]) -> Self {

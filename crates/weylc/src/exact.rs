@@ -51,6 +51,7 @@ pub struct ExactProgram {
     /// The lattice model over the group parameter, if the program has one.
     pub gauge: crate::gauge_model::GaugeProgram,
     pub string_net: crate::string_net_model::StringNetProgram,
+    pub cohomology: crate::cohomology_model::CohomologyProgram,
     /// Whether the program has no perturbative part (`expand`, `estimate`, `compare`).
     pub pure: bool,
     pub diagnostics: Vec<Diagnostic>,
@@ -62,6 +63,7 @@ impl ExactProgram {
             && self.theorems.is_empty()
             && !self.gauge.active
             && !self.string_net.active
+            && !self.cohomology.active
     }
 }
 
@@ -135,6 +137,15 @@ fn with_kinds(raw: &str, declared: &[String], program: &ExactProgram) -> String 
 
 /// The static analysis of the exact-layer statements of a parsed program.
 pub fn analyze(root: &SyntaxNode, file: FileId) -> ExactProgram {
+    let cohomology = crate::cohomology_model::analyze(root, file);
+    if cohomology.active {
+        return ExactProgram {
+            diagnostics: cohomology.diagnostics.clone(),
+            cohomology,
+            pure: true,
+            ..Default::default()
+        };
+    }
     let string_net = crate::string_net_model::analyze(root, file);
     if string_net.active {
         return ExactProgram {
@@ -1121,6 +1132,7 @@ pub fn render(program: &ExactProgram, report: &ExactReport) -> String {
     use weyl_lean::{ClaimStatus, TheoremStatus};
     let mut out = crate::gauge_model::render(&program.gauge);
     out.push_str(&crate::string_net_model::render(&program.string_net));
+    out.push_str(&crate::cohomology_model::render(&program.cohomology));
     for ((name, found), theorem) in report.operator_theorems.iter().zip(&program.gauge.theorems) {
         let instances = if theorem.falsify.is_empty() {
             "any instance (none named)".to_string()

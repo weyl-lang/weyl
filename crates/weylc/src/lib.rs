@@ -3,6 +3,7 @@
 //! Exposes [`CompileSession`], [`Pass`], [`PassCx`], and [`HeuristicScheduler`]
 //! for both the thin CLI entrypoint and integration tests.
 
+pub mod cohomology_model;
 pub mod control;
 pub mod diagrams;
 pub mod driver;

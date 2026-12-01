@@ -1,0 +1,6 @@
+model Obstructed full-group boundary of Double Semion
+
+ω ≔ generator 1 of H³(ℤ₂, U(1))
+𝒞 ≔ D^ω(ℤ₂)
+define K ≔ ℤ₂
+claim boundary K admissible for D^ω(ℤ₂)
