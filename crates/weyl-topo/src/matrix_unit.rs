@@ -239,14 +239,10 @@ impl MatrixUnitOp {
             })
             .map(|(term, _)| term.clone())
     }
-    /// `B† η B = η`, checked as `(η⁻¹ B† η) B = 1`. In finite dimension this already makes
-    /// `η⁻¹ B† η` the two-sided inverse, so `B η⁻¹ B† = η⁻¹` follows.
-    pub fn is_metric_unitary(&self, metric: &[Cyclotomic]) -> bool {
-        if !self.is_valid_metric(metric) {
-            return false;
-        }
-        // (η⁻¹ B† η)_IJ = conj(B_JI) η_J / η_I: one entry per term of B, same support.
-        let twisted = Self {
+    /// The metric adjoint `η⁻¹ B† η`, entrywise `conj(B_JI) η_J / η_I`: one entry per
+    /// term of B, on the same support. The metric must be valid.
+    pub fn metric_adjoint(&self, metric: &[Cyclotomic]) -> Self {
+        Self {
             terms: self
                 .terms
                 .iter()
@@ -257,8 +253,13 @@ impl MatrixUnitOp {
                 })
                 .collect(),
             ..self.clone_shape()
-        };
-        twisted.mul(self) == self.identity_like()
+        }
+    }
+    /// `B† η B = η`, checked as `(η⁻¹ B† η) B = 1`. In finite dimension this already makes
+    /// `η⁻¹ B† η` the two-sided inverse, so `B η⁻¹ B† = η⁻¹` follows.
+    pub fn is_metric_unitary(&self, metric: &[Cyclotomic]) -> bool {
+        self.is_valid_metric(metric)
+            && self.metric_adjoint(metric).mul(self) == self.identity_like()
     }
     fn clone_shape(&self) -> Self {
         Self {

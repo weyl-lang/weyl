@@ -97,6 +97,8 @@ pub enum TokenKind {
     Colon,
     /// `,`
     Comma,
+    /// `;`, separating the layers of an LU circuit.
+    Semicolon,
     /// `.`
     Dot,
     /// `=`
@@ -105,6 +107,8 @@ pub enum TokenKind {
     Approx,
     /// `~`, equality of cohomology classes.
     Cohomologous,
+    /// `≁`, LU inequivalence of phases.
+    NotSimilar,
     /// `×`, a direct product of groups.
     Cross,
     /// `+`
@@ -222,6 +226,8 @@ impl TokenKind {
             Self::RBracketPlus => Some("]₊"),
             Self::Approx => Some("≈"),
             Self::Cohomologous => Some("~"),
+            Self::NotSimilar => Some("≁"),
+            Self::Semicolon => Some(";"),
             Self::Cross => Some("×"),
             Self::Cdot => Some("·"),
             Self::Le => Some("≤"),

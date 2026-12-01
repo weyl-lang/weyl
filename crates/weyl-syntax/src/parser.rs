@@ -437,6 +437,20 @@ impl<'a> Parser<'a> {
         }
 
         self.eat_stmt_trivia();
+        // Multiple bindings, e.g. `define A, O ≔ StringNetPEPS(𝒞)`.
+        while self.raw_kind() == Some(TokenKind::Comma) {
+            self.bump();
+            self.eat_stmt_trivia();
+            if self.at_eof()
+                || self.at_stmt_boundary()
+                || self.raw_kind() == Some(TokenKind::ColonEq)
+            {
+                self.error_at_current(DiagCode::E0002, "expected a binding after comma");
+                break;
+            }
+            self.parse_postfix_atom();
+            self.eat_stmt_trivia();
+        }
         if self.raw_kind() == Some(TokenKind::ColonEq) {
             self.bump();
         } else {
