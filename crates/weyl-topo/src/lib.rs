@@ -18,6 +18,7 @@ pub mod point_group;
 pub mod qudit;
 pub mod ribbon;
 pub mod stabilizer;
+pub mod string_net;
 
 pub use anyon::{AbelianDouble, AnyonId, AnyonSubgroup, AnyonTheory, FusionResult, RootOfUnity};
 pub use character::CharacterTable;

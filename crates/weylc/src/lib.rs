@@ -12,6 +12,7 @@ pub mod lean_tools;
 pub mod mcp;
 pub mod pass;
 pub mod sched_eval;
+pub mod string_net_model;
 pub mod sw_pass;
 
 pub use driver::{CheckOutput, CompileSession, PipelineReport, PlanOverrides};

@@ -1,0 +1,10 @@
+model  Fibonacci string-net condensation on the honeycomb torus
+
+given  𝒞 : fusion category Fibonacci
+given  Λ : honeycomb lattice on a torus (circumference 2, height 2)
+given  q : StringNet<𝒞> on edges(Λ)
+define H ≔ LevinWen(𝒞, Λ)
+
+claim  H : Hermitian
+claim  all terms of H commute
+claim  dim ground space of H = 4
