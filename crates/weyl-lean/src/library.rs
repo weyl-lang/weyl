@@ -190,6 +190,11 @@ pub fn recorded_tactics(theorem: &str, claim: &str) -> Option<Vec<String>> {
 /// The recorded proof of a translated statement, whatever the theorem it came from is
 /// called: statements are matched by their Lean text.
 pub fn recorded_for(statement: &crate::translate::LeanStatement) -> Option<Vec<String>> {
+    for (known, proof) in cohomology_statements() {
+        if known.binders == statement.binders && known.prop == statement.prop {
+            return Some(proof);
+        }
+    }
     for theorem in all() {
         for claim in &theorem.claims {
             let Ok(known) = crate::translate::translate_claim(&theorem, claim) else {
@@ -218,4 +223,28 @@ pub fn all() -> Vec<Theorem> {
 
 pub fn find(name: &str) -> Option<Theorem> {
     all().into_iter().find(|t| t.name == name)
+}
+
+/// General H³ identities shared with the exact cocycle kernel.
+pub const COHOMOLOGY_LEMMAS: [&str; 2] = [
+    "WeylLib.Cohomology.slant_cocycle",
+    "WeylLib.Cohomology.boundary_coboundary_shift",
+];
+
+/// General cocycle statements are available directly to the Lean sandbox; the
+/// surface theorem IR currently describes ribbon 2-cocycles, not arbitrary H³.
+pub fn cohomology_statements() -> Vec<(crate::translate::LeanStatement, Vec<String>)> {
+    use crate::translate::LeanStatement;
+    vec![
+        (LeanStatement {
+            name: "weyl_slant_cocycle".into(),
+            binders: "{G A : Type*} [Group G] [CommGroup A] (ω : G → G → G → A) (hω : Cohomology.IsThreeCocycle ω) (g x y z : G) (hx : Commute g x) (hy : Commute g y) (hz : Commute g z)".into(),
+            prop: "Cohomology.slant ω g x y * Cohomology.slant ω g (x * y) z = Cohomology.slant ω g y z * Cohomology.slant ω g x (y * z)".into(),
+        }, vec!["exact Cohomology.slant_cocycle ω hω g x y z hx hy hz".into()]),
+        (LeanStatement {
+            name: "weyl_boundary_coboundary_shift".into(),
+            binders: "{G A : Type*} [Group G] [CommGroup A] (K : Subgroup G) (ω : G → G → G → A) (ψ : K → K → A) (η : G → G → A) (h : ∀ a b c : K, ω a b c = Cohomology.coboundary ψ a b c)".into(),
+            prop: "∀ a b c : K, ω a b c * Cohomology.coboundary η a b c = Cohomology.coboundary (fun x y : K => ψ x y * η x y) a b c".into(),
+        }, vec!["exact Cohomology.boundary_coboundary_shift K ω ψ η h".into()]),
+    ]
 }

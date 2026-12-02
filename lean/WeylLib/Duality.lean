@@ -30,7 +30,7 @@ is proved from these alone. `CentralizerCharacters` then *constructs* such a fam
 irreducible characters of the centralizers `Z(r_C)`, assuming for them only the classical
 column orthogonality `Σ_R χ_R(w) conj χ_R(w') = #{z ∈ Z : z w z⁻¹ = w'}`.
 -/
-import Mathlib
+import Mathlib.Algebra.Star.BigOperators
 import WeylLib.Ribbon
 
 namespace WeylLib

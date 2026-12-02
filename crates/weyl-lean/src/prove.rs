@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use weyl_mcp::sha256::sha256_hex;
 
-use crate::lean::{LeanProject, Severity, forbidden_word, foreign_axioms};
+use crate::lean::{LeanOutput, LeanProject, Severity, audited, forbidden_word, foreign_axioms};
 use crate::translate::LeanStatement;
 
 pub const LOG_SCHEMA: &str = "weyl.lean-replay";
@@ -228,8 +228,12 @@ impl Sandbox {
         self.log.entries.push(entry);
     }
 
-    fn header(&self) -> &'static str {
-        "import WeylLib\nopen WeylLib\n\n"
+    fn header(&self, tactics: &[String]) -> String {
+        crate::translate::header(&format!(
+            "{} {}",
+            self.statement.signature(),
+            tactics.join(" ")
+        ))
     }
 
     fn script(&self, tactics: &[String]) -> String {
@@ -250,11 +254,11 @@ impl Sandbox {
         // several); it never reaches `check`.
         let source = format!(
             "{}{} := by\n{}  first | done | (trace_state; all_goals sorry)\n",
-            self.header(),
+            self.header(tactics),
             self.statement.signature(),
             self.script(tactics)
         );
-        let output = self.project.run(&source)?;
+        let output = self.project.goals(&source)?;
         if let Some(error) = output.first_error() {
             return Ok(GoalState::Error(error));
         }
@@ -320,7 +324,8 @@ impl Sandbox {
                  let sorted := hits.qsort (fun a b => a.toString.length < b.toString.length || (a.toString.length == b.toString.length && a.toString < b.toString))\n  \
                  for n in sorted.toList.take {} do\n    if let some info := env.find? n then\n      \
                  logInfo m!\"LEMMA {{n}} : {{info.type}}\"\n",
-                self.header(),
+                // Search the whole library; a lemma the proof then uses selects its module.
+                "import WeylLib\nopen WeylLib\n\n",
                 words.join(", "),
                 limit
             );
@@ -343,14 +348,14 @@ impl Sandbox {
     pub fn final_source(&self) -> String {
         format!(
             "{}{} := by\n{}\n#print axioms {}\n",
-            self.header(),
+            self.header(&self.tactics),
             self.statement.signature(),
             self.script(&self.tactics),
             self.statement.name
         )
     }
 
-    /// Tool `lean_check`: re-check the whole file in a fresh Lean process and audit the
+    /// Tool `lean_check`: check the whole file, reusing audited cache entries, and audit the
     /// axioms.
     pub fn check(&mut self) -> Result<Outcome, String> {
         let source = self.final_source();
@@ -369,8 +374,15 @@ impl Sandbox {
                 reason: format!("`{word}` is not allowed in a proof"),
             }
         } else {
-            let output = self.project.run(&source)?;
-            if let Some(error) = output.first_error() {
+            let output = self.project.verified(
+                &source,
+                std::slice::from_ref(&self.statement.name),
+                &self.cited,
+            )?;
+            if let Some(error) = output
+                .first_error()
+                .or_else(|| (!output.success).then(|| "Lean exited unsuccessfully".into()))
+            {
                 // Unsolved goals are an open proof, anything else a refusal.
                 match self.state_after(&self.tactics)? {
                     GoalState::Open(goals) => Outcome::Open { goals },
@@ -499,6 +511,123 @@ pub fn search(sandbox: &mut Sandbox, policy: &mut dyn TacticPolicy) -> Result<Pr
         tactics: sandbox.tactics().to_vec(),
         log: sandbox.log().clone(),
     })
+}
+
+/// Prepare recorded proofs for a file-wide kernel check before interactive search.
+/// The result is aligned with `proofs`; a proof that is empty or uses a forbidden word
+/// is not run (`None`), exactly as `Sandbox::check` would refuse it. Failed candidates
+/// remain ordinary failed checks and do not enter the cache.
+pub fn verify_recorded_batch(
+    project: &LeanProject,
+    proofs: &[(LeanStatement, Vec<String>)],
+) -> Result<Vec<Option<LeanOutput>>, String> {
+    let mut slots = Vec::with_capacity(proofs.len());
+    let mut jobs = Vec::new();
+    for (statement, tactics) in proofs {
+        let runnable = !tactics.is_empty() && tactics.iter().all(|t| forbidden_word(t).is_none());
+        slots.push(runnable);
+        if runnable {
+            let mut sandbox = Sandbox::new(
+                project,
+                &statement.name,
+                statement.clone(),
+                ProofBudget::default(),
+            );
+            sandbox.tactics = tactics.clone();
+            jobs.push((sandbox.final_source(), vec![statement.name.clone()]));
+        }
+    }
+    let mut outputs = verify_batch(project, &jobs)?.into_iter();
+    Ok(slots
+        .into_iter()
+        .map(|runnable| if runnable { outputs.next() } else { None })
+        .collect())
+}
+
+/// Commands whose effect outlives the `namespace … end` a batch wraps each file in.
+/// Instances are not listed: generated files only declare them for their own
+/// (namespaced) types, where they cannot reach another file.
+const GLOBAL_COMMANDS: [&str; 15] = [
+    "attribute", "macro", "macro_rules", "syntax", "notation", "infix", "infixl",
+    "infixr", "prefix", "postfix", "elab", "elab_rules", "initialize", "export",
+    "unif_hint",
+];
+
+/// The imports of a generated file, and whether it may share a Lean file with others.
+fn batch_profile(source: &str) -> (Vec<&str>, bool) {
+    let mut imports = Vec::new();
+    let mut isolated = true;
+    for line in source.lines() {
+        if let Some(module) = line.strip_prefix("import ") {
+            imports.push(module.trim());
+        } else if line
+            .split_whitespace()
+            .next()
+            .is_some_and(|w| GLOBAL_COMMANDS.contains(&w))
+        {
+            isolated = false;
+        }
+    }
+    imports.sort_unstable();
+    imports.dedup();
+    (imports, isolated)
+}
+
+/// Check independent generated files, sharing one Lean process among files with the same
+/// imports. Each file sits in a namespace of its own, so every theorem is elaborated in
+/// exactly the environment its own file gives it (an import missing from one file cannot
+/// be supplied by another). A batch counts only if every theorem in it passes the full
+/// audit; otherwise each file is checked alone, so callers receive that file's own
+/// diagnostics and line numbers. The result is aligned with `jobs`.
+pub fn verify_batch(
+    project: &LeanProject,
+    jobs: &[(String, Vec<String>)],
+) -> Result<Vec<LeanOutput>, String> {
+    let mut outputs: Vec<Option<LeanOutput>> = jobs
+        .iter()
+        .map(|(source, names)| project.recall_verified(source, names))
+        .collect();
+    let mut groups: std::collections::BTreeMap<Vec<&str>, Vec<usize>> = Default::default();
+    for (i, (source, _)) in jobs.iter().enumerate() {
+        let (imports, isolated) = batch_profile(source);
+        if outputs[i].is_none() && isolated {
+            groups.entry(imports).or_default().push(i);
+        }
+    }
+    for (imports, members) in groups.iter().filter(|(_, m)| m.len() > 1) {
+        let mut source: String = imports.iter().map(|m| format!("import {m}\n")).collect();
+        let mut names = Vec::new();
+        for &i in members {
+            let (file, reports) = &jobs[i];
+            source.push_str(&format!("\nnamespace WeylBatch{i}\n"));
+            for line in file.lines().filter(|l| !l.starts_with("import ")) {
+                source.push_str(line);
+                source.push('\n');
+            }
+            source.push_str(&format!("end WeylBatch{i}\n"));
+            names.extend(reports.iter().map(|n| format!("WeylBatch{i}.{n}")));
+        }
+        let output = project.run(&source)?;
+        if !audited(&output, &names, &[]) {
+            continue;
+        }
+        for &i in members {
+            let (file, reports) = &jobs[i];
+            let mut individual = output.clone();
+            for message in &mut individual.messages {
+                message.text = message.text.replace(&format!("WeylBatch{i}."), "");
+            }
+            project.remember_verified(file, reports, &individual);
+            outputs[i] = Some(individual);
+        }
+    }
+    jobs.iter()
+        .zip(outputs)
+        .map(|((source, names), output)| match output {
+            Some(output) => Ok(output),
+            None => project.verified(source, names, &[]),
+        })
+        .collect()
 }
 
 /// Re-run a logged session and require every result to hash to what was recorded.

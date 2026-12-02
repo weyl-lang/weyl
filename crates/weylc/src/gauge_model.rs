@@ -3235,7 +3235,7 @@ impl GaugeProgram {
                 .collect();
             format!("![{}]", per_vertex.join(", "))
         };
-        let mut out = String::from("import WeylLib\nopen WeylLib\n\nnamespace WeylInstance\n\n");
+        let mut out = String::from("namespace WeylInstance\n\n");
         out.push_str(&weyl_lean::translate::group_source(group));
         out.push_str(&format!(
             "\ndef bdyVTab : Fin {n_vertices} → Bool := ![{}]\n\ndef bdyETab : Fin {n_edges} → Bool := ![{}]\n\
@@ -3343,7 +3343,7 @@ impl GaugeProgram {
             names_out.push(format!("WeylInstance.{name}"));
         }
         out.push_str("\nend WeylInstance\n");
-        Ok(Some((out, names_out)))
+        Ok(Some((weyl_lean::translate::header(&out) + &out, names_out)))
     }
 
     /// How a term of the Hamiltonian is built, for choosing a proof to propose.

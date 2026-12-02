@@ -418,6 +418,45 @@ impl FusionData {
     ) -> Result<(), FusionError> {
         let size = self.simples();
         let all = || 0..size;
+        // Check supplied entries before projecting onto the admissible matrices: every
+        // entry must name existing objects in the declared field, and a nonzero entry
+        // must sit on vertices that exist. An explicit zero on an absent channel is the
+        // same as leaving it out.
+        let supplied = |value: &Cyclotomic, objects: &[Simple], kind: &str| {
+            if value.order() != self.n || objects.iter().any(|&o| o >= size) {
+                return Err(FusionError::Shape(format!(
+                    "invalid {kind}-symbol field or object label"
+                )));
+            }
+            Ok(!value.is_zero())
+        };
+        let channel = |kind: &str, (u, v, w, vertex): (Simple, Simple, Simple, usize)| {
+            if vertex < self.mult[u][v][w] {
+                Ok(())
+            } else {
+                Err(FusionError::Shape(format!(
+                    "nonzero {kind}-symbol on forbidden channel {u} ⊗ {v} → {w}, vertex {vertex}"
+                )))
+            }
+        };
+        for (([a, b, c, d], (e, alpha, beta), (x, mu, nu)), value) in f {
+            if supplied(value, &[*a, *b, *c, *d, *e, *x], "F")? {
+                for vertex in [
+                    (*a, *b, *e, *alpha),
+                    (*e, *c, *d, *beta),
+                    (*b, *c, *x, *mu),
+                    (*a, *x, *d, *nu),
+                ] {
+                    channel("F", vertex)?;
+                }
+            }
+        }
+        for (([a, b, c], alpha, beta), value) in r.into_iter().flatten() {
+            if supplied(value, &[*a, *b, *c], "R")? {
+                channel("R", (*a, *b, *c, *alpha))?;
+                channel("R", (*b, *a, *c, *beta))?;
+            }
+        }
         for a in all() {
             for c in all() {
                 if self.mult[0][a][c] != usize::from(a == c)
@@ -1274,6 +1313,74 @@ impl FusionData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supplied_symbols_must_use_admissible_channels() {
+        let fusion = |a, b| vec![(a + b) % 2];
+        // Isolate each vertex of one F move, including the final a ⊗ f → d leg.
+        for forbidden in [(0, 1, 4), (4, 2, 3), (1, 2, 5), (0, 5, 3)] {
+            let f = BTreeMap::from([(([0, 1, 2, 3], (4, 0, 0), (5, 0, 0)), Cyclotomic::one(2))]);
+            let err = FusionData::with_multiplicities(
+                2,
+                &["a", "b", "c", "d", "e", "f"],
+                |a, b, c| usize::from((a, b, c) != forbidden),
+                f,
+                None,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, FusionError::Shape(ref s) if s.contains(&format!(
+                "{} ⊗ {} → {}", forbidden.0, forbidden.1, forbidden.2)))
+            );
+        }
+        assert!(matches!(
+            FusionData::new(
+                2,
+                &["1", "x"],
+                fusion,
+                BTreeMap::from([([1, 1, 1, 1, 1, 0], Cyclotomic::one(2))]),
+                None
+            ),
+            Err(FusionError::Shape(_))
+        ));
+        let r = BTreeMap::from([([1, 1, 1], Cyclotomic::one(2))]);
+        assert!(matches!(
+            FusionData::new(2, &["1", "x"], fusion, BTreeMap::new(), Some(r)),
+            Err(FusionError::Shape(_))
+        ));
+        // Labels and fields are checked whatever the value.
+        for (key, value) in [
+            ([1, 1, 1, 1, 1, 7], Cyclotomic::zero(2)),
+            ([1, 1, 1, 1, 1, 0], Cyclotomic::one(4)),
+        ] {
+            assert!(matches!(
+                FusionData::new(2, &["1", "x"], fusion, BTreeMap::from([(key, value)]), None),
+                Err(FusionError::Shape(_))
+            ));
+        }
+        // Explicit zero entries on absent channels carry no morphism.
+        assert!(
+            FusionData::new(
+                2,
+                &["1", "x"],
+                fusion,
+                BTreeMap::from([([1, 1, 1, 1, 1, 0], Cyclotomic::zero(2))]),
+                None
+            )
+            .is_ok()
+        );
+        let f = BTreeMap::from([(([1, 1, 1, 1], (0, 1, 0), (0, 0, 0)), Cyclotomic::one(2))]);
+        assert!(matches!(
+            FusionData::with_multiplicities(
+                2,
+                &["1", "x"],
+                |a, b, c| usize::from(c == (a + b) % 2),
+                f,
+                None
+            ),
+            Err(FusionError::Shape(_))
+        ));
+    }
 
     #[test]
     fn the_built_in_categories_satisfy_pentagon_and_hexagons() {

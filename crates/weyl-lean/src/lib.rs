@@ -52,6 +52,7 @@ pub fn compare_instances(
     groups: Option<&[&str]>,
 ) -> Result<Vec<InstanceComparison>, String> {
     let mut out = Vec::new();
+    let mut jobs = Vec::new();
     for name in &theorem.falsify {
         if groups.is_some_and(|g| !g.contains(&name.as_str())) {
             continue;
@@ -60,25 +61,11 @@ pub fn compare_instances(
             .ok_or_else(|| format!("`{name}` is not a known finite group"))?;
         for claim in &theorem.claims {
             let cases = eval::evaluate_claim(theorem, claim, &group)?;
-            let (source, names) = translate::instance_source(theorem, claim, &group, &cases)?;
-            let mut with_axioms = source;
+            let (mut source, names) = translate::instance_source(theorem, claim, &group, &cases)?;
             for n in &names {
-                with_axioms.push_str(&format!("#print axioms {n}\n"));
+                source.push_str(&format!("#print axioms {n}\n"));
             }
-            let output = project.run(&with_axioms)?;
-            let mut disagreement = output.first_error();
-            if disagreement.is_none() {
-                for n in &names {
-                    let foreign = output
-                        .axioms_of(n)
-                        .map(|a| lean::foreign_axioms(&a, &[]))
-                        .unwrap_or_else(|| vec!["(no axiom report)".to_string()]);
-                    if !foreign.is_empty() {
-                        disagreement = Some(format!("{n} depends on {}", foreign.join(", ")));
-                        break;
-                    }
-                }
-            }
+            jobs.push((source, names));
             out.push(InstanceComparison {
                 group: name.clone(),
                 claim: claim.name.clone(),
@@ -88,9 +75,27 @@ pub fn compare_instances(
                     .iter()
                     .filter(|c| !translate::instance_decidable(c))
                     .count(),
-                disagreement,
+                disagreement: None,
             });
         }
+    }
+    for ((comparison, (_, names)), output) in out
+        .iter_mut()
+        .zip(&jobs)
+        .zip(prove::verify_batch(project, &jobs)?)
+    {
+        comparison.disagreement = output.first_error().or_else(|| {
+            if !output.success {
+                return Some("Lean exited unsuccessfully".into());
+            }
+            names.iter().find_map(|n| {
+                let foreign = output
+                    .axioms_of(n)
+                    .map(|a| lean::foreign_axioms(&a, &[]))
+                    .unwrap_or_else(|| vec!["(no axiom report)".into()]);
+                (!foreign.is_empty()).then(|| format!("{n} depends on {}", foreign.join(", ")))
+            })
+        });
     }
     Ok(out)
 }

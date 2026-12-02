@@ -12,6 +12,133 @@ use weyl_topo::FinGroup;
 use crate::eval::Case;
 use crate::ir::{Claim, GroupTerm, Kind, Prop, Sort, SumTerm, Term, Theorem};
 
+/// The `WeylLib` modules, in the order `WeylLib.lean` imports them. Their sources are
+/// compiled in, so the declaration index below always matches the library this crate
+/// was built with.
+pub const LIBRARY_MODULES: [(&str, &str); 7] = [
+    ("Ribbon", include_str!("../../../lean/WeylLib/Ribbon.lean")),
+    ("Modular", include_str!("../../../lean/WeylLib/Modular.lean")),
+    ("Boundary", include_str!("../../../lean/WeylLib/Boundary.lean")),
+    ("Gauge", include_str!("../../../lean/WeylLib/Gauge.lean")),
+    ("Twisted", include_str!("../../../lean/WeylLib/Twisted.lean")),
+    ("DoubleCoset", include_str!("../../../lean/WeylLib/DoubleCoset.lean")),
+    ("Duality", include_str!("../../../lean/WeylLib/Duality.lean")),
+];
+
+/// The fully qualified names a module declares (private ones excluded: they cannot be
+/// named from outside). Only the commands the library uses are recognized.
+fn declared_names(source: &str) -> Vec<String> {
+    const MODIFIERS: [&str; 6] = ["protected", "noncomputable", "partial", "unsafe", "nonrec", "scoped"];
+    const DECLARATIONS: [&str; 9] = [
+        "def", "theorem", "lemma", "abbrev", "structure", "class", "inductive", "opaque", "axiom",
+    ];
+    let mut scopes: Vec<Option<String>> = Vec::new();
+    let mut names = Vec::new();
+    for line in strip_comments(source).lines() {
+        let mut words = line.split_whitespace().peekable();
+        while words.peek().is_some_and(|w| w.starts_with("@[")) {
+            // Attributes: skip to the word that closes them.
+            while words.next().is_some_and(|w| !w.ends_with(']')) {}
+        }
+        let words: Vec<&str> = words.skip_while(|w| MODIFIERS.contains(w)).collect();
+        match words.as_slice() {
+            ["namespace", name, ..] => scopes.push(Some((*name).to_string())),
+            ["section", ..] => scopes.push(None),
+            ["end", ..] => {
+                scopes.pop();
+            }
+            ["private", ..] => {}
+            [keyword, name, ..] if DECLARATIONS.contains(keyword) => {
+                let name = name.trim_end_matches(|c: char| ":({[".contains(c));
+                let mut qualified: Vec<&str> = scopes.iter().flatten().map(String::as_str).collect();
+                qualified.push(name);
+                names.push(qualified.join("."));
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
+/// `source` without its (nested) block comments and line comments, keeping line breaks.
+fn strip_comments(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut depth = 0usize;
+    let mut chars = source.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, chars.peek()) {
+            ('/', Some('-')) => {
+                chars.next();
+                depth += 1;
+            }
+            ('-', Some('/')) if depth > 0 => {
+                chars.next();
+                depth -= 1;
+            }
+            ('-', Some('-')) if depth == 0 => {
+                while chars.peek().is_some_and(|&c| c != '\n') {
+                    chars.next();
+                }
+            }
+            ('\n', _) => out.push('\n'),
+            _ if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Every dotted suffix of every declared name, with the modules that declare it: a
+/// reference such as `Ribbon.boundary_S`, `WeylLib.Ribbon.boundary_S` or (after
+/// `open`) `boundary_S` is one of these suffixes.
+fn library_index() -> &'static std::collections::HashMap<String, Vec<&'static str>> {
+    static INDEX: std::sync::OnceLock<std::collections::HashMap<String, Vec<&'static str>>> =
+        std::sync::OnceLock::new();
+    INDEX.get_or_init(|| {
+        let mut index: std::collections::HashMap<String, Vec<&'static str>> = Default::default();
+        for (module, source) in LIBRARY_MODULES {
+            for name in declared_names(source) {
+                let parts: Vec<&str> = name.split('.').collect();
+                for start in 0..parts.len() {
+                    let modules = index.entry(parts[start..].join(".")).or_default();
+                    if !modules.contains(&module) {
+                        modules.push(module);
+                    }
+                }
+            }
+        }
+        index
+    })
+}
+
+/// The import header for a generated statement or proof: every library module that
+/// declares a name the text refers to, so the file elaborates on its own. A suffix
+/// shared by several modules imports all of them, which can only widen the environment
+/// towards the whole library; with no reference at all, the base module `Ribbon`.
+pub fn header(text: &str) -> String {
+    let index = library_index();
+    let mut modules = std::collections::BTreeSet::new();
+    let is_ident = |c: char| c.is_alphanumeric() || "_'!?.".contains(c);
+    for token in text.split(|c: char| !is_ident(c)) {
+        let parts: Vec<&str> = token.split('.').filter(|p| !p.is_empty()).collect();
+        for start in 0..parts.len() {
+            if let Some(found) = index.get(&parts[start..].join(".")) {
+                modules.extend(found.iter().copied());
+            }
+        }
+    }
+    if modules.is_empty() {
+        modules.insert("Ribbon");
+    }
+    let mut out: String = LIBRARY_MODULES
+        .iter()
+        .filter(|(m, _)| modules.contains(m))
+        .map(|(m, _)| format!("import WeylLib.{m}\n"))
+        .collect();
+    out.push_str("open WeylLib\n\n");
+    out
+}
+
 /// A Lean theorem statement without its proof.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeanStatement {
@@ -390,7 +517,7 @@ pub fn instance_source(
     cases: &[Case],
 ) -> Result<(String, Vec<String>), String> {
     theorem.validate()?;
-    let mut out = String::from("import WeylLib\nopen WeylLib\n\nnamespace WeylInstance\n\n");
+    let mut out = String::from("namespace WeylInstance\n\n");
     out.push_str(&group_source(group));
     // Every distinct subgroup that occurs, defined once by its membership table. A table
     // of Booleans keeps membership a one-step computation for Lean.
@@ -524,5 +651,45 @@ pub fn instance_source(
         names.push(format!("WeylInstance.{name}"));
     }
     out.push_str("\nend WeylInstance\n");
-    Ok((out, names))
+    Ok((header(&out) + &out, names))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn library_modules_are_the_modules_the_library_imports() {
+        let root = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lean/WeylLib.lean"),
+        )
+        .unwrap();
+        let imported: Vec<&str> = root
+            .lines()
+            .filter_map(|l| l.strip_prefix("import WeylLib."))
+            .map(str::trim)
+            .collect();
+        let listed: Vec<&str> = LIBRARY_MODULES.iter().map(|(m, _)| *m).collect();
+        assert_eq!(imported, listed);
+    }
+
+    #[test]
+    fn header_imports_every_module_a_text_refers_to() {
+        let imports = |text: &str| -> Vec<String> {
+            header(text)
+                .lines()
+                .filter_map(|l| l.strip_prefix("import WeylLib."))
+                .map(String::from)
+                .collect()
+        };
+        assert_eq!(imports("(x : Nat) = x"), ["Ribbon"]);
+        assert_eq!(imports("exact WeylLib.Ribbon.boundary_S H"), ["Boundary"]);
+        assert_eq!(imports("exact Ribbon.ST_cubed h"), ["Modular"]);
+        assert_eq!(imports("rw [conjCount]"), ["Duality"]);
+        assert_eq!(imports("Cohomology.IsThreeCocycle ω"), ["Twisted"]);
+        assert_eq!(imports("exact Sectors.card_sectors K"), ["DoubleCoset"]);
+        assert_eq!(imports("(L : Gauge.Lattice) (Ribbon.S x)"), ["Ribbon", "Gauge"]);
+        // Private declarations cannot be named, so they select nothing.
+        assert_eq!(imports("slant_add"), ["Ribbon"]);
+    }
 }

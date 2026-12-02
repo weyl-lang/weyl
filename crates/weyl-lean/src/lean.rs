@@ -1,16 +1,27 @@
 //! Running Lean.
 //!
-//! The Lean kernel is the only judge of a proof. Every check starts a fresh `lean`
+//! The Lean kernel is the only judge of a proof. Uncached checks start a fresh `lean`
 //! process on a whole file inside the pinned project (`lean/` in the repository: fixed
 //! Lean toolchain, fixed Mathlib commit), and a proof is accepted only if the file
 //! elaborates without errors **and** `#print axioms` reports nothing beyond Lean's three
 //! standard axioms and the citations the theorem declared. `sorry` and `native_decide`
 //! are refused twice: textually before Lean runs, and through the axioms they leave
 //! behind (`sorryAx`, `Lean.ofReduceBool`, `Lean.trustCompiler`).
+//!
+//! Audited successes and goal reads have separate content-addressed caches. Set
+//! `WEYL_LEAN_CACHE` to choose the directory (default `.lake/weyl-proof-cache`), or
+//! `WEYL_LEAN_NO_CACHE=1` to disable it. Keys cover the checked file, the toolchain,
+//! lakefile and manifest, every `WeylLib` source and the built `.olean` hashes; every
+//! entry read is re-audited. Whoever can write the cache directory can still forge an
+//! entry, so it belongs to the trusted base like the `.lake` build it sits in.
 
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use weyl_mcp::sha256::sha256_hex;
 
 /// The axioms every Lean development may use.
 pub const STANDARD_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
@@ -43,14 +54,14 @@ pub fn forbidden_word(text: &str) -> Option<&'static str> {
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Severity {
     Error,
     Warning,
     Info,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeanMessage {
     pub severity: Severity,
     /// 1-based line in the checked file; 0 for output without a position.
@@ -59,7 +70,7 @@ pub struct LeanMessage {
 }
 
 /// What one run of Lean printed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeanOutput {
     pub success: bool,
     pub messages: Vec<LeanMessage>,
@@ -115,6 +126,8 @@ impl LeanOutput {
 #[derive(Debug, Clone)]
 pub struct LeanProject {
     dir: PathBuf,
+    // One-use results distributed from a batch to its ordinary reporting paths.
+    batch_results: Arc<Mutex<BTreeMap<String, LeanOutput>>>,
 }
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -134,11 +147,14 @@ impl LeanProject {
             .map(PathBuf::from)
             .or_else(installed)
             .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lean"));
-        Self { dir }
+        Self::at(dir)
     }
 
     pub fn at(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
+        Self {
+            dir: dir.into(),
+            batch_results: Arc::default(),
+        }
     }
 
     pub fn dir(&self) -> &Path {
@@ -189,6 +205,155 @@ impl LeanProject {
             .trim_matches('"')
             .to_string();
         (toolchain.trim().to_string(), rev)
+    }
+
+    /// Everything a check depends on besides the checked file: the toolchain, the
+    /// lakefile and lake manifest (which pin Mathlib), every library source, and the
+    /// built library `.olean`s Lean actually loads (through lake's content hashes).
+    /// A source edit without a rebuild, or a rebuild without an edit, both change it.
+    fn library_fingerprint(&self) -> Option<Vec<(String, Vec<u8>)>> {
+        fn walk(dir: &Path, keep: &dyn Fn(&Path) -> bool, out: &mut Vec<PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else { return };
+            for path in entries.filter_map(Result::ok).map(|e| e.path()) {
+                if path.is_dir() {
+                    walk(&path, keep, out);
+                } else if keep(&path) {
+                    out.push(path);
+                }
+            }
+        }
+        let has_extension = |ext: &'static str| move |p: &Path| p.extension().is_some_and(|e| e == ext);
+        let build = self.dir.join(".lake/build/lib/lean");
+        let mut files = Vec::new();
+        walk(&self.dir.join("WeylLib"), &has_extension("lean"), &mut files);
+        walk(&build.join("WeylLib"), &has_extension("hash"), &mut files);
+        files.extend(
+            ["lakefile.toml", "lake-manifest.json", "WeylLib.lean"]
+                .map(|f| self.dir.join(f))
+                .into_iter()
+                .chain([build.join("WeylLib.olean.hash")])
+                .filter(|p| p.is_file()),
+        );
+        files.sort();
+        let mut inputs = vec![(
+            "lean-toolchain".to_string(),
+            std::fs::read(self.dir.join("lean-toolchain")).ok()?,
+        )];
+        for path in files {
+            let name = path.strip_prefix(&self.dir).ok()?.to_string_lossy().into_owned();
+            inputs.push((name, std::fs::read(&path).ok()?));
+        }
+        Some(inputs)
+    }
+
+    fn cache_key(&self, source: &str, mode: &str) -> Option<String> {
+        let inputs = (self.library_fingerprint()?, source, mode);
+        Some(sha256_hex(&serde_json::to_vec(&inputs).ok()?))
+    }
+
+    fn cache_path(&self, key: &str) -> Option<PathBuf> {
+        if std::env::var_os("WEYL_LEAN_NO_CACHE").is_some_and(|v| v == "1") {
+            return None;
+        }
+        let root = std::env::var_os("WEYL_LEAN_CACHE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.dir.join(".lake/weyl-proof-cache"));
+        Some(root.join(format!("{key}.json")))
+    }
+
+    /// A stored result under `key`, if it still passes `accept`. One-use batch results
+    /// come first; the disk cache is re-audited on every read, so an entry is only ever
+    /// a shortcut to a result the same audit would accept.
+    fn recall(&self, key: &str, accept: &dyn Fn(&LeanOutput) -> bool) -> Option<LeanOutput> {
+        let remembered = self.batch_results.lock().ok()?.remove(key);
+        remembered
+            .or_else(|| {
+                let bytes = std::fs::read(self.cache_path(key)?).ok()?;
+                serde_json::from_slice(&bytes).ok()
+            })
+            .filter(|out| clean(out) && accept(out))
+    }
+
+    /// Write through a process-unique temporary file and an atomic rename, so that
+    /// concurrent checks never observe a partial entry.
+    fn store(&self, key: &str, output: &LeanOutput) {
+        let Some(path) = self.cache_path(key) else { return };
+        let Ok(bytes) = serde_json::to_vec(output) else { return };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let temp = path.with_extension(format!(
+            "{}.{}.tmp",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        if std::fs::write(&temp, bytes).is_err() || std::fs::rename(&temp, &path).is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
+    }
+
+    fn proof_mode(names: &[String], cited: &[String]) -> String {
+        serde_json::to_string(&("proof", names, cited)).expect("plain data")
+    }
+
+    /// An audited result for `source` from the batch or disk cache, without running Lean.
+    pub(crate) fn recall_verified(&self, source: &str, names: &[String]) -> Option<LeanOutput> {
+        let key = self.cache_key(source, &Self::proof_mode(names, &[]))?;
+        self.recall(&key, &|out| audited(out, names, &[]))
+    }
+
+    /// Hand a result checked as part of a batch to later checks of `source` alone. It is
+    /// kept only if it passes the same audit as a direct check.
+    pub(crate) fn remember_verified(&self, source: &str, names: &[String], output: &LeanOutput) {
+        if !audited(output, names, &[]) {
+            return;
+        }
+        let Some(key) = self.cache_key(source, &Self::proof_mode(names, &[])) else {
+            return;
+        };
+        if let Ok(mut results) = self.batch_results.lock() {
+            results.insert(key.clone(), output.clone());
+        }
+        self.store(&key, output);
+    }
+
+    fn cached_run_with(
+        &self,
+        source: &str,
+        mode: &str,
+        accept: impl Fn(&LeanOutput) -> bool,
+        run: impl FnOnce() -> Result<LeanOutput, String>,
+    ) -> Result<LeanOutput, String> {
+        let key = self.cache_key(source, mode);
+        if let Some(output) = key.as_deref().and_then(|k| self.recall(k, &accept)) {
+            return Ok(output);
+        }
+        let output = run()?;
+        if let Some(key) = key.filter(|_| clean(&output) && accept(&output)) {
+            self.store(&key, &output);
+        }
+        Ok(output)
+    }
+
+    /// Goal reads, cached separately from kernel-verified final proofs.
+    pub fn goals(&self, source: &str) -> Result<LeanOutput, String> {
+        self.cached_run_with(source, "goals", |_| true, || self.run(source))
+    }
+
+    /// Check `source` and audit `names`; only a successful check whose every name has a
+    /// complete axiom report within the standard axioms and `cited` is cached.
+    pub fn verified(
+        &self,
+        source: &str,
+        names: &[String],
+        cited: &[String],
+    ) -> Result<LeanOutput, String> {
+        self.cached_run_with(
+            source,
+            &Self::proof_mode(names, cited),
+            |out| audited(out, names, cited),
+            || self.run(source),
+        )
     }
 
     /// Elaborate `source` as a file of its own in a fresh Lean process.
@@ -290,9 +455,138 @@ pub fn foreign_axioms(axioms: &[String], cited: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// Lean finished without errors.
+fn clean(output: &LeanOutput) -> bool {
+    output.success && output.errors().next().is_none()
+}
+
+/// Lean finished without errors and every name in a nonempty list has an axiom report
+/// within the standard axioms and `cited`.
+pub fn audited(output: &LeanOutput, names: &[String], cited: &[String]) -> bool {
+    clean(output)
+        && !names.is_empty()
+        && names.iter().all(|n| {
+            output
+                .axioms_of(n)
+                .is_some_and(|a| foreign_axioms(&a, cited).is_empty())
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsuccessful_and_unaudited_outputs_are_never_saved() {
+        let dir = std::env::temp_dir().join(format!(
+            "weyl-cache-refusal-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(dir.join("WeylLib")).unwrap();
+        std::fs::write(dir.join("lean-toolchain"), "test").unwrap();
+        let project = LeanProject::at(&dir);
+        for (success, report) in [
+            (false, "'x' does not depend on any axioms"),
+            (true, ""),
+            (true, "'x' depends on axioms: [sorryAx]"),
+        ] {
+            let calls = std::cell::Cell::new(0);
+            for _ in 0..2 {
+                project
+                    .cached_run_with(
+                        "invalid",
+                        "test",
+                        |out| {
+                            out.axioms_of("x")
+                                .is_some_and(|a| foreign_axioms(&a, &[]).is_empty())
+                        },
+                        || {
+                            calls.set(calls.get() + 1);
+                            Ok(LeanOutput {
+                                success,
+                                messages: vec![LeanMessage {
+                                    severity: Severity::Info,
+                                    line: 0,
+                                    text: report.into(),
+                                }],
+                            })
+                        },
+                    )
+                    .unwrap();
+            }
+            assert_eq!(calls.get(), 2);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cached_output_skips_runner_and_invalidates_on_source_and_library_changes() {
+        let dir = std::env::temp_dir().join(format!(
+            "weyl-cache-test-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(dir.join("WeylLib")).unwrap();
+        std::fs::write(dir.join("lean-toolchain"), "test-toolchain").unwrap();
+        std::fs::write(dir.join("WeylLib/Test.lean"), "-- original").unwrap();
+        let project = LeanProject::at(&dir);
+        let calls = std::cell::Cell::new(0);
+        let expected = LeanOutput {
+            success: true,
+            messages: vec![LeanMessage {
+                severity: Severity::Info,
+                line: 0,
+                text: "'test' does not depend on any axioms".into(),
+            }],
+        };
+        let run = |source: &str| {
+            project
+                .cached_run_with(
+                    source,
+                    "unit-proof",
+                    |o| {
+                        o.axioms_of("test")
+                            .is_some_and(|a| foreign_axioms(&a, &[]).is_empty())
+                    },
+                    || {
+                        calls.set(calls.get() + 1);
+                        Ok(expected.clone())
+                    },
+                )
+                .unwrap()
+        };
+        assert_eq!(run("theorem test : True := .intro"), expected);
+        assert_eq!(run("theorem test : True := .intro"), expected);
+        assert_eq!(calls.get(), 1);
+        run("theorem test : True := by trivial");
+        assert_eq!(calls.get(), 2);
+        std::fs::write(dir.join("WeylLib/Test.lean"), "-- changed").unwrap();
+        run("theorem test : True := by trivial");
+        assert_eq!(calls.get(), 3);
+        std::fs::write(dir.join("lean-toolchain"), "changed-toolchain").unwrap();
+        run("theorem test : True := by trivial");
+        assert_eq!(calls.get(), 4);
+        // Pins and built artifacts count, including nested library modules.
+        let olean = dir.join(".lake/build/lib/lean/WeylLib/Sub");
+        std::fs::create_dir_all(&olean).unwrap();
+        std::fs::create_dir_all(dir.join("WeylLib/Sub")).unwrap();
+        for (i, (path, text)) in [
+            (dir.join("lakefile.toml"), "rev = \"a\""),
+            (dir.join("lake-manifest.json"), "{}"),
+            (dir.join("WeylLib.lean"), "import WeylLib.Test"),
+            (dir.join("WeylLib/Sub/Deep.lean"), "-- deep"),
+            (olean.join("Deep.olean.hash"), "1234"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            std::fs::write(path, text).unwrap();
+            run("theorem test : True := by trivial");
+            assert_eq!(calls.get(), 5 + i);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn forbidden_words_are_whole_words() {

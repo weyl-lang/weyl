@@ -900,8 +900,9 @@ fn check_operator_theorem(
     gauge: &crate::gauge_model::GaugeProgram,
     theorem: &crate::gauge_model::OpTheorem,
     lean: bool,
+    project: &weyl_lean::lean::LeanProject,
 ) -> OperatorStatus {
-    use weyl_lean::lean::{LeanProject, foreign_axioms};
+    use weyl_lean::lean::foreign_axioms;
     use weyl_lean::prove::{
         Outcome, PortfolioPolicy, ProofBudget, RecordedPolicy, Sandbox, TacticPolicy, search,
     };
@@ -917,7 +918,6 @@ fn check_operator_theorem(
         Ok(statement) => statement,
         Err(reason) => return OperatorStatus::NotTranslated(reason),
     };
-    let project = LeanProject::discover();
     let (mut compared, mut skipped) = (Vec::new(), Vec::new());
     for name in &theorem.falsify {
         let Some(group) = library::instance(name) else {
@@ -930,11 +930,13 @@ fn check_operator_theorem(
                 for n in &names {
                     source.push_str(&format!("#print axioms {n}\n"));
                 }
-                let output = match project.run(&source) {
+                let output = match project.verified(&source, &names, &[]) {
                     Ok(output) => output,
                     Err(reason) => return OperatorStatus::Failed(reason),
                 };
-                let mut disagreement = output.first_error();
+                let mut disagreement = output.first_error().or_else(|| {
+                    (!output.success).then(|| "Lean exited unsuccessfully".to_string())
+                });
                 if disagreement.is_none() {
                     disagreement = names.iter().find_map(|n| {
                         let foreign = output
@@ -1022,6 +1024,7 @@ impl ExactReport {
 /// Run the exact-layer statements. With `lean` false, theorems go through `falsify` only.
 pub fn execute(program: &ExactProgram, lean: bool) -> ExactReport {
     let mut report = ExactReport::default();
+    let project = weyl_lean::lean::LeanProject::discover();
     for (index, stmt) in program.solves.iter().enumerate() {
         if stmt.instances.is_empty() {
             report.diagnostics.push(
@@ -1078,8 +1081,66 @@ pub fn execute(program: &ExactProgram, lean: bool) -> ExactReport {
         }
         report.solved.push((index, outcomes));
     }
+    // Prepare independent finite checks for the entire file in one Lean invocation.
+    // The normal per-theorem path below reads these verified results and owns diagnostics.
+    if lean {
+        let mut jobs = Vec::new();
+        let mut proofs = Vec::new();
+        for theorem in &program.gauge.theorems {
+            if !matches!(program.gauge.falsify(theorem), Ok(None)) {
+                continue;
+            }
+            if let Ok(statement) = program.gauge.lean_statement(theorem) {
+                if let Some(script) = program.gauge.recorded_proofs(theorem).into_iter().next() {
+                    proofs.push((statement, script));
+                }
+            }
+            for name in &theorem.falsify {
+                if let Some(group) = library::instance(name) {
+                    if let Ok(Some((mut source, names))) =
+                        program.gauge.lean_instance_source(theorem, &group)
+                    {
+                        for n in &names {
+                            source.push_str(&format!("#print axioms {n}\n"));
+                        }
+                        jobs.push((source, names));
+                    }
+                }
+            }
+        }
+        for (theorem, _) in &program.theorems {
+            if !matches!(eval::falsify(theorem), Ok(result) if result.counterexample.is_none()) {
+                continue;
+            }
+            for claim in &theorem.claims {
+                if let Ok(t) = weyl_lean::translate::translate_claim(theorem, claim) {
+                    if let Some(script) = library::recorded_for(&t.statement) {
+                        proofs.push((t.statement, script));
+                    }
+                }
+            }
+            for name in &theorem.falsify {
+                if let Some(group) = library::instance(name) {
+                    for claim in &theorem.claims {
+                        if let Ok(cases) = eval::evaluate_claim(theorem, claim, &group) {
+                            if let Ok((mut source, names)) = weyl_lean::translate::instance_source(
+                                theorem, claim, &group, &cases,
+                            ) {
+                                for n in &names {
+                                    source.push_str(&format!("#print axioms {n}\n"));
+                                }
+                                jobs.push((source, names));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let _ = weyl_lean::prove::verify_batch(&project, &jobs);
+        let _ = weyl_lean::prove::verify_recorded_batch(&project, &proofs);
+    }
     for theorem in &program.gauge.theorems {
-        let found = check_operator_theorem(&program.gauge, theorem, lean);
+        let found = check_operator_theorem(&program.gauge, theorem, lean, &project);
         if let OperatorStatus::Refuted(counterexample) = &found {
             report.diagnostics.push(
                 Diagnostic::error(
@@ -1096,7 +1157,6 @@ pub fn execute(program: &ExactProgram, lean: bool) -> ExactReport {
     }
     for (theorem, _) in &program.theorems {
         let status = if lean {
-            let project = weyl_lean::lean::LeanProject::discover();
             let name = theorem.name.clone();
             let theorem_for_policy = theorem.clone();
             weyl_lean::check_theorem(

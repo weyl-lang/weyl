@@ -10,7 +10,9 @@ evaluate on a small lattice. Proofs go through the same operators as linear maps
 states `(E → G) → R` (`ketbraLin`), where an operator identity is a statement about
 configurations; `toLin_ketbra` connects the two.
 -/
-import Mathlib
+import Mathlib.LinearAlgebra.Matrix.ToLin
+import Mathlib.Algebra.Group.Subgroup.Basic
+import Mathlib.Tactic.Group
 
 namespace WeylLib.Gauge
 
