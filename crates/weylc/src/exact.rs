@@ -964,7 +964,7 @@ fn check_operator_theorem(
     let mut last = None;
     for mut policy in policies {
         let mut sandbox = Sandbox::new(
-            &project,
+            project,
             &theorem.name,
             statement.clone(),
             ProofBudget::default(),
@@ -1090,21 +1090,20 @@ pub fn execute(program: &ExactProgram, lean: bool) -> ExactReport {
             if !matches!(program.gauge.falsify(theorem), Ok(None)) {
                 continue;
             }
-            if let Ok(statement) = program.gauge.lean_statement(theorem) {
-                if let Some(script) = program.gauge.recorded_proofs(theorem).into_iter().next() {
-                    proofs.push((statement, script));
-                }
+            if let Ok(statement) = program.gauge.lean_statement(theorem)
+                && let Some(script) = program.gauge.recorded_proofs(theorem).into_iter().next()
+            {
+                proofs.push((statement, script));
             }
             for name in &theorem.falsify {
-                if let Some(group) = library::instance(name) {
-                    if let Ok(Some((mut source, names))) =
+                if let Some(group) = library::instance(name)
+                    && let Ok(Some((mut source, names))) =
                         program.gauge.lean_instance_source(theorem, &group)
-                    {
-                        for n in &names {
-                            source.push_str(&format!("#print axioms {n}\n"));
-                        }
-                        jobs.push((source, names));
+                {
+                    for n in &names {
+                        source.push_str(&format!("#print axioms {n}\n"));
                     }
+                    jobs.push((source, names));
                 }
             }
         }
@@ -1113,24 +1112,24 @@ pub fn execute(program: &ExactProgram, lean: bool) -> ExactReport {
                 continue;
             }
             for claim in &theorem.claims {
-                if let Ok(t) = weyl_lean::translate::translate_claim(theorem, claim) {
-                    if let Some(script) = library::recorded_for(&t.statement) {
-                        proofs.push((t.statement, script));
-                    }
+                if let Ok(t) = weyl_lean::translate::translate_claim(theorem, claim)
+                    && let Some(script) = library::recorded_for(&t.statement)
+                {
+                    proofs.push((t.statement, script));
                 }
             }
             for name in &theorem.falsify {
                 if let Some(group) = library::instance(name) {
                     for claim in &theorem.claims {
-                        if let Ok(cases) = eval::evaluate_claim(theorem, claim, &group) {
-                            if let Ok((mut source, names)) = weyl_lean::translate::instance_source(
+                        if let Ok(cases) = eval::evaluate_claim(theorem, claim, &group)
+                            && let Ok((mut source, names)) = weyl_lean::translate::instance_source(
                                 theorem, claim, &group, &cases,
-                            ) {
-                                for n in &names {
-                                    source.push_str(&format!("#print axioms {n}\n"));
-                                }
-                                jobs.push((source, names));
+                            )
+                        {
+                            for n in &names {
+                                source.push_str(&format!("#print axioms {n}\n"));
                             }
+                            jobs.push((source, names));
                         }
                     }
                 }
