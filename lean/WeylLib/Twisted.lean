@@ -204,3 +204,60 @@ end cocycle
 end Ribbon
 
 end WeylLib
+
+namespace WeylLib.Cohomology
+
+variable {G A : Type*} [Group G] [CommGroup A]
+
+/-- The inhomogeneous 3-cocycle identity, with trivial coefficient action. -/
+def IsThreeCocycle (ω : G → G → G → A) : Prop :=
+  ∀ a b c d, ω b c d * ω a (b * c) d * ω a b c =
+    ω (a * b) c d * ω a b (c * d)
+
+/-- Slant product on elements commuting with `g`. -/
+def slant (ω : G → G → G → A) (g x y : G) : A :=
+  ω g x y * ω x y g / ω x g y
+
+private theorem slant_add {B : Type*} [AddCommGroup B]
+    (ω : G → G → G → B)
+    (hω : ∀ a b c d, ω b c d + ω a (b * c) d + ω a b c =
+      ω (a * b) c d + ω a b (c * d))
+    (g x y z : G) (hx : Commute g x) (hy : Commute g y) (hz : Commute g z) :
+    (ω g x y + ω x y g - ω x g y) +
+      (ω g (x * y) z + ω (x * y) z g - ω (x * y) g z) =
+    (ω g y z + ω y z g - ω y g z) +
+      (ω g x (y * z) + ω x (y * z) g - ω x g (y * z)) := by
+  have h1 := hω g x y z
+  have h2 := hω x g y z
+  have h3 := hω x y g z
+  have h4 := hω x y z g
+  rw [hx.eq] at h1
+  rw [hy.eq] at h2
+  rw [hz.eq] at h3
+  linear_combination (norm := abel) h1 - h2 + h3 - h4
+
+/-- The slant of a 3-cocycle is a 2-cocycle on the centralizer of `g`.
+Normalization is unnecessary for this identity, so normalized cocycles are included. -/
+theorem slant_cocycle (ω : G → G → G → A) (hω : IsThreeCocycle ω)
+    (g x y z : G) (hx : Commute g x) (hy : Commute g y) (hz : Commute g z) :
+    slant ω g x y * slant ω g (x * y) z =
+      slant ω g y z * slant ω g x (y * z) :=
+  slant_add (B := Additive A) (fun a b c => Additive.ofMul (ω a b c))
+    (fun a b c d => congrArg Additive.ofMul (hω a b c d)) g x y z hx hy hz
+
+/-- Coboundary of a 2-cochain in the convention used by the exact kernel. -/
+def coboundary (ψ : G → G → A) (a b c : G) : A :=
+  ψ b c * ψ a (b * c) / (ψ (a * b) c * ψ a b)
+
+/-- Boundary trivializations transport under coboundary shifts. -/
+theorem boundary_coboundary_shift (K : Subgroup G)
+    (ω : G → G → G → A) (ψ : K → K → A) (η : G → G → A)
+    (h : ∀ a b c : K, ω a b c = coboundary ψ a b c) :
+    ∀ a b c : K, ω a b c * coboundary η a b c =
+      coboundary (fun x y : K => ψ x y * η x y) a b c := by
+  intro a b c
+  rw [h]
+  simp only [coboundary, Subgroup.coe_mul]
+  simp [div_eq_mul_inv, mul_comm, mul_left_comm, mul_assoc]
+
+end WeylLib.Cohomology

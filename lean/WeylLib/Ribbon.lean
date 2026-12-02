@@ -15,7 +15,12 @@ import Mathlib.Data.ZMod.Basic
 import Mathlib.GroupTheory.Perm.Basic
 import Mathlib.GroupTheory.SpecificGroups.Dihedral
 import Mathlib.GroupTheory.SpecificGroups.Quaternion
-import Mathlib.Tactic
+import Mathlib.Tactic.DeriveFintype
+import Mathlib.Tactic.Group
+import Mathlib.Tactic.FieldSimp
+import Mathlib.Tactic.Ring
+import Mathlib.Tactic.LinearCombination
+import Mathlib.Tactic.Abel
 
 namespace WeylLib
 

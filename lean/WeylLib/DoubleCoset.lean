@@ -8,7 +8,9 @@ counted by Burnside's lemma:
 
   |K\G/K| · |K|² = Σ_{a, b ∈ K} #{v ∈ G : a v b⁻¹ = v}.
 -/
-import Mathlib
+import Mathlib.SetTheory.Cardinal.Finite
+import Mathlib.GroupTheory.DoubleCoset
+import Mathlib.GroupTheory.GroupAction.Quotient
 
 namespace WeylLib
 

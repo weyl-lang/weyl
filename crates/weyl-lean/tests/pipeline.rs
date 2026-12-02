@@ -553,3 +553,60 @@ fn lean_agrees_with_the_kernel_on_every_listed_instance() {
         }
     }
 }
+
+#[test]
+fn general_cohomology_lemmas_have_only_standard_axioms() {
+    let Some(project) = lean() else { return };
+    let statements = library::cohomology_statements();
+    for (statement, proof) in &statements {
+        assert_eq!(library::recorded_for(statement).as_ref(), Some(proof));
+    }
+    for out in weyl_lean::prove::verify_recorded_batch(&project, &statements).unwrap() {
+        assert!(out.as_ref().is_some_and(|o| o.success), "{out:?}");
+    }
+    let names: Vec<_> = library::COHOMOLOGY_LEMMAS
+        .iter()
+        .map(|n| n.to_string())
+        .collect();
+    let source = format!(
+        "import WeylLib.Twisted\n{}",
+        names
+            .iter()
+            .map(|n| format!("#print axioms {n}\n"))
+            .collect::<String>()
+    );
+    let out = project.verified(&source, &names, &[]).unwrap();
+    assert!(out.success, "{out:?}");
+    for name in names {
+        assert!(
+            out.axioms_of(&name)
+                .unwrap()
+                .iter()
+                .all(|a| STANDARD_AXIOMS.contains(&a.as_str()))
+        );
+    }
+}
+
+#[test]
+fn batches_independent_files_and_preserves_failure_diagnostics() {
+    let Some(project) = lean() else { return };
+    let good = |value| {
+        (
+            format!(
+                "import WeylLib.Modular\ntheorem same_name : {value} = {value} := rfl\n#print axioms same_name\n"
+            ),
+            vec!["same_name".to_string()],
+        )
+    };
+    let outputs = weyl_lean::prove::verify_batch(&project, &[good(1), good(2)]).unwrap();
+    assert_eq!(outputs.len(), 2);
+    for out in outputs {
+        assert!(out.success, "{out:?}");
+        assert_eq!(out.axioms_of("same_name"), Some(Vec::new()));
+    }
+    let bad: (String, Vec<String>) = ("import WeylLib.Modular\ntheorem same_name : (1 : Nat) = 2 := rfl\n#print axioms same_name\n".into(), vec!["same_name".into()]);
+    let direct = project.run(&bad.0).unwrap();
+    let outputs = weyl_lean::prove::verify_batch(&project, &[good(3), bad]).unwrap();
+    assert!(outputs[0].success);
+    assert_eq!(outputs[1], direct);
+}
