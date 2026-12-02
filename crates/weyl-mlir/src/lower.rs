@@ -20,7 +20,54 @@ use thiserror::Error;
 use weyl_canonical::{PauliAxis, Phase};
 use weyl_tir::{Precision, TirKernel};
 
-use crate::ir::{Builder, CmpI, Module, Type};
+use crate::ir::{Builder, CmpI, Module, Type, ValueId};
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum MatVecOrder {
+    #[default]
+    TermsFirst,
+    RowsFirst,
+}
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PermutationStorage {
+    #[default]
+    Table,
+    Compute,
+}
+
+/// Loop interchange preserves each output element's term accumulation order.
+/// Computing a permutation trades lookup work for the dense permutation table.
+#[derive(
+    Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub struct LoweringOptions {
+    pub matvec_order: MatVecOrder,
+    pub permutation: PermutationStorage,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum LowerError {
@@ -34,12 +81,27 @@ pub enum LowerError {
         "the sector basis has {0} qubits; basis states are stored as 64-bit words with a sign bit to spare"
     )]
     TooManyQubits(u32),
+    #[error("real-valued AOT cannot lower a matrix with imaginary terms")]
+    Complex,
+    #[error("invalid numerical kernel: {0}")]
+    Shape(String),
+}
+
+/// Symbols with this prefix belong to the generated module, never to a kernel.
+const TABLE_PREFIX: &str = "__weyl_tbl_";
+
+/// The global holding table `suffix` of function `name`. The length of `name` is
+/// spelled out, so `(name, suffix)` is recovered from the symbol and no two tables
+/// share one; the reserved prefix keeps every table apart from every function.
+fn table_name(name: &str, suffix: &str) -> String {
+    format!("{TABLE_PREFIX}{}_{name}_{suffix}", name.len())
 }
 
 fn check_name(name: &str) -> Result<(), LowerError> {
     let ok = !name.is_empty()
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        && !name.starts_with(|c: char| c.is_ascii_digit());
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && !name.starts_with(TABLE_PREFIX);
     if ok {
         Ok(())
     } else {
@@ -54,21 +116,110 @@ pub fn lower(kernel: &TirKernel, name: &str) -> Result<Module, LowerError> {
 
 /// One module with a function per kernel, under the given names.
 pub fn lower_all(kernels: &[(&str, &TirKernel)]) -> Result<Module, LowerError> {
+    lower_with_options(kernels, LoweringOptions::default())
+}
+
+pub fn lower_with_options(
+    kernels: &[(&str, &TirKernel)],
+    options: LoweringOptions,
+) -> Result<Module, LowerError> {
+    validate_names(kernels)?;
     let mut b = Builder::new();
-    for (i, (name, kernel)) in kernels.iter().enumerate() {
-        check_name(name)?;
-        // Tables are named after their function, so a name that is a prefix-table of
-        // another would collide; distinct function names are required.
-        if kernels[..i].iter().any(|(other, _)| other == name) {
-            return Err(LowerError::Name(format!("{name} (used twice)")));
-        }
-        lower_into(&mut b, kernel, name)?;
+    for (name, kernel) in kernels {
+        lower_into(&mut b, kernel, name, options)?;
     }
     Ok(b.finish())
 }
 
-fn lower_into(b: &mut Builder, kernel: &TirKernel, name: &str) -> Result<(), LowerError> {
+pub(crate) fn validate_names(kernels: &[(&str, &TirKernel)]) -> Result<(), LowerError> {
+    for (i, (name, _)) in kernels.iter().enumerate() {
+        check_name(name)?;
+        // Each function's tables live under its own name in a reserved namespace, so
+        // distinct function names are all that is required.
+        if kernels[..i].iter().any(|(other, _)| other == name) {
+            return Err(LowerError::Name(format!("{name} (used twice)")));
+        }
+    }
+    Ok(())
+}
+
+fn lower_into(
+    b: &mut Builder,
+    kernel: &TirKernel,
+    name: &str,
+    options: LoweringOptions,
+) -> Result<(), LowerError> {
+    kernel
+        .validate_numerical_shape()
+        .map_err(LowerError::Shape)?;
     match kernel {
+        TirKernel::Tensor(program) => crate::tensor::lower(b, program, name),
+        TirKernel::AffineMap(map) => {
+            let rows = map.rows.len();
+            let mut pointers = vec![0i64];
+            let mut columns = Vec::new();
+            let mut coefficients = Vec::new();
+            for row in &map.rows {
+                for (column, value) in row {
+                    columns.push(*column as i64);
+                    coefficients.push(value.to_f64());
+                }
+                pointers.push(columns.len() as i64);
+            }
+            let table = |suffix: &str| table_name(name, suffix);
+            if rows > 0 {
+                b.global_f64(
+                    &table("offset"),
+                    &map.offset.iter().map(|v| v.to_f64()).collect::<Vec<_>>(),
+                );
+                if !columns.is_empty() {
+                    b.global_i64(&table("rows"), pointers);
+                    b.global_i64(&table("columns"), columns.clone());
+                    b.global_f64(&table("values"), &coefficients);
+                }
+            }
+            let vector = Type::dyn_memref(Type::F64);
+            b.func(name, &[vector.clone(), vector], &[], &[], |b, args| {
+                if rows == 0 {
+                    return Vec::new();
+                }
+                let offset = b.get_global(&table("offset"));
+                let sparse = (!columns.is_empty()).then(|| {
+                    (
+                        b.get_global(&table("rows")),
+                        b.get_global(&table("columns")),
+                        b.get_global(&table("values")),
+                    )
+                });
+                let cell = b.alloca(Type::F64, 1);
+                let first = b.index(0);
+                b.for_n(rows as u64, |b, row| {
+                    let initial = b.load(offset, row);
+                    b.store(initial, cell, first);
+                    if let Some((pointers, columns, values)) = sparse {
+                        let one = b.index(1);
+                        let next = b.bin("arith.addi", row, one);
+                        let start = b.load(pointers, row);
+                        let end = b.load(pointers, next);
+                        let start = b.cast("arith.index_cast", start, Type::Index);
+                        let end = b.cast("arith.index_cast", end, Type::Index);
+                        b.for_range(start, end, |b, entry| {
+                            let column = b.load(columns, entry);
+                            let column = b.cast("arith.index_cast", column, Type::Index);
+                            let x = b.load(args[0], column);
+                            let coefficient = b.load(values, entry);
+                            let product = b.bin("arith.mulf", coefficient, x);
+                            let sum = b.load(cell, first);
+                            let sum = b.bin("arith.addf", sum, product);
+                            b.store(sum, cell, first);
+                        });
+                    }
+                    let sum = b.load(cell, first);
+                    b.store(sum, args[1], row);
+                });
+                Vec::new()
+            });
+        }
         TirKernel::MatVec {
             basis,
             terms,
@@ -91,6 +242,9 @@ fn lower_into(b: &mut Builder, kernel: &TirKernel, name: &str) -> Result<(), Low
             let mut flips: Vec<u64> = Vec::new();
             let (mut groups, mut masks, mut coeffs) = (Vec::new(), Vec::new(), Vec::new());
             for term in terms {
+                if term.coeff.is_zero() {
+                    continue;
+                }
                 let (mut xmask, mut zmask) = (0u64, 0u64);
                 let mut phase = term.phase;
                 for (site, axis) in term.word.entries() {
@@ -108,8 +262,7 @@ fn lower_into(b: &mut Builder, kernel: &TirKernel, name: &str) -> Result<(), Low
                 let sign = match phase {
                     Phase::One => 1.0,
                     Phase::MinusOne => -1.0,
-                    // An imaginary matrix element: no contribution to a real kernel.
-                    _ => continue,
+                    _ => return Err(LowerError::Complex),
                 };
                 let group = flips.iter().position(|m| *m == xmask).unwrap_or_else(|| {
                     flips.push(xmask);
@@ -120,8 +273,11 @@ fn lower_into(b: &mut Builder, kernel: &TirKernel, name: &str) -> Result<(), Low
                 coeffs.push(sign * term.coeff.to_f64());
             }
             let n_terms = coeffs.len();
-            let mut perm: Vec<i64> = Vec::with_capacity(flips.len() * dim);
-            for xmask in &flips {
+            let mut perm: Vec<i64> = Vec::new();
+            for xmask in flips
+                .iter()
+                .filter(|_| options.permutation == PermutationStorage::Table)
+            {
                 perm.extend(
                     basis
                         .states
@@ -129,13 +285,18 @@ fn lower_into(b: &mut Builder, kernel: &TirKernel, name: &str) -> Result<(), Low
                         .map(|ket| index_of.get(&(ket ^ xmask)).map_or(-1, |row| *row as i64)),
                 );
             }
-            let table = |suffix: &str| format!("{name}_{suffix}");
+            let table = |suffix: &str| table_name(name, suffix);
             if dim > 0 && n_terms > 0 {
                 b.global_i64(
                     &table("states"),
                     basis.states.iter().map(|s| *s as i64).collect(),
                 );
-                b.global_i64(&table("perm"), perm);
+                match options.permutation {
+                    PermutationStorage::Table => b.global_i64(&table("perm"), perm),
+                    PermutationStorage::Compute => {
+                        b.global_i64(&table("flips"), flips.iter().map(|v| *v as i64).collect())
+                    }
+                }
                 b.global_i64(&table("group"), groups);
                 b.global_i64(&table("mask"), masks);
                 b.global_f64(&table("coeff"), &coeffs);
@@ -149,45 +310,88 @@ fn lower_into(b: &mut Builder, kernel: &TirKernel, name: &str) -> Result<(), Low
                     return Vec::new();
                 }
                 let states = b.get_global(&table("states"));
-                let perm = b.get_global(&table("perm"));
+                let perm = (options.permutation == PermutationStorage::Table)
+                    .then(|| b.get_global(&table("perm")));
+                let flips = (options.permutation == PermutationStorage::Compute)
+                    .then(|| b.get_global(&table("flips")));
                 let group = b.get_global(&table("group"));
                 let mask = b.get_global(&table("mask"));
                 let coeff = b.get_global(&table("coeff"));
                 let dim_index = b.index(dim as i64);
                 let (zero_i, one_i) = (b.i64(0), b.i64(1));
-                b.for_n(n_terms as u64, |b, t| {
+                let full_basis = (dim as u64 == (1u64 << basis.n_qubits))
+                    && basis
+                        .states
+                        .iter()
+                        .enumerate()
+                        .all(|(i, state)| *state == i as u64);
+                let lookup_cell = (flips.is_some() && !full_basis).then(|| b.alloca(Type::I64, 1));
+                let first = b.index(0);
+                let emit = |b: &mut Builder, t: ValueId, index: ValueId| {
                     let c = b.load(coeff, t);
                     let minus_c = b.un("arith.negf", c);
                     let m = b.load(mask, t);
                     let g = b.load(group, t);
                     let g = b.cast("arith.index_cast", g, Type::Index);
-                    let base = b.bin("arith.muli", g, dim_index);
-                    b.for_n(dim as u64, |b, col| {
-                        let at = b.bin("arith.addi", base, col);
-                        let row = b.load(perm, at);
-                        let inside = b.cmpi(CmpI::Sge, row, zero_i);
-                        b.if_then(inside, |b| {
-                            let row = b.cast("arith.index_cast", row, Type::Index);
-                            let ket = b.load(states, col);
-                            let under = b.bin("arith.andi", ket, m);
-                            let count = b.un("math.ctpop", under);
-                            let parity = b.bin("arith.andi", count, one_i);
-                            let odd = b.cmpi(CmpI::Eq, parity, one_i);
-                            let weight = b.select(odd, minus_c, c);
-                            let amplitude = b.load(input, col);
-                            let delta = b.bin("arith.mulf", weight, amplitude);
-                            let old = b.load(output, row);
-                            let new = b.bin("arith.addf", old, delta);
-                            b.store(new, output, row);
-                        });
+                    let mapped = if let Some(perm) = perm {
+                        let base = b.bin("arith.muli", g, dim_index);
+                        let at = b.bin("arith.addi", base, index);
+                        b.load(perm, at)
+                    } else {
+                        let flip = b.load(flips.expect("computed permutation"), g);
+                        let state = b.load(states, index);
+                        let target = b.bin("arith.xori", state, flip);
+                        if full_basis {
+                            target
+                        } else {
+                            let cell = lookup_cell.expect("sector lookup cell");
+                            let missing = b.i64(-1);
+                            b.store(missing, cell, first);
+                            b.for_n(dim as u64, |b, candidate| {
+                                let state = b.load(states, candidate);
+                                let same = b.cmpi(CmpI::Eq, state, target);
+                                b.if_then(same, |b| {
+                                    let found = b.cast("arith.index_cast", candidate, Type::I64);
+                                    b.store(found, cell, first);
+                                });
+                            });
+                            b.load(cell, first)
+                        }
+                    };
+                    let inside = b.cmpi(CmpI::Sge, mapped, zero_i);
+                    b.if_then(inside, |b| {
+                        let mapped = b.cast("arith.index_cast", mapped, Type::Index);
+                        let (col, row) = match options.matvec_order {
+                            MatVecOrder::TermsFirst => (index, mapped),
+                            MatVecOrder::RowsFirst => (mapped, index),
+                        };
+                        let ket = b.load(states, col);
+                        let under = b.bin("arith.andi", ket, m);
+                        let count = b.un("math.ctpop", under);
+                        let parity = b.bin("arith.andi", count, one_i);
+                        let odd = b.cmpi(CmpI::Eq, parity, one_i);
+                        let weight = b.select(odd, minus_c, c);
+                        let amplitude = b.load(input, col);
+                        let delta = b.bin("arith.mulf", weight, amplitude);
+                        let old = b.load(output, row);
+                        let new = b.bin("arith.addf", old, delta);
+                        b.store(new, output, row);
                     });
-                });
+                };
+                match options.matvec_order {
+                    MatVecOrder::TermsFirst => b.for_n(n_terms as u64, |b, t| {
+                        b.for_n(dim as u64, |b, col| emit(b, t, col))
+                    }),
+                    MatVecOrder::RowsFirst => b.for_n(dim as u64, |b, row| {
+                        b.for_n(n_terms as u64, |b, t| emit(b, t, row))
+                    }),
+                }
                 Vec::new()
             });
         }
         TirKernel::SeriesTable { coeffs, .. } => {
             let n = coeffs.len();
-            let table = format!("{name}_coeff");
+            let table = table_name(name, "coeff");
             if n > 0 {
                 b.global_f64(
                     &table,
@@ -215,9 +419,10 @@ fn lower_into(b: &mut Builder, kernel: &TirKernel, name: &str) -> Result<(), Low
                 vec![b.load(cell, first)]
             });
         }
-        TirKernel::MultiSeriesTable { vars, terms, .. } => {
+        TirKernel::MultiSeriesTable { vars, terms, .. }
+        | TirKernel::OperatorSeries { vars, terms, .. } => {
             let (n_vars, n_terms) = (vars.len(), terms.len());
-            let (coeff_table, exp_table) = (format!("{name}_coeff"), format!("{name}_exp"));
+            let (coeff_table, exp_table) = (table_name(name, "coeff"), table_name(name, "exp"));
             if n_terms > 0 {
                 b.global_f64(
                     &coeff_table,
@@ -349,8 +554,7 @@ mod tests {
     #[test]
     fn matvec_agrees_with_the_reference_bit_for_bit() {
         use PauliAxis::{X, Y, Z};
-        // A transverse-field Ising chain with a YY coupling and a term with an odd
-        // number of Y (imaginary, so it contributes nothing to the real kernel).
+        // A transverse-field Ising chain with real YY and iYZ contributions.
         let terms = vec![
             term(-1, 1, Phase::One, &[(0, Z), (1, Z)]),
             term(-1, 1, Phase::One, &[(1, Z), (2, Z)]),
@@ -358,7 +562,6 @@ mod tests {
             term(-1, 3, Phase::One, &[(1, X)]),
             term(2, 7, Phase::MinusOne, &[(2, X)]),
             term(5, 11, Phase::One, &[(0, Y), (2, Y)]),
-            term(1, 2, Phase::One, &[(1, Y)]),
             term(3, 5, Phase::I, &[(0, Y), (1, Z)]),
         ];
         let full = TirKernel::MatVec {
@@ -366,6 +569,15 @@ mod tests {
             terms: terms.clone(),
             precision: Precision::F64,
         };
+        let imaginary = TirKernel::MatVec {
+            basis: SectorBasis::full(3),
+            terms: vec![term(1, 2, Phase::One, &[(1, Y)])],
+            precision: Precision::F64,
+        };
+        assert!(matches!(
+            lower(&imaginary, "imaginary"),
+            Err(LowerError::Complex)
+        ));
         let module = checked(&full, "h_full");
         for seed in 1..5 {
             let v = vector(8, seed);
@@ -381,7 +593,7 @@ mod tests {
             basis: SectorBasis {
                 n_qubits: 3,
                 label: "even".to_string(),
-                states: vec![0b000, 0b011, 0b101, 0b110],
+                states: vec![0b110, 0b000, 0b101, 0b011],
             },
             terms,
             precision: Precision::F64,
@@ -390,6 +602,20 @@ mod tests {
         let v = vector(4, 9);
         assert_eq!(
             run_matvec(&module, "h_even", &v),
+            even.apply_matvec_f64(&v).unwrap()
+        );
+        let computed = lower_with_options(
+            &[("h_even", &even)],
+            LoweringOptions {
+                matvec_order: MatVecOrder::RowsFirst,
+                permutation: PermutationStorage::Compute,
+            },
+        )
+        .unwrap();
+        crate::verify::verify(&computed).unwrap();
+        assert!(computed.global("h_even_perm").is_none());
+        assert_eq!(
+            run_matvec(&computed, "h_even", &v),
             even.apply_matvec_f64(&v).unwrap()
         );
         // No terms: the zero operator.
@@ -495,5 +721,64 @@ mod tests {
         assert!(parse_module("%0 = \"arith.constant\"(").is_err());
         assert!(Interpreter::new(&module).call("g", &[]).is_err());
         assert!(Interpreter::new(&module).call("f", &[]).is_err());
+    }
+
+    /// Intermediates of a staged contraction live in the caller's scratch buffer, so
+    /// the lowered function allocates nothing and agrees with the reference.
+    #[test]
+    fn tensor_intermediates_use_caller_scratch_without_allocation() {
+        let program = weyl_tir::tensor::MpoApply {
+            left_bond: 2,
+            right_bond: 3,
+            physical: 2,
+            mpo_left: 2,
+            mpo_right: 3,
+        }
+        .program()
+        .unwrap();
+        assert!(program.steps.len() > 2);
+        let scratch_len = program.scratch_len().unwrap();
+        assert!(scratch_len > 0);
+        let module = checked(&TirKernel::Tensor(program.clone()), "t");
+        fn allocates(ops: &[crate::ir::Op]) -> bool {
+            ops.iter().any(|op| {
+                matches!(op.name.as_str(), "memref.alloc" | "memref.dealloc")
+                    || op.regions.iter().any(|r| allocates(&r.ops))
+            })
+        }
+        assert!(!allocates(&module.ops));
+        let input = vector(program.input_len().unwrap(), 7);
+        let mut it = Interpreter::new(&module);
+        let i = it.add_buffer(Buffer::F64(input.clone()));
+        let o = it.add_buffer(Buffer::F64(vec![f64::NAN; program.output_len().unwrap()]));
+        let s = it.add_buffer(Buffer::F64(vec![f64::NAN; scratch_len]));
+        it.call(
+            "t",
+            &[RtValue::MemRef(i), RtValue::MemRef(o), RtValue::MemRef(s)],
+        )
+        .unwrap();
+        assert_eq!(it.f64_buffer(o), program.evaluate(&input).unwrap());
+    }
+
+    /// Tables of one kernel never collide with another kernel or its tables, even
+    /// when a name is another's name plus a table suffix.
+    #[test]
+    fn table_globals_never_collide_with_kernel_names() {
+        let series = |c: i64| TirKernel::SeriesTable {
+            var: "x".to_string(),
+            coeffs: vec![Rational::new_i64(c, 1).unwrap()],
+            err: ErrGrade::exact(),
+        };
+        let (a, b) = (series(1), series(2));
+        let module = lower_all(&[("k", &a), ("k_coeff", &b)]).unwrap();
+        verify(&module).unwrap();
+        let names: Vec<_> = module
+            .ops
+            .iter()
+            .filter_map(|op| op.str_attr("sym_name"))
+            .collect();
+        let unique: std::collections::BTreeSet<_> = names.iter().collect();
+        assert_eq!(unique.len(), names.len(), "{names:?}");
+        assert!(lower(&a, "__weyl_tbl_1_k_coeff").is_err());
     }
 }

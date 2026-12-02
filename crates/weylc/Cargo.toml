@@ -17,7 +17,9 @@ weyl-hir = { path = "../weyl-hir" }
 weyl-jit-clif = { path = "../weyl-jit-clif", optional = true }
 weyl-mcp = { path = "../weyl-mcp" }
 weyl-mlir = { path = "../weyl-mlir", optional = true }
+weyl-ffi = { path = "../weyl-ffi", optional = true, features = ["native"] }
 weyl-num = { path = "../weyl-num" }
+weyl-neural-rt = { path = "../weyl-neural-rt" }
 weyl-oracle = { path = "../weyl-oracle" }
 weyl-rep = { path = "../weyl-rep" }
 weyl-series = { path = "../weyl-series" }
@@ -31,8 +33,8 @@ weyl-types = { path = "../weyl-types" }
 default = ["jit"]
 # Cranelift matvec for the unreduced ED control of the pCUT pipeline.
 jit = ["dep:weyl-jit-clif"]
-# `--emit mlir` / `--emit llvm-ir`: frozen, built only on request.
-mlir = ["dep:weyl-mlir"]
+# Native compilation and MLIR / LLVM IR emission.
+mlir = ["dep:weyl-mlir", "dep:weyl-ffi"]
 
 [dev-dependencies]
 criterion.workspace = true
@@ -43,3 +45,6 @@ insta.workspace = true
 [[bench]]
 name = "kernel"
 harness = false
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

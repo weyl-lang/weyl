@@ -17,20 +17,50 @@ use crate::ir::{Claim, GroupTerm, Kind, Prop, Sort, SumTerm, Term, Theorem};
 /// was built with.
 pub const LIBRARY_MODULES: [(&str, &str); 7] = [
     ("Ribbon", include_str!("../../../lean/WeylLib/Ribbon.lean")),
-    ("Modular", include_str!("../../../lean/WeylLib/Modular.lean")),
-    ("Boundary", include_str!("../../../lean/WeylLib/Boundary.lean")),
+    (
+        "Modular",
+        include_str!("../../../lean/WeylLib/Modular.lean"),
+    ),
+    (
+        "Boundary",
+        include_str!("../../../lean/WeylLib/Boundary.lean"),
+    ),
     ("Gauge", include_str!("../../../lean/WeylLib/Gauge.lean")),
-    ("Twisted", include_str!("../../../lean/WeylLib/Twisted.lean")),
-    ("DoubleCoset", include_str!("../../../lean/WeylLib/DoubleCoset.lean")),
-    ("Duality", include_str!("../../../lean/WeylLib/Duality.lean")),
+    (
+        "Twisted",
+        include_str!("../../../lean/WeylLib/Twisted.lean"),
+    ),
+    (
+        "DoubleCoset",
+        include_str!("../../../lean/WeylLib/DoubleCoset.lean"),
+    ),
+    (
+        "Duality",
+        include_str!("../../../lean/WeylLib/Duality.lean"),
+    ),
 ];
 
 /// The fully qualified names a module declares (private ones excluded: they cannot be
 /// named from outside). Only the commands the library uses are recognized.
 fn declared_names(source: &str) -> Vec<String> {
-    const MODIFIERS: [&str; 6] = ["protected", "noncomputable", "partial", "unsafe", "nonrec", "scoped"];
+    const MODIFIERS: [&str; 6] = [
+        "protected",
+        "noncomputable",
+        "partial",
+        "unsafe",
+        "nonrec",
+        "scoped",
+    ];
     const DECLARATIONS: [&str; 9] = [
-        "def", "theorem", "lemma", "abbrev", "structure", "class", "inductive", "opaque", "axiom",
+        "def",
+        "theorem",
+        "lemma",
+        "abbrev",
+        "structure",
+        "class",
+        "inductive",
+        "opaque",
+        "axiom",
     ];
     let mut scopes: Vec<Option<String>> = Vec::new();
     let mut names = Vec::new();
@@ -50,7 +80,8 @@ fn declared_names(source: &str) -> Vec<String> {
             ["private", ..] => {}
             [keyword, name, ..] if DECLARATIONS.contains(keyword) => {
                 let name = name.trim_end_matches(|c: char| ":({[".contains(c));
-                let mut qualified: Vec<&str> = scopes.iter().flatten().map(String::as_str).collect();
+                let mut qualified: Vec<&str> =
+                    scopes.iter().flatten().map(String::as_str).collect();
                 qualified.push(name);
                 names.push(qualified.join("."));
             }
@@ -688,7 +719,10 @@ mod tests {
         assert_eq!(imports("rw [conjCount]"), ["Duality"]);
         assert_eq!(imports("Cohomology.IsThreeCocycle ω"), ["Twisted"]);
         assert_eq!(imports("exact Sectors.card_sectors K"), ["DoubleCoset"]);
-        assert_eq!(imports("(L : Gauge.Lattice) (Ribbon.S x)"), ["Ribbon", "Gauge"]);
+        assert_eq!(
+            imports("(L : Gauge.Lattice) (Ribbon.S x)"),
+            ["Ribbon", "Gauge"]
+        );
         // Private declarations cannot be named, so they select nothing.
         assert_eq!(imports("slant_add"), ["Ribbon"]);
     }

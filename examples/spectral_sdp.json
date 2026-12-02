@@ -1,0 +1,147 @@
+{
+  "name": "spectral_epigraph",
+  "variables": [
+    "t"
+  ],
+  "sense": "minimize",
+  "objective": {
+    "constant": {
+      "num": [
+        0,
+        []
+      ],
+      "den": [
+        1
+      ]
+    },
+    "coefficients": {
+      "0": {
+        "num": [
+          1,
+          [
+            1
+          ]
+        ],
+        "den": [
+          1
+        ]
+      }
+    }
+  },
+  "blocks": [
+    {
+      "name": "spectral_bound",
+      "dimension": 2,
+      "entries": [
+        {
+          "row": 0,
+          "column": 0,
+          "value": {
+            "constant": {
+              "num": [
+                0,
+                []
+              ],
+              "den": [
+                1
+              ]
+            },
+            "coefficients": {
+              "0": {
+                "num": [
+                  1,
+                  [
+                    1
+                  ]
+                ],
+                "den": [
+                  1
+                ]
+              }
+            }
+          }
+        },
+        {
+          "row": 0,
+          "column": 1,
+          "value": {
+            "constant": {
+              "num": [
+                1,
+                [
+                  1
+                ]
+              ],
+              "den": [
+                1
+              ]
+            },
+            "coefficients": {}
+          }
+        },
+        {
+          "row": 1,
+          "column": 1,
+          "value": {
+            "constant": {
+              "num": [
+                0,
+                []
+              ],
+              "den": [
+                1
+              ]
+            },
+            "coefficients": {
+              "0": {
+                "num": [
+                  1,
+                  [
+                    1
+                  ]
+                ],
+                "den": [
+                  1
+                ]
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "nonnegative",
+      "dimension": 1,
+      "entries": [
+        {
+          "row": 0,
+          "column": 0,
+          "value": {
+            "constant": {
+              "num": [
+                0,
+                []
+              ],
+              "den": [
+                1
+              ]
+            },
+            "coefficients": {
+              "0": {
+                "num": [
+                  1,
+                  [
+                    1
+                  ]
+                ],
+                "den": [
+                  1
+                ]
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -15,6 +15,7 @@
 //! foreign libraries serve as numerical back ends and as independent checks, and what
 //! they return is never an exact value of the compiler.
 
+pub use weyl_neural_rt as neural;
 use weyl_tir::{Precision, TirKernel};
 
 pub mod capi;
@@ -23,8 +24,11 @@ pub mod dense;
 pub mod eigen;
 #[cfg(feature = "lapack")]
 pub mod lapack;
+#[cfg(feature = "native")]
+pub mod native;
 #[cfg(feature = "python")]
 pub mod python;
+pub mod sdp;
 
 /// What can go wrong at the boundary.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -65,9 +69,13 @@ pub struct Kernels(Vec<TirKernel>);
 
 fn kind(kernel: &TirKernel) -> &'static str {
     match kernel {
+        TirKernel::Tensor(_) => "tensor program",
+        TirKernel::AffineMap(_) => "affine map",
         TirKernel::MatVec { .. } => "matvec kernel",
         TirKernel::SeriesTable { .. } => "series",
-        TirKernel::MultiSeriesTable { .. } => "multivariate series",
+        TirKernel::MultiSeriesTable { .. } | TirKernel::OperatorSeries { .. } => {
+            "multivariate series"
+        }
     }
 }
 
@@ -109,15 +117,37 @@ impl Kernels {
     /// number of variables of a multivariate series.
     pub fn size(&self, index: usize) -> Result<usize, FfiError> {
         Ok(match self.get(index)? {
+            TirKernel::Tensor(program) => {
+                program.output_len().map_err(|message| FfiError::Backend {
+                    backend: "TIR",
+                    message,
+                })?
+            }
+            TirKernel::AffineMap(map) => map.outputs.len(),
             TirKernel::MatVec { basis, .. } => basis.dim(),
             TirKernel::SeriesTable { coeffs, .. } => coeffs.len(),
-            TirKernel::MultiSeriesTable { vars, .. } => vars.len(),
+            TirKernel::MultiSeriesTable { vars, .. } | TirKernel::OperatorSeries { vars, .. } => {
+                vars.len()
+            }
         })
     }
 
     /// What the kernel is, with the error grade the compiler attached to it.
     pub fn describe(&self, index: usize) -> Result<String, FfiError> {
         Ok(match self.get(index)? {
+            TirKernel::Tensor(program) => format!(
+                "tensor {}: {} inputs, {} contractions",
+                program.name,
+                program.inputs.len(),
+                program.steps.len()
+            ),
+            TirKernel::AffineMap(map) => format!(
+                "affine map {} ({} inputs, {} outputs, error {})",
+                map.name,
+                map.inputs.len(),
+                map.outputs.len(),
+                map.err
+            ),
             TirKernel::MatVec {
                 basis,
                 terms,
@@ -133,6 +163,18 @@ impl Kernels {
             TirKernel::SeriesTable { var, coeffs, err } => format!(
                 "series in {var}, {} coefficients, error {err:?}",
                 coeffs.len()
+            ),
+            TirKernel::OperatorSeries {
+                operator,
+                vars,
+                terms,
+                err,
+            } => format!(
+                "operator coefficient {}.{} (vars={}, terms={}, err={err})",
+                operator.source,
+                operator.label,
+                vars.join(","),
+                terms.len()
             ),
             TirKernel::MultiSeriesTable { vars, terms, err } => format!(
                 "series in {}, {} terms, error {err:?}",
@@ -154,21 +196,24 @@ impl Kernels {
     /// A multivariate series at a point.
     pub fn eval_at(&self, index: usize, point: &[f64]) -> Result<f64, FfiError> {
         match self.get(index)? {
-            TirKernel::MultiSeriesTable { vars, terms, .. } => {
+            TirKernel::MultiSeriesTable { vars, .. } | TirKernel::OperatorSeries { vars, .. } => {
                 if point.len() != vars.len() {
                     return Err(FfiError::Length {
                         expected: vars.len(),
                         found: point.len(),
                     });
                 }
-                Ok(terms
-                    .iter()
-                    .map(|(exps, c)| {
-                        exps.iter()
-                            .zip(point)
-                            .fold(c.to_f64(), |acc, (e, x)| acc * x.powi(*e as i32))
-                    })
-                    .sum())
+                let kernel = self.get(index)?;
+                kernel
+                    .validate_numerical_shape()
+                    .map_err(|message| FfiError::Backend {
+                        backend: "TIR",
+                        message,
+                    })?;
+                kernel.eval_multi_series_f64(point).ok_or(FfiError::Kind {
+                    expected: "multivariate series",
+                    found: kind(kernel),
+                })
             }
             TirKernel::SeriesTable { .. } if point.len() == 1 => self.eval(index, point[0]),
             other => Err(FfiError::Kind {
@@ -181,6 +226,26 @@ impl Kernels {
     /// `H · input` for a matvec kernel.
     pub fn apply(&self, index: usize, input: &[f64]) -> Result<Vec<f64>, FfiError> {
         let kernel = self.get(index)?;
+        if let TirKernel::Tensor(program) = kernel {
+            return program
+                .evaluate(input)
+                .map_err(|message| FfiError::Backend {
+                    backend: "TIR",
+                    message,
+                });
+        }
+        if let TirKernel::AffineMap(map) = kernel {
+            if input.len() != map.inputs.len() {
+                return Err(FfiError::Length {
+                    expected: map.inputs.len(),
+                    found: input.len(),
+                });
+            }
+            return map.evaluate(input).map_err(|message| FfiError::Backend {
+                backend: "TIR",
+                message,
+            });
+        }
         let TirKernel::MatVec {
             basis, precision, ..
         } = kernel

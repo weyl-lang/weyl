@@ -3,14 +3,18 @@
 //! Exposes [`CompileSession`], [`Pass`], [`PassCx`], and [`HeuristicScheduler`]
 //! for both the thin CLI entrypoint and integration tests.
 
+#[cfg(feature = "mlir")]
+pub mod aot;
 pub mod cohomology_model;
 pub mod control;
 pub mod diagrams;
 pub mod driver;
 pub mod exact;
 pub mod gauge_model;
+pub mod ibp;
 pub mod lean_tools;
 pub mod mcp;
+pub mod neural;
 pub mod pass;
 pub mod sched_eval;
 pub mod string_net_model;

@@ -36,6 +36,8 @@ pub enum JitError {
     SectorBasis(u32),
     #[error("{0} qubits exceed the 62 a compiled index holds")]
     TooManyQubits(u32),
+    #[error("a real-valued kernel cannot compile a matrix with imaginary terms")]
+    Complex,
     #[error("Cranelift: {0}")]
     Codegen(String),
 }
@@ -186,13 +188,16 @@ fn lower_terms(kernel: &TirKernel) -> Result<(u32, Precision, Vec<Term>), JitErr
                 }
             }
         }
+        if term.coeff.is_zero() {
+            continue;
+        }
         let mut coeff = Dd::from_rational(&term.coeff);
         match phase {
             Phase::One => {}
             Phase::MinusOne => coeff = -coeff,
-            // An imaginary word has no part in a real symmetric kernel; the reference
-            // interpreter drops it as well.
-            _ => continue,
+            // A real interface must not silently discard an imaginary word; the
+            // reference interpreter and the MLIR backend refuse it as well.
+            _ => return Err(JitError::Complex),
         }
         if coeff.hi == 0.0 {
             continue;
@@ -417,7 +422,7 @@ mod tests {
     }
 
     /// A mix of every axis, a word with two `Y`s (real), one with a single `Y` and an
-    /// imaginary phase (real again), one imaginary word (dropped), and the identity.
+    /// imaginary phase (real again), and the identity.
     fn kernel(n: u32, precision: Precision) -> TirKernel {
         use PauliAxis::{X, Y, Z};
         TirKernel::MatVec {
@@ -428,7 +433,6 @@ mod tests {
                 term((-2, 7), Phase::One, &[(0, X), (3, X), (2, Z)]),
                 term((5, 11), Phase::MinusOne, &[(1, Y), (4, Y)]),
                 term((3, 13), Phase::I, &[(2, Y), (0, Z)]),
-                term((9, 2), Phase::One, &[(3, Y)]),
                 term((1, 5), Phase::One, &[]),
                 term((7, 3), Phase::One, &[(n - 1, X), (0, Z)]),
             ],
@@ -443,7 +447,6 @@ mod tests {
             let k = kernel(n, Precision::F64);
             let compiled = compile_matvec(&k).unwrap();
             assert_eq!(compiled.basis_dim, 1 << n);
-            // The imaginary word is not compiled.
             assert_eq!(compiled.n_terms, 7);
             let input = values(1 << n, 0x9E37_79B9_7F4A_7C15);
             let mut out = vec![0.0; 1 << n];
@@ -494,6 +497,25 @@ mod tests {
         }
         // And it carries more than a double: against the f64 kernel the low word matters.
         assert!(out.iter().any(|d| d.lo != 0.0));
+    }
+
+    #[test]
+    fn imaginary_words_are_refused_like_the_reference() {
+        use PauliAxis::Y;
+        let k = TirKernel::MatVec {
+            basis: SectorBasis::full(4),
+            terms: vec![term((9, 2), Phase::One, &[(3, Y)])],
+            precision: Precision::F64,
+        };
+        assert!(matches!(compile_matvec(&k), Err(JitError::Complex)));
+        assert!(k.apply_matvec_f64(&[0.0; 16]).is_none());
+        // A zero coefficient contributes nothing, so its phase does not matter.
+        let zero = TirKernel::MatVec {
+            basis: SectorBasis::full(4),
+            terms: vec![term((0, 1), Phase::One, &[(3, Y)])],
+            precision: Precision::F64,
+        };
+        assert_eq!(compile_matvec(&zero).unwrap().n_terms, 0);
     }
 
     #[test]

@@ -7,8 +7,11 @@
 //! (`mlir-opt`, `mlir-translate`, `clang`) as external processes.
 
 pub mod aot;
+pub mod artifact;
 pub mod interp;
 pub mod ir;
 pub mod lower;
 pub mod parse;
 pub mod verify;
+
+mod tensor;

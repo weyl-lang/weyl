@@ -297,6 +297,106 @@ pub struct SwExpandParams {
 
 pub struct SwExpandPass;
 
+/// Export scalar coefficient functions together with the operators they multiply.
+/// Reduced Hermitian bases use one real kernel per basis element. Without a
+/// reduction, real and imaginary monomial components form the operator basis.
+fn coefficient_kernels(effective: &EffectiveHamiltonian, err: &Err) -> Vec<weyl_tir::TirKernel> {
+    use std::collections::BTreeMap;
+    use weyl_tir::{FermionMonomial, FermionOperator, TirKernel};
+    let vars: Vec<String> = effective.vars.iter().map(ToString::to_string).collect();
+    let make =
+        |label: String, operator: Vec<FermionMonomial>, coefficients: Vec<(Vec<u32>, Rational)>| {
+            let TirKernel::MultiSeriesTable { vars, terms, err } =
+                TirKernel::multi_series(vars.clone(), coefficients, err.clone())
+            else {
+                unreachable!()
+            };
+            TirKernel::OperatorSeries {
+                operator: FermionOperator {
+                    source: effective.name.to_string(),
+                    label,
+                    modes: effective.modes.iter().map(ToString::to_string).collect(),
+                    terms: operator,
+                },
+                vars,
+                terms,
+                err,
+            }
+        };
+    if let Some(reduced) = &effective.reduced {
+        return reduced
+            .basis
+            .iter()
+            .enumerate()
+            .map(|(index, basis)| {
+                let coefficients = reduced
+                    .coefficients
+                    .iter()
+                    .flat_map(|(exponent, row)| {
+                        row.iter()
+                            .filter(move |(i, _)| *i == index)
+                            .map(|(_, value)| {
+                                (
+                                    exponent.iter().map(|e| u32::from(*e)).collect(),
+                                    value.clone(),
+                                )
+                            })
+                    })
+                    .collect();
+                let operator = basis
+                    .iter()
+                    .map(|term| FermionMonomial {
+                        create: term.create.clone(),
+                        annihilate: term.annihilate.clone(),
+                        re: term.re.clone(),
+                        im: term.im.clone(),
+                    })
+                    .collect();
+                make(format!("reduced_{index}"), operator, coefficients)
+            })
+            .collect();
+    }
+    type MonomialComponent = (Vec<u32>, Vec<u32>, bool);
+    type Coefficients = Vec<(Vec<u32>, Rational)>;
+    let mut basis: BTreeMap<MonomialComponent, Coefficients> = BTreeMap::new();
+    for (exponent, terms) in &effective.terms {
+        for term in terms {
+            for (imaginary, coefficient) in [(false, &term.re), (true, &term.im)] {
+                if !coefficient.is_zero() {
+                    basis
+                        .entry((term.create.clone(), term.annihilate.clone(), imaginary))
+                        .or_default()
+                        .push((
+                            exponent.iter().map(|e| u32::from(*e)).collect(),
+                            coefficient.clone(),
+                        ));
+                }
+            }
+        }
+    }
+    basis
+        .into_iter()
+        .enumerate()
+        .map(|(index, ((create, annihilate, imaginary), coefficients))| {
+            let (re, im) = if imaginary {
+                (Rational::zero(), Rational::from_i64(1))
+            } else {
+                (Rational::from_i64(1), Rational::zero())
+            };
+            make(
+                format!("monomial_{index}"),
+                vec![FermionMonomial {
+                    create,
+                    annihilate,
+                    re,
+                    im,
+                }],
+                coefficients,
+            )
+        })
+        .collect()
+}
+
 fn model_for<'a>(cx: &'a PassCx, label: &str) -> Option<&'a FermiSwModel> {
     cx.sir.fermi.iter().find(|m| m.name == label)
 }
@@ -410,6 +510,13 @@ impl Pass for SwExpandPass {
             );
         }
         cx.effective.retain(|e| e.name != effective.name);
+        cx.tir_kernels.retain(|kernel| {
+            !matches!(kernel,
+            weyl_tir::TirKernel::OperatorSeries { operator, .. }
+                if operator.source == effective.name.as_str())
+        });
+        cx.tir_kernels
+            .extend(coefficient_kernels(&effective, &node.out_err));
         cx.effective.push(effective);
         node.state = NodeState::Done;
         let mut rec = TelemetryRecord::done(

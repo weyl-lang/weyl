@@ -17,7 +17,9 @@
 extern "C" {
 #endif
 
-#define WEYL_ABI_VERSION 1u
+/* Hosts must refuse a library whose weyl_abi_version() differs from this value.
+ * Version 2: weyl_kernel_apply takes separate input and output lengths. */
+#define WEYL_ABI_VERSION 2u
 
 #define WEYL_E_NULL (-1)      /* a required pointer is null */
 #define WEYL_E_KIND (-2)      /* the kernel is of another kind */
@@ -29,9 +31,19 @@ extern "C" {
 #define WEYL_KIND_MATVEC 0
 #define WEYL_KIND_SERIES 1
 #define WEYL_KIND_MULTI_SERIES 2
+#define WEYL_KIND_AFFINE_MAP 3
+#define WEYL_KIND_TENSOR 4
 
 /* An opaque list of kernels. */
 typedef struct weyl_kernels weyl_kernels;
+typedef struct weyl_neural_runtime weyl_neural_runtime;
+
+/* Neural inputs and outputs are JSON; evaluations retain their epistemic error
+ * tag, uncertainty, and evaluator provenance. Free returned strings with
+ * weyl_string_free. NULL signals failure, with a message in non-NULL error. */
+weyl_neural_runtime *weyl_neural_from_json(const char *json, char **error);
+char *weyl_neural_evaluate_json(const weyl_neural_runtime *runtime, const char *configuration, char **error);
+void weyl_neural_free(weyl_neural_runtime *runtime);
 
 uint32_t weyl_abi_version(void);
 
@@ -45,7 +57,7 @@ size_t weyl_kernels_len(const weyl_kernels *kernels);
 /* WEYL_KIND_* or a negative error. */
 int weyl_kernel_kind(const weyl_kernels *kernels, size_t index);
 /* The dimension of a matvec kernel, the number of coefficients of a series, the number
- * of variables of a multivariate series; 0 on error. */
+ * of variables of a multivariate series, or outputs of an affine map; 0 on error. */
 size_t weyl_kernel_size(const weyl_kernels *kernels, size_t index);
 /* A description of the kernel including its error grade; NULL on error. */
 char *weyl_kernel_describe(const weyl_kernels *kernels, size_t index);
@@ -54,8 +66,9 @@ char *weyl_kernel_describe(const weyl_kernels *kernels, size_t index);
 int weyl_kernel_eval(const weyl_kernels *kernels, size_t index, double x, double *value);
 /* A multivariate series at a point with one coordinate per variable. */
 int weyl_kernel_eval_at(const weyl_kernels *kernels, size_t index, const double *point, size_t len, double *value);
-/* output = H · input for a matvec kernel; both have weyl_kernel_size entries. */
-int weyl_kernel_apply(const weyl_kernels *kernels, size_t index, const double *input, double *output, size_t len);
+/* Apply a matvec or affine map. Output has weyl_kernel_size entries;
+ * input and output lengths must match the kernel's coordinate dimensions. */
+int weyl_kernel_apply(const weyl_kernels *kernels, size_t index, const double *input, size_t input_len, double *output, size_t output_len);
 
 #ifdef __cplusplus
 }

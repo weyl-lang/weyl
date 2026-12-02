@@ -8,6 +8,12 @@ use weyl_canonical::{PauliAxis, PauliWord, Phase};
 use weyl_num::Rational;
 use weyl_types::Err;
 
+pub mod affine;
+pub mod ibp;
+pub mod sdp;
+pub mod tensor;
+pub use affine::AffineMap;
+
 /// Numerical floating-point precision for TIR kernels.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum Precision {
@@ -50,7 +56,29 @@ pub struct PauliTerm {
 
 /// Verified numerical kernel IR.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FermionOperator {
+    /// The source effective Hamiltonian and this coefficient's basis label.
+    pub source: String,
+    pub label: String,
+    pub modes: Vec<String>,
+    /// Normal-ordered monomials. Lists follow written operator order.
+    pub terms: Vec<FermionMonomial>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FermionMonomial {
+    pub create: Vec<u32>,
+    pub annihilate: Vec<u32>,
+    pub re: Rational,
+    pub im: Rational,
+}
+
+/// Verified numerical kernel IR.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TirKernel {
+    Tensor(tensor::TensorProgram),
+    /// Sparse affine map with named coordinates, used by reductions and SDP blocks.
+    AffineMap(AffineMap),
     /// Matrix-free Hamiltonian action $H \cdot v$ (for Lanczos / ED reference & Cranelift JIT).
     MatVec {
         basis: SectorBasis,
@@ -70,9 +98,111 @@ pub enum TirKernel {
         terms: Vec<(Vec<u32>, Rational)>,
         err: Err,
     },
+    /// A scalar coefficient multiplying the recorded fermionic operator.
+    /// Together these kernels reconstruct the perturbative correction to H₀.
+    OperatorSeries {
+        operator: FermionOperator,
+        vars: Vec<String>,
+        terms: Vec<(Vec<u32>, Rational)>,
+        err: Err,
+    },
+}
+
+/// A native entry point with caller-owned input and output buffers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KernelExport {
+    pub symbol: String,
+    pub input_len: usize,
+    pub output_len: usize,
+    /// Source numerical operation, including variable order and error tags.
+    pub kernel: TirKernel,
 }
 
 impl TirKernel {
+    /// Shape invariants required by numerical execution and generated buffer access.
+    pub fn validate_numerical_shape(&self) -> Result<(), String> {
+        if let Self::OperatorSeries { operator, .. } = self
+            && operator.terms.iter().any(|term| {
+                term.create
+                    .iter()
+                    .chain(&term.annihilate)
+                    .any(|mode| *mode as usize >= operator.modes.len())
+            })
+        {
+            return Err("a fermion operator acts outside the declared modes".into());
+        }
+        match self {
+            Self::Tensor(program) => {
+                program.shapes()?;
+            }
+            Self::AffineMap(map) => map.validate()?,
+            Self::MatVec { basis, terms, .. } => {
+                if basis.n_qubits > 64 {
+                    return Err("basis states use at most 64 qubits".into());
+                }
+                if basis.n_qubits < 64
+                    && basis.states.iter().any(|s| *s >= (1u64 << basis.n_qubits))
+                {
+                    return Err("a basis state exceeds the declared qubit count".into());
+                }
+                let unique: std::collections::BTreeSet<_> = basis.states.iter().collect();
+                if unique.len() != basis.states.len() {
+                    return Err("basis states must be distinct".into());
+                }
+                if terms
+                    .iter()
+                    .any(|t| t.word.entries().any(|(site, _)| site >= basis.n_qubits))
+                {
+                    return Err("a Pauli operator acts outside the declared basis".into());
+                }
+                if terms.iter().any(|t| !t.coeff.to_f64().is_finite()) {
+                    return Err("a coefficient is not finite in f64".into());
+                }
+            }
+            Self::SeriesTable { coeffs, .. } => {
+                if coeffs.iter().any(|c| !c.to_f64().is_finite()) {
+                    return Err("a coefficient is not finite in f64".into());
+                }
+            }
+            Self::MultiSeriesTable { vars, terms, .. }
+            | Self::OperatorSeries { vars, terms, .. } => {
+                if terms
+                    .iter()
+                    .any(|(exponents, _)| exponents.len() != vars.len())
+                {
+                    return Err("each monomial must have one exponent per variable".into());
+                }
+                if terms.iter().any(|(_, c)| !c.to_f64().is_finite()) {
+                    return Err("a coefficient is not finite in f64".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Multivariate evaluation in the same ordered operations as native lowering.
+    pub fn eval_multi_series_f64(&self, point: &[f64]) -> Option<f64> {
+        let (Self::MultiSeriesTable { vars, terms, .. } | Self::OperatorSeries { vars, terms, .. }) =
+            self
+        else {
+            return None;
+        };
+        if point.len() != vars.len() || self.validate_numerical_shape().is_err() {
+            return None;
+        }
+        let mut sum = 0.0;
+        for (exponents, coefficient) in terms {
+            let mut product = 1.0;
+            for (exponent, x) in exponents.iter().zip(point) {
+                for _ in 0..*exponent {
+                    product *= x;
+                }
+            }
+            sum += coefficient.to_f64() * product;
+        }
+        Some(sum)
+    }
+
     /// Evaluate a `SeriesTable` at floating-point point `x` via Horner's method.
     pub fn eval_series_f64(&self, x: f64) -> Option<f64> {
         let Self::SeriesTable { coeffs, .. } = self else {
@@ -104,7 +234,9 @@ impl TirKernel {
     /// through total degree `max_degree`: the coefficient of `t^n` is the sum of the
     /// degree-`n` terms evaluated at `direction`.
     pub fn along_ray(&self, direction: &[Rational], max_degree: u32) -> Option<Vec<Rational>> {
-        let Self::MultiSeriesTable { vars, terms, .. } = self else {
+        let (Self::MultiSeriesTable { vars, terms, .. } | Self::OperatorSeries { vars, terms, .. }) =
+            self
+        else {
             return None;
         };
         if direction.len() != vars.len() {
@@ -129,7 +261,11 @@ impl TirKernel {
 
     /// Format a series table in human-readable polynomial + remainder form.
     pub fn format_series(&self) -> Option<String> {
-        if let Self::MultiSeriesTable { vars, terms, err } = self {
+        if let Self::MultiSeriesTable { vars, terms, err }
+        | Self::OperatorSeries {
+            vars, terms, err, ..
+        } = self
+        {
             let parts: Vec<String> = terms
                 .iter()
                 .map(|(exps, c)| {
@@ -193,11 +329,23 @@ impl TirKernel {
 
     /// Reference f64 matrix-free application $y = H \cdot v$ for real symmetric `MatVec` kernels.
     pub fn apply_matvec_f64(&self, input: &[f64]) -> Option<Vec<f64>> {
+        self.validate_numerical_shape().ok()?;
         let Self::MatVec { basis, terms, .. } = self else {
             return None;
         };
         if input.len() != basis.dim() {
             return None;
+        }
+        // A real numerical interface must not silently discard imaginary terms.
+        for term in terms.iter().filter(|t| !t.coeff.is_zero()) {
+            let phase = term
+                .word
+                .entries()
+                .filter(|(_, axis)| *axis == PauliAxis::Y)
+                .fold(term.phase, |p, _| p * Phase::I);
+            if matches!(phase, Phase::I | Phase::MinusI) {
+                return None;
+            }
         }
         // Fast lookup from basis bitstring -> index
         let mut index_of = std::collections::HashMap::with_capacity(basis.dim());
@@ -249,6 +397,13 @@ impl TirKernel {
     /// Human-readable TIR dump (`weylc dump-ir --emit tir`).
     pub fn dump(&self) -> String {
         let mut out = String::new();
+        if let Self::OperatorSeries { operator, .. } = self {
+            let _ = writeln!(
+                out,
+                "Operator coefficient {}.{}: {:?}",
+                operator.source, operator.label, operator.terms
+            );
+        }
         match self {
             Self::MatVec {
                 basis,
@@ -266,6 +421,26 @@ impl TirKernel {
                     let _ = writeln!(out, "  ({}) * ({}) {}", t.coeff, t.phase, t.word);
                 }
             }
+            Self::Tensor(program) => {
+                let _ = writeln!(
+                    out,
+                    "TirKernel::Tensor {} ({} inputs, {} contractions, err={})",
+                    program.name,
+                    program.inputs.len(),
+                    program.steps.len(),
+                    program.err
+                );
+            }
+            Self::AffineMap(map) => {
+                let _ = writeln!(
+                    out,
+                    "TirKernel::AffineMap {} ({} inputs, {} outputs, err={})",
+                    map.name,
+                    map.inputs.len(),
+                    map.outputs.len(),
+                    map.err
+                );
+            }
             Self::SeriesTable { var, coeffs, err } => {
                 let _ = writeln!(
                     out,
@@ -276,7 +451,10 @@ impl TirKernel {
                     let _ = writeln!(out, "  {s}");
                 }
             }
-            Self::MultiSeriesTable { vars, terms, err } => {
+            Self::MultiSeriesTable { vars, terms, err }
+            | Self::OperatorSeries {
+                vars, terms, err, ..
+            } => {
                 let _ = writeln!(
                     out,
                     "TirKernel::MultiSeriesTable (vars={}, terms={}, err={err})",

@@ -1,0 +1,17 @@
+[build-system]
+requires = ["maturin"]
+build-backend = "maturin"
+
+[project]
+name = "weyl-lang"
+dynamic = ["version"]
+description = "Numerical kernels and native artifacts from the Weyl compiler"
+readme = "README.md"
+license = "MIT"
+
+[tool.maturin]
+manifest-path = "crates/weyl-ffi/Cargo.toml"
+module-name = "weyl"
+bindings = "pyo3"
+features = ["python"]
+auditwheel = "skip"

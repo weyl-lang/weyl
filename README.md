@@ -125,6 +125,7 @@ The default build is pure Rust. Optional pieces need more:
 | `weylc theorem`, `weylc diagram --lean` | Lean 4 via `elan`; run `lake exe cache get && lake build` in `~/.weyl/lean` (or `lean/` of a checkout; override with `WEYL_LEAN_DIR`) |
 | `weylc export-ed` cross-check script | Python 3 with NumPy and SciPy |
 | `weyl-ffi` features `eigen`, `lapack`, `python` | Eigen headers and a C++17 compiler; libclang and LAPACK; Python development files |
+| `weylc --features mlir` native compilation | `mlir-opt`, `mlir-translate`, and `clang` |
 
 ## Using `weylc`
 
@@ -140,6 +141,138 @@ The default build is pure Rust. Optional pieces need more:
 
 Run `weylc help` for the full list.
 
+With the `mlir` build feature, compile numerical kernels to a shared library:
+
+```console
+$ cargo run -p weylc --features mlir -- compile model.weyl -o model.so
+```
+
+The command also writes `model.so.h` and `model.so.json`. Each exported
+`weyl_kernel_N` takes an input buffer and its length, followed by an output buffer
+and its length, and returns an integer status. The generated header describes
+ownership and errors; the JSON records dimensions, variable order, source
+coefficients, and available error tags. Use `--object` for a relocatable object,
+`--kernel 0,2` to select kernels, `-O 0` through `-O 3` for optimization, and
+`--toolchain DIR` to select the directory containing the three compiler tools.
+Real-valued AOT currently rejects imaginary matrix terms and double-double kernels.
+To compile an existing exported kernel array directly, use
+`weylc compile --tir-json kernels.json -o kernels.so`.
+
+From an activated Python virtual environment, `python -m pip install .` builds
+and installs the `weyl` module using Maturin. The module can load a generated
+native artifact:
+
+```python
+import weyl
+
+kernels = weyl.NativeKernels.load("model.so", "model.so.json")
+print(kernels.describe(0))
+values = kernels.call(0, [0.1])  # Input coordinates for a single-variable series.
+```
+
+`NativeKernels.load` loads trusted executable code and its generated metadata.
+Inputs are copied from Python sequences; results are returned as new lists.
+For a matvec kernel, `kernels.spectrum(index, "jacobi")` obtains eigenvalues
+using native matrix-vector calls. Builds with `eigen` or `lapack` also offer those
+solver names. Rust callers can use `weyl_ffi::native::NativeKernels` with the
+`native` feature.
+
+Native optimization searches use explicit workloads. Pass `--search search.json`
+to `compile`, with a file such as:
+
+```json
+{
+  "candidates": [
+    {"optimization": "O0"},
+    {
+      "optimization": "O2",
+      "lowering": {"matvec_order": "rows_first", "permutation": "compute"},
+      "loops": "unroll",
+      "passes": ["canonicalize", "cse", "loop_invariant_code_motion", "mem2reg"]
+    }
+  ],
+  "workloads": [{"kernel": 0, "input": [0.1]}],
+  "objective": "execution_time",
+  "repetitions": 1000,
+  "wall_seconds": 60,
+  "resources": {
+    "cpu_seconds": 60,
+    "memory_bytes": 4294967296,
+    "disk_bytes": 1073741824
+  }
+}
+```
+
+Workload indices refer to the exported kernels in selection order. Supply at least
+one workload per exported kernel. The objectives are `execution_time`,
+`compilation_time`, `artifact_size`, and `kernel_memory`. The memory objective
+counts generated constant tables plus the largest invocation's buffers and
+scratch cells before compiler optimization; it excludes code pages and the host
+runtime. Matvec plans choose `terms_first` or `rows_first` loop ordering and
+`table` or `compute` permutation storage. Loop controls are `automatic`, `scalar`,
+or `unroll`; the `passes` list runs in the supplied order. The search reports measurements, retains
+the selected library, and writes its compiler options to `model.so.plan.json`.
+Use `--plan model.so.plan.json` on a later compilation to apply those options
+without repeating the search. Compiler plans preserve floating-point ordering;
+fast math is disabled, and candidate results must match the reference evaluator
+bit for bit on the supplied workloads.
+
+On Linux, search runs in a supervised worker process. The resource values above
+are the defaults. The supervisor monitors the worker and its compiler processes,
+terminates the process group when a budget is exhausted, and retains the best
+fully measured candidate. OS limits also constrain each process's address space,
+CPU time, and file size. Reports include wall time, CPU time, peak aggregate
+resident memory, and peak staging-file bytes. Aggregate limits are checked every
+20 ms; resident memory counts shared pages in each process using them.
+
+In an MCP session built with `mlir`, `weyl.passes.list` exposes `aot.optimize`.
+Place it last in a submitted schedule, with parameters
+`{"kernels": [0], "search": ...}`, where `search` has the format above.
+`weyl.ir.stats` reports kernel indices, dimensions, variable order, and error tags;
+`weyl.run.telemetry` returns native search measurements and the artifact path.
+The action log records the selected compiler options so replay applies the
+selected plan without repeating the timing search.
+
+IBP relations at a rational kinematic point can be reduced to master integrals
+and compiled into a native map:
+
+```console
+$ weylc ibp examples/tadpole_ibp.json --search examples/tadpole_ibp_search.json --kernels tadpole-kernels.json -o tadpole-reduction.json
+$ weylc compile --tir-json tadpole-kernels.json -o tadpole.so
+```
+
+The example uses `(d − 2a) I_a + 2a m² I_(a+1) = 0` at `d = 3`, `m² = 2`.
+Its native kernel takes `I1` and returns `[I1, I2, I3, I4]`. Input JSON records
+integral labels, the kinematic point, and sparse rational relations. Pivot plans
+specify every integral in elimination priority order and choose minimum-fill or
+first-available row selection. Search objectives are `operations`, `fill`, and
+`coefficient_bits`; each plan also limits operations, nonzeros, and coefficient
+size. The output includes exact reduction coefficients and pivot telemetry.
+`--plan tadpole-reduction.json.plan.json` reuses the selected elimination plan.
+The exported affine map retains coordinate labels and the kinematic point; its
+FFI `apply` operation and generated C entry point accept separate input and
+output dimensions. These kernels evaluate supplied IBP relations at their
+recorded point; they do not generate relations from an integral's denominators.
+
+`weylc mcp examples/tadpole_ibp.json --log ibp-session.jsonl` opens an IBP
+scheduling session on those fixed relations. Submit `ibp.reduce` with a pivot
+plan, or `ibp.optimize` with the search document above; an optional terminal
+`aot.optimize` compiles the resulting affine map. Graph inspection exposes the
+input relations and integral labels, and run telemetry reports the pivot costs.
+The replay log includes the complete input and the selected pivot/native plans.
+IBP execution checks the action's CPU, wall-time, and resident-memory limits
+between elimination operations, in addition to its algebraic resource limits.
+
+For Schrieffer–Wolff expansions,
+`weylc compile examples/hubbard_dimer_sw.weyl -o hubbard.so` exports the
+parameter-dependent coefficients of the effective Hamiltonian's correction to
+H₀. Each `OperatorSeries` entry in the JSON metadata records its source, fermion
+modes, exact normal-ordered operator, parameter order, and truncation tag.
+Evaluate every coefficient kernel at the same parameter point and multiply by
+its recorded operator to reconstruct the correction. Symmetry-reduced expansions
+use their Hermitian operator basis; other expansions separate real and imaginary
+monomial components. `--order` also controls the SW expansion order.
+
 For a single-parameter SW expansion with one declared spin doublet per site,
 `define J4 ≔ spin_exchange(H_eff, 1, 2, 4)` extracts the exact fourth-order
 coefficient of `S₁·S₂ − 1/4` in the singly occupied subspace. The operation checks
@@ -150,6 +283,99 @@ cluster subtraction and reference formulas can be written directly in Weyl.
 half-filled microscopic Hamiltonian and the projected SW Hamiltonian internally,
 reporting their low-energy spectral discrepancy. This numerical discrepancy is a
 measurement, not a certified error bound.
+
+One-site DMRG effective-Hamiltonian actions use staged MPO contractions:
+
+```console
+$ weylc mpo examples/dmrg_mpo.json -o mpo-kernels.json
+$ weylc compile mpo-kernels.json --tir-json -o mpo.so
+```
+
+The dimensions file specifies the left and right MPS bonds, physical dimension,
+and left and right MPO bonds. The native input concatenates four row-major tensors:
+`left[l,w,k]`, `mpo[w,s,t,v]`, `right[r,v,q]`, and `state[k,t,q]`.
+The result is `y[l,s,r] = sum(left * mpo * right * state)` over `w,k,t,v,q`.
+The generated code first contracts the left environment with the state, then the
+MPO, then the right environment. It allocates and releases intermediate buffers
+within each call and never constructs the dense effective Hamiltonian.
+
+`native.call(0, left + mpo + right + state)` evaluates the action in Python;
+`Kernels.apply` evaluates the same tensor program through the interpreter. A
+DMRG driver supplies the current environments and trial state at each local
+eigensolver iteration. The artifact metadata records axis names, dimensions,
+input ordering, contraction steps, and error tags. General real tensor programs
+use the same TIR representation, and `compile --search` measures compiler plans
+against supplied packed tensor workloads, including their intermediate storage.
+
+Affine SDP problems export one numerical kernel containing the objective followed
+by full, row-major PSD blocks:
+
+```console
+$ weylc sdp examples/spectral_sdp.json -o blocks.json
+$ weylc compile blocks.json --tir-json -o blocks.so
+```
+
+The problem records named variables, the objective sense, and exact rational
+upper-triangle entries for each block. An entry is a constant plus a sparse map
+from variable indices to coefficients; omitted matrix entries are zero. Export
+mirrors the upper triangle and retains block names, dimensions, buffer offsets,
+and source error tags in the native metadata. Coefficient rows also provide the
+constant derivatives needed by a solver. The generated C entry point evaluates
+the whole objective/block buffer in one call.
+
+In Python, `native.sdp(0, [t], "jacobi")` returns the objective, matrices, and
+numerical block spectra; `Kernels.sdp` provides the same interpreted operation.
+Builds with Eigen or LAPACK also accept `"eigen"` or `"lapack"`. The example
+minimizes `t` subject to `[[t, 1], [1, t]]` and `[t]` being PSD, with optimum
+`t = 1`. These are solver-facing evaluations and numerical diagnostics; an
+optimization driver chooses the iterates and stopping criterion. Native compiler
+plan search applies through the usual `compile --search` path.
+
+`weylc mcp kernels.json --log native.jsonl` opens an exported TIR array as a
+numerical scheduling session. Graph inspection exposes tensor axes and SDP block
+layouts. Its `aot.optimize` action selects kernel indices and compiler plans;
+the session retains the supplied kernels and source error tags. Telemetry reports
+measured costs and the callable artifact, while replay rebuilds the selected plan.
+
+Neural potentials run through the committee's fixed confidence policy:
+
+```console
+$ weylc neural examples/neural_runtime.json examples/neural_configurations.json -o predictions.json
+```
+
+The runtime file supplies a committee, its energy/force/domain thresholds, and an
+optional reference command. The radial example demonstrates delivery and gating;
+its hand-written network parameters are not a fitted physical potential. Each
+batch entry contains either energy, forces, epistemic error information,
+uncertainty, and provenance, or a rejection. The batch also counts neural,
+fallback, and rejected results; the CLI exits unsuccessfully if any entry is
+rejected.
+
+A configured reference receives one configuration as JSON on stdin and returns
+`{"energy": ..., "forces": [[fx, fy, fz], ...]}` on stdout. Its executable and
+arguments run as configured, relative to the caller's working directory. The
+runtime enforces the command's wall-time and output limits and requires finite
+energy and one finite force vector per atom. Fallback results retain the
+reference's name and the reason the neural gate rejected the prediction.
+
+Python exposes the same policy and result metadata:
+
+```python
+runtime = weyl.NeuralRuntime.from_json(open("examples/neural_runtime.json").read())
+result = runtime.evaluate([0, 0], [[0, 0, 0], [1, 0, 0]])
+print(result["energy"], result["provenance"], result["err"])
+```
+
+C callers use `weyl_neural_from_json`, `weyl_neural_evaluate_json`, and
+`weyl_neural_free`; returned strings use `weyl_string_free`.
+
+`weylc mcp examples/neural_configurations.json --neural-runtime
+examples/neural_runtime.json --log neural.jsonl` exposes the batch to the scheduler.
+Its `neural.evaluate` step accepts `{"indices": [1, 0]}` to choose and order
+configurations; an empty list evaluates the whole batch. The runtime policy and
+reference command stay fixed in the session input. Action deadlines also limit
+reference processes. Telemetry retains each result's evaluator and uncertainty,
+and replay evaluates the recorded configurations again, including reference calls.
 
 ## Repository layout
 
