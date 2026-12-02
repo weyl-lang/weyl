@@ -11,6 +11,71 @@ const HUBBARD: &str = include_str!("../../../examples/hubbard_dimer_sw.weyl");
 const TWO_ORBITAL: &str = include_str!("../../../examples/two_orbital_sw.weyl");
 const STAGGERED: &str = include_str!("../../../examples/staggered_dimer_sw.weyl");
 
+#[test]
+fn spin_coefficients_and_direct_diagonalization_execute_in_the_pipeline() {
+    let source = format!(
+        "{HUBBARD}\n\
+define J2 ≔ spin_exchange(H_eff, 1, 2, 2)
+define J4 ≔ spin_exchange(H_eff, 1, 2, 4)
+claim J2 = 4
+claim J4 = −16
+compare H_eff with exact diagonalization at t = 1/20
+"
+    );
+    let session = CompileSession::from_source("exchange.weyl", &source);
+    let report = session
+        .run_pipeline()
+        .expect("native observables and ED execute");
+    assert_eq!(report.observables["J2"], Rational::from_i64(4));
+    assert_eq!(report.observables["J4"], Rational::from_i64(-16));
+    let ed = &report.spectral_errors[0];
+    let t = 0.05f64;
+    let exact = (1. - (1. + 16. * t * t).sqrt()) / 2.;
+    let truncated = -4. * t * t + 16. * t.powi(4);
+    assert_eq!(ed.levels, 4);
+    assert!((ed.max_error - (exact - truncated).abs()).abs() < 1e-13);
+    let bad = source.replace("claim J4 = −16", "claim J4 = −15");
+    let errors = CompileSession::from_source("wrong-exchange.weyl", bad)
+        .run_pipeline()
+        .unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|d| d.message.contains("exchange coefficient claim failed"))
+    );
+    let unsupported = source.replace("claim J4 = −16", "claim cos(J4) = 1");
+    assert!(
+        CompileSession::from_source("unsupported-coefficient.weyl", unsupported)
+            .run_pipeline()
+            .is_err()
+    );
+}
+
+#[test]
+fn spin_coefficient_requests_respect_the_computed_order() {
+    let source = format!("{HUBBARD}\ndefine J4 ≔ spin_exchange(H_eff, 1, 2, 4)\n");
+    let session = CompileSession::from_source("exchange.weyl", &source);
+    let mut plan = PlanOverrides::new();
+    plan.insert("sw.expand".into(), serde_json::json!({"order": 2}));
+    let errors = session
+        .run_pipeline_with(&plan, weyl_mcp::SessionBudget::default())
+        .unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|d| d.message.contains("below the requested coefficient order"))
+    );
+    let bad = source.replace(
+        "spin_exchange(H_eff, 1, 2, 4)",
+        "spin_exchange(H_eff, 1, 3, 4)",
+    );
+    assert!(
+        CompileSession::from_source("bad-site.weyl", bad)
+            .check()
+            .has_errors()
+    );
+}
+
 fn codes(src: &str) -> Vec<DiagCode> {
     CompileSession::from_source("test.weyl", src)
         .check()

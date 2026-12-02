@@ -409,6 +409,9 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
                             );
                         }
                         for eff in &report.effective {
+                            if !report.observables.is_empty() {
+                                continue;
+                            }
                             println!("{} = H₀ + … through total order {}:", eff.name, eff.order);
                             print!("{}", weylc::sw_pass::format_effective(eff));
                         }
@@ -427,6 +430,22 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
                         }
                         for (oracle, verdict) in &report.verdicts {
                             println!("verdict [{oracle}]: {verdict:?}");
+                        }
+                        for (name, value) in &report.observables {
+                            println!("{name} = {value} (exact coefficient)");
+                        }
+                        for error in &report.spectral_errors {
+                            println!(
+                                "ED [{}] at {} = {}: max spectral error {:.6e} ({} low-energy levels)",
+                                error.target,
+                                error.parameter,
+                                error.value,
+                                error.max_error,
+                                error.levels
+                            );
+                            if let Some(order) = error.observed_order {
+                                println!("  observed remainder order: {order:.3}");
+                            }
                         }
                         for rec in report.telemetry.iter().filter(|r| r.status == "needs_more") {
                             for hint in &rec.hints {

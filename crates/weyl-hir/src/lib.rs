@@ -583,6 +583,45 @@ define r ≔ 1 / M");
     }
 
     #[test]
+    fn majorana_projection_identities_are_decided_in_the_physical_subspace() {
+        let src = "\
+model projected spin algebra
+given Λ : open chain of 2 sites
+given ξ, η, ζ, γ : Majorana on vertices(Λ)
+define f ≔ (ξ_1 + i η_1) / 2
+claim [f, f†]₊ = 1
+claim f† f = (1 + i ξ_1 η_1) / 2
+define sx ≔ i ξ_1 γ_1
+define sy ≔ i η_1 γ_1
+define sz ≔ i ζ_1 γ_1
+define D ≔ ξ_1 η_1 ζ_1 γ_1
+define P ≔ (1 + D) / 2
+claim D D = 1
+claim P P = P
+claim sx sy P = i sz P
+claim [sx, sy] = 2 i sz D
+";
+        let check = |source: &str| {
+            let parsed = parse(source, FileId(0));
+            assert!(parsed.is_ok(), "{:?}", parsed.diagnostics);
+            let result = elaborate(&parsed.syntax(), FileId(0));
+            result.diagnostics
+        };
+        let diagnostics = check(src);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        for broken in [
+            src.replace("claim D D = 1", "claim D D = 2"),
+            src.replace("claim sx sy P = i sz P", "claim sx sy = i sz"),
+            src.replace("claim [sx, sy] = 2 i sz D", "claim [sx, sy] = 2 i sz"),
+        ] {
+            assert!(
+                check(&broken).iter().any(|d| d.code == DiagCode::E0340),
+                "a false Majorana identity must be rejected: {broken}"
+            );
+        }
+    }
+
+    #[test]
     fn exact_equality_on_extrapolated_value_triggers_e0330_and_false_comm_triggers_e0340() {
         let src = r#"
 model bad claims

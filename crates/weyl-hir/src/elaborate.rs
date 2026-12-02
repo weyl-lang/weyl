@@ -26,6 +26,7 @@ use crate::hir::{
 mod action;
 mod fermi;
 mod global;
+mod pauli;
 mod strict;
 mod symmetry;
 
@@ -416,7 +417,7 @@ impl Elaborator {
             SiteExpr::Indexed { var, .. } | SiteExpr::Var(var) => var,
             SiteExpr::Raw(_) => return,
         };
-        if !self.bound_indices.contains(var) {
+        if var.parse::<i32>().is_err() && !self.bound_indices.contains(var) {
             *self.free_indices.entry(var.clone()).or_insert(0) += 1;
         }
     }
@@ -1119,7 +1120,7 @@ impl Elaborator {
     /// - Indexed operator family (`A_v`, `B_p`, `P_i`) -> `Expr::Ref { indices }`
     fn elaborate_postfix_atom(&mut self, node: &SyntaxNode) -> ExprId {
         let span = node.span(self.file);
-        let full_name = compact_atom_name(node);
+        let full_name = compact_atom_name(node).replace('†', "");
 
         // Extract base name, superscripts, subscripts, dagger
         let mut base = String::new();
@@ -1387,6 +1388,24 @@ impl Elaborator {
         // Check for function application: `ω(0)`, `ε(k)` where first factor is a declared function
         if factors.len() == 2 && factors[1].kind() == SyntaxKind::ParenExpr {
             let fname = compact_atom_name(&factors[0]);
+            if fname == "spin_exchange" {
+                let args = factors[1]
+                    .children()
+                    .iter()
+                    .map(|n| self.elaborate_expr(n))
+                    .collect();
+                let id = self.alloc_expr(
+                    Expr::Call {
+                        callee: fname.into(),
+                        args,
+                    },
+                    span,
+                );
+                self.module
+                    .types
+                    .set_expr(id, Typed::exact(Ty::Scalar(ScalarTy::Real)));
+                return id;
+            }
             if self
                 .module
                 .symbols
@@ -1947,8 +1966,19 @@ impl Elaborator {
         let wants_herm = props.iter().any(|p| p.eq_ignore_ascii_case("Hermitian"));
         let wants_local = props.iter().any(|p| p.eq_ignore_ascii_case("local"));
         if (wants_herm || wants_local)
-            && let Some(typed) = self.module.types.named_types.get(target).cloned()
+            && let Some(mut typed) = self.module.types.named_types.get(target).cloned()
         {
+            if let Some(&body) = self.define_exprs.get(target)
+                && matches!(typed.ty, Ty::Op(_))
+                && let Some(poly) = pauli::PauliNormalForms::default().normalize(&self.module, body)
+            {
+                typed = weyl_types::refine_herm_grade(
+                    &mut self.module.interner,
+                    &typed,
+                    weyl_types::herm_of(poly.as_ref()),
+                    Some(weyl_canonical::Grade::Even),
+                );
+            }
             let def_span = self.define_spans.get(target).copied();
             if let Err(diags) =
                 check_hermitian_local(&self.module.interner, target, &typed, 4, span, def_span)
@@ -1987,141 +2017,138 @@ impl Elaborator {
                 }
             }
 
-            // ClaimEq between operators: decided by normal form after the global rules ran.
-            if !matches!(self.module.exprs[lhs], Expr::Comm { .. })
-                && get_op_ty(&self.module, lhs).is_some()
-                && (get_op_ty(&self.module, rhs).is_some()
-                    || matches!(self.module.exprs[rhs], Expr::Number(0)))
-            {
-                self.deferred_equations.push((lhs, rhs, span));
-            }
+            // ClaimEq uses the complete set of operator definitions.
+            self.deferred_equations.push((lhs, rhs, span));
+        }
+    }
 
-            // Fermion-odd operators obey anticommutation relations (E0306).
-            if let (
-                Expr::Comm {
-                    lhs: a,
-                    rhs: b,
-                    anti,
-                },
-                Expr::Number(0),
-            ) = (&self.module.exprs[lhs], &self.module.exprs[rhs])
-            {
-                let (a, b, anti) = (*a, *b, *anti);
-                let odd = |id: ExprId| {
-                    get_op_ty(&self.module, id)
-                        .is_some_and(|op| op.reps.parity == weyl_canonical::Grade::Odd)
-                };
-                if odd(a) && odd(b) {
-                    if !anti {
-                        self.diagnostics.push(
-                            Diagnostic::error(
-                                DiagCode::E0306,
-                                "a commutator of two fermion-odd operators is claimed to vanish",
-                            )
-                            .with_primary_label(span, "fermion modes anticommute")
-                            .with_reasoning(
-                                "T-Ham",
-                                Some(span),
-                                "parity-odd operators satisfy canonical anticommutation relations: {c_i, c_j} = 0 and {c_i, c†_j} = δ_ij".to_string(),
-                            )
-                            .with_help("claim the anticommutator instead: `[c_i, c_j]₊ = 0`"),
-                        );
-                    } else {
-                        // {c_i, c†_i} = 1: decided by the normal form where there is one,
-                        // otherwise by recognizing an adjoint pair on the same mode.
-                        let strip = |id: ExprId| match &self.module.exprs[id] {
-                            Expr::Adjoint(inner) => (true, self.module.exprs[*inner].clone()),
-                            other => (false, other.clone()),
-                        };
-                        let ((da, ea), (db, eb)) = (strip(a), strip(b));
-                        let nonzero = match self.fermion_bracket_vanishes(a, b, true) {
-                            Some(zero) => !zero,
-                            None => da != db && ea == eb,
-                        };
-                        if nonzero {
-                            self.diagnostics.push(
-                                Diagnostic::error(
-                                    DiagCode::E0340,
-                                    "claimed anticommutator is zero, but the two odd operators share a mode",
-                                )
-                                .with_primary_label(span, "anticommutator is non-zero"),
-                            );
-                        }
-                    }
-                    return;
-                }
-            }
-
-            // Fermion operators of any parity: the bracket is computed in normal form
-            // (`[n_i, c†_i] = c†_i` is not zero, whatever the grades say).
-            if let (
-                Expr::Comm {
-                    lhs: a,
-                    rhs: b,
-                    anti,
-                },
-                Expr::Number(value),
-            ) = (&self.module.exprs[lhs], &self.module.exprs[rhs])
-                && let Some(zero) = self.mode_bracket_equals(*a, *b, *anti, *value)
-            {
-                if !zero {
-                    let kind = if *anti {
-                        "anticommutator"
-                    } else {
-                        "commutator"
-                    };
-                    let claimed = if *value == 0 {
-                        "zero".to_string()
-                    } else {
-                        value.to_string()
-                    };
+    /// Check a numerical bracket not decided by the finite Pauli normal form.
+    fn check_numeric_bracket_claim(&mut self, lhs: ExprId, rhs: ExprId, span: Span) {
+        // Fermion-odd operators obey anticommutation relations (E0306).
+        if let (
+            Expr::Comm {
+                lhs: a,
+                rhs: b,
+                anti,
+            },
+            Expr::Number(0),
+        ) = (&self.module.exprs[lhs], &self.module.exprs[rhs])
+        {
+            let (a, b, anti) = (*a, *b, *anti);
+            let odd = |id: ExprId| {
+                get_op_ty(&self.module, id)
+                    .is_some_and(|op| op.reps.parity == weyl_canonical::Grade::Odd)
+            };
+            if odd(a) && odd(b) {
+                if !anti {
                     self.diagnostics.push(
                         Diagnostic::error(
-                            DiagCode::E0340,
-                            format!("claimed {kind} is {claimed}, but its normal form is not"),
+                            DiagCode::E0306,
+                            "a commutator of two fermion-odd operators is claimed to vanish",
                         )
-                        .with_primary_label(span, format!("{kind} differs from the claim"))
+                        .with_primary_label(span, "fermion modes anticommute")
                         .with_reasoning(
-                            "T-Comm",
+                            "T-Ham",
                             Some(span),
-                            "the operands overlap, so the bracket was normal-ordered with the canonical (anti)commutation relations and compared with zero".to_string(),
-                        ),
+                            "parity-odd operators satisfy canonical anticommutation relations: {c_i, c_j} = 0 and {c_i, c†_j} = δ_ij".to_string(),
+                        )
+                        .with_help("claim the anticommutator instead: `[c_i, c_j]₊ = 0`"),
                     );
+                } else {
+                    // {c_i, c†_i} = 1: decided by the normal form where there is one,
+                    // otherwise by recognizing an adjoint pair on the same mode.
+                    let strip = |id: ExprId| match &self.module.exprs[id] {
+                        Expr::Adjoint(inner) => (true, self.module.exprs[*inner].clone()),
+                        other => (false, other.clone()),
+                    };
+                    let ((da, ea), (db, eb)) = (strip(a), strip(b));
+                    let nonzero = match self.fermion_bracket_vanishes(a, b, true) {
+                        Some(zero) => !zero,
+                        None => da != db && ea == eb,
+                    };
+                    if nonzero {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                DiagCode::E0340,
+                                "claimed anticommutator is zero, but the two odd operators share a mode",
+                            )
+                            .with_primary_label(span, "anticommutator is non-zero"),
+                        );
+                    }
                 }
                 return;
             }
+        }
 
-            // Verify commutator / anticommutator zero claims `[A, B] = 0` or `[A, B]₊ = 0`
-            if let (
-                Expr::Comm {
-                    lhs: a,
-                    rhs: b,
-                    anti,
-                },
-                Expr::Number(0),
-            ) = (&self.module.exprs[lhs], &self.module.exprs[rhs])
-                && let (Some(ta), Some(tb)) = (
-                    self.module.types.get_expr(*a).cloned(),
-                    self.module.types.get_expr(*b).cloned(),
-                )
-                && let Ok((_, Some(false))) =
-                    synth_comm_in(&mut self.module.interner, &self.topo, &ta, &tb, *anti, span)
-            {
+        // Fermion operators of any parity: the bracket is computed in normal form
+        // (`[n_i, c†_i] = c†_i` is not zero, whatever the grades say).
+        if let (
+            Expr::Comm {
+                lhs: a,
+                rhs: b,
+                anti,
+            },
+            Expr::Number(value),
+        ) = (&self.module.exprs[lhs], &self.module.exprs[rhs])
+            && let Some(zero) = self.mode_bracket_equals(*a, *b, *anti, *value)
+        {
+            if !zero {
                 let kind = if *anti {
                     "anticommutator"
                 } else {
                     "commutator"
                 };
+                let claimed = if *value == 0 {
+                    "zero".to_string()
+                } else {
+                    value.to_string()
+                };
                 self.diagnostics.push(
                     Diagnostic::error(
                         DiagCode::E0340,
-                        format!(
-                            "claimed {kind} is zero, but the Pauli symplectic bicharacter disagrees"
-                        ),
+                        format!("claimed {kind} is {claimed}, but its normal form is not"),
                     )
-                    .with_primary_label(span, format!("{kind} is non-zero")),
+                    .with_primary_label(span, format!("{kind} differs from the claim"))
+                    .with_reasoning(
+                        "T-Comm",
+                        Some(span),
+                        "the operands overlap, so the bracket was normal-ordered with the canonical (anti)commutation relations and compared with zero".to_string(),
+                    ),
                 );
             }
+            return;
+        }
+
+        // Verify commutator / anticommutator zero claims `[A, B] = 0` or `[A, B]₊ = 0`
+        if let (
+            Expr::Comm {
+                lhs: a,
+                rhs: b,
+                anti,
+            },
+            Expr::Number(0),
+        ) = (&self.module.exprs[lhs], &self.module.exprs[rhs])
+            && let (Some(ta), Some(tb)) = (
+                self.module.types.get_expr(*a).cloned(),
+                self.module.types.get_expr(*b).cloned(),
+            )
+            && let Ok((_, Some(false))) =
+                synth_comm_in(&mut self.module.interner, &self.topo, &ta, &tb, *anti, span)
+        {
+            let kind = if *anti {
+                "anticommutator"
+            } else {
+                "commutator"
+            };
+            self.diagnostics.push(
+                Diagnostic::error(
+                    DiagCode::E0340,
+                    format!(
+                        "claimed {kind} is zero, but the Pauli symplectic bicharacter disagrees"
+                    ),
+                )
+                .with_primary_label(span, format!("{kind} is non-zero")),
+            );
         }
     }
 

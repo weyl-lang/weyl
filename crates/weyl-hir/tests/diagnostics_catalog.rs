@@ -22,6 +22,34 @@ fn variant(from: &str, to: &str) -> String {
     BENCHMARK.replacen(from, to, 1)
 }
 
+#[test]
+fn finite_pauli_claims_decide_projectors_and_phases() {
+    let model = "\
+given Λ : open chain of 2 sites
+given σ : qubit on vertices(Λ)
+given g : real number
+define C ≔ (1 + σᶻ_1 + σᶻ_2 − σᶻ_1 σᶻ_2) / 2
+define V ≔ C σˣ_1 σˣ_2 C
+define P ≔ (1 + V) / 2
+define H ≔ g P + i σˣ_1 σᶻ_1
+claim H : Hermitian
+claim P P = P
+claim [P, V] = 0
+claim P† = P
+claim i σˣ_1 σᶻ_1 = σʸ_1
+claim σˣ_1 σˣ_1 = 1
+claim [V, σᶻ_1]₊ = 0
+";
+    let diags = check(model);
+    assert!(diags.is_empty(), "{diags:?}");
+
+    let rejected = format!("{model}claim [P, σᶻ_1] = 0\nclaim P P = 1\n");
+    assert_eq!(
+        check(&rejected).iter().map(|d| d.code).collect::<Vec<_>>(),
+        [DiagCode::E0340, DiagCode::E0340]
+    );
+}
+
 const CHAIN: &str = "\
 given Λ : square lattice on a cylinder (circumference L, height W)
 given ∂Λ : boundary of Λ at y = 0 with dangling edges d_i
@@ -491,4 +519,30 @@ define H ≔ H₀ + V
 expand H_eff ≔ pCUT of H around H₀ to O(x²)",
     );
     assert!(pcut.contains(&DiagCode::E0413), "{pcut:?}");
+}
+
+#[test]
+fn vertex_families_on_a_two_sublattice_cell_are_rejected() {
+    let model = |lattice: &str, body: &str| {
+        format!(
+            "given Λ : {lattice} lattice on a torus (circumference L, height W)
+given σ : qubit on edges(Λ)
+{body}
+"
+        )
+    };
+    let star = "define A_v ≔ ∏_{l ∋ v} σˣ_l for v ∈ vertices(Λ)";
+    let hexagon = "define B_p ≔ ∏_{l ∈ ∂p} σᶻ_l for p ∈ plaquettes(Λ)";
+    for body in [star, hexagon] {
+        let diags = check(&model("square", body));
+        assert!(diags.is_empty(), "{body}\n{diags:#?}");
+    }
+    // One plaquette sublattice: the hexagon family is a single template per cell.
+    let diags = check(&model("honeycomb", hexagon));
+    assert!(diags.is_empty(), "{diags:#?}");
+    // A and B stars are inequivalent; keeping only A would silently drop half the vertices.
+    let diags = check(&model("honeycomb", star));
+    let hit: Vec<_> = diags.iter().filter(|d| d.code == DiagCode::E0201).collect();
+    assert_eq!(hit.len(), 1, "{diags:#?}");
+    assert!(hit[0].message.contains("(A, B)"), "{}", hit[0].message);
 }
