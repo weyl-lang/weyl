@@ -57,8 +57,14 @@ Version 0.1.0 is a preview. These workflows run end to end and are covered by te
 - **Gauge models and quantum doubles.** `stack`, `couple`, `gauge` and `dual`
   combinators; boundaries of non-abelian `D(G)` from Lagrangian algebras
   (`examples/toric_gauge_combinators.weyl`, `examples/quantum_double_boundary.weyl`).
-- **Fermion, boson and Majorana algebras.** Hermiticity and (anti)commutator claims are
-  decided by exact normal ordering (`examples/holstein_majorana_algebra.weyl`).
+- **Fibonacci string nets.** The finite honeycomb Hamiltonian is generated from
+  F-symbols, with exact configuration-metric Hermiticity, projected plaquette
+  commutation on a 19-edge patch, and torus ground-space trace 4
+  (`examples/fibonacci_string_net.weyl`).
+- **Operator algebras.** Finite-site Pauli polynomials support exact products of sums,
+  complex coefficients, adjoints, projector identities and commutators. Fermion, boson
+  and Majorana Hermiticity and (anti)commutator claims are decided by exact normal
+  ordering (`examples/holstein_majorana_algebra.weyl`).
 - **Schrieffer–Wolff expansions** on finite fermion clusters, to any order, in several
   small parameters, with non-equidistant spectra (`examples/hubbard_dimer_sw.weyl`,
   `examples/two_orbital_sw.weyl`).
@@ -133,6 +139,17 @@ The default build is pure Rust. Optional pieces need more:
 | `weylc mcp`, `weylc replay` | Serve the scheduling sandbox to an LLM; replay a recorded session |
 
 Run `weylc help` for the full list.
+
+For a single-parameter SW expansion with one declared spin doublet per site,
+`define J4 ≔ spin_exchange(H_eff, 1, 2, 4)` extracts the exact fourth-order
+coefficient of `S₁·S₂ − 1/4` in the singly occupied subspace. The operation checks
+that the complete projected coefficient is a sum of pairwise Heisenberg exchanges.
+These scalar coefficients support arithmetic and executable equality claims, so
+cluster subtraction and reference formulas can be written directly in Weyl.
+`compare H_eff with exact diagonalization at t = 1/20` also diagonalizes the
+half-filled microscopic Hamiltonian and the projected SW Hamiltonian internally,
+reporting their low-energy spectral discrepancy. This numerical discrepancy is a
+measurement, not a certified error bound.
 
 ## Repository layout
 

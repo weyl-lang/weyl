@@ -298,6 +298,24 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
         }
     }
 
+    if hir
+        .exprs
+        .iter()
+        .any(|(_, e)| matches!(e, Expr::Call { callee, .. } if callee == "spin_exchange"))
+    {
+        let node = graph.add_node(PassNode {
+            pass: "sw.observables".into(),
+            label: "spin exchange coefficients".into(),
+            params: json!({}),
+            out_err: Err::exact(),
+            state: NodeState::Pending,
+        });
+        for m in &hir.sw_models {
+            if let Some(source) = produced_by.get(&m.name) {
+                graph.add_edge(*source, node, ValueKind::EffectiveOp);
+            }
+        }
+    }
     (model, graph)
 }
 

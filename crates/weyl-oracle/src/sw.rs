@@ -27,6 +27,135 @@ use weyl_num::{PRIMES_63, Rational, mod_inv_u64};
 
 use crate::{OracleDiag, Verdict};
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SpectralError {
+    pub target: String,
+    pub parameter: String,
+    pub value: Rational,
+    pub levels: usize,
+    pub max_error: f64,
+    pub observed_order: Option<f64>,
+}
+
+/// Direct finite-cluster diagonalization, independent of the SW algebra and spin extraction.
+/// The result is a measured floating-point discrepancy, not a certified error bound.
+pub fn diagonalize_sw(
+    model: &FermiSwModel,
+    effective: &EffectiveHamiltonian,
+    value: Rational,
+) -> Result<SpectralError, String> {
+    let modes = model.modes.len();
+    let sites = modes / 2;
+    if model.perturbations.len() != 1
+        || model.spin.as_ref().is_none_or(|s| {
+            s.doublets
+                != (0..sites as u32)
+                    .map(|i| (2 * i, 2 * i + 1))
+                    .collect::<Vec<_>>()
+        })
+    {
+        return Err(
+            "SW diagonalization requires one parameter and one declared spin doublet per site"
+                .into(),
+        );
+    }
+    let states: Vec<u64> = (0..1u64 << modes)
+        .filter(|s| s.count_ones() as usize == sites)
+        .collect();
+    if states.len() > MAX_BLOCK {
+        return Err(format!("half-filled ED block exceeds {MAX_BLOCK} states"));
+    }
+    let spins: Vec<u64> = (0..1usize << sites)
+        .map(|s| (0..sites).map(|i| 1u64 << (2 * i + ((s >> i) & 1))).sum())
+        .collect();
+    let matrix = |terms: &[FermiTerm], basis: &[u64]| -> Result<Vec<Vec<f64>>, String> {
+        let mut out = vec![vec![0.; basis.len()]; basis.len()];
+        for (col, state) in basis.iter().enumerate() {
+            let mut images = std::collections::BTreeMap::<u64, Rational>::new();
+            for term in terms {
+                if !term.im.is_zero() {
+                    return Err("real symmetric ED requires real operator coefficients".into());
+                }
+                if let Some((image, negative)) = act(term, *state) {
+                    let c = if negative {
+                        -term.re.clone()
+                    } else {
+                        term.re.clone()
+                    };
+                    let v = images.entry(image).or_insert_with(Rational::zero);
+                    *v = v.clone() + c;
+                }
+            }
+            for (image, v) in images {
+                if let Some(row) = basis.iter().position(|s| *s == image) {
+                    out[row][col] = v.to_f64();
+                } else if !v.is_zero() {
+                    return Err("operator leaves the requested ED sector".into());
+                }
+            }
+        }
+        if out.iter().flatten().any(|x| !x.is_finite()) {
+            return Err("nonfinite ED matrix".into());
+        }
+        for i in 0..out.len() {
+            for j in 0..i {
+                if out[i][j] != out[j][i] {
+                    return Err("ED matrix is not real symmetric".into());
+                }
+            }
+        }
+        Ok(out)
+    };
+    let mut exact = matrix(&model.h0, &states)?;
+    let mut approx = matrix(&model.h0, &spins)?;
+    let e0 = approx[0][0];
+    if !model.h0.iter().all(|term| term.create == term.annihilate)
+        || (0..spins.len()).any(|i| approx[i][i] != e0)
+        || states
+            .iter()
+            .enumerate()
+            .any(|(i, s)| !spins.contains(s) && exact[i][i] <= e0)
+    {
+        return Err(
+            "singly occupied states must form the isolated ground manifold of diagonal H₀".into(),
+        );
+    }
+    let hopping = value.to_f64();
+    if !hopping.is_finite() {
+        return Err("nonfinite ED parameter".into());
+    }
+    let perturbation = matrix(&model.perturbations[0].1, &states)?;
+    for i in 0..states.len() {
+        for j in 0..states.len() {
+            exact[i][j] += hopping * perturbation[i][j];
+        }
+    }
+    for (exponent, terms) in &effective.terms {
+        let coefficient = matrix(terms, &spins)?;
+        let weight = hopping.powi(i32::from(exponent[0]));
+        for i in 0..spins.len() {
+            for j in 0..spins.len() {
+                approx[i][j] += weight * coefficient[i][j];
+            }
+        }
+    }
+    let (exact, _) = crate::ed::jacobi(exact);
+    let (approx, _) = crate::ed::jacobi(approx);
+    let max_error = exact
+        .iter()
+        .zip(&approx)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0., f64::max);
+    Ok(SpectralError {
+        target: model.name.to_string(),
+        parameter: model.perturbations[0].0.to_string(),
+        value,
+        levels: spins.len(),
+        max_error,
+        observed_order: None,
+    })
+}
+
 /// What the check covered, for telemetry.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SwSpectrumReport {

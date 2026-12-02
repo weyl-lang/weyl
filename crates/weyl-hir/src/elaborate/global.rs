@@ -173,6 +173,56 @@ impl Elaborator {
             } => Some(*ax),
             _ => None,
         };
+        // A family carries one template per cell, so a cell with several vertex (or
+        // plaquette) sublattices, like the honeycomb's A and B, would keep only the first.
+        let sublattices: Option<Vec<&str>> = match &self.module.exprs[body] {
+            Expr::Prod {
+                domain: DomainExpr::IncidentEdges { .. },
+                ..
+            } => Some(
+                self.geom
+                    .unit_cell
+                    .stars
+                    .iter()
+                    .map(|s| s.name.as_str())
+                    .collect(),
+            ),
+            Expr::Prod {
+                domain: DomainExpr::BoundaryEdges { .. },
+                ..
+            } => Some(
+                self.geom
+                    .unit_cell
+                    .plaquettes
+                    .iter()
+                    .map(|p| p.name.as_str())
+                    .collect(),
+            ),
+            _ => None,
+        };
+        if let Some(names) = sublattices
+            && names.len() > 1
+        {
+            let span = self
+                .define_spans
+                .get(&decl.name)
+                .copied()
+                .unwrap_or(Span::dummy());
+            self.diagnostics.push(
+                Diagnostic::error(
+                    DiagCode::E0201,
+                    format!(
+                        "`{}` ranges over {} inequivalent sublattices ({}) of `{}`, but an indexed family has one template per unit cell",
+                        decl.name,
+                        names.len(),
+                        names.join(", "),
+                        self.geom.name,
+                    ),
+                )
+                .with_primary_label(span, "only one sublattice would be kept"),
+            );
+            return;
+        }
         let geometric = match &self.module.exprs[body] {
             Expr::Prod {
                 domain: DomainExpr::IncidentEdges { .. },
@@ -771,10 +821,51 @@ impl Elaborator {
         }
     }
 
-    /// `ClaimEq` for operators: both sides are expanded to core Pauli words on the reference
-    /// strip and their normal forms must be identical.
+    /// Decide finite Pauli identities, mode identities by CAR/CCR normal ordering,
+    /// and symbolic Pauli identities on the reference strip.
     fn check_operator_equations(&mut self) {
+        let mut pauli = super::pauli::PauliNormalForms::default();
         for (lhs, rhs, span) in std::mem::take(&mut self.deferred_equations) {
+            if let (Some(l), Some(r)) = (
+                pauli.normalize(&self.module, lhs),
+                pauli.normalize(&self.module, rhs),
+            ) {
+                if l != r {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            DiagCode::E0340,
+                            "claimed identity does not hold: the two sides have different normal forms",
+                        )
+                        .with_primary_label(span, "the exact polynomial coefficients differ"),
+                    );
+                }
+                continue;
+            }
+            if matches!(self.module.exprs[lhs], Expr::Comm { .. })
+                && matches!(self.module.exprs[rhs], Expr::Number(_))
+            {
+                self.check_numeric_bracket_claim(lhs, rhs, span);
+                continue;
+            }
+            let mut modes = super::fermi::ModeTable::default();
+            if let (Some(l), Some(r)) = (
+                self.fermion_nf(lhs, &mut modes, 0),
+                self.fermion_nf(rhs, &mut modes, 0),
+            ) && !l.summed
+                && !r.summed
+                && (l.fermionic || r.fermionic)
+            {
+                if l.poly != r.poly {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            DiagCode::E0340,
+                            "claimed operator identity does not hold: the two sides have different normal forms",
+                        )
+                        .with_primary_label(span, "the sides differ under the canonical (anti)commutation relations"),
+                    );
+                }
+                continue;
+            }
             let (Ok(l), Ok(r)) = (
                 query::operator_normal_form(&self.module, &self.catalog, lhs),
                 query::operator_normal_form(&self.module, &self.catalog, rhs),

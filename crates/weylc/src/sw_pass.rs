@@ -457,6 +457,41 @@ impl Pass for SwSpectrumOraclePass {
             };
         };
         let (verdict, report) = weyl_oracle::sw::check_sw_spectrum(model, effective);
+        let numerical = if p.reference.to_lowercase().contains("exact diagonalization") {
+            let result = (|| -> Result<_, String> {
+                let (_, point) = p
+                    .raw
+                    .split_once(" at ")
+                    .ok_or("specify exact diagonalization at parameter = rational value")?;
+                let (parameter, value) = point
+                    .split_once('=')
+                    .ok_or("expected parameter = rational value")?;
+                if model.perturbations.len() != 1
+                    || parameter.trim() != model.perturbations[0].0.as_str()
+                {
+                    return Err("ED parameter must name the single SW perturbation".into());
+                }
+                let value: String = value.chars().filter(|c| !c.is_whitespace()).collect();
+                let (num, den) = value.split_once('/').unwrap_or((&value, "1"));
+                let num = num
+                    .parse::<i64>()
+                    .map_err(|_| "ED numerator must be an integer")?;
+                let den = den
+                    .parse::<i64>()
+                    .map_err(|_| "ED denominator must be an integer")?;
+                let value = Rational::new_i64(num, den).map_err(|e| e.to_string())?;
+                weyl_oracle::sw::diagonalize_sw(model, effective, value)
+            })();
+            match result {
+                Ok(error) => Some(error),
+                Err(message) => {
+                    node.state = NodeState::Failed;
+                    return PassOutcome::Failed(Diagnostic::error(DiagCode::E0340, message));
+                }
+            }
+        } else {
+            None
+        };
         let status = match &verdict {
             Verdict::Pass => "pass",
             Verdict::Fail(_) => "fail",
@@ -473,6 +508,33 @@ impl Pass for SwSpectrumOraclePass {
             t0.elapsed().as_millis() as u64,
         );
         rec.status = status.to_string();
+        if let Some(mut error) = numerical {
+            if let Some(previous) = cx
+                .spectral_errors
+                .iter()
+                .rev()
+                .find(|e| e.target == error.target)
+                && previous.max_error > 0.
+                && error.max_error > 0.
+                && previous.value.to_f64().abs() > 0.
+                && error.value.to_f64().abs() > 0.
+                && previous.value.to_f64().abs() != error.value.to_f64().abs()
+            {
+                error.observed_order = Some(
+                    (previous.max_error / error.max_error).ln()
+                        / (previous.value.to_f64().abs() / error.value.to_f64().abs()).ln(),
+                );
+            }
+            rec.hints.push(format!(
+                "ED [{}] at {} = {}: max spectral error {:.6e} ({} levels)",
+                error.target, error.parameter, error.value, error.max_error, error.levels
+            ));
+            if let Some(order) = error.observed_order {
+                rec.hints
+                    .push(format!("observed spectral remainder order: {order:.3}"));
+            }
+            cx.spectral_errors.push(error);
+        }
         rec.oracle = Some(OracleTelemetry {
             kind: "sw_spectrum".to_string(),
             verdict: status.to_string(),

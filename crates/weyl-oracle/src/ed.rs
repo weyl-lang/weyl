@@ -858,7 +858,7 @@ impl<R: Real> LinOp<R> for BlockHamiltonian<'_, R> {
 
 /// Lowest eigenpair of a small dense symmetric matrix by cyclic Jacobi rotations:
 /// `(eigenvalues ascending, eigenvectors as columns in the same order)`.
-fn jacobi<R: Real>(mut a: Vec<Vec<R>>) -> (Vec<R>, Vec<Vec<R>>) {
+pub(crate) fn jacobi<R: Real>(mut a: Vec<Vec<R>>) -> (Vec<R>, Vec<Vec<R>>) {
     let n = a.len();
     let mut v: Vec<Vec<R>> = (0..n)
         .map(|i| {

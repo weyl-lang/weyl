@@ -44,6 +44,8 @@ pub struct PipelineReport {
     pub telemetry: Vec<TelemetryRecord>,
     /// Effective Hamiltonians of the program's Schrieffer–Wolff expansions.
     pub effective: Vec<weyl_hir::EffectiveHamiltonian>,
+    pub observables: BTreeMap<String, weyl_num::Rational>,
+    pub spectral_errors: Vec<weyl_oracle::sw::SpectralError>,
 }
 
 /// Pass parameters that replace the defaults of every derive-graph node running that pass,
@@ -103,6 +105,7 @@ impl CompileSession {
             diagnostics.extend(elab.diagnostics);
         }
         diagnostics.extend(exact.diagnostics.iter().cloned());
+        diagnostics.extend(crate::sw_observables::check(&elab.module));
         CheckOutput {
             hir: elab.module,
             diagnostics,
@@ -255,6 +258,8 @@ impl CompileSession {
             verdicts: cx.verdicts,
             telemetry: cx.telemetry,
             effective: cx.effective,
+            observables: cx.observables,
+            spectral_errors: cx.spectral_errors,
         })
     }
 

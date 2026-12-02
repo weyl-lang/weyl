@@ -110,6 +110,8 @@ pub struct PassCx {
     pub budget: SessionBudget,
     /// Effective Hamiltonians produced by `sw.expand`.
     pub effective: Vec<weyl_hir::EffectiveHamiltonian>,
+    pub observables: BTreeMap<String, Rational>,
+    pub spectral_errors: Vec<weyl_oracle::sw::SpectralError>,
 }
 
 impl PassCx {
@@ -125,6 +127,8 @@ impl PassCx {
             telemetry: Vec::new(),
             budget,
             effective: Vec::new(),
+            observables: BTreeMap::new(),
+            spectral_errors: Vec::new(),
         }
     }
 }
@@ -2190,6 +2194,13 @@ impl HeuristicScheduler {
                 .unwrap_or_default(),
             },
             PassDescriptor {
+                name: crate::sw_observables::SpinExchangePass::NAME,
+                params_schema: serde_json::to_value(schemars::schema_for!(
+                    crate::sw_observables::Params
+                ))
+                .unwrap_or_default(),
+            },
+            PassDescriptor {
                 name: crate::sw_pass::SwSpectrumOraclePass::NAME,
                 params_schema: serde_json::to_value(schemars::schema_for!(
                     crate::sw_pass::SwOracleParams
@@ -2226,6 +2237,9 @@ impl HeuristicScheduler {
             }
         }
         let typed = match pass {
+            crate::sw_observables::SpinExchangePass::NAME => {
+                serde_json::from_value::<crate::sw_observables::Params>(params.clone()).map(drop)
+            }
             PcutCoeffsPass::NAME => {
                 serde_json::from_value::<PcutCoeffsParams>(params.clone()).map(drop)
             }
@@ -2295,6 +2309,13 @@ impl HeuristicScheduler {
                 let params: crate::sw_pass::SwExpandParams =
                     serde_json::from_value(node.params.clone()).unwrap_or_default();
                 crate::sw_pass::SwExpandPass.run(node, cx, &params)
+            }
+            crate::sw_observables::SpinExchangePass::NAME => {
+                crate::sw_observables::SpinExchangePass.run(
+                    node,
+                    cx,
+                    &crate::sw_observables::Params::default(),
+                )
             }
             crate::sw_pass::SwSpectrumOraclePass::NAME => {
                 let params: crate::sw_pass::SwOracleParams =
