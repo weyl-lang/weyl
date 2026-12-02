@@ -11,3 +11,6 @@ serde_json = { workspace = true, features = ["float_roundtrip"] }
 thiserror.workspace = true
 weyl-num = { path = "../weyl-num" }
 weyl-types = { path = "../weyl-types" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

@@ -22,12 +22,15 @@
 //!
 //! Everything is plain Rust and deterministic: no ONNX runtime, no foreign code.
 
+pub mod delivery;
 pub mod model;
+pub mod reference;
 pub mod train;
 
 use serde::{Deserialize, Serialize};
 use weyl_types::{EpiKind, EpiMethod, EpiSource, Err, RuntimeUncertainty};
 
+pub use delivery::{BatchEvaluation, RuntimeSpec, SampleResult};
 pub use model::{Activation, Committee, Descriptor, Network, Prediction};
 
 /// A molecular configuration: one species index and one position per atom.
@@ -83,6 +86,24 @@ pub struct Gate {
     /// How far outside the training range a descriptor component may lie, in units of
     /// the width of that range.
     pub domain_margin: f64,
+}
+
+impl Gate {
+    pub fn check(&self) -> Result<(), NeuralError> {
+        if [
+            self.max_energy_sigma_per_atom,
+            self.max_force_sigma,
+            self.domain_margin,
+        ]
+        .iter()
+        .any(|value| value.is_nan() || *value < 0.0)
+        {
+            return Err(NeuralError::Format(
+                "confidence thresholds must be nonnegative and not NaN".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Why a prediction was not trusted.
@@ -166,10 +187,27 @@ pub struct Evaluation {
 
 /// A reference that answers when the network is not trusted: an analytic potential, an
 /// ab-initio code behind a process boundary, a table.
-pub trait Reference {
+pub trait Reference: Send + Sync {
     fn name(&self) -> &str;
     /// Energy and forces.
     fn evaluate(&self, configuration: &Configuration) -> Result<(f64, Vec<[f64; 3]>), String>;
+    /// Deadline-aware references may interrupt their work; the default checks
+    /// synchronous references before and after evaluation.
+    fn evaluate_until(
+        &self,
+        configuration: &Configuration,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(f64, Vec<[f64; 3]>), String> {
+        let expired = || deadline.is_some_and(|limit| std::time::Instant::now() >= limit);
+        if expired() {
+            return Err("reference action deadline exhausted".into());
+        }
+        let result = self.evaluate(configuration)?;
+        if expired() {
+            return Err("reference action deadline exhausted".into());
+        }
+        Ok(result)
+    }
 }
 
 /// A committee with its gate and, optionally, a fallback.
@@ -180,7 +218,7 @@ pub struct Runtime {
 }
 
 /// The gate's count of what it let through.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tally {
     pub neural: usize,
     pub fallback: usize,
@@ -249,7 +287,40 @@ impl Runtime {
 
     /// Energy and forces of a configuration, through the gate.
     pub fn evaluate(&self, configuration: &Configuration) -> Result<Evaluation, NeuralError> {
+        self.evaluate_until(configuration, None)
+    }
+
+    pub fn evaluate_until(
+        &self,
+        configuration: &Configuration,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Evaluation, NeuralError> {
+        let check_deadline = || {
+            if deadline.is_some_and(|limit| std::time::Instant::now() >= limit) {
+                Err(NeuralError::Shape(
+                    "neural action deadline exhausted".into(),
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        check_deadline()?;
+        self.gate.check()?;
         let prediction = self.committee.predict(configuration)?;
+        check_deadline()?;
+        if !prediction.energy.is_finite()
+            || !prediction.energy_variance.is_finite()
+            || prediction
+                .forces
+                .iter()
+                .flatten()
+                .chain(prediction.force_variance.iter().flatten())
+                .any(|value| !value.is_finite())
+        {
+            return Err(NeuralError::Shape(
+                "committee produced a non-finite energy, force, or uncertainty".into(),
+            ));
+        }
         let Some(reason) = self.violation(configuration, &prediction) else {
             return Ok(Evaluation {
                 energy: prediction.energy,
@@ -270,11 +341,21 @@ impl Runtime {
         };
         let (energy, forces) =
             fallback
-                .evaluate(configuration)
+                .evaluate_until(configuration, deadline)
                 .map_err(|message| NeuralError::Fallback {
                     name: fallback.name().to_string(),
                     message,
                 })?;
+        if !energy.is_finite()
+            || forces.len() != configuration.atoms()
+            || forces.iter().flatten().any(|value| !value.is_finite())
+        {
+            return Err(NeuralError::Fallback {
+                name: fallback.name().to_string(),
+                message: "reference must return finite energy and one finite force vector per atom"
+                    .into(),
+            });
+        }
         Ok(Evaluation {
             energy,
             forces,

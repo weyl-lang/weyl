@@ -7,6 +7,7 @@ pub mod cyclotomic;
 pub mod dd;
 pub mod field;
 pub mod fp;
+pub mod linear;
 pub mod rational;
 pub mod seed;
 pub mod solve;

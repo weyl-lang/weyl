@@ -1,0 +1,75 @@
+{
+  "committee": {
+    "name": "radial-demo",
+    "species": [
+      "X"
+    ],
+    "descriptor": {
+      "cutoff": 4.0,
+      "radial": [
+        [
+          4.0,
+          1.0
+        ]
+      ]
+    },
+    "ranges": [
+      [
+        [
+          0.1,
+          1.0
+        ]
+      ]
+    ],
+    "members": [
+      [
+        {
+          "activation": "Tanh",
+          "weights": [
+            [
+              [
+                1.0
+              ]
+            ]
+          ],
+          "biases": [
+            [
+              0.0
+            ]
+          ]
+        }
+      ],
+      [
+        {
+          "activation": "Tanh",
+          "weights": [
+            [
+              [
+                1.02
+              ]
+            ]
+          ],
+          "biases": [
+            [
+              0.01
+            ]
+          ]
+        }
+      ]
+    ]
+  },
+  "gate": {
+    "max_energy_sigma_per_atom": 0.05,
+    "max_force_sigma": 0.1,
+    "domain_margin": 0.0
+  },
+  "fallback": {
+    "name": "morse-reference",
+    "program": "python3",
+    "args": [
+      "examples/neural_morse.py"
+    ],
+    "wall_ms": 5000,
+    "max_output_bytes": 1048576
+  }
+}

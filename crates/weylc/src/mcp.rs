@@ -10,6 +10,8 @@
 //! [`serve`] speaks the Model Context Protocol over a line-delimited JSON-RPC stream.
 
 use std::io::{BufRead, Write};
+#[cfg(feature = "mlir")]
+use std::time::Duration;
 use std::time::Instant;
 
 use serde_json::{Value, json};
@@ -24,6 +26,10 @@ use weyl_syntax::{DiagCode, Diagnostic};
 
 use crate::driver::{CompileSession, PipelineReport, PlanOverrides};
 use crate::pass::{HeuristicScheduler, coefficient_cache_dir};
+
+mod ibp;
+mod neural;
+mod numerical;
 
 /// One accepted action and what it produced.
 #[derive(Debug, Clone)]
@@ -50,6 +56,11 @@ impl std::fmt::Display for Refusal {
 
 pub struct McpSession {
     compile: CompileSession,
+    source: String,
+    ibp: Option<weyl_tir::ibp::IbpSystem>,
+    neural: Option<crate::neural::NeuralJob>,
+    numerical: Option<Vec<weyl_tir::TirKernel>>,
+    ibp_reports: std::collections::BTreeMap<String, Value>,
     source_name: String,
     source_sha256: String,
     graph_id: String,
@@ -65,17 +76,61 @@ pub struct McpSession {
     log: Option<ReplayWriter<Box<dyn Write + Send>>>,
     /// Proof sessions of the Lean backend.
     lean: crate::lean_tools::LeanTools,
+    #[cfg(feature = "mlir")]
+    native_reports: std::collections::BTreeMap<String, Value>,
+    /// Where this session's native artifacts live; created on first use and removed,
+    /// with every artifact in it, when the session ends.
+    #[cfg(feature = "mlir")]
+    native_dir: Option<weyl_mlir::artifact::Scratch>,
 }
 
 /// CPU time of this process so far, in milliseconds (user + system).
+/// CPU charged to the session so far: this process's own user and system time plus
+/// that of every child it has reaped (compiler toolchain runs and the supervised
+/// native worker, together with the descendants they reaped).
+///
+/// Child time is counted on purpose, since that work is done for the session. It is
+/// attributed per run by differencing around each run, which is exact because every
+/// child a run starts is reaped before the run returns: `Toolchain::execute` waits for
+/// its tool, and the worker supervisor kills and waits for its process group. No
+/// child outlives the run that started it, so no charge lands on a later run.
 fn process_cpu_ms() -> Option<u64> {
-    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
-    // Fields after the parenthesised command name; utime and stime are the 14th and 15th.
-    let rest = stat.rsplit_once(')')?.1;
-    let fields: Vec<&str> = rest.split_whitespace().collect();
-    let ticks: u64 = fields.get(11)?.parse::<u64>().ok()? + fields.get(12)?.parse::<u64>().ok()?;
-    // The kernel reports these in units of 1/100 s on every supported Linux configuration.
-    Some(ticks * 10)
+    #[cfg(unix)]
+    {
+        fn used(who: libc::c_int) -> Option<u64> {
+            // SAFETY: rusage is plain integers, for which all-zero bytes are valid.
+            let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+            // SAFETY: getrusage writes only into the struct passed to it.
+            if unsafe { libc::getrusage(who, &mut usage) } != 0 {
+                return None;
+            }
+            let ms =
+                |t: libc::timeval| (t.tv_sec as u64).saturating_mul(1000) + t.tv_usec as u64 / 1000;
+            Some(ms(usage.ru_utime).saturating_add(ms(usage.ru_stime)))
+        }
+        Some(used(libc::RUSAGE_SELF)?.saturating_add(used(libc::RUSAGE_CHILDREN)?))
+    }
+    #[cfg(not(unix))]
+    None
+}
+
+fn resident_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let pages = std::fs::read_to_string("/proc/self/statm")
+            .ok()?
+            .split_whitespace()
+            .nth(1)?
+            .parse::<u64>()
+            .ok()?;
+        // SAFETY: sysconf reads a constant without touching Rust-managed memory.
+        let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        (size > 0).then(|| pages.saturating_mul(size as u64))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 fn dir_bytes(path: &std::path::Path) -> u64 {
@@ -128,6 +183,41 @@ fn nodes_json(graph: &DeriveGraph) -> Vec<Value> {
         .collect()
 }
 
+fn numerical_kernels(kernels: &[weyl_tir::TirKernel]) -> Vec<Value> {
+    use weyl_tir::TirKernel;
+    kernels.iter().enumerate().map(|(index, kernel)| {
+        let mut value = match kernel {
+            TirKernel::Tensor(program) => json!({ "kind": "tensor", "program": program, "input_len": program.input_len().ok(), "output_len": program.output_len().ok() }),
+            TirKernel::AffineMap(map) => json!({
+                "kind": "affine_map", "name": map.name,
+                "input_len": map.inputs.len(), "output_len": map.outputs.len(),
+                "inputs": map.inputs, "outputs": map.outputs, "error": map.err.to_string(), "sdp": map.sdp,
+                "nonzeros": map.rows.iter().map(|r| r.len()).sum::<usize>(),
+            }),
+            TirKernel::MatVec { basis, terms, precision } => json!({
+                "kind": "matvec", "input_len": basis.dim(), "output_len": basis.dim(),
+                "terms": terms.len(), "precision": format!("{precision:?}"), "sector": basis.label,
+            }),
+            TirKernel::SeriesTable { var, coeffs, err } => json!({
+                "kind": "series", "input_len": 1, "output_len": 1,
+                "coefficients": coeffs.len(), "variables": [var], "error": err.to_string(),
+            }),
+            TirKernel::MultiSeriesTable { vars, terms, err } => json!({
+                "kind": "multi_series", "input_len": vars.len(), "output_len": 1,
+                "terms": terms.len(), "variables": vars, "error": err.to_string(),
+            }),
+            TirKernel::OperatorSeries { operator, vars, terms, err } => json!({
+                "kind": "operator_series", "input_len": vars.len(), "output_len": 1,
+                "terms": terms.len(), "variables": vars, "error": err.to_string(),
+                "operator": operator,
+            }),
+        };
+        value["index"] = json!(index);
+        value["symbol"] = json!(format!("weyl_kernel_{index}"));
+        value
+    }).collect()
+}
+
 /// The canonical result of a pipeline run.
 fn result_document(run_id: &str, outcome: &Result<PipelineReport, Vec<Diagnostic>>) -> Value {
     match outcome {
@@ -135,6 +225,7 @@ fn result_document(run_id: &str, outcome: &Result<PipelineReport, Vec<Diagnostic
             "run_id": run_id,
             "status": "completed",
             "nodes": nodes_json(&report.graph),
+            "kernels": numerical_kernels(&report.tir_kernels),
             "series": report.series.iter().map(|s| json!({
                 "name": s.name,
                 "source": s.source,
@@ -180,8 +271,88 @@ impl McpSession {
         source: &str,
         budget: SessionBudget,
     ) -> Result<Self, Vec<Diagnostic>> {
-        let compile = CompileSession::from_source(source_name, source);
-        let (sir, base_graph) = compile.lower_sir()?;
+        let bad_input = |message: String| vec![Diagnostic::error(DiagCode::E0002, message)];
+        let numerical = if source.trim_start().starts_with('[') {
+            let kernels: Vec<weyl_tir::TirKernel> = serde_json::from_str(source)
+                .map_err(|error| bad_input(format!("TIR input: {error}")))?;
+            if kernels.is_empty() {
+                return Err(bad_input("TIR input has no kernels".into()));
+            }
+            for kernel in &kernels {
+                kernel.validate_numerical_shape().map_err(bad_input)?;
+            }
+            Some(kernels)
+        } else {
+            None
+        };
+        let (ibp, neural) = if source.trim_start().starts_with('{') {
+            let value: Value = serde_json::from_str(source)
+                .map_err(|error| bad_input(format!("numerical input: {error}")))?;
+            if let Some(job) = value.get("neural") {
+                if value.as_object().is_none_or(|object| object.len() != 1) {
+                    return Err(bad_input(
+                        "a neural input contains only its `neural` workload".into(),
+                    ));
+                }
+                let job: crate::neural::NeuralJob = serde_json::from_value(job.clone())
+                    .map_err(|error| bad_input(format!("neural input: {error}")))?;
+                job.runtime
+                    .check()
+                    .map_err(|error| bad_input(error.to_string()))?;
+                (None, Some(job))
+            } else {
+                let system: weyl_tir::ibp::IbpSystem = serde_json::from_value(value)
+                    .map_err(|error| bad_input(format!("IBP input: {error}")))?;
+                system.validate().map_err(bad_input)?;
+                (Some(system), None)
+            }
+        } else {
+            (None, None)
+        };
+        let compile = CompileSession::from_source(
+            source_name,
+            if ibp.is_some() || neural.is_some() || numerical.is_some() {
+                "model Numerical workload\n"
+            } else {
+                source
+            },
+        );
+        let (sir, mut base_graph) = compile.lower_sir()?;
+        if let Some(system) = &ibp {
+            base_graph = DeriveGraph::default();
+            base_graph.add_node(weyl_hir::PassNode {
+                pass: "ibp.reduce".into(),
+                label: system.name.as_str().into(),
+                params: json!({}),
+                out_err: weyl_types::Err::exact(),
+                state: Default::default(),
+            });
+        }
+        if let Some(job) = &neural {
+            let runtime = job
+                .runtime
+                .clone()
+                .build()
+                .map_err(|error| bad_input(error.to_string()))?;
+            base_graph = DeriveGraph::default();
+            base_graph.add_node(weyl_hir::PassNode {
+                pass: "neural.evaluate".into(),
+                label: job.runtime.committee.name.as_str().into(),
+                params: json!({}),
+                out_err: runtime.grade(),
+                state: Default::default(),
+            });
+        }
+        if let Some(kernels) = &numerical {
+            base_graph = DeriveGraph::default();
+            base_graph.add_node(weyl_hir::PassNode {
+                pass: "aot.optimize".into(),
+                label: "native kernels".into(),
+                params: json!({}),
+                out_err: numerical::grade(kernels),
+                state: Default::default(),
+            });
+        }
         let source_sha256 = sha256_hex(source.as_bytes());
         let stem = std::path::Path::new(source_name)
             .file_stem()
@@ -190,6 +361,11 @@ impl McpSession {
         Ok(Self {
             graph_id: format!("{stem}@{}", &source_sha256[..6]),
             compile,
+            source: source.to_string(),
+            ibp,
+            neural,
+            numerical,
+            ibp_reports: Default::default(),
             source_name: source_name.to_string(),
             source_sha256,
             budget,
@@ -202,16 +378,16 @@ impl McpSession {
             rewrites_accepted: 0,
             log: None,
             lean: crate::lean_tools::LeanTools::default(),
+            #[cfg(feature = "mlir")]
+            native_reports: std::collections::BTreeMap::new(),
+            #[cfg(feature = "mlir")]
+            native_dir: None,
         })
     }
 
     /// Append every accepted action to `out` from now on.
     pub fn log_to(&mut self, out: Box<dyn Write + Send>) -> std::io::Result<()> {
-        let header = ReplayHeader::new(
-            &self.source_name,
-            self.compile.source_text(),
-            self.budget.clone(),
-        );
+        let header = ReplayHeader::new(&self.source_name, &self.source, self.budget.clone());
         self.log = Some(ReplayWriter::start(out, &header)?);
         Ok(())
     }
@@ -236,7 +412,21 @@ impl McpSession {
     }
 
     fn disk_bytes_used(&self) -> u64 {
-        coefficient_cache_dir().map_or(0, |d| dir_bytes(&d))
+        #[cfg(feature = "mlir")]
+        let native: u64 = self
+            .native_reports
+            .values()
+            .filter_map(|r| {
+                std::path::Path::new(r["artifact"].as_str()?)
+                    .parent()
+                    .map(dir_bytes)
+            })
+            .sum();
+        #[cfg(not(feature = "mlir"))]
+        let native = 0;
+        coefficient_cache_dir()
+            .map_or(0, |d| dir_bytes(&d))
+            .saturating_add(native)
     }
 
     pub fn budget_status(&self) -> Value {
@@ -361,16 +551,71 @@ impl McpSession {
 
     /// `weyl.schedule.submit`: validate a plan, run it, and return its record.
     pub fn submit(&mut self, action: ActionEnvelope) -> Result<&RunRecord, Refusal> {
+        self.submit_saved(action, None)
+    }
+
+    fn submit_saved(
+        &mut self,
+        action: ActionEnvelope,
+        saved: Option<Value>,
+    ) -> Result<&RunRecord, Refusal> {
+        #[cfg(not(feature = "mlir"))]
+        let _ = &saved;
         if action.kind != ActionKind::ScheduleSubmit {
             return Err(Refusal("not a schedule.submit action".to_string()));
         }
         let budget = self.admit(&action)?;
+        if self.numerical.is_some() {
+            return self.submit_numerical(action, saved, budget);
+        }
+        if self.neural.is_some() {
+            return self.submit_neural(action, budget);
+        }
+        if self.ibp.is_some() {
+            return self.submit_ibp(action, saved, budget);
+        }
         let scheduler = HeuristicScheduler::new();
         let mut overrides = PlanOverrides::new();
+        #[cfg(feature = "mlir")]
+        let mut native = None;
         for step in &action.plan {
             scheduler
                 .validate_step(&step.node, &step.params)
                 .map_err(Refusal)?;
+            #[cfg(feature = "mlir")]
+            if step.node == "aot.optimize" {
+                if native.is_some()
+                    || action
+                        .plan
+                        .last()
+                        .is_none_or(|last| last.node != "aot.optimize")
+                {
+                    return Err(Refusal(
+                        "aot.optimize must appear once, as the final step".into(),
+                    ));
+                }
+                let params: crate::aot::NativeSchedule =
+                    serde_json::from_value(step.params.clone())
+                        .map_err(|e| Refusal(e.to_string()))?;
+                if u64::from(params.search.wall_seconds) > budget.wall_minutes.saturating_mul(60) {
+                    return Err(Refusal(
+                        "native search exceeds the action's wall-time budget".into(),
+                    ));
+                }
+                let requested = params.search.resources;
+                if f64::from(requested.cpu_seconds) > budget.cpu_hours * 3600.0
+                    || requested.memory_bytes > (u64::from(budget.max_mem_gb) << 30)
+                    || requested.disk_bytes
+                        > (u64::from(budget.max_disk_gb) << 30)
+                            .saturating_sub(self.disk_bytes_used())
+                {
+                    return Err(Refusal(
+                        "native resource request exceeds the action or session budget".into(),
+                    ));
+                }
+                native = Some(params);
+                continue;
+            }
             if !self
                 .base_graph
                 .nodes
@@ -394,15 +639,140 @@ impl McpSession {
         }
         let started = (Instant::now(), process_cpu_ms());
         let run_id = self.next_run_id();
-        let outcome = self
-            .compile
-            .run_pipeline_as(&run_id, &overrides, budget, Some(&self.sir));
-        let result = result_document(&run_id, &outcome);
+        let outcome =
+            self.compile
+                .run_pipeline_as(&run_id, &overrides, budget.clone(), Some(&self.sir));
+        #[allow(unused_mut)]
+        let mut result = result_document(&run_id, &outcome);
+        #[allow(unused_mut)]
+        let mut saved_native = None;
+        #[cfg(feature = "mlir")]
+        if let (Some(mut params), Ok(report)) = (native, &outcome) {
+            let remaining = Duration::from_secs(budget.wall_minutes.saturating_mul(60))
+                .saturating_sub(started.0.elapsed());
+            let cpu_ms = match (started.1, process_cpu_ms()) {
+                (Some(before), Some(after)) => after.saturating_sub(before),
+                _ => {
+                    started.0.elapsed().as_millis() as u64
+                        * std::thread::available_parallelism().map_or(1, |n| n.get() as u64)
+                }
+            };
+            let cpu_left = ((budget.cpu_hours * 3_600_000.0) as u64).saturating_sub(cpu_ms) / 1000;
+            params.search.resources.cpu_seconds = params
+                .search
+                .resources
+                .cpu_seconds
+                .min(cpu_left.min(u64::from(u32::MAX)) as u32);
+            params.search.resources.disk_bytes =
+                params.search.resources.disk_bytes.min(
+                    (u64::from(budget.max_disk_gb) << 30).saturating_sub(self.disk_bytes_used()),
+                );
+            let native_result =
+                self.run_native(&run_id, &report.tir_kernels, &params, saved, remaining);
+            let native_result = match native_result {
+                Ok(value) => value,
+                Err(e) => json!({ "error": e.to_string() }),
+            };
+            if native_result.get("error").is_some() {
+                result["status"] = json!("failed");
+            }
+            result["aot"] = native_result.clone();
+            saved_native = Some(native_result);
+        }
         let (telemetry, graph) = match outcome {
             Ok(report) => (report.telemetry, Some(report.graph)),
             Err(_) => (Vec::new(), None),
         };
-        self.record(action, None, result, telemetry, graph, started)
+        self.record(action, saved_native, result, telemetry, graph, started)
+    }
+
+    #[cfg(feature = "mlir")]
+    fn run_native(
+        &mut self,
+        run_id: &str,
+        kernels: &[weyl_tir::TirKernel],
+        params: &crate::aot::NativeSchedule,
+        saved: Option<Value>,
+        remaining: Duration,
+    ) -> anyhow::Result<Value> {
+        use weyl_mlir::artifact::{CompileOptions, Scratch};
+        let mut exported = std::collections::BTreeSet::new();
+        if let Some(i) = params.kernels.iter().find(|i| !exported.insert(**i)) {
+            anyhow::bail!("kernel {i} is exported more than once");
+        }
+        let names: Vec<_> = params
+            .kernels
+            .iter()
+            .map(|i| format!("weyl_kernel_{i}"))
+            .collect();
+        let selected: Vec<_> = params
+            .kernels
+            .iter()
+            .zip(&names)
+            .map(|(i, name)| {
+                kernels
+                    .get(*i)
+                    .map(|k| (name.as_str(), k))
+                    .ok_or_else(|| anyhow::anyhow!("no kernel {i}"))
+            })
+            .collect::<anyhow::Result<_>>()?;
+        // Workloads name TIR kernels, as `kernels` does; the search addresses the
+        // exported artifact, whose entry points are numbered by position in `kernels`.
+        let mut search = params.search.clone();
+        for workload in &mut search.workloads {
+            workload.kernel = params
+                .kernels
+                .iter()
+                .position(|i| *i == workload.kernel)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "a workload names kernel {}, which `kernels` does not export",
+                        workload.kernel
+                    )
+                })?;
+        }
+        if self.native_dir.is_none() {
+            self.native_dir = Some(Scratch::with_prefix(&std::env::temp_dir(), "weyl-native")?);
+        }
+        let root = self.native_dir.as_ref().expect("just created").path();
+        // Reported artifacts stay until the session ends with the session directory.
+        let dir = Scratch::with_prefix(root, "run")?.keep();
+        let output = dir.join("kernels.so");
+        let mut tools = weyl_mlir::aot::Toolchain::discover()?;
+        tools.deadline = Some(Instant::now() + remaining);
+        if let Some(saved) = saved {
+            if saved.get("error").is_some() {
+                return Ok(saved);
+            }
+            let options: CompileOptions = serde_json::from_value(saved["selected"].clone())?;
+            let usage = crate::aot::isolated_compile(
+                &std::env::current_exe()?,
+                &tools,
+                &selected,
+                &output,
+                options.clone(),
+                params.search.resources,
+                remaining.as_millis().min(u128::from(u64::MAX)) as u64,
+            )?;
+            self.native_reports.insert(
+                run_id.into(),
+                json!({ "artifact": output, "replayed": true, "selected": options, "usage": usage }),
+            );
+            return Ok(saved);
+        }
+        let report = crate::aot::isolated_search(
+            &std::env::current_exe()?,
+            &tools,
+            &selected,
+            &output,
+            &search,
+        )?;
+        let result = json!({ "selected": report.selected, "kernels": params.kernels });
+        self.native_reports.insert(
+            run_id.into(),
+            json!({ "artifact": output, "search": report }),
+        );
+        Ok(result)
     }
 
     /// `weyl.rewrite.propose`: the candidate replaces the session's templates only if the
@@ -415,6 +785,11 @@ impl McpSession {
     ) -> Result<&RunRecord, Refusal> {
         if action.kind != ActionKind::RewritePropose {
             return Err(Refusal("not a rewrite.propose action".to_string()));
+        }
+        if self.ibp.is_some() || self.neural.is_some() || self.numerical.is_some() {
+            return Err(Refusal(
+                "symbolic SIR rewrites do not apply to a numerical workload input".into(),
+            ));
         }
         self.admit(&action)?;
         let model: SirModel = serde_json::from_value(candidate.clone())
@@ -488,6 +863,15 @@ impl McpSession {
                 if args.get("templates").and_then(Value::as_bool) == Some(true) {
                     doc["sir"] = serde_json::to_value(&self.sir).map_err(|e| e.to_string())?;
                 }
+                if let Some(kernels) = &self.numerical {
+                    doc["kernels"] = json!(numerical_kernels(kernels));
+                }
+                if let Some(system) = &self.ibp {
+                    doc["ibp"] = json!(system);
+                }
+                if let Some(job) = &self.neural {
+                    doc["neural"] = job.summary();
+                }
                 Ok(doc)
             }
             "weyl.ir.stats" => {
@@ -507,12 +891,28 @@ impl McpSession {
                         "cost": weyl_egraph::model_cost(&self.sir),
                     },
                     "nodes": records,
+                    "kernels": run.map(|r| r.result["kernels"].clone()).or_else(|| self.numerical.as_ref().map(|k| json!(numerical_kernels(k)))),
+                    "neural": self.neural.as_ref().map(|job| job.summary()),
+                    "ibp": self.ibp.as_ref().map(|system| json!({
+                        "integrals": system.integrals, "relations": system.relations.len(),
+                        "nonzeros": system.relations.iter().map(|r| r.len()).sum::<usize>(),
+                        "point": system.point,
+                    })),
                 }))
             }
             "weyl.passes.list" => Ok(json!(
                 HeuristicScheduler::new()
                     .available_passes()
                     .into_iter()
+                    .filter(|d| if self.numerical.is_some() {
+                        d.name == "aot.optimize"
+                    } else if self.neural.is_some() {
+                        d.name == "neural.evaluate"
+                    } else if self.ibp.is_some() {
+                        matches!(d.name, "ibp.reduce" | "ibp.optimize" | "aot.optimize")
+                    } else {
+                        !d.name.starts_with("ibp.") && d.name != "neural.evaluate"
+                    })
                     .map(|d| json!({ "name": d.name, "params_schema": d.params_schema }))
                     .collect::<Vec<_>>()
             )),
@@ -526,7 +926,19 @@ impl McpSession {
                 let run = self
                     .find_run(args)?
                     .ok_or_else(|| "no run has been submitted yet".to_string())?;
-                Ok(json!({ "run_id": run.run_id, "records": run.telemetry }))
+                #[allow(unused_mut)]
+                let mut value = json!({ "run_id": run.run_id, "records": run.telemetry });
+                if let Some(batch) = run.result.get("neural") {
+                    value["neural"] = batch.clone();
+                }
+                if let Some(report) = self.ibp_reports.get(&run.run_id) {
+                    value["ibp"] = report.clone();
+                }
+                #[cfg(feature = "mlir")]
+                if let Some(native) = self.native_reports.get(&run.run_id) {
+                    value["aot"] = native.clone();
+                }
+                Ok(value)
             }
             "weyl.rewrite.propose" => {
                 let mut envelope = args.clone();
@@ -757,7 +1169,9 @@ pub fn replay(log: impl BufRead) -> Result<Vec<Replayed>, String> {
             ));
         }
         let run = match (&entry.action.kind, entry.candidate.clone()) {
-            (ActionKind::ScheduleSubmit, _) => session.submit(entry.action.clone()),
+            (ActionKind::ScheduleSubmit, saved) => {
+                session.submit_saved(entry.action.clone(), saved)
+            }
             (ActionKind::RewritePropose, Some(candidate)) => {
                 session.propose_rewrite(entry.action.clone(), candidate)
             }
@@ -778,4 +1192,21 @@ pub fn replay(log: impl BufRead) -> Result<Vec<Replayed>, String> {
         });
     }
     Ok(out)
+}
+
+#[cfg(all(test, unix))]
+mod cpu_tests {
+    /// A reaped child's CPU is charged in full once it has been waited for, so a run
+    /// that waits for its tools sees their time in its own before/after difference.
+    #[test]
+    fn reaped_child_cpu_is_charged_to_the_session() {
+        let before = super::process_cpu_ms().unwrap();
+        let status = std::process::Command::new("sh")
+            .args(["-c", "i=0; while [ $i -lt 300000 ]; do i=$((i+1)); done"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let after = super::process_cpu_ms().unwrap();
+        assert!(after >= before + 20, "{before} -> {after}");
+    }
 }

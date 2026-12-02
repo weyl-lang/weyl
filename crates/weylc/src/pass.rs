@@ -2162,6 +2162,31 @@ impl HeuristicScheduler {
     pub fn available_passes(&self) -> Vec<PassDescriptor> {
         vec![
             PassDescriptor {
+                name: "neural.evaluate",
+                params_schema: serde_json::to_value(schemars::schema_for!(
+                    crate::neural::NeuralPlan
+                ))
+                .unwrap_or_default(),
+            },
+            PassDescriptor {
+                name: "ibp.reduce",
+                params_schema: serde_json::to_value(schemars::schema_for!(crate::ibp::IbpPlan))
+                    .unwrap_or_default(),
+            },
+            PassDescriptor {
+                name: "ibp.optimize",
+                params_schema: serde_json::to_value(schemars::schema_for!(crate::ibp::IbpSearch))
+                    .unwrap_or_default(),
+            },
+            #[cfg(feature = "mlir")]
+            PassDescriptor {
+                name: "aot.optimize",
+                params_schema: serde_json::to_value(schemars::schema_for!(
+                    crate::aot::NativeSchedule
+                ))
+                .unwrap_or_default(),
+            },
+            PassDescriptor {
                 name: PcutCoeffsPass::NAME,
                 params_schema: serde_json::to_value(schemars::schema_for!(PcutCoeffsParams))
                     .unwrap_or_default(),
@@ -2237,6 +2262,23 @@ impl HeuristicScheduler {
             }
         }
         let typed = match pass {
+            "neural.evaluate" => {
+                serde_json::from_value::<crate::neural::NeuralPlan>(params.clone()).map(drop)
+            }
+            "ibp.reduce" => serde_json::from_value::<crate::ibp::IbpPlan>(params.clone()).map(drop),
+            "ibp.optimize" => {
+                serde_json::from_value::<crate::ibp::IbpSearch>(params.clone()).map(drop)
+            }
+            #[cfg(feature = "mlir")]
+            "aot.optimize" => {
+                let params: crate::aot::NativeSchedule =
+                    serde_json::from_value(params.clone()).map_err(|e| e.to_string())?;
+                params.search.validate().map_err(|e| e.to_string())?;
+                if params.kernels.is_empty() {
+                    return Err("select at least one kernel".into());
+                }
+                Ok(())
+            }
             crate::sw_observables::SpinExchangePass::NAME => {
                 serde_json::from_value::<crate::sw_observables::Params>(params.clone()).map(drop)
             }

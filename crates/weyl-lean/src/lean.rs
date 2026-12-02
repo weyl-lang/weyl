@@ -213,7 +213,9 @@ impl LeanProject {
     /// A source edit without a rebuild, or a rebuild without an edit, both change it.
     fn library_fingerprint(&self) -> Option<Vec<(String, Vec<u8>)>> {
         fn walk(dir: &Path, keep: &dyn Fn(&Path) -> bool, out: &mut Vec<PathBuf>) {
-            let Ok(entries) = std::fs::read_dir(dir) else { return };
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
             for path in entries.filter_map(Result::ok).map(|e| e.path()) {
                 if path.is_dir() {
                     walk(&path, keep, out);
@@ -222,10 +224,15 @@ impl LeanProject {
                 }
             }
         }
-        let has_extension = |ext: &'static str| move |p: &Path| p.extension().is_some_and(|e| e == ext);
+        let has_extension =
+            |ext: &'static str| move |p: &Path| p.extension().is_some_and(|e| e == ext);
         let build = self.dir.join(".lake/build/lib/lean");
         let mut files = Vec::new();
-        walk(&self.dir.join("WeylLib"), &has_extension("lean"), &mut files);
+        walk(
+            &self.dir.join("WeylLib"),
+            &has_extension("lean"),
+            &mut files,
+        );
         walk(&build.join("WeylLib"), &has_extension("hash"), &mut files);
         files.extend(
             ["lakefile.toml", "lake-manifest.json", "WeylLib.lean"]
@@ -240,7 +247,11 @@ impl LeanProject {
             std::fs::read(self.dir.join("lean-toolchain")).ok()?,
         )];
         for path in files {
-            let name = path.strip_prefix(&self.dir).ok()?.to_string_lossy().into_owned();
+            let name = path
+                .strip_prefix(&self.dir)
+                .ok()?
+                .to_string_lossy()
+                .into_owned();
             inputs.push((name, std::fs::read(&path).ok()?));
         }
         Some(inputs)
@@ -277,8 +288,12 @@ impl LeanProject {
     /// Write through a process-unique temporary file and an atomic rename, so that
     /// concurrent checks never observe a partial entry.
     fn store(&self, key: &str, output: &LeanOutput) {
-        let Some(path) = self.cache_path(key) else { return };
-        let Ok(bytes) = serde_json::to_vec(output) else { return };
+        let Some(path) = self.cache_path(key) else {
+            return;
+        };
+        let Ok(bytes) = serde_json::to_vec(output) else {
+            return;
+        };
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }

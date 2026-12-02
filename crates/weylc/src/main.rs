@@ -34,6 +34,75 @@ enum EmitIr {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Export staged one-site DMRG MPO application kernels from tensor dimensions.
+    Mpo {
+        file: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Export an affine SDP objective and PSD blocks as numerical kernels.
+    Sdp {
+        file: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Evaluate molecular configurations through a neural committee and its confidence policy.
+    Neural {
+        /// Runtime JSON: committee, gate, and optional reference command.
+        runtime: PathBuf,
+        /// JSON array of species/positions configurations.
+        configurations: PathBuf,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Reduce exact IBP relations to master integrals and export a numerical map.
+    Ibp {
+        file: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Write the reduction's numerical kernel array for `compile --tir-json`.
+        #[arg(long)]
+        kernels: Option<PathBuf>,
+        /// Explicit pivot plan; omitted fields use deterministic defaults.
+        #[arg(long)]
+        plan: Option<PathBuf>,
+        /// Search pivot plans under a total arithmetic-operation budget.
+        #[arg(long, conflicts_with = "plan")]
+        search: Option<PathBuf>,
+    },
+    #[cfg(feature = "mlir")]
+    #[command(name = "__native-search", hide = true)]
+    NativeSearchWorker { job: PathBuf },
+    /// Compile numerical kernels to a native artifact, C header, and JSON metadata.
+    #[cfg(feature = "mlir")]
+    Compile {
+        file: PathBuf,
+        /// Read an exported array of TIR kernels instead of Weyl source.
+        #[arg(long, conflicts_with = "order")]
+        tir_json: bool,
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Produce a relocatable object instead of a shared library.
+        #[arg(long)]
+        object: bool,
+        /// Directory containing mlir-opt, mlir-translate, and clang.
+        #[arg(long)]
+        toolchain: Option<PathBuf>,
+        #[arg(long)]
+        order: Option<u32>,
+        /// Optimization level, preserving floating-point operation ordering.
+        #[arg(short = 'O', default_value = "2", value_parser = clap::value_parser!(u8).range(0..=3))]
+        optimization: u8,
+        /// Export only these zero-based kernel indices, in the requested order.
+        #[arg(long, value_delimiter = ',')]
+        kernel: Vec<usize>,
+        /// Search compiler plans against workloads supplied in this JSON file.
+        #[arg(long, conflicts_with_all = ["object", "plan"])]
+        search: Option<PathBuf>,
+        /// Apply a previously selected compiler plan without running a search.
+        #[arg(long)]
+        plan: Option<PathBuf>,
+    },
     /// Parse, elaborate to HIR, and run full physical type checking.
     Check {
         file: PathBuf,
@@ -74,9 +143,12 @@ enum Commands {
         #[arg(long)]
         wall_minutes: Option<u64>,
     },
-    /// Serve the LLM sandbox (Model Context Protocol) for one program on stdin/stdout.
+    /// Serve MCP for a Weyl program or an IBP relation JSON file on stdin/stdout.
     Mcp {
         file: PathBuf,
+        /// Interpret FILE as configurations and use this fixed neural runtime policy.
+        #[arg(long)]
+        neural_runtime: Option<PathBuf>,
         /// Append every accepted action to this replay log.
         #[arg(long)]
         log: Option<PathBuf>,
@@ -193,6 +265,203 @@ fn main() -> ExitCode {
 
 fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
     match cli.command {
+        Commands::Mpo { file, output } => {
+            let problem: weyl_tir::tensor::MpoApply =
+                serde_json::from_slice(&std::fs::read(file)?)?;
+            let program = problem.program().map_err(anyhow::Error::msg)?;
+            std::fs::write(
+                output,
+                serde_json::to_string_pretty(&vec![weyl_tir::TirKernel::Tensor(program)])?,
+            )?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Sdp { file, output } => {
+            let problem: weyl_tir::sdp::SdpProblem = serde_json::from_slice(&std::fs::read(file)?)?;
+            let kernel = problem.kernel().map_err(anyhow::Error::msg)?;
+            std::fs::write(output, serde_json::to_string_pretty(&vec![kernel])?)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Neural {
+            runtime,
+            configurations,
+            output,
+        } => {
+            let runtime = weyl_neural_rt::Runtime::from_json(&std::fs::read_to_string(runtime)?)?;
+            let configurations: Vec<weyl_neural_rt::Configuration> =
+                serde_json::from_slice(&std::fs::read(configurations)?)?;
+            let result = runtime.evaluate_batch(&configurations);
+            let json = serde_json::to_string_pretty(&result)?;
+            if let Some(path) = output {
+                std::fs::write(path, json)?;
+            } else {
+                println!("{json}");
+            }
+            Ok(if result.tally.rejected == 0 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
+        }
+        Commands::Ibp {
+            file,
+            output,
+            kernels,
+            plan,
+            search,
+        } => {
+            let system: weyl_tir::ibp::IbpSystem = serde_json::from_slice(&std::fs::read(file)?)?;
+            let (document, reduction, selected) = if let Some(path) = search {
+                let request = serde_json::from_slice(&std::fs::read(path)?)?;
+                let result = weylc::ibp::search(&system, &request)?;
+                (
+                    serde_json::to_value(&result)?,
+                    result.reduction,
+                    result.selected,
+                )
+            } else {
+                let plan: weylc::ibp::IbpPlan = match plan {
+                    Some(path) => serde_json::from_slice(&std::fs::read(path)?)?,
+                    None => Default::default(),
+                };
+                let reduction = plan.reduce(&system)?;
+                (serde_json::to_value(&reduction)?, reduction, plan)
+            };
+            if let Some(path) = kernels {
+                std::fs::write(path, serde_json::to_vec_pretty(&[&reduction.kernel])?)?;
+            }
+            let mut plan_path = output.as_os_str().to_os_string();
+            plan_path.push(".plan.json");
+            std::fs::write(
+                PathBuf::from(plan_path),
+                serde_json::to_vec_pretty(&selected)?,
+            )?;
+            std::fs::write(&output, serde_json::to_vec_pretty(&document)?)?;
+            println!(
+                "reduced {} integrals to {} masters: {}",
+                system.integrals.len(),
+                reduction.masters.len(),
+                reduction.masters.join(", ")
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        #[cfg(feature = "mlir")]
+        Commands::NativeSearchWorker { job } => {
+            weylc::aot::run_worker(&job)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        #[cfg(feature = "mlir")]
+        Commands::Compile {
+            file,
+            tir_json,
+            output,
+            object,
+            toolchain,
+            order,
+            optimization,
+            kernel,
+            search,
+            plan: native_plan,
+        } => {
+            use weyl_mlir::artifact::{ArtifactKind, CompileOptions, Optimization};
+            let tir_kernels: Vec<weyl_tir::TirKernel> = if tir_json {
+                serde_json::from_slice(&std::fs::read(&file)?)?
+            } else {
+                let session = CompileSession::from_file(&file)?;
+                let mut plan = weylc::PlanOverrides::new();
+                if let Some(order) = order {
+                    plan.insert("sw.expand".into(), serde_json::json!({ "order": order }));
+                    plan.insert(
+                        "cluster.eval".into(),
+                        serde_json::json!({ "order": order, "alt_order": order }),
+                    );
+                }
+                let report =
+                    match session.run_pipeline_with(&plan, weyl_mcp::SessionBudget::default()) {
+                        Ok(report) => report,
+                        Err(diags) => {
+                            eprint!("{}", session.render_diagnostics(&diags));
+                            return Ok(ExitCode::FAILURE);
+                        }
+                    };
+                report.tir_kernels
+            };
+            let tools = match toolchain {
+                Some(dir) => weyl_mlir::aot::Toolchain::in_directory(&dir),
+                None => weyl_mlir::aot::Toolchain::discover()?,
+            };
+            let indices = if kernel.is_empty() {
+                (0..tir_kernels.len()).collect()
+            } else {
+                kernel
+            };
+            let names: Vec<_> = indices.iter().map(|i| format!("weyl_kernel_{i}")).collect();
+            let kernels: Vec<_> = indices
+                .iter()
+                .zip(&names)
+                .map(|(i, name)| {
+                    tir_kernels
+                        .get(*i)
+                        .map(|k| (name.as_str(), k))
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "kernel index {i} is out of range ({} kernels)",
+                                tir_kernels.len()
+                            )
+                        })
+                })
+                .collect::<anyhow::Result<_>>()?;
+            let optimization = match optimization {
+                0 => Optimization::O0,
+                1 => Optimization::O1,
+                2 => Optimization::O2,
+                _ => Optimization::O3,
+            };
+            if let Some(search) = search {
+                let params: weylc::aot::OptimizeParams =
+                    serde_json::from_slice(&std::fs::read(search)?)?;
+                let report = weylc::aot::isolated_search(
+                    &std::env::current_exe()?,
+                    &tools,
+                    &kernels,
+                    &output,
+                    &params,
+                )?;
+                let mut plan_path = output.as_os_str().to_os_string();
+                plan_path.push(".plan.json");
+                std::fs::write(
+                    PathBuf::from(plan_path),
+                    serde_json::to_vec_pretty(&report.selected)?,
+                )?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                return Ok(ExitCode::SUCCESS);
+            }
+            let options = match native_plan {
+                Some(path) => serde_json::from_slice(&std::fs::read(path)?)?,
+                None => CompileOptions {
+                    optimization,
+                    ..CompileOptions::default()
+                },
+            };
+            let artifact = weyl_mlir::artifact::compile(
+                &tools,
+                &kernels,
+                &output,
+                if object {
+                    ArtifactKind::Object
+                } else {
+                    ArtifactKind::Shared
+                },
+                options,
+            )?;
+            println!(
+                "compiled {} kernels to {}\nheader: {}\nmetadata: {}",
+                kernels.len(),
+                artifact.binary.display(),
+                artifact.header.display(),
+                artifact.manifest.display()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
         Commands::Check { file, json } => {
             let session = CompileSession::from_file(&file)?;
             let out = session.check();
@@ -467,6 +736,7 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         Commands::Mcp {
             file,
+            neural_runtime,
             log,
             cpu_hours,
             wall_minutes,
@@ -474,6 +744,17 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
             max_actions,
         } => {
             let source = std::fs::read_to_string(&file)?;
+            let source = if let Some(runtime) = neural_runtime {
+                let runtime =
+                    weyl_neural_rt::RuntimeSpec::from_json(&std::fs::read_to_string(runtime)?)?;
+                let configurations: Vec<weyl_neural_rt::Configuration> =
+                    serde_json::from_str(&source)?;
+                serde_json::to_string(
+                    &serde_json::json!({ "neural": weylc::neural::NeuralJob { runtime, configurations } }),
+                )?
+            } else {
+                source
+            };
             let mut budget = weyl_mcp::SessionBudget::default();
             if let Some(v) = cpu_hours {
                 budget.cpu_hours = v;

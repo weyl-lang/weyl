@@ -1,6 +1,5 @@
 //! The `weyl` Python module: compiled kernels for Python
-//! scripts. Built as part of the `cdylib` with the feature `python`; copy or link
-//! `libweyl_ffi.so` as `weyl.so` (or use maturin) to import it.
+//! scripts. Install from the repository with `python -m pip install .`.
 //!
 //! ```python
 //! import weyl
@@ -14,7 +13,7 @@
 use pyo3::exceptions::{PyIndexError, PyValueError};
 use pyo3::prelude::*;
 
-use crate::dense::{backends, cross_check, dense_matrix};
+use crate::dense::{backends, cross_check, dense_matrix, solver};
 use crate::{FfiError, Kernels as Inner};
 
 fn raise(error: FfiError) -> PyErr {
@@ -28,8 +27,112 @@ fn raise(error: FfiError) -> PyErr {
 #[pyclass(frozen)]
 struct Kernels(Inner);
 
+/// Native code loaded from a Weyl shared artifact and its generated metadata.
+#[pyclass(frozen)]
+struct NativeKernels(crate::native::NativeKernels);
+
+/// A neural committee with an immutable confidence policy and optional reference.
+#[pyclass(frozen)]
+struct NeuralRuntime(weyl_neural_rt::Runtime);
+
+fn python_json(py: Python<'_>, value: &impl serde::Serialize) -> PyResult<Py<PyAny>> {
+    let text =
+        serde_json::to_string(value).map_err(|error| PyValueError::new_err(error.to_string()))?;
+    Ok(PyModule::import(py, "json")?
+        .call_method1("loads", (text,))?
+        .unbind())
+}
+
+#[pymethods]
+impl NeuralRuntime {
+    #[staticmethod]
+    fn from_json(text: &str) -> PyResult<Self> {
+        weyl_neural_rt::Runtime::from_json(text)
+            .map(Self)
+            .map_err(|error| PyValueError::new_err(error.to_string()))
+    }
+
+    fn evaluate(
+        &self,
+        py: Python<'_>,
+        species: Vec<usize>,
+        positions: Vec<[f64; 3]>,
+    ) -> PyResult<Py<PyAny>> {
+        let configuration = weyl_neural_rt::Configuration::new(species, positions)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let result = py
+            .detach(|| self.0.evaluate(&configuration))
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        python_json(py, &result)
+    }
+
+    /// Batch input is a JSON array; output retains each accepted evaluation or rejection.
+    fn evaluate_batch_json(&self, py: Python<'_>, configurations: &str) -> PyResult<Py<PyAny>> {
+        let configurations: Vec<weyl_neural_rt::Configuration> =
+            serde_json::from_str(configurations)
+                .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let result = py.detach(|| self.0.evaluate_batch(&configurations));
+        python_json(py, &result)
+    }
+}
+
+#[pymethods]
+impl NativeKernels {
+    /// Evaluate the objective and full PSD blocks, including numerical spectra.
+    #[pyo3(signature = (index, input, backend="jacobi"))]
+    fn sdp(
+        &self,
+        py: Python<'_>,
+        index: usize,
+        input: Vec<f64>,
+        backend: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let result = py
+            .detach(|| self.0.sdp(index, &input, backend))
+            .map_err(raise)?;
+        python_json(py, &result)
+    }
+
+    /// Load trusted executable code produced by `weylc compile`.
+    #[staticmethod]
+    fn load(binary: &str, metadata: &str) -> PyResult<Self> {
+        // Loading a native extension is an explicit Python operation, just like import.
+        unsafe { crate::native::NativeKernels::load(binary.as_ref(), metadata.as_ref()) }
+            .map(Self)
+            .map_err(raise)
+    }
+    fn __len__(&self) -> usize {
+        self.0.len()
+    }
+    fn describe(&self, index: usize) -> PyResult<String> {
+        self.0.describe(index).map_err(raise)
+    }
+    fn call(&self, index: usize, input: Vec<f64>) -> PyResult<Vec<f64>> {
+        self.0.call(index, &input).map_err(raise)
+    }
+    #[pyo3(signature = (index, backend="jacobi"))]
+    fn spectrum(&self, index: usize, backend: &str) -> PyResult<Vec<f64>> {
+        self.0.spectrum(index, backend).map_err(raise)
+    }
+}
+
 #[pymethods]
 impl Kernels {
+    /// Evaluate the objective and full PSD blocks, including numerical spectra.
+    #[pyo3(signature = (index, input, backend="jacobi"))]
+    fn sdp(
+        &self,
+        py: Python<'_>,
+        index: usize,
+        input: Vec<f64>,
+        backend: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let result = py
+            .detach(|| self.0.sdp(index, &input, backend))
+            .map_err(raise)?;
+        python_json(py, &result)
+    }
+
     /// Parse the output of `weylc dump-ir --emit tir-json`.
     #[staticmethod]
     fn from_json(text: &str) -> PyResult<Self> {
@@ -72,20 +175,14 @@ impl Kernels {
         Ok(a.chunks(n.max(1)).take(n).map(<[f64]>::to_vec).collect())
     }
 
-    /// The eigenvalues of a matvec kernel by the named solver (see `weyl.backends()`),
-    /// the built-in one by default.
+    /// The eigenvalues of a matvec kernel by the named solver (its key such as
+    /// `"jacobi"`, or a full name from `weyl.backends()`), the built-in one by default.
     #[pyo3(signature = (index, backend=None))]
     fn spectrum(&self, index: usize, backend: Option<&str>) -> PyResult<Vec<f64>> {
         let (n, a) = dense_matrix(&self.0, index).map_err(raise)?;
-        let all = backends();
         let chosen = match backend {
-            None => &all[0],
-            Some(name) => all
-                .iter()
-                .find(|b| b.name().starts_with(name))
-                .ok_or_else(|| {
-                    PyValueError::new_err(format!("no solver `{name}` in this build"))
-                })?,
+            None => backends().swap_remove(0),
+            Some(name) => solver(name).map_err(|e| PyValueError::new_err(e.to_string()))?,
         };
         chosen.eigenvalues(n, &a).map_err(raise)
     }
@@ -107,6 +204,8 @@ fn backend_names() -> Vec<&'static str> {
 #[pymodule]
 fn weyl(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Kernels>()?;
+    module.add_class::<NativeKernels>()?;
+    module.add_class::<NeuralRuntime>()?;
     module.add_function(wrap_pyfunction!(backend_names, module)?)?;
     module.add("ABI_VERSION", crate::capi::WEYL_ABI_VERSION)?;
     Ok(())

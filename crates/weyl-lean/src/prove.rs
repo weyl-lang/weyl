@@ -548,8 +548,20 @@ pub fn verify_recorded_batch(
 /// Instances are not listed: generated files only declare them for their own
 /// (namespaced) types, where they cannot reach another file.
 const GLOBAL_COMMANDS: [&str; 15] = [
-    "attribute", "macro", "macro_rules", "syntax", "notation", "infix", "infixl",
-    "infixr", "prefix", "postfix", "elab", "elab_rules", "initialize", "export",
+    "attribute",
+    "macro",
+    "macro_rules",
+    "syntax",
+    "notation",
+    "infix",
+    "infixl",
+    "infixr",
+    "prefix",
+    "postfix",
+    "elab",
+    "elab_rules",
+    "initialize",
+    "export",
     "unif_hint",
 ];
 

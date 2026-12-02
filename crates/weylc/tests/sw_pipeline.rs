@@ -11,6 +11,124 @@ const HUBBARD: &str = include_str!("../../../examples/hubbard_dimer_sw.weyl");
 const TWO_ORBITAL: &str = include_str!("../../../examples/two_orbital_sw.weyl");
 const STAGGERED: &str = include_str!("../../../examples/staggered_dimer_sw.weyl");
 
+fn assert_exported_operator(report: &weylc::PipelineReport) {
+    use std::collections::BTreeMap;
+    use weyl_tir::TirKernel;
+    for effective in &report.effective {
+        let mut reconstructed = BTreeMap::new();
+        for kernel in &report.tir_kernels {
+            let TirKernel::OperatorSeries {
+                operator,
+                vars,
+                terms,
+                err,
+            } = kernel
+            else {
+                continue;
+            };
+            if operator.source != effective.name.as_str() {
+                continue;
+            }
+            assert_eq!(
+                vars,
+                &effective
+                    .vars
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                operator.modes,
+                effective
+                    .modes
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+            );
+            assert!(!err.trunc.generators.is_empty());
+            for (exponent, coefficient) in terms {
+                for term in &operator.terms {
+                    let key = (
+                        exponent.clone(),
+                        term.create.clone(),
+                        term.annihilate.clone(),
+                    );
+                    let (re, im) = reconstructed
+                        .entry(key)
+                        .or_insert_with(|| (Rational::zero(), Rational::zero()));
+                    *re = re.clone() + coefficient.clone() * term.re.clone();
+                    *im = im.clone() + coefficient.clone() * term.im.clone();
+                }
+            }
+        }
+        reconstructed.retain(|_, (re, im)| !re.is_zero() || !im.is_zero());
+        let expected: BTreeMap<_, _> = effective
+            .terms
+            .iter()
+            .flat_map(|(exponent, terms)| {
+                terms.iter().map(|term| {
+                    (
+                        (
+                            exponent.iter().map(|e| u32::from(*e)).collect::<Vec<_>>(),
+                            term.create.clone(),
+                            term.annihilate.clone(),
+                        ),
+                        (term.re.clone(), term.im.clone()),
+                    )
+                })
+            })
+            .collect();
+        assert_eq!(
+            reconstructed, expected,
+            "coefficient kernels reconstruct {}",
+            effective.name
+        );
+    }
+}
+
+#[cfg(feature = "mlir")]
+#[test]
+fn sw_operator_coefficients_execute_as_native_kernels() {
+    let report = CompileSession::from_source("hubbard.weyl", HUBBARD)
+        .run_pipeline()
+        .unwrap();
+    assert_exported_operator(&report);
+    let directory = std::env::temp_dir().join(format!("weyl-sw-native-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let output = directory.join("sw.so");
+    let tools = weyl_mlir::aot::Toolchain::discover().unwrap();
+    let names: Vec<_> = (0..report.tir_kernels.len())
+        .map(|i| format!("coefficient_{i}"))
+        .collect();
+    let kernels: Vec<_> = names
+        .iter()
+        .zip(&report.tir_kernels)
+        .map(|(n, k)| (n.as_str(), k))
+        .collect();
+    let artifact = weyl_mlir::artifact::compile(
+        &tools,
+        &kernels,
+        &output,
+        weyl_mlir::artifact::ArtifactKind::Shared,
+        Default::default(),
+    )
+    .unwrap();
+    // SAFETY: the binary and manifest were generated immediately above.
+    let native =
+        unsafe { weyl_ffi::native::NativeKernels::load(&output, &artifact.manifest) }.unwrap();
+    for (index, kernel) in report.tir_kernels.iter().enumerate() {
+        assert_eq!(&native.export(index).unwrap().kernel, kernel);
+        for point in [0.125, -0.1] {
+            assert_eq!(
+                native.call(index, &[point]).unwrap()[0].to_bits(),
+                kernel.eval_multi_series_f64(&[point]).unwrap().to_bits()
+            );
+        }
+    }
+    drop(native);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 #[test]
 fn spin_coefficients_and_direct_diagonalization_execute_in_the_pipeline() {
     let source = format!(
@@ -267,6 +385,7 @@ fn several_parameters_and_incommensurate_scales() {
     let report = session
         .run_pipeline()
         .expect("the example compiles and runs");
+    assert_exported_operator(&report);
     let eff = &report.effective[0];
     assert_eq!(eff.vars, ["t_a", "t_b", "t_ab"]);
     // Inter-orbital hopping pays ±U′ ± Δ: the spectrum is not equidistant.

@@ -10,7 +10,9 @@ use weyl_tir::TirKernel;
 
 use crate::{FfiError, Kernels};
 
-pub const WEYL_ABI_VERSION: u32 = 1;
+/// Bumped on every incompatible change to `include/weyl.h`. Version 2 changed the
+/// `weyl_kernel_apply` signature to take separate input and output lengths.
+pub const WEYL_ABI_VERSION: u32 = 2;
 
 pub const WEYL_E_NULL: c_int = -1;
 pub const WEYL_E_KIND: c_int = -2;
@@ -22,6 +24,94 @@ pub const WEYL_E_PANIC: c_int = -6;
 /// The opaque handle of the C interface.
 #[allow(non_camel_case_types)]
 pub struct weyl_kernels(Kernels);
+
+#[allow(non_camel_case_types)]
+pub struct weyl_neural_runtime(weyl_neural_rt::Runtime);
+
+fn neural_error(error: *mut *mut c_char, message: &str) {
+    if !error.is_null() {
+        // SAFETY: neural entry points require writable error storage when non-null.
+        unsafe { *error = to_c(message) };
+    }
+}
+
+/// Load a neural runtime, including its optional configured reference command.
+/// # Safety
+/// `json` must be null or NUL-terminated; `error` null or valid for a pointer write.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn weyl_neural_from_json(
+    json: *const c_char,
+    error: *mut *mut c_char,
+) -> *mut weyl_neural_runtime {
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<_, String> {
+        if json.is_null() {
+            return Err("null neural runtime JSON".into());
+        }
+        // SAFETY: caller promises a NUL-terminated input.
+        let text = unsafe { CStr::from_ptr(json) }
+            .to_str()
+            .map_err(|error| error.to_string())?;
+        weyl_neural_rt::Runtime::from_json(text).map_err(|error| error.to_string())
+    }));
+    match result {
+        Ok(Ok(runtime)) => Box::into_raw(Box::new(weyl_neural_runtime(runtime))),
+        Ok(Err(message)) => {
+            neural_error(error, &message);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            neural_error(error, "neural runtime panicked");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Evaluate one configuration. Returned JSON includes uncertainty and provenance.
+/// # Safety
+/// `runtime` must be null or a live handle; `configuration` null or NUL-terminated;
+/// `error` null or valid for a pointer write. Free returned text with `weyl_string_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn weyl_neural_evaluate_json(
+    runtime: *const weyl_neural_runtime,
+    configuration: *const c_char,
+    error: *mut *mut c_char,
+) -> *mut c_char {
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<_, String> {
+        if runtime.is_null() || configuration.is_null() {
+            return Err("null neural handle or configuration".into());
+        }
+        // SAFETY: caller promises a live handle and a NUL-terminated input.
+        let (runtime, text) = unsafe { (&*runtime, CStr::from_ptr(configuration)) };
+        let configuration =
+            serde_json::from_slice(text.to_bytes()).map_err(|error| error.to_string())?;
+        let evaluation = runtime
+            .0
+            .evaluate(&configuration)
+            .map_err(|error| error.to_string())?;
+        serde_json::to_string(&evaluation).map_err(|error| error.to_string())
+    }));
+    match result {
+        Ok(Ok(text)) => to_c(&text),
+        Ok(Err(message)) => {
+            neural_error(error, &message);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            neural_error(error, "neural evaluation panicked");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// # Safety
+/// `runtime` must be null or an owned handle returned by `weyl_neural_from_json`, freed once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn weyl_neural_free(runtime: *mut weyl_neural_runtime) {
+    if !runtime.is_null() {
+        // SAFETY: caller transfers ownership of the handle.
+        drop(unsafe { Box::from_raw(runtime) });
+    }
+}
 
 fn code(error: &FfiError) -> c_int {
     match error {
@@ -123,8 +213,10 @@ pub unsafe extern "C" fn weyl_kernel_kind(kernels: *const weyl_kernels, index: u
     // SAFETY: forwarded promise.
     match unsafe { handle(kernels) }.and_then(|k| k.get(index).map_err(|e| code(&e))) {
         Ok(TirKernel::MatVec { .. }) => 0,
+        Ok(TirKernel::AffineMap(_)) => 3,
+        Ok(TirKernel::Tensor(_)) => 4,
         Ok(TirKernel::SeriesTable { .. }) => 1,
-        Ok(TirKernel::MultiSeriesTable { .. }) => 2,
+        Ok(TirKernel::MultiSeriesTable { .. } | TirKernel::OperatorSeries { .. }) => 2,
         Err(code) => code,
     }
 }
@@ -211,26 +303,36 @@ pub unsafe extern "C" fn weyl_kernel_eval_at(
 
 /// # Safety
 /// `kernels` must be null or a live handle; `input` and `output` null or valid for
-/// `len` reads and writes, and not overlapping.
+/// `input_len` reads and `output_len` writes respectively, and not overlapping.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn weyl_kernel_apply(
     kernels: *const weyl_kernels,
     index: usize,
     input: *const f64,
+    input_len: usize,
     output: *mut f64,
-    len: usize,
+    output_len: usize,
 ) -> c_int {
     guarded(|| {
         // SAFETY: forwarded promise.
         let kernels = unsafe { handle(kernels) }?;
-        if input.is_null() || output.is_null() {
+        if (input.is_null() && input_len > 0) || (output.is_null() && output_len > 0) {
             return Err(WEYL_E_NULL);
         }
-        // SAFETY: `len` readable numbers by the caller's promise.
-        let input = unsafe { std::slice::from_raw_parts(input, len) };
+        // SAFETY: `input_len` readable numbers by the caller's promise.
+        let input = if input_len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(input, input_len) }
+        };
         let result = kernels.apply(index, input).map_err(|e| code(&e))?;
-        // SAFETY: `len` writable numbers by the caller's promise; `result.len() == len`.
-        unsafe { std::slice::from_raw_parts_mut(output, len) }.copy_from_slice(&result);
+        if result.len() != output_len {
+            return Err(WEYL_E_LENGTH);
+        }
+        if output_len > 0 {
+            // SAFETY: `output_len` writable numbers by the caller's promise.
+            unsafe { std::slice::from_raw_parts_mut(output, output_len) }.copy_from_slice(&result);
+        }
         Ok(())
     })
 }

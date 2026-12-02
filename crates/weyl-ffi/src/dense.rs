@@ -127,6 +127,19 @@ pub fn backends() -> Vec<Box<dyn SymmetricEigen>> {
     out
 }
 
+/// The compiled solver selected by `name`: either its key (the first word of
+/// [`SymmetricEigen::name`], such as `jacobi`) or its full name as `backends()` lists
+/// it. Every entry point that takes a solver name selects it here.
+pub fn solver(name: &str) -> Result<Box<dyn SymmetricEigen>, FfiError> {
+    backends()
+        .into_iter()
+        .find(|s| s.name() == name || s.name().split_whitespace().next() == Some(name))
+        .ok_or_else(|| FfiError::Backend {
+            backend: "dense",
+            message: format!("no solver `{name}` in this build"),
+        })
+}
+
 /// The spectrum of a matvec kernel by every compiled solver, and the largest
 /// disagreement between any two of them. This is a consistency check between
 /// independent implementations; the numbers are not exact results.
@@ -143,4 +156,21 @@ pub fn cross_check(kernels: &Kernels, index: usize) -> Result<(Vec<Spectrum>, f6
         }
     }
     Ok((spectra, worst))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every entry point accepts a solver by its key or by its listed name.
+    #[test]
+    fn solvers_are_selected_by_key_or_full_name_only() {
+        for listed in backends() {
+            let key = listed.name().split_whitespace().next().unwrap();
+            assert_eq!(solver(key).unwrap().name(), listed.name());
+            assert_eq!(solver(listed.name()).unwrap().name(), listed.name());
+        }
+        assert!(solver("jac").is_err());
+        assert!(solver("").is_err());
+    }
 }

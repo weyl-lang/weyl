@@ -1,0 +1,24 @@
+{
+  "candidates": [
+    {
+      "pivot_order": [
+        "I4",
+        "I3",
+        "I2",
+        "I1"
+      ],
+      "minimum_fill": true
+    },
+    {
+      "pivot_order": [
+        "I2",
+        "I3",
+        "I4",
+        "I1"
+      ],
+      "minimum_fill": false
+    }
+  ],
+  "objective": "operations",
+  "operation_budget": 10000
+}

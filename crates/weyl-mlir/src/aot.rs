@@ -16,6 +16,8 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
@@ -32,6 +34,8 @@ pub enum AotError {
     Tool { tool: String, stderr: String },
     #[error("i/o: {0}")]
     Io(#[from] std::io::Error),
+    #[error("native compilation exceeded its time budget")]
+    Deadline,
 }
 
 /// The passes that take the emitted dialects to the `llvm` dialect.
@@ -46,6 +50,28 @@ pub const LOWERING_PASSES: &[&str] = &[
     "--reconcile-unrealized-casts",
 ];
 
+/// Semantics-preserving MLIR transformations available to compiler plans.
+/// Contracts: https://mlir.llvm.org/docs/Passes/
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OptimizationPass {
+    Canonicalize,
+    Cse,
+    LoopInvariantCodeMotion,
+    Mem2reg,
+}
+
+impl OptimizationPass {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Canonicalize => "canonicalize",
+            Self::Cse => "cse",
+            Self::LoopInvariantCodeMotion => "loop-invariant-code-motion",
+            Self::Mem2reg => "mem2reg",
+        }
+    }
+}
+
 /// The external programs of one LLVM installation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Toolchain {
@@ -54,6 +80,9 @@ pub struct Toolchain {
     pub clang: PathBuf,
     /// The first line of `mlir-opt --version` that names a version.
     pub version: String,
+    pub deadline: Option<Instant>,
+    /// False inside a driver-owned process group, whose supervisor owns teardown.
+    pub isolate_tools: bool,
 }
 
 fn runs(path: &Path) -> bool {
@@ -81,7 +110,31 @@ fn llvm_dirs() -> Vec<PathBuf> {
     dirs.into_iter().map(|(_, dir)| dir).collect()
 }
 
+/// Read a pipe to its end on a detached thread, delivering the bytes through a channel.
+fn read_to_end_async<R: std::io::Read + Send + 'static>(
+    mut pipe: R,
+) -> mpsc::Receiver<std::io::Result<Vec<u8>>> {
+    let (send, receive) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = send.send(pipe.read_to_end(&mut bytes).map(|_| bytes));
+    });
+    receive
+}
+
 impl Toolchain {
+    /// Select tools explicitly; their execution reports missing tools or failures.
+    pub fn in_directory(dir: &Path) -> Self {
+        Self {
+            mlir_opt: dir.join("mlir-opt"),
+            mlir_translate: dir.join("mlir-translate"),
+            clang: dir.join("clang"),
+            version: String::new(),
+            deadline: None,
+            isolate_tools: true,
+        }
+    }
+
     /// Find `mlir-opt`, `mlir-translate` and `clang` of one installation: a directory
     /// `/usr/lib/llvm-N/bin` that has all three, else the plain names on `PATH`.
     pub fn discover() -> Result<Self, AotError> {
@@ -110,6 +163,8 @@ impl Toolchain {
                     mlir_translate,
                     clang,
                     version,
+                    deadline: None,
+                    isolate_tools: true,
                 });
             }
         }
@@ -124,40 +179,148 @@ impl Toolchain {
         Err(AotError::Missing("clang"))
     }
 
-    fn pipe(tool: &Path, args: &[&str], input: &str) -> Result<String, AotError> {
-        let mut child = Command::new(tool)
-            .args(args)
+    pub(crate) fn execute(&self, command: &mut Command, input: &[u8]) -> Result<Vec<u8>, AotError> {
+        if self.deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(AotError::Deadline);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            if self.isolate_tools {
+                command.process_group(0);
+            }
+        }
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
         // Write on another thread: the tool may fill its output pipe before it has read
         // all of its input.
+        // Every pipe thread reports through a channel rather than a join: a grandchild
+        // (clang's linker, say) can inherit the pipes and keep them open after the direct
+        // child is killed or exits, and waiting for end of file would outlast the deadline.
         let mut stdin = child.stdin.take().expect("piped");
-        let text = input.to_string();
-        let writer = std::thread::spawn(move || stdin.write_all(text.as_bytes()));
-        let out = child.wait_with_output()?;
-        let _ = writer.join();
-        if !out.status.success() {
+        let text = input.to_vec();
+        let (send, writer) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(stdin.write_all(&text).map(|()| Vec::new()));
+        });
+        let stdout = child.stdout.take().expect("piped");
+        let stderr = child.stderr.take().expect("piped");
+        let reader = read_to_end_async(stdout);
+        let errors = read_to_end_async(stderr);
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if self.deadline.is_some_and(|d| Instant::now() >= d) {
+                self.terminate(&mut child);
+                child.wait()?;
+                return Err(AotError::Deadline);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let (Some(stdout), Some(stderr), Some(written)) = (
+            self.collect(&reader, &mut child),
+            self.collect(&errors, &mut child),
+            self.collect(&writer, &mut child),
+        ) else {
+            return Err(AotError::Deadline);
+        };
+        let (stdout, stderr) = (stdout?, stderr?);
+        if !status.success() {
             return Err(AotError::Tool {
-                tool: tool.display().to_string(),
-                stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                tool: command.get_program().to_string_lossy().into_owned(),
+                stderr: String::from_utf8_lossy(&stderr).trim().to_string(),
             });
         }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        written?;
+        Ok(stdout)
+    }
+
+    /// Kill the tool: its whole process group when it has one of its own, else the
+    /// direct child, whose descendants the driver's supervisor tears down.
+    fn terminate(&self, child: &mut std::process::Child) {
+        #[cfg(unix)]
+        if self.isolate_tools {
+            // SAFETY: the child leads its own new process group. Terminating the group
+            // also stops clang's linker and closes inherited output pipes.
+            unsafe {
+                libc::kill(-(child.id() as i32), libc::SIGKILL);
+            }
+        }
+        let _ = child.kill();
+    }
+
+    /// One reader's bytes, waiting no longer than the deadline. `None` once the deadline
+    /// passes, after killing the tool; a reader still blocked then is left to finish when
+    /// its pipe closes.
+    fn collect(
+        &self,
+        output: &mpsc::Receiver<std::io::Result<Vec<u8>>>,
+        child: &mut std::process::Child,
+    ) -> Option<std::io::Result<Vec<u8>>> {
+        let received = match self.deadline {
+            None => output
+                .recv()
+                .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+            Some(d) => output.recv_timeout(d.saturating_duration_since(Instant::now())),
+        };
+        match received {
+            Ok(bytes) => Some(bytes),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Some(Err(std::io::Error::other("tool pipe thread panicked")))
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.terminate(child);
+                None
+            }
+        }
+    }
+
+    fn pipe(&self, tool: &Path, args: &[&str], input: &str) -> Result<String, AotError> {
+        let bytes = self.execute(Command::new(tool).args(args), input.as_bytes())?;
+        String::from_utf8(bytes).map_err(|e| AotError::Invalid(e.to_string()))
     }
 
     /// The module in the `llvm` dialect, as `mlir-opt` prints it. This also is the check
     /// that the emitted text is MLIR the real tools accept.
     pub fn llvm_dialect(&self, module: &Module) -> Result<String, AotError> {
         verify(module).map_err(|e| AotError::Invalid(e.to_string()))?;
-        Self::pipe(&self.mlir_opt, LOWERING_PASSES, &module.print())
+        self.pipe(&self.mlir_opt, LOWERING_PASSES, &module.print())
     }
 
     /// The module as LLVM IR.
     pub fn llvm_ir(&self, module: &Module) -> Result<String, AotError> {
         let lowered = self.llvm_dialect(module)?;
-        Self::pipe(&self.mlir_translate, &["--mlir-to-llvmir"], &lowered)
+        self.pipe(&self.mlir_translate, &["--mlir-to-llvmir"], &lowered)
+    }
+
+    /// Run a bounded, typed sequence before the required LLVM lowering pipeline.
+    pub fn llvm_ir_with_passes(
+        &self,
+        module: &Module,
+        passes: &[OptimizationPass],
+    ) -> Result<String, AotError> {
+        if passes.is_empty() {
+            return self.llvm_ir(module);
+        }
+        if passes.len() > 16 {
+            return Err(AotError::Invalid(
+                "at most 16 optimization passes are allowed".into(),
+            ));
+        }
+        verify(module).map_err(|e| AotError::Invalid(e.to_string()))?;
+        let names = passes
+            .iter()
+            .map(|pass| pass.name())
+            .collect::<Vec<_>>()
+            .join(",");
+        let pipeline = format!("--pass-pipeline=builtin.module(func.func({names}))");
+        let optimized = self.pipe(&self.mlir_opt, &[&pipeline], &module.print())?;
+        let lowered = self.pipe(&self.mlir_opt, LOWERING_PASSES, &optimized)?;
+        self.pipe(&self.mlir_translate, &["--mlir-to-llvmir"], &lowered)
     }
 
     fn clang(&self, module: &Module, out: &Path, mode: &[&str]) -> Result<(), AotError> {
@@ -176,7 +339,7 @@ impl Toolchain {
             .ok_or_else(|| std::io::Error::other("the output path is not UTF-8"))?;
         args.push(out);
         args.extend_from_slice(mode);
-        Self::pipe(&self.clang, &args, &ir).map(|_| ())
+        self.pipe(&self.clang, &args, &ir).map(|_| ())
     }
 
     /// Compile the module to a relocatable object file.
@@ -276,6 +439,38 @@ mod tests {
             })
             .collect();
         format!("{{{}}}", items.join(", "))
+    }
+
+    /// A tool whose grandchild keeps the output pipes open must not outlast the deadline,
+    /// whether or not the tool runs in a process group of its own.
+    #[cfg(unix)]
+    #[test]
+    fn a_grandchild_holding_the_pipes_does_not_outlast_the_deadline() {
+        for isolate_tools in [false, true] {
+            let mut tools = Toolchain::in_directory(Path::new("/nonexistent"));
+            tools.isolate_tools = isolate_tools;
+            tools.deadline = Some(Instant::now() + Duration::from_millis(300));
+            let started = Instant::now();
+            let mut command = Command::new("sh");
+            command.args(["-c", "sleep 5 & sleep 5"]);
+            let result = tools.execute(&mut command, b"");
+            assert!(matches!(result, Err(AotError::Deadline)), "{result:?}");
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "isolate_tools = {isolate_tools}: {:?}",
+                started.elapsed()
+            );
+        }
+        // The direct child exits at once, but its grandchild holds stdout open.
+        let mut tools = Toolchain::in_directory(Path::new("/nonexistent"));
+        tools.isolate_tools = false;
+        tools.deadline = Some(Instant::now() + Duration::from_millis(300));
+        let started = Instant::now();
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 5 &"]);
+        let result = tools.execute(&mut command, b"");
+        assert!(matches!(result, Err(AotError::Deadline)), "{result:?}");
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 
     #[test]

@@ -16,13 +16,18 @@ eigen = ["dep:cxx", "dep:cxx-build"]
 # libclang and liblapack (`WEYL_LAPACK_LIB_DIR`: extra link directories, `:`-separated).
 lapack = ["dep:bindgen"]
 # The `weyl` Python module (PyO3). Needs the Python development files.
-python = ["dep:pyo3"]
+python = ["dep:pyo3", "native"]
+native = ["dep:libloading"]
 
 [dependencies]
+serde.workspace = true
+libloading = { version = "0.8.9", optional = true }
 serde_json.workspace = true
 thiserror.workspace = true
 weyl-num = { path = "../weyl-num" }
+weyl-neural-rt = { path = "../weyl-neural-rt" }
 weyl-tir = { path = "../weyl-tir" }
+weyl-types = { path = "../weyl-types" }
 cxx = { version = "1.0", optional = true }
 pyo3 = { version = "0.30", optional = true }
 
@@ -32,4 +37,3 @@ bindgen = { version = "0.73", optional = true }
 
 [dev-dependencies]
 weyl-canonical = { path = "../weyl-canonical" }
-weyl-types = { path = "../weyl-types" }

@@ -61,6 +61,7 @@ fn intra_layer_allowed(from: &str, to: &str) -> bool {
             | ("weyl-jit-clif", "weyl-tir")
             | ("weyl-mlir", "weyl-tir")
             | ("weyl-ffi", "weyl-tir")
+            | ("weyl-ffi", "weyl-neural-rt")
             | ("weyl-lean", "weyl-mcp")
             | ("weylc", "weyl-mcp")
             | ("weylc", "weyl-lean")

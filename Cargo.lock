@@ -1840,10 +1840,13 @@ dependencies = [
  "bindgen",
  "cxx",
  "cxx-build",
+ "libloading",
  "pyo3",
+ "serde",
  "serde_json",
  "thiserror 2.0.21",
  "weyl-canonical",
+ "weyl-neural-rt",
  "weyl-num",
  "weyl-tir",
  "weyl-types",
@@ -1913,6 +1916,10 @@ dependencies = [
 name = "weyl-mlir"
 version = "0.1.0"
 dependencies = [
+ "libc",
+ "schemars",
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "weyl-canonical",
  "weyl-num",
@@ -1924,6 +1931,7 @@ dependencies = [
 name = "weyl-neural-rt"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -2049,6 +2057,7 @@ dependencies = [
  "clap",
  "criterion",
  "insta",
+ "libc",
  "num-bigint",
  "schemars",
  "serde",
@@ -2057,11 +2066,13 @@ dependencies = [
  "weyl-canonical",
  "weyl-cas",
  "weyl-egraph",
+ "weyl-ffi",
  "weyl-hir",
  "weyl-jit-clif",
  "weyl-lean",
  "weyl-mcp",
  "weyl-mlir",
+ "weyl-neural-rt",
  "weyl-num",
  "weyl-oracle",
  "weyl-rep",

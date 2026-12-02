@@ -28,6 +28,116 @@ fn session() -> McpSession {
     McpSession::new("toric_boundary.weyl", TORIC, SessionBudget::default()).unwrap()
 }
 
+#[test]
+fn neural_session_keeps_policy_fixed_and_replays_evaluator_provenance() {
+    let mut runtime: Value =
+        serde_json::from_str(include_str!("../../../examples/neural_runtime.json")).unwrap();
+    runtime["fallback"]["args"] = json!([std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/neural_morse.py")
+        .to_string_lossy()]);
+    let configurations: Value =
+        serde_json::from_str(include_str!("../../../examples/neural_configurations.json")).unwrap();
+    let source =
+        json!({ "neural": { "runtime": runtime, "configurations": configurations } }).to_string();
+    let mut session = McpSession::new("neural.json", &source, SessionBudget::default()).unwrap();
+    let log = Shared::default();
+    session.log_to(Box::new(log.clone())).unwrap();
+    let graph = session.call_tool("weyl.graph.inspect", &json!({})).unwrap();
+    assert_eq!(graph["neural"]["model"], "radial-demo");
+    let passes = session.call_tool("weyl.passes.list", &json!({})).unwrap();
+    assert_eq!(passes.as_array().unwrap().len(), 1);
+    assert_eq!(passes[0]["name"], "neural.evaluate");
+    let mut action = json!({ "schema": "weyl.action", "kind": "schedule.submit", "graph": session.graph_id(),
+        "budget": { "wall_minutes": 1 }, "plan": [{ "node": "neural.evaluate", "params": { "indices": [1,0], "gate": {} } }] });
+    assert!(
+        session
+            .call_tool("weyl.schedule.submit", &action)
+            .unwrap_err()
+            .contains("gate")
+    );
+    action["plan"][0]["params"]
+        .as_object_mut()
+        .unwrap()
+        .remove("gate");
+    let response = session.call_tool("weyl.schedule.submit", &action).unwrap();
+    assert_eq!(response["result"]["status"], "ok");
+    assert_eq!(response["result"]["indices"], json!([1, 0]));
+    assert_eq!(
+        response["result"]["neural"]["tally"],
+        json!({ "neural": 1, "fallback": 1, "rejected": 0 })
+    );
+    for sample in response["result"]["neural"]["results"].as_array().unwrap() {
+        let grade: weyl_types::Err =
+            serde_json::from_value(sample["evaluation"]["err"].clone()).unwrap();
+        assert!(!grade.is_exact());
+    }
+    let telemetry = session
+        .call_tool(
+            "weyl.run.telemetry",
+            &json!({ "run_id": response["run_id"] }),
+        )
+        .unwrap();
+    assert_eq!(
+        telemetry["neural"]["results"][0]["evaluation"]["provenance"]["Fallback"]["name"],
+        "morse-reference"
+    );
+    let replayed = replay(log.0.lock().unwrap().as_slice()).unwrap();
+    assert_eq!(replayed[0].result, response["result"]);
+}
+
+#[test]
+fn ibp_session_selects_a_pivot_plan_and_replays_the_fixed_input() {
+    let source = include_str!("../../../examples/tadpole_ibp.json");
+    let search: Value =
+        serde_json::from_str(include_str!("../../../examples/tadpole_ibp_search.json")).unwrap();
+    let mut session =
+        McpSession::new("tadpole_ibp.json", source, SessionBudget::default()).unwrap();
+    let log = Shared::default();
+    session.log_to(Box::new(log.clone())).unwrap();
+    let graph = session.call_tool("weyl.graph.inspect", &json!({})).unwrap();
+    assert_eq!(graph["ibp"]["integrals"], json!(["I1", "I2", "I3", "I4"]));
+    let passes = session.call_tool("weyl.passes.list", &json!({})).unwrap();
+    assert!(
+        passes
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["name"] == "ibp.optimize")
+    );
+    let mut action = json!({
+        "schema": "weyl.action", "kind": "schedule.submit", "graph": session.graph_id(), "budget": {},
+        "plan": [{"node": "ibp.optimize", "params": search}],
+    });
+    action["plan"][0]["params"]["relations"] = json!([]);
+    assert!(
+        session
+            .call_tool("weyl.schedule.submit", &action)
+            .unwrap_err()
+            .contains("relations")
+    );
+    action["plan"][0]["params"]
+        .as_object_mut()
+        .unwrap()
+        .remove("relations");
+    let response = session.call_tool("weyl.schedule.submit", &action).unwrap();
+    assert_eq!(response["result"]["status"], "ok");
+    assert_eq!(response["result"]["ibp"]["masters"], json!(["I1"]));
+    let telemetry = session
+        .call_tool("weyl.run.telemetry", &json!({"run_id": response["run_id"]}))
+        .unwrap();
+    assert_eq!(
+        telemetry["ibp"]["measurements"].as_array().unwrap().len(),
+        2
+    );
+    let bytes = log.0.lock().unwrap().clone();
+    let header: Value =
+        serde_json::from_slice(bytes.split(|b| *b == b'\n').next().unwrap()).unwrap();
+    assert_eq!(header["source"], source);
+    let replayed = replay(bytes.as_slice()).unwrap();
+    assert_eq!(replayed.len(), 1);
+    assert_eq!(replayed[0].result, response["result"]);
+}
+
 /// A quick schedule: Stage A to order 4, Stage B to total order 2, ED on a ring of 4.
 fn quick_plan(graph: &str) -> Value {
     json!({

@@ -167,9 +167,10 @@ fn cxx_exceptions_arrive_as_errors() {
     );
 }
 
-/// The newest `cdylib` cargo built for this package that exports `symbol`. Cargo keeps
-/// one per feature set, in directories next to this test's own.
-fn shared_library(symbol: &str) -> PathBuf {
+/// The newest `cdylib` cargo built for this package that exports `symbol` and does not
+/// contain `without`. Cargo keeps one per feature set, in directories next to this
+/// test's own, and the uplifted `target/debug` copy may come from any of them.
+fn shared_library(symbol: &str, without: Option<&str>) -> PathBuf {
     let exe = std::env::current_exe().unwrap();
     let mut candidates: Vec<PathBuf> = exe
         .ancestors()
@@ -188,8 +189,10 @@ fn shared_library(symbol: &str) -> PathBuf {
     candidates
         .into_iter()
         .filter(|path| {
-            std::fs::read(path)
-                .is_ok_and(|bytes| bytes.windows(symbol.len()).any(|w| w == symbol.as_bytes()))
+            std::fs::read(path).is_ok_and(|bytes| {
+                let has = |s: &str| bytes.windows(s.len()).any(|w| w == s.as_bytes());
+                has(symbol) && !without.is_some_and(has)
+            })
         })
         .max_by_key(|path| std::fs::metadata(path).and_then(|m| m.modified()).ok())
         .unwrap_or_else(|| {
@@ -210,8 +213,22 @@ fn compiler() -> Option<&'static str> {
 }
 
 #[test]
+fn header_and_library_agree_on_the_abi_version() {
+    let header = include_str!("../include/weyl.h");
+    let declared = header
+        .lines()
+        .find_map(|l| l.strip_prefix("#define WEYL_ABI_VERSION "))
+        .and_then(|v| v.trim().trim_end_matches('u').parse::<u32>().ok())
+        .expect("weyl.h defines WEYL_ABI_VERSION");
+    assert_eq!(declared, weyl_ffi::capi::WEYL_ABI_VERSION);
+    assert_eq!(weyl_ffi::capi::weyl_abi_version(), declared);
+}
+
+#[test]
 fn a_c_program_uses_the_library() {
-    let library = shared_library("weyl_kernel_eval_at");
+    // A library built with the `python` feature needs libpython, which a plain C
+    // program does not link.
+    let library = shared_library("weyl_kernel_eval_at", Some("PyInit_weyl"));
     let Some(cc) = compiler() else {
         eprintln!("skipped: no C compiler");
         return;
@@ -219,6 +236,21 @@ fn a_c_program_uses_the_library() {
     let dir = std::env::temp_dir().join(format!("weyl-ffi-c-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let json = fixture().to_json();
+    let neural_json = include_str!("../../../examples/neural_runtime.json");
+    let affine_json = Kernels::new(vec![TirKernel::AffineMap(weyl_tir::AffineMap {
+        sdp: None,
+        name: "rectangular".into(),
+        parameters: Default::default(),
+        inputs: vec!["x".into()],
+        outputs: vec!["a".into(), "b".into()],
+        rows: vec![
+            [(0, Rational::from_i64(2))].into_iter().collect(),
+            Default::default(),
+        ],
+        offset: vec![Rational::one(), Rational::from_i64(-3)],
+        err: Default::default(),
+    })])
+    .to_json();
     let source = format!(
         r#"#include "weyl.h"
 #include <math.h>
@@ -226,6 +258,8 @@ fn a_c_program_uses_the_library() {
 #include <string.h>
 
 static const char *JSON = {json:?};
+static const char *NEURAL = {neural_json:?};
+static const char *AFFINE = {affine_json:?};
 
 int main(void) {{
   if (weyl_abi_version() != WEYL_ABI_VERSION) return 1;
@@ -249,15 +283,28 @@ int main(void) {{
   if (n != 16) return 12;
   double in[16] = {{0}}, out[16];
   in[0] = 1.0;
-  if (weyl_kernel_apply(ks, 1, in, out, n) != 0) return 13;
+  if (weyl_kernel_apply(ks, 1, in, n, out, n) != 0) return 13;
   if (fabs(out[0] + 3.0) > 1e-15 || fabs(out[1] + 0.5) > 1e-15 || fabs(out[8] + 0.5) > 1e-15 || fabs(out[3]) > 1e-15) return 14;
-  if (weyl_kernel_apply(ks, 1, in, out, 15) != WEYL_E_LENGTH) return 15;
+  if (weyl_kernel_apply(ks, 1, in, 15, out, n) != WEYL_E_LENGTH) return 15;
   char *text = weyl_kernel_describe(ks, 1);
   if (text == NULL || strstr(text, "16 states") == NULL) return 16;
   weyl_string_free(text);
   if (weyl_kernel_describe(ks, 9) != NULL) return 17;
   weyl_kernels_free(ks);
+  ks = weyl_kernels_from_json(AFFINE, &error);
+  if (ks == NULL) return 18;
+  double scalar = 4.0, pair[2];
+  if (weyl_kernel_apply(ks, 0, &scalar, 1, pair, 2) != 0 || pair[0] != 9.0 || pair[1] != -3.0) return 19;
+  if (weyl_kernel_apply(ks, 0, &scalar, 1, pair, 1) != WEYL_E_LENGTH) return 20;
+  weyl_kernels_free(ks);
   weyl_kernels_free(NULL);
+  weyl_neural_runtime *runtime = weyl_neural_from_json(NEURAL, &error);
+  if (runtime == NULL) return 21;
+  char *evaluation = weyl_neural_evaluate_json(runtime, "{{\"species\":[0,0],\"positions\":[[0,0,0],[1,0,0]]}}", &error);
+  if (evaluation == NULL || strstr(evaluation, "\"provenance\":\"Neural\"") == NULL || strstr(evaluation, "radial-demo") == NULL) return 22;
+  weyl_string_free(evaluation);
+  weyl_neural_free(runtime);
+  weyl_neural_free(NULL);
   weyl_string_free(NULL);
   puts("ok");
   return 0;
@@ -285,7 +332,12 @@ int main(void) {{
         "{}",
         String::from_utf8_lossy(&built.stderr)
     );
-    let ran = Command::new(&exe).output().unwrap();
+    // Cargo's LD_LIBRARY_PATH would take precedence over the RUNPATH and could load
+    // another feature set's library from the target directory.
+    let ran = Command::new(&exe)
+        .env_remove("LD_LIBRARY_PATH")
+        .output()
+        .unwrap();
     assert!(
         ran.status.success(),
         "exit {:?}: {}",
@@ -299,7 +351,7 @@ int main(void) {{
 #[cfg(feature = "python")]
 #[test]
 fn python_imports_the_module() {
-    let library = shared_library("PyInit_weyl");
+    let library = shared_library("PyInit_weyl", None);
     let dir = std::env::temp_dir().join(format!("weyl-ffi-py-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::copy(&library, dir.join("weyl.so")).unwrap();
@@ -309,7 +361,7 @@ import sys, math
 sys.path.insert(0, sys.argv[1])
 import weyl
 ks = weyl.Kernels.from_json(open(sys.argv[1] + "/kernels.json").read())
-assert len(ks) == 3 and ks.size(1) == 16 and weyl.ABI_VERSION == 1
+assert len(ks) == 3 and ks.size(1) == 16 and weyl.ABI_VERSION == 2
 assert ks.eval(0, 2.0) == 1.5
 assert abs(ks.eval_at(2, [3.0, 2.0]) - 2.0) < 1e-12
 out = ks.apply(1, [1.0] + [0.0] * 15)
@@ -319,6 +371,7 @@ assert len(m) == 16 and all(m[i][j] == m[j][i] for i in range(16) for j in range
 names = weyl.backends()
 assert names[0].startswith("jacobi")
 spectra = [ks.spectrum(1, n.split(" ")[0]) for n in names]
+assert all(ks.spectrum(1, n) == s for n, s in zip(names, spectra)) and ks.spectrum(1) == spectra[0]
 assert all(abs(a - b) < 1e-10 for s in spectra for a, b in zip(s, spectra[0]))
 assert abs(sum(x * x for x in spectra[0]) - 64.0) < 1e-9
 assert ks.cross_check(1) < 1e-10
