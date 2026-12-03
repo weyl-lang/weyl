@@ -1194,6 +1194,8 @@ pub enum FunctionalTy {
 /// A theory, as the codomain of a theory morphism.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TheoryTy {
+    /// An abstract lattice model, including the image of a gauge or duality map.
+    Lattice,
     /// The continuum conformal field theory a lattice model flows to, as correlation data.
     Conformal,
 }
@@ -1352,6 +1354,7 @@ impl Typed {
             Ty::Functional(FunctionalTy::Response { state, .. }) => {
                 format!("linear-response coefficient in {state}, {}", self.err)
             }
+            Ty::Theory(TheoryTy::Lattice) => format!("lattice model, {}", self.err),
             Ty::Theory(TheoryTy::Conformal) => format!("continuum CFT data, {}", self.err),
             Ty::Zero => "Zero (symmetry-forbidden), exact".to_string(),
             Ty::Ham(HamTy::Model(m)) => {

@@ -1,5 +1,7 @@
 //! Two-pass type-guided `CST → HIR` elaborator and physical type checker.
 
+use std::collections::BTreeMap;
+
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use smol_str::SmolStr;
@@ -20,13 +22,13 @@ use crate::hir::{
     BoundaryTermination, CheckDecl, ClaimDecl, ClaimKind, CompIdx, CompareDecl, DefineDecl,
     DomainExpr, EstimateDecl, ExpandDecl, Expr, ExprId, GivenDecl, GivenIdentity, HirModule, Item,
     ItemId, RequireDecl, RequireKind, ScalarExpr, SiteExpr, SolveDecl, SymbolInfo, TheoremDecl,
-    UnitsDecl,
+    TheoryMorphism, UnitsDecl,
 };
 
 mod action;
 mod fermi;
 mod global;
-mod morphism;
+pub(crate) mod morphism;
 mod pauli;
 mod states;
 mod strict;
@@ -55,13 +57,19 @@ pub fn elaborate_with_scaling_proofs(
     verify: fn(&str, &str) -> bool,
 ) -> ElaborateResult {
     if !crate::expand_model::has_combinators(root) {
-        return elaborate_core(root, file, verify, Vec::new());
+        return elaborate_core(root, file, verify, Vec::new(), BTreeMap::new());
     }
     // High-level constructions are derived forms: expand them to core terms,
     // type-check the expansion with the ordinary rules, and compare with the rules' types.
-    let expansion = crate::expand_model::expand(root, file);
+    let mut expansion = crate::expand_model::expand(root, file);
     let parsed = weyl_syntax::parse(&expansion.source, file);
-    let mut result = elaborate_core(&parsed.syntax(), file, verify, expansion.model_names());
+    let mut result = elaborate_core(
+        &parsed.syntax(),
+        file,
+        verify,
+        expansion.model_names(),
+        std::mem::take(&mut expansion.morphisms),
+    );
     let mut diagnostics = expansion.diagnostics.clone();
     diagnostics.extend(
         parsed
@@ -81,11 +89,13 @@ fn elaborate_core(
     file: FileId,
     verify: fn(&str, &str) -> bool,
     expanded_models: Vec<SmolStr>,
+    expanded_morphisms: BTreeMap<u32, TheoryMorphism>,
 ) -> ElaborateResult {
     let mut elab = Elaborator {
         verify_scaling: verify,
         expanded_models,
         file,
+        expanded_morphisms,
         module: HirModule::default(),
         diagnostics: Vec::new(),
         stmt_item_ids: Vec::new(),
@@ -342,6 +352,7 @@ impl IndexedFermion {
 
 struct Elaborator {
     verify_scaling: fn(&str, &str) -> bool,
+    expanded_morphisms: BTreeMap<u32, TheoryMorphism>,
     expanded_models: Vec<SmolStr>,
     file: FileId,
     module: HirModule,
@@ -1149,6 +1160,13 @@ impl Elaborator {
 
             // Record initial scalar/parameter types in TypeTable for `weylc explain`
             match &decl.identity {
+                GivenIdentity::LatticeModel { .. } => {
+                    self.module.types.set_item(
+                        id,
+                        name.clone(),
+                        Typed::exact(Ty::Theory(weyl_types::TheoryTy::Lattice)),
+                    );
+                }
                 GivenIdentity::Carrier(ty) => {
                     self.module
                         .types
@@ -1412,7 +1430,14 @@ impl Elaborator {
         }
         self.define_exprs.insert(decl_clone.name.clone(), body_id);
 
+        self.module.morphisms.remove(&decl_clone.name);
         if let Some(mut typed) = self.module.types.get_expr(body_id).cloned() {
+            self.record_definition_morphism(
+                &decl_clone.name,
+                body_id,
+                stmt.text_range().0,
+                &mut typed,
+            );
             // Fermion expressions: Hermiticity and parity come from the normal form
             // (overlapping-support clause of T-Mul), not from the bicharacter.
             if typed.ty.is_op()
@@ -1487,6 +1512,7 @@ impl Elaborator {
     fn elaborate_expr(&mut self, node: &SyntaxNode) -> ExprId {
         let span = node.span(self.file);
         match node.kind() {
+            SyntaxKind::CombinatorExpr => self.elaborate_model_morphism(node),
             SyntaxKind::NumberLit => {
                 let n = node.trimmed_text().parse::<i64>().unwrap_or(0);
                 let id = self.alloc_expr(Expr::Number(n), span);
@@ -2863,21 +2889,25 @@ impl Elaborator {
     fn elaborate_expand(&mut self, stmt: &SyntaxNode, item_id: ItemId) {
         let span = stmt.span(self.file);
         let name = extract_expand_lhs(stmt);
-        let mut method = SmolStr::new("pCUT");
         let mut target_id = self.alloc_expr(Expr::Number(0), span);
         let mut around_id = self.alloc_expr(Expr::Number(0), span);
         let mut truncs: Vec<Trunc> = Vec::new();
         let mut sector = None;
 
-        // Extract method token (between `≔` and `of`)
+        // In prefix form the first operand is the method. In suffix form it is the target.
         let sig = stmt.significant_children();
-        if let Some(eq_idx) = sig
-            .iter()
-            .position(|e| matches!(e, SyntaxElement::Token(t) if t.kind() == TokenKind::ColonEq))
-            && let Some(m_elem) = sig.get(eq_idx + 1)
-        {
-            method = SmolStr::new(elem_text(m_elem).trim());
-        }
+        let first_operand = sig.windows(2).find_map(|pair| match pair {
+            [SyntaxElement::Token(assign), SyntaxElement::Node(rhs)]
+                if assign.kind() == TokenKind::ColonEq =>
+            {
+                Some(rhs)
+            }
+            _ => None,
+        });
+        let mut method =
+            first_operand.map_or_else(|| SmolStr::new("pCUT"), |n| n.trimmed_text().into());
+        let mut has_of = false;
+        let mut has_by = false;
 
         for child in stmt.children() {
             match child.kind() {
@@ -2887,7 +2917,17 @@ impl Elaborator {
                         (c_sig.first(), c_sig.get(1))
                     {
                         match kw.kind() {
-                            TokenKind::KwOf => target_id = self.elaborate_expr(expr_n),
+                            TokenKind::KwOf => {
+                                has_of = true;
+                                target_id = self.elaborate_expr(expr_n);
+                            }
+                            TokenKind::KwBy => {
+                                has_by = true;
+                                method = SmolStr::new(expr_n.trimmed_text());
+                                if let Some(target) = first_operand {
+                                    target_id = self.elaborate_expr(target);
+                                }
+                            }
                             TokenKind::KwAround => around_id = self.elaborate_expr(expr_n),
                             _ => {}
                         }
@@ -2901,6 +2941,17 @@ impl Elaborator {
                 }
                 _ => {}
             }
+        }
+
+        if !has_of && !has_by {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    DiagCode::E0101,
+                    format!("missing `of <target>` or `by <method>` in `expand` (got `{method}`)"),
+                )
+                .with_primary_label(span, "missing `of` or `by` clause"),
+            );
+            return;
         }
 
         if [target_id, around_id]
@@ -2923,11 +2974,6 @@ impl Elaborator {
             .unwrap_or_else(|| Trunc::box_trunc(&[("x", 15)]));
         let alt_trunc = truncs.get(1).cloned();
 
-        // T-SW: a Schrieffer–Wolff expansion of a fermion model on a finite cluster.
-        if is_sw_method(&method) {
-            self.build_sw_model(&name, target_id, around_id, &primary_trunc, span);
-        }
-
         // Run T-Pcut check when method is pCUT
         if method.eq_ignore_ascii_case("pCUT") {
             let mut h0_terms = Vec::new();
@@ -2937,18 +2983,7 @@ impl Elaborator {
             }
         }
 
-        // Synthesize H_eff type: inherits operator type from target H, graded with primary_trunc
-        let out_err = Err::perturbative(primary_trunc.clone());
-        let target_ty = self
-            .module
-            .types
-            .get_expr(target_id)
-            .map(|t| t.ty.clone())
-            .unwrap_or(Ty::Scalar(ScalarTy::Real));
-        let eff_typed = Typed::new(target_ty, out_err);
-        self.module.types.set_item(item_id, name.clone(), eff_typed);
-
-        self.module.items[item_id] = Item::Expand(ExpandDecl {
+        let decl = ExpandDecl {
             name,
             method,
             target: target_id,
@@ -2956,7 +2991,25 @@ impl Elaborator {
             primary_trunc,
             alt_trunc,
             sector,
-        });
+        };
+        let target = self
+            .module
+            .types
+            .get_expr(target_id)
+            .cloned()
+            .unwrap_or_else(|| Typed::exact(Ty::Scalar(ScalarTy::Real)));
+        self.module.morphisms.remove(&decl.name);
+        let err = if is_sw_method(&decl.method) {
+            self.elaborate_sw_morphism(&decl, &target.err, span)
+        } else {
+            let mut err = target.err.clone();
+            err.trunc = err.trunc.join(&decl.primary_trunc);
+            err
+        };
+        self.module
+            .types
+            .set_item(item_id, decl.name.clone(), Typed::new(target.ty, err));
+        self.module.items[item_id] = Item::Expand(decl);
     }
 
     /// Recursively collect additive terms of `around` expression (expanding top-level `Ref`

@@ -21,9 +21,21 @@ use weyl_types::{
 };
 
 use crate::elaborate::get_op_ty;
-use crate::hir::{DomainExpr, Expr, ExprId, FamilyTemplates, HirModule, Item, ItemId, ScalarExpr};
+use crate::hir::{
+    DomainExpr, Expr, ExprId, FamilyTemplates, HirModule, Item, ItemId, ScalarExpr, TheoryMorphism,
+};
 use crate::lattice::{BULK, IndexError};
 use crate::sir::ParamPoly;
+
+/// Named theory map in the source program, including expanded definitions.
+pub fn theory_morphism<'a>(hir: &'a HirModule, name: &str) -> Option<&'a TheoryMorphism> {
+    hir.morphisms.get(name)
+}
+
+/// All named theory maps in name order.
+pub fn theory_morphisms(hir: &HirModule) -> impl Iterator<Item = (&SmolStr, &TheoryMorphism)> {
+    hir.morphisms.iter()
+}
 
 /// One additive term `coeffs · Σ_domain body` of a Hamiltonian.
 #[derive(Debug, Clone)]
@@ -99,7 +111,10 @@ pub fn model_hamiltonian(hir: &HirModule) -> Option<SmolStr> {
         })
         .collect();
     let mut referenced = std::collections::BTreeSet::new();
-    for (_, body) in &operators {
+    for (name, body) in &operators {
+        if let Some(src) = theory_morphism(hir, name).and_then(TheoryMorphism::source_name) {
+            referenced.insert(src.into());
+        }
         collect_refs(hir, *body, &mut referenced, 0);
     }
     let mut roots = operators
@@ -144,8 +159,10 @@ fn collect_refs(
             }
         }
         Expr::Braket { op: Some(op), .. } => visit(*op),
-        Expr::Morphism(crate::hir::TheoryMorphism::Fourier { source, .. }) => {
-            out.insert(source.clone());
+        Expr::Morphism(morphism) => {
+            if let Some(src) = morphism.source_name() {
+                out.insert(src.into());
+            }
         }
         Expr::Ref { name, .. } | Expr::ScalarRef(name) => {
             out.insert(name.clone());

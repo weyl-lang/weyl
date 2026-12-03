@@ -11,7 +11,9 @@ use smol_str::SmolStr;
 use weyl_canonical::{CRational, PauliAxis};
 use weyl_num::Rational;
 use weyl_syntax::Span;
-use weyl_types::{Kind, LatticeHarmonic, Trunc, TypeInterner, Typed};
+use weyl_types::{
+    EpiKind, EpiMethod, EpiSource, Err, Kind, LatticeHarmonic, Trunc, TypeInterner, Typed,
+};
 
 use crate::arena::{Arena, Idx};
 
@@ -302,11 +304,23 @@ fn accumulate<K: Ord, V>(
 }
 
 pub(crate) fn add_harmonic(out: &mut KFunction, key: String, term: LatticeHarmonic) {
-    accumulate(out, key, term, LatticeHarmonic::add, LatticeHarmonic::is_zero);
+    accumulate(
+        out,
+        key,
+        term,
+        LatticeHarmonic::add,
+        LatticeHarmonic::is_zero,
+    );
 }
 
 pub(crate) fn add_hopping(entry: &mut HoppingEntry, delta: [i32; 3], key: &str, term: CRational) {
-    accumulate(entry, (delta, key.to_owned()), term, |a, b| a + b, CRational::is_zero);
+    accumulate(
+        entry,
+        (delta, key.to_owned()),
+        term,
+        |a, b| a + b,
+        CRational::is_zero,
+    );
 }
 
 /// A real coefficient placed in the real or the imaginary part.
@@ -324,6 +338,8 @@ pub struct HirModule {
     pub model_title: Option<String>,
     /// The Hamiltonian a `claim … : Hermitian` declared, if any.
     pub hamiltonian: Option<SmolStr>,
+    /// Named theory maps, including those lowered to core operators or expansion items.
+    pub morphisms: std::collections::BTreeMap<SmolStr, TheoryMorphism>,
     /// Quadratic momentum-space operators, keyed by the defined name.
     pub band_structures: std::collections::BTreeMap<SmolStr, BandStructure>,
     pub real_space_hoppings: std::collections::BTreeMap<SmolStr, RealSpaceHamiltonian>,
@@ -460,6 +476,52 @@ pub enum TheoryMorphism {
         model: SmolStr,
         theorem: Option<SmolStr>,
     },
+    Gauge {
+        group: SmolStr,
+        model: SmolStr,
+    },
+    Dual {
+        model: SmolStr,
+        duality: SmolStr,
+    },
+    SchriefferWolff {
+        target: ExprId,
+        around: ExprId,
+        trunc: Trunc,
+        alt_trunc: Option<Trunc>,
+        sector: Option<SmolStr>,
+    },
+}
+
+impl TheoryMorphism {
+    /// The input symbol name when this morphism acts directly on a named source.
+    /// Returns `None` for `SchriefferWolff`, whose `target` is an arbitrary `ExprId`.
+    pub fn source_name(&self) -> Option<&str> {
+        match self {
+            Self::Fourier { source, .. } => Some(source),
+            Self::Gauge { model, .. }
+            | Self::Dual { model, .. }
+            | Self::ScalingLimit { model, .. } => Some(model),
+            Self::SchriefferWolff { .. } => None,
+        }
+    }
+
+    /// Transport the input grade and add the error introduced by this map.
+    /// Verification discharges the cited scaling theorem's contribution only.
+    pub fn error_contract(&self, input_err: &Err, verified: bool) -> Err {
+        let mut err = input_err.clone();
+        match self {
+            Self::ScalingLimit { theorem, .. } if theorem.is_none() || !verified => {
+                err.epi = err.epi.join(&EpiKind::from_source(
+                    EpiSource::ScalingLimit,
+                    EpiMethod::ConservativeBound,
+                ));
+            }
+            Self::SchriefferWolff { trunc, .. } => err.trunc = err.trunc.join(trunc),
+            _ => {}
+        }
+        err
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -912,6 +974,32 @@ pub fn format_expr(id: ExprId, hir: &HirModule) -> String {
             Some(t) => format!("scaling_limit of {model} by theorem {t}"),
             None => format!("scaling_limit of {model}"),
         },
+        Expr::Morphism(TheoryMorphism::Gauge { group, model }) => {
+            format!("gauge {group} in {model}")
+        }
+        Expr::Morphism(TheoryMorphism::Dual { model, duality }) => {
+            format!("dual of {model} under {duality}")
+        }
+        Expr::Morphism(TheoryMorphism::SchriefferWolff {
+            target,
+            around,
+            trunc,
+            alt_trunc,
+            sector,
+        }) => {
+            let mut text = format!(
+                "SW of {} around {} to {trunc}",
+                format_expr(*target, hir),
+                format_expr(*around, hir),
+            );
+            if let Some(alt) = alt_trunc {
+                let _ = write!(text, " to {alt}");
+            }
+            if let Some(s) = sector {
+                let _ = write!(text, " in sector {s}");
+            }
+            text
+        }
         Expr::Phrase(p) => format!("<{p}>"),
     }
 }

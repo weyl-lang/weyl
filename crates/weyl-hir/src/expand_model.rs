@@ -21,7 +21,8 @@ use weyl_types::{
 };
 
 use crate::elaborate::get_op_ty;
-use crate::hir::HirModule;
+use crate::elaborate::morphism::model_morphism;
+use crate::hir::{HirModule, TheoryMorphism};
 use crate::query;
 
 /// One high-level construction of the source and what it expands to.
@@ -138,6 +139,10 @@ pub struct Expansion {
     pub diagnostics: Vec<Diagnostic>,
     chunks: Vec<Chunk>,
     models: Vec<(SmolStr, ModelVal, Span)>,
+    /// Byte offset (`out.len()` at emission time) of the generated core definition → original
+    /// model map. Relies on the invariant that reparsed statement nodes in `source` carry no
+    /// leading trivia, so each statement's start offset matches `out.len()` when emitted.
+    pub(crate) morphisms: BTreeMap<u32, TheoryMorphism>,
 }
 
 struct Expander {
@@ -158,6 +163,7 @@ struct Expander {
     family_defs: BTreeMap<String, String>,
     models: BTreeMap<SmolStr, ModelVal>,
     model_order: Vec<(SmolStr, ModelVal, Span)>,
+    morphisms: BTreeMap<u32, TheoryMorphism>,
     matters: BTreeMap<SmolStr, MatterVal>,
     topos: BTreeMap<SmolStr, AbelianTheory>,
     // Generated text waiting to be placed.
@@ -1381,11 +1387,26 @@ impl Expander {
         self.current_name = name.clone();
         let constructed = has_combinators(stmt);
         let before = self.diagnostics.len();
+        let map = model_morphism(&rhs);
+        // The core elaborator resolves abstract models. Concrete models must still
+        // pass the gauge or bond-algebra rule and produce their microscopic terms.
+        if let Some(parsed) = &map
+            && !parsed.requires_expansion
+            && let Some(src) = parsed.map.source_name()
+            && !self.models.contains_key(src)
+            && !self.matters.contains_key(src)
+        {
+            self.copy_stmt(stmt);
+            return;
+        }
         let val = self.eval(&rhs);
         let pre = std::mem::take(&mut self.pre_lines);
         self.flush_lines(pre, span);
         match val {
             Val::Model(m) => {
+                if let Some(parsed) = map {
+                    self.morphisms.insert(self.out.len() as u32, parsed.map);
+                }
                 if constructed {
                     self.replace_stmt(stmt, &format!("define {lhs} ≔ {}", render_terms(&m.terms)));
                 } else {
@@ -1616,6 +1637,7 @@ impl Expander {
             diagnostics: self.diagnostics,
             chunks: self.chunks,
             models: self.model_order,
+            morphisms: self.morphisms,
         }
     }
 }
@@ -1638,6 +1660,7 @@ pub fn expand(root: &SyntaxNode, file: FileId) -> Expansion {
         family_defs: BTreeMap::new(),
         models: BTreeMap::new(),
         model_order: Vec::new(),
+        morphisms: BTreeMap::new(),
         matters: BTreeMap::new(),
         topos: BTreeMap::new(),
         pre_lines: Vec::new(),
