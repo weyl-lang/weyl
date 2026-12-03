@@ -175,7 +175,8 @@ impl Elaborator {
             // A lattice constant: lengths are measured in units of it.
             // (Declared inside the lattice description, it has no entry of its own.)
             match self.module.types.named_strict.get(name) {
-                Some(strict) => (strict.dim == [0, 1, 0, 0]).then_some(Linear::Int(1)),
+                Some(strict) => (strict.dim == weyl_types::DimVec::from_arr([0, 1, 0, 0]))
+                    .then_some(Linear::Int(1)),
                 None => (!self.define_exprs.contains_key(name)).then_some(Linear::Int(1)),
             }
         };

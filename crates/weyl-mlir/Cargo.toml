@@ -5,15 +5,16 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+num-bigint.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 schemars.workspace = true
 thiserror.workspace = true
 weyl-canonical = { path = "../weyl-canonical" }
+weyl-num = { path = "../weyl-num" }
 weyl-tir = { path = "../weyl-tir" }
 
 [dev-dependencies]
-weyl-num = { path = "../weyl-num" }
 weyl-types = { path = "../weyl-types" }
 
 [target.'cfg(unix)'.dependencies]

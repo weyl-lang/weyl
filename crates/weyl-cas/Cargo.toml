@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+memmap2.workspace = true
 num-bigint.workspace = true
 rustc-hash.workspace = true
 smol_str.workspace = true

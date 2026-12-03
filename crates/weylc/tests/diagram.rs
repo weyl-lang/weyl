@@ -11,6 +11,35 @@ fn options(lean: bool) -> DiagramOptions {
         limits: SearchLimits::default(),
         lean,
         emit: None,
+        egraph: false,
+    }
+}
+
+#[test]
+fn union_find_engine_agrees_and_its_chains_replay() {
+    let bfs = run(EXAMPLE, &options(false)).unwrap();
+    let uf = run(
+        EXAMPLE,
+        &DiagramOptions {
+            egraph: true,
+            ..options(false)
+        },
+    )
+    .unwrap();
+    assert_eq!(bfs.models, uf.models);
+    assert_eq!(bfs.statements.len(), uf.statements.len());
+    for ((name, a, _, _), (_, b, proof, _)) in bfs.statements.iter().zip(&uf.statements) {
+        assert_eq!(
+            std::mem::discriminant(a),
+            std::mem::discriminant(b),
+            "{name}: {a:?} vs {b:?}"
+        );
+        if let Some(proof) = proof {
+            let theorem = uf.theory.theorems.iter().find(|t| &t.name == name).unwrap();
+            proof
+                .proves(&uf.theory.signature, &uf.theory.rules, &theorem.rhs)
+                .unwrap();
+        }
     }
 }
 

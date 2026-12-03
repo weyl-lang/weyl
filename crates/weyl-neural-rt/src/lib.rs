@@ -30,7 +30,10 @@ pub mod train;
 use serde::{Deserialize, Serialize};
 use weyl_types::{EpiKind, EpiMethod, EpiSource, Err, RuntimeUncertainty};
 
-pub use delivery::{BatchEvaluation, RuntimeSpec, SampleResult};
+pub use delivery::{
+    BatchEvaluation, GateQuantity, ModelUnits, RuntimeSpec, SampleResult, SurfaceGatePolicy,
+    parse_threshold, parse_threshold_with_unit,
+};
 pub use model::{Activation, Committee, Descriptor, Network, Prediction};
 
 /// A molecular configuration: one species index and one position per atom.
@@ -86,6 +89,13 @@ pub struct Gate {
     /// How far outside the training range a descriptor component may lie, in units of
     /// the width of that range.
     pub domain_margin: f64,
+    /// An energy-spread violation is a hard error even when a fallback is configured
+    /// (`require uncertainty of E < …` without `otherwise`).
+    #[serde(default)]
+    pub hard_energy: bool,
+    /// A force-spread violation is a hard error even when a fallback is configured.
+    #[serde(default)]
+    pub hard_force: bool,
 }
 
 impl Gate {
@@ -333,7 +343,13 @@ impl Runtime {
                 provenance: Provenance::Neural,
             });
         };
-        let Some(fallback) = &self.fallback else {
+        let hard = match reason {
+            Violation::EnergySpread { .. } => self.gate.hard_energy,
+            Violation::ForceSpread { .. } => self.gate.hard_force,
+            Violation::OutOfDomain { .. } => false,
+        };
+        let fallback = if hard { None } else { self.fallback.as_ref() };
+        let Some(fallback) = fallback else {
             return Err(NeuralError::Rejected {
                 model: self.committee.name.clone(),
                 reason,

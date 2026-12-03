@@ -16,7 +16,7 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use weyl_egraph::diagram::{
-    Origin, Proof, SearchFailure, SearchLimits, Step, Theory, parse_theory, search,
+    Origin, Proof, SearchFailure, SearchLimits, Step, Theory, parse_theory, search, search_egraph,
 };
 use weyl_lean::diagram::{check_proof, export_proof};
 use weyl_lean::lean::LeanProject;
@@ -47,6 +47,9 @@ pub struct DiagramOptions {
     pub lean: bool,
     /// Write the Lean files here.
     pub emit: Option<PathBuf>,
+    /// Use the union-find saturation search ([`search_egraph`]) instead of the
+    /// bidirectional breadth-first one.
+    pub egraph: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -122,7 +125,12 @@ pub fn run(text: &str, options: &DiagramOptions) -> Result<DiagramReport, String
                 })
                 .collect()
         });
-        let found = search(
+        let engine = if options.egraph {
+            search_egraph
+        } else {
+            search
+        };
+        let found = engine(
             signature,
             &theory.rules,
             allowed.as_deref(),
@@ -142,6 +150,9 @@ pub fn run(text: &str, options: &DiagramOptions) -> Result<DiagramReport, String
                     }
                     SearchFailure::Boundary => {
                         "the two sides have different boundaries".to_string()
+                    }
+                    SearchFailure::Unverified { error } => {
+                        format!("a chain was found but did not replay: {error}")
                     }
                 };
                 statements.push((theorem.name.clone(), Verdict::Open { why }, None, agree));

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use weyl_mcp::SessionBudget;
-use weylc::mcp::{McpSession, handle_request, replay, serve, tool_descriptors};
+use weylc::mcp::{McpSession, handle_request, replay, serve_async_rw, tool_descriptors};
 
 const TORIC: &str = include_str!("../../../examples/toric_boundary.weyl");
 
@@ -192,36 +192,63 @@ fn the_tool_surface_is_the_listed_tools_and_none_writes_coefficients() {
     assert!(s.call_tool("weyl.coeff.set", &json!({})).is_err());
 }
 
-#[test]
-fn stdio_transport_speaks_json_rpc() {
-    let mut s = session();
-    let input = [
+#[tokio::test]
+async fn stdio_transport_speaks_json_rpc() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let s = session();
+    let (mut writer, server_read) = tokio::io::duplex(64 * 1024);
+    let (server_write, server_to_client) = tokio::io::duplex(64 * 1024);
+    let mut reader = BufReader::new(server_to_client);
+
+    let server = tokio::spawn(async move { serve_async_rw(s, server_read, server_write).await });
+
+    async fn send(w: &mut tokio::io::DuplexStream, v: Value) {
+        let mut line = serde_json::to_string(&v).unwrap();
+        line.push('\n');
+        w.write_all(line.as_bytes()).await.unwrap();
+        w.flush().await.unwrap();
+    }
+    async fn recv(r: &mut BufReader<tokio::io::DuplexStream>) -> Value {
+        let mut line = String::new();
+        let n = r.read_line(&mut line).await.unwrap();
+        assert!(n > 0, "unexpected EOF");
+        serde_json::from_str::<Value>(&line).unwrap()
+    }
+
+    send(
+        &mut writer,
         json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize",
                 "params": { "protocolVersion": "2025-06-18", "capabilities": {},
                             "clientInfo": { "name": "test", "version": "0" } } }),
+    )
+    .await;
+    let init = recv(&mut reader).await;
+    assert_eq!(init["result"]["serverInfo"]["name"], "weylc");
+    assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+
+    send(
+        &mut writer,
         json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    )
+    .await;
+
+    send(
+        &mut writer,
         json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+    )
+    .await;
+    let listed = recv(&mut reader).await;
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 11);
+
+    send(
+        &mut writer,
         json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call",
                 "params": { "name": "weyl.passes.list", "arguments": {} } }),
-        json!({ "jsonrpc": "2.0", "id": 4, "method": "no/such" }),
-    ]
-    .iter()
-    .map(|v| format!("{v}\n"))
-    .collect::<String>()
-        + "not json\n";
-    let mut out = Vec::new();
-    serve(&mut s, input.as_bytes(), &mut out).unwrap();
-    let replies: Vec<Value> = String::from_utf8(out)
-        .unwrap()
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
-    // The notification gets no reply.
-    assert_eq!(replies.len(), 5);
-    assert_eq!(replies[0]["result"]["serverInfo"]["name"], "weylc");
-    assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
-    assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 11);
-    let passes = &replies[2]["result"]["structuredContent"];
+    )
+    .await;
+    let called = recv(&mut reader).await;
+    let passes = &called["result"]["structuredContent"];
     let names: Vec<&str> = passes
         .as_array()
         .unwrap()
@@ -233,8 +260,32 @@ fn stdio_transport_speaks_json_rpc() {
         "{names:?}"
     );
     assert!(passes[0]["params_schema"]["properties"].is_object());
-    assert_eq!(replies[3]["error"]["code"], -32601);
-    assert_eq!(replies[4]["error"]["code"], -32700);
+
+    send(
+        &mut writer,
+        json!({ "jsonrpc": "2.0", "id": 4, "method": "no/such" }),
+    )
+    .await;
+    let missing = recv(&mut reader).await;
+    assert_eq!(missing["error"]["code"], -32601);
+
+    // A line that is not JSON gets a JSON-RPC Parse error and the session goes on.
+    writer.write_all(b"not json\n").await.unwrap();
+    writer.flush().await.unwrap();
+    let parse = recv(&mut reader).await;
+    assert_eq!(parse["error"]["code"], -32700, "{parse}");
+    assert!(parse["id"].is_null());
+    send(
+        &mut writer,
+        json!({ "jsonrpc": "2.0", "id": 5, "method": "ping" }),
+    )
+    .await;
+    let pong = recv(&mut reader).await;
+    assert_eq!(pong["id"], 5);
+    assert!(pong["result"].is_object());
+
+    drop(writer);
+    server.await.unwrap().unwrap();
 }
 
 #[test]
@@ -413,7 +464,7 @@ fn accepted_actions_replay_byte_for_byte() {
         .unwrap();
     let records = telemetry["records"].as_array().unwrap();
     let ed = records.iter().find(|r| r["node"] == "oracle.ed").unwrap();
-    assert_eq!(ed["schema"], "weyl.telemetry");
+    assert_eq!(ed["schema"], "weyl.telemetry/v1");
     assert_eq!(ed["oracle"]["size_L"], 4);
     assert_eq!(ed["oracle"]["precision"], "double-double");
     assert!(ed["timing_ms"]["wall"].is_u64());
@@ -481,4 +532,23 @@ fn accepted_actions_replay_byte_for_byte() {
     assert!(!checked[0].matches && checked[1..].iter().all(|r| r.matches));
     let edited = text.replace("\"order\":6", "\"order\":5");
     assert!(replay(edited.as_bytes()).is_err());
+}
+
+#[test]
+fn lean_tools_respect_session_budget_without_invoking_lean() {
+    let budget = SessionBudget {
+        max_actions: 0,
+        ..SessionBudget::default()
+    };
+    let mut s = McpSession::new("toric_boundary.weyl", TORIC, budget).unwrap();
+    let err = s
+        .call_tool(
+            "lean_goal_state",
+            &json!({ "theorem": "ssb_boundary", "claim": "idempotent" }),
+        )
+        .unwrap_err();
+    assert!(
+        err.contains("used up"),
+        "expected budget refusal before Lean runs, got: {err}"
+    );
 }

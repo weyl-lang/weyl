@@ -16,8 +16,8 @@ use weyl_syntax::{DiagCode, Diagnostic, Span};
 use weyl_topo::{AnyonId, AnyonTheory};
 use weyl_types::{
     AbelianTopoTheory, AnyonCharge, ChargeSet, ConservedSet, GradeSet, NonUniqueFusion, OpTyId,
-    PauliGrade, RegionClassId, RowTerm, StabilizerCatalog, StabilizerFamilySpec, Ty, Typed,
-    YDomain, compute_conserved_rows, syndrome_hits, synth_syndrome,
+    PauliGrade, RegionClassId, RowTerm, StabilizerCatalog, StabilizerFamilySpec, Typed, YDomain,
+    compute_conserved_rows, syndrome_hits, synth_syndrome,
 };
 
 use crate::elaborate::get_op_ty;
@@ -989,6 +989,372 @@ impl<'a> TypeDb<'a> {
 
     /// Whether an expression is an operator, as opposed to a scalar or series.
     pub fn is_operator(&self, e: ExprId) -> bool {
-        matches!(self.hir.types.get_expr(e).map(|t| &t.ty), Some(Ty::Op(_)))
+        self.hir.types.get_expr(e).is_some_and(|t| t.ty.is_op())
     }
+}
+
+// =============================================================================
+// Cross-edit incremental query database (Salsa-style revisions + early cutoff)
+// =============================================================================
+
+/// Monotonically increasing database revision number.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Revision(pub u64);
+
+/// Execution counters for [`IncrementalDb`], useful for diagnostics and testing early cutoff.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QueryStats {
+    pub parse_runs: u64,
+    pub elaborate_runs: u64,
+    pub early_cutoffs: u64,
+    pub cache_hits: u64,
+}
+
+#[derive(Debug, Clone)]
+struct InputEntry {
+    text: Arc<str>,
+    changed_at: Revision,
+}
+
+#[derive(Debug, Clone)]
+struct MemoEntry<T> {
+    value: T,
+    /// Structural fingerprint used for early-cutoff comparison across revisions.
+    fingerprint: u64,
+    /// Fingerprint of the significant tokens *with their byte offsets*.
+    layout_fingerprint: u64,
+    verified_at: Revision,
+    /// Last revision at which the value changed structurally (ignoring source positions).
+    changed_at: Revision,
+    /// Last revision at which the value changed at all, spans included.
+    layout_changed_at: Revision,
+}
+
+/// Per-item memo table of the incremental database.
+type ItemMemo<T> = RefCell<FxHashMap<(weyl_syntax::FileId, ItemId), MemoEntry<T>>>;
+
+/// Cross-edit incremental query database (A.4 / A.6).
+///
+/// Tracks per-file input revisions, memoizes `parse`, `elaborate`, `syndrome`, `conserved`,
+/// and `check_item` queries, and performs Salsa-style **early cutoff** on two axes:
+///
+/// - *structure* (`changed_at`): the significant-token stream. An edit to comments or
+///   formatting leaves it unchanged, so span-free queries (`syndrome`, `conserved`) are
+///   reused without recomputation.
+/// - *layout* (`layout_changed_at`): the same tokens with their byte offsets. Elaboration
+///   and `check_item` carry source spans, so they are recomputed whenever a significant token
+///   moves; an edit that only touches text after the last significant token (or whitespace
+///   that shifts nothing) reuses them as well. Cached diagnostics never point at stale spans.
+pub struct IncrementalDb {
+    revision: Revision,
+    inputs: FxHashMap<weyl_syntax::FileId, InputEntry>,
+    parse_memo: RefCell<FxHashMap<weyl_syntax::FileId, MemoEntry<Arc<weyl_syntax::Parse>>>>,
+    elab_memo:
+        RefCell<FxHashMap<weyl_syntax::FileId, MemoEntry<Arc<crate::elaborate::ElaborateResult>>>>,
+    syndrome_memo:
+        RefCell<FxHashMap<(weyl_syntax::FileId, OpTyId, RegionClassId), MemoEntry<AnyonCharge>>>,
+    conserved_memo: ItemMemo<Arc<ConservedSet>>,
+    check_memo: ItemMemo<Arc<[Diagnostic]>>,
+    stats: RefCell<QueryStats>,
+}
+
+impl Default for IncrementalDb {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl IncrementalDb {
+    pub fn new() -> Self {
+        Self {
+            revision: Revision(1),
+            inputs: FxHashMap::default(),
+            parse_memo: RefCell::default(),
+            elab_memo: RefCell::default(),
+            syndrome_memo: RefCell::default(),
+            conserved_memo: RefCell::default(),
+            check_memo: RefCell::default(),
+            stats: RefCell::default(),
+        }
+    }
+
+    pub fn revision(&self) -> Revision {
+        self.revision
+    }
+
+    pub fn stats(&self) -> QueryStats {
+        self.stats.borrow().clone()
+    }
+
+    /// Update (or insert) the source text of `file`.
+    ///
+    /// Returns `true` if the text actually changed and bumped the database revision.
+    pub fn set_source(&mut self, file: weyl_syntax::FileId, text: impl Into<Arc<str>>) -> bool {
+        let text: Arc<str> = text.into();
+        if let Some(prev) = self.inputs.get(&file)
+            && prev.text == text
+        {
+            return false;
+        }
+        self.revision = Revision(self.revision.0 + 1);
+        self.inputs.insert(
+            file,
+            InputEntry {
+                text,
+                changed_at: self.revision,
+            },
+        );
+        true
+    }
+
+    /// Incremental parse query with significant-token early cutoff.
+    pub fn parse_file(&self, file: weyl_syntax::FileId) -> Arc<weyl_syntax::Parse> {
+        let rev = self.revision;
+        let input = self
+            .inputs
+            .get(&file)
+            .expect("IncrementalDb::parse_file called for unregistered FileId");
+
+        if let Some(entry) = self.parse_memo.borrow_mut().get_mut(&file) {
+            if entry.verified_at == rev {
+                self.stats.borrow_mut().cache_hits += 1;
+                return Arc::clone(&entry.value);
+            }
+            if input.changed_at <= entry.verified_at {
+                entry.verified_at = rev;
+                self.stats.borrow_mut().cache_hits += 1;
+                return Arc::clone(&entry.value);
+            }
+        }
+
+        self.stats.borrow_mut().parse_runs += 1;
+        let parsed = Arc::new(weyl_syntax::parse(&input.text, file));
+        let (fp, layout_fp) = parse_fingerprint(&parsed);
+
+        let mut memo = self.parse_memo.borrow_mut();
+        if let Some(prev) = memo.get_mut(&file)
+            && prev.fingerprint == fp
+        {
+            // Early cutoff: significant token stream and syntax diagnostics are unchanged.
+            prev.value = Arc::clone(&parsed);
+            prev.verified_at = rev;
+            if prev.layout_fingerprint != layout_fp {
+                prev.layout_fingerprint = layout_fp;
+                prev.layout_changed_at = rev;
+            }
+            self.stats.borrow_mut().early_cutoffs += 1;
+            return parsed;
+        }
+        memo.insert(
+            file,
+            MemoEntry {
+                value: Arc::clone(&parsed),
+                fingerprint: fp,
+                layout_fingerprint: layout_fp,
+                verified_at: rev,
+                changed_at: rev,
+                layout_changed_at: rev,
+            },
+        );
+        parsed
+    }
+
+    /// `(structure, layout)` revisions at which the parse of `file` last changed.
+    fn parse_changed_at(&self, file: weyl_syntax::FileId) -> (Revision, Revision) {
+        let _ = self.parse_file(file);
+        self.parse_memo
+            .borrow()
+            .get(&file)
+            .map(|e| (e.changed_at, e.layout_changed_at))
+            .unwrap_or((self.revision, self.revision))
+    }
+
+    /// Incremental elaboration query.
+    ///
+    /// Elaboration is a function of the significant-token stream, and its result carries
+    /// spans; it is reused only while no significant token has moved. When the tokens moved but
+    /// did not change, it is re-run for fresh spans, yet keeps its structural `changed_at`, so
+    /// span-free downstream queries still hit their memos.
+    pub fn elaborate_file(
+        &self,
+        file: weyl_syntax::FileId,
+    ) -> Arc<crate::elaborate::ElaborateResult> {
+        let rev = self.revision;
+        let (dep_changed, dep_layout) = self.parse_changed_at(file);
+
+        let mut structural_since = None;
+        if let Some(entry) = self.elab_memo.borrow_mut().get_mut(&file) {
+            if entry.verified_at == rev {
+                self.stats.borrow_mut().cache_hits += 1;
+                return Arc::clone(&entry.value);
+            }
+            if dep_layout <= entry.verified_at {
+                entry.verified_at = rev;
+                self.stats.borrow_mut().cache_hits += 1;
+                return Arc::clone(&entry.value);
+            }
+            if dep_changed <= entry.verified_at {
+                structural_since = Some(entry.changed_at);
+            }
+        }
+
+        let parsed = self.parse_file(file);
+        self.stats.borrow_mut().elaborate_runs += 1;
+        let elab = Arc::new(crate::elaborate::elaborate(&parsed.syntax(), file));
+        let mut memo = self.elab_memo.borrow_mut();
+        memo.insert(
+            file,
+            MemoEntry {
+                value: Arc::clone(&elab),
+                fingerprint: 0,
+                layout_fingerprint: 0,
+                verified_at: rev,
+                changed_at: structural_since.unwrap_or(rev),
+                layout_changed_at: rev,
+            },
+        );
+        elab
+    }
+
+    /// `(structure, layout)` revisions at which the elaboration of `file` last changed.
+    fn elab_changed_at(&self, file: weyl_syntax::FileId) -> (Revision, Revision) {
+        let _ = self.elaborate_file(file);
+        self.elab_memo
+            .borrow()
+            .get(&file)
+            .map(|e| (e.changed_at, e.layout_changed_at))
+            .unwrap_or((self.revision, self.revision))
+    }
+
+    /// Incremental `type_of` query.
+    #[allow(clippy::result_large_err)]
+    pub fn type_of(&self, file: weyl_syntax::FileId, e: ExprId) -> Result<Typed, Diagnostic> {
+        let elab = self.elaborate_file(file);
+        TypeDb::new(&elab.module, &elab.diagnostics).type_of(e)
+    }
+
+    /// Incremental `syndrome` query, memoized across revisions.
+    pub fn syndrome(
+        &self,
+        file: weyl_syntax::FileId,
+        op: OpTyId,
+        region: RegionClassId,
+    ) -> Result<AnyonCharge, NonUniqueFusion> {
+        let rev = self.revision;
+        // Charges carry no spans: only a structural change invalidates them.
+        let (dep_changed, _) = self.elab_changed_at(file);
+        let key = (file, op, region);
+
+        if let Some(entry) = self.syndrome_memo.borrow_mut().get_mut(&key)
+            && dep_changed <= entry.verified_at
+        {
+            entry.verified_at = rev;
+            self.stats.borrow_mut().cache_hits += 1;
+            return Ok(entry.value.clone());
+        }
+
+        let elab = self.elaborate_file(file);
+        let charge = TypeDb::new(&elab.module, &elab.diagnostics).syndrome(op, region)?;
+        self.syndrome_memo.borrow_mut().insert(
+            key,
+            MemoEntry {
+                value: charge.clone(),
+                fingerprint: 0,
+                layout_fingerprint: 0,
+                verified_at: rev,
+                changed_at: rev,
+                layout_changed_at: rev,
+            },
+        );
+        Ok(charge)
+    }
+
+    /// Incremental `conserved` query, memoized across revisions.
+    pub fn conserved(&self, file: weyl_syntax::FileId, h: ItemId) -> Arc<ConservedSet> {
+        let rev = self.revision;
+        // `Cons(H)` carries no spans: only a structural change invalidates it.
+        let (dep_changed, _) = self.elab_changed_at(file);
+        let key = (file, h);
+
+        if let Some(entry) = self.conserved_memo.borrow_mut().get_mut(&key)
+            && dep_changed <= entry.verified_at
+        {
+            entry.verified_at = rev;
+            self.stats.borrow_mut().cache_hits += 1;
+            return Arc::clone(&entry.value);
+        }
+
+        let elab = self.elaborate_file(file);
+        let set = TypeDb::new(&elab.module, &elab.diagnostics).conserved(h);
+        self.conserved_memo.borrow_mut().insert(
+            key,
+            MemoEntry {
+                value: Arc::clone(&set),
+                fingerprint: 0,
+                layout_fingerprint: 0,
+                verified_at: rev,
+                changed_at: rev,
+                layout_changed_at: rev,
+            },
+        );
+        set
+    }
+
+    /// Incremental `check_item` query, memoized across revisions.
+    pub fn check_item(&self, file: weyl_syntax::FileId, item: ItemId) -> Arc<[Diagnostic]> {
+        let rev = self.revision;
+        // Diagnostics carry spans: any layout change invalidates them.
+        let (_, dep_changed) = self.elab_changed_at(file);
+        let key = (file, item);
+
+        if let Some(entry) = self.check_memo.borrow_mut().get_mut(&key)
+            && dep_changed <= entry.verified_at
+        {
+            entry.verified_at = rev;
+            self.stats.borrow_mut().cache_hits += 1;
+            return Arc::clone(&entry.value);
+        }
+
+        let elab = self.elaborate_file(file);
+        let diags = TypeDb::new(&elab.module, &elab.diagnostics).check_item(item);
+        self.check_memo.borrow_mut().insert(
+            key,
+            MemoEntry {
+                value: Arc::clone(&diags),
+                fingerprint: 0,
+                layout_fingerprint: 0,
+                verified_at: rev,
+                changed_at: rev,
+                layout_changed_at: rev,
+            },
+        );
+        diags
+    }
+}
+
+/// Fingerprints of a parsed file for [`IncrementalDb`]: `(structure, layout)`.
+///
+/// The structural one ignores trivia (comments & whitespace), so formatting/comment edits
+/// trigger early cutoff; the layout one also hashes each significant token's offset and the
+/// syntax diagnostics' spans, so it changes exactly when a span-carrying result would.
+fn parse_fingerprint(parsed: &weyl_syntax::Parse) -> (u64, u64) {
+    use std::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    let mut layout = rustc_hash::FxHasher::default();
+    for tok in parsed.syntax().descendants_tokens() {
+        if !tok.kind().is_trivia() {
+            tok.kind().hash(&mut h);
+            tok.text().hash(&mut h);
+            tok.text_range().hash(&mut layout);
+        }
+    }
+    parsed.diagnostics.len().hash(&mut h);
+    for d in &parsed.diagnostics {
+        d.code.hash(&mut h);
+        d.message.hash(&mut h);
+        format!("{:?}", d.labels).hash(&mut layout);
+    }
+    let structure = h.finish();
+    structure.hash(&mut layout);
+    (structure, layout.finish())
 }

@@ -124,6 +124,8 @@ fn a_committee_is_accurate_inside_and_gated_outside() {
         max_energy_sigma_per_atom: 0.02,
         max_force_sigma: 0.25,
         domain_margin: 0.0,
+        hard_energy: false,
+        hard_force: false,
     };
     let runtime = Runtime {
         committee: committee.clone(),
@@ -231,6 +233,38 @@ fn a_committee_is_accurate_inside_and_gated_outside() {
         caught >= 2,
         "the committee's spread caught only {caught} of 3 extrapolations"
     );
+
+    // A spread gate declared without `otherwise` is hard even though a fallback exists:
+    // the same spread violations are rejected rather than sent to the reference.
+    let hard = Runtime {
+        committee: blind.committee.clone(),
+        gate: Gate {
+            hard_energy: true,
+            hard_force: true,
+            ..blind.gate
+        },
+        fallback: Some(Box::new(Morse)),
+    };
+    let soft = Runtime {
+        committee: blind.committee.clone(),
+        gate: blind.gate,
+        fallback: Some(Box::new(Morse)),
+    };
+    for configuration in &outside {
+        if let Err(NeuralError::Rejected {
+            reason: reason @ (Violation::EnergySpread { .. } | Violation::ForceSpread { .. }),
+            ..
+        }) = blind.evaluate(configuration)
+        {
+            assert!(
+                matches!(hard.evaluate(configuration), Err(NeuralError::Rejected { reason: r, .. }) if r == reason)
+            );
+            assert!(matches!(
+                soft.evaluate(configuration).unwrap().provenance,
+                Provenance::Fallback { .. }
+            ));
+        }
+    }
 }
 
 #[test]

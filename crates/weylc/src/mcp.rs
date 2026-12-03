@@ -19,7 +19,8 @@ use weyl_hir::{DeriveGraph, SirModel};
 use weyl_mcp::replay::{ReplayEntry, ReplayHeader, ReplayWriter, input_hash, read_log};
 use weyl_mcp::sha256::sha256_hex;
 use weyl_mcp::{
-    ACTION_SCHEMA, ActionEnvelope, ActionHandler, ActionKind, SessionBudget, TelemetryRecord,
+    ACTION_SCHEMA, ActionBudget, ActionEnvelope, ActionHandler, ActionKind, PlannedStep,
+    SessionBudget, TelemetryRecord,
 };
 use weyl_oracle::Verdict;
 use weyl_syntax::{DiagCode, Diagnostic};
@@ -294,8 +295,12 @@ impl McpSession {
                         "a neural input contains only its `neural` workload".into(),
                     ));
                 }
-                let job: crate::neural::NeuralJob = serde_json::from_value(job.clone())
+                let mut job: crate::neural::NeuralJob = serde_json::from_value(job.clone())
                     .map_err(|error| bad_input(format!("neural input: {error}")))?;
+                if let Some(gates) = job.gates.take() {
+                    job.apply_weyl_gates(&gates)
+                        .map_err(|error| bad_input(error.to_string()))?;
+                }
                 job.runtime
                     .check()
                     .map_err(|error| bad_input(error.to_string()))?;
@@ -377,7 +382,7 @@ impl McpSession {
             base_graph,
             rewrites_accepted: 0,
             log: None,
-            lean: crate::lean_tools::LeanTools::default(),
+            lean: crate::lean_tools::LeanTools::from_weyl_source(source),
             #[cfg(feature = "mlir")]
             native_reports: std::collections::BTreeMap::new(),
             #[cfg(feature = "mlir")]
@@ -820,6 +825,32 @@ impl McpSession {
         self.record(action, Some(candidate), result, Vec::new(), None, started)
     }
 
+    /// Execute one Lean proof-search tool under the session's budget and append it
+    /// to the replay log so `weylc replay` can reproduce proof-search sessions too.
+    fn call_lean_tool(&mut self, tool: &str, args: &Value) -> Result<&RunRecord, Refusal> {
+        let action = ActionEnvelope {
+            schema: ACTION_SCHEMA.to_string(),
+            kind: ActionKind::LeanTool,
+            graph: self.graph_id.clone(),
+            plan: vec![PlannedStep {
+                node: tool.to_string(),
+                params: args.clone(),
+            }],
+            rationale: None,
+            budget: ActionBudget::default(),
+        };
+        self.admit(&action)?;
+        let started = (Instant::now(), process_cpu_ms());
+        let run_id = self.next_run_id();
+        let doc = self.lean.call(tool, args).map_err(Refusal)?;
+        let recorded = json!({
+            "run_id": run_id,
+            "tool": tool,
+            "result": doc,
+        });
+        self.record(action, None, recorded, Vec::new(), None, started)
+    }
+
     fn latest_graph(&self) -> &DeriveGraph {
         self.runs
             .iter()
@@ -954,7 +985,10 @@ impl McpSession {
                 Ok(json!({ "run_id": run.run_id, "result": run.result }))
             }
             "weyl.budget.status" => Ok(self.budget_status()),
-            lean if crate::lean_tools::LEAN_TOOLS.contains(&lean) => self.lean.call(lean, args),
+            lean if crate::lean_tools::LEAN_TOOLS.contains(&lean) => {
+                let run = self.call_lean_tool(lean, args).map_err(|r| r.0)?;
+                Ok(run.result["result"].clone())
+            }
             other => Err(format!("no tool named `{other}`")),
         }
     }
@@ -1038,37 +1072,60 @@ pub fn tool_descriptors() -> Vec<Value> {
     .collect()
 }
 
-const PROTOCOL_VERSION: &str = "2025-06-18";
-
-/// Serve the session over line-delimited JSON-RPC 2.0 (the MCP stdio transport) until the
-/// input ends.
-pub fn serve(
-    session: &mut McpSession,
-    input: impl BufRead,
-    mut output: impl Write,
-) -> std::io::Result<()> {
-    for line in input.lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let reply = match serde_json::from_str::<Value>(&line) {
-            Ok(request) => handle_request(session, &request),
-            Err(e) => Some(json!({
-                "jsonrpc": "2.0",
-                "id": Value::Null,
-                "error": { "code": -32700, "message": format!("parse error: {e}") },
-            })),
-        };
-        if let Some(reply) = reply {
-            writeln!(output, "{reply}")?;
-            output.flush()?;
-        }
+impl weyl_mcp::server::McpBackend for McpSession {
+    fn server_config(&self) -> weyl_mcp::server::rmcp::model::ServerConfig {
+        weyl_mcp::server::server_config(
+            "weylc",
+            env!("CARGO_PKG_VERSION"),
+            Some(format!(
+                "Weyl compiler sandbox for graph `{}`. Tools read statistics, submit schedules and propose rewrites; none writes a term or a coefficient.",
+                self.graph_id()
+            )),
+        )
     }
-    Ok(())
+
+    fn list_tools(&self) -> Vec<weyl_mcp::server::rmcp::model::Tool> {
+        tool_descriptors()
+            .into_iter()
+            .map(|t| {
+                let name = t["name"].as_str().unwrap_or_default().to_string();
+                let description = t["description"].as_str().unwrap_or_default().to_string();
+                let schema = t["inputSchema"].clone();
+                weyl_mcp::server::tool_from_schema(name, description, schema)
+            })
+            .collect()
+    }
+
+    fn call_tool(&mut self, name: &str, arguments: &Value) -> Result<Value, String> {
+        McpSession::call_tool(self, name, arguments)
+    }
 }
 
+/// Serve the session over an async `(read, write)` stream pair using `weyl-mcp`'s
+/// `rmcp` + `tokio` JSON-RPC 2.0 server until the peer closes the stream.
+pub async fn serve_async_rw<R, W>(
+    session: McpSession,
+    read: R,
+    write: W,
+) -> Result<(), weyl_mcp::server::ServerError>
+where
+    R: tokio::io::AsyncRead + Send + Unpin + 'static,
+    W: tokio::io::AsyncWrite + Send + Unpin + 'static,
+{
+    weyl_mcp::server::serve_async_rw(session, read, write).await
+}
+
+/// Serve the session over stdio using `weyl-mcp`'s `rmcp` + `tokio` JSON-RPC 2.0 server.
+pub async fn serve_stdio(session: McpSession) -> Result<(), weyl_mcp::server::ServerError> {
+    weyl_mcp::server::serve_stdio(session).await
+}
+
+const PROTOCOL_VERSION: &str = "2025-06-18";
+
 /// One JSON-RPC message in, at most one out (notifications get no reply).
+///
+/// Synchronous helper retained for direct unit tests; the live server transport
+/// uses [`serve_stdio`] / [`serve_async_rw`] backed by `rmcp` and `tokio`.
 pub fn handle_request(session: &mut McpSession, request: &Value) -> Option<Value> {
     let id = request.get("id").cloned();
     let method = request.get("method").and_then(Value::as_str).unwrap_or("");
@@ -1180,6 +1237,12 @@ pub fn replay(log: impl BufRead) -> Result<Vec<Replayed>, String> {
                     "entry {}: a rewrite proposal without its candidate",
                     entry.seq
                 ));
+            }
+            (ActionKind::LeanTool, _) => {
+                let step = entry.action.plan.first().ok_or_else(|| {
+                    format!("entry {}: a lean.tool entry without a tool step", entry.seq)
+                })?;
+                session.call_lean_tool(&step.node, &step.params)
             }
         }
         .map_err(|refusal| format!("entry {}: refused on replay: {refusal}", entry.seq))?;

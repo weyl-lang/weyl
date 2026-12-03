@@ -5,9 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+rmcp.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
 weyl-hir = { path = "../weyl-hir" }
 weyl-syntax = { path = "../weyl-syntax" }
 weyl-types = { path = "../weyl-types" }

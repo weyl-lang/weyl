@@ -47,9 +47,10 @@ pub use traits::{
     ModularTheory, PauliAlgebraFamily, PauliGrading, Relation, SpaceKind, TopoTheory,
 };
 pub use ty::{
-    AlgId, AnyonCharge, CellOffset, ChargeSet, GradeSet, Herm, Kind, ModelTy, NonUniqueFusion,
-    OpTy, OpTyId, Parity, PauliGrade, RegionClassId, ScalarTy, StrictIndices, SuppTemplate,
-    TopoIndex, Ty, TypeInterner, Typed, VectorKind, fuse_unique,
+    AlgId, AnyonCharge, CellOffset, ChargeSet, DimVec, GradeSet, HamTy, Herm, IndexKind,
+    IndexMismatch, IndexRegistry, IndexVal, Kind, ModelTy, NonUniqueFusion, OpTy, OpTyId, Parity,
+    PauliGrade, RatExp, RegionClassId, ScalarTy, StrictIndices, SuppTemplate, TopoIndex, Ty,
+    TypeInterner, Typed, VectorKind, fuse_unique,
 };
 
 #[cfg(test)]
@@ -174,8 +175,12 @@ mod tests {
         assert_eq!(is_zero, Some(true));
 
         // T-Pcut: non-integer coupling -> E0412; anticommuting H0 terms -> E0413
-        let Ty::Op(x0_id) = x0.ty else { unreachable!() };
-        let Ty::Op(z0_id) = z0.ty else { unreachable!() };
+        let Ty::Ham(HamTy::Op(x0_id)) = x0.ty else {
+            unreachable!()
+        };
+        let Ty::Ham(HamTy::Op(z0_id)) = z0.ty else {
+            unreachable!()
+        };
         let diags = check_pcut(
             &interner,
             &[
@@ -306,9 +311,9 @@ mod tests {
             &mut interner,
             ScalarClass::PureImaginary,
             &ValueInfo::exact_nonzero(),
-            &Typed::exact(Ty::Op(op_t_even)),
+            &Typed::exact(Ty::op(op_t_even)),
         );
-        let Ty::Op(scaled_id) = scaled_i.ty else {
+        let Ty::Ham(HamTy::Op(scaled_id)) = scaled_i.ty else {
             unreachable!()
         };
         assert_eq!(
@@ -364,5 +369,105 @@ mod tests {
             EpiMethod::JointEnsemble,
         ));
         assert!(check_require_epistemic("x_c", &epi, Span::dummy()).is_ok());
+    }
+
+    #[test]
+    fn open_index_table_and_generalized_dim_group() {
+        let mut reg = IndexRegistry::default();
+        let temp_idx = reg.register_dim("temperature");
+        assert_eq!(temp_idx, 4);
+        reg.register_slot("valley", IndexKind::Mod(2));
+        reg.register_slot("baryon", IndexKind::Additive);
+
+        // Generalized dimension in Z^5 + Q*eps: mass^(1 - eps/2)
+        let d_a = DimVec::from_arr([1, 0, 0, 0]).with_eps(-1, 2);
+        let d_b = DimVec::from_arr([1, 0, 0, 0]).with_eps(-1, 2);
+        let d_c = DimVec::from_arr([1, 0, 0, 0]).with_eps(1, 2);
+        let units = UnitContext::new();
+        assert!(units.dim_eq(&d_a, &d_b));
+        assert!(!units.dim_eq(&d_a, &d_c));
+        assert_eq!(d_a.add(&d_c).eps, RatExp::ZERO);
+
+        // Open strict indices: matching vs mismatching on addition, combining on multiplication.
+        let s1 = StrictIndices::with_dim_vec(d_a)
+            .with_index(
+                "valley",
+                IndexVal::Mod {
+                    value: 1,
+                    modulus: 2,
+                },
+            )
+            .with_index("baryon", IndexVal::Additive(1));
+        let s2 = StrictIndices::with_dim_vec(d_b)
+            .with_index(
+                "valley",
+                IndexVal::Mod {
+                    value: 0,
+                    modulus: 2,
+                },
+            )
+            .with_index("baryon", IndexVal::Additive(1));
+        assert_eq!(
+            check_strict_add(&units, &s1, &s2, Span::dummy())
+                .unwrap_err()
+                .code,
+            DiagCode::E0510
+        );
+        let prod = s1.mul(&s1);
+        assert_eq!(
+            prod.extra.get("valley"),
+            Some(&IndexVal::Mod {
+                value: 0,
+                modulus: 2
+            })
+        );
+        assert_eq!(prod.extra.get("baryon"), Some(&IndexVal::Additive(2)));
+        assert_eq!(prod.dim.eps, RatExp::new(-1, 1));
+        assert_eq!(s1.try_mul(&s1).unwrap(), prod);
+
+        // Trailing zero ranks are not a different dimension, for `==` and for hashing.
+        let mut padded = DimVec::from_arr([1, -1, 0, 0]);
+        padded.set(5, 0);
+        assert!(padded.exps.len() > 4);
+        assert_eq!(padded, DimVec::from_arr([1, -1, 0, 0]));
+        let hash = |d: &DimVec| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            d.hash(&mut h);
+            h.finish()
+        };
+        assert_eq!(hash(&padded), hash(&DimVec::from_arr([1, -1, 0, 0])));
+
+        // Incompatible values (ℤ₂ vs ℤ₃) do not multiply: `try_mul` names the index, and the
+        // infallible product keeps a conflict that addition rejects instead of dropping it.
+        let z3 = StrictIndices::with_dim_vec(DimVec::from_arr([1, 0, 0, 0])).with_index(
+            "valley",
+            IndexVal::Mod {
+                value: 1,
+                modulus: 3,
+            },
+        );
+        let err = s1.try_mul(&z3).unwrap_err();
+        assert_eq!(err.key, "valley");
+        let conflicted = s1.mul(&z3);
+        assert!(
+            conflicted
+                .extra
+                .get("valley")
+                .is_some_and(IndexVal::is_conflict)
+        );
+        assert_eq!(
+            check_strict_add(&units, &conflicted, &conflicted, Span::dummy())
+                .unwrap_err()
+                .code,
+            DiagCode::E0510
+        );
+
+        // Extended-rank unit quotient: setting k_B (energy/temperature) = 1 equates energy and temperature.
+        let mut ext_units = UnitContext::new();
+        ext_units.add_relation_vec(vec![1, 0, 0, 0, -1]);
+        let energy = reg.dim_unit("energy").unwrap();
+        let temp = reg.dim_unit("temperature").unwrap();
+        assert!(ext_units.dim_eq(&energy, &temp));
     }
 }

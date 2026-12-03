@@ -1,0 +1,17 @@
+---
+source: crates/weyl-hir/tests/proptest_and_snapshots.rs
+expression: "render_all_diagnostics(\"bad_claims.weyl\", src)"
+---
+error[E0330]: uncertain or truncated value used where an exact value is required
+  --> bad_claims.weyl:9:1
+   |
+ 9 | claim x_c = 1
+   | ^^^^^^^^^^^^^ value carries error grade Epi{PadeSpread(dlog-Padé)}
+   = help: write `claim ... ≈ ... within 3σ` for approximate comparisons
+
+---
+error[E0340]: claimed commutator is zero, but the Pauli symplectic bicharacter disagrees
+  --> bad_claims.weyl:7:1
+   |
+ 7 | claim [P_i, σˣ_{d_i}] = 0
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^ commutator is non-zero

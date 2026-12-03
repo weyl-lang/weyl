@@ -76,6 +76,7 @@ fn elaborate_core(root: &SyntaxNode, file: FileId) -> ElaborateResult {
         geom: Lattice::default(),
         r_max: 1,
         units: UnitContext::new(),
+        index_registry: weyl_types::IndexRegistry::default(),
         symmetries: Vec::new(),
         verified_symmetries: Vec::new(),
         symmetry_actions: Vec::new(),
@@ -119,6 +120,9 @@ struct Elaborator {
     r_max: i32,
     /// Natural-unit quotient declared by `units … = 1`.
     units: UnitContext,
+    /// Open strict indices and extra base dimensions declared by `given … : strict index …`
+    /// and `given … : base dimension`.
+    index_registry: weyl_types::IndexRegistry,
     /// Declared symmetry groups, and those a `claim … : invariant under …` has verified.
     symmetries: Vec<SymmetrySpec>,
     verified_symmetries: Vec<SymmetrySpec>,
@@ -428,13 +432,13 @@ impl Elaborator {
         typed: &Typed,
         f: impl FnOnce(&weyl_types::StrictIndices) -> weyl_types::StrictIndices,
     ) -> Typed {
-        let Ty::Op(op_id) = typed.ty else {
+        let Some(op_id) = typed.ty.as_op() else {
             return typed.clone();
         };
         let mut op = self.module.interner.get_op(op_id).clone();
         op.reps.spacetime = f(&op.reps.spacetime);
         let id = self.module.interner.intern_op(op);
-        Typed::new(Ty::Op(id), typed.err.clone())
+        Typed::new(Ty::op(id), typed.err.clone())
     }
 
     fn alloc_item(&mut self, item: Item, span: Span) -> ItemId {
@@ -497,6 +501,34 @@ impl Elaborator {
         });
         let (kind, identity) = if is_symmetry_given {
             (Kind::Real, GivenIdentity::Other(type_desc.clone()))
+        } else if let Some(rest) = lower.trim().strip_prefix("strict index") {
+            match strict::parse_index_kind(rest) {
+                Some(index_kind) => {
+                    for name in &names {
+                        self.index_registry
+                            .register_slot(name.clone(), index_kind.clone());
+                    }
+                    (Kind::Real, GivenIdentity::StrictIndex { kind: index_kind })
+                }
+                None => {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            DiagCode::E0510,
+                            format!("`{}` is not a strict-index group", rest.trim()),
+                        )
+                        .with_primary_label(stmt.span(self.file), "unknown index group")
+                        .with_help("write `strict index ℤ` (additive), `strict index ℤ₂` (cyclic) or `strict index tag`"),
+                    );
+                    (Kind::Real, GivenIdentity::Other(type_desc))
+                }
+            }
+        } else if lower.trim() == "base dimension" {
+            let slot = names
+                .iter()
+                .map(|n| self.index_registry.register_dim(n.to_lowercase()))
+                .last()
+                .unwrap_or(0);
+            (Kind::Real, GivenIdentity::BaseDimension { slot })
         } else if lower.contains("lattice") || is_cluster {
             (
                 Kind::Lattice,
@@ -553,7 +585,10 @@ impl Elaborator {
                 Kind::Algebra,
                 GivenIdentity::QubitField {
                     on_sites: SmolStr::new("edges(Λ)"),
-                    identity: strict::parse_physical_identity(&format!("{type_desc} {with_desc}")),
+                    identity: strict::parse_physical_identity(
+                        &format!("{type_desc} {with_desc}"),
+                        &self.index_registry,
+                    ),
                 },
             )
         } else if lower.contains("spin rotations of") {
@@ -673,7 +708,9 @@ impl Elaborator {
                     excitations,
                 },
             )
-        } else if let Some(strict) = strict::parse_physical_identity(&type_desc) {
+        } else if let Some(strict) =
+            strict::parse_physical_identity(&type_desc, &self.index_registry)
+        {
             (
                 Kind::Real,
                 GivenIdentity::Physical {
@@ -695,6 +732,38 @@ impl Elaborator {
     fn register_given_symbols(&mut self, id: ItemId, span: Span) {
         let Item::Given(decl) = self.module.items[id].clone() else {
             return;
+        };
+        // `given E : energy ± σ from neural potential M`: a quantity known only with an
+        // epistemic uncertainty from an outside source (`T-Gate` may gate on it).
+        let declared_epi = match &decl.identity {
+            GivenIdentity::Physical { description, .. } => {
+                description.split_once('±').map(|(_, after)| {
+                    match after.split_once(" from ").map(|(_, s)| s.trim()) {
+                        Some(s) if s.to_lowercase().starts_with("neural potential") => {
+                            EpiKind::from_source(
+                                EpiSource::NeuralPotential {
+                                    model: s["neural potential".len()..].trim().to_string(),
+                                },
+                                EpiMethod::JointEnsemble,
+                            )
+                        }
+                        Some(s) => EpiKind::from_source(
+                            EpiSource::External(s.to_string()),
+                            EpiMethod::ConservativeBound,
+                        ),
+                        None => EpiKind::from_source(
+                            EpiSource::External(
+                                decl.names
+                                    .first()
+                                    .map(|n| n.to_string())
+                                    .unwrap_or_default(),
+                            ),
+                            EpiMethod::ConservativeBound,
+                        ),
+                    }
+                })
+            }
+            _ => None,
         };
         for name in &decl.names {
             let is_gen = matches!(
@@ -755,11 +824,13 @@ impl Elaborator {
                 GivenIdentity::RealNumber
                 | GivenIdentity::SmallParameter
                 | GivenIdentity::Physical { .. } => {
-                    self.module.types.set_item(
-                        id,
-                        name.clone(),
-                        Typed::exact(Ty::Scalar(ScalarTy::Real)),
-                    );
+                    let typed = match &declared_epi {
+                        Some(epi) => {
+                            Typed::new(Ty::Scalar(ScalarTy::Real), Err::epistemic(epi.clone()))
+                        }
+                        None => Typed::exact(Ty::Scalar(ScalarTy::Real)),
+                    };
+                    self.module.types.set_item(id, name.clone(), typed);
                 }
                 _ => {}
             }
@@ -954,7 +1025,7 @@ impl Elaborator {
         if let Some(mut typed) = self.module.types.get_expr(body_id).cloned() {
             // Fermion expressions: Hermiticity and parity come from the normal form
             // (overlapping-support clause of T-Mul), not from the bicharacter.
-            if matches!(typed.ty, Ty::Op(_))
+            if typed.ty.is_op()
                 && let Some(nf) = self.fermion_nf(body_id, &mut fermi::ModeTable::default(), 0)
                 && nf.fermionic
             {
@@ -1019,14 +1090,15 @@ impl Elaborator {
                 }
                 let id = self.alloc_expr(Expr::Neg(operand), span);
                 if let Some(op_ty) = self.module.types.get_expr(operand).cloned() {
-                    let scaled = match op_ty.ty {
-                        Ty::Op(_) => synth_scale(
+                    let scaled = if op_ty.ty.is_op() {
+                        synth_scale(
                             &mut self.module.interner,
                             ScalarClass::Real,
                             &ValueInfo::exact_nonzero(),
                             &op_ty,
-                        ),
-                        _ => op_ty,
+                        )
+                    } else {
+                        op_ty
                     };
                     self.module.types.set_expr(id, scaled);
                 }
@@ -1269,7 +1341,7 @@ impl Elaborator {
                 region,
                 charge,
             );
-            let typed = match self.module.types.named_strict.get(base.as_str()).copied() {
+            let typed = match self.module.types.named_strict.get(base.as_str()).cloned() {
                 Some(strict) => self.with_strict(&typed, |_| strict),
                 None => typed,
             };
@@ -1473,8 +1545,8 @@ impl Elaborator {
                         ty: Ty::Scalar(st),
                         err: l_err,
                     }),
-                    Some(rt @ Typed { ty: Ty::Op(_), .. }),
-                ) => {
+                    Some(rt),
+                ) if rt.ty.is_op() => {
                     let sclass = match st {
                         ScalarTy::Complex => {
                             if matches!(&self.module.exprs[acc], Expr::ScalarRef(s) if s == "i") {
@@ -1495,8 +1567,11 @@ impl Elaborator {
                     );
                     // T-Idx-Mul: the coefficient's dimension, parities and O(3) character.
                     let coeff_strict = self.strict_of(acc);
-                    let scaled =
-                        self.with_strict(&scaled, |s| strict::strict_mul(&coeff_strict, s));
+                    let mut mul_diags = Vec::new();
+                    let scaled = self.with_strict(&scaled, |s| {
+                        strict::strict_mul(&coeff_strict, s, span, &mut mul_diags)
+                    });
+                    self.diagnostics.extend(mul_diags);
                     self.module.types.set_expr(id, scaled);
                     acc = id;
                 }
@@ -1508,11 +1583,11 @@ impl Elaborator {
                     );
                     let id = self.alloc_expr(Expr::Mul(acc, rhs), span);
                     let mut combined = self.combine_mul(lt, rt, span);
-                    if adjoint_pair && let Ty::Op(op_id) = combined.ty {
+                    if adjoint_pair && let Some(op_id) = combined.ty.as_op() {
                         let mut op = self.module.interner.get_op(op_id).clone();
                         op.herm = weyl_types::Herm::Herm;
                         let herm_id = self.module.interner.intern_op(op);
-                        combined = Typed::new(Ty::Op(herm_id), combined.err.clone());
+                        combined = Typed::new(Ty::op(herm_id), combined.err.clone());
                     }
                     self.module.types.set_expr(id, combined);
                     acc = id;
@@ -1650,12 +1725,12 @@ impl Elaborator {
     /// the Hermiticity and parity of the normal form. Without a normal form (sums, mixed
     /// constructions) the conservative type from `T-Comm` stands.
     fn refine_mode_bracket(&mut self, id: ExprId, lt: &Typed, rt: &Typed, ty: Typed) -> Typed {
-        let has_modes = |t: &Typed, interner: &weyl_types::TypeInterner| match t.ty {
-            Ty::Op(op) => interner.get_op(op).reps.modes,
-            _ => false,
+        let has_modes = |t: &Typed, interner: &weyl_types::TypeInterner| {
+            t.ty.as_op()
+                .is_some_and(|op| interner.get_op(op).reps.modes)
         };
         let interner = &self.module.interner;
-        if !(has_modes(lt, interner) || has_modes(rt, interner)) || !matches!(ty.ty, Ty::Op(_)) {
+        if !(has_modes(lt, interner) || has_modes(rt, interner)) || !ty.ty.is_op() {
             return ty;
         }
         let Some(poly) = self.mode_bracket_nf(id) else {
@@ -1744,10 +1819,8 @@ impl Elaborator {
         );
         let forbidden = bra == ket
             && op.is_some_and(|o| {
-                matches!(
-                    self.module.types.get_expr(o).map(|t| &t.ty),
-                    Some(Ty::Op(_))
-                ) && self.expectation_is_forbidden(o)
+                self.module.types.get_expr(o).is_some_and(|t| t.ty.is_op())
+                    && self.expectation_is_forbidden(o)
             });
         let ty = if forbidden {
             // T-Select: the symmetry of the state forbids this expectation value.
@@ -1766,49 +1839,43 @@ impl Elaborator {
     }
 
     fn combine_add(&mut self, lt: &Typed, rt: &Typed, span: Span) -> Typed {
-        match (&lt.ty, &rt.ty) {
-            (Ty::Op(_), Ty::Op(_)) => {
-                match synth_add_in_units(&mut self.module.interner, &self.units, lt, rt, span) {
-                    Ok(t) => t,
-                    Err(d) => {
-                        self.diagnostics.push(d);
-                        lt.clone()
-                    }
+        if lt.ty.is_op() && rt.ty.is_op() {
+            match synth_add_in_units(&mut self.module.interner, &self.units, lt, rt, span) {
+                Ok(t) => t,
+                Err(d) => {
+                    self.diagnostics.push(d);
+                    lt.clone()
                 }
             }
-            _ => {
-                let err = weyl_types::add_err(
-                    &ValueInfo::with_err(lt.err.clone(), Valuation::constant()),
-                    &ValueInfo::with_err(rt.err.clone(), Valuation::constant()),
-                );
-                let ty = if matches!(lt.ty, Ty::Series { .. }) {
-                    lt.ty.clone()
-                } else {
-                    rt.ty.clone()
-                };
-                Typed::new(ty, err)
-            }
+        } else {
+            let err = weyl_types::add_err(
+                &ValueInfo::with_err(lt.err.clone(), Valuation::constant()),
+                &ValueInfo::with_err(rt.err.clone(), Valuation::constant()),
+            );
+            let ty = if matches!(lt.ty, Ty::Series { .. }) {
+                lt.ty.clone()
+            } else {
+                rt.ty.clone()
+            };
+            Typed::new(ty, err)
         }
     }
 
     fn combine_mul(&mut self, lt: &Typed, rt: &Typed, span: Span) -> Typed {
-        match (&lt.ty, &rt.ty) {
-            (Ty::Op(_), Ty::Op(_)) => {
-                match synth_mul_in(&mut self.module.interner, &self.topo, lt, rt, span) {
-                    Ok(t) => t,
-                    Err(d) => {
-                        self.diagnostics.push(d);
-                        lt.clone()
-                    }
+        if lt.ty.is_op() && rt.ty.is_op() {
+            match synth_mul_in(&mut self.module.interner, &self.topo, lt, rt, span) {
+                Ok(t) => t,
+                Err(d) => {
+                    self.diagnostics.push(d);
+                    lt.clone()
                 }
             }
-            _ => {
-                let err = weyl_types::mul_err(
-                    &ValueInfo::with_err(lt.err.clone(), Valuation::constant()),
-                    &ValueInfo::with_err(rt.err.clone(), Valuation::constant()),
-                );
-                Typed::new(lt.ty.clone(), err)
-            }
+        } else {
+            let err = weyl_types::mul_err(
+                &ValueInfo::with_err(lt.err.clone(), Valuation::constant()),
+                &ValueInfo::with_err(rt.err.clone(), Valuation::constant()),
+            );
+            Typed::new(lt.ty.clone(), err)
         }
     }
 
@@ -1969,7 +2036,7 @@ impl Elaborator {
             && let Some(mut typed) = self.module.types.named_types.get(target).cloned()
         {
             if let Some(&body) = self.define_exprs.get(target)
-                && matches!(typed.ty, Ty::Op(_))
+                && typed.ty.is_op()
                 && let Some(poly) = pauli::PauliNormalForms::default().normalize(&self.module, body)
             {
                 typed = weyl_types::refine_herm_grade(
@@ -2336,10 +2403,7 @@ impl Elaborator {
     }
 
     fn expr_op_ty_id(&self, expr_id: ExprId) -> Option<OpTyId> {
-        match self.module.types.get_expr(expr_id) {
-            Some(Typed { ty: Ty::Op(id), .. }) => Some(*id),
-            _ => None,
-        }
+        self.module.types.get_expr(expr_id)?.ty.as_op()
     }
 
     fn short_term_label(&self, expr_id: ExprId) -> SmolStr {
@@ -2672,10 +2736,6 @@ pub(crate) fn parse_expand_spec_trunc(spec: &str) -> Trunc {
 
 /// Helper accessor for SIR lowering to inspect an interned `OpTy`.
 pub fn get_op_ty(hir: &HirModule, id: ExprId) -> Option<OpTy> {
-    match hir.types.get_expr(id) {
-        Some(Typed {
-            ty: Ty::Op(op_id), ..
-        }) => Some(hir.interner.get_op(*op_id).clone()),
-        _ => None,
-    }
+    let op_id = hir.types.get_expr(id)?.ty.as_op()?;
+    Some(hir.interner.get_op(op_id).clone())
 }

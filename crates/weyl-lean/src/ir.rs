@@ -17,6 +17,12 @@ pub enum Kind {
     AbelianSubgroupOf(String),
     /// A 2-cocycle on the named subgroup parameter with values in `U(1)`.
     Cocycle(String),
+    /// A fusion category parameter (`fusion category`).
+    FusionCategory,
+    /// A modular tensor category / topological order parameter (`Topo`).
+    Topo,
+    /// A Lagrangian algebra in the named `Topo` / `FusionCategory` parameter (`LagAlg in 𝒞`).
+    LagAlg(String),
 }
 
 impl fmt::Display for Kind {
@@ -26,6 +32,9 @@ impl fmt::Display for Kind {
             Self::SubgroupOf(g) => write!(f, "subgroup of {g}"),
             Self::AbelianSubgroupOf(g) => write!(f, "abelian subgroup of {g}"),
             Self::Cocycle(h) => write!(f, "2-cocycle on {h} valued in U(1)"),
+            Self::FusionCategory => write!(f, "fusion category"),
+            Self::Topo => write!(f, "Topo"),
+            Self::LagAlg(c) => write!(f, "LagAlg in {c}"),
         }
     }
 }
@@ -161,6 +170,8 @@ pub enum ProofSource {
     Auto { minutes: u32 },
     /// `by axiom cite("…")`: an unproved assumption, recorded and propagated.
     Axiom { cite: String },
+    /// `by lean "path/Foo.lean"`: an external handwritten Lean proof file audited by Lean.
+    LeanFile { path: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -194,7 +205,11 @@ impl Theorem {
     pub fn subgroups(&self) -> impl Iterator<Item = &str> {
         self.params.iter().filter_map(|p| match &p.kind {
             Kind::SubgroupOf(_) | Kind::AbelianSubgroupOf(_) => Some(p.name.as_str()),
-            Kind::FiniteGroup | Kind::Cocycle(_) => None,
+            Kind::FiniteGroup
+            | Kind::Cocycle(_)
+            | Kind::FusionCategory
+            | Kind::Topo
+            | Kind::LagAlg(_) => None,
         })
     }
 
@@ -228,6 +243,16 @@ impl Theorem {
                 Kind::Cocycle(on) if !self.is_abelian(on) => {
                     return Err(format!(
                         "`{}` is a 2-cocycle on `{on}`, which is not declared as an abelian subgroup",
+                        p.name
+                    ));
+                }
+                Kind::LagAlg(of)
+                    if !self.params.iter().any(|q| {
+                        q.name == *of && matches!(q.kind, Kind::Topo | Kind::FusionCategory)
+                    }) =>
+                {
+                    return Err(format!(
+                        "`{}` is a Lagrangian algebra in `{of}`, which is not a `Topo` or `fusion category` parameter",
                         p.name
                     ));
                 }
@@ -452,6 +477,7 @@ impl fmt::Display for Theorem {
                 writeln!(f, "  prove automatically within {minutes} min")?
             }
             ProofSource::Axiom { cite } => writeln!(f, "  by axiom cite(\"{cite}\")")?,
+            ProofSource::LeanFile { path } => writeln!(f, "  by lean \"{path}\"")?,
         }
         if !self.falsify.is_empty() {
             writeln!(

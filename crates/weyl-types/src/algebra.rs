@@ -263,14 +263,14 @@ pub fn refine_herm_grade(
     herm: Herm,
     grade: Option<Grade>,
 ) -> Typed {
-    let Ty::Op(id) = typed.ty else {
+    let Some(id) = typed.ty.as_op() else {
         return typed.clone();
     };
     let mut op = interner.get_op(id).clone();
     op.herm = herm;
     // A parity-mixed operator is treated as odd: it cannot be a Hamiltonian term.
     op.reps.parity = grade.unwrap_or(Grade::Odd);
-    Typed::new(Ty::Op(interner.intern_op(op)), typed.err.clone())
+    Typed::new(Ty::op(interner.intern_op(op)), typed.err.clone())
 }
 
 /// `T-Comm` by normal form: `Some(true)` if `[a, b]` (or `{a, b}` for `anti`) is exactly
@@ -435,7 +435,7 @@ mod tests {
         // The generator type says "general, odd"; the normal form of c†c says more.
         let n = LocalOp::Fermi(FermiPoly::number(0));
         let refined = refine_by_normal_form(&mut interner, &typed, &n);
-        let Ty::Op(id) = refined.ty else {
+        let Some(id) = refined.ty.as_op() else {
             unreachable!()
         };
         let op = interner.get_op(id);

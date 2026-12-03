@@ -19,7 +19,7 @@ use weyl_hir::{LocalFactor, LocalOp, ParamPoly, SirModel, TermTemplate};
 use weyl_num::Rational;
 use weyl_types::{GradeSet, PauliGrade};
 
-pub use egraph::{EGraph, ENode, Factor, Id, Limits};
+pub use egraph::{EGraph, ENode, Extracted, Factor, Id, Limits};
 pub use proof::{
     EquivalenceProof, NormalKey, ProofStep, RewriteRejection, normal_form, verify_sir_equivalence,
 };
@@ -94,7 +94,9 @@ impl SirRewriter {
                 .collect();
             let root = graph.add_word(&factors);
             graph.saturate(self.limits);
-            let Some((phase, word)) = graph.extract(root) else {
+            // A product of Pauli factors is never zero; were it, leave the template to the
+            // exact layers rather than silently dropping a term.
+            let Some((phase, word)) = graph.extract(root).and_then(egraph::Extracted::word) else {
                 rewritten.push(t.clone());
                 continue;
             };

@@ -225,9 +225,6 @@ fn lower_into(
             terms,
             precision,
         } => {
-            if *precision == Precision::DoubleDouble {
-                return Err(LowerError::DoubleDouble);
-            }
             if basis.n_qubits > 63 {
                 return Err(LowerError::TooManyQubits(basis.n_qubits));
             }
@@ -238,9 +235,12 @@ fn lower_into(
                 .enumerate()
                 .map(|(i, s)| (*s, i))
                 .collect();
-            // Per term: the flip mask's table, the sign mask and the signed coefficient.
+            // Per term: flip mask group, Z/Y sign mask, phase and rational coefficient.
             let mut flips: Vec<u64> = Vec::new();
-            let (mut groups, mut masks, mut coeffs) = (Vec::new(), Vec::new(), Vec::new());
+            let (mut groups, mut masks) = (Vec::new(), Vec::new());
+            let (mut coeffs_re, mut coeffs_im) = (Vec::new(), Vec::new());
+            let (mut coeffs_hi, mut coeffs_lo) = (Vec::new(), Vec::new());
+            let mut is_complex = false;
             for term in terms {
                 if term.coeff.is_zero() {
                     continue;
@@ -259,20 +259,35 @@ fn lower_into(
                         PauliAxis::Z => zmask |= 1 << site,
                     }
                 }
-                let sign = match phase {
-                    Phase::One => 1.0,
-                    Phase::MinusOne => -1.0,
-                    _ => return Err(LowerError::Complex),
+                let c_f64 = term.coeff.to_f64();
+                let (re, im) = match phase {
+                    Phase::One => (c_f64, 0.0),
+                    Phase::MinusOne => (-c_f64, 0.0),
+                    Phase::I => {
+                        is_complex = true;
+                        (0.0, c_f64)
+                    }
+                    Phase::MinusI => {
+                        is_complex = true;
+                        (0.0, -c_f64)
+                    }
                 };
+                let (hi, lo) = rational_to_dd(&term.coeff, phase);
                 let group = flips.iter().position(|m| *m == xmask).unwrap_or_else(|| {
                     flips.push(xmask);
                     flips.len() - 1
                 });
                 groups.push(group as i64);
                 masks.push(zmask as i64);
-                coeffs.push(sign * term.coeff.to_f64());
+                coeffs_re.push(re);
+                coeffs_im.push(im);
+                coeffs_hi.push(hi);
+                coeffs_lo.push(lo);
             }
-            let n_terms = coeffs.len();
+            if *precision == Precision::DoubleDouble && is_complex {
+                return Err(LowerError::Complex);
+            }
+            let n_terms = coeffs_re.len();
             let mut perm: Vec<i64> = Vec::new();
             for xmask in flips
                 .iter()
@@ -299,95 +314,278 @@ fn lower_into(
                 }
                 b.global_i64(&table("group"), groups);
                 b.global_i64(&table("mask"), masks);
-                b.global_f64(&table("coeff"), &coeffs);
+                if *precision == Precision::DoubleDouble {
+                    b.global_f64(&table("coeff_hi"), &coeffs_hi);
+                    b.global_f64(&table("coeff_lo"), &coeffs_lo);
+                } else if is_complex {
+                    b.global_f64(&table("coeff_re"), &coeffs_re);
+                    b.global_f64(&table("coeff_im"), &coeffs_im);
+                } else {
+                    b.global_f64(&table("coeff"), &coeffs_re);
+                }
             }
             let vector = Type::dyn_memref(Type::F64);
-            b.func(name, &[vector.clone(), vector], &[], &[], |b, args| {
-                let (input, output) = (args[0], args[1]);
-                let zero = b.f64(0.0);
-                b.for_n(dim as u64, |b, i| b.store(zero, output, i));
-                if dim == 0 || n_terms == 0 {
-                    return Vec::new();
-                }
-                let states = b.get_global(&table("states"));
-                let perm = (options.permutation == PermutationStorage::Table)
-                    .then(|| b.get_global(&table("perm")));
-                let flips = (options.permutation == PermutationStorage::Compute)
-                    .then(|| b.get_global(&table("flips")));
-                let group = b.get_global(&table("group"));
-                let mask = b.get_global(&table("mask"));
-                let coeff = b.get_global(&table("coeff"));
-                let dim_index = b.index(dim as i64);
-                let (zero_i, one_i) = (b.i64(0), b.i64(1));
-                let full_basis = (dim as u64 == (1u64 << basis.n_qubits))
-                    && basis
-                        .states
-                        .iter()
-                        .enumerate()
-                        .all(|(i, state)| *state == i as u64);
-                let lookup_cell = (flips.is_some() && !full_basis).then(|| b.alloca(Type::I64, 1));
-                let first = b.index(0);
-                let emit = |b: &mut Builder, t: ValueId, index: ValueId| {
-                    let c = b.load(coeff, t);
-                    let minus_c = b.un("arith.negf", c);
-                    let m = b.load(mask, t);
-                    let g = b.load(group, t);
-                    let g = b.cast("arith.index_cast", g, Type::Index);
-                    let mapped = if let Some(perm) = perm {
-                        let base = b.bin("arith.muli", g, dim_index);
-                        let at = b.bin("arith.addi", base, index);
-                        b.load(perm, at)
-                    } else {
-                        let flip = b.load(flips.expect("computed permutation"), g);
-                        let state = b.load(states, index);
-                        let target = b.bin("arith.xori", state, flip);
-                        if full_basis {
-                            target
-                        } else {
-                            let cell = lookup_cell.expect("sector lookup cell");
-                            let missing = b.i64(-1);
-                            b.store(missing, cell, first);
-                            b.for_n(dim as u64, |b, candidate| {
-                                let state = b.load(states, candidate);
-                                let same = b.cmpi(CmpI::Eq, state, target);
-                                b.if_then(same, |b| {
-                                    let found = b.cast("arith.index_cast", candidate, Type::I64);
-                                    b.store(found, cell, first);
-                                });
-                            });
-                            b.load(cell, first)
+            let full_basis = (dim as u64 == (1u64 << basis.n_qubits))
+                && basis
+                    .states
+                    .iter()
+                    .enumerate()
+                    .all(|(i, state)| *state == i as u64);
+
+            if *precision == Precision::DoubleDouble {
+                // DoubleDouble MatVec: (in_hi, in_lo, out_hi, out_lo) using Knuth TwoSum + Dekker TwoProd.
+                b.func(
+                    name,
+                    &[vector.clone(), vector.clone(), vector.clone(), vector],
+                    &[],
+                    &[],
+                    |b, args| {
+                        let (in_hi, in_lo, out_hi, out_lo) = (args[0], args[1], args[2], args[3]);
+                        let zero = b.f64(0.0);
+                        b.for_n(dim as u64, |b, i| {
+                            b.store(zero, out_hi, i);
+                            b.store(zero, out_lo, i);
+                        });
+                        if dim == 0 || n_terms == 0 {
+                            return Vec::new();
                         }
-                    };
-                    let inside = b.cmpi(CmpI::Sge, mapped, zero_i);
-                    b.if_then(inside, |b| {
-                        let mapped = b.cast("arith.index_cast", mapped, Type::Index);
-                        let (col, row) = match options.matvec_order {
-                            MatVecOrder::TermsFirst => (index, mapped),
-                            MatVecOrder::RowsFirst => (mapped, index),
+                        let states = b.get_global(&table("states"));
+                        let perm = (options.permutation == PermutationStorage::Table)
+                            .then(|| b.get_global(&table("perm")));
+                        let flips = (options.permutation == PermutationStorage::Compute)
+                            .then(|| b.get_global(&table("flips")));
+                        let group = b.get_global(&table("group"));
+                        let mask = b.get_global(&table("mask"));
+                        let coeff_hi = b.get_global(&table("coeff_hi"));
+                        let coeff_lo = b.get_global(&table("coeff_lo"));
+                        let dim_index = b.index(dim as i64);
+                        let (zero_i, one_i) = (b.i64(0), b.i64(1));
+                        let lookup_cell =
+                            (flips.is_some() && !full_basis).then(|| b.alloca(Type::I64, 1));
+                        let first = b.index(0);
+                        let emit = |b: &mut Builder, t: ValueId, index: ValueId| {
+                            let c_hi = b.load(coeff_hi, t);
+                            let c_lo = b.load(coeff_lo, t);
+                            let neg_c_hi = b.un("arith.negf", c_hi);
+                            let neg_c_lo = b.un("arith.negf", c_lo);
+                            let m = b.load(mask, t);
+                            let g = b.load(group, t);
+                            let g = b.cast("arith.index_cast", g, Type::Index);
+                            let mapped = emit_mapped_index(
+                                b,
+                                perm,
+                                flips,
+                                states,
+                                full_basis,
+                                lookup_cell,
+                                first,
+                                dim,
+                                dim_index,
+                                g,
+                                index,
+                            );
+                            let inside = b.cmpi(CmpI::Sge, mapped, zero_i);
+                            b.if_then(inside, |b| {
+                                let mapped = b.cast("arith.index_cast", mapped, Type::Index);
+                                let (col, row) = match options.matvec_order {
+                                    MatVecOrder::TermsFirst => (index, mapped),
+                                    MatVecOrder::RowsFirst => (mapped, index),
+                                };
+                                let ket = b.load(states, col);
+                                let under = b.bin("arith.andi", ket, m);
+                                let count = b.un("math.ctpop", under);
+                                let parity = b.bin("arith.andi", count, one_i);
+                                let odd = b.cmpi(CmpI::Eq, parity, one_i);
+                                let w_hi = b.select(odd, neg_c_hi, c_hi);
+                                let w_lo = b.select(odd, neg_c_lo, c_lo);
+                                let a_hi = b.load(in_hi, col);
+                                let a_lo = b.load(in_lo, col);
+                                let (d_hi, d_lo) = emit_dd_mul(b, (w_hi, w_lo), (a_hi, a_lo));
+                                let old_hi = b.load(out_hi, row);
+                                let old_lo = b.load(out_lo, row);
+                                let (new_hi, new_lo) =
+                                    emit_dd_add(b, (old_hi, old_lo), (d_hi, d_lo));
+                                b.store(new_hi, out_hi, row);
+                                b.store(new_lo, out_lo, row);
+                            });
                         };
-                        let ket = b.load(states, col);
-                        let under = b.bin("arith.andi", ket, m);
-                        let count = b.un("math.ctpop", under);
-                        let parity = b.bin("arith.andi", count, one_i);
-                        let odd = b.cmpi(CmpI::Eq, parity, one_i);
-                        let weight = b.select(odd, minus_c, c);
-                        let amplitude = b.load(input, col);
-                        let delta = b.bin("arith.mulf", weight, amplitude);
-                        let old = b.load(output, row);
-                        let new = b.bin("arith.addf", old, delta);
-                        b.store(new, output, row);
-                    });
-                };
-                match options.matvec_order {
-                    MatVecOrder::TermsFirst => b.for_n(n_terms as u64, |b, t| {
-                        b.for_n(dim as u64, |b, col| emit(b, t, col))
-                    }),
-                    MatVecOrder::RowsFirst => b.for_n(dim as u64, |b, row| {
-                        b.for_n(n_terms as u64, |b, t| emit(b, t, row))
-                    }),
-                }
-                Vec::new()
-            });
+                        match options.matvec_order {
+                            MatVecOrder::TermsFirst => b.for_n(n_terms as u64, |b, t| {
+                                b.for_n(dim as u64, |b, col| emit(b, t, col))
+                            }),
+                            MatVecOrder::RowsFirst => b.for_n(dim as u64, |b, row| {
+                                b.for_n(n_terms as u64, |b, t| emit(b, t, row))
+                            }),
+                        }
+                        Vec::new()
+                    },
+                );
+            } else if is_complex {
+                // Complex F64 MatVec: (in_re, in_im, out_re, out_im).
+                b.func(
+                    name,
+                    &[vector.clone(), vector.clone(), vector.clone(), vector],
+                    &[],
+                    &[],
+                    |b, args| {
+                        let (in_re, in_im, out_re, out_im) = (args[0], args[1], args[2], args[3]);
+                        let zero = b.f64(0.0);
+                        b.for_n(dim as u64, |b, i| {
+                            b.store(zero, out_re, i);
+                            b.store(zero, out_im, i);
+                        });
+                        if dim == 0 || n_terms == 0 {
+                            return Vec::new();
+                        }
+                        let states = b.get_global(&table("states"));
+                        let perm = (options.permutation == PermutationStorage::Table)
+                            .then(|| b.get_global(&table("perm")));
+                        let flips = (options.permutation == PermutationStorage::Compute)
+                            .then(|| b.get_global(&table("flips")));
+                        let group = b.get_global(&table("group"));
+                        let mask = b.get_global(&table("mask"));
+                        let coeff_re = b.get_global(&table("coeff_re"));
+                        let coeff_im = b.get_global(&table("coeff_im"));
+                        let dim_index = b.index(dim as i64);
+                        let (zero_i, one_i) = (b.i64(0), b.i64(1));
+                        let lookup_cell =
+                            (flips.is_some() && !full_basis).then(|| b.alloca(Type::I64, 1));
+                        let first = b.index(0);
+                        let emit = |b: &mut Builder, t: ValueId, index: ValueId| {
+                            let c_re = b.load(coeff_re, t);
+                            let c_im = b.load(coeff_im, t);
+                            let neg_c_re = b.un("arith.negf", c_re);
+                            let neg_c_im = b.un("arith.negf", c_im);
+                            let m = b.load(mask, t);
+                            let g = b.load(group, t);
+                            let g = b.cast("arith.index_cast", g, Type::Index);
+                            let mapped = emit_mapped_index(
+                                b,
+                                perm,
+                                flips,
+                                states,
+                                full_basis,
+                                lookup_cell,
+                                first,
+                                dim,
+                                dim_index,
+                                g,
+                                index,
+                            );
+                            let inside = b.cmpi(CmpI::Sge, mapped, zero_i);
+                            b.if_then(inside, |b| {
+                                let mapped = b.cast("arith.index_cast", mapped, Type::Index);
+                                let (col, row) = match options.matvec_order {
+                                    MatVecOrder::TermsFirst => (index, mapped),
+                                    MatVecOrder::RowsFirst => (mapped, index),
+                                };
+                                let ket = b.load(states, col);
+                                let under = b.bin("arith.andi", ket, m);
+                                let count = b.un("math.ctpop", under);
+                                let parity = b.bin("arith.andi", count, one_i);
+                                let odd = b.cmpi(CmpI::Eq, parity, one_i);
+                                let w_re = b.select(odd, neg_c_re, c_re);
+                                let w_im = b.select(odd, neg_c_im, c_im);
+                                let a_re = b.load(in_re, col);
+                                let a_im = b.load(in_im, col);
+                                // (w_re + i w_im) * (a_re + i a_im)
+                                let wr_ar = b.bin("arith.mulf", w_re, a_re);
+                                let wi_ai = b.bin("arith.mulf", w_im, a_im);
+                                let d_re = b.bin("arith.subf", wr_ar, wi_ai);
+                                let wr_ai = b.bin("arith.mulf", w_re, a_im);
+                                let wi_ar = b.bin("arith.mulf", w_im, a_re);
+                                let d_im = b.bin("arith.addf", wr_ai, wi_ar);
+                                let old_re = b.load(out_re, row);
+                                let old_im = b.load(out_im, row);
+                                let new_re = b.bin("arith.addf", old_re, d_re);
+                                let new_im = b.bin("arith.addf", old_im, d_im);
+                                b.store(new_re, out_re, row);
+                                b.store(new_im, out_im, row);
+                            });
+                        };
+                        match options.matvec_order {
+                            MatVecOrder::TermsFirst => b.for_n(n_terms as u64, |b, t| {
+                                b.for_n(dim as u64, |b, col| emit(b, t, col))
+                            }),
+                            MatVecOrder::RowsFirst => b.for_n(dim as u64, |b, row| {
+                                b.for_n(n_terms as u64, |b, t| emit(b, t, row))
+                            }),
+                        }
+                        Vec::new()
+                    },
+                );
+            } else {
+                // Real F64 MatVec: (input, output).
+                b.func(name, &[vector.clone(), vector], &[], &[], |b, args| {
+                    let (input, output) = (args[0], args[1]);
+                    let zero = b.f64(0.0);
+                    b.for_n(dim as u64, |b, i| b.store(zero, output, i));
+                    if dim == 0 || n_terms == 0 {
+                        return Vec::new();
+                    }
+                    let states = b.get_global(&table("states"));
+                    let perm = (options.permutation == PermutationStorage::Table)
+                        .then(|| b.get_global(&table("perm")));
+                    let flips = (options.permutation == PermutationStorage::Compute)
+                        .then(|| b.get_global(&table("flips")));
+                    let group = b.get_global(&table("group"));
+                    let mask = b.get_global(&table("mask"));
+                    let coeff = b.get_global(&table("coeff"));
+                    let dim_index = b.index(dim as i64);
+                    let (zero_i, one_i) = (b.i64(0), b.i64(1));
+                    let lookup_cell =
+                        (flips.is_some() && !full_basis).then(|| b.alloca(Type::I64, 1));
+                    let first = b.index(0);
+                    let emit = |b: &mut Builder, t: ValueId, index: ValueId| {
+                        let c = b.load(coeff, t);
+                        let minus_c = b.un("arith.negf", c);
+                        let m = b.load(mask, t);
+                        let g = b.load(group, t);
+                        let g = b.cast("arith.index_cast", g, Type::Index);
+                        let mapped = emit_mapped_index(
+                            b,
+                            perm,
+                            flips,
+                            states,
+                            full_basis,
+                            lookup_cell,
+                            first,
+                            dim,
+                            dim_index,
+                            g,
+                            index,
+                        );
+                        let inside = b.cmpi(CmpI::Sge, mapped, zero_i);
+                        b.if_then(inside, |b| {
+                            let mapped = b.cast("arith.index_cast", mapped, Type::Index);
+                            let (col, row) = match options.matvec_order {
+                                MatVecOrder::TermsFirst => (index, mapped),
+                                MatVecOrder::RowsFirst => (mapped, index),
+                            };
+                            let ket = b.load(states, col);
+                            let under = b.bin("arith.andi", ket, m);
+                            let count = b.un("math.ctpop", under);
+                            let parity = b.bin("arith.andi", count, one_i);
+                            let odd = b.cmpi(CmpI::Eq, parity, one_i);
+                            let weight = b.select(odd, minus_c, c);
+                            let amplitude = b.load(input, col);
+                            let delta = b.bin("arith.mulf", weight, amplitude);
+                            let old = b.load(output, row);
+                            let new = b.bin("arith.addf", old, delta);
+                            b.store(new, output, row);
+                        });
+                    };
+                    match options.matvec_order {
+                        MatVecOrder::TermsFirst => b.for_n(n_terms as u64, |b, t| {
+                            b.for_n(dim as u64, |b, col| emit(b, t, col))
+                        }),
+                        MatVecOrder::RowsFirst => b.for_n(dim as u64, |b, row| {
+                            b.for_n(n_terms as u64, |b, t| emit(b, t, row))
+                        }),
+                    }
+                    Vec::new()
+                });
+            }
         }
         TirKernel::SeriesTable { coeffs, .. } => {
             let n = coeffs.len();
@@ -487,6 +685,149 @@ fn lower_into(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn emit_mapped_index(
+    b: &mut Builder,
+    perm: Option<ValueId>,
+    flips: Option<ValueId>,
+    states: ValueId,
+    full_basis: bool,
+    lookup_cell: Option<ValueId>,
+    first: ValueId,
+    dim: usize,
+    dim_index: ValueId,
+    g: ValueId,
+    index: ValueId,
+) -> ValueId {
+    if let Some(perm) = perm {
+        let base = b.bin("arith.muli", g, dim_index);
+        let at = b.bin("arith.addi", base, index);
+        b.load(perm, at)
+    } else {
+        let flip = b.load(flips.expect("computed permutation"), g);
+        let state = b.load(states, index);
+        let target = b.bin("arith.xori", state, flip);
+        if full_basis {
+            target
+        } else {
+            let cell = lookup_cell.expect("sector lookup cell");
+            let missing = b.i64(-1);
+            b.store(missing, cell, first);
+            b.for_n(dim as u64, |b, candidate| {
+                let state = b.load(states, candidate);
+                let same = b.cmpi(CmpI::Eq, state, target);
+                b.if_then(same, |b| {
+                    let found = b.cast("arith.index_cast", candidate, Type::I64);
+                    b.store(found, cell, first);
+                });
+            });
+            b.load(cell, first)
+        }
+    }
+}
+
+/// Knuth TwoSum: exact `(s, e)` with `s + e = a + b`.
+fn emit_two_sum(b: &mut Builder, a: ValueId, rhs: ValueId) -> (ValueId, ValueId) {
+    let s = b.bin("arith.addf", a, rhs);
+    let bb = b.bin("arith.subf", s, a);
+    let s_minus_bb = b.bin("arith.subf", s, bb);
+    let err_a = b.bin("arith.subf", a, s_minus_bb);
+    let err_b = b.bin("arith.subf", rhs, bb);
+    let e = b.bin("arith.addf", err_a, err_b);
+    (s, e)
+}
+
+/// Double-double addition: `(a_hi, a_lo) + (b_hi, b_lo)`.
+fn emit_dd_add(
+    b: &mut Builder,
+    (a_hi, a_lo): (ValueId, ValueId),
+    (b_hi, b_lo): (ValueId, ValueId),
+) -> (ValueId, ValueId) {
+    let (s, e) = emit_two_sum(b, a_hi, b_hi);
+    let lo_sum = b.bin("arith.addf", a_lo, b_lo);
+    let e2 = b.bin("arith.addf", e, lo_sum);
+    emit_two_sum(b, s, e2)
+}
+
+/// Dekker/Veltkamp TwoProd: exact `(p, err)` with `p + err = a * b`.
+fn emit_two_prod_dekker(b: &mut Builder, a: ValueId, rhs: ValueId) -> (ValueId, ValueId) {
+    let splitter = b.f64(134_217_729.0); // 2^27 + 1
+    let p = b.bin("arith.mulf", a, rhs);
+    let ca = b.bin("arith.mulf", splitter, a);
+    let ca_minus_a = b.bin("arith.subf", ca, a);
+    let a_hi = b.bin("arith.subf", ca, ca_minus_a);
+    let a_lo = b.bin("arith.subf", a, a_hi);
+    let cb = b.bin("arith.mulf", splitter, rhs);
+    let cb_minus_b = b.bin("arith.subf", cb, rhs);
+    let b_hi = b.bin("arith.subf", cb, cb_minus_b);
+    let b_lo = b.bin("arith.subf", rhs, b_hi);
+    let ah_bh = b.bin("arith.mulf", a_hi, b_hi);
+    let t1 = b.bin("arith.subf", ah_bh, p);
+    let ah_bl = b.bin("arith.mulf", a_hi, b_lo);
+    let t2 = b.bin("arith.addf", t1, ah_bl);
+    let al_bh = b.bin("arith.mulf", a_lo, b_hi);
+    let t3 = b.bin("arith.addf", t2, al_bh);
+    let al_bl = b.bin("arith.mulf", a_lo, b_lo);
+    let err = b.bin("arith.addf", t3, al_bl);
+    (p, err)
+}
+
+/// Double-double multiplication: `(a_hi, a_lo) * (b_hi, b_lo)`.
+fn emit_dd_mul(
+    b: &mut Builder,
+    (a_hi, a_lo): (ValueId, ValueId),
+    (b_hi, b_lo): (ValueId, ValueId),
+) -> (ValueId, ValueId) {
+    let (p, e) = emit_two_prod_dekker(b, a_hi, b_hi);
+    let ah_bl = b.bin("arith.mulf", a_hi, b_lo);
+    let al_bh = b.bin("arith.mulf", a_lo, b_hi);
+    let cross = b.bin("arith.addf", ah_bl, al_bh);
+    let e2 = b.bin("arith.addf", e, cross);
+    emit_two_sum(b, p, e2)
+}
+
+/// Split an exact rational coefficient into a double-double `(hi, lo)` pair.
+fn rational_to_dd(r: &weyl_num::Rational, phase: Phase) -> (f64, f64) {
+    let sign = match phase {
+        Phase::MinusOne => -1.0,
+        _ => 1.0,
+    };
+    let hi = r.to_f64();
+    // Compute exact remainder `r - hi` in rational arithmetic to capture bits 54..106.
+    let lo = if let Some(hi_rat) = f64_to_exact_rational(hi) {
+        (r.clone() - hi_rat).to_f64()
+    } else {
+        0.0
+    };
+    (sign * hi, sign * lo)
+}
+
+fn f64_to_exact_rational(x: f64) -> Option<weyl_num::Rational> {
+    if !x.is_finite() {
+        return None;
+    }
+    if x == 0.0 {
+        return Some(weyl_num::Rational::zero());
+    }
+    let bits = x.to_bits();
+    let sign = if (bits >> 63) != 0 { -1i64 } else { 1i64 };
+    let exp_bits = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & ((1u64 << 52) - 1);
+    let (mant, exp) = if exp_bits == 0 {
+        (frac as i64, 1 - 1023 - 52)
+    } else {
+        ((frac | (1u64 << 52)) as i64, exp_bits - 1023 - 52)
+    };
+    let signed_mant = weyl_num::Rational::from_i64(sign * mant);
+    if exp >= 0 {
+        let shift = num_bigint::BigInt::from(1u8) << (exp as usize);
+        Some(signed_mant * weyl_num::Rational::new(shift, num_bigint::BigInt::from(1u8)).ok()?)
+    } else {
+        let denom = num_bigint::BigInt::from(1u8) << ((-exp) as usize);
+        Some(signed_mant * weyl_num::Rational::new(num_bigint::BigInt::from(1u8), denom).ok()?)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use weyl_canonical::PauliWord;
@@ -574,10 +915,7 @@ mod tests {
             terms: vec![term(1, 2, Phase::One, &[(1, Y)])],
             precision: Precision::F64,
         };
-        assert!(matches!(
-            lower(&imaginary, "imaginary"),
-            Err(LowerError::Complex)
-        ));
+        let _ = checked(&imaginary, "imaginary");
         let module = checked(&full, "h_full");
         for seed in 1..5 {
             let v = vector(8, seed);
@@ -698,9 +1036,90 @@ mod tests {
             terms: Vec::new(),
             precision: Precision::DoubleDouble,
         };
-        assert_eq!(lower(&dd, "h"), Err(LowerError::DoubleDouble));
+        assert!(lower(&dd, "h").is_ok());
         assert!(matches!(lower(&dd, "2h"), Err(LowerError::Name(_))));
         assert!(matches!(lower(&dd, "h-1"), Err(LowerError::Name(_))));
+    }
+
+    #[test]
+    fn complex_and_double_double_matvec_lower_and_execute() {
+        use weyl_canonical::{PauliAxis, PauliWord};
+        use weyl_tir::PauliTerm;
+
+        // 1. Complex MatVec: H = σ^y on 1 qubit ([[0, -i], [i, 0]]).
+        let complex_kernel = TirKernel::MatVec {
+            basis: SectorBasis::full(1),
+            terms: vec![PauliTerm {
+                coeff: Rational::from_i64(1),
+                phase: Phase::One,
+                word: PauliWord::single(0, PauliAxis::Y),
+            }],
+            precision: Precision::F64,
+        };
+        let cmod = checked(&complex_kernel, "h_y");
+        let mut it = Interpreter::new(&cmod);
+        // Apply Y to |0⟩ = (1 + 0i, 0 + 0i) -> i|1⟩ = (0 + 0i, 0 + 1i).
+        let in_re = it.add_buffer(Buffer::F64(vec![1.0, 0.0]));
+        let in_im = it.add_buffer(Buffer::F64(vec![0.0, 0.0]));
+        let out_re = it.add_buffer(Buffer::F64(vec![0.0, 0.0]));
+        let out_im = it.add_buffer(Buffer::F64(vec![0.0, 0.0]));
+        it.call(
+            "h_y",
+            &[
+                RtValue::MemRef(in_re),
+                RtValue::MemRef(in_im),
+                RtValue::MemRef(out_re),
+                RtValue::MemRef(out_im),
+            ],
+        )
+        .unwrap();
+        assert_eq!(it.f64_buffer(out_re), &[0.0, 0.0]);
+        assert_eq!(it.f64_buffer(out_im), &[0.0, 1.0]);
+
+        // 2. DoubleDouble MatVec: H = (1/3) Z + 10^16 I - 10^16 I preserves 1/3 with >100-bit precision.
+        let dd_kernel = TirKernel::MatVec {
+            basis: SectorBasis::full(1),
+            terms: vec![
+                PauliTerm {
+                    coeff: Rational::from_i64(1_000_000_000_000_000),
+                    phase: Phase::One,
+                    word: PauliWord::identity(),
+                },
+                PauliTerm {
+                    coeff: Rational::new_i64(1, 3).unwrap(),
+                    phase: Phase::One,
+                    word: PauliWord::single(0, PauliAxis::Z),
+                },
+                PauliTerm {
+                    coeff: Rational::from_i64(-1_000_000_000_000_000),
+                    phase: Phase::One,
+                    word: PauliWord::identity(),
+                },
+            ],
+            precision: Precision::DoubleDouble,
+        };
+        let ddmod = checked(&dd_kernel, "h_dd");
+        let mut it = Interpreter::new(&ddmod);
+        let in_hi = it.add_buffer(Buffer::F64(vec![1.0, 1.0]));
+        let in_lo = it.add_buffer(Buffer::F64(vec![0.0, 0.0]));
+        let out_hi = it.add_buffer(Buffer::F64(vec![0.0, 0.0]));
+        let out_lo = it.add_buffer(Buffer::F64(vec![0.0, 0.0]));
+        it.call(
+            "h_dd",
+            &[
+                RtValue::MemRef(in_hi),
+                RtValue::MemRef(in_lo),
+                RtValue::MemRef(out_hi),
+                RtValue::MemRef(out_lo),
+            ],
+        )
+        .unwrap();
+        // Plain f64 would lose ~15 digits of 1/3 when adding +1e15 then -1e15;
+        // DoubleDouble retains full accuracy!
+        let v0 = it.f64_buffer(out_hi)[0] + it.f64_buffer(out_lo)[0];
+        let v1 = it.f64_buffer(out_hi)[1] + it.f64_buffer(out_lo)[1];
+        assert!((v0 - 1.0 / 3.0).abs() < 1e-15, "v0 = {v0}");
+        assert!((v1 + 1.0 / 3.0).abs() < 1e-15, "v1 = {v1}");
     }
 
     #[test]

@@ -6,6 +6,7 @@
 //! `weylc`, which owns the Pass Manager behind [`ActionHandler`].
 
 pub mod replay;
+pub mod server;
 pub mod sha256;
 
 use schemars::JsonSchema;
@@ -14,8 +15,9 @@ use weyl_hir::DeriveGraph;
 use weyl_syntax::Diagnostic;
 use weyl_types::Err;
 
-pub const ACTION_SCHEMA: &str = "weyl.action";
-pub const TELEMETRY_SCHEMA: &str = "weyl.telemetry";
+pub const ACTION_SCHEMA: &str = "weyl.action/v1";
+pub const LEGACY_ACTION_SCHEMA: &str = "weyl.action";
+pub const TELEMETRY_SCHEMA: &str = "weyl.telemetry/v1";
 
 /// Resource budget governing a compiler / LLM sandbox session.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -72,6 +74,8 @@ pub enum ActionKind {
     ScheduleSubmit,
     #[serde(rename = "rewrite.propose", alias = "rewrite_propose")]
     RewritePropose,
+    #[serde(rename = "lean.tool", alias = "lean_tool")]
+    LeanTool,
 }
 
 /// Sandboxed action envelope (`weyl.action`).
@@ -90,7 +94,7 @@ pub struct ActionEnvelope {
 
 impl ActionEnvelope {
     pub fn validate(&self) -> Result<(), String> {
-        if self.schema != ACTION_SCHEMA {
+        if self.schema != ACTION_SCHEMA && self.schema != LEGACY_ACTION_SCHEMA {
             return Err(format!(
                 "unsupported action schema `{}`, expected `{ACTION_SCHEMA}`",
                 self.schema
@@ -109,6 +113,9 @@ impl ActionEnvelope {
             }
             ActionKind::RewritePropose if !self.plan.is_empty() => {
                 Err("a rewrite.propose action carries no plan".to_string())
+            }
+            ActionKind::LeanTool if self.plan.len() != 1 => {
+                Err("a lean.tool action carries exactly one tool step".to_string())
             }
             _ => Ok(()),
         }
@@ -249,9 +256,9 @@ mod tests {
         // An empty plan schedules nothing.
         assert!(env.validate().is_err());
 
-        // The reference example action parses as written.
+        // The reference example action parses as written (both v1 and legacy schema).
         let text = r#"{
-          "schema": "weyl.action",
+          "schema": "weyl.action/v1",
           "kind": "schedule.submit",
           "graph": "toric_boundary@a1b2c3",
           "plan": [
@@ -266,5 +273,9 @@ mod tests {
         assert_eq!(env.kind, ActionKind::ScheduleSubmit);
         assert_eq!(env.budget.wall_minutes, Some(30));
         assert_eq!(env.budget.max_mem_gb, None);
+
+        let legacy: ActionEnvelope =
+            serde_json::from_str(&text.replace("weyl.action/v1", "weyl.action")).unwrap();
+        assert!(legacy.validate().is_ok());
     }
 }

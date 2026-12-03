@@ -212,6 +212,56 @@ enum Run {
     File(SpillFile),
 }
 
+/// Copy the record at `*pos` of a contiguous run (in memory or memory-mapped) into
+/// `header`/`body`, advancing `*pos`. `Ok(false)` at the end of the run; a truncated or
+/// malformed record is an error rather than a panic, since a spill file may be damaged.
+fn slice_record(
+    data: &[u8],
+    pos: &mut usize,
+    header: &mut [u8; HEADER_BYTES],
+    body: &mut Vec<u8>,
+) -> io::Result<bool> {
+    if *pos >= data.len() {
+        return Ok(false);
+    }
+    let truncated = || {
+        io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "a spilled run ends inside a record",
+        )
+    };
+    let head = data.get(*pos..*pos + HEADER_BYTES).ok_or_else(truncated)?;
+    header.copy_from_slice(head);
+    let len = rec_len(header, 0);
+    if len < HEADER_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "a spilled record is shorter than its header",
+        ));
+    }
+    let rest = data
+        .get(*pos + HEADER_BYTES..*pos + len)
+        .ok_or_else(truncated)?;
+    body.clear();
+    body.extend_from_slice(rest);
+    *pos += len;
+    Ok(true)
+}
+
+/// Map a finished spill file read-only. `None` when the platform or filesystem cannot map
+/// it (or it is empty), in which case the caller falls back to buffered reads.
+fn map_spill(path: &std::path::Path) -> io::Result<Option<memmap2::Mmap>> {
+    let file = File::open(path)?;
+    if file.metadata()?.len() == 0 {
+        return Ok(None);
+    }
+    // SAFETY: spill files are private to this process: each is created under a unique
+    // name, written completely and closed before it is opened for reading, never written
+    // again, and only removed after every reader (and so this mapping) is dropped. The
+    // mapping is read-only and every access goes through bounds-checked slicing.
+    Ok(unsafe { memmap2::Mmap::map(&file) }.ok())
+}
+
 /// Reads the records of one run in order.
 struct Cursor<'a> {
     src: Src<'a>,
@@ -225,6 +275,7 @@ struct Cursor<'a> {
 
 enum Src<'a> {
     Mem { data: &'a [u8], pos: usize },
+    Mapped { map: memmap2::Mmap, pos: usize },
     File(BufReader<File>),
 }
 
@@ -232,7 +283,10 @@ impl<'a> Cursor<'a> {
     fn open(run: &'a Run, k: usize) -> io::Result<Self> {
         let src = match run {
             Run::Mem(data) => Src::Mem { data, pos: 0 },
-            Run::File(f) => Src::File(BufReader::with_capacity(1 << 16, File::open(&f.path)?)),
+            Run::File(f) => match map_spill(&f.path)? {
+                Some(map) => Src::Mapped { map, pos: 0 },
+                None => Src::File(BufReader::with_capacity(1 << 16, File::open(&f.path)?)),
+            },
         };
         let mut c = Self {
             src,
@@ -251,16 +305,16 @@ impl<'a> Cursor<'a> {
         let mut header = [0u8; HEADER_BYTES];
         match &mut self.src {
             Src::Mem { data, pos } => {
-                if *pos >= data.len() {
+                if !slice_record(data, pos, &mut header, &mut self.body)? {
                     self.live = false;
                     return Ok(());
                 }
-                header.copy_from_slice(&data[*pos..*pos + HEADER_BYTES]);
-                let len = rec_len(&header, 0);
-                self.body.clear();
-                self.body
-                    .extend_from_slice(&data[*pos + HEADER_BYTES..*pos + len]);
-                *pos += len;
+            }
+            Src::Mapped { map, pos } => {
+                if !slice_record(map, pos, &mut header, &mut self.body)? {
+                    self.live = false;
+                    return Ok(());
+                }
             }
             Src::File(reader) => {
                 let mut filled = 0;
@@ -693,6 +747,263 @@ impl<F: WireCoeff> SortingSink<F> {
         self.stats.terms_out = records.len() as u64;
         Ok((Stream::from_sorted(records, self.n_primes), self.stats))
     }
+
+    /// Merge all runs and stream normalized [`TermRecord`]s directly to `emit` without
+    /// materializing the full output in memory.
+    pub fn finish_to_callback(
+        mut self,
+        mut emit: impl FnMut(TermRecord<F>) -> io::Result<()>,
+    ) -> Result<SortStats, CasError> {
+        if let Some(e) = self.error.take() {
+            return Err(e);
+        }
+        self.flush()?;
+        self.buf = Vec::new();
+        self.offsets = Vec::new();
+        while self.runs.len() > FAN_IN {
+            let group: Vec<Run> = self.runs.drain(..FAN_IN).collect();
+            let merged = self.merge_to_run(&group)?;
+            drop(group);
+            self.runs.push(merged);
+            self.stats.merge_passes += 1;
+        }
+        let ctx = self.ctx.clone();
+        let mut count = 0u64;
+        merge_runs::<F>(&self.runs, &ctx, &mut |flag, coeff, mono| {
+            let coeff = coeff
+                .iter()
+                .zip(&ctx)
+                .map(|(&w, &c)| F::from_word(w, c))
+                .collect();
+            count += 1;
+            emit(TermRecord::new(coeff, mono.to_vec(), flag != 0))
+        })?;
+        self.runs.clear();
+        self.stats.terms_out = count;
+        Ok(self.stats)
+    }
+
+    /// Finish external-memory merge into a lazy [`SortedStream`] backed by a single merged
+    /// run (kept on disk when a spill directory is active) without materializing a `Vec` of
+    /// all output terms in memory.
+    pub fn finish_streaming(mut self) -> Result<(SortedStream<F>, SortStats), CasError> {
+        if let Some(e) = self.error.take() {
+            return Err(e);
+        }
+        self.flush()?;
+        self.buf = Vec::new();
+        self.offsets = Vec::new();
+        while self.runs.len() > FAN_IN {
+            let group: Vec<Run> = self.runs.drain(..FAN_IN).collect();
+            let merged = self.merge_to_run(&group)?;
+            drop(group);
+            self.runs.push(merged);
+            self.stats.merge_passes += 1;
+        }
+
+        let ctx = self.ctx.clone();
+        let mut terms_out = 0u64;
+        let final_run = if self.runs.is_empty() {
+            Run::Mem(Vec::new())
+        } else if self.runs.len() == 1 {
+            // Single run already sorted and merged; count records lazily or reuse directly.
+            let run = self.runs.pop().unwrap();
+            // Count output terms for stats without keeping them in memory.
+            let mut cur = Cursor::open(&run, ctx.len())?;
+            while cur.live {
+                terms_out += 1;
+                cur.advance()?;
+            }
+            run
+        } else {
+            let runs = std::mem::take(&mut self.runs);
+            let merged = match self.spill.clone() {
+                Some(dir) => {
+                    std::fs::create_dir_all(&dir)?;
+                    let file = SpillFile {
+                        path: self.spill_path(&dir),
+                    };
+                    let mut writer = BufWriter::with_capacity(1 << 16, File::create(&file.path)?);
+                    let mut record = Vec::new();
+                    let mut bytes = 0u64;
+                    merge_runs::<F>(&runs, &ctx, &mut |flag, coeff, mono| {
+                        record.clear();
+                        write_record(&mut record, flag, coeff, mono);
+                        bytes += record.len() as u64;
+                        terms_out += 1;
+                        writer.write_all(&record)
+                    })?;
+                    writer.flush()?;
+                    self.stats.spilled_runs += 1;
+                    self.stats.spilled_bytes += bytes;
+                    Run::File(file)
+                }
+                None => {
+                    let mut out = Vec::new();
+                    merge_runs::<F>(&runs, &ctx, &mut |flag, coeff, mono| {
+                        write_record(&mut out, flag, coeff, mono);
+                        terms_out += 1;
+                        Ok(())
+                    })?;
+                    Run::Mem(out)
+                }
+            };
+            drop(runs);
+            merged
+        };
+
+        self.stats.terms_out = terms_out;
+        let stream = SortedStream::open(final_run, ctx, self.n_primes)?;
+        Ok((stream, self.stats))
+    }
+}
+
+/// Lazy iterator over a merged sorted run (either in-memory or disk-backed spill file).
+///
+/// Dropping a disk-backed [`SortedStream`] automatically removes its temporary spill file.
+pub struct SortedStream<F: WireCoeff> {
+    /// Kept alive so the spill file stays on disk while `reader` reads it.
+    _run: Run,
+    disk_backed: bool,
+    reader: OwnedSrc,
+    ctx: Vec<F::Ctx>,
+    n_primes: usize,
+    body: Vec<u8>,
+    done: bool,
+    _marker: PhantomData<F>,
+}
+
+enum OwnedSrc {
+    Mem { data: Vec<u8>, pos: usize },
+    Mapped { map: memmap2::Mmap, pos: usize },
+    File(BufReader<File>),
+}
+
+impl<F: WireCoeff> SortedStream<F> {
+    fn open(run: Run, ctx: Vec<F::Ctx>, n_primes: usize) -> Result<Self, CasError> {
+        let (disk_backed, reader, kept_run) = match run {
+            Run::Mem(data) => (false, OwnedSrc::Mem { data, pos: 0 }, Run::Mem(Vec::new())),
+            Run::File(f) => {
+                let reader = match map_spill(&f.path)? {
+                    Some(map) => OwnedSrc::Mapped { map, pos: 0 },
+                    None => OwnedSrc::File(BufReader::with_capacity(1 << 16, File::open(&f.path)?)),
+                };
+                (true, reader, Run::File(f))
+            }
+        };
+        Ok(Self {
+            _run: kept_run,
+            disk_backed,
+            reader,
+            ctx,
+            n_primes,
+            body: Vec::new(),
+            done: false,
+            _marker: PhantomData,
+        })
+    }
+
+    /// Whether this stream is backed by an on-disk spill file rather than an in-memory buffer.
+    pub fn is_disk_backed(&self) -> bool {
+        self.disk_backed
+    }
+
+    pub fn n_primes(&self) -> usize {
+        self.n_primes
+    }
+
+    /// Materialize the remaining records into an in-memory [`Stream`].
+    pub fn collect_stream(self) -> Result<Stream<F>, CasError> {
+        let n_primes = self.n_primes;
+        let mut records = Vec::new();
+        for item in self {
+            records.push(item?);
+        }
+        Ok(Stream::from_sorted(records, n_primes))
+    }
+}
+
+impl<F: WireCoeff> Iterator for SortedStream<F> {
+    type Item = Result<TermRecord<F>, CasError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let mut header = [0u8; HEADER_BYTES];
+        match &mut self.reader {
+            OwnedSrc::Mem { data, pos } => {
+                match slice_record(data, pos, &mut header, &mut self.body) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        self.done = true;
+                        return None;
+                    }
+                    Err(e) => {
+                        self.done = true;
+                        return Some(Err(CasError::Io(e)));
+                    }
+                }
+            }
+            OwnedSrc::Mapped { map, pos } => {
+                match slice_record(map, pos, &mut header, &mut self.body) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        self.done = true;
+                        return None;
+                    }
+                    Err(e) => {
+                        self.done = true;
+                        return Some(Err(CasError::Io(e)));
+                    }
+                }
+            }
+            OwnedSrc::File(reader) => {
+                let mut filled = 0;
+                while filled < HEADER_BYTES {
+                    match reader.read(&mut header[filled..]) {
+                        Ok(0) => break,
+                        Ok(n) => filled += n,
+                        Err(e) => {
+                            self.done = true;
+                            return Some(Err(CasError::Io(e)));
+                        }
+                    }
+                }
+                if filled == 0 {
+                    self.done = true;
+                    return None;
+                }
+                if filled < HEADER_BYTES {
+                    self.done = true;
+                    return Some(Err(CasError::Io(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "a spilled run ends inside a record header",
+                    ))));
+                }
+                let len = rec_len(&header, 0);
+                self.body.resize(len - HEADER_BYTES, 0);
+                if let Err(e) = reader.read_exact(&mut self.body) {
+                    self.done = true;
+                    return Some(Err(CasError::Io(e)));
+                }
+            }
+        }
+        let flag = rec_flag(&header, 0);
+        let mono_len = rec_mono_len(&header, 0);
+        let k = self.ctx.len();
+        let mut coeff = Vec::with_capacity(k);
+        for (slot, &c) in self.ctx.iter().enumerate() {
+            let w = u64::from_le_bytes(
+                self.body[8 * slot..8 * slot + 8]
+                    .try_into()
+                    .expect("8 bytes"),
+            );
+            coeff.push(F::from_word(w, c));
+        }
+        let mono = self.body[8 * k..8 * k + mono_len].to_vec();
+        Some(Ok(TermRecord::new(coeff, mono, flag != 0)))
+    }
 }
 
 impl<F: WireCoeff> TermSink<F> for SortingSink<F> {
@@ -751,4 +1062,38 @@ pub fn wire_bytes<F: WireCoeff>(s: &Stream<F>) -> Vec<u8> {
         write_record(&mut out, flag, &words, &rec.mono);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mapped_spill_reads_records_and_rejects_truncation() {
+        let mut buf = Vec::new();
+        write_record(&mut buf, 0, &[7], b"ab");
+        write_record(&mut buf, 1, &[9], b"c");
+        let path = std::env::temp_dir().join(format!("weyl-sort-map-{}", std::process::id()));
+        std::fs::write(&path, &buf).unwrap();
+        let map = map_spill(&path)
+            .unwrap()
+            .expect("a non-empty spill file maps");
+        let (mut pos, mut header, mut body) = (0, [0u8; HEADER_BYTES], Vec::new());
+        assert!(slice_record(&map, &mut pos, &mut header, &mut body).unwrap());
+        assert_eq!(rec_flag(&header, 0), 0);
+        assert!(slice_record(&map, &mut pos, &mut header, &mut body).unwrap());
+        assert_eq!(rec_flag(&header, 0), 1);
+        assert!(!slice_record(&map, &mut pos, &mut header, &mut body).unwrap());
+        drop(map);
+        // A damaged file is an error, not a panic.
+        std::fs::write(&path, &buf[..buf.len() - 1]).unwrap();
+        let map = map_spill(&path).unwrap().unwrap();
+        let mut pos = 0;
+        assert!(slice_record(&map, &mut pos, &mut header, &mut body).unwrap());
+        assert!(slice_record(&map, &mut pos, &mut header, &mut body).is_err());
+        drop(map);
+        std::fs::write(&path, b"").unwrap();
+        assert!(map_spill(&path).unwrap().is_none());
+        let _ = std::fs::remove_file(&path);
+    }
 }

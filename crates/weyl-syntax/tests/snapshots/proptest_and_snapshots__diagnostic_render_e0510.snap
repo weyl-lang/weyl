@@ -1,0 +1,10 @@
+---
+source: crates/weyl-syntax/tests/proptest_and_snapshots.rs
+expression: diag.render(&sources)
+---
+error[E0510]: physical dimension mismatch in addition: energy vs length
+  --> demo.weyl:4:14
+   |
+ 4 | define bad ≔ J + a
+   |              ^^^^^ incompatible physical dimensions
+   = help: check units or declare a natural-unit relation

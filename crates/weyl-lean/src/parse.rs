@@ -590,10 +590,19 @@ pub fn parse_theorem(text: &str, default_name: &str) -> Result<Theorem, ParseErr
                     {
                         scope.cocycles.push(param.clone());
                         Kind::Cocycle(on.trim().to_string())
+                    } else if kind_text == "fusion category" {
+                        Kind::FusionCategory
+                    } else if kind_text == "Topo" || kind_text == "modular tensor category" {
+                        Kind::Topo
+                    } else if let Some(of) = kind_text
+                        .strip_prefix("LagAlg in ")
+                        .or_else(|| kind_text.strip_prefix("Lagrangian algebra in "))
+                    {
+                        Kind::LagAlg(of.trim().to_string())
                     } else {
                         return Err(ParseError {
                             message: format!(
-                                "`{kind_text}` is not a kind a theorem can quantify over (finite group, subgroup of G, abelian subgroup of G, 2-cocycle on H valued in U(1))"
+                                "`{kind_text}` is not a kind a theorem can quantify over (finite group, subgroup of G, abelian subgroup of G, 2-cocycle on H valued in U(1), fusion category, Topo, LagAlg in C)"
                             ),
                             unbound: None,
                             not_a_kind: true,
@@ -690,9 +699,14 @@ pub fn parse_theorem(text: &str, default_name: &str) -> Result<Theorem, ParseErr
                         }
                         _ => return Err(ParseError::new("expected `by axiom cite(\"…\")`")),
                     }
+                } else if clause == "by" && word(0, "lean") {
+                    match &toks[1..] {
+                        [Tok::Text(path)] => ProofSource::LeanFile { path: path.clone() },
+                        _ => return Err(ParseError::new("expected `by lean \"path/Foo.lean\"`")),
+                    }
                 } else {
                     return Err(ParseError::new(
-                        "expected `prove automatically within <duration>` or `by axiom cite(\"…\")`",
+                        "expected `prove automatically within <duration>`, `by axiom cite(\"…\")`, or `by lean \"path/Foo.lean\"`",
                     ));
                 };
             }
@@ -882,5 +896,32 @@ mod tests {
                 cite: "Kitaev 2003".to_string()
             }
         );
+
+        // External handwritten Lean proof + fusion category / Topo / LagAlg kinds.
+        let ext = parse_theorem(
+            "theorem topo_bdy:\n  for all G : finite group, F : fusion category, C : Topo, A : LagAlg in C\n  claim for all g, h ∈ G: S[S[S[S[F[g, h]]]]] = F[g, h]\n  by lean \"proofs/TopoBdy.lean\"",
+            "fallback",
+        )
+        .unwrap();
+        assert_eq!(ext.name, "topo_bdy");
+        assert_eq!(
+            ext.proof,
+            ProofSource::LeanFile {
+                path: "proofs/TopoBdy.lean".to_string()
+            }
+        );
+        assert!(ext.params.iter().any(|p| p.kind == Kind::FusionCategory));
+        assert!(ext.params.iter().any(|p| p.kind == Kind::Topo));
+        assert!(
+            ext.params
+                .iter()
+                .any(|p| p.kind == Kind::LagAlg("C".to_string()))
+        );
+
+        let translated = crate::translate::translate_claim(&ext, &ext.claims[0]).unwrap();
+        let sig = translated.statement.signature();
+        assert!(sig.contains("WeylLib.Topo.FusionCategory F"));
+        assert!(sig.contains("WeylLib.Topo.ModularCategory C"));
+        assert!(sig.contains("WeylLib.Topo.LagrangianAlgebra C"));
     }
 }

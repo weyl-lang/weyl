@@ -377,7 +377,7 @@ fn push_templates(
     // Only operators become templates.
     if !matches!(
         hir.types.get_expr(term.body).map(|t| &t.ty),
-        Some(Ty::Op(_)) | None
+        Some(Ty::Ham(weyl_types::HamTy::Op(_))) | None
     ) {
         return;
     }

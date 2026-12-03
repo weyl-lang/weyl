@@ -804,6 +804,9 @@ pub enum SearchFailure {
     Budget { states: usize },
     /// The two sides do not have the same boundary.
     Boundary,
+    /// A chain was reconstructed but did not replay to the goal; it is discarded
+    /// (fail closed) rather than returned unchecked.
+    Unverified { error: String },
 }
 
 fn neighbours(
@@ -940,6 +943,125 @@ pub fn search(
             queues[side].push_back(next);
         }
     }
+}
+
+/// Union-find saturation search for string-diagram equivalence over DPO rewrites.
+///
+/// Each node is a *whole* layered diagram (there is no hash-consing of subdiagrams and
+/// no congruence closure: an e-class is a set of whole diagrams proven equal). Rounds
+/// expand every newly discovered diagram by interchange (`Exchange`) and DPO subdiagram
+/// replacement (`Rule`) restricted to `allowed`, merging the endpoints in a union-find
+/// and recording each merge as a justification edge. When `lhs` and `rhs` share a
+/// class, the chain is read off the justification forest and checked with
+/// [`Proof::proves`]; a chain that fails to replay is reported as
+/// [`SearchFailure::Unverified`], never returned.
+pub fn search_egraph(
+    signature: &Signature,
+    rules: &[Rule],
+    allowed: Option<&[usize]>,
+    lhs: &Diagram,
+    rhs: &Diagram,
+    limits: SearchLimits,
+) -> Result<Proof, SearchFailure> {
+    if lhs.dom != rhs.dom || signature.codomain(lhs) != signature.codomain(rhs) {
+        return Err(SearchFailure::Boundary);
+    }
+    if lhs == rhs {
+        return Ok(Proof {
+            start: lhs.clone(),
+            steps: Vec::new(),
+        });
+    }
+    let everything: Vec<usize> = (0..rules.len()).collect();
+    let allowed = allowed.unwrap_or(&everything);
+    let max_layers = lhs.layers.len().max(rhs.layers.len()) + limits.slack;
+
+    // Indexed diagram table + union-find + undirected justification graph.
+    let mut diagrams: Vec<Diagram> = vec![lhs.clone(), rhs.clone()];
+    let mut id_of: HashMap<Diagram, usize> =
+        HashMap::from([(lhs.clone(), 0usize), (rhs.clone(), 1usize)]);
+    let mut parent: Vec<usize> = vec![0, 1];
+    // Proof forest: adjacency list of `(neighbor_id, step_from_u_to_v)`.
+    let mut edges: Vec<Vec<(usize, Step)>> = vec![Vec::new(), Vec::new()];
+
+    let find = |parent: &mut [usize], mut x: usize| -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    };
+
+    let mut frontier: Vec<usize> = vec![0, 1];
+    while !frontier.is_empty() {
+        let mut next_frontier = Vec::new();
+        for u in frontier {
+            let cur = diagrams[u].clone();
+            for (step, next) in neighbours(signature, rules, allowed, &cur, limits, max_layers) {
+                let v = if let Some(&existing) = id_of.get(&next) {
+                    existing
+                } else {
+                    if diagrams.len() >= limits.max_states {
+                        return Err(SearchFailure::Budget {
+                            states: diagrams.len(),
+                        });
+                    }
+                    let id = diagrams.len();
+                    diagrams.push(next.clone());
+                    id_of.insert(next, id);
+                    parent.push(id);
+                    edges.push(Vec::new());
+                    next_frontier.push(id);
+                    id
+                };
+                let ru = find(&mut parent, u);
+                let rv = find(&mut parent, v);
+                if ru != rv {
+                    parent[ru] = rv;
+                    edges[u].push((v, step));
+                    edges[v].push((u, step.inverse()));
+                    if find(&mut parent, 0) == find(&mut parent, 1) {
+                        // Extract shortest path from 0 (lhs) to 1 (rhs) in the proof forest.
+                        let mut prev: Vec<Option<(usize, Step)>> = vec![None; diagrams.len()];
+                        let mut visited = vec![false; diagrams.len()];
+                        let mut q = VecDeque::from([0usize]);
+                        visited[0] = true;
+                        while let Some(curr) = q.pop_front() {
+                            if curr == 1 {
+                                break;
+                            }
+                            for &(nb, st) in &edges[curr] {
+                                if !visited[nb] {
+                                    visited[nb] = true;
+                                    prev[nb] = Some((curr, st));
+                                    q.push_back(nb);
+                                }
+                            }
+                        }
+                        let mut steps = Vec::new();
+                        let mut at = 1usize;
+                        while let Some((p, st)) = prev[at] {
+                            steps.push(st);
+                            at = p;
+                        }
+                        steps.reverse();
+                        let proof = Proof {
+                            start: lhs.clone(),
+                            steps,
+                        };
+                        return match proof.proves(signature, rules, rhs) {
+                            Ok(_) => Ok(proof),
+                            Err(error) => Err(SearchFailure::Unverified { error }),
+                        };
+                    }
+                }
+            }
+        }
+        frontier = next_frontier;
+    }
+    Err(SearchFailure::Exhausted {
+        states: diagrams.len(),
+    })
 }
 
 // ---------------------------------------------------------------------------------------

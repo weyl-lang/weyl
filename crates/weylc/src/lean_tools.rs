@@ -26,6 +26,8 @@ pub const LEAN_TOOLS: [&str; 4] = [
 pub struct LeanTools {
     project: Option<LeanProject>,
     sessions: BTreeMap<(String, String), Sandbox>,
+    /// Theorems declared in the current `.weyl` file (checked before the built-in library).
+    file_theorems: BTreeMap<String, weyl_lean::ir::Theorem>,
     budget: ProofBudget,
 }
 
@@ -58,7 +60,66 @@ impl LeanTools {
         }
     }
 
+    /// Construct [`LeanTools`] pre-populated with any `theorem` declarations found in
+    /// the given `.weyl` source text.
+    pub fn from_weyl_source(src: &str) -> Self {
+        let mut tools = Self::default();
+        tools.load_weyl_source(src);
+        tools
+    }
+
+    /// Register a single parsed theorem declaration from a `.weyl` file.
+    pub fn register_theorem(&mut self, theorem: weyl_lean::ir::Theorem) {
+        self.file_theorems.insert(theorem.name.clone(), theorem);
+    }
+
+    /// Extract and parse every `theorem ...` block from a `.weyl` source string.
+    /// Returns the number of theorems loaded.
+    pub fn load_weyl_source(&mut self, src: &str) -> usize {
+        let mut loaded = 0usize;
+        let lines: Vec<&str> = src.lines().collect();
+        let mut i = 0;
+        while i < lines.len() {
+            let trimmed = lines[i].trim_start();
+            if trimmed.starts_with("theorem ") {
+                let start = i;
+                i += 1;
+                while i < lines.len() {
+                    let next = lines[i];
+                    if !next.trim().is_empty() && !next.starts_with(' ') && !next.starts_with('\t')
+                    {
+                        break;
+                    }
+                    i += 1;
+                }
+                let block = lines[start..i].join("\n");
+                if let Ok(thm) = weyl_lean::parse::parse_theorem(&block, "weyl_theorem") {
+                    self.register_theorem(thm);
+                    loaded += 1;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        loaded
+    }
+
+    /// Look up a theorem by name: checks the current `.weyl` file first, then the built-in library.
+    pub fn lookup_theorem(&self, name: &str) -> Option<weyl_lean::ir::Theorem> {
+        self.file_theorems
+            .get(name)
+            .cloned()
+            .or_else(|| library::find(name))
+    }
+
     fn session(&mut self, args: &Value) -> Result<&mut Sandbox, String> {
+        if let Some(src) = args.get("source").and_then(Value::as_str) {
+            self.load_weyl_source(src);
+        } else if let Some(path) = args.get("file").and_then(Value::as_str) {
+            let src = std::fs::read_to_string(path)
+                .map_err(|e| format!("failed to read `{path}`: {e}"))?;
+            self.load_weyl_source(&src);
+        }
         let name = |key: &str| {
             args.get(key)
                 .and_then(Value::as_str)
@@ -67,8 +128,9 @@ impl LeanTools {
         };
         let key = (name("theorem")?, name("claim")?);
         if !self.sessions.contains_key(&key) {
-            let theorem =
-                library::find(&key.0).ok_or_else(|| format!("no theorem named `{}`", key.0))?;
+            let theorem = self
+                .lookup_theorem(&key.0)
+                .ok_or_else(|| format!("no theorem named `{}`", key.0))?;
             let claim = theorem
                 .claims
                 .iter()
@@ -171,4 +233,31 @@ pub fn tool_descriptors() -> Vec<Value> {
             target(json!({})),
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_theorems_from_weyl_source_before_builtin_library() {
+        let src = r#"
+model demo
+theorem custom_s4:
+  for all G : finite group
+  claim for all g, h ∈ G: S[S[S[S[F[g, h]]]]] = F[g, h]
+  by lean "proofs/CustomS4.lean"
+"#;
+        let tools = LeanTools::from_weyl_source(src);
+        let thm = tools
+            .lookup_theorem("custom_s4")
+            .expect("custom theorem from .weyl file should be found");
+        assert_eq!(thm.name, "custom_s4");
+        assert_eq!(
+            thm.proof,
+            weyl_lean::ir::ProofSource::LeanFile {
+                path: "proofs/CustomS4.lean".to_string()
+            }
+        );
+    }
 }

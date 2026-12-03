@@ -176,50 +176,521 @@ impl fmt::Display for Parity {
     }
 }
 
+/// Reduced rational exponent `num / den` (`den > 0`) for the `ℚ·ε` factor of
+/// generalized physical dimensions `ℤᵏ ⊕ ℚ·ε` (e.g. `d = 4 − ε` in dimensional regularization).
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct RatExp {
+    pub num: i32,
+    pub den: u32,
+}
+
+impl Default for RatExp {
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
+impl RatExp {
+    pub const ZERO: Self = Self { num: 0, den: 1 };
+
+    pub fn new(num: i32, den: u32) -> Self {
+        assert!(den > 0, "RatExp denominator must be positive");
+        if num == 0 {
+            return Self::ZERO;
+        }
+        let g = gcd_u32(num.unsigned_abs(), den);
+        Self {
+            num: num / (g as i32),
+            den: den / g,
+        }
+    }
+
+    pub const fn is_zero(self) -> bool {
+        self.num == 0
+    }
+
+    pub fn scale(self, k: i32) -> Self {
+        Self::new(self.num.saturating_mul(k), self.den)
+    }
+}
+
+impl std::ops::Add for RatExp {
+    type Output = Self;
+
+    fn add(self, rhs: Self) -> Self {
+        let num =
+            i64::from(self.num) * i64::from(rhs.den) + i64::from(rhs.num) * i64::from(self.den);
+        let den = u64::from(self.den) * u64::from(rhs.den);
+        let g = gcd_u64(num.unsigned_abs(), den);
+        Self {
+            num: (num / (g as i64)) as i32,
+            den: (den / g) as u32,
+        }
+    }
+}
+
+impl std::ops::Sub for RatExp {
+    type Output = Self;
+
+    fn sub(self, rhs: Self) -> Self {
+        self + (-rhs)
+    }
+}
+
+impl std::ops::Neg for RatExp {
+    type Output = Self;
+
+    fn neg(self) -> Self {
+        Self {
+            num: -self.num,
+            den: self.den,
+        }
+    }
+}
+
+impl fmt::Display for RatExp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.den == 1 {
+            write!(f, "{}", self.num)
+        } else {
+            write!(f, "{}/{}", self.num, self.den)
+        }
+    }
+}
+
+fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a.max(1)
+}
+
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a.max(1)
+}
+
+/// Generalized physical dimension in the finitely generated abelian group `ℤᵏ ⊕ ℚ·ε`.
+///
+/// The first 4 slots are `[energy, length, time, charge]`; additional slots may be
+/// registered via [`IndexRegistry`] to extend the rank `k` without modifying core types.
+///
+/// Equality and hashing treat missing trailing slots as zero, so a rank-4 vector and its
+/// zero-padded rank-5 extension are the same dimension (and intern to the same type).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DimVec {
+    /// Integer exponents for each registered base dimension (default rank 4).
+    pub exps: SmallVec<[i16; 6]>,
+    /// Rational coefficient of the dimensional-regularization parameter `ε`.
+    #[serde(default)]
+    pub eps: RatExp,
+}
+
+impl Default for DimVec {
+    fn default() -> Self {
+        Self::zero()
+    }
+}
+
+impl DimVec {
+    /// The exponents without trailing zeros: the canonical form for comparison.
+    fn significant(&self) -> &[i16] {
+        let end = self.exps.iter().rposition(|e| *e != 0).map_or(0, |i| i + 1);
+        &self.exps[..end]
+    }
+}
+
+impl PartialEq for DimVec {
+    fn eq(&self, other: &Self) -> bool {
+        self.significant() == other.significant() && self.eps == other.eps
+    }
+}
+
+impl Eq for DimVec {}
+
+impl std::hash::Hash for DimVec {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.significant().hash(state);
+        self.eps.hash(state);
+    }
+}
+
+impl DimVec {
+    pub fn zero() -> Self {
+        Self {
+            exps: SmallVec::from_slice(&[0, 0, 0, 0]),
+            eps: RatExp::ZERO,
+        }
+    }
+
+    pub fn from_arr(arr: [i8; 4]) -> Self {
+        Self {
+            exps: SmallVec::from_slice(&[
+                i16::from(arr[0]),
+                i16::from(arr[1]),
+                i16::from(arr[2]),
+                i16::from(arr[3]),
+            ]),
+            eps: RatExp::ZERO,
+        }
+    }
+
+    pub fn with_eps(mut self, num: i32, den: u32) -> Self {
+        self.eps = RatExp::new(num, den);
+        self
+    }
+
+    pub fn get(&self, idx: usize) -> i16 {
+        self.exps.get(idx).copied().unwrap_or(0)
+    }
+
+    pub fn set(&mut self, idx: usize, val: i16) {
+        if idx >= self.exps.len() {
+            self.exps.resize(idx + 1, 0);
+        }
+        self.exps[idx] = val;
+    }
+
+    pub fn is_zero(&self) -> bool {
+        self.eps.is_zero() && self.exps.iter().all(|&e| e == 0)
+    }
+
+    pub fn rank(&self) -> usize {
+        self.exps.len()
+    }
+
+    pub fn as_i64_vec(&self) -> Vec<i64> {
+        self.exps.iter().map(|&e| i64::from(e)).collect()
+    }
+
+    pub fn add(&self, rhs: &Self) -> Self {
+        let n = self.exps.len().max(rhs.exps.len());
+        let mut exps = SmallVec::with_capacity(n);
+        for i in 0..n {
+            exps.push(self.get(i).saturating_add(rhs.get(i)));
+        }
+        Self {
+            exps,
+            eps: self.eps + rhs.eps,
+        }
+    }
+
+    pub fn neg(&self) -> Self {
+        Self {
+            exps: self.exps.iter().map(|&e| e.saturating_neg()).collect(),
+            eps: -self.eps,
+        }
+    }
+
+    pub fn scale(&self, exp: i32) -> Self {
+        Self {
+            exps: self
+                .exps
+                .iter()
+                .map(|&e| {
+                    (i32::from(e) * exp).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
+                })
+                .collect(),
+            eps: self.eps.scale(exp),
+        }
+    }
+}
+
+impl From<[i8; 4]> for DimVec {
+    fn from(arr: [i8; 4]) -> Self {
+        Self::from_arr(arr)
+    }
+}
+
+/// Value stored in an open signature-registered strict index slot.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum IndexVal {
+    /// Finitely generated `ℤ` charge (adds on multiplication, must match on addition).
+    Additive(i32),
+    /// Cyclic `ℤ_m` grade (adds modulo `modulus` on multiplication, must match on addition).
+    Mod { value: u32, modulus: u32 },
+    /// Nominal superselection tag (must match on addition).
+    Tag(SmolStr),
+    /// The product of two incompatible values (different kinds, moduli or tags). Kept
+    /// rather than dropped so the incompatibility is never silently forgotten: every rule
+    /// that compares strict indices rejects it.
+    Conflict(Box<IndexVal>, Box<IndexVal>),
+}
+
+/// Two values of one strict index that cannot be multiplied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexMismatch {
+    pub key: SmolStr,
+    pub lhs: IndexVal,
+    pub rhs: IndexVal,
+}
+
+impl std::fmt::Display for IndexMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "strict index `{}` cannot multiply {:?} by {:?}",
+            self.key, self.lhs, self.rhs
+        )
+    }
+}
+
+impl IndexVal {
+    pub fn mul(&self, rhs: &Self) -> Option<Self> {
+        match (self, rhs) {
+            (Self::Additive(a), Self::Additive(b)) => Some(Self::Additive(a.saturating_add(*b))),
+            (
+                Self::Mod {
+                    value: a,
+                    modulus: ma,
+                },
+                Self::Mod {
+                    value: b,
+                    modulus: mb,
+                },
+            ) if ma == mb && *ma > 0 => Some(Self::Mod {
+                value: (a + b) % ma,
+                modulus: *ma,
+            }),
+            (Self::Tag(a), Self::Tag(b)) if a == b => Some(Self::Tag(a.clone())),
+            _ => None,
+        }
+    }
+
+    pub fn is_conflict(&self) -> bool {
+        matches!(self, Self::Conflict(..))
+    }
+
+    pub fn inv(&self) -> Self {
+        match self {
+            Self::Additive(a) => Self::Additive(a.saturating_neg()),
+            Self::Mod { value, modulus } if *modulus > 0 => Self::Mod {
+                value: (*modulus - (*value % *modulus)) % *modulus,
+                modulus: *modulus,
+            },
+            other => other.clone(),
+        }
+    }
+
+    pub fn pow(&self, exp: i32) -> Self {
+        match self {
+            Self::Additive(a) => Self::Additive(a.saturating_mul(exp)),
+            Self::Mod { value, modulus } if *modulus > 0 => {
+                let m = i64::from(*modulus);
+                let v = (i64::from(*value) * i64::from(exp)).rem_euclid(m) as u32;
+                Self::Mod {
+                    value: v,
+                    modulus: *modulus,
+                }
+            }
+            other => other.clone(),
+        }
+    }
+}
+
+/// Declared kind of a signature-registered strict index slot.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum IndexKind {
+    Additive,
+    Mod(u32),
+    Tag,
+}
+
+/// Signature registry for open strict indices and extended base dimensions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexRegistry {
+    /// Names of base dimensions (indices 0..4 default to `energy, length, time, charge`).
+    pub dim_names: Vec<SmolStr>,
+    /// Registered open strict-index slots beyond dimensions / O(3) / 𝒯 / 𝒫.
+    pub slots: BTreeMap<SmolStr, IndexKind>,
+}
+
+impl Default for IndexRegistry {
+    fn default() -> Self {
+        Self {
+            dim_names: vec![
+                SmolStr::new("energy"),
+                SmolStr::new("length"),
+                SmolStr::new("time"),
+                SmolStr::new("charge"),
+            ],
+            slots: BTreeMap::new(),
+        }
+    }
+}
+
+impl IndexRegistry {
+    pub fn register_dim(&mut self, name: impl Into<SmolStr>) -> usize {
+        let name = name.into();
+        if let Some(pos) = self.dim_names.iter().position(|d| d == &name) {
+            return pos;
+        }
+        let idx = self.dim_names.len();
+        self.dim_names.push(name);
+        idx
+    }
+
+    pub fn register_slot(&mut self, name: impl Into<SmolStr>, kind: IndexKind) {
+        self.slots.insert(name.into(), kind);
+    }
+
+    pub fn dim_unit(&self, name: &str) -> Option<DimVec> {
+        let idx = self.dim_names.iter().position(|d| d == name)?;
+        let mut v = DimVec::zero();
+        v.set(idx, 1);
+        Some(v)
+    }
+}
+
 /// Strict physical indices that must match across addition.
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+///
+/// Combines generalized dimensions (`ℤᵏ ⊕ ℚ·ε`), O(3)/𝒯/𝒫 characters, and an open
+/// signature-registered index table (`extra`) for domain-specific superselection labels.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct StrictIndices {
-    /// Physical dimension exponent vector (e.g. `[energy, length, time, charge]`).
-    pub dim: [i8; 4],
+    /// Generalized physical dimension in `ℤᵏ ⊕ ℚ·ε`.
+    pub dim: DimVec,
     pub vector_kind: VectorKind,
     /// Optional time-reversal $\mathcal{T}$ parity (`None` when unconstrained).
     pub t_parity: Option<Parity>,
     /// Optional spatial-inversion $\mathcal{P}$ parity (`None` when unconstrained).
     pub p_parity: Option<Parity>,
+    /// Open signature-registered strict index table.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<SmolStr, IndexVal>,
 }
 
 impl StrictIndices {
-    pub const fn with_dim(dim: [i8; 4]) -> Self {
+    pub fn with_dim(dim: [i8; 4]) -> Self {
+        Self {
+            dim: DimVec::from_arr(dim),
+            vector_kind: VectorKind::Scalar,
+            t_parity: None,
+            p_parity: None,
+            extra: BTreeMap::new(),
+        }
+    }
+
+    pub fn with_dim_vec(dim: DimVec) -> Self {
         Self {
             dim,
             vector_kind: VectorKind::Scalar,
             t_parity: None,
             p_parity: None,
+            extra: BTreeMap::new(),
         }
     }
 
-    pub const fn scalar_even(dim: [i8; 4]) -> Self {
+    pub fn scalar_even(dim: [i8; 4]) -> Self {
         Self {
-            dim,
+            dim: DimVec::from_arr(dim),
             vector_kind: VectorKind::Scalar,
             t_parity: Some(Parity::Even),
             p_parity: Some(Parity::Even),
+            extra: BTreeMap::new(),
         }
     }
 
-    pub const fn with_vector_kind(mut self, vector_kind: VectorKind) -> Self {
+    pub fn with_vector_kind(mut self, vector_kind: VectorKind) -> Self {
         self.vector_kind = vector_kind;
         self
     }
 
-    pub const fn with_parities(
-        mut self,
-        t_parity: Option<Parity>,
-        p_parity: Option<Parity>,
-    ) -> Self {
+    pub fn with_parities(mut self, t_parity: Option<Parity>, p_parity: Option<Parity>) -> Self {
         self.t_parity = t_parity;
         self.p_parity = p_parity;
         self
+    }
+
+    pub fn with_index(mut self, key: impl Into<SmolStr>, val: IndexVal) -> Self {
+        self.extra.insert(key.into(), val);
+        self
+    }
+
+    /// Multiply two strict-index records (`T-Idx-Mul`), failing on the first open index whose
+    /// values cannot be multiplied (or which already holds a [`IndexVal::Conflict`]).
+    pub fn try_mul(&self, rhs: &Self) -> Result<Self, IndexMismatch> {
+        let out = self.mul(rhs);
+        match out.extra.iter().find(|(_, v)| v.is_conflict()) {
+            None => Ok(out),
+            Some((key, _)) => Err(IndexMismatch {
+                key: key.clone(),
+                lhs: self
+                    .extra
+                    .get(key)
+                    .cloned()
+                    .unwrap_or(IndexVal::Additive(0)),
+                rhs: rhs.extra.get(key).cloned().unwrap_or(IndexVal::Additive(0)),
+            }),
+        }
+    }
+
+    /// Multiply two strict-index records (`T-Idx-Mul`). Incompatible open-index values
+    /// become [`IndexVal::Conflict`] (never silently removed); use [`Self::try_mul`] to
+    /// report them at the product.
+    pub fn mul(&self, rhs: &Self) -> Self {
+        let combine_p = |a: Option<Parity>, b: Option<Parity>| match (a, b) {
+            (Some(x), Some(y)) => Some(x.combine(y)),
+            _ => None,
+        };
+        let mut extra = self.extra.clone();
+        for (k, vb) in &rhs.extra {
+            let next = match extra.get(k) {
+                Some(va) => va.mul(vb).unwrap_or_else(|| {
+                    IndexVal::Conflict(Box::new(va.clone()), Box::new(vb.clone()))
+                }),
+                None => vb.clone(),
+            };
+            extra.insert(k.clone(), next);
+        }
+        Self {
+            dim: self.dim.add(&rhs.dim),
+            vector_kind: self.vector_kind.mul(rhs.vector_kind),
+            t_parity: combine_p(self.t_parity, rhs.t_parity),
+            p_parity: combine_p(self.p_parity, rhs.p_parity),
+            extra,
+        }
+    }
+
+    /// Reciprocal strict indices (for division).
+    pub fn inv(&self) -> Self {
+        Self {
+            dim: self.dim.neg(),
+            vector_kind: self.vector_kind,
+            t_parity: self.t_parity,
+            p_parity: self.p_parity,
+            extra: self
+                .extra
+                .iter()
+                .map(|(k, v)| (k.clone(), v.inv()))
+                .collect(),
+        }
+    }
+
+    /// Integer power of strict indices.
+    pub fn pow(&self, exp: i32) -> Self {
+        let even = exp % 2 == 0;
+        Self {
+            dim: self.dim.scale(exp),
+            vector_kind: if even {
+                VectorKind::Scalar
+            } else {
+                self.vector_kind
+            },
+            t_parity: self.t_parity.map(|p| if even { Parity::Even } else { p }),
+            p_parity: self.p_parity.map(|p| if even { Parity::Even } else { p }),
+            extra: self
+                .extra
+                .iter()
+                .map(|(k, v)| (k.clone(), v.pow(exp)))
+                .collect(),
+        }
     }
 }
 
@@ -637,7 +1108,17 @@ pub struct ModelTy {
     pub op: OpTy,
 }
 
+/// Types belonging to the Hamiltonian formalism context (operators and models).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HamTy {
+    Op(OpTyId),
+    Model(Box<ModelTy>),
+}
+
 /// Core Weyl value type.
+///
+/// Cross-context top-level types (`Scalar`, `Series`, `Zero`) live alongside
+/// formalism-specific context variants (`Ham`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Ty {
     Scalar(ScalarTy),
@@ -646,9 +1127,37 @@ pub enum Ty {
         vars: VarSet,
         val: Valuation,
     },
-    Op(OpTyId),
     Zero,
-    Model(Box<ModelTy>),
+    /// Hamiltonian formalism context (`Op`, `Model`).
+    Ham(HamTy),
+}
+
+impl Ty {
+    pub fn op(id: OpTyId) -> Self {
+        Self::Ham(HamTy::Op(id))
+    }
+
+    pub fn model(m: ModelTy) -> Self {
+        Self::Ham(HamTy::Model(Box::new(m)))
+    }
+
+    pub fn as_op(&self) -> Option<OpTyId> {
+        match self {
+            Self::Ham(HamTy::Op(id)) => Some(*id),
+            _ => None,
+        }
+    }
+
+    pub fn as_model(&self) -> Option<&ModelTy> {
+        match self {
+            Self::Ham(HamTy::Model(m)) => Some(m),
+            _ => None,
+        }
+    }
+
+    pub fn is_op(&self) -> bool {
+        matches!(self, Self::Ham(HamTy::Op(_)))
+    }
 }
 
 /// Value type paired with its static error grade `τ @ ε`.
@@ -695,7 +1204,7 @@ impl Typed {
                     format!("power series in ({vlist}) + {}", self.err)
                 }
             }
-            Ty::Op(id) => {
+            Ty::Ham(HamTy::Op(id)) => {
                 let op = interner.get_op(*id);
                 let supp_names: Vec<String> = op
                     .supp
@@ -726,7 +1235,7 @@ impl Typed {
                 }
             }
             Ty::Zero => "Zero (symmetry-forbidden), exact".to_string(),
-            Ty::Model(m) => {
+            Ty::Ham(HamTy::Model(m)) => {
                 let topo = m
                     .topo
                     .as_ref()

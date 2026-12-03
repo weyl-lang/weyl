@@ -8,7 +8,7 @@ pub mod stream;
 pub use kir::{KirMachine, KirStats, KirValue, Layout, QTerm, RationalTerm, Source};
 pub use ladder::{LadderOp, LadderWord};
 
-pub use sort::{SortStats, SortingSink, WireCoeff, normalize_with, wire_bytes};
+pub use sort::{SortStats, SortedStream, SortingSink, WireCoeff, normalize_with, wire_bytes};
 pub use stream::{
     CasError, FLAG_IMAGINARY, KirOp, MemBudget, Sector, SourceRef, SpillDir, Stream, StreamId,
     TermHeader, TermRecord, TermSink, VecTermSink, encode_pauli_mono, normalize, normalize_naive,
@@ -78,5 +78,51 @@ mod tests {
             out.records[2].coeff,
             vec![Fp::from_i64(7, p0), Fp::from_i64(7, p1)]
         );
+    }
+
+    #[test]
+    fn finish_streaming_keeps_output_on_disk_and_matches_in_memory() {
+        let dir = std::env::temp_dir().join(format!("weyl-cas-stream-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let budget = MemBudget { max_bytes: 2048 };
+        let spill = SpillDir {
+            path: Some(dir.clone()),
+        };
+        let p0 = PrimeId(0);
+        let mut sink_stream = SortingSink::<Fp>::new(1, &budget, &spill);
+        let mut sink_vec = SortingSink::<Fp>::new(1, &budget, &spill);
+        let mut sink_cb = SortingSink::<Fp>::new(1, &budget, &spill);
+
+        for i in 0u32..400 {
+            let key = ((i * 37) % 120) as u16;
+            let mono = key.to_be_bytes();
+            let c = [Fp::from_i64(((i % 7) as i64) - 2, p0)];
+            sink_stream.push(&c, &mono);
+            sink_vec.push(&c, &mono);
+            sink_cb.push(&c, &mono);
+        }
+
+        let (sorted_stream, stream_stats) = sink_stream.finish_streaming().unwrap();
+        assert!(sorted_stream.is_disk_backed());
+        let streamed_records: Vec<TermRecord<Fp>> = sorted_stream.map(|r| r.unwrap()).collect();
+
+        let (vec_stream, vec_stats) = sink_vec.finish_with_stats().unwrap();
+        assert_eq!(stream_stats.terms_out, vec_stats.terms_out);
+        assert_eq!(streamed_records, vec_stream.records);
+
+        let mut cb_records = Vec::new();
+        let cb_stats = sink_cb
+            .finish_to_callback(|rec| {
+                cb_records.push(rec);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(cb_stats.terms_out, vec_stats.terms_out);
+        assert_eq!(cb_records, vec_stream.records);
+
+        // Spill file was cleaned up when `sorted_stream` was dropped.
+        let remaining = std::fs::read_dir(&dir).map(|it| it.count()).unwrap_or(0);
+        assert_eq!(remaining, 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
