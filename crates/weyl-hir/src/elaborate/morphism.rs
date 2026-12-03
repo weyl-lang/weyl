@@ -1,12 +1,12 @@
-//! Theory morphisms: maps between theories with a premise and an error contract,
-//! in the same family as `dual`, `gauge` and the Schrieffer–Wolff `expand`. A
-//! morphism that is not an algebraic identity carries its epistemic source in the
-//! grade (`Epi{ScalingLimit}`) unless a verified theorem discharges it.
+//! Elaborate theory maps and their premises. Grade contracts live on `TheoryMorphism`.
 use super::Elaborator;
 use super::states::{Part, operand_text};
-use crate::hir::{FourierDirection, GivenDecl, GivenIdentity, Item, TheoryMorphism};
+use crate::hir::{
+    ExpandDecl, Expr, ExprId, FourierDirection, GivenDecl, GivenIdentity, Item, TheoryMorphism,
+};
 use smol_str::SmolStr;
-use weyl_types::{EpiKind, EpiMethod, EpiSource, Err, TheoryTy, Ty, Typed};
+use weyl_syntax::{Span, SyntaxElement, SyntaxKind, SyntaxNode, TokenKind};
+use weyl_types::{Err, ErrLattice, TheoryTy, Ty, Typed};
 
 /// `given M : lattice model from Critical.Ising` binds M to that Lean
 /// correlator family. Without `from`, the library name is the Weyl name.
@@ -24,7 +24,153 @@ pub(super) fn model_description(desc: &str) -> Option<GivenIdentity> {
     })
 }
 
+pub(crate) struct ParsedModelMorphism {
+    pub map: TheoryMorphism,
+    /// Compound operands and explicit flux terms require the microscopic expansion.
+    pub requires_expansion: bool,
+}
+
+/// Read the outer map only. A map nested in a sum or a claim has no binding of its own.
+pub(crate) fn model_morphism(node: &SyntaxNode) -> Option<ParsedModelMorphism> {
+    if node.kind() == SyntaxKind::ParenExpr {
+        return match node.children().as_slice() {
+            [inner] => model_morphism(inner),
+            _ => None,
+        };
+    }
+    if node.kind() != SyntaxKind::CombinatorExpr {
+        return None;
+    }
+    let parts = node.significant_children();
+    use SyntaxElement::{Node, Token};
+    let (Token(head), rest) = parts.split_first()? else {
+        return None;
+    };
+    let (map, model, has_flux) = match (head.text(), rest) {
+        ("gauge", [Node(group), Token(in_kw), Node(model), flux @ ..])
+            if in_kw.kind() == TokenKind::KwIn =>
+        {
+            (
+                TheoryMorphism::Gauge {
+                    group: operand_text(group).into(),
+                    model: operand_text(model).into(),
+                },
+                model,
+                !flux.is_empty(),
+            )
+        }
+        ("dual", [Token(of), Node(model), Token(under), Node(duality)])
+            if of.kind() == TokenKind::KwOf && under.kind() == TokenKind::KwUnder =>
+        {
+            (
+                TheoryMorphism::Dual {
+                    model: operand_text(model).into(),
+                    duality: operand_text(duality).into(),
+                },
+                model,
+                false,
+            )
+        }
+        _ => return None,
+    };
+    let named = matches!(model.kind(), SyntaxKind::PostfixAtom | SyntaxKind::NameRef);
+    Some(ParsedModelMorphism {
+        map,
+        requires_expansion: has_flux || !named,
+    })
+}
+
 impl Elaborator {
+    pub(super) fn record_definition_morphism(
+        &mut self,
+        name: &SmolStr,
+        body: ExprId,
+        stmt_start: u32,
+        typed: &mut Typed,
+    ) {
+        let map = match &self.module.exprs[body] {
+            Expr::Morphism(map) => map,
+            _ => {
+                let Some(map) = self.expanded_morphisms.get(&stmt_start) else {
+                    return;
+                };
+                if let Some(src) = map.source_name()
+                    && let Some(input) = self.module.types.named_types.get(src)
+                {
+                    // Core terms can also carry errors from an explicit flux coefficient.
+                    typed.err = typed.err.join(&map.error_contract(&input.err, false));
+                    self.module.types.set_expr(body, typed.clone());
+                }
+                map
+            }
+        };
+        self.module.morphisms.insert(name.clone(), map.clone());
+    }
+
+    pub(super) fn elaborate_model_morphism(&mut self, node: &SyntaxNode) -> ExprId {
+        let span = node.span(self.file);
+        if let Some(ParsedModelMorphism {
+            map,
+            requires_expansion: false,
+        }) = model_morphism(node)
+            && let Some(model) = map.source_name()
+        {
+            if let Some(input) = self.module.types.named_types.get(model)
+                && input.ty == Ty::Theory(TheoryTy::Lattice)
+            {
+                let typed = Typed::new(
+                    Ty::Theory(TheoryTy::Lattice),
+                    map.error_contract(&input.err, false),
+                );
+                let id = self.alloc_expr(Expr::Morphism(map), span);
+                self.module.types.set_expr(id, typed);
+                return id;
+            }
+            self.construction_error(
+                format!("expected a declared lattice model, got `{model}`"),
+                span,
+            );
+        } else {
+            self.construction_error("expected a gauge or dual model construction".into(), span);
+        }
+        self.alloc_expr(Expr::Phrase(node.trimmed_text()), span)
+    }
+
+    pub(super) fn elaborate_sw_morphism(
+        &mut self,
+        decl: &ExpandDecl,
+        input_err: &Err,
+        span: Span,
+    ) -> Err {
+        self.build_sw_model(
+            &decl.name,
+            decl.target,
+            decl.around,
+            &decl.primary_trunc,
+            span,
+        );
+        let sector = decl.sector.as_deref().map(|clause| {
+            let mut words = clause.split_whitespace().skip(1).peekable();
+            if words.peek() == Some(&"the") {
+                words.next();
+            }
+            if words.peek() == Some(&"sector") {
+                words.next();
+            }
+            words.collect::<Vec<_>>().join(" ").into()
+        });
+        let map = TheoryMorphism::SchriefferWolff {
+            target: decl.target,
+            around: decl.around,
+            trunc: decl.primary_trunc.clone(),
+            alt_trunc: decl.alt_trunc.clone(),
+            sector,
+        };
+        let err = map.error_contract(input_err, false);
+        self.module.morphisms.insert(decl.name.clone(), map);
+        err
+    }
+
     /// `fourier of H` / `inverse_fourier of H`: the exact unitary change of basis between
     /// the hoppings of a translation-invariant quadratic operator and its Bloch matrix,
     /// so the image keeps the type and grade of its source.
@@ -69,13 +215,12 @@ impl Elaborator {
                     .insert(name.clone(), bands.to_real());
             }
         }
-        Ok((
-            TheoryMorphism::Fourier {
-                source: source.into(),
-                direction,
-            },
-            typed,
-        ))
+        let map = TheoryMorphism::Fourier {
+            source: source.into(),
+            direction,
+        };
+        let image = Typed::new(typed.ty, map.error_contract(&typed.err, false));
+        Ok((map, image))
     }
 
     /// `scaling_limit of M [by theorem T]`: lattice critical point → continuum CFT data.
@@ -96,17 +241,10 @@ impl Elaborator {
             }
             _ => return Err("expected `scaling_limit of M [by theorem T]`".into()),
         };
-        let typed = self.scaling_limit_grade(model, theorem.as_deref())?;
-        Ok((
-            TheoryMorphism::ScalingLimit {
-                model: model.into(),
-                theorem: theorem.map(SmolStr::from),
-            },
-            typed,
-        ))
-    }
-
-    fn scaling_limit_grade(&self, model: &str, theorem: Option<&str>) -> Result<Typed, String> {
+        let map = TheoryMorphism::ScalingLimit {
+            model: model.into(),
+            theorem: theorem.as_deref().map(SmolStr::new),
+        };
         let symbol = self.module.symbols.get(model);
         let external = symbol.and_then(|s| match &self.module.items[s.item] {
             Item::Given(GivenDecl {
@@ -117,7 +255,8 @@ impl Elaborator {
         });
         let input = self.module.types.named_types.get(model);
         if external.is_none()
-            && !input.is_some_and(|t| t.ty.as_model().is_some())
+            && !input
+                .is_some_and(|t| t.ty.as_model().is_some() || t.ty == Ty::Theory(TheoryTy::Lattice))
             && !self.expanded_models.iter().any(|name| name == model)
         {
             return Err(format!(
@@ -125,16 +264,15 @@ impl Elaborator {
             ));
         }
         let verified = theorem
+            .as_deref()
             .zip(external)
             .is_some_and(|(proof, data)| (self.verify_scaling)(data, proof));
-        let mut err = input.map_or_else(Err::exact, |t| t.err.clone());
-        if !verified {
-            err.epi = err.epi.join(&EpiKind::from_source(
-                EpiSource::ScalingLimit,
-                EpiMethod::ConservativeBound,
-            ));
-        }
-        Ok(Typed::new(Ty::Theory(TheoryTy::Conformal), err))
+        let input_err = input.map_or_else(Err::exact, |t| t.err.clone());
+        let typed = Typed::new(
+            Ty::Theory(TheoryTy::Conformal),
+            map.error_contract(&input_err, verified),
+        );
+        Ok((map, typed))
     }
 }
 
@@ -155,19 +293,155 @@ mod tests {
     }
 
     fn morphism_of<'a>(result: &'a ElaborateResult, name: &str) -> &'a TheoryMorphism {
-        let body = result
-            .module
-            .items
-            .iter()
-            .find_map(|(_, item)| match item {
-                Item::Define(d) if d.name == name => Some(d.body),
-                _ => None,
-            })
-            .expect("definition");
-        let Expr::Morphism(morphism) = &result.module.exprs[body] else {
-            panic!("`{name}` is not a theory morphism")
+        let hir = &result.module;
+        let map = crate::query::theory_morphism(hir, name).expect("named theory morphism");
+        if let Some(body) = crate::query::define_body(hir, name) {
+            assert!(matches!(&hir.exprs[body], Expr::Morphism(expr) if expr == map));
+        }
+        map
+    }
+
+    #[test]
+    fn abstract_model_maps_are_typed_expressions() {
+        let result = check(
+            "given M : lattice model\ndefine Gauged ≔ gauge ℤ₂ in M\ndefine Image ≔ dual of Gauged under KW(∂Λ)",
+        );
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        let hir = &result.module;
+        let maps: Vec<_> = crate::query::theory_morphisms(hir).collect();
+        assert_eq!(maps.len(), 2);
+        assert!(
+            matches!(morphism_of(&result, "Gauged"), TheoryMorphism::Gauge { model, group } if model == "M" && group == "ℤ₂")
+        );
+        assert!(
+            matches!(morphism_of(&result, "Image"), TheoryMorphism::Dual { model, duality } if model == "Gauged" && duality == "KW(∂Λ)")
+        );
+        for (name, _) in maps {
+            assert_eq!(
+                hir.types.named_types[name].ty,
+                Ty::Theory(TheoryTy::Lattice)
+            );
+            assert!(hir.types.named_types[name].err.is_exact());
+        }
+    }
+
+    #[test]
+    fn sw_expansion_and_query_share_the_truncation() {
+        use weyl_types::Trunc;
+        let example = include_str!("../../../../examples/hubbard_dimer_sw.weyl");
+        let order = Trunc::box_trunc(&[("t", 5)]);
+        for rhs in [
+            "SW of H around H₀ to O(t⁵) to O(t³) in sector Low",
+            "H around H₀ to O(t⁵) to O(t³) in sector Low by SW",
+        ] {
+            let result = check(&example.replace("SW of H around H₀ to O(t⁵)", rhs));
+            assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+            let hir = &result.module;
+            let map = morphism_of(&result, "H_eff");
+            assert!(
+                matches!(map, TheoryMorphism::SchriefferWolff { target, around, trunc, alt_trunc: Some(alt), sector: Some(s) }
+                if crate::hir::format_expr(*target, hir) == "H"
+                    && crate::hir::format_expr(*around, hir) == "H₀"
+                    && trunc == &order
+                    && alt == &Trunc::box_trunc(&[("t", 3)])
+                    && s == "Low")
+            );
+            assert!(hir.items.iter().any(|(_, item)| matches!(item, Item::Expand(d) if d.name == "H_eff" && d.primary_trunc == order)));
+            assert_eq!(hir.sw_models.len(), 1);
+            let result_type = &hir.types.named_types["H_eff"];
+            assert_eq!(result_type.ty, hir.types.named_types["H"].ty);
+            assert_eq!(result_type.err.trunc, order);
+        }
+    }
+
+    #[test]
+    fn contracts_compose_with_the_input_grade() {
+        use weyl_types::{EpiKind, EpiMethod, Err, Trunc};
+        let model = smol_str::SmolStr::new("Source");
+        let input = Err {
+            trunc: Trunc::box_trunc(&[("x", 3)]),
+            epi: EpiKind::from_source(
+                EpiSource::External("measurement".into()),
+                EpiMethod::LinearizedDelta,
+            ),
         };
-        morphism
+        for exact in [
+            TheoryMorphism::Fourier {
+                source: model.clone(),
+                direction: crate::FourierDirection::ToReal,
+            },
+            TheoryMorphism::Gauge {
+                model: model.clone(),
+                group: "ℤ₂".into(),
+            },
+            TheoryMorphism::Dual {
+                model: model.clone(),
+                duality: "EM(Λ)".into(),
+            },
+        ] {
+            assert_eq!(exact.source_name(), Some(model.as_str()));
+            assert_eq!(exact.error_contract(&input, false), input);
+        }
+        let scaling = TheoryMorphism::ScalingLimit {
+            model: model.clone(),
+            theorem: Some("Limit".into()),
+        };
+        assert_eq!(scaling.source_name(), Some(model.as_str()));
+        assert_eq!(scaling.error_contract(&input, true), input);
+        let estimated = scaling.error_contract(&input, false);
+        assert_eq!(estimated.trunc, input.trunc);
+        assert!(estimated.epi.sources.contains(&EpiSource::ScalingLimit));
+        assert!(estimated.epi.sources.contains(&input.epi.sources[0]));
+        let sw = TheoryMorphism::SchriefferWolff {
+            target: crate::hir::ExprId::from_raw(0),
+            around: crate::hir::ExprId::from_raw(1),
+            trunc: Trunc::box_trunc(&[("y", 4)]),
+            alt_trunc: None,
+            sector: None,
+        };
+        assert_eq!(sw.source_name(), None);
+        let effective = sw.error_contract(&input, false);
+        assert_eq!(effective.epi, input.epi);
+        assert_eq!(effective.trunc, Trunc::box_trunc(&[("x", 3), ("y", 4)]));
+    }
+
+    #[test]
+    fn expand_rejects_missing_method_and_pcut_preserves_input_grade() {
+        let example = include_str!("../../../../examples/hubbard_dimer_sw.weyl");
+        for bad_rhs in ["H around H₀ to O(t⁵)", "SW around H₀ to O(t⁵)"] {
+            let missing = check(&example.replace("SW of H around H₀ to O(t⁵)", bad_rhs));
+            assert!(
+                missing
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == DiagCode::E0101),
+                "expected E0101 for `{bad_rhs}`, got {:?}",
+                missing.diagnostics
+            );
+        }
+
+        let pcut_epi = check(
+            "given Λ : square lattice\n\
+             given σ : qubit on edges(Λ)\n\
+             given x : small parameter\n\
+             given p : dimensionless ± σ from instrument\n\
+             define H₀ ≔ − Σ_l σᶻ_l\n\
+             define V ≔ p Σ_l σˣ_l\n\
+             define H ≔ H₀ + x V\n\
+             expand H_eff ≔ pCUT of H around H₀ to O(x⁴)",
+        );
+        assert!(
+            pcut_epi.diagnostics.is_empty(),
+            "{:?}",
+            pcut_epi.diagnostics
+        );
+        let h_eff = &pcut_epi.module.types.named_types["H_eff"];
+        assert_eq!(
+            h_eff.err.epi,
+            pcut_epi.module.types.named_types["p"].err.epi
+        );
+        assert!(!h_eff.err.epi.is_exact());
+        assert_eq!(h_eff.err.trunc, weyl_types::Trunc::box_trunc(&[("x", 4)]));
     }
 
     const ALTERMAGNET: &str = include_str!("../../../../examples/altermagnet_selection.weyl");

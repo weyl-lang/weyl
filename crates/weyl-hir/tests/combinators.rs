@@ -1,6 +1,6 @@
 //! High-level constructions: expansion, model types, theorem 6.
 
-use weyl_hir::{ElaborateResult, elaborate};
+use weyl_hir::{ElaborateResult, TheoryMorphism, elaborate, query};
 use weyl_syntax::{DiagCode, FileId, parse};
 
 const EXAMPLE: &str = include_str!("../../../examples/toric_gauge_combinators.weyl");
@@ -257,6 +257,28 @@ define K ≔ integrate out H₀ in H to O(x⁴)
 }
 
 #[test]
+fn gauge_of_named_matter_and_boundary_duality_keep_their_sources() {
+    let src = HEADER.replace(
+        "gauge ℤ₂ in (J · paramagnet on vertices(Λ))",
+        "J · paramagnet on vertices(Λ)\ndefine Gauged ≔ gauge ℤ₂ in bulk",
+    );
+    let res = run(&format!(
+        "{src}define Chain ≔ boundary terms of Gauged at ∂Λ condensing {{1, e}}\ndefine Image ≔ dual of Chain under KW(∂Λ)"
+    ));
+    assert!(res.diagnostics.is_empty(), "{:#?}", res.diagnostics);
+    let hir = &res.module;
+    assert!(
+        matches!(query::theory_morphism(hir, "Gauged"), Some(TheoryMorphism::Gauge { group, model }) if group == "ℤ₂" && model == "bulk")
+    );
+    assert!(
+        matches!(query::theory_morphism(hir, "Image"), Some(TheoryMorphism::Dual { model, duality }) if model == "Chain" && duality == "KW(∂Λ)")
+    );
+    for name in ["Gauged", "Image"] {
+        assert!(hir.types.named_types[name].err.is_exact());
+    }
+}
+
+#[test]
 fn electric_magnetic_duality_exchanges_stars_and_plaquettes_on_a_torus() {
     let torus = "\
 given  Λ : square lattice on a torus (L by L)
@@ -274,6 +296,12 @@ define TC_dual ≔ dual of TC under EM(Λ)
         expanded.contains("define TC_dual ≔ − J Σ_p B_p − K Σ_v A_v"),
         "{expanded}"
     );
+    assert!(matches!(query::theory_morphism(&res.module, "TC"),
+        Some(TheoryMorphism::Gauge { group, model }) if group == "ℤ₂" && model.contains("paramagnet")));
+    assert!(matches!(query::theory_morphism(&res.module, "TC_dual"),
+        Some(TheoryMorphism::Dual { model, duality }) if model == "TC" && duality == "EM(Λ)"));
+    assert!(res.module.types.named_types["TC"].err.is_exact());
+    assert!(res.module.types.named_types["TC_dual"].err.is_exact());
     let dual = &res
         .module
         .models

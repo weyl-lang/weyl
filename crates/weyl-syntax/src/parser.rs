@@ -746,11 +746,13 @@ impl<'a> Parser<'a> {
             self.error_at_current(DiagCode::E0002, "expected `≔` (or `:=`) in `expand`");
         }
 
-        // Method name (e.g. `pCUT`)
+        // Method in `SW of H`, or target in `H around … by SW`.
         self.eat_stmt_trivia();
         if !self.at_eof() && !self.at_stmt_boundary() && self.raw_kind() != Some(TokenKind::KwOf) {
             self.parse_postfix_atom();
         }
+
+        let suffix_method = self.peek_kind() == Some(TokenKind::KwAround);
 
         // Structured clauses: `of <expr>`, `around <expr>`, `to ...`, `in ...`
         while !self.at_eof() && !self.at_stmt_boundary() {
@@ -759,7 +761,10 @@ impl<'a> Parser<'a> {
                 break;
             }
             match self.raw_kind() {
-                Some(TokenKind::KwOf | TokenKind::KwAround) => {
+                Some(k)
+                    if matches!(k, TokenKind::KwOf | TokenKind::KwAround)
+                        || (suffix_method && k == TokenKind::KwBy) =>
+                {
                     self.builder.start_node(SyntaxKind::Clause);
                     self.bump();
                     self.eat_stmt_trivia();
@@ -779,7 +784,9 @@ impl<'a> Parser<'a> {
                                 break;
                             }
                         }
-                        if matches!(next, Some(TokenKind::KwTo)) {
+                        if next == Some(TokenKind::KwTo)
+                            || (suffix_method && next == Some(TokenKind::KwBy))
+                        {
                             break;
                         }
                         self.eat_stmt_trivia();
@@ -793,9 +800,11 @@ impl<'a> Parser<'a> {
                 Some(TokenKind::KwIn) => {
                     self.builder.start_node(SyntaxKind::SectorClause);
                     self.bump();
-                    while !self.at_eof() && !self.at_stmt_boundary() {
+                    while !self.at_stmt_boundary() {
                         self.eat_stmt_trivia();
-                        if self.at_stmt_boundary() {
+                        if self.at_stmt_boundary()
+                            || (suffix_method && self.raw_kind() == Some(TokenKind::KwBy))
+                        {
                             break;
                         }
                         self.bump();
