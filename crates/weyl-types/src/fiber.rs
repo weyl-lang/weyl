@@ -338,11 +338,25 @@ impl SpinGroup {
     /// compatible with the group: every element maps `(k, σ)` to
     /// `(±space·k, spin_zz·σ)`, so `f(±space·k) = spin_zz·f(k)`.
     pub fn admits_spin_splitting(&self, f: &LatticeHarmonic) -> bool {
+        self.admits_diagonal_harmonic(f, true, false)
+    }
+
+    /// A diagonal one-particle coefficient in the scalar or longitudinal spin channel.
+    /// Antiunitary elements conjugate the coefficient as well as reversing momentum.
+    pub fn admits_diagonal_harmonic(
+        &self,
+        f: &LatticeHarmonic,
+        spin_odd: bool,
+        imaginary: bool,
+    ) -> bool {
         self.elements.iter().all(|g| {
-            // (g·f)(k) = f(g⁻¹k); running over the whole group, g and g⁻¹ both occur.
-            let image = f.transform(&g.momentum());
-            let sign = i64::from(g.spin[2][2]);
-            sign != 0 && image == f.scale(&Rational::from_i64(sign))
+            let spin = if spin_odd { i64::from(g.spin[2][2]) } else { 1 };
+            let sign = if imaginary && g.antilinear {
+                -spin
+            } else {
+                spin
+            };
+            sign != 0 && f.transform(&g.momentum()) == f.scale(&Rational::from_i64(sign))
         })
     }
 

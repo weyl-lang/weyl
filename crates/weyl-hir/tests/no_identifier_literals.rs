@@ -25,6 +25,8 @@ const LOOKUPS: &[&str] = &[
     "symbols.get(",
     "named_types.get(",
     "band_structures.get(",
+    "real_space_hoppings.get(",
+    "indexed_fermions.get(",
 ];
 
 fn sources(dir: &Path, out: &mut Vec<PathBuf>) {

@@ -4,7 +4,7 @@
 //! grade (`Epi{ScalingLimit}`) unless a verified theorem discharges it.
 use super::Elaborator;
 use super::states::{Part, operand_text};
-use crate::hir::{GivenDecl, GivenIdentity, Item, TheoryMorphism};
+use crate::hir::{FourierDirection, GivenDecl, GivenIdentity, Item, TheoryMorphism};
 use smol_str::SmolStr;
 use weyl_types::{EpiKind, EpiMethod, EpiSource, Err, TheoryTy, Ty, Typed};
 
@@ -25,6 +25,59 @@ pub(super) fn model_description(desc: &str) -> Option<GivenIdentity> {
 }
 
 impl Elaborator {
+    /// `fourier of H` / `inverse_fourier of H`: the exact unitary change of basis between
+    /// the hoppings of a translation-invariant quadratic operator and its Bloch matrix,
+    /// so the image keeps the type and grade of its source.
+    pub(super) fn fourier_morphism(
+        &mut self,
+        name: &SmolStr,
+        source: &str,
+        direction: FourierDirection,
+    ) -> Result<(TheoryMorphism, Typed), String> {
+        let invalid = || {
+            format!(
+                "expected a translation-invariant quadratic fermion operator in the source space, got `{source}`"
+            )
+        };
+        let typed = self
+            .module
+            .types
+            .named_types
+            .get(source)
+            .filter(|t| t.ty.is_op())
+            .cloned()
+            .ok_or_else(invalid)?;
+        match direction {
+            FourierDirection::ToMomentum => {
+                let hops = self
+                    .module
+                    .real_space_hoppings
+                    .get(source)
+                    .ok_or_else(invalid)?;
+                self.module
+                    .band_structures
+                    .insert(name.clone(), hops.to_momentum());
+            }
+            FourierDirection::ToReal => {
+                let bands = self
+                    .module
+                    .band_structures
+                    .get(source)
+                    .ok_or_else(invalid)?;
+                self.module
+                    .real_space_hoppings
+                    .insert(name.clone(), bands.to_real());
+            }
+        }
+        Ok((
+            TheoryMorphism::Fourier {
+                source: source.into(),
+                direction,
+            },
+            typed,
+        ))
+    }
+
     /// `scaling_limit of M [by theorem T]`: lattice critical point → continuum CFT data.
     pub(super) fn scaling_limit_morphism(
         &self,
@@ -115,6 +168,196 @@ mod tests {
             panic!("`{name}` is not a theory morphism")
         };
         morphism
+    }
+
+    const ALTERMAGNET: &str = include_str!("../../../../examples/altermagnet_selection.weyl");
+
+    fn hopping_model() -> String {
+        let mut terms = Vec::new();
+        for (axis, sign) in [("east", "+"), ("north", "−")] {
+            for step in ["+", "−"] {
+                terms.push(format!("(−t {sign} σ t_J) c†_{{rσ}} c_{{r{step}{axis},σ}}"));
+            }
+        }
+        ALTERMAGNET
+            .replace(
+                "lattice constant a : length)",
+                "lattice constant a : length) with basis (east, north)",
+            )
+            .replace("c_{kσ} : fermion, k ∈", "c_{rσ} : fermion, r ∈ Λ, k ∈")
+            .replace(
+                "define H ≔ Σ_k Σ_σ (ε(k) + σ J(k)) c†_{kσ} c_{kσ}",
+                &format!(
+                    "define Local ≔ Σ_r Σ_σ ({})\ndefine H ≔ fourier of Local",
+                    terms.join(" + ")
+                ),
+            )
+    }
+
+    #[test]
+    fn fourier_derives_the_full_altermagnet_and_respects_renaming() {
+        let direct = check(ALTERMAGNET);
+        let source = hopping_model();
+        let renamed = source
+            .replace(", k ∈ BZ(Λ)", "")
+            .replace('Λ', "Grid")
+            .replace("east", "first")
+            .replace("north", "second")
+            .replace("c†_", "psi†_")
+            .replace("c_{", "psi_{")
+            .replace("{r", "{cell")
+            .replace(" r ∈", " cell ∈")
+            .replace("Σ_r", "Σ_cell")
+            .replace('σ', "spin")
+            .replace('𝒢', "Group")
+            .replace('ρ', "State")
+            .replace("Local", "Hops")
+            .replace("of H ", "of Bloch ")
+            .replace("of H\n", "of Bloch\n")
+            .replace(" H ≔", " Bloch ≔")
+            .replace(" H :", " Bloch :")
+            .replace('k', "wave");
+        for (src, name, local) in [(&source, "H", "Local"), (&renamed, "Bloch", "Hops")] {
+            let result = check(src);
+            assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+            assert!(matches!(morphism_of(&result, name),
+                TheoryMorphism::Fourier { source, direction: crate::FourierDirection::ToMomentum } if source == local));
+            let bands = &result.module.band_structures[name];
+            let expected = &direct.module.band_structures["H"];
+            assert_eq!(bands.matrix, expected.matrix);
+            assert_eq!(bands.imaginary, expected.imaginary);
+            assert_eq!(bands.spin, expected.spin);
+            assert!(bands.hermitian() && bands.conserves_spin_z());
+            assert_eq!(result.module.types.named_types["Mᶻ"].ty, Ty::Zero);
+            let types = &result.module.types.named_types;
+            assert!(types[name].err.is_exact());
+            assert_eq!(types[name], types[local]);
+        }
+    }
+
+    #[test]
+    fn transformed_hopping_retains_symmetry_breaking_and_spin_mixing() {
+        let src = hopping_model();
+        let (model, _) = src.split_once("claim  H").unwrap();
+        let broken = format!(
+            "{}claim H : invariant under 𝒢",
+            model.replace("−t − σ", "−t + σ")
+        );
+        let mixing = format!(
+            "{}claim H : conserves Sᶻ",
+            model.replace(
+                "\ndefine H ≔",
+                " + Σ_r t (c†_{r↑} c_{r↓} + c†_{r↓} c_{r↑})\ndefine H ≔"
+            )
+        );
+        for (source, expected) in [(broken, DiagCode::E0520), (mixing, DiagCode::E0320)] {
+            let result = check(&source);
+            assert!(
+                result.diagnostics.iter().any(|d| d.code == expected),
+                "{:?}",
+                result.diagnostics
+            );
+        }
+    }
+
+    #[test]
+    fn directed_hop_round_trips_with_phase_and_input_grade() {
+        use weyl_canonical::CRational;
+        use weyl_num::Rational;
+        use weyl_types::LatticeHarmonic;
+        let result = check(
+            "given Grid : square lattice with basis (first, second)\n\
+                            given f_{cell} : fermion, cell ∈ Grid\n\
+                            given weight : energy ± spread from measurement\n\
+                            define Local ≔ Σ_cell weight f†_{cell+first} f_{cell+3first−second}\n\
+                            define Band ≔ fourier of Local\n\
+                            define Back ≔ inverse_fourier of Band\n\
+                            define Again ≔ fourier of Back",
+        );
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        let module = &result.module;
+        let delta = [2, -1, 0];
+        let hops = &module.real_space_hoppings["Local"];
+        assert_eq!(hops.matrix[0].len(), 1);
+        assert_eq!(hops.matrix[0][&(delta, "weight".into())], CRational::one());
+        let band = &module.band_structures["Band"];
+        assert_eq!(
+            band.matrix[0]["weight"],
+            LatticeHarmonic::cos(delta, Rational::one())
+        );
+        assert_eq!(
+            band.imaginary[0]["weight"],
+            LatticeHarmonic::sin(delta, Rational::one())
+        );
+        assert_eq!(module.real_space_hoppings["Back"], *hops);
+        assert_eq!(module.band_structures["Again"], *band);
+        let types = &module.types.named_types;
+        assert!(!types["Local"].err.is_exact());
+        for name in ["Band", "Back", "Again"] {
+            assert_eq!(types[name], types["Local"]);
+        }
+    }
+
+    #[test]
+    fn inverse_sine_has_opposite_imaginary_hoppings() {
+        use weyl_canonical::CRational;
+        let result = check(
+            "given Grid : square lattice (lattice constant spacing : length) with basis (east, north)\n\
+                            given f_{r} : fermion, r ∈ Grid, p ∈ BZ(Grid)\n\
+                            define Band ≔ Σ_p sin(p_x spacing) f†_{p} f_{p}\n\
+                            define Hops ≔ inverse_fourier of Band\n\
+                            define Back ≔ fourier of Hops\n\
+                            define Current ≔ Σ_r (i f†_{r} f_{r−east} − i f†_{r} f_{r+east})\n\
+                            define Flow ≔ fourier of Current\n\
+                            define Local ≔ Σ_r f†_{r} f_{r}\n\
+                            define Flat ≔ fourier of Local",
+        );
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        let band = &result.module.band_structures;
+        let hops = &result.module.real_space_hoppings["Hops"].matrix[0];
+        let half_i = &CRational::i() * &CRational::ratio(1, 2);
+        assert_eq!(hops[&([-1, 0, 0], String::new())], half_i);
+        assert_eq!(hops[&([1, 0, 0], String::new())], -half_i);
+        assert_eq!(band["Band"], band["Back"]);
+        assert!(band["Flow"].hermitian());
+        assert_eq!(
+            band["Flow"].matrix[0][""],
+            band["Band"].matrix[0][""].scale(&weyl_num::Rational::from_i64(2))
+        );
+        assert_eq!(
+            band["Flat"].matrix[0][""],
+            weyl_types::LatticeHarmonic::constant(weyl_num::Rational::one())
+        );
+    }
+
+    #[test]
+    fn fourier_requires_a_translation_invariant_quadratic_fermion_operator() {
+        let prefix = "given Grid : square lattice with basis (east, north)\n\
+                      given f_{r} : fermion, r ∈ Grid\n\
+                      given b : boson on vertices(Grid)\n";
+        for body in [
+            "r f†_{r} f_{r}",
+            "f†_{r} f_{r} f†_{r} f_{r}",
+            "f†_{r} f_{other}",
+            "b†_r b_r",
+        ] {
+            let result = check(&format!(
+                "{prefix}define Local ≔ Σ_r {body}\ndefine Band ≔ fourier of Local"
+            ));
+            assert!(
+                result.diagnostics.iter().any(|d| d.code == DiagCode::E0101),
+                "{body}"
+            );
+            assert!(!result.module.band_structures.contains_key("Band"));
+        }
+        for expr in [
+            "fourier of Grid",
+            "fourier of Unknown",
+            "inverse_fourier of Grid",
+        ] {
+            let result = check(&format!("{prefix}define Band ≔ {expr}"));
+            assert!(result.diagnostics.iter().any(|d| d.code == DiagCode::E0101));
+        }
     }
 
     #[test]

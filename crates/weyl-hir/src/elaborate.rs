@@ -113,7 +113,7 @@ fn elaborate_core(
         deferred_ham: Vec::new(),
         deferred_conserves: Vec::new(),
         deferred_equations: Vec::new(),
-        momentum_fields: FxHashMap::default(),
+        indexed_fermions: FxHashMap::default(),
         band_functions: FxHashMap::default(),
         momentum_binders: std::cell::RefCell::default(),
         fermion_fields: Vec::new(),
@@ -127,15 +127,42 @@ fn elaborate_core(
     }
 }
 
-/// A fermion field in momentum space, `c_{kσ} : fermion, k ∈ BZ(Λ), σ ∈ {↑, ↓}`.
+/// A lattice fermion field, indexed by site or momentum and optionally by an internal label.
 #[derive(Debug, Clone)]
-pub(super) struct MomentumField {
-    /// The declared momentum index (`k`) and its Brillouin zone (`BZ(Λ)`).
-    pub momentum: SmolStr,
+pub(super) struct IndexedFermion {
+    /// The declared momentum index (`k ∈ BZ(Λ)`), if any.
+    pub momentum: Option<SmolStr>,
+    /// The declared site index (`r ∈ Λ`), if any.
+    pub site: Option<SiteIndex>,
+    /// The Brillouin zone of the field's lattice.
     pub zone: SmolStr,
     /// The declared internal index (`σ`) and its values, if the field has components.
     pub internal: Option<SmolStr>,
     pub labels: Vec<SmolStr>,
+}
+
+/// A real-space site index and the ordered primitive vectors its displacements use.
+#[derive(Debug, Clone)]
+pub(super) struct SiteIndex {
+    pub var: SmolStr,
+    /// The declared domain (`Λ`, `sites(Λ)`, `vertices(Λ)`).
+    pub domain: SmolStr,
+    pub basis: Vec<SmolStr>,
+}
+
+/// `… with basis (a₁, a₂)`: at most three distinct, non-empty primitive vector names.
+fn lattice_basis(description: &str) -> Option<Vec<SmolStr>> {
+    let Some((_, tail)) = description.split_once("with basis") else {
+        return Some(Vec::new());
+    };
+    let (axes, _) = tail.trim_start().strip_prefix('(')?.split_once(')')?;
+    let basis: Vec<SmolStr> = axes.split(',').map(str::trim).map(SmolStr::new).collect();
+    let valid = basis.len() <= 3
+        && basis
+            .iter()
+            .enumerate()
+            .all(|(i, v)| !v.is_empty() && !basis[..i].contains(v));
+    valid.then_some(basis)
 }
 
 /// The internal part of a mode subscript.
@@ -149,9 +176,26 @@ pub(super) enum ModeLabel {
     Var(SmolStr),
 }
 
-impl MomentumField {
+fn site_lattice(domain: &str) -> &str {
+    domain
+        .strip_prefix("sites(")
+        .or_else(|| domain.strip_prefix("vertices("))
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(domain)
+}
+
+/// The bound site and the signed displacement following it in a mode subscript.
+fn affine_site(site: &str) -> (&str, &str) {
+    let site = site
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(site);
+    site.split_at(site.find(['+', '-', '−']).unwrap_or(site.len()))
+}
+
+impl IndexedFermion {
     /// `name = c_{kσ}`, `desc = fermion, k ∈ BZ(Λ), σ ∈ {↑, ↓}`; with the base name `c`.
-    fn parse(name: &str, desc: &str) -> Option<(SmolStr, Self)> {
+    fn parse(name: &str, desc: &str, module: &HirModule) -> Option<(SmolStr, Self)> {
         let compact: String = desc.split_whitespace().collect();
         let mut rest = compact.strip_prefix("fermion,")?;
         let mut clauses = Vec::new();
@@ -170,10 +214,32 @@ impl MomentumField {
             rest = tail.strip_prefix(',').unwrap_or(tail);
         }
         let mut momentum = None;
+        let mut site = None;
         let mut internal = None;
         for (var, domain) in clauses {
-            if domain.starts_with("BZ(") && domain.ends_with(')') {
+            if let Some(lattice) = domain.strip_prefix("BZ(").and_then(|s| s.strip_suffix(')')) {
+                if module.symbols.get(lattice)?.kind != Kind::Lattice {
+                    return None;
+                }
                 if momentum.replace((var, domain)).is_some() {
+                    return None;
+                }
+            } else if !domain.starts_with('{') {
+                let lattice = site_lattice(domain);
+                let symbol = module.symbols.get(lattice)?;
+                let Item::Given(GivenDecl {
+                    identity: GivenIdentity::Lattice { description },
+                    ..
+                }) = &module.items[symbol.item]
+                else {
+                    return None;
+                };
+                let index = SiteIndex {
+                    var: var.into(),
+                    domain: domain.into(),
+                    basis: lattice_basis(description)?,
+                };
+                if site.replace((index, lattice)).is_some() {
                     return None;
                 }
             } else {
@@ -189,14 +255,30 @@ impl MomentumField {
                 }
             }
         }
-        let (k, zone) = momentum?;
+        let (coordinate, zone) = match (&site, momentum) {
+            (Some((index, lattice)), dual) => {
+                let zone = format!("BZ({lattice})");
+                if dual.is_some_and(|(_, domain)| domain != zone) {
+                    return None;
+                }
+                (index.var.as_str(), SmolStr::new(zone))
+            }
+            (None, Some((k, zone))) => (k, SmolStr::new(zone)),
+            _ => return None,
+        };
         let (base, sub) = name.split_once('_')?;
         let sub = sub
             .strip_prefix('{')
             .and_then(|s| s.strip_suffix('}'))
             .unwrap_or(sub);
-        let declared = format!("{k}{}", internal.as_ref().map_or("", |(v, _)| *v));
-        if sub != declared || base.is_empty() {
+        let declared = format!("{coordinate}{}", internal.as_ref().map_or("", |(v, _)| *v));
+        let sub: String = sub.split_whitespace().collect();
+        if !(sub == declared
+            || internal
+                .as_ref()
+                .is_some_and(|(v, _)| sub == format!("{coordinate},{v}")))
+            || base.is_empty()
+        {
             return None;
         }
         let (internal, labels) = match internal {
@@ -206,8 +288,9 @@ impl MomentumField {
         Some((
             SmolStr::new(base),
             Self {
-                momentum: SmolStr::new(k),
-                zone: SmolStr::new(zone),
+                momentum: momentum.map(|(k, _)| SmolStr::new(k)),
+                site: site.map(|(index, _)| index),
+                zone,
                 internal,
                 labels,
             },
@@ -221,26 +304,26 @@ impl MomentumField {
         sub: &'a str,
         bound: impl Fn(&str) -> bool,
     ) -> Option<(&'a str, ModeLabel)> {
-        if self.internal.is_none() {
+        let Some(internal) = &self.internal else {
             return (!sub.is_empty()).then_some((sub, ModeLabel::Single));
-        }
-        for (i, label) in self.labels.iter().enumerate() {
-            if let Some(k) = sub.strip_suffix(label.as_str())
-                && !k.is_empty()
-            {
-                return Some((k, ModeLabel::Label(i)));
+        };
+        let label_of = |value: &str| {
+            if let Some(index) = self.labels.iter().position(|label| label == value) {
+                Some(ModeLabel::Label(index))
+            } else if internal == value || bound(value) {
+                Some(ModeLabel::Var(value.into()))
+            } else {
+                None
             }
+        };
+        if let Some((coordinate, value)) = sub.rsplit_once(',') {
+            return Some((coordinate, label_of(value)?));
         }
-        let cuts = sub.char_indices().map(|(i, _)| i).filter(|i| *i > 0);
-        for cut in cuts.collect::<Vec<_>>().into_iter().rev() {
-            let (k, v) = sub.split_at(cut);
-            if bound(v) {
-                return Some((k, ModeLabel::Var(SmolStr::new(v))));
-            }
-        }
-        let internal = self.internal.as_deref()?;
-        let k = sub.strip_suffix(internal).filter(|k| *k == self.momentum)?;
-        Some((k, ModeLabel::Var(SmolStr::new(internal))))
+        // Longest suffix first, so an index called `in` cannot steal the end of `spin`.
+        sub.char_indices().skip(1).find_map(|(at, _)| {
+            let (coordinate, value) = sub.split_at(at);
+            Some((coordinate, label_of(value)?))
+        })
     }
 
     /// `2Sᶻ` of an internal label, when the labels are the spin-½ states.
@@ -306,8 +389,8 @@ struct Elaborator {
     deferred_conserves: Vec<(SmolStr, Vec<SmolStr>, Span)>,
     /// Exact operator equations, decided by normal form once the catalog is complete.
     deferred_equations: Vec<(ExprId, ExprId, Span)>,
-    /// Fermion fields labelled by a Brillouin-zone momentum and an internal index.
-    momentum_fields: FxHashMap<SmolStr, MomentumField>,
+    /// Indexed fermion fields and their declared coordinate and internal domains.
+    indexed_fermions: FxHashMap<SmolStr, IndexedFermion>,
     /// `define E_σ(k) ≔ one-particle dispersion of H`: band functions by family base,
     /// with the operator whose bands they are and the subscript they are indexed by.
     band_functions: FxHashMap<SmolStr, (SmolStr, Option<SmolStr>)>,
@@ -686,6 +769,39 @@ impl Elaborator {
             }
         }
 
+        if type_desc
+            .split(',')
+            .next()
+            .is_some_and(|head| head.trim() == "fermion")
+            && type_desc.contains('∈')
+        {
+            let fields = names
+                .iter()
+                .map(|name| IndexedFermion::parse(name, &type_desc, &self.module))
+                .collect::<Option<Vec<_>>>();
+            if let Some(fields) = fields
+                && let Some((_, first)) = fields.first()
+            {
+                let on_sites = first
+                    .site
+                    .as_ref()
+                    .map_or_else(|| first.zone.clone(), |site| site.domain.clone());
+                for (name, (base, field)) in names.iter_mut().zip(fields) {
+                    *name = base.clone();
+                    self.indexed_fermions.insert(base, field);
+                }
+                return Item::Given(GivenDecl {
+                    names,
+                    kind: Kind::Algebra,
+                    identity: GivenIdentity::FermionField { on_sites },
+                });
+            }
+            self.construction_error(
+                format!("invalid indexed fermion declaration `{type_desc}`"),
+                stmt.span(self.file),
+            );
+        }
+
         let lower = type_desc.to_lowercase();
         // States and tensors that the spin-group selection rules speak about.
         let is_symmetry_given =
@@ -751,7 +867,11 @@ impl Elaborator {
             (
                 Kind::Lattice,
                 GivenIdentity::Lattice {
-                    description: type_desc,
+                    description: if with_desc.is_empty() {
+                        type_desc
+                    } else {
+                        format!("{type_desc} {with_desc}")
+                    },
                 },
             )
         } else if lower.contains("boundary") || lower.contains("smooth termination") {
@@ -787,32 +907,20 @@ impl Elaborator {
             };
             (Kind::Algebra, identity)
         } else if lower.contains("fermion") {
-            let parsed = names
-                .iter()
-                .map(|name| MomentumField::parse(name, &type_desc))
-                .collect::<Option<Vec<_>>>();
-            if let Some(fields) = parsed {
-                let zone = fields[0].1.zone.clone();
-                for (name, (base, field)) in names.iter_mut().zip(fields) {
-                    *name = base.clone();
-                    self.momentum_fields.insert(base, field);
-                }
-                (
-                    Kind::Algebra,
-                    GivenIdentity::FermionField { on_sites: zone },
-                )
-            } else {
-                let on_sites = type_desc
-                    .split_once(" on ")
-                    .map(|(_, s)| s.trim().to_string())
-                    .unwrap_or_else(|| "vertices(Λ)".to_string());
-                (
-                    Kind::Algebra,
-                    GivenIdentity::FermionField {
-                        on_sites: SmolStr::new(on_sites),
-                    },
-                )
-            }
+            let on_sites = type_desc.split_once(" on ").map_or_else(
+                || {
+                    self.declared_lattice()
+                        .map(|l| format!("vertices({l})"))
+                        .unwrap_or_default()
+                },
+                |(_, s)| s.trim().to_string(),
+            );
+            (
+                Kind::Algebra,
+                GivenIdentity::FermionField {
+                    on_sites: on_sites.into(),
+                },
+            )
         } else if lower.contains("qubit") || lower.contains("spin-½") || lower.contains("spin-1/2")
         {
             (
@@ -1308,16 +1416,29 @@ impl Elaborator {
             // Fermion expressions: Hermiticity and parity come from the normal form
             // (overlapping-support clause of T-Mul), not from the bicharacter.
             if typed.ty.is_op()
-                && let Some(bands) = self.band_structure(body_id)
+                && let Some(form) = self.defined_quadratic(body_id)
             {
-                let herm = if bands.hermitian() {
+                let hermitian = match form {
+                    symmetry::QuadraticOperator::Momentum(bands) => {
+                        let hermitian = bands.hermitian();
+                        self.module
+                            .band_structures
+                            .insert(decl_clone.name.clone(), bands);
+                        hermitian
+                    }
+                    symmetry::QuadraticOperator::Real(hops) => {
+                        let hermitian = hops.hermitian();
+                        self.module
+                            .real_space_hoppings
+                            .insert(decl_clone.name.clone(), hops);
+                        hermitian
+                    }
+                };
+                let herm = if hermitian {
                     weyl_types::Herm::Herm
                 } else {
                     weyl_types::Herm::Gen
                 };
-                self.module
-                    .band_structures
-                    .insert(decl_clone.name.clone(), bands);
                 typed = weyl_types::refine_herm_grade(
                     &mut self.module.interner,
                     &typed,
@@ -1531,11 +1652,16 @@ impl Elaborator {
                 }
                 SyntaxElement::Node(n) if n.kind() == SyntaxKind::SubscriptArg => {
                     let raw = n.trimmed_text();
-                    let cleaned = raw
-                        .trim_start_matches('_')
-                        .trim_start_matches('{')
-                        .trim_end_matches('}');
-                    subs.push(decode_subscript(cleaned));
+                    let sub = raw.strip_prefix('_').unwrap_or(&raw);
+                    let sub = sub
+                        .strip_prefix('{')
+                        .and_then(|s| s.strip_suffix('}'))
+                        .unwrap_or(sub);
+                    subs.push(if self.indexed_fermions.contains_key(base.as_str()) {
+                        sub.to_owned()
+                    } else {
+                        decode_subscript(sub)
+                    });
                 }
                 SyntaxElement::Token(t) if t.kind() == TokenKind::Dagger => {
                     has_dagger = true;
@@ -1590,11 +1716,16 @@ impl Elaborator {
         let is_majorana = self.majorana_fields.iter().any(|f| f == base.as_str());
         if is_boson || is_majorana || self.fermion_fields.iter().any(|f| f == base.as_str()) {
             let site_str = subs.first().cloned().unwrap_or_else(|| "i".to_string());
-            let site_expr = parse_site_expr(&site_str);
-            let split = self.momentum_fields.get(base.as_str()).and_then(|field| {
+            let site_str: String = site_str.split_whitespace().collect();
+            let site_expr = if self.indexed_fermions.contains_key(base.as_str()) {
+                SiteExpr::Var(SmolStr::new(&site_str))
+            } else {
+                parse_site_expr(&site_str)
+            };
+            let split = self.indexed_fermions.get(base.as_str()).and_then(|field| {
                 field
                     .split(&site_str, |v| self.bound_indices.iter().any(|b| b == v))
-                    .map(|(k, label)| (SmolStr::new(k), label))
+                    .map(|(k, label)| (SmolStr::new(affine_site(k).0), label))
             });
             if let Some((k, label)) = split {
                 self.note_index_use(&SiteExpr::Var(k));
@@ -1720,14 +1851,20 @@ impl Elaborator {
         id
     }
 
+    /// `i` is the imaginary unit unless a declaration or an enclosing binder claims it.
+    fn is_imaginary_unit(&self, name: &str) -> bool {
+        name == "i"
+            && !self.bound_indices.iter().any(|v| v == name)
+            && self.module.symbols.get(name).is_none()
+    }
+
     fn elaborate_name_ref(
         &mut self,
         name: SmolStr,
         indices: SmallVec<[SiteExpr; 2]>,
         span: Span,
     ) -> ExprId {
-        // Special imaginary unit `i` when not bound as a lattice/index symbol in operator scaling
-        if name == "i" && self.module.symbols.get("i").is_none() {
+        if self.is_imaginary_unit(&name) {
             let id = self.alloc_expr(Expr::ScalarRef(name), span);
             self.module
                 .types
@@ -1926,7 +2063,8 @@ impl Elaborator {
                         }
                         _ => ScalarClass::Real,
                     };
-                    let scalar_expr = expr_to_scalar(&self.module.exprs[acc], acc);
+                    let scalar_expr =
+                        expr_to_scalar(&self.module.exprs[acc], acc, *st == ScalarTy::Complex);
                     let id = self.alloc_expr(Expr::Scale(scalar_expr, rhs), span);
                     let scaled = synth_scale(
                         &mut self.module.interner,
@@ -3145,10 +3283,10 @@ fn site_expr_to_cell_site(site: &SiteExpr) -> (CellOffset, SmolStr) {
     }
 }
 
-fn expr_to_scalar(expr: &Expr, id: ExprId) -> ScalarExpr {
+fn expr_to_scalar(expr: &Expr, id: ExprId, complex: bool) -> ScalarExpr {
     match expr {
         Expr::Number(n) => ScalarExpr::Int(*n),
-        Expr::ScalarRef(s) if s == "i" => ScalarExpr::ImagUnit,
+        Expr::ScalarRef(s) if complex && s == "i" => ScalarExpr::ImagUnit,
         Expr::ScalarRef(s) => ScalarExpr::Var(s.clone()),
         Expr::Neg(inner) => ScalarExpr::Neg(Box::new(ScalarExpr::Expr(*inner))),
         _ => ScalarExpr::Expr(id),
