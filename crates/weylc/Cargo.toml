@@ -11,6 +11,7 @@ schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 smol_str.workspace = true
+tokio.workspace = true
 weyl-canonical = { path = "../weyl-canonical" }
 weyl-egraph = { path = "../weyl-egraph" }
 weyl-hir = { path = "../weyl-hir" }

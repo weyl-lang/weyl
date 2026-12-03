@@ -440,6 +440,36 @@ pub fn translate_claim(theorem: &Theorem, claim: &Claim) -> Result<Translation, 
                     format!("{mu} : {group} → {group} → kˣ with {lean}"),
                 ));
             }
+            Kind::FusionCategory => {
+                binders.push_str(&format!(
+                    " ({0} : Type*) [WeylLib.Topo.FusionCategory {0}]",
+                    p.name
+                ));
+                table.push((
+                    format!("{} : fusion category", p.name),
+                    format!("({0} : Type*) [WeylLib.Topo.FusionCategory {0}]", p.name),
+                ));
+            }
+            Kind::Topo => {
+                binders.push_str(&format!(
+                    " ({0} : Type*) [WeylLib.Topo.ModularCategory {0}]",
+                    p.name
+                ));
+                table.push((
+                    format!("{} : Topo", p.name),
+                    format!("({0} : Type*) [WeylLib.Topo.ModularCategory {0}]", p.name),
+                ));
+            }
+            Kind::LagAlg(of) => {
+                binders.push_str(&format!(
+                    " ({0} : WeylLib.Topo.LagrangianAlgebra {of})",
+                    p.name
+                ));
+                table.push((
+                    format!("{} : LagAlg in {of}", p.name),
+                    format!("({0} : WeylLib.Topo.LagrangianAlgebra {of})", p.name),
+                ));
+            }
             Kind::FiniteGroup => {}
         }
     }

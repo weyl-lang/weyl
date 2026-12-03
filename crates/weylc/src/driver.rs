@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use weyl_hir::{DeriveGraph, HirModule, SirModel, elaborate, lower_to_sir};
+use weyl_hir::{DeriveGraph, HirModule, IncrementalDb, SirModel, elaborate, lower_to_sir};
 use weyl_mcp::{SessionBudget, TelemetryRecord};
 use weyl_oracle::Verdict;
 use weyl_syntax::{Diagnostic, FileId, Parse, SourceMap, format_cst, parse};
@@ -92,8 +92,28 @@ impl CompileSession {
     /// Stage 2: two-pass CST → HIR elaboration and physical type checking.
     pub fn check(&self) -> CheckOutput {
         let parsed = self.parse();
-        let mut diagnostics = parsed.diagnostics.clone();
         let elab = elaborate(&parsed.syntax(), self.file_id);
+        self.finish_check(&parsed, elab.module, elab.diagnostics)
+    }
+
+    /// [`Self::check`] through a cross-edit [`IncrementalDb`]: the source is fed to `db`,
+    /// whose parse and elaboration memos are reused when the edit leaves them valid (see
+    /// `IncrementalDb` for the structure/layout cutoff rules). The output is identical to
+    /// `check()`; this is what `weylc check --watch` runs on every save.
+    pub fn check_incremental(&self, db: &mut IncrementalDb) -> CheckOutput {
+        db.set_source(self.file_id, self.source_text());
+        let parsed = db.parse_file(self.file_id);
+        let elab = db.elaborate_file(self.file_id);
+        self.finish_check(&parsed, elab.module.clone(), elab.diagnostics.clone())
+    }
+
+    fn finish_check(
+        &self,
+        parsed: &Parse,
+        module: HirModule,
+        elab_diagnostics: Vec<Diagnostic>,
+    ) -> CheckOutput {
+        let mut diagnostics = parsed.diagnostics.clone();
         let exact = crate::exact::analyze(&parsed.syntax(), self.file_id);
         // A lattice model over a group parameter lives on `Qudit<G>`; the Pauli front
         // end has nothing to say about it, and `gauge_model` reads every statement.
@@ -102,15 +122,24 @@ impl CompileSession {
             && !exact.cohomology.active
             && !exact.tensor.active
         {
-            diagnostics.extend(elab.diagnostics);
+            diagnostics.extend(elab_diagnostics);
         }
         diagnostics.extend(exact.diagnostics.iter().cloned());
-        diagnostics.extend(crate::sw_observables::check(&elab.module));
+        diagnostics.extend(crate::sw_observables::check(&module));
         CheckOutput {
-            hir: elab.module,
+            hir: module,
             diagnostics,
             exact,
         }
+    }
+
+    /// Replace the session's source text (same file id), e.g. after an editor save.
+    pub fn set_source_text(&mut self, text: impl Into<String>) {
+        let name = self.sources.get(self.file_id).unwrap().name.clone();
+        let mut sources = SourceMap::new();
+        let file_id = sources.add_file(name, text);
+        self.sources = sources;
+        self.file_id = file_id;
     }
 
     /// Stage 3: lower typed HIR to `(SirModel, DeriveGraph)`.
@@ -156,10 +185,8 @@ impl CompileSession {
             let pad = " ".repeat(max_w.saturating_sub(name.chars().count()));
             // A definition built from constructions carries the richer `Model[…]` type.
             let shown = match checked.hir.models.iter().find(|m| m.name == *name) {
-                Some(info) => {
-                    weyl_types::Typed::exact(weyl_types::Ty::Model(Box::new(info.ty.clone())))
-                        .explain(&checked.hir.interner)
-                }
+                Some(info) => weyl_types::Typed::exact(weyl_types::Ty::model(info.ty.clone()))
+                    .explain(&checked.hir.interner),
                 None => typed.explain(&checked.hir.interner),
             };
             let _ = writeln!(out, "{name}{pad} : {shown}");
@@ -276,5 +303,40 @@ impl CompileSession {
     pub fn render_diagnostics_json(&self, diags: &[Diagnostic]) -> String {
         let arr: Vec<serde_json::Value> = diags.iter().map(|d| d.to_json(&self.sources)).collect();
         serde_json::to_string_pretty(&arr).unwrap_or_else(|_| "[]".to_string())
+    }
+}
+
+#[cfg(test)]
+mod incremental_tests {
+    use super::*;
+
+    const SRC: &str = include_str!("../../../examples/toric_boundary.weyl");
+
+    /// `check_incremental` agrees with `check` on every revision, and a comment-only edit
+    /// is answered by early cutoff.
+    #[test]
+    fn incremental_check_matches_batch_check() {
+        let mut db = IncrementalDb::new();
+        let mut session = CompileSession::from_source("toric_boundary.weyl", SRC);
+        let render = |s: &CompileSession, out: &CheckOutput| {
+            (
+                format!("{:?}", out.hir),
+                s.render_diagnostics_json(&out.diagnostics),
+            )
+        };
+        let first = session.check_incremental(&mut db);
+        assert_eq!(render(&session, &first), render(&session, &session.check()));
+
+        session.set_source_text(format!("-- a note\n{SRC}"));
+        let second = session.check_incremental(&mut db);
+        assert_eq!(
+            render(&session, &second),
+            render(&session, &session.check())
+        );
+        assert_eq!(db.stats().early_cutoffs, 1);
+
+        session.set_source_text(SRC.replace("claim", "claim  "));
+        let third = session.check_incremental(&mut db);
+        assert_eq!(render(&session, &third), render(&session, &session.check()));
     }
 }

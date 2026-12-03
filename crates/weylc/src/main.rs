@@ -108,6 +108,10 @@ enum Commands {
         file: PathBuf,
         #[arg(long)]
         json: bool,
+        /// Re-check on every change to FILE through the cross-edit incremental query
+        /// database (comment/format edits reuse the elaboration's span-free results).
+        #[arg(long)]
+        watch: bool,
     },
     /// Lossless canonical Unicode formatter.
     Fmt {
@@ -149,6 +153,10 @@ enum Commands {
         /// Interpret FILE as configurations and use this fixed neural runtime policy.
         #[arg(long)]
         neural_runtime: Option<PathBuf>,
+        /// Apply the `require uncertainty of … < … [otherwise …]` gates of this `.weyl`
+        /// file to the neural runtime (requires `--neural-runtime`).
+        #[arg(long, requires = "neural_runtime")]
+        neural_gates: Option<PathBuf>,
         /// Append every accepted action to this replay log.
         #[arg(long)]
         log: Option<PathBuf>,
@@ -221,6 +229,10 @@ enum Commands {
         /// Let rules create material out of plain wires (e.g. `A = (η ⊗ A) ; μ`).
         #[arg(long)]
         insertions: bool,
+        /// Search with union-find saturation over whole diagrams instead of
+        /// bidirectional breadth-first search.
+        #[arg(long)]
+        egraph: bool,
     },
     /// Give one task to several schedulers (heuristic, random, recorded LLM sessions) and
     /// compare time, oracle rejections, and — as a hard check — what they published.
@@ -462,28 +474,19 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
             );
             Ok(ExitCode::SUCCESS)
         }
-        Commands::Check { file, json } => {
+        Commands::Check {
+            file,
+            json,
+            watch: true,
+        } => watch_check(&file, json),
+        Commands::Check {
+            file,
+            json,
+            watch: false,
+        } => {
             let session = CompileSession::from_file(&file)?;
             let out = session.check();
-            if out.diagnostics.is_empty() {
-                if json {
-                    println!("[]");
-                } else {
-                    println!("ok: `{}` passed all static checks", file.display());
-                }
-                Ok(ExitCode::SUCCESS)
-            } else {
-                if json {
-                    println!("{}", session.render_diagnostics_json(&out.diagnostics));
-                } else {
-                    eprint!("{}", session.render_diagnostics(&out.diagnostics));
-                }
-                if out.has_errors() {
-                    Ok(ExitCode::FAILURE)
-                } else {
-                    Ok(ExitCode::SUCCESS)
-                }
-            }
+            Ok(report_check(&session, &file, &out, json))
         }
         Commands::Fmt { check, file } => {
             let session = CompileSession::from_file(&file)?;
@@ -737,6 +740,7 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
         Commands::Mcp {
             file,
             neural_runtime,
+            neural_gates,
             log,
             cpu_hours,
             wall_minutes,
@@ -749,9 +753,17 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
                     weyl_neural_rt::RuntimeSpec::from_json(&std::fs::read_to_string(runtime)?)?;
                 let configurations: Vec<weyl_neural_rt::Configuration> =
                     serde_json::from_str(&source)?;
-                serde_json::to_string(
-                    &serde_json::json!({ "neural": weylc::neural::NeuralJob { runtime, configurations } }),
-                )?
+                let gates = neural_gates.map(std::fs::read_to_string).transpose()?;
+                let mut job = weylc::neural::NeuralJob {
+                    runtime,
+                    configurations,
+                    gates: None,
+                };
+                if let Some(gates) = &gates {
+                    let applied = job.apply_weyl_gates(gates)?;
+                    eprintln!("applied {applied} uncertainty gate(s)");
+                }
+                serde_json::to_string(&serde_json::json!({ "neural": job }))?
             } else {
                 source
             };
@@ -786,8 +798,11 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
                     .map_err(|e| anyhow::anyhow!("replay log {}: {e}", path.display()))?;
                 session.log_to(Box::new(out))?;
             }
-            let stdin = std::io::stdin();
-            weylc::mcp::serve(&mut session, stdin.lock(), std::io::stdout().lock())?;
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            rt.block_on(weylc::mcp::serve_stdio(session))
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
             Ok(ExitCode::SUCCESS)
         }
         Commands::Replay { log } => {
@@ -986,6 +1001,7 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
             max_states,
             slack,
             insertions,
+            egraph,
         } => {
             let text = std::fs::read_to_string(&file)?;
             let options = weylc::diagrams::DiagramOptions {
@@ -996,6 +1012,7 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
                 },
                 lean,
                 emit: emit_lean,
+                egraph,
             };
             let report = weylc::diagrams::run(&text, &options)
                 .map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
@@ -1063,5 +1080,69 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
                 ExitCode::FAILURE
             })
         }
+    }
+}
+
+/// Print the diagnostics of one `weylc check` and return its exit code.
+fn report_check(
+    session: &CompileSession,
+    file: &std::path::Path,
+    out: &weylc::driver::CheckOutput,
+    json: bool,
+) -> ExitCode {
+    if out.diagnostics.is_empty() {
+        if json {
+            println!("[]");
+        } else {
+            println!("ok: `{}` passed all static checks", file.display());
+        }
+        return ExitCode::SUCCESS;
+    }
+    if json {
+        println!("{}", session.render_diagnostics_json(&out.diagnostics));
+    } else {
+        eprint!("{}", session.render_diagnostics(&out.diagnostics));
+    }
+    if out.has_errors() {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+/// `weylc check --watch FILE`: poll FILE and re-check each new version through one
+/// [`weyl_hir::IncrementalDb`], so trivia-only edits skip re-parsing downstream work.
+/// Runs until interrupted.
+fn watch_check(file: &std::path::Path, json: bool) -> anyhow::Result<ExitCode> {
+    let mut db = weyl_hir::IncrementalDb::new();
+    let mut session = CompileSession::from_file(file)?;
+    let mut last: Option<String> = None;
+    loop {
+        let text = match std::fs::read_to_string(file) {
+            Ok(text) => text,
+            Err(e) => {
+                eprintln!("watch: cannot read `{}`: {e}", file.display());
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                continue;
+            }
+        };
+        if last.as_deref() != Some(text.as_str()) {
+            session.set_source_text(text.clone());
+            let out = session.check_incremental(&mut db);
+            let _ = report_check(&session, file, &out, json);
+            if !json {
+                let stats = db.stats();
+                eprintln!(
+                    "watch: rev {} · parses {} · elaborations {} · early cutoffs {} · cache hits {}",
+                    db.revision().0,
+                    stats.parse_runs,
+                    stats.elaborate_runs,
+                    stats.early_cutoffs,
+                    stats.cache_hits
+                );
+            }
+            last = Some(text);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
     }
 }

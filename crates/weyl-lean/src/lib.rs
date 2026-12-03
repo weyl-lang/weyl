@@ -154,6 +154,26 @@ pub fn check_theorem(
     for claim in &theorem.claims {
         let status = match &theorem.proof {
             ProofSource::Axiom { cite } => ClaimStatus::Assumed { cite: cite.clone() },
+            ProofSource::LeanFile { path } => {
+                let source = std::fs::read_to_string(path)
+                    .map_err(|e| format!("failed to read external Lean proof `{path}`: {e}"))?;
+                let translation = translate::translate_claim(theorem, claim)?;
+                let mut sandbox =
+                    Sandbox::new(project, &theorem.name, translation.statement, budget);
+                let _ = sandbox.apply_tactic(&source);
+                let outcome = sandbox.check()?;
+                let report = prove::ProofReport {
+                    policy: format!("lean-file:{path}"),
+                    outcome: outcome.clone(),
+                    tactics: vec![format!("-- external proof: {path}")],
+                    log: sandbox.log().clone(),
+                };
+                if matches!(outcome, Outcome::Proved { .. }) {
+                    ClaimStatus::Proved(report)
+                } else {
+                    ClaimStatus::Unproved(report)
+                }
+            }
             ProofSource::Auto { minutes } => {
                 let translation = translate::translate_claim(theorem, claim)?;
                 let budget = ProofBudget {

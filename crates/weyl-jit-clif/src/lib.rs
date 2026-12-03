@@ -50,14 +50,17 @@ struct Term {
     sign_mask: i64,
 }
 
-/// A `MatVec` kernel compiled to native code.
+/// A `MatVec` kernel compiled to native code (supports both full and sector-reduced bases).
 pub struct CompiledMatVec {
     pub basis_dim: usize,
     pub precision: Precision,
     /// Words that contribute (those with a real phase and a nonzero coefficient).
     pub n_terms: usize,
-    /// `fn(input, output, start, end)`: rows `start..end`.
-    entry: unsafe extern "C" fn(*const f64, *mut f64, i64, i64),
+    /// Backing tables for sector-reduced bases (`states` and per-term `perm`); empty for full basis.
+    states: Vec<i64>,
+    perm: Vec<i64>,
+    /// `fn(input, output, states, perm, start, end)`: rows `start..end`.
+    entry: unsafe extern "C" fn(*const f64, *mut f64, *const i64, *const i64, i64, i64),
     /// Owns the executable memory `entry` points into.
     module: Option<JITModule>,
 }
@@ -101,14 +104,21 @@ impl CompiledMatVec {
                 .map_or(1, |w| w.get())
                 .min(dim.div_ceil(ROWS_PER_TASK))
         };
+        let states_ptr = self.states.as_ptr();
+        let perm_ptr = self.perm.as_ptr();
         if workers <= 1 {
             // SAFETY: the callers below guarantee `input` and `output` hold `dim`
             // elements of this kernel's precision and do not overlap.
-            unsafe { (self.entry)(input, output, 0, dim as i64) };
+            unsafe { (self.entry)(input, output, states_ptr, perm_ptr, 0, dim as i64) };
             return;
         }
         let piece = dim.div_ceil(workers);
-        let (input, output) = (input as usize, output as usize);
+        let (input, output, states_p, perm_p) = (
+            input as usize,
+            output as usize,
+            states_ptr as usize,
+            perm_ptr as usize,
+        );
         std::thread::scope(|scope| {
             for w in 0..workers {
                 let (start, end) = (w * piece, ((w + 1) * piece).min(dim));
@@ -119,6 +129,8 @@ impl CompiledMatVec {
                         entry(
                             input as *const f64,
                             output as *mut f64,
+                            states_p as *const i64,
+                            perm_p as *const i64,
                             start as i64,
                             end as i64,
                         )
@@ -152,8 +164,16 @@ impl CompiledMatVec {
     }
 }
 
+/// Basis metadata extracted from a [`TirKernel::MatVec`].
+struct LoweredBasis {
+    dim: usize,
+    full: bool,
+    states: Vec<i64>,
+    perm: Vec<i64>,
+}
+
 /// The contributing words of a kernel as flip mask, sign mask and signed coefficient.
-fn lower_terms(kernel: &TirKernel) -> Result<(u32, Precision, Vec<Term>), JitError> {
+fn lower_terms(kernel: &TirKernel) -> Result<(LoweredBasis, Precision, Vec<Term>), JitError> {
     let TirKernel::MatVec {
         basis,
         terms,
@@ -168,9 +188,6 @@ fn lower_terms(kernel: &TirKernel) -> Result<(u32, Precision, Vec<Term>), JitErr
     }
     let full = basis.states.len() as u64 == 1u64 << n
         && basis.states.iter().enumerate().all(|(i, &s)| s == i as u64);
-    if !full {
-        return Err(JitError::SectorBasis(n));
-    }
     let mut out = Vec::new();
     for term in terms {
         let (mut flip, mut sign_mask) = (0i64, 0i64);
@@ -195,8 +212,8 @@ fn lower_terms(kernel: &TirKernel) -> Result<(u32, Precision, Vec<Term>), JitErr
         match phase {
             Phase::One => {}
             Phase::MinusOne => coeff = -coeff,
-            // A real interface must not silently discard an imaginary word; the
-            // reference interpreter and the MLIR backend refuse it as well.
+            // A real interface must not silently discard an imaginary word; use
+            // `compile_complex_matvec` for kernels with imaginary Pauli terms.
             _ => return Err(JitError::Complex),
         }
         if coeff.hi == 0.0 {
@@ -208,7 +225,36 @@ fn lower_terms(kernel: &TirKernel) -> Result<(u32, Precision, Vec<Term>), JitErr
             sign_mask,
         });
     }
-    Ok((n, *precision, out))
+    let dim = basis.states.len();
+    let (states, perm) = if full {
+        (Vec::new(), Vec::new())
+    } else {
+        let index_of: std::collections::BTreeMap<u64, i64> = basis
+            .states
+            .iter()
+            .enumerate()
+            .map(|(i, &s)| (s, i as i64))
+            .collect();
+        let states: Vec<i64> = basis.states.iter().map(|&s| s as i64).collect();
+        let mut perm = Vec::with_capacity(out.len() * dim);
+        for t in &out {
+            let flip = t.flip as u64;
+            for &s in &basis.states {
+                perm.push(index_of.get(&(s ^ flip)).copied().unwrap_or(-1));
+            }
+        }
+        (states, perm)
+    };
+    Ok((
+        LoweredBasis {
+            dim,
+            full,
+            states,
+            perm,
+        },
+        *precision,
+        out,
+    ))
 }
 
 /// Double-double building blocks, emitted instruction for instruction as in `weyl_num::dd`.
@@ -251,9 +297,9 @@ impl DdOps {
     }
 }
 
-/// JIT-compile a [`TirKernel::MatVec`] over a full basis.
+/// JIT-compile a [`TirKernel::MatVec`] over a full or sector-reduced basis.
 pub fn compile_matvec(kernel: &TirKernel) -> Result<CompiledMatVec, JitError> {
-    let (n_qubits, precision, terms) = lower_terms(kernel)?;
+    let (basis, precision, terms) = lower_terms(kernel)?;
     let codegen = |e: &dyn std::fmt::Display| JitError::Codegen(e.to_string());
 
     let mut flags = settings::builder();
@@ -270,7 +316,7 @@ pub fn compile_matvec(kernel: &TirKernel) -> Result<CompiledMatVec, JitError> {
 
     let ptr = module.target_config().pointer_type();
     let mut ctx = module.make_context();
-    for ty in [ptr, ptr, types::I64, types::I64] {
+    for ty in [ptr, ptr, ptr, ptr, types::I64, types::I64] {
         ctx.func.signature.params.push(AbiParam::new(ty));
     }
     let id = module
@@ -294,7 +340,9 @@ pub fn compile_matvec(kernel: &TirKernel) -> Result<CompiledMatVec, JitError> {
         b.switch_to_block(entry);
         b.seal_block(entry);
         let params = b.block_params(entry).to_vec();
-        let (input, output, start, end) = (params[0], params[1], params[2], params[3]);
+        let (input, output, states_p, perm_p, start, end) = (
+            params[0], params[1], params[2], params[3], params[4], params[5],
+        );
         b.ins().jump(header, &[start]);
 
         b.switch_to_block(header);
@@ -306,48 +354,120 @@ pub fn compile_matvec(kernel: &TirKernel) -> Result<CompiledMatVec, JitError> {
         b.seal_block(body);
         let zero = b.ins().f64const(0.0);
         let mut acc = (zero, zero);
-        for t in &terms {
-            // The ket this word maps onto `row`, and the word's sign on it.
-            let ket = if t.flip == 0 {
-                row
-            } else {
-                b.ins().bxor_imm(row, t.flip)
-            };
-            let sign_bit = if t.sign_mask == 0 {
-                None
-            } else {
-                let masked = b.ins().band_imm(ket, t.sign_mask);
-                let count = b.ins().popcnt(masked);
-                Some(b.ins().ishl_imm(count, 63))
-            };
-            let offset = b.ins().ishl_imm(ket, shift);
-            let offset = if ptr == types::I64 {
-                offset
-            } else {
-                b.ins().ireduce(ptr, offset)
-            };
-            let addr = b.ins().iadd(input, offset);
-            // Flip the IEEE sign bit when the count is odd: exact negation.
-            let signed = |b: &mut FunctionBuilder, v: Value| match sign_bit {
-                None => v,
-                Some(bit) => {
-                    let bits = b.ins().bitcast(types::I64, MemFlags::new(), v);
-                    let bits = b.ins().bxor(bits, bit);
-                    b.ins().bitcast(types::F64, MemFlags::new(), bits)
+        for (ti, t) in terms.iter().enumerate() {
+            if basis.full {
+                // Fast path: full computational basis (ket == col == row ^ flip).
+                let ket = if t.flip == 0 {
+                    row
+                } else {
+                    b.ins().bxor_imm(row, t.flip)
+                };
+                let sign_bit = if t.sign_mask == 0 {
+                    None
+                } else {
+                    let masked = b.ins().band_imm(ket, t.sign_mask);
+                    let count = b.ins().popcnt(masked);
+                    Some(b.ins().ishl_imm(count, 63))
+                };
+                let offset = b.ins().ishl_imm(ket, shift);
+                let offset = if ptr == types::I64 {
+                    offset
+                } else {
+                    b.ins().ireduce(ptr, offset)
+                };
+                let addr = b.ins().iadd(input, offset);
+                let signed = |b: &mut FunctionBuilder, v: Value| match sign_bit {
+                    None => v,
+                    Some(bit) => {
+                        let bits = b.ins().bitcast(types::I64, MemFlags::new(), v);
+                        let bits = b.ins().bxor(bits, bit);
+                        b.ins().bitcast(types::F64, MemFlags::new(), bits)
+                    }
+                };
+                let hi = b.ins().load(types::F64, mem, addr, 0);
+                let hi = signed(&mut b, hi);
+                let c_hi = b.ins().f64const(t.coeff.hi);
+                if dd {
+                    let lo = b.ins().load(types::F64, mem, addr, 8);
+                    let lo = signed(&mut b, lo);
+                    let c_lo = b.ins().f64const(t.coeff.lo);
+                    let product = DdOps::mul(&mut b, (c_hi, c_lo), (hi, lo));
+                    acc = DdOps::add(&mut b, acc, product);
+                } else {
+                    let product = b.ins().fmul(c_hi, hi);
+                    acc.0 = b.ins().fadd(acc.0, product);
                 }
-            };
-            let hi = b.ins().load(types::F64, mem, addr, 0);
-            let hi = signed(&mut b, hi);
-            let c_hi = b.ins().f64const(t.coeff.hi);
-            if dd {
-                let lo = b.ins().load(types::F64, mem, addr, 8);
-                let lo = signed(&mut b, lo);
-                let c_lo = b.ins().f64const(t.coeff.lo);
-                let product = DdOps::mul(&mut b, (c_hi, c_lo), (hi, lo));
-                acc = DdOps::add(&mut b, acc, product);
             } else {
-                let product = b.ins().fmul(c_hi, hi);
-                acc.0 = b.ins().fadd(acc.0, product);
+                // Sector-reduced basis: look up `col = perm[ti * dim + row]`.
+                let base_idx = (ti * basis.dim) as i64;
+                let perm_idx = b.ins().iadd_imm(row, base_idx);
+                let perm_off = b.ins().ishl_imm(perm_idx, 3);
+                let perm_off = if ptr == types::I64 {
+                    perm_off
+                } else {
+                    b.ins().ireduce(ptr, perm_off)
+                };
+                let perm_addr = b.ins().iadd(perm_p, perm_off);
+                let col = b.ins().load(types::I64, mem, perm_addr, 0);
+                let zero_i = b.ins().iconst(types::I64, 0);
+                let valid = b.ins().icmp(IntCC::SignedGreaterThanOrEqual, col, zero_i);
+                let hit_blk = b.create_block();
+                let cont_blk = b.create_block();
+                b.append_block_param(cont_blk, types::F64);
+                b.append_block_param(cont_blk, types::F64);
+                b.ins().brif(valid, hit_blk, &[], cont_blk, &[acc.0, acc.1]);
+
+                b.switch_to_block(hit_blk);
+                b.seal_block(hit_blk);
+                let col_off_i64 = b.ins().ishl_imm(col, 3);
+                let col_off_i64 = if ptr == types::I64 {
+                    col_off_i64
+                } else {
+                    b.ins().ireduce(ptr, col_off_i64)
+                };
+                let ket_addr = b.ins().iadd(states_p, col_off_i64);
+                let ket = b.ins().load(types::I64, mem, ket_addr, 0);
+                let sign_bit = if t.sign_mask == 0 {
+                    None
+                } else {
+                    let masked = b.ins().band_imm(ket, t.sign_mask);
+                    let count = b.ins().popcnt(masked);
+                    Some(b.ins().ishl_imm(count, 63))
+                };
+                let in_off = b.ins().ishl_imm(col, shift);
+                let in_off = if ptr == types::I64 {
+                    in_off
+                } else {
+                    b.ins().ireduce(ptr, in_off)
+                };
+                let addr = b.ins().iadd(input, in_off);
+                let signed = |b: &mut FunctionBuilder, v: Value| match sign_bit {
+                    None => v,
+                    Some(bit) => {
+                        let bits = b.ins().bitcast(types::I64, MemFlags::new(), v);
+                        let bits = b.ins().bxor(bits, bit);
+                        b.ins().bitcast(types::F64, MemFlags::new(), bits)
+                    }
+                };
+                let hi = b.ins().load(types::F64, mem, addr, 0);
+                let hi = signed(&mut b, hi);
+                let c_hi = b.ins().f64const(t.coeff.hi);
+                let next_acc = if dd {
+                    let lo = b.ins().load(types::F64, mem, addr, 8);
+                    let lo = signed(&mut b, lo);
+                    let c_lo = b.ins().f64const(t.coeff.lo);
+                    let product = DdOps::mul(&mut b, (c_hi, c_lo), (hi, lo));
+                    DdOps::add(&mut b, acc, product)
+                } else {
+                    let product = b.ins().fmul(c_hi, hi);
+                    (b.ins().fadd(acc.0, product), acc.1)
+                };
+                b.ins().jump(cont_blk, &[next_acc.0, next_acc.1]);
+
+                b.switch_to_block(cont_blk);
+                b.seal_block(cont_blk);
+                let p = b.block_params(cont_blk);
+                acc = (p[0], p[1]);
             }
         }
         let offset = b.ins().ishl_imm(row, shift);
@@ -377,15 +497,373 @@ pub fn compile_matvec(kernel: &TirKernel) -> Result<CompiledMatVec, JitError> {
     module.finalize_definitions().map_err(|e| codegen(&e))?;
     let code = module.get_finalized_function(id);
     // SAFETY: `code` is the entry of the function defined above with the signature
-    // (pointer, pointer, i64, i64) in the target's default (C) calling convention, and
+    // `(ptr, ptr, ptr, ptr, i64, i64)` in the target's C calling convention, and
     // the module that owns it is kept alive in the returned handle.
     let entry = unsafe {
-        std::mem::transmute::<*const u8, unsafe extern "C" fn(*const f64, *mut f64, i64, i64)>(code)
+        std::mem::transmute::<
+            *const u8,
+            unsafe extern "C" fn(*const f64, *mut f64, *const i64, *const i64, i64, i64),
+        >(code)
     };
     Ok(CompiledMatVec {
-        basis_dim: 1usize << n_qubits,
+        basis_dim: basis.dim,
         precision,
         n_terms: terms.len(),
+        states: basis.states,
+        perm: basis.perm,
+        entry,
+        module: Some(module),
+    })
+}
+
+/// A complex-valued `MatVec` kernel compiled to native code (supports full and sector bases).
+pub struct CompiledComplexMatVec {
+    pub basis_dim: usize,
+    pub n_terms: usize,
+    states: Vec<i64>,
+    perm: Vec<i64>,
+    /// `fn(in_re, in_im, out_re, out_im, states, perm, start, end)`.
+    entry: unsafe extern "C" fn(
+        *const f64,
+        *const f64,
+        *mut f64,
+        *mut f64,
+        *const i64,
+        *const i64,
+        i64,
+        i64,
+    ),
+    module: Option<JITModule>,
+}
+
+unsafe impl Send for CompiledComplexMatVec {}
+unsafe impl Sync for CompiledComplexMatVec {}
+
+impl Drop for CompiledComplexMatVec {
+    fn drop(&mut self) {
+        if let Some(module) = self.module.take() {
+            unsafe { module.free_memory() };
+        }
+    }
+}
+
+impl CompiledComplexMatVec {
+    pub fn apply_f64(&self, in_re: &[f64], in_im: &[f64], out_re: &mut [f64], out_im: &mut [f64]) {
+        assert_eq!(in_re.len(), self.basis_dim);
+        assert_eq!(in_im.len(), self.basis_dim);
+        assert_eq!(out_re.len(), self.basis_dim);
+        assert_eq!(out_im.len(), self.basis_dim);
+        unsafe {
+            (self.entry)(
+                in_re.as_ptr(),
+                in_im.as_ptr(),
+                out_re.as_mut_ptr(),
+                out_im.as_mut_ptr(),
+                self.states.as_ptr(),
+                self.perm.as_ptr(),
+                0,
+                self.basis_dim as i64,
+            );
+        }
+    }
+}
+
+/// JIT-compile a complex [`TirKernel::MatVec`] (supporting `Phase::I`/`MinusI` and sector bases).
+pub fn compile_complex_matvec(kernel: &TirKernel) -> Result<CompiledComplexMatVec, JitError> {
+    let TirKernel::MatVec { basis, terms, .. } = kernel else {
+        return Err(JitError::UnsupportedKernel);
+    };
+    let n = basis.n_qubits;
+    if n > 62 {
+        return Err(JitError::TooManyQubits(n));
+    }
+    let dim = basis.states.len();
+    let mut lowered: Vec<(f64, f64, i64, i64)> = Vec::new();
+    for term in terms {
+        if term.coeff.is_zero() {
+            continue;
+        }
+        let (mut flip, mut sign_mask) = (0i64, 0i64);
+        let mut phase = term.phase;
+        for (site, axis) in term.word.entries() {
+            let bit = 1i64 << site;
+            match axis {
+                PauliAxis::X => flip |= bit,
+                PauliAxis::Z => sign_mask |= bit,
+                PauliAxis::Y => {
+                    flip |= bit;
+                    sign_mask |= bit;
+                    phase = phase * Phase::I;
+                }
+            }
+        }
+        let c = term.coeff.to_f64();
+        let (re, im) = match phase {
+            Phase::One => (c, 0.0),
+            Phase::MinusOne => (-c, 0.0),
+            Phase::I => (0.0, c),
+            Phase::MinusI => (0.0, -c),
+        };
+        lowered.push((re, im, flip, sign_mask));
+    }
+    let index_of: std::collections::BTreeMap<u64, i64> = basis
+        .states
+        .iter()
+        .enumerate()
+        .map(|(i, &s)| (s, i as i64))
+        .collect();
+    let states: Vec<i64> = basis.states.iter().map(|&s| s as i64).collect();
+    let mut perm = Vec::with_capacity(lowered.len() * dim);
+    for &(_, _, flip, _) in &lowered {
+        for &s in &basis.states {
+            perm.push(index_of.get(&(s ^ (flip as u64))).copied().unwrap_or(-1));
+        }
+    }
+
+    let codegen = |e: &dyn std::fmt::Display| JitError::Codegen(e.to_string());
+    let mut flags = settings::builder();
+    flags.set("opt_level", "speed").map_err(|e| codegen(&e))?;
+    flags
+        .set("use_colocated_libcalls", "false")
+        .map_err(|e| codegen(&e))?;
+    flags.set("is_pic", "false").map_err(|e| codegen(&e))?;
+    let isa = cranelift_native::builder()
+        .map_err(|e| codegen(&e))?
+        .finish(settings::Flags::new(flags))
+        .map_err(|e| codegen(&e))?;
+    let mut module = JITModule::new(JITBuilder::with_isa(isa, default_libcall_names()));
+
+    let ptr = module.target_config().pointer_type();
+    let mut ctx = module.make_context();
+    for ty in [ptr, ptr, ptr, ptr, ptr, ptr, types::I64, types::I64] {
+        ctx.func.signature.params.push(AbiParam::new(ty));
+    }
+    let id = module
+        .declare_function("complex_matvec", Linkage::Export, &ctx.func.signature)
+        .map_err(|e| codegen(&e))?;
+
+    let mem = MemFlags::trusted();
+    let mut fb_ctx = FunctionBuilderContext::new();
+    {
+        let mut b = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+        let entry = b.create_block();
+        let header = b.create_block();
+        let body = b.create_block();
+        let exit = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.append_block_param(header, types::I64);
+
+        b.switch_to_block(entry);
+        b.seal_block(entry);
+        let p = b.block_params(entry).to_vec();
+        let (in_re, in_im, out_re, out_im, states_p, perm_p, start, end) =
+            (p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]);
+        b.ins().jump(header, &[start]);
+
+        b.switch_to_block(header);
+        let row = b.block_params(header)[0];
+        let more = b.ins().icmp(IntCC::SignedLessThan, row, end);
+        b.ins().brif(more, body, &[], exit, &[]);
+
+        b.switch_to_block(body);
+        b.seal_block(body);
+        let zero = b.ins().f64const(0.0);
+        let mut acc_re = zero;
+        let mut acc_im = zero;
+        for (ti, &(c_re_val, c_im_val, _, sign_mask)) in lowered.iter().enumerate() {
+            let perm_idx = b.ins().iadd_imm(row, (ti * dim) as i64);
+            let perm_off = b.ins().ishl_imm(perm_idx, 3);
+            let perm_off = if ptr == types::I64 {
+                perm_off
+            } else {
+                b.ins().ireduce(ptr, perm_off)
+            };
+            let perm_addr = b.ins().iadd(perm_p, perm_off);
+            let col = b.ins().load(types::I64, mem, perm_addr, 0);
+            let zero_i = b.ins().iconst(types::I64, 0);
+            let valid = b.ins().icmp(IntCC::SignedGreaterThanOrEqual, col, zero_i);
+            let hit_blk = b.create_block();
+            let cont_blk = b.create_block();
+            b.append_block_param(cont_blk, types::F64);
+            b.append_block_param(cont_blk, types::F64);
+            b.ins()
+                .brif(valid, hit_blk, &[], cont_blk, &[acc_re, acc_im]);
+
+            b.switch_to_block(hit_blk);
+            b.seal_block(hit_blk);
+            let col_off = b.ins().ishl_imm(col, 3);
+            let col_off = if ptr == types::I64 {
+                col_off
+            } else {
+                b.ins().ireduce(ptr, col_off)
+            };
+            let ket_addr = b.ins().iadd(states_p, col_off);
+            let ket = b.ins().load(types::I64, mem, ket_addr, 0);
+            let sign_bit = if sign_mask == 0 {
+                None
+            } else {
+                let masked = b.ins().band_imm(ket, sign_mask);
+                let count = b.ins().popcnt(masked);
+                Some(b.ins().ishl_imm(count, 63))
+            };
+            let signed = |b: &mut FunctionBuilder, v: Value| match sign_bit {
+                None => v,
+                Some(bit) => {
+                    let bits = b.ins().bitcast(types::I64, MemFlags::new(), v);
+                    let bits = b.ins().bxor(bits, bit);
+                    b.ins().bitcast(types::F64, MemFlags::new(), bits)
+                }
+            };
+            let re_addr = b.ins().iadd(in_re, col_off);
+            let im_addr = b.ins().iadd(in_im, col_off);
+            let raw_re = b.ins().load(types::F64, mem, re_addr, 0);
+            let a_re = signed(&mut b, raw_re);
+            let raw_im = b.ins().load(types::F64, mem, im_addr, 0);
+            let a_im = signed(&mut b, raw_im);
+            let w_re = b.ins().f64const(c_re_val);
+            let w_im = b.ins().f64const(c_im_val);
+            // (w_re + i w_im) * (a_re + i a_im)
+            let p1 = b.ins().fmul(w_re, a_re);
+            let p2 = b.ins().fmul(w_im, a_im);
+            let d_re = b.ins().fsub(p1, p2);
+            let p3 = b.ins().fmul(w_re, a_im);
+            let p4 = b.ins().fmul(w_im, a_re);
+            let d_im = b.ins().fadd(p3, p4);
+            let n_re = b.ins().fadd(acc_re, d_re);
+            let n_im = b.ins().fadd(acc_im, d_im);
+            b.ins().jump(cont_blk, &[n_re, n_im]);
+
+            b.switch_to_block(cont_blk);
+            b.seal_block(cont_blk);
+            let bp = b.block_params(cont_blk);
+            acc_re = bp[0];
+            acc_im = bp[1];
+        }
+        let row_off = b.ins().ishl_imm(row, 3);
+        let row_off = if ptr == types::I64 {
+            row_off
+        } else {
+            b.ins().ireduce(ptr, row_off)
+        };
+        let out_re_addr = b.ins().iadd(out_re, row_off);
+        let out_im_addr = b.ins().iadd(out_im, row_off);
+        b.ins().store(mem, acc_re, out_re_addr, 0);
+        b.ins().store(mem, acc_im, out_im_addr, 0);
+        let next = b.ins().iadd_imm(row, 1);
+        b.ins().jump(header, &[next]);
+        b.seal_block(header);
+
+        b.switch_to_block(exit);
+        b.seal_block(exit);
+        b.ins().return_(&[]);
+        b.finalize();
+    }
+    module
+        .define_function(id, &mut ctx)
+        .map_err(|e| JitError::Codegen(format!("{e:?}")))?;
+    module.clear_context(&mut ctx);
+    module.finalize_definitions().map_err(|e| codegen(&e))?;
+    let code = module.get_finalized_function(id);
+    let entry = unsafe {
+        std::mem::transmute::<
+            *const u8,
+            unsafe extern "C" fn(
+                *const f64,
+                *const f64,
+                *mut f64,
+                *mut f64,
+                *const i64,
+                *const i64,
+                i64,
+                i64,
+            ),
+        >(code)
+    };
+    Ok(CompiledComplexMatVec {
+        basis_dim: dim,
+        n_terms: lowered.len(),
+        states,
+        perm,
+        entry,
+        module: Some(module),
+    })
+}
+
+/// A JIT-compiled [`TirKernel::SeriesTable`] evaluator (Horner's rule in native code).
+pub struct CompiledSeries {
+    pub degree: usize,
+    entry: unsafe extern "C" fn(f64) -> f64,
+    module: Option<JITModule>,
+}
+
+unsafe impl Send for CompiledSeries {}
+unsafe impl Sync for CompiledSeries {}
+
+impl Drop for CompiledSeries {
+    fn drop(&mut self) {
+        if let Some(module) = self.module.take() {
+            unsafe { module.free_memory() };
+        }
+    }
+}
+
+impl CompiledSeries {
+    pub fn eval(&self, x: f64) -> f64 {
+        unsafe { (self.entry)(x) }
+    }
+}
+
+/// JIT-compile a [`TirKernel::SeriesTable`] using Horner's rule.
+pub fn compile_series(kernel: &TirKernel) -> Result<CompiledSeries, JitError> {
+    let TirKernel::SeriesTable { coeffs, .. } = kernel else {
+        return Err(JitError::UnsupportedKernel);
+    };
+    let codegen = |e: &dyn std::fmt::Display| JitError::Codegen(e.to_string());
+    let mut flags = settings::builder();
+    flags.set("opt_level", "speed").map_err(|e| codegen(&e))?;
+    flags
+        .set("use_colocated_libcalls", "false")
+        .map_err(|e| codegen(&e))?;
+    flags.set("is_pic", "false").map_err(|e| codegen(&e))?;
+    let isa = cranelift_native::builder()
+        .map_err(|e| codegen(&e))?
+        .finish(settings::Flags::new(flags))
+        .map_err(|e| codegen(&e))?;
+    let mut module = JITModule::new(JITBuilder::with_isa(isa, default_libcall_names()));
+
+    let mut ctx = module.make_context();
+    ctx.func.signature.params.push(AbiParam::new(types::F64));
+    ctx.func.signature.returns.push(AbiParam::new(types::F64));
+    let id = module
+        .declare_function("series_eval", Linkage::Export, &ctx.func.signature)
+        .map_err(|e| codegen(&e))?;
+
+    let mut fb_ctx = FunctionBuilderContext::new();
+    {
+        let mut b = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        b.seal_block(entry);
+        let x = b.block_params(entry)[0];
+        let mut acc = b.ins().f64const(0.0);
+        for c in coeffs.iter().rev() {
+            let cf = b.ins().f64const(c.to_f64());
+            let prod = b.ins().fmul(acc, x);
+            acc = b.ins().fadd(prod, cf);
+        }
+        b.ins().return_(&[acc]);
+        b.finalize();
+    }
+    module
+        .define_function(id, &mut ctx)
+        .map_err(|e| JitError::Codegen(format!("{e:?}")))?;
+    module.clear_context(&mut ctx);
+    module.finalize_definitions().map_err(|e| codegen(&e))?;
+    let code = module.get_finalized_function(id);
+    let entry = unsafe { std::mem::transmute::<*const u8, unsafe extern "C" fn(f64) -> f64>(code) };
+    Ok(CompiledSeries {
+        degree: coeffs.len().saturating_sub(1),
         entry,
         module: Some(module),
     })
@@ -535,13 +1013,43 @@ mod tests {
                 label: "even".into(),
                 states: vec![0, 3, 5, 6],
             },
-            terms: vec![],
+            terms: vec![
+                term((1, 1), Phase::One, &[(0, PauliAxis::X), (1, PauliAxis::X)]),
+                term((1, 2), Phase::One, &[(2, PauliAxis::Z)]),
+            ],
             precision: Precision::F64,
         };
-        assert!(matches!(
-            compile_matvec(&sector),
-            Err(JitError::SectorBasis(3))
-        ));
+        let compiled_sector = compile_matvec(&sector).unwrap();
+        let input = [1.0, -2.0, 0.5, 3.0];
+        let mut out_sector = vec![0.0; 4];
+        compiled_sector.apply_f64(&input, &mut out_sector);
+        assert_eq!(out_sector, sector.apply_matvec_f64(&input).unwrap());
+
+        // Complex Pauli MatVec (σ^y on 1 qubit: Y|0⟩ = i|1⟩, Y|1⟩ = -i|0⟩).
+        let complex = TirKernel::MatVec {
+            basis: SectorBasis::full(1),
+            terms: vec![term((1, 1), Phase::One, &[(0, PauliAxis::Y)])],
+            precision: Precision::F64,
+        };
+        let compiled_c = compile_complex_matvec(&complex).unwrap();
+        let (mut out_re, mut out_im) = (vec![0.0; 2], vec![0.0; 2]);
+        compiled_c.apply_f64(&[1.0, 0.0], &[0.0, 0.0], &mut out_re, &mut out_im);
+        assert_eq!(out_re, [0.0, 0.0]);
+        assert_eq!(out_im, [0.0, 1.0]);
+
+        // SeriesTable JIT compilation: 1 + 2x + 3x^2 at x = 0.5 -> 2.75.
+        let poly = TirKernel::SeriesTable {
+            var: "x".into(),
+            coeffs: vec![
+                Rational::from_i64(1),
+                Rational::from_i64(2),
+                Rational::from_i64(3),
+            ],
+            err: Err::exact(),
+        };
+        let compiled_s = compile_series(&poly).unwrap();
+        assert_eq!(compiled_s.eval(0.5), 2.75);
+
         // An empty operator is the zero map.
         let empty = TirKernel::MatVec {
             basis: SectorBasis::full(2),

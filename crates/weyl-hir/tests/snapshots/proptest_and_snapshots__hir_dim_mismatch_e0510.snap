@@ -1,0 +1,9 @@
+---
+source: crates/weyl-hir/tests/proptest_and_snapshots.rs
+expression: "render_all_diagnostics(\"dim_mismatch.weyl\", src)"
+---
+error[E0510]: physical dimension mismatch in addition: DimVec { exps: [1, 0, 0, 0], eps: RatExp { num: 0, den: 1 } } vs DimVec { exps: [0, 1, 0, 0], eps: RatExp { num: 0, den: 1 } }
+  --> dim_mismatch.weyl:4:14
+   |
+ 4 | define bad ≔ J + a
+   |              ^^^^^ incompatible physical dimensions

@@ -77,16 +77,23 @@ impl FromStr for Factor {
 }
 
 define_language! {
-    /// E-node of the local-operator language.
+    /// E-node of the local-operator SIR language.
     ///
-    /// `Word`: the ordered product of factor classes (the empty word is the identity).
-    /// `I1`, `I2`, `I3`: `i`, `−1` and `−i` times the operator of a class.
-    /// `Factor`: one Pauli factor.
+    /// - `Word`: ordered product of factor/word classes (the empty word is the identity).
+    /// - `I1`, `I2`, `I3`: `i`, `−1` and `−i` times the operator of a class.
+    /// - `Adj`: Hermitian adjoint `x†`.
+    /// - `Comm` / `AntiComm`: commutator `[a, b]` and anticommutator `{a, b}`.
+    /// - `Zero`: exact zero operator.
+    /// - `Factor`: one Pauli factor.
     pub enum ENode {
         "word" = Word(Box<[Id]>),
         "i" = I1(Id),
         "neg" = I2(Id),
         "neg-i" = I3(Id),
+        "adj" = Adj(Id),
+        "comm" = Comm([Id; 2]),
+        "anticomm" = AntiComm([Id; 2]),
+        "zero" = Zero,
         Factor(Factor),
     }
 }
@@ -139,6 +146,11 @@ pub struct Applied {
 pub const RULE_PAULI_MUL: &str = "pauli-mul";
 pub const RULE_SORT_DISJOINT: &str = "sort-disjoint";
 pub const RULE_PHASE_FLATTEN: &str = "phase-flatten";
+pub const RULE_WORD_FLATTEN: &str = "word-flatten";
+pub const RULE_PHASE_PULL: &str = "phase-pull";
+pub const RULE_ADJ_EVAL: &str = "adj-eval";
+pub const RULE_COMM_EVAL: &str = "comm-eval";
+pub const RULE_ZERO_ABSORB: &str = "zero-absorb";
 
 /// Matches every class that holds a word or a scaled word; the applier does the rest.
 struct Composite;
@@ -233,10 +245,155 @@ impl PauliRule {
                     });
                 }
             }
+            (RULE_WORD_FLATTEN, ENode::Word(children)) => {
+                // Flatten nested Word([...]) inside a Word.
+                for (i, &c) in children.iter().enumerate() {
+                    let inner_words: Vec<Box<[Id]>> = egraph[c]
+                        .nodes
+                        .iter()
+                        .filter_map(|n| match n {
+                            ENode::Word(ws) => Some(ws.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    for ws in inner_words {
+                        let mut flat = Vec::with_capacity(children.len() - 1 + ws.len());
+                        flat.extend_from_slice(&children[..i]);
+                        flat.extend_from_slice(&ws);
+                        flat.extend_from_slice(&children[i + 1..]);
+                        out.push(egraph.add(ENode::Word(flat.into_boxed_slice())));
+                    }
+                }
+            }
+            (RULE_PHASE_PULL, ENode::Word(children)) => {
+                // Pull scalar phase `i^k` out of a factor position in a Word.
+                for (i, &c) in children.iter().enumerate() {
+                    let scaled_children: Vec<(u8, Id)> =
+                        egraph[c].nodes.iter().filter_map(scale_of).collect();
+                    for (k, inner) in scaled_children {
+                        let mut next = children.to_vec();
+                        next[i] = inner;
+                        let w = egraph.add(ENode::Word(next.into_boxed_slice()));
+                        out.push(egraph.add(scaled(k, w)));
+                    }
+                }
+            }
+            (RULE_ADJ_EVAL, ENode::Adj(child)) => {
+                let nodes: Vec<ENode> = egraph[*child].nodes.clone();
+                for n in nodes {
+                    match n {
+                        // Pauli generators are Hermitian: (σ^a)† = σ^a.
+                        ENode::Factor(_) => out.push(egraph.find(*child)),
+                        // (x†)† = x.
+                        ENode::Adj(inner) => out.push(egraph.find(inner)),
+                        // 0† = 0.
+                        ENode::Zero => out.push(egraph.add(ENode::Zero)),
+                        // (i^k · w)† = (-i)^k · w† = i^{(4-k)%4} · w†.
+                        ENode::I1(inner) | ENode::I2(inner) | ENode::I3(inner) => {
+                            let (k, _) = scale_of(&n).unwrap();
+                            let conj_k = (4 - k) & 3;
+                            let adj_inner = egraph.add(ENode::Adj(inner));
+                            out.push(if conj_k == 0 {
+                                adj_inner
+                            } else {
+                                egraph.add(scaled(conj_k, adj_inner))
+                            });
+                        }
+                        // (a₁ · ... · aₙ)† = aₙ† · ... · a₁†.
+                        ENode::Word(ws) => {
+                            let rev: Vec<Id> = ws
+                                .iter()
+                                .rev()
+                                .map(|&w| egraph.add(ENode::Adj(w)))
+                                .collect();
+                            out.push(egraph.add(ENode::Word(rev.into_boxed_slice())));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            (RULE_COMM_EVAL, ENode::Comm([a, b])) => {
+                if egraph.find(*a) == egraph.find(*b) {
+                    out.push(egraph.add(ENode::Zero));
+                } else if let (Some(wa), Some(wb)) =
+                    (word_factors(egraph, *a), word_factors(egraph, *b))
+                {
+                    // Two Pauli words commute iff they overlap on an even number of
+                    // different-axis sites.
+                    if pauli_words_commute(&wa, &wb) {
+                        out.push(egraph.add(ENode::Zero));
+                    }
+                }
+            }
+            (RULE_COMM_EVAL, ENode::AntiComm([a, b])) => {
+                if let (Some(wa), Some(wb)) = (word_factors(egraph, *a), word_factors(egraph, *b))
+                    && !pauli_words_commute(&wa, &wb)
+                {
+                    out.push(egraph.add(ENode::Zero));
+                }
+            }
+            (RULE_ZERO_ABSORB, node) => match node {
+                ENode::I1(c) | ENode::I2(c) | ENode::I3(c) | ENode::Adj(c)
+                    if egraph[*c].nodes.iter().any(|n| matches!(n, ENode::Zero)) =>
+                {
+                    out.push(egraph.add(ENode::Zero));
+                }
+                ENode::Word(ws)
+                    if ws
+                        .iter()
+                        .any(|&c| egraph[c].nodes.iter().any(|n| matches!(n, ENode::Zero))) =>
+                {
+                    out.push(egraph.add(ENode::Zero));
+                }
+                ENode::Comm([a, b]) | ENode::AntiComm([a, b])
+                    if egraph[*a].nodes.iter().any(|n| matches!(n, ENode::Zero))
+                        || egraph[*b].nodes.iter().any(|n| matches!(n, ENode::Zero)) =>
+                {
+                    out.push(egraph.add(ENode::Zero));
+                }
+                _ => {}
+            },
             _ => {}
         }
         out
     }
+}
+
+fn word_factors(egraph: &Graph, id: Id) -> Option<Vec<Factor>> {
+    for n in &egraph[id].nodes {
+        match n {
+            ENode::Factor(f) => return Some(vec![f.clone()]),
+            ENode::Word(ws) => {
+                let mut out = Vec::with_capacity(ws.len());
+                let mut ok = true;
+                for &w in ws.iter() {
+                    if let Some(f) = factor_of(egraph, w) {
+                        out.push(f);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    return Some(out);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn pauli_words_commute(a: &[Factor], b: &[Factor]) -> bool {
+    let mut anticomm_count = 0usize;
+    for fa in a {
+        for fb in b {
+            if fa.site == fb.site && fa.axis != fb.axis {
+                anticomm_count += 1;
+            }
+        }
+    }
+    anticomm_count.is_multiple_of(2)
 }
 
 impl Applier<ENode, ()> for PauliRule {
@@ -282,16 +439,46 @@ impl CostFunction<ENode> for WordCost {
         C: FnMut(Id) -> Self::Cost,
     {
         match enode {
+            ENode::Zero => (0, vec![], 0),
             ENode::Factor(f) => (1, vec![f.clone()], 0),
             ENode::Word(children) => {
                 let word: Vec<Factor> = children.iter().flat_map(|&c| costs(c).1).collect();
                 (word.len(), word, 0)
+            }
+            ENode::Adj(child) => {
+                let (len, word, phase) = costs(*child);
+                (len + 100, word, phase)
+            }
+            ENode::Comm([a, b]) | ENode::AntiComm([a, b]) => {
+                let (la, mut wa, pa) = costs(*a);
+                let (lb, wb, pb) = costs(*b);
+                wa.extend(wb);
+                (la + lb + 200, wa, (pa + pb) & 3)
             }
             _ => {
                 let (k, child) = scale_of(enode).expect("the remaining nodes are scaled words");
                 let (len, word, phase) = costs(child);
                 (len, word, (phase + k) & 3)
             }
+        }
+    }
+}
+
+/// What a class extracts to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Extracted {
+    /// The class contains `0`.
+    Zero,
+    /// `i^k · word`; the empty word is the identity.
+    Word(Phase, Vec<Factor>),
+}
+
+impl Extracted {
+    /// The scaled word, or `None` for zero.
+    pub fn word(self) -> Option<(Phase, Vec<Factor>)> {
+        match self {
+            Self::Zero => None,
+            Self::Word(phase, word) => Some((phase, word)),
         }
     }
 }
@@ -337,17 +524,25 @@ impl EGraph {
     /// Run the rule set to a fixpoint or until a bound is hit.
     pub fn saturate(&mut self, limits: Limits) {
         let trace = Arc::new(Mutex::new(std::mem::take(&mut self.applied)));
-        let rules: Vec<Rewrite<ENode, ()>> =
-            [RULE_PAULI_MUL, RULE_SORT_DISJOINT, RULE_PHASE_FLATTEN]
-                .into_iter()
-                .map(|rule| {
-                    let applier = PauliRule {
-                        rule,
-                        trace: Arc::clone(&trace),
-                    };
-                    Rewrite::new(rule, Composite, applier).expect("the rules bind no variables")
-                })
-                .collect();
+        let rules: Vec<Rewrite<ENode, ()>> = [
+            RULE_PAULI_MUL,
+            RULE_SORT_DISJOINT,
+            RULE_PHASE_FLATTEN,
+            RULE_WORD_FLATTEN,
+            RULE_PHASE_PULL,
+            RULE_ADJ_EVAL,
+            RULE_COMM_EVAL,
+            RULE_ZERO_ABSORB,
+        ]
+        .into_iter()
+        .map(|rule| {
+            let applier = PauliRule {
+                rule,
+                trace: Arc::clone(&trace),
+            };
+            Rewrite::new(rule, Composite, applier).expect("the rules bind no variables")
+        })
+        .collect();
         let mut graph = std::mem::take(&mut self.graph);
         graph.rebuild();
         let runner = Runner::<ENode, ()>::default()
@@ -365,17 +560,22 @@ impl EGraph {
     }
 
     /// Cheapest representative of a class: the shortest word, ties broken by sorted order,
-    /// together with the power of `i` multiplying it.
-    pub fn extract(&self, id: Id) -> Option<(Phase, Vec<Factor>)> {
+    /// together with the power of `i` multiplying it. A class proved equal to `0` (a vanishing
+    /// commutator, say) extracts as [`Extracted::Zero`], never as the empty word: the empty
+    /// word is the identity.
+    pub fn extract(&self, id: Id) -> Option<Extracted> {
         let class = self.graph.find(id);
+        let nodes = &self.graph[class].nodes;
+        if nodes.iter().any(|n| matches!(n, ENode::Zero)) {
+            return Some(Extracted::Zero);
+        }
         // A class of a bare factor is not a word.
-        self.graph[class]
-            .nodes
+        nodes
             .iter()
             .any(|n| !n.is_leaf() || matches!(n, ENode::Word(_)))
             .then(|| {
                 let (_, word, k) = Extractor::new(&self.graph, WordCost).find_best_cost(class);
-                (Phase::from_quarter_turns(k), word)
+                Extracted::Word(Phase::from_quarter_turns(k), word)
             })
     }
 }
@@ -402,7 +602,7 @@ mod tests {
         ]);
         g.saturate(Limits::default());
         assert!(!g.truncated);
-        let (phase, word) = g.extract(id).unwrap();
+        let (phase, word) = g.extract(id).unwrap().word().unwrap();
         assert_eq!(phase, Phase::One);
         assert_eq!(word, vec![f(0, "d", PauliAxis::Z), f(1, "h", PauliAxis::Z)]);
         assert!(g.applied.iter().any(|a| a.rule == RULE_PAULI_MUL));
@@ -422,10 +622,13 @@ mod tests {
         ]);
         g.saturate(Limits::default());
         assert_eq!(
-            g.extract(xy).unwrap(),
+            g.extract(xy).unwrap().word().unwrap(),
             (Phase::I, vec![f(0, "h", PauliAxis::Z)])
         );
-        assert_eq!(g.extract(xyxy).unwrap(), (Phase::MinusOne, vec![]));
+        assert_eq!(
+            g.extract(xyxy).unwrap(),
+            Extracted::Word(Phase::MinusOne, vec![])
+        );
     }
 
     #[test]
@@ -453,5 +656,33 @@ mod tests {
             max_nodes: 16,
         });
         assert!(small.truncated);
+    }
+
+    #[test]
+    fn expanded_sir_rules_handle_adjoint_commutator_and_zero() {
+        let mut g = EGraph::new();
+        // (i · X_0 Y_0)† = (-i) · (Y_0 X_0) = (-i)(-i Z_0) = -Z_0.
+        let xy = g.add_word(&[f(0, "h", PauliAxis::X), f(0, "h", PauliAxis::Y)]);
+        let i_xy = g.add(ENode::I1(xy));
+        let adj = g.add(ENode::Adj(i_xy));
+        // [X_0, Z_1] = 0 and {X_0, Z_0} = 0.
+        let x0 = g.add_word(&[f(0, "h", PauliAxis::X)]);
+        let z0 = g.add_word(&[f(0, "h", PauliAxis::Z)]);
+        let z1 = g.add_word(&[f(1, "h", PauliAxis::Z)]);
+        let comm = g.add(ENode::Comm([x0, z1]));
+        let anticomm = g.add(ENode::AntiComm([x0, z0]));
+        let zero = g.add(ENode::Zero);
+
+        g.saturate(Limits::default());
+        assert_eq!(
+            g.extract(adj).unwrap(),
+            Extracted::Word(Phase::MinusOne, vec![f(0, "h", PauliAxis::Z)])
+        );
+        assert_eq!(g.find(comm), g.find(zero));
+        assert_eq!(g.find(anticomm), g.find(zero));
+        // A vanishing bracket extracts as zero, not as the identity (the empty word).
+        assert_eq!(g.extract(comm), Some(Extracted::Zero));
+        assert_eq!(g.extract(anticomm), Some(Extracted::Zero));
+        assert_ne!(g.extract(comm), Some(Extracted::Word(Phase::One, vec![])));
     }
 }

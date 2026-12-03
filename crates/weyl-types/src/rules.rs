@@ -48,7 +48,7 @@ pub fn synth_fermion_gen(
         reps: Reps::fermion_mode(),
     };
     let id = interner.intern_op(op);
-    Typed::exact(Ty::Op(id))
+    Typed::exact(Ty::op(id))
 }
 
 /// `T-Gen`: synthesize the operator type of a single-site Pauli generator.
@@ -69,7 +69,7 @@ pub fn synth_gen(
         reps: Reps::pauli(PauliGrade::single(offset, label, axis), charge),
     };
     let id = interner.intern_op(op);
-    Typed::exact(Ty::Op(id))
+    Typed::exact(Ty::op(id))
 }
 
 /// `T-Mul`: synthesize operator product `a * b` using the bicharacter $\varepsilon(g, g')$.
@@ -106,15 +106,15 @@ pub fn synth_mul_in<T: AnyonTheory>(
     rhs: &Typed,
     span: Span,
 ) -> Result<Typed, Diagnostic> {
-    let (Ty::Op(lhs_id), Ty::Op(rhs_id)) = (&lhs.ty, &rhs.ty) else {
+    let (Some(lhs_id), Some(rhs_id)) = (lhs.ty.as_op(), rhs.ty.as_op()) else {
         return Err(Diagnostic::error(
             DiagCode::E0101,
             "operator multiplication requires operator operands",
         )
         .with_primary_label(span, "expected operator"));
     };
-    let a = interner.get_op(*lhs_id).clone();
-    let b = interner.get_op(*rhs_id).clone();
+    let a = interner.get_op(lhs_id).clone();
+    let b = interner.get_op(rhs_id).clone();
 
     if a.alg != b.alg {
         return Err(Diagnostic::error(
@@ -139,7 +139,7 @@ pub fn synth_mul_in<T: AnyonTheory>(
         &ValueInfo::with_err(lhs.err.clone(), Valuation::constant()),
         &ValueInfo::with_err(rhs.err.clone(), Valuation::constant()),
     );
-    Ok(Typed::new(Ty::Op(id), err))
+    Ok(Typed::new(Ty::op(id), err))
 }
 
 /// `T-Add`: synthesize operator sum `a + b`, verifying strict indices match and merging mixable ones.
@@ -162,15 +162,15 @@ pub fn synth_add_in_units(
     rhs: &Typed,
     span: Span,
 ) -> Result<Typed, Diagnostic> {
-    let (Ty::Op(lhs_id), Ty::Op(rhs_id)) = (&lhs.ty, &rhs.ty) else {
+    let (Some(lhs_id), Some(rhs_id)) = (lhs.ty.as_op(), rhs.ty.as_op()) else {
         return Err(Diagnostic::error(
             DiagCode::E0101,
             "operator addition requires operator operands",
         )
         .with_primary_label(span, "expected operator"));
     };
-    let a = interner.get_op(*lhs_id).clone();
-    let b = interner.get_op(*rhs_id).clone();
+    let a = interner.get_op(lhs_id).clone();
+    let b = interner.get_op(rhs_id).clone();
 
     let op = OpTy {
         alg: a.alg,
@@ -183,7 +183,7 @@ pub fn synth_add_in_units(
         &ValueInfo::with_err(lhs.err.clone(), Valuation::constant()),
         &ValueInfo::with_err(rhs.err.clone(), Valuation::constant()),
     );
-    Ok(Typed::new(Ty::Op(id), err))
+    Ok(Typed::new(Ty::op(id), err))
 }
 
 /// `T-Scale`: scale an operator by a real, pure-imaginary, or general complex scalar.
@@ -193,7 +193,7 @@ pub fn synth_scale(
     coeff_info: &ValueInfo,
     op_typed: &Typed,
 ) -> Typed {
-    let Ty::Op(op_id) = op_typed.ty else {
+    let Some(op_id) = op_typed.ty.as_op() else {
         let err = mul_err(
             coeff_info,
             &ValueInfo::with_err(op_typed.err.clone(), Valuation::constant()),
@@ -216,7 +216,7 @@ pub fn synth_scale(
         coeff_info,
         &ValueInfo::with_err(op_typed.err.clone(), Valuation::constant()),
     );
-    Typed::new(Ty::Op(id), err)
+    Typed::new(Ty::op(id), err)
 }
 
 /// `T-Comm`: synthesize `[lhs, rhs]` (`anti = false`) or `[lhs, rhs]₊` (`anti = true`),
@@ -251,15 +251,15 @@ pub fn synth_comm_in<T: AnyonTheory>(
     anti: bool,
     span: Span,
 ) -> Result<(Typed, Option<bool>), Diagnostic> {
-    let (Ty::Op(lhs_id), Ty::Op(rhs_id)) = (&lhs.ty, &rhs.ty) else {
+    let (Some(lhs_id), Some(rhs_id)) = (lhs.ty.as_op(), rhs.ty.as_op()) else {
         return Err(Diagnostic::error(
             DiagCode::E0101,
             "commutator/anticommutator requires operator operands",
         )
         .with_primary_label(span, "expected operator"));
     };
-    let a = interner.get_op(*lhs_id).clone();
-    let b = interner.get_op(*rhs_id).clone();
+    let a = interner.get_op(lhs_id).clone();
+    let b = interner.get_op(rhs_id).clone();
 
     let is_zero = a.reps.bracket_vanishes(&b.reps, anti);
 
@@ -284,7 +284,7 @@ pub fn check_hermitian_local(
     claim_span: Span,
     def_span: Option<Span>,
 ) -> Result<(), Vec<Diagnostic>> {
-    let Ty::Op(op_id) = op_typed.ty else {
+    let Some(op_id) = op_typed.ty.as_op() else {
         return Err(vec![
             Diagnostic::error(
                 DiagCode::E0101,
@@ -449,14 +449,15 @@ pub fn check_pcut(
 // B.6 Physical Identities, Natural Units, Transcendentals, T-Select & `require`
 // =============================================================================
 
-/// Natural-unit quotient context over `[energy, length, time, charge]` dimensions (`units ℏ = 1`, etc.).
+/// Natural-unit quotient context over generalized `ℤᵏ ⊕ ℚ·ε` dimensions (`units ℏ = 1`, etc.).
 ///
-/// Two dimension vectors `a, b ∈ ℤ⁴` are equivalent iff `a - b` lies in the $\mathbb{Z}$-span
-/// of declared natural-unit constants (e.g. `ℏ = [1, 0, 1, 0]`, `c = [0, 1, -1, 0]`, `e = [0, 0, 0, 1]`).
+/// Two dimension vectors `a, b ∈ ℤᵏ ⊕ ℚ·ε` are equivalent iff `a.eps == b.eps` and
+/// `a.exps - b.exps` lies in the $\mathbb{Z}$-span of declared natural-unit constants
+/// (e.g. `ℏ = [1, 0, 1, 0]`, `c = [0, 1, -1, 0]`, `e = [0, 0, 0, 1]`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UnitContext {
     /// Upper-triangular integer Hermite basis rows `(pivot_col, row)` of the quotient lattice.
-    echelon: Vec<(usize, [i64; 4])>,
+    echelon: Vec<(usize, Vec<i64>)>,
     pub boltzmann_one: bool,
     pub declared_units: Vec<SmolStr>,
 }
@@ -482,23 +483,33 @@ impl UnitContext {
         }
     }
 
-    /// Add an arbitrary `[energy, length, time, charge]` exponent relation `rel = 0` in the quotient.
+    /// Add a 4-component `[energy, length, time, charge]` relation `rel = 0` in the quotient.
     pub fn add_relation(&mut self, rel: [i64; 4]) {
-        let mut r = rel;
+        self.add_relation_vec(rel.to_vec());
+    }
+
+    /// Add an arbitrary rank-`k` integer exponent relation `rel = 0` in the quotient.
+    pub fn add_relation_vec(&mut self, mut r: Vec<i64>) {
         for idx in 0..self.echelon.len() {
             let piv = self.echelon[idx].0;
+            if piv >= r.len() {
+                r.resize(piv + 1, 0);
+            }
             if r[piv] == 0 {
                 continue;
             }
+            let max_len = r.len().max(self.echelon[idx].1.len());
+            r.resize(max_len, 0);
+            self.echelon[idx].1.resize(max_len, 0);
             let a = self.echelon[idx].1[piv];
             let b = r[piv];
             let (g, s, t) = egcd(a, b);
-            let erow = self.echelon[idx].1;
-            let mut new_erow = [0i64; 4];
-            let mut new_r = [0i64; 4];
+            let erow = self.echelon[idx].1.clone();
+            let mut new_erow = vec![0i64; max_len];
+            let mut new_r = vec![0i64; max_len];
             let a_g = a / g;
             let b_g = b / g;
-            for k in piv..4 {
+            for k in piv..max_len {
                 new_erow[k] = s * erow[k] + t * r[k];
                 new_r[k] = -b_g * erow[k] + a_g * r[k];
             }
@@ -516,37 +527,47 @@ impl UnitContext {
         }
     }
 
-    pub fn is_in_span(&self, v: [i64; 4]) -> bool {
-        let mut cur = v;
+    pub fn is_in_span_vec(&self, v: &[i64]) -> bool {
+        let mut max_len = v.len();
+        for (_, erow) in &self.echelon {
+            max_len = max_len.max(erow.len());
+        }
+        let mut cur = v.to_vec();
+        cur.resize(max_len, 0);
         for &(piv, ref erow) in &self.echelon {
-            if cur[piv] != 0 {
+            if piv < cur.len() && cur[piv] != 0 {
                 if cur[piv] % erow[piv] != 0 {
                     return false;
                 }
                 let q = cur[piv] / erow[piv];
-                for k in piv..4 {
-                    cur[k] -= q * erow[k];
+                for (k, &ev) in erow.iter().enumerate().skip(piv) {
+                    cur[k] -= q * ev;
                 }
             }
         }
-        cur == [0, 0, 0, 0]
+        cur.iter().all(|&x| x == 0)
     }
 
-    pub fn dim_eq(&self, a: [i8; 4], b: [i8; 4]) -> bool {
-        if a == b {
+    pub fn is_in_span(&self, v: [i64; 4]) -> bool {
+        self.is_in_span_vec(&v)
+    }
+
+    pub fn dim_eq(&self, a: &crate::ty::DimVec, b: &crate::ty::DimVec) -> bool {
+        if a.eps != b.eps {
+            return false;
+        }
+        let n = a.rank().max(b.rank());
+        let diff: Vec<i64> = (0..n)
+            .map(|i| i64::from(a.get(i)) - i64::from(b.get(i)))
+            .collect();
+        if diff.iter().all(|&d| d == 0) {
             return true;
         }
-        let diff = [
-            i64::from(a[0]) - i64::from(b[0]),
-            i64::from(a[1]) - i64::from(b[1]),
-            i64::from(a[2]) - i64::from(b[2]),
-            i64::from(a[3]) - i64::from(b[3]),
-        ];
-        self.is_in_span(diff)
+        self.is_in_span_vec(&diff)
     }
 
-    pub fn is_dimensionless(&self, d: [i8; 4]) -> bool {
-        self.dim_eq(d, [0, 0, 0, 0])
+    pub fn is_dimensionless(&self, d: &crate::ty::DimVec) -> bool {
+        self.dim_eq(d, &crate::ty::DimVec::zero())
     }
 }
 
@@ -577,7 +598,7 @@ pub fn check_strict_add(
     rhs: &StrictIndices,
     span: Span,
 ) -> Result<StrictIndices, Diagnostic> {
-    if !units.dim_eq(lhs.dim, rhs.dim) {
+    if !units.dim_eq(&lhs.dim, &rhs.dim) {
         return Err(Diagnostic::error(
             DiagCode::E0510,
             format!(
@@ -615,8 +636,32 @@ pub fn check_strict_add(
         )
         .with_primary_label(span, "𝒫-parity mismatch"));
     }
+    for (key, va) in lhs.extra.iter().chain(&rhs.extra) {
+        if va.is_conflict() {
+            return Err(Diagnostic::error(
+                DiagCode::E0510,
+                format!("strict index `{key}` is inconsistent in an addend: {va:?}"),
+            )
+            .with_primary_label(span, "incompatible strict index"));
+        }
+    }
+    for (key, va) in &lhs.extra {
+        if let Some(vb) = rhs.extra.get(key)
+            && va != vb
+        {
+            return Err(Diagnostic::error(
+                DiagCode::E0510,
+                format!("strict index `{key}` mismatch in addition: {va:?} vs {vb:?}"),
+            )
+            .with_primary_label(span, "incompatible strict index"));
+        }
+    }
+    let mut extra = lhs.extra.clone();
+    for (key, vb) in &rhs.extra {
+        extra.entry(key.clone()).or_insert_with(|| vb.clone());
+    }
     Ok(StrictIndices {
-        dim: lhs.dim,
+        dim: lhs.dim.clone(),
         vector_kind: lhs.vector_kind,
         t_parity: match (lhs.t_parity, rhs.t_parity) {
             (Some(a), Some(b)) if a == b => Some(a),
@@ -626,6 +671,7 @@ pub fn check_strict_add(
             (Some(a), Some(b)) if a == b => Some(a),
             _ => None,
         },
+        extra,
     })
 }
 
@@ -657,7 +703,7 @@ pub fn check_transcendental_arg(
         )
         .with_primary_label(span, "argument to `log` has type Zero"));
     }
-    if !units.is_dimensionless(arg_strict.dim) {
+    if !units.is_dimensionless(&arg_strict.dim) {
         return Err(Diagnostic::error(
             DiagCode::E0510,
             format!(
@@ -929,7 +975,7 @@ mod tests {
     }
 
     fn op<'a>(interner: &'a TypeInterner, t: &Typed) -> &'a OpTy {
-        let Ty::Op(id) = t.ty else {
+        let Some(id) = t.ty.as_op() else {
             panic!("not an operator: {:?}", t.ty)
         };
         interner.get_op(id)
@@ -943,7 +989,7 @@ mod tests {
         let mut o = op(interner, base).clone();
         o.reps.anyon = charge;
         let id = interner.intern_op(o);
-        Typed::exact(Ty::Op(id))
+        Typed::exact(Ty::op(id))
     }
 
     // ---- PROBLEMS.md entry 3: mode operators are not decided by the Pauli bicharacter ----
@@ -971,10 +1017,7 @@ mod tests {
             for anti in [false, true] {
                 let (ty, verdict) = synth_comm(&mut interner, x, x, anti, Span::dummy()).unwrap();
                 assert_eq!(verdict, None, "anti = {anti}");
-                assert!(
-                    matches!(ty.ty, Ty::Op(_)),
-                    "[a, a†]-like bracket must not be Zero"
-                );
+                assert!(ty.ty.is_op(), "[a, a†]-like bracket must not be Zero");
             }
         }
     }
@@ -1005,7 +1048,7 @@ mod tests {
         // {X, c} = 2Xc may or may not vanish as far as the types know: no `Some(false)`.
         let (ty, verdict) = synth_comm(&mut interner, &x, &c, true, Span::dummy()).unwrap();
         assert_eq!(verdict, None);
-        assert!(matches!(ty.ty, Ty::Op(_)));
+        assert!(ty.ty.is_op());
         // X (Herm) times a Majorana (Herm): they commute, so the product is Hermitian.
         let g = refine_herm_grade(&mut interner, &c, Herm::Herm, Some(Grade::Odd));
         let p = synth_mul(&mut interner, &x, &g, Span::dummy()).unwrap();
@@ -1027,7 +1070,9 @@ mod tests {
     fn pcut_does_not_assume_mode_terms_commute() {
         let mut interner = TypeInterner::default();
         let c = mode(&mut interner, "i");
-        let Ty::Op(id) = c.ty else { unreachable!() };
+        let Some(id) = c.ty.as_op() else {
+            unreachable!()
+        };
         let term = |name: &str| PcutTermInfo {
             name: SmolStr::new(name),
             op_ty: id,

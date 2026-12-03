@@ -5,9 +5,9 @@
 use smol_str::SmolStr;
 use weyl_syntax::{DiagCode, Diagnostic, Span, SyntaxNode};
 use weyl_types::{
-    Parity, StrictIndices, SymmetrySpec, Ty, VectorKind, check_require_epistemic,
-    check_require_trunc, check_strict_add, check_symmetry_invariance, check_transcendental_arg,
-    synth_select_expectation,
+    IndexKind, IndexRegistry, IndexVal, Parity, StrictIndices, SymmetrySpec, Ty, VectorKind,
+    check_require_epistemic, check_require_trunc, check_strict_add, check_symmetry_invariance,
+    check_transcendental_arg, synth_select_expectation,
 };
 
 use super::Elaborator;
@@ -18,7 +18,10 @@ pub(super) const TRANSCENDENTALS: [&str; 7] = ["cos", "sin", "tan", "exp", "log"
 
 /// Parse the physical identity written in a `given` type description, e.g.
 /// `energy`, `polar vector, 𝒯-even, 𝒫-odd`, `axial vector`. `None` if it names none.
-pub(super) fn parse_physical_identity(desc: &str) -> Option<StrictIndices> {
+pub(super) fn parse_physical_identity(
+    desc: &str,
+    registry: &IndexRegistry,
+) -> Option<StrictIndices> {
     let lower = desc.to_lowercase();
     let has_word = |w: &str| {
         lower
@@ -37,6 +40,7 @@ pub(super) fn parse_physical_identity(desc: &str) -> Option<StrictIndices> {
         ("velocity", [0, 1, -1, 0]),
         ("action", [1, 0, 1, 0]),
         ("momentum", [1, -1, 1, 0]),
+        ("force", [1, -1, 0, 0]),
         ("wavevector", [0, -1, 0, 0]),
         ("dimensionless", [0, 0, 0, 0]),
     ] {
@@ -78,6 +82,52 @@ pub(super) fn parse_physical_identity(desc: &str) -> Option<StrictIndices> {
         p_parity = p_parity.or(Some(Parity::Even));
     }
     found |= t_parity.is_some() || p_parity.is_some();
+    // Registered base dimensions (`Θ`, `per Θ`, `Θ^2`) and open strict indices
+    // (`valley 1`, `valley = 1`, `sector A`).
+    let mut dim = weyl_types::DimVec::from_arr(dim);
+    let tokens: Vec<&str> = lower
+        .split(|c: char| c.is_whitespace() || c == ',' || c == '=' || c == '·' || c == '*')
+        .filter(|t| !t.is_empty())
+        .collect();
+    let builtin = 4.min(registry.dim_names.len());
+    for (slot, name) in registry.dim_names.iter().enumerate().skip(builtin) {
+        let name = name.to_lowercase();
+        for (i, tok) in tokens.iter().enumerate() {
+            let Some(exp) = dim_power(tok, &name) else {
+                continue;
+            };
+            let sign = if i > 0 && tokens[i - 1] == "per" {
+                -1
+            } else {
+                1
+            };
+            dim.set(slot, dim.get(slot) + sign * exp);
+            found = true;
+        }
+    }
+    let mut extra = std::collections::BTreeMap::new();
+    for (key, kind) in &registry.slots {
+        let key_lower = key.to_lowercase();
+        let Some(pos) = tokens.iter().position(|t| *t == key_lower) else {
+            continue;
+        };
+        let Some(raw) = tokens.get(pos + 1) else {
+            continue;
+        };
+        let value = match kind {
+            IndexKind::Additive => raw.parse::<i32>().ok().map(IndexVal::Additive),
+            IndexKind::Mod(m) if *m > 0 => raw.parse::<i64>().ok().map(|v| IndexVal::Mod {
+                value: v.rem_euclid(i64::from(*m)) as u32,
+                modulus: *m,
+            }),
+            IndexKind::Mod(_) => None,
+            IndexKind::Tag => Some(IndexVal::Tag(SmolStr::new(*raw))),
+        };
+        if let Some(value) = value {
+            extra.insert(key.clone(), value);
+            found = true;
+        }
+    }
     if !found {
         return None;
     }
@@ -93,7 +143,64 @@ pub(super) fn parse_physical_identity(desc: &str) -> Option<StrictIndices> {
         vector_kind,
         t_parity,
         p_parity,
+        extra,
     })
+}
+
+/// Exponent of `name` in a token `name`, `name^k`, `name²`, `name⁻¹`.
+fn dim_power(tok: &str, name: &str) -> Option<i16> {
+    let rest = tok.strip_prefix(name)?;
+    if rest.is_empty() {
+        return Some(1);
+    }
+    if let Some(k) = rest.strip_prefix('^') {
+        return k.parse().ok();
+    }
+    let digits: String = rest
+        .chars()
+        .map(|c| match c {
+            '⁻' => Some('-'),
+            '⁰' => Some('0'),
+            '¹' => Some('1'),
+            '²' => Some('2'),
+            '³' => Some('3'),
+            '⁴' => Some('4'),
+            '⁵' => Some('5'),
+            '⁶' => Some('6'),
+            '⁷' => Some('7'),
+            '⁸' => Some('8'),
+            '⁹' => Some('9'),
+            _ => None,
+        })
+        .collect::<Option<String>>()?;
+    digits.parse().ok()
+}
+
+/// Parse the group of `strict index ℤ`, `strict index ℤ₂`, `strict index Z_3`, `strict index tag`.
+pub(super) fn parse_index_kind(rest: &str) -> Option<IndexKind> {
+    let compact: String = rest.split_whitespace().collect();
+    if compact == "tag" || compact == "label" {
+        return Some(IndexKind::Tag);
+    }
+    let after = compact
+        .strip_prefix('ℤ')
+        .or_else(|| compact.strip_prefix('z'))?;
+    let after = after.strip_prefix('_').unwrap_or(after);
+    if after.is_empty() {
+        return Some(IndexKind::Additive);
+    }
+    let digits: String = after
+        .chars()
+        .map(|c| match c {
+            '₀'..='₉' => char::from_digit(c as u32 - '₀' as u32, 10),
+            '0'..='9' => Some(c),
+            _ => None,
+        })
+        .collect::<Option<String>>()?;
+    match digits.parse::<u32>().ok()? {
+        0 | 1 => None,
+        m => Some(IndexKind::Mod(m)),
+    }
 }
 
 /// Parse `symmetry group with inversion, time reversal`.
@@ -147,46 +254,29 @@ fn plain() -> StrictIndices {
     StrictIndices::scalar_even([0, 0, 0, 0])
 }
 
-fn combine_parity(a: Option<Parity>, b: Option<Parity>) -> Option<Parity> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(x.combine(y)),
-        _ => None,
-    }
-}
-
-/// `T-Idx-Mul`: dimensions add, parities multiply, O(3) characters multiply.
-pub(super) fn strict_mul(a: &StrictIndices, b: &StrictIndices) -> StrictIndices {
-    let mut dim = [0i8; 4];
-    for (i, d) in dim.iter_mut().enumerate() {
-        *d = a.dim[i].saturating_add(b.dim[i]);
-    }
-    StrictIndices {
-        dim,
-        vector_kind: a.vector_kind.mul(b.vector_kind),
-        t_parity: combine_parity(a.t_parity, b.t_parity),
-        p_parity: combine_parity(a.p_parity, b.p_parity),
-    }
+/// `T-Idx-Mul`: dimensions add, parities multiply, O(3) characters multiply. Open indices
+/// whose values cannot be multiplied are reported (`E0510`) rather than dropped.
+pub(super) fn strict_mul(
+    a: &StrictIndices,
+    b: &StrictIndices,
+    span: Span,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> StrictIndices {
+    a.try_mul(b).unwrap_or_else(|e| {
+        diagnostics.push(
+            Diagnostic::error(DiagCode::E0510, format!("{e} in a product"))
+                .with_primary_label(span, "incompatible strict index"),
+        );
+        a.mul(b)
+    })
 }
 
 fn strict_inv(a: &StrictIndices) -> StrictIndices {
-    StrictIndices {
-        dim: a.dim.map(i8::saturating_neg),
-        ..*a
-    }
+    a.inv()
 }
 
 fn strict_pow(a: &StrictIndices, exp: i32) -> StrictIndices {
-    let even = exp % 2 == 0;
-    StrictIndices {
-        dim: a.dim.map(|d| (i32::from(d) * exp).clamp(-127, 127) as i8),
-        vector_kind: if even {
-            VectorKind::Scalar
-        } else {
-            a.vector_kind
-        },
-        t_parity: a.t_parity.map(|p| if even { Parity::Even } else { p }),
-        p_parity: a.p_parity.map(|p| if even { Parity::Even } else { p }),
-    }
+    a.pow(exp)
 }
 
 impl Elaborator {
@@ -222,7 +312,10 @@ impl Elaborator {
             match &decl.identity {
                 GivenIdentity::Physical { strict, .. } => {
                     for name in &decl.names {
-                        self.module.types.named_strict.insert(name.clone(), *strict);
+                        self.module
+                            .types
+                            .named_strict
+                            .insert(name.clone(), strict.clone());
                     }
                 }
                 GivenIdentity::QubitField {
@@ -230,7 +323,10 @@ impl Elaborator {
                     ..
                 } => {
                     for name in &decl.names {
-                        self.module.types.named_strict.insert(name.clone(), *strict);
+                        self.module
+                            .types
+                            .named_strict
+                            .insert(name.clone(), strict.clone());
                     }
                 }
                 GivenIdentity::Symmetry(spec) => {
@@ -243,9 +339,9 @@ impl Elaborator {
         // with `U : energy`, energies become pure numbers.
         for name in self.units.declared_units.clone() {
             if let Some(strict) = self.module.types.named_strict.get(&name)
-                && strict.dim != [0; 4]
+                && !strict.dim.is_zero()
             {
-                self.units.add_relation(strict.dim.map(i64::from));
+                self.units.add_relation_vec(strict.dim.as_i64_vec());
             }
         }
     }
@@ -254,11 +350,14 @@ impl Elaborator {
     /// `T-Idx-Add` and of the transcendental-argument rule are reported once, here.
     pub(super) fn strict_of(&mut self, id: ExprId) -> StrictIndices {
         if let Some(s) = self.module.types.strict.get(&id) {
-            return *s;
+            return s.clone();
         }
         // Operators carry their indices in the operator type.
         if let Some(op) = super::get_op_ty(&self.module, id) {
-            self.module.types.strict.insert(id, op.reps.spacetime);
+            self.module
+                .types
+                .strict
+                .insert(id, op.reps.spacetime.clone());
             return op.reps.spacetime;
         }
         let span = self
@@ -275,7 +374,7 @@ impl Elaborator {
                 .types
                 .named_strict
                 .get(&name)
-                .copied()
+                .cloned()
                 .unwrap_or_else(plain),
             Expr::Neg(inner) | Expr::Adjoint(inner) => self.strict_of(inner),
             Expr::Add(a, b) | Expr::Sub(a, b) => {
@@ -290,11 +389,11 @@ impl Elaborator {
             }
             Expr::Mul(a, b) => {
                 let (sa, sb) = (self.strict_of(a), self.strict_of(b));
-                strict_mul(&sa, &sb)
+                strict_mul(&sa, &sb, span, &mut self.diagnostics)
             }
             Expr::Div(a, b) => {
                 let (sa, sb) = (self.strict_of(a), self.strict_of(b));
-                strict_mul(&sa, &strict_inv(&sb))
+                strict_mul(&sa, &strict_inv(&sb), span, &mut self.diagnostics)
             }
             Expr::Pow { base, exp } => {
                 let sb = self.strict_of(base);
@@ -322,11 +421,11 @@ impl Elaborator {
                 .types
                 .named_strict
                 .get(&callee)
-                .copied()
+                .cloned()
                 .unwrap_or_else(plain),
             _ => plain(),
         };
-        self.module.types.strict.insert(id, out);
+        self.module.types.strict.insert(id, out.clone());
         out
     }
 
@@ -359,12 +458,40 @@ impl Elaborator {
             }
             return;
         }
+        let spin_group = self
+            .spin_groups
+            .iter()
+            .find(|g| g.name == sym_name)
+            .cloned();
         let mut summands = Vec::new();
         self.additive_summands(root, 0, &mut summands);
         let mut ok = true;
         for id in summands {
             let strict = self.strict_of(id);
             let label = self.short_term_label(self.summand_core(id));
+            // A term is invariant only if every one of its 3^rank components is fixed by
+            // the group-average projector. "Some invariant component" is not enough: an
+            // axial-vector term has one fixed component under spin rotations about z, yet
+            // the term itself rotates.
+            if let Some(group) = &spin_group {
+                let tensor = weyl_types::TensorTy::from_strict(&strict);
+                let qty = weyl_types::Quantity::Expectation(tensor);
+                let total = 3usize.pow(qty.rank() as u32);
+                let fixed = group.independent_components(&qty);
+                if fixed != total {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            DiagCode::E0520,
+                            format!(
+                                "term `{label}` is not invariant under spin group `{sym_name}`: only {fixed} of its {total} components are fixed"
+                            ),
+                        )
+                        .with_primary_label(span, "not invariant under spin group"),
+                    );
+                    ok = false;
+                    continue;
+                }
+            }
             if let Err(d) = check_symmetry_invariance(&label, &strict, true, &sym, span) {
                 self.diagnostics.push(d);
                 ok = false;
@@ -446,7 +573,19 @@ impl Elaborator {
             };
             let (target, threshold) = cond.split_once('<').unwrap_or((cond, ""));
             let target = SmolStr::new(target.split_whitespace().collect::<String>());
-            match self.module.types.named_types.get(&target).cloned() {
+            // A Cartesian component `F_x` carries the grade of its vector `F`.
+            let component_of = target
+                .rsplit_once('_')
+                .filter(|(_, c)| matches!(*c, "x" | "y" | "z"))
+                .map(|(base, _)| base);
+            let typed = self
+                .module
+                .types
+                .named_types
+                .get(&target)
+                .or_else(|| component_of.and_then(|b| self.module.types.named_types.get(b)))
+                .cloned();
+            match typed {
                 Some(typed) => {
                     if let Err(d) = check_require_epistemic(&target, &typed.err, span) {
                         self.diagnostics.push(d);

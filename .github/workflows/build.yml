@@ -112,3 +112,41 @@ jobs:
         with:
           arguments: --locked --all-features
           command: check advisories sources
+
+  bench-gate:
+    name: Performance regression gate (10 %, A/B on one runner)
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          # The reference commit is benchmarked from a worktree of this clone.
+          fetch-depth: 0
+      - name: Update Rust toolchain
+        run: rustup update stable --no-self-update
+      - name: Restore Cargo downloads
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-downloads-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-downloads-${{ runner.os }}-${{ runner.arch }}-
+      - name: Enable compiler caching
+        uses: mozilla-actions/sccache-action@v0.0.11
+      # Absolute timings from another machine say nothing on a shared runner, so the
+      # reference is the base commit, built and benchmarked here just before the change,
+      # and a regression must clear 10 % beyond criterion's confidence intervals.
+      - name: Run 10% benchmark regression gate against the base commit
+        env:
+          RUSTC_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: "true"
+          BASE_REF: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ -z "$BASE_REF" ] || ! git cat-file -e "$BASE_REF^{commit}" 2>/dev/null; then
+            BASE_REF="$(git rev-parse HEAD~1)"
+          fi
+          cargo +stable run --locked -p xtask -- bench-gate --against "$BASE_REF"

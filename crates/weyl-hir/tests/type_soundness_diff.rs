@@ -10,7 +10,7 @@
 use weyl_hir::elaborate;
 use weyl_num::DetRng;
 use weyl_syntax::{DiagCode, FileId, parse};
-use weyl_types::{ChargeSet, Herm, Ty};
+use weyl_types::{ChargeSet, Herm};
 
 const N: usize = 8;
 const DIM: usize = 1 << N;
@@ -320,9 +320,9 @@ claim  K conserves A_v, B_p, P_j
                 .named_types
                 .get(name)
                 .unwrap_or_else(|| panic!("case {case}: no type for `{name}`\n{src}"));
-            match &typed.ty {
-                Ty::Op(id) => hir.interner.get_op(*id).clone(),
-                other => panic!("case {case}: `{name}` is not an operator: {other:?}"),
+            match typed.ty.as_op() {
+                Some(id) => hir.interner.get_op(id).clone(),
+                None => panic!("case {case}: `{name}` is not an operator: {:?}", typed.ty),
             }
         };
         for (name, mats) in [("Ta", &ma), ("Tb", &mb), ("K", &vec![k.clone()])] {

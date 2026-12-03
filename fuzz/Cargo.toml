@@ -1,0 +1,37 @@
+[package]
+name = "weyl-syntax-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+weyl-syntax = { path = "../crates/weyl-syntax" }
+weyl-hir = { path = "../crates/weyl-hir" }
+
+[[bin]]
+name = "parse_lossless"
+path = "fuzz_targets/parse_lossless.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "lexer_spans"
+path = "fuzz_targets/lexer_spans.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "elaborate_no_panic"
+path = "fuzz_targets/elaborate_no_panic.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]

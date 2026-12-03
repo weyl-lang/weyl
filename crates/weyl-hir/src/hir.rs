@@ -230,6 +230,15 @@ pub enum GivenIdentity {
     },
     /// A symmetry group (`𝒢 : symmetry group with inversion, time reversal`).
     Symmetry(weyl_types::SymmetrySpec),
+    /// A signature-registered strict index (`valley : strict index ℤ₂`): a superselection
+    /// label that adds on multiplication and must match across addition.
+    StrictIndex {
+        kind: weyl_types::IndexKind,
+    },
+    /// A new base dimension (`Θ : base dimension`), extending `ℤᵏ`.
+    BaseDimension {
+        slot: usize,
+    },
     PositiveInteger,
     Integer,
     RealNumber,

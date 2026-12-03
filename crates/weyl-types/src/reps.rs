@@ -28,7 +28,7 @@ use weyl_topo::AnyonTheory;
 
 use crate::rules::{UnitContext, check_strict_add};
 use crate::traits::{GradingGroup, PauliGrading};
-use crate::ty::{AnyonCharge, ChargeSet, GradeSet, Parity, PauliGrade, StrictIndices};
+use crate::ty::{AnyonCharge, ChargeSet, GradeSet, PauliGrade, StrictIndices};
 
 /// Representation labels of an operator, one per grading symmetry.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -109,22 +109,12 @@ impl Reps {
                 });
             }
         }
-        let (a, b) = (&self.spacetime, &other.spacetime);
-        let mut dim = [0i8; 4];
-        for (i, d) in dim.iter_mut().enumerate() {
-            *d = a.dim[i].saturating_add(b.dim[i]);
-        }
         Self {
             pauli: pauli.unwrap_or_else(GradeSet::identity),
             modes: self.modes || other.modes,
             parity: self.parity.combine(other.parity),
             anyon: self.anyon.fuse_pairwise(theory, &other.anyon),
-            spacetime: StrictIndices {
-                dim,
-                vector_kind: a.vector_kind.mul(b.vector_kind),
-                t_parity: combine_parity(a.t_parity, b.t_parity),
-                p_parity: combine_parity(a.p_parity, b.p_parity),
-            },
+            spacetime: self.spacetime.mul(&other.spacetime),
         }
     }
 
@@ -205,12 +195,5 @@ impl Reps {
     /// of states.
     pub fn superselection_allows<T: AnyonTheory>(&self, theory: &T) -> bool {
         self.parity == Grade::Even && self.anyon.net_charges(theory).iter().any(|q| q.0 == 0)
-    }
-}
-
-fn combine_parity(a: Option<Parity>, b: Option<Parity>) -> Option<Parity> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(x.combine(y)),
-        _ => None,
     }
 }

@@ -20,7 +20,7 @@ pub use hir::{
 };
 pub use lattice::{Extent, IndexError, Lattice, RegionClass, RegionKind, Topology};
 pub use lower::lower_to_sir;
-pub use query::{DeltaQTable, HamTerm, TypeDb};
+pub use query::{DeltaQTable, HamTerm, IncrementalDb, QueryStats, Revision, TypeDb};
 pub use sir::{
     BoundarySpec, ClusterSymmetry, CovariantCouplings, DeriveGraph, EffectiveHamiltonian,
     FermiSwModel, FermiTerm, Geometry, GroundSpaceCouplings, LocalFactor, LocalOp, NodeId,
@@ -543,7 +543,7 @@ define r ≔ 1 / M");
         for (id, expr) in m.exprs.iter() {
             let Expr::Gen { .. } = expr else { continue };
             let typed = db.type_of(id).expect("generator is typed");
-            let weyl_types::Ty::Op(op_id) = typed.ty else {
+            let Some(op_id) = typed.ty.as_op() else {
                 panic!("generator is an operator")
             };
             let op = m.interner.get_op(op_id);
@@ -646,5 +646,80 @@ claim x_c = 1
             "expected E0330 for exact equality on extrapolated x_c, got: {:?}",
             elab.diagnostics
         );
+    }
+
+    #[test]
+    fn incremental_db_early_cutoff_and_multi_file_invalidation() {
+        let mut db = IncrementalDb::new();
+        let f0 = FileId(0);
+        let f1 = FileId(1);
+        let src0 = r#"
+model inc_test
+given Λ : square lattice on a cylinder (circumference L, height W)
+given σ : qubit on edges(Λ)
+define A_v ≔ σˣ_{n_v} σˣ_{s_v} σˣ_{e_v} σˣ_{w_v} for v ∈ vertices(Λ)
+"#;
+        let src1 = r#"
+model other_file
+given J : energy
+define E ≔ J + J
+"#;
+        assert!(db.set_source(f0, src0));
+        assert!(db.set_source(f1, src1));
+
+        // Initial elaboration of both files.
+        let e0 = db.elaborate_file(f0);
+        let e1 = db.elaborate_file(f1);
+        assert_eq!(db.stats().parse_runs, 2);
+        assert_eq!(db.stats().elaborate_runs, 2);
+
+        // Identical text edit is a no-op.
+        assert!(!db.set_source(f0, src0));
+        let _ = db.elaborate_file(f0);
+        assert_eq!(db.stats().elaborate_runs, 2);
+
+        // Trailing trivia moves no significant token: full reuse, no re-elaboration.
+        let src0_trailing = format!("{src0}\n-- trailing comment\n   \n");
+        assert!(db.set_source(f0, src0_trailing));
+        assert!(std::sync::Arc::ptr_eq(&e0, &db.elaborate_file(f0)));
+        assert_eq!(db.stats().parse_runs, 3);
+        assert_eq!(db.stats().early_cutoffs, 1);
+        assert_eq!(db.stats().elaborate_runs, 2);
+
+        // A leading comment shifts every token: structurally unchanged (early cutoff), but
+        // f0 is re-elaborated so its spans follow the text; f1 is untouched.
+        let first_item = e0.module.items.iter().next().expect("f0 has items").0;
+        let conserved_before = db.conserved(f0, first_item);
+        let hits_before = db.stats().cache_hits;
+        let shift = "-- added comment\n";
+        let src0_commented = format!("{shift}{src0}\n   \n");
+        assert!(db.set_source(f0, src0_commented.clone()));
+        let e0_after = db.elaborate_file(f0);
+        let e1_after = db.elaborate_file(f1);
+        assert!(!std::sync::Arc::ptr_eq(&e0, &e0_after));
+        assert!(std::sync::Arc::ptr_eq(&e1, &e1_after));
+        assert_eq!(db.stats().parse_runs, 4);
+        assert_eq!(db.stats().early_cutoffs, 2);
+        assert_eq!(db.stats().elaborate_runs, 3);
+        // Spans moved by exactly the inserted prefix.
+        let fresh = elaborate(&parse(&src0_commented, f0).syntax(), f0);
+        assert_eq!(
+            format!("{:?}", e0_after.module),
+            format!("{:?}", fresh.module)
+        );
+        assert_ne!(format!("{:?}", e0_after.module), format!("{:?}", e0.module));
+        // Span-free `Cons(H)` survives the layout change.
+        let conserved_after = db.conserved(f0, first_item);
+        assert!(std::sync::Arc::ptr_eq(&conserved_before, &conserved_after));
+        assert!(db.stats().cache_hits > hits_before);
+
+        // Semantic edit to f0 re-elaborates f0, while f1 stays cached.
+        let src0_changed = format!("{src0}define B_v ≔ σᶻ_{{n_v}} for v ∈ vertices(Λ)\n");
+        assert!(db.set_source(f0, src0_changed));
+        let e0_v2 = db.elaborate_file(f0);
+        let e1_v2 = db.elaborate_file(f1);
+        assert!(!std::sync::Arc::ptr_eq(&e0_after, &e0_v2));
+        assert!(std::sync::Arc::ptr_eq(&e1, &e1_v2));
+        assert_eq!(db.stats().elaborate_runs, 4);
     }
 }

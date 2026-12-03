@@ -245,8 +245,18 @@ fn check_layers() -> Result<()> {
 const BENCH_TOLERANCE: f64 = 0.10;
 const BENCH_BASELINE: &str = "benches/baseline.json";
 
-/// Median time in nanoseconds of every benchmark criterion has results for.
-fn read_bench_medians(dir: &std::path::Path) -> Result<std::collections::BTreeMap<String, f64>> {
+/// One benchmark's median and its confidence interval, in nanoseconds.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+struct BenchEstimate {
+    median: f64,
+    lower: f64,
+    upper: f64,
+}
+
+/// Median (with confidence interval) of every benchmark criterion has results for.
+fn read_bench_estimates(
+    dir: &std::path::Path,
+) -> Result<std::collections::BTreeMap<String, BenchEstimate>> {
     let mut out = std::collections::BTreeMap::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
@@ -259,53 +269,161 @@ fn read_bench_medians(dir: &std::path::Path) -> Result<std::collections::BTreeMa
                 stack.push(path);
             } else if path.ends_with("new/estimates.json") {
                 let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
-                let median = v["median"]["point_estimate"]
-                    .as_f64()
-                    .with_context(|| format!("no median in {}", path.display()))?;
+                let field = |key: &str| -> Result<f64> {
+                    v["median"]
+                        .pointer(key)
+                        .and_then(serde_json::Value::as_f64)
+                        .with_context(|| format!("no median{key} in {}", path.display()))
+                };
+                let median = field("/point_estimate")?;
+                let lower = field("/confidence_interval/lower_bound").unwrap_or(median);
+                let upper = field("/confidence_interval/upper_bound").unwrap_or(median);
                 let id = path
                     .parent()
                     .and_then(|p| p.parent())
                     .and_then(|p| p.strip_prefix(dir).ok())
                     .context("benchmark path")?;
-                out.insert(id.to_string_lossy().replace('\\', "/"), median);
+                out.insert(
+                    id.to_string_lossy().replace('\\', "/"),
+                    BenchEstimate {
+                        median,
+                        lower,
+                        upper,
+                    },
+                );
             }
         }
     }
     Ok(out)
 }
 
-/// Run the tracked benchmarks and compare them with the baseline; `--update` writes the
-/// baseline instead. A benchmark more than 10 % slower than its baseline fails the gate,
-/// as does a baseline entry no benchmark produced.
-fn bench_gate(update: bool) -> Result<()> {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .context("workspace root")?
-        .to_path_buf();
-    let criterion_dir = root.join("target").join("criterion");
+/// Run the tracked benchmarks in `tree` with criterion output under `target_dir`.
+fn run_benches(
+    tree: &std::path::Path,
+    target_dir: &std::path::Path,
+) -> Result<std::collections::BTreeMap<String, BenchEstimate>> {
+    let criterion_dir = target_dir.join("criterion");
     // Stale results must not stand in for a benchmark that no longer runs.
     let _ = std::fs::remove_dir_all(&criterion_dir);
     let status = std::process::Command::new(env!("CARGO"))
-        .current_dir(&root)
-        .args(["bench", "-p", "weylc", "--bench", "kernel"])
+        .current_dir(tree)
+        .env("CARGO_TARGET_DIR", target_dir)
+        .args(["bench", "--locked", "-p", "weylc", "--bench", "kernel"])
         .status()
         .context("running cargo bench")?;
     if !status.success() {
-        bail!("cargo bench failed");
+        bail!("cargo bench failed in {}", tree.display());
     }
-    let measured = read_bench_medians(&criterion_dir)?;
+    let measured = read_bench_estimates(&criterion_dir)?;
     if measured.is_empty() {
         bail!(
             "cargo bench produced no results under {}",
             criterion_dir.display()
         );
     }
+    Ok(measured)
+}
+
+/// The slowdown that is certain at criterion's confidence level: the fastest the new
+/// code plausibly is over the slowest the old code plausibly is. Noise widens both
+/// intervals and so shrinks this, instead of producing a spurious regression.
+fn certain_slowdown(base: BenchEstimate, now: BenchEstimate) -> f64 {
+    now.lower.max(0.0) / base.upper.max(f64::MIN_POSITIVE) - 1.0
+}
+
+/// The baseline file stores medians only (ns); old entries are plain numbers.
+fn read_baseline_file(
+    path: &std::path::Path,
+) -> Result<std::collections::BTreeMap<String, BenchEstimate>> {
+    let raw: std::collections::BTreeMap<String, serde_json::Value> =
+        serde_json::from_str(&std::fs::read_to_string(path).with_context(|| {
+            format!(
+                "no baseline at {}; record one with `cargo run -p xtask -- bench-gate --update`",
+                path.display()
+            )
+        })?)?;
+    raw.into_iter()
+        .map(|(id, v)| {
+            let est = match v {
+                serde_json::Value::Number(n) => {
+                    let m = n.as_f64().context("baseline median")?;
+                    BenchEstimate {
+                        median: m,
+                        lower: m,
+                        upper: m,
+                    }
+                }
+                other => serde_json::from_value(other)?,
+            };
+            Ok((id, est))
+        })
+        .collect()
+}
+
+/// Where the gate takes its reference numbers from.
+enum BenchReference {
+    /// The checked-in `benches/baseline.json` (meaningful only on the machine that
+    /// recorded it).
+    File,
+    /// The same benchmarks built from this git ref and run on this machine just before
+    /// the current tree: an A/B comparison that shared CI runners cannot skew.
+    GitRef(String),
+}
+
+/// Run the tracked benchmarks and compare them with a reference; `--update` writes the
+/// baseline file instead. A benchmark whose certain slowdown (see [`certain_slowdown`])
+/// exceeds 10 % fails the gate. Against the baseline file, a baseline entry no benchmark
+/// produced fails too; against a git ref, benchmarks the ref does not have are reported
+/// as new and not gated.
+fn bench_gate(update: bool, reference: BenchReference) -> Result<()> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .context("workspace root")?
+        .to_path_buf();
+    let target = root.join("target");
     let baseline_path = root.join(BENCH_BASELINE);
+
+    let (baseline, strict) = match &reference {
+        BenchReference::File if update => (Default::default(), true),
+        BenchReference::File => (read_baseline_file(&baseline_path)?, true),
+        BenchReference::GitRef(git_ref) => {
+            let tree = target.join("bench-base-tree");
+            let git = |args: &[&str]| -> Result<()> {
+                let status = std::process::Command::new("git")
+                    .current_dir(&root)
+                    .args(args)
+                    .status()
+                    .context("running git")?;
+                if !status.success() {
+                    bail!("git {} failed", args.join(" "));
+                }
+                Ok(())
+            };
+            let _ = git(&["worktree", "remove", "--force", &tree.to_string_lossy()]);
+            let _ = std::fs::remove_dir_all(&tree);
+            git(&[
+                "worktree",
+                "add",
+                "--detach",
+                &tree.to_string_lossy(),
+                git_ref,
+            ])?;
+            println!("Benchmarking reference {git_ref} ...");
+            let measured = run_benches(&tree, &target.join("bench-base"));
+            let _ = git(&["worktree", "remove", "--force", &tree.to_string_lossy()]);
+            (measured?, false)
+        }
+    };
+
+    println!("Benchmarking the current tree ...");
+    let measured = run_benches(&root, &target)?;
     if update {
         std::fs::create_dir_all(baseline_path.parent().context("baseline directory")?)?;
+        let medians: std::collections::BTreeMap<&String, f64> =
+            measured.iter().map(|(k, v)| (k, v.median)).collect();
         std::fs::write(
             &baseline_path,
-            serde_json::to_string_pretty(&measured)? + "\n",
+            serde_json::to_string_pretty(&medians)? + "\n",
         )?;
         println!(
             "Wrote {} ({} benchmarks).",
@@ -314,44 +432,47 @@ fn bench_gate(update: bool) -> Result<()> {
         );
         return Ok(());
     }
-    let baseline: std::collections::BTreeMap<String, f64> =
-        serde_json::from_str(&std::fs::read_to_string(&baseline_path).with_context(|| {
-            format!(
-                "no baseline at {}; record one with `cargo run -p xtask -- bench-gate --update`",
-                baseline_path.display()
-            )
-        })?)?;
+
     let mut failures = Vec::new();
     for (id, &base) in &baseline {
         match measured.get(id) {
-            None => failures.push(format!("`{id}` is in the baseline but was not measured")),
+            None if strict => {
+                failures.push(format!("`{id}` is in the baseline but was not measured"))
+            }
+            None => println!("{id}: removed since the reference"),
             Some(&now) => {
-                let change = now / base - 1.0;
+                let change = now.median / base.median - 1.0;
+                let certain = certain_slowdown(base, now);
                 println!(
-                    "{id}: {:.3} ms, baseline {:.3} ms ({:+.1} %)",
-                    now / 1e6,
-                    base / 1e6,
-                    change * 100.0
+                    "{id}: {:.3} ms, reference {:.3} ms ({:+.1} %, certain {:+.1} %)",
+                    now.median / 1e6,
+                    base.median / 1e6,
+                    change * 100.0,
+                    certain * 100.0
                 );
-                if change > BENCH_TOLERANCE {
+                if certain > BENCH_TOLERANCE {
                     failures.push(format!(
-                        "`{id}` is {:.1} % slower than its baseline",
-                        change * 100.0
+                        "`{id}` is at least {:.1} % slower than its reference",
+                        certain * 100.0
                     ));
                 }
             }
         }
     }
     for id in measured.keys().filter(|id| !baseline.contains_key(*id)) {
-        failures.push(format!(
-            "`{id}` has no baseline entry (rerun with --update)"
-        ));
+        if strict {
+            failures.push(format!(
+                "`{id}` has no baseline entry (rerun with --update)"
+            ));
+        } else {
+            println!("{id}: new, not gated");
+        }
     }
     if !failures.is_empty() {
         bail!("Bench gate FAILED:\n  {}", failures.join("\n  "));
     }
     println!(
-        "Bench gate PASSED: {} benchmarks within {:.0} % of the baseline.",
+        "Bench gate PASSED: {} benchmarks within {:.0} % of the reference.",
         baseline.len(),
         BENCH_TOLERANCE * 100.0
     );
@@ -360,15 +481,49 @@ fn bench_gate(update: bool) -> Result<()> {
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    const USAGE: &str = "check-layers | bench-gate [--update]";
+    const USAGE: &str = "check-layers | bench-gate [--update | --against <git-ref>]";
     match args.next().as_deref() {
         Some("check-layers") => check_layers(),
         Some("bench-gate") => match args.next().as_deref() {
-            None => bench_gate(false),
-            Some("--update") => bench_gate(true),
+            None => bench_gate(false, BenchReference::File),
+            Some("--update") => bench_gate(true, BenchReference::File),
+            Some("--against") => {
+                let git_ref = args
+                    .next()
+                    .with_context(|| format!("--against needs a git ref. Usage: {USAGE}"))?;
+                bench_gate(false, BenchReference::GitRef(git_ref))
+            }
             Some(other) => bail!("unknown bench-gate option `{other}`. Usage: {USAGE}"),
         },
         Some(other) => bail!("unknown xtask subcommand `{other}`. Available: {USAGE}"),
         None => bail!("missing xtask subcommand. Usage: cargo run -p xtask -- <{USAGE}>"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn noisy_intervals_do_not_fail_but_clear_slowdowns_do() {
+        let base = BenchEstimate {
+            median: 100.0,
+            lower: 95.0,
+            upper: 105.0,
+        };
+        // Median 15 % slower but the intervals overlap widely: not certain.
+        let noisy = BenchEstimate {
+            median: 115.0,
+            lower: 100.0,
+            upper: 140.0,
+        };
+        assert!(certain_slowdown(base, noisy) <= BENCH_TOLERANCE);
+        // Clearly slower: even the fastest new run is 20 % over the slowest old one.
+        let slow = BenchEstimate {
+            median: 130.0,
+            lower: 126.0,
+            upper: 134.0,
+        };
+        assert!(certain_slowdown(base, slow) > BENCH_TOLERANCE);
     }
 }
