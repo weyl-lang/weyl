@@ -66,6 +66,91 @@ pub fn define_body(hir: &HirModule, name: &str) -> Option<ExprId> {
         .last()
 }
 
+/// The model Hamiltonian, from declarations only: the target of a
+/// `claim … : Hermitian`, else the target of an `expand`, else the unique
+/// operator definition that no other operator definition refers to. Never chosen
+/// by the spelling of a name.
+pub fn model_hamiltonian(hir: &HirModule) -> Option<SmolStr> {
+    if let Some(h) = &hir.hamiltonian {
+        return Some(h.clone());
+    }
+    let expanded = hir.items.iter().find_map(|(_, item)| match item {
+        Item::Expand(e) => match &hir.exprs[e.target] {
+            Expr::Ref { name, .. } => Some(name.clone()),
+            _ => None,
+        },
+        _ => None,
+    });
+    if expanded.is_some() {
+        return expanded;
+    }
+    let is_operator = |name: &str| {
+        hir.types
+            .named_types
+            .get(name)
+            .is_some_and(|t| t.ty.as_op().is_some() || t.ty.as_model().is_some())
+    };
+    let operators: Vec<(SmolStr, ExprId)> = hir
+        .items
+        .iter()
+        .filter_map(|(_, item)| match item {
+            Item::Define(d) if is_operator(&d.name) => Some((d.name.clone(), d.body)),
+            _ => None,
+        })
+        .collect();
+    let mut referenced = std::collections::BTreeSet::new();
+    for (_, body) in &operators {
+        collect_refs(hir, *body, &mut referenced, 0);
+    }
+    let mut roots = operators
+        .iter()
+        .map(|(name, _)| name)
+        .filter(|name| !referenced.contains(*name))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter();
+    match (roots.next(), roots.next()) {
+        (Some(root), None) => Some(root.clone()),
+        _ => None,
+    }
+}
+
+/// Names referenced anywhere inside `id`.
+fn collect_refs(
+    hir: &HirModule,
+    id: ExprId,
+    out: &mut std::collections::BTreeSet<SmolStr>,
+    depth: u32,
+) {
+    if depth > 256 {
+        return;
+    }
+    let mut visit = |child: ExprId| collect_refs(hir, child, out, depth + 1);
+    match &hir.exprs[id] {
+        Expr::Sum { body, .. } | Expr::Prod { body, .. } => visit(*body),
+        Expr::Mul(a, b) | Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Div(a, b) => {
+            visit(*a);
+            visit(*b);
+        }
+        Expr::Comm { lhs, rhs, .. } => {
+            visit(*lhs);
+            visit(*rhs);
+        }
+        Expr::Neg(a) | Expr::Scale(_, a) | Expr::Adjoint(a) | Expr::Act { on: a, .. } => visit(*a),
+        Expr::Pow { base, .. } => visit(*base),
+        Expr::Call { callee, args } => {
+            out.insert(callee.clone());
+            for arg in args {
+                collect_refs(hir, *arg, out, depth + 1);
+            }
+        }
+        Expr::Braket { op: Some(op), .. } => visit(*op),
+        Expr::Ref { name, .. } | Expr::ScalarRef(name) => {
+            out.insert(name.clone());
+        }
+        _ => {}
+    }
+}
+
 /// The scalar `define name ≔ …` as a polynomial in the model's parameters, with
 /// references to other scalar definitions substituted.
 pub fn define_poly(hir: &HirModule, name: &str) -> Option<ParamPoly> {
@@ -1055,7 +1140,17 @@ pub struct IncrementalDb {
         RefCell<FxHashMap<(weyl_syntax::FileId, OpTyId, RegionClassId), MemoEntry<AnyonCharge>>>,
     conserved_memo: ItemMemo<Arc<ConservedSet>>,
     check_memo: ItemMemo<Arc<[Diagnostic]>>,
+    proofs: ProofEnv,
     stats: RefCell<QueryStats>,
+}
+
+/// The theorem verifier elaboration consults for `scaling_limit … by theorem`, and the
+/// revision of the proof library it checks against. The library can change while every
+/// source file stays the same, so it is an input of its own.
+struct ProofEnv {
+    verify: fn(&str, &str) -> bool,
+    revision: String,
+    changed_at: Revision,
 }
 
 impl Default for IncrementalDb {
@@ -1074,8 +1169,34 @@ impl IncrementalDb {
             syndrome_memo: RefCell::default(),
             conserved_memo: RefCell::default(),
             check_memo: RefCell::default(),
+            proofs: ProofEnv {
+                verify: |_, _| false,
+                revision: String::new(),
+                changed_at: Revision(0),
+            },
             stats: RefCell::default(),
         }
+    }
+
+    /// Install the scaling-limit theorem verifier and the revision of the library it
+    /// checks against. Elaborations made under another revision are recomputed.
+    ///
+    /// Returns `true` if the revision changed and bumped the database revision.
+    pub fn set_scaling_verifier(
+        &mut self,
+        verify: fn(&str, &str) -> bool,
+        revision: impl Into<String>,
+    ) -> bool {
+        let revision = revision.into();
+        let first = self.proofs.changed_at == Revision(0);
+        self.proofs.verify = verify;
+        if !first && self.proofs.revision == revision {
+            return false;
+        }
+        self.revision = Revision(self.revision.0 + 1);
+        self.proofs.revision = revision;
+        self.proofs.changed_at = self.revision;
+        true
     }
 
     pub fn revision(&self) -> Revision {
@@ -1181,6 +1302,10 @@ impl IncrementalDb {
     ) -> Arc<crate::elaborate::ElaborateResult> {
         let rev = self.revision;
         let (dep_changed, dep_layout) = self.parse_changed_at(file);
+        let (dep_changed, dep_layout) = (
+            dep_changed.max(self.proofs.changed_at),
+            dep_layout.max(self.proofs.changed_at),
+        );
 
         let mut structural_since = None;
         if let Some(entry) = self.elab_memo.borrow_mut().get_mut(&file) {
@@ -1200,7 +1325,11 @@ impl IncrementalDb {
 
         let parsed = self.parse_file(file);
         self.stats.borrow_mut().elaborate_runs += 1;
-        let elab = Arc::new(crate::elaborate::elaborate(&parsed.syntax(), file));
+        let elab = Arc::new(crate::elaborate::elaborate_with_scaling_proofs(
+            &parsed.syntax(),
+            file,
+            self.proofs.verify,
+        ));
         let mut memo = self.elab_memo.borrow_mut();
         memo.insert(
             file,

@@ -1651,6 +1651,13 @@ pub fn expand(root: &SyntaxNode, file: FileId) -> Expansion {
 }
 
 impl Expansion {
+    pub(crate) fn model_names(&self) -> Vec<SmolStr> {
+        self.models
+            .iter()
+            .map(|(name, _, _)| name.clone())
+            .collect()
+    }
+
     /// Map a span of the expanded text back to the user's source.
     pub fn remap(&self, span: Span) -> Span {
         let Some(chunk) = self

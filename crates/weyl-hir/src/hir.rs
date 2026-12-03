@@ -96,10 +96,81 @@ pub struct SpanMap {
     pub exprs: FxHashMap<ExprId, Span>,
 }
 
+/// An exact lattice harmonic for each symbolic parameter monomial.
+pub type KFunction = std::collections::BTreeMap<String, weyl_types::LatticeHarmonic>;
+
+/// The one-particle matrix of a quadratic momentum-space fermion operator
+/// `Σ_k Σ_ab h_ab(k) c†_{ka} c_{kb}` over the internal labels `a, b` of its field.
+///
+/// The operator conserves momentum by construction; its spectrum is block-diagonal in
+/// the connected components of the off-diagonal entries, and a 1×1 block is a band
+/// `E_a(k) = h_aa(k)` known exactly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BandStructure {
+    pub field: SmolStr,
+    /// Internal labels of the field (`↑, ↓`); a single empty label for a one-component field.
+    pub labels: Vec<SmolStr>,
+    /// `2Sᶻ` of each label, when the labels are spin-½ states.
+    pub spin: Vec<Option<i64>>,
+    /// Row-major `h_ab(k)`, real trigonometric polynomials with symbolic coefficients.
+    pub matrix: Vec<KFunction>,
+}
+
+impl BandStructure {
+    pub fn entry(&self, a: usize, b: usize) -> &KFunction {
+        &self.matrix[a * self.labels.len() + b]
+    }
+
+    /// `h_ab(k)* = h_ba(k)`: the entries are real, so `h` must be symmetric.
+    pub fn hermitian(&self) -> bool {
+        let n = self.labels.len();
+        (0..n).all(|a| (0..a).all(|b| self.entry(a, b) == self.entry(b, a)))
+    }
+
+    /// The labels coupled to `a` through non-zero off-diagonal entries.
+    pub fn block(&self, a: usize) -> Vec<usize> {
+        let n = self.labels.len();
+        let mut block = vec![a];
+        let mut at = 0;
+        while at < block.len() {
+            let x = block[at];
+            for y in 0..n {
+                if !block.contains(&y)
+                    && (!self.entry(x, y).is_empty() || !self.entry(y, x).is_empty())
+                {
+                    block.push(y);
+                }
+            }
+            at += 1;
+        }
+        block.sort_unstable();
+        block
+    }
+
+    /// The exact band of a label whose block is 1×1.
+    pub fn band(&self, label: &str) -> Option<&KFunction> {
+        let a = self.labels.iter().position(|l| l == label)?;
+        (self.block(a).len() == 1).then(|| self.entry(a, a))
+    }
+
+    /// `[Sᶻ, H] = 0`: every label carries `Sᶻ` and no entry connects different `Sᶻ`.
+    pub fn conserves_spin_z(&self) -> bool {
+        let n = self.labels.len();
+        self.spin.iter().all(Option::is_some)
+            && (0..n).all(|a| {
+                (0..n).all(|b| self.spin[a] == self.spin[b] || self.entry(a, b).is_empty())
+            })
+    }
+}
+
 /// Complete typed HIR module.
 #[derive(Debug, Default, Clone)]
 pub struct HirModule {
     pub model_title: Option<String>,
+    /// The Hamiltonian a `claim … : Hermitian` declared, if any.
+    pub hamiltonian: Option<SmolStr>,
+    /// Quadratic momentum-space operators, keyed by the defined name.
+    pub band_structures: std::collections::BTreeMap<SmolStr, BandStructure>,
     pub items: Arena<Item>,
     pub exprs: Arena<Expr>,
     pub types: TypeTable,
@@ -195,8 +266,48 @@ pub struct UnitsDecl {
     pub raw: String,
 }
 
+/// A state, set of states, or functional on states built from a Hamiltonian-context
+/// term. Operands are references into the module: an expression, or the name of a
+/// declared sector or state. Its type (`Ty::State`/`States`/`Functional`) records
+/// the refinement: invariance group, the Hamiltonian it is stationary for, sector.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StateExpr {
+    /// `moment_cone of H in sector S`: states stationary under H in sector S.
+    MomentCone {
+        hamiltonian: ExprId,
+        sector: SmolStr,
+    },
+    /// `response of J to F in ρ`: a linear-response functional of the state ρ.
+    Response {
+        observable: ExprId,
+        field: ExprId,
+        state: SmolStr,
+    },
+}
+
+/// A theory morphism with a premise and an error contract (the family of `dual`,
+/// `gauge` and the Schrieffer–Wolff `expand`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TheoryMorphism {
+    /// `scaling_limit of M [by theorem T]`: lattice critical point → continuum CFT.
+    ScalingLimit {
+        model: SmolStr,
+        theorem: Option<SmolStr>,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GivenIdentity {
+    /// A carrier declared directly: a covariant object, a state, or a functional.
+    Carrier(weyl_types::Ty),
+    /// External correlator family of a lattice model or critical point.
+    LatticeModel {
+        family: Option<SmolStr>,
+    },
+    /// Response operands resolve after physical indices and operators are available.
+    Response {
+        clause: String,
+    },
     Lattice {
         description: String,
     },
@@ -481,6 +592,8 @@ pub enum Expr {
     },
     Number(i64),
     ScalarRef(SmolStr),
+    State(StateExpr),
+    Morphism(TheoryMorphism),
     Phrase(String),
 }
 
@@ -596,6 +709,12 @@ pub fn format_expr(id: ExprId, hir: &HirModule) -> String {
         }
         Expr::Pow { base, exp } => format!("{}^{exp}", format_expr(*base, hir)),
         Expr::Braket { bra, op, ket } => {
+            if bra.is_none()
+                && ket.is_none()
+                && let Some(inner) = op
+            {
+                return format!("⟨{}⟩", format_expr(*inner, hir));
+            }
             let b = bra.as_deref().unwrap_or("");
             let o = op.map(|x| format_expr(x, hir)).unwrap_or_default();
             let k = ket.as_deref().unwrap_or("");
@@ -603,6 +722,26 @@ pub fn format_expr(id: ExprId, hir: &HirModule) -> String {
         }
         Expr::Number(n) => n.to_string(),
         Expr::ScalarRef(s) => s.to_string(),
+        Expr::State(StateExpr::MomentCone {
+            hamiltonian,
+            sector,
+        }) => format!(
+            "moment_cone of {} in sector {sector}",
+            format_expr(*hamiltonian, hir)
+        ),
+        Expr::State(StateExpr::Response {
+            observable,
+            field,
+            state,
+        }) => format!(
+            "response of {} to {} in {state}",
+            format_expr(*observable, hir),
+            format_expr(*field, hir)
+        ),
+        Expr::Morphism(TheoryMorphism::ScalingLimit { model, theorem }) => match theorem {
+            Some(t) => format!("scaling_limit of {model} by theorem {t}"),
+            None => format!("scaling_limit of {model}"),
+        },
         Expr::Phrase(p) => format!("<{p}>"),
     }
 }

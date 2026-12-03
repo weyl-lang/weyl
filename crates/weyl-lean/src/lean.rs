@@ -257,6 +257,14 @@ impl LeanProject {
         Some(inputs)
     }
 
+    /// Digest of [`Self::library_fingerprint`]: it changes exactly when a check of the
+    /// same source may change its result. `None` when the library is not installed.
+    pub fn library_revision(&self) -> Option<String> {
+        Some(sha256_hex(
+            &serde_json::to_vec(&self.library_fingerprint()?).ok()?,
+        ))
+    }
+
     fn cache_key(&self, source: &str, mode: &str) -> Option<String> {
         let inputs = (self.library_fingerprint()?, source, mode);
         Some(sha256_hex(&serde_json::to_vec(&inputs).ok()?))

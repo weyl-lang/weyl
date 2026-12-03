@@ -59,6 +59,11 @@ pub enum Kind {
     Op,
     Topo,
     Sector,
+    Covariant,
+    /// States on an observable algebra and the values they assign.
+    State,
+    /// Theories: the codomain of a theory morphism such as a scaling limit.
+    Theory,
     Series,
     Model,
 }
@@ -1115,10 +1120,88 @@ pub enum HamTy {
     Model(Box<ModelTy>),
 }
 
+/// Carriers of the covariant perturbation formalism.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CovTy {
+    Amplitude,
+    LoopIntegral,
+    /// A relation among integrals obtained by integration by parts.
+    IbpRelation,
+}
+
+/// A state ω on an observable algebra 𝒜 — a positive normalized linear functional — with
+/// the refinements known about it. As a type, `{ω : State⟨𝒜⟩ | refinements}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct StateTy {
+    /// The algebra 𝒜, once resolved from a Hamiltonian on it.
+    pub algebra: Option<AlgId>,
+    /// `ω ∘ g = ω` for every element of this group.
+    pub invariant: Option<SmolStr>,
+    /// `ω(HO) = ω(OH)` for this Hamiltonian.
+    pub stationary: Option<SmolStr>,
+    /// ω is a KMS (equilibrium) state of the stationary Hamiltonian.
+    pub equilibrium: bool,
+    /// ω is supported in this sector.
+    pub sector: Option<SmolStr>,
+}
+
+impl StateTy {
+    /// Subtyping of refinement types: every state satisfying `self` satisfies `other`.
+    /// An equilibrium state of H is stationary for H, so it lies in the moment cone of H.
+    pub fn refines(&self, other: &StateTy) -> bool {
+        fn implies<T: PartialEq>(have: &Option<T>, need: &Option<T>) -> bool {
+            need.is_none() || have == need
+        }
+        implies(&self.algebra, &other.algebra)
+            && implies(&self.invariant, &other.invariant)
+            && implies(&self.stationary, &other.stationary)
+            && (self.equilibrium || !other.equilibrium)
+            && implies(&self.sector, &other.sector)
+    }
+
+    /// `equilibrium state of H invariant under G in sector S`.
+    pub fn describe(&self, noun: &str) -> String {
+        let mut out = match (&self.stationary, self.equilibrium) {
+            (Some(h), true) => format!("equilibrium {noun} of {h}"),
+            (Some(h), false) => format!("{noun} stationary under {h}"),
+            (None, _) => noun.to_string(),
+        };
+        if let Some(g) = &self.invariant {
+            out.push_str(&format!(" invariant under {g}"));
+        }
+        if let Some(s) = &self.sector {
+            out.push_str(&format!(" in sector {s}"));
+        }
+        out
+    }
+}
+
+/// A value a state assigns to observables.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FunctionalTy {
+    /// `ω(O₁ ⋯ Oₙ)`.
+    Correlator,
+    /// The linear response of one observable to the field coupling to another in a state,
+    /// evolving under the state's Hamiltonian; the selection rules act on its tensor
+    /// structure.
+    Response {
+        quantity: crate::fiber::Quantity,
+        state: SmolStr,
+        hamiltonian: Option<SmolStr>,
+    },
+}
+
+/// A theory, as the codomain of a theory morphism.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TheoryTy {
+    /// The continuum conformal field theory a lattice model flows to, as correlation data.
+    Conformal,
+}
+
 /// Core Weyl value type.
 ///
 /// Cross-context top-level types (`Scalar`, `Series`, `Zero`) live alongside
-/// formalism-specific context variants (`Ham`).
+/// formalism-specific context variants (`Ham`, `Cov`, states and theories).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Ty {
     Scalar(ScalarTy),
@@ -1130,6 +1213,14 @@ pub enum Ty {
     Zero,
     /// Hamiltonian formalism context (`Op`, `Model`).
     Ham(HamTy),
+    Cov(CovTy),
+    /// A state on an observable algebra.
+    State(StateTy),
+    /// A refinement type of states: the moment cone of a Hamiltonian in a sector.
+    States(StateTy),
+    /// A value assigned by a state.
+    Functional(FunctionalTy),
+    Theory(TheoryTy),
 }
 
 impl Ty {
@@ -1157,6 +1248,15 @@ impl Ty {
 
     pub fn is_op(&self) -> bool {
         matches!(self, Self::Ham(HamTy::Op(_)))
+    }
+
+    /// Whether the type lies outside the equal-time operator formalism, so that the
+    /// operator rules have no implicit interpretation on it.
+    pub fn outside_operators(&self) -> bool {
+        matches!(
+            self,
+            Self::Cov(_) | Self::State(_) | Self::States(_) | Self::Functional(_) | Self::Theory(_)
+        )
     }
 }
 
@@ -1234,6 +1334,25 @@ impl Typed {
                     )
                 }
             }
+            Ty::Cov(c) => format!(
+                "{}, {}",
+                match c {
+                    CovTy::Amplitude => "covariant amplitude",
+                    CovTy::LoopIntegral => "loop integral",
+                    CovTy::IbpRelation => "integration-by-parts relation",
+                },
+                self.err
+            ),
+            Ty::State(st) => format!("{}, {}", st.describe("state"), self.err),
+            Ty::States(st) if st.stationary.is_some() && !st.equilibrium => {
+                format!("moment cone ({}), {}", st.describe("states"), self.err)
+            }
+            Ty::States(st) => format!("{}, {}", st.describe("states"), self.err),
+            Ty::Functional(FunctionalTy::Correlator) => format!("correlator, {}", self.err),
+            Ty::Functional(FunctionalTy::Response { state, .. }) => {
+                format!("linear-response coefficient in {state}, {}", self.err)
+            }
+            Ty::Theory(TheoryTy::Conformal) => format!("continuum CFT data, {}", self.err),
             Ty::Zero => "Zero (symmetry-forbidden), exact".to_string(),
             Ty::Ham(HamTy::Model(m)) => {
                 let topo = m

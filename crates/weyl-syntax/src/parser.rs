@@ -35,21 +35,6 @@ pub fn parse(src: &str, file: FileId) -> Parse {
         diagnostics: Vec::new(),
         combinator_depth: 0,
     };
-    // E0001: bytes the lexer could not classify. They stay in the tree, so parsing goes on.
-    for tok in &parser.tokens {
-        if tok.kind == TokenKind::Unknown {
-            parser.diagnostics.push(
-                Diagnostic::error(
-                    DiagCode::E0001,
-                    format!("unrecognised character `{}`", tok.text.escape_default()),
-                )
-                .with_primary_label(
-                    Span::new(file, tok.start as u32, tok.end() as u32),
-                    "not part of the Weyl alphabet",
-                ),
-            );
-        }
-    }
     parser.parse_source_file();
     let green = parser.builder.finish();
     Parse {
@@ -187,6 +172,20 @@ impl<'a> Parser<'a> {
 
     fn bump(&mut self) {
         let tok = self.tokens[self.pos];
+        if tok.kind == TokenKind::Unknown {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    DiagCode::E0001,
+                    format!("unrecognised character `{}`", tok.text.escape_default()),
+                )
+                .with_primary_label(self.current_span(), "not part of the Weyl alphabet"),
+            );
+        }
+        self.bump_verbatim();
+    }
+
+    fn bump_verbatim(&mut self) {
+        let tok = self.tokens[self.pos];
         self.builder.token(tok.kind, tok.text, tok.form);
         self.pos += 1;
     }
@@ -266,7 +265,7 @@ impl<'a> Parser<'a> {
             if self.raw_kind() == Some(TokenKind::Newline) {
                 break;
             }
-            self.bump();
+            self.bump_verbatim(); // A model title is free-form prose.
         }
         self.eat_inline_trivia();
         self.builder.finish_node();
@@ -419,6 +418,78 @@ impl<'a> Parser<'a> {
         false
     }
 
+    fn at_bridge(&self) -> bool {
+        let tokens = &self.tokens[self.pos..];
+        let head = match tokens {
+            [a, b, c, ..]
+                if b.text == "_"
+                    && matches!((a.text, c.text), ("moment", "cone") | ("scaling", "limit")) =>
+            {
+                3
+            }
+            [a, ..] if a.text == "response" => 1,
+            _ => return false,
+        };
+        self.next_non_trivia_index(self.pos + head)
+            .is_some_and(|i| self.tokens[i].kind == TokenKind::KwOf)
+    }
+
+    /// `moment_cone of H in sector S`, `response of J to F in ρ`, or
+    /// `scaling_limit of M [by theorem T]`. The keywords separate the operands, and each
+    /// operand is a node of its own: an expression, or the Lean name after `theorem`.
+    fn parse_bridge_expr(&mut self) {
+        self.builder.start_node(SyntaxKind::BridgeExpr);
+        // Head words (`moment _ cone`, `response`); `at_bridge` saw `of` after them.
+        while !self.at_eof() && self.raw_kind() != Some(TokenKind::KwOf) {
+            self.bump();
+        }
+        let mut previous = None;
+        loop {
+            self.eat_stmt_trivia();
+            if self.at_eof() || self.at_stmt_boundary() {
+                break;
+            }
+            let kind = self.raw_kind();
+            match kind {
+                Some(TokenKind::KwOf | TokenKind::KwTo | TokenKind::KwIn | TokenKind::KwBy) => {
+                    self.bump();
+                }
+                Some(TokenKind::Ident)
+                    if previous == Some(TokenKind::KwIn)
+                        && self.tokens[self.pos].text == "sector" =>
+                {
+                    self.bump();
+                }
+                Some(TokenKind::KwTheorem) => {
+                    self.bump();
+                    self.eat_inline_trivia();
+                    self.builder.start_node(SyntaxKind::BridgeOperand);
+                    while !self.at_eof()
+                        && !self.at_stmt_boundary()
+                        && !matches!(
+                            self.raw_kind(),
+                            Some(TokenKind::Whitespace | TokenKind::Newline | TokenKind::Comment)
+                        )
+                    {
+                        self.bump();
+                    }
+                    self.builder.finish_node();
+                }
+                _ => {
+                    self.builder.start_node(SyntaxKind::BridgeOperand);
+                    let before = self.pos;
+                    self.parse_expr();
+                    if self.pos == before {
+                        self.bump();
+                    }
+                    self.builder.finish_node();
+                }
+            }
+            previous = kind;
+        }
+        self.builder.finish_node();
+    }
+
     /// `define <lhs> ≔ <rhs> [for <binder> ∈ <domain>]`
     fn parse_define_stmt(&mut self) {
         self.builder.start_node(SyntaxKind::DefineStmt);
@@ -458,7 +529,12 @@ impl<'a> Parser<'a> {
         }
 
         self.eat_stmt_trivia();
-        if !self.at_eof() && !self.at_stmt_boundary() && self.raw_kind() != Some(TokenKind::KwFor) {
+        if self.at_bridge() {
+            self.parse_bridge_expr();
+        } else if !self.at_eof()
+            && !self.at_stmt_boundary()
+            && self.raw_kind() != Some(TokenKind::KwFor)
+        {
             self.parse_expr();
             // Handle trailing phrase like `one-particle dispersion of H_eff`
             while !self.at_eof() && !self.at_stmt_boundary() {
@@ -540,6 +616,63 @@ impl<'a> Parser<'a> {
         self.builder.finish_node();
     }
 
+    // A bare charge after "and" extends the list. An equation or property starts
+    // a separate claim clause, as in "conserves N and H : Hermitian".
+    fn next_is_charge(&self) -> bool {
+        let Some(and) = self.next_non_trivia_index(self.pos) else {
+            return false;
+        };
+        let Some(name) = self.next_non_trivia_index(and + 1) else {
+            return false;
+        };
+        if self.tokens[name].kind != TokenKind::Ident {
+            return false;
+        }
+        let mut next = name + 1;
+        while self
+            .tokens
+            .get(next)
+            .is_some_and(|t| matches!(t.kind, TokenKind::Superscript | TokenKind::Subscript))
+        {
+            next += 1;
+        }
+        if self
+            .tokens
+            .get(next)
+            .is_some_and(|t| t.kind == TokenKind::Underscore)
+            && self
+                .tokens
+                .get(next + 1)
+                .is_some_and(|t| t.kind == TokenKind::Ident)
+        {
+            next += 2;
+        }
+        self.next_non_trivia_index(next).is_none_or(|i| {
+            let kind = self.tokens[i].kind;
+            kind.is_stmt_keyword()
+                || matches!(kind, TokenKind::Comma | TokenKind::KwAnd | TokenKind::KwAt)
+        })
+    }
+
+    fn parse_conserves_clause(&mut self) {
+        self.builder.start_node(SyntaxKind::ConservesClause);
+        self.bump();
+        while !self.at_eof() && !self.at_stmt_boundary() {
+            self.eat_stmt_trivia();
+            if self.at_stmt_boundary()
+                || matches!(self.raw_kind(), Some(TokenKind::KwAt) | None)
+                || self.raw_kind() == Some(TokenKind::KwAnd) && !self.next_is_charge()
+            {
+                break;
+            }
+            match self.raw_kind() {
+                Some(TokenKind::Ident) => self.parse_postfix_atom(),
+                _ => self.bump(),
+            }
+        }
+        self.builder.finish_node();
+    }
+
     fn parse_claim_clause(&mut self) {
         if self.at_eof() || self.at_stmt_boundary() {
             return;
@@ -560,6 +693,10 @@ impl<'a> Parser<'a> {
                     if self.at_stmt_boundary() {
                         break;
                     }
+                    if next == Some(TokenKind::KwConserves) {
+                        self.parse_conserves_clause();
+                        break;
+                    }
                     self.bump();
                 }
                 self.builder.finish_node();
@@ -574,23 +711,7 @@ impl<'a> Parser<'a> {
                 }
                 self.builder.finish_node();
             }
-            Some(TokenKind::KwConserves) => {
-                // `claim H conserves A_v, B_p`
-                self.builder.start_node(SyntaxKind::ConservesClause);
-                self.bump(); // `conserves`
-                while !self.at_eof() && !self.at_stmt_boundary() {
-                    let next = self.peek_kind();
-                    if matches!(next, Some(TokenKind::KwAnd | TokenKind::KwAt) | None) {
-                        break;
-                    }
-                    self.eat_stmt_trivia();
-                    if self.at_stmt_boundary() {
-                        break;
-                    }
-                    self.bump();
-                }
-                self.builder.finish_node();
-            }
+            Some(TokenKind::KwConserves) => self.parse_conserves_clause(),
             Some(TokenKind::Eq | TokenKind::Approx | TokenKind::Cohomologous) => {
                 // `claim [A_v, B_p] = 0`
                 self.builder.start_node(SyntaxKind::Clause);
@@ -1220,6 +1341,18 @@ impl<'a> Parser<'a> {
         self.builder.start_node(SyntaxKind::BraketExpr);
         if self.raw_kind() == Some(TokenKind::LAngle) {
             self.bump(); // `⟨`
+            if self.first_closer_on_line() == Some(TokenKind::RAngle) {
+                self.eat_inline_trivia();
+                self.parse_expr();
+                self.eat_inline_trivia();
+                if self.raw_kind() == Some(TokenKind::RAngle) {
+                    self.bump();
+                } else {
+                    self.error_at_current(DiagCode::E0003, "expected ⟩ after expectation value");
+                }
+                self.builder.finish_node();
+                return;
+            }
             // Bra label up to `|` or `⟩`
             while !self.at_eof() {
                 match self.raw_kind() {

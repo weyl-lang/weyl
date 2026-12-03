@@ -527,11 +527,9 @@ impl Elaborator {
     // =========================================================================
 
     pub(super) fn run_global_rules(&mut self) {
-        let mut targets: Vec<SmolStr> = vec![
-            self.hamiltonian
-                .clone()
-                .unwrap_or_else(|| SmolStr::new("H")),
-        ];
+        self.module.hamiltonian = self.hamiltonian.clone();
+        let mut targets: Vec<SmolStr> =
+            query::model_hamiltonian(&self.module).into_iter().collect();
         targets.extend(self.deferred_ham.iter().map(|(t, _)| t.clone()));
         targets.extend(self.deferred_conserves.iter().map(|(t, _, _)| t.clone()));
         let span = self
@@ -610,7 +608,42 @@ impl Elaborator {
         self.check_operator_equations();
 
         // `claim H conserves S₁, S₂, …` (E0320).
-        for (target, declared, span) in conserves {
+        for (target, mut declared, span) in conserves {
+            // A quadratic momentum-space operator `Σ h_ab(k) c†_{ka} c_{kb}` commutes with
+            // `N` by construction, and with `Sᶻ` exactly when no entry connects labels of
+            // different `Sᶻ`.
+            if let Some(bands) = self.module.band_structures.get(&target) {
+                let mut broken = Vec::new();
+                declared.retain(|q| match q.as_str() {
+                    "N" => false,
+                    "Sᶻ" => {
+                        if !bands.conserves_spin_z() {
+                            broken.push(q.clone());
+                        }
+                        false
+                    }
+                    _ => true,
+                });
+                for q in broken {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            DiagCode::E0320,
+                            format!("{target} does not conserve {q}"),
+                        )
+                        .with_primary_label(span, format!("[{q}, {target}] ≠ 0"))
+                        .with_reasoning(
+                            "T-Cons",
+                            Some(span),
+                            format!(
+                                "the one-particle matrix of {target} couples labels of different {q}, or its labels are not spin-½ states"
+                            ),
+                        ),
+                    );
+                }
+                if declared.is_empty() {
+                    continue;
+                }
+            }
             match computed.get(&target) {
                 Some(cons) => {
                     if let Err(diags) = diagnose_conserves(cons, &declared, span) {
@@ -961,10 +994,7 @@ impl Elaborator {
         }
 
         // `at <point> in K` / `at fixed point of K` state the claim about Hamiltonian `K`.
-        let default_ham = self
-            .hamiltonian
-            .clone()
-            .unwrap_or_else(|| SmolStr::new("H"));
+        let default_ham = query::model_hamiltonian(&self.module).unwrap_or_default();
         let at_text = claim.at_point.trim();
         let at_text = at_text.strip_prefix("at").map(str::trim).unwrap_or(at_text);
         let (point_text, scoped) = if let Some(name) = at_text.strip_prefix("fixed point of ") {

@@ -28,6 +28,14 @@ fn rejected(from: &str, to: &str, code: DiagCode, needle: &str) {
     );
 }
 
+// The spin-preserving vertical mirror of a d_xy magnet is the diagonal one.
+// The spin-conductivity anisotropy rotates with the order parameter.
+fn dxy_model() -> String {
+    ALTERMAGNET
+        .replace("[E ‖ mmm]", "[E ‖ mxy], [E ‖ mz]")
+        .replace("σˢ_xx − σˢ_yy : allowed", "σˢ_xy + σˢ_yx : allowed")
+}
+
 #[test]
 fn the_altermagnet_example_is_accepted() {
     assert_eq!(check(ALTERMAGNET), Vec::new());
@@ -56,7 +64,7 @@ fn irreps_are_computed_not_trusted() {
         "not an irreducible representation",
     );
     // d_xy instead of d_{x²−y²}: the same claim now fails, and the nodes move to the axes.
-    let dxy = ALTERMAGNET.replace(
+    let dxy = dxy_model().replace(
         "2 t_J (cos(k_x a) − cos(k_y a))",
         "2 t_J sin(k_x a) sin(k_y a)",
     );
@@ -112,7 +120,7 @@ fn little_groups_label_the_function_near_a_momentum() {
         "not a time-reversal-invariant momentum",
     );
     // d_xy near X: sin(k_x a) picks up a sign, sin q_x sin q_y is B₁g of mmm.
-    let dxy = ALTERMAGNET
+    let dxy = dxy_model()
         .replace(
             "2 t_J (cos(k_x a) − cos(k_y a))",
             "2 t_J sin(k_x a) sin(k_y a)",
@@ -148,8 +156,8 @@ fn nodal_loci_are_checked_by_restriction() {
 #[test]
 fn selection_rules_follow_from_the_spin_group() {
     rejected(
-        "claim  M_z = 0",
-        "claim  M_z : allowed",
+        "claim  Mᶻ = 0",
+        "claim  Mᶻ : allowed",
         DiagCode::E0530,
         "forces it to vanish",
     );
@@ -177,7 +185,7 @@ fn selection_rules_follow_from_the_spin_group() {
     assert!(
         ferro
             .iter()
-            .any(|(_, m)| m.contains("`M_z` is not forced to vanish")),
+            .any(|(_, m)| m.contains("`Mᶻ` is not forced to vanish")),
         "{ferro:?}"
     );
     assert!(
@@ -188,10 +196,10 @@ fn selection_rules_follow_from_the_spin_group() {
     );
     // A quantity must live in a state with a declared symmetry.
     rejected(
-        "given  M : magnetization in ρ",
-        "given  M : magnetization in ω",
+        "equilibrium state of H invariant under 𝒢",
+        "equilibrium state of H invariant under ω",
         DiagCode::E0530,
-        "not taken in a state",
+        "not forced to vanish",
     );
     rejected(
         "claim  σ_xy = 0",

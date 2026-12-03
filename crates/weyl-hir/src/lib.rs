@@ -11,12 +11,13 @@ pub mod query;
 pub mod sir;
 
 pub use arena::{Arena, Idx};
-pub use elaborate::{ElaborateResult, elaborate};
+pub use elaborate::{ElaborateResult, elaborate, elaborate_with_scaling_proofs};
 pub use hir::{
     BoundaryTermination, CheckDecl, ClaimDecl, ClaimKind, CompIdx, CompareDecl, ConservedSummary,
     DefineDecl, DomainExpr, EstimateDecl, ExpandDecl, Expr, ExprId, FamilyTemplates, GivenDecl,
     GivenIdentity, HirModule, Item, ItemId, RequireDecl, RequireKind, ScalarExpr, SiteExpr,
-    SolveDecl, SpanMap, SymbolInfo, SymbolTable, TheoremDecl, TypeTable, UnitsDecl, VarId,
+    SolveDecl, SpanMap, StateExpr, SymbolInfo, SymbolTable, TheoremDecl, TheoryMorphism, TypeTable,
+    UnitsDecl, VarId,
 };
 pub use lattice::{Extent, IndexError, Lattice, RegionClass, RegionKind, Topology};
 pub use lower::lower_to_sir;
@@ -141,6 +142,117 @@ expand H_eff ≔ pCUT of H around H₀ to O(x¹⁵)
             .iter()
             .map(|d| d.code)
             .collect()
+    }
+
+    const ALTERMAGNET: &str = include_str!("../../../examples/altermagnet_selection.weyl");
+
+    #[test]
+    fn diagonal_hamiltonian_gives_both_bands_and_zero_net_spin() {
+        let src = format!("{ALTERMAGNET}claim E_↑(k) = ε(k) + J(k)\nclaim E_↓(k) = ε(k) − J(k)\n");
+        let parsed = parse(&src, FileId(0));
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let result = elaborate(&parsed.syntax(), FileId(0));
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        assert_eq!(
+            result.module.types.named_types["Mᶻ"].ty,
+            weyl_types::Ty::Zero
+        );
+
+        let rescaled = src
+            .replace("σ J(k)", "3 σ J(k)")
+            .replace("= 2 J(k)", "= 6 J(k)")
+            .replace("= ε(k) + J(k)", "= ε(k) + 3 J(k)")
+            .replace("= ε(k) − J(k)", "= ε(k) − 3 J(k)");
+        assert!(codes(&rescaled).is_empty());
+    }
+
+    /// The derivation depends on the declarations, not on the names chosen for them.
+    #[test]
+    fn band_derivation_is_independent_of_identifier_names() {
+        let renamed = ALTERMAGNET
+            .replace(
+                "c_{kσ} : fermion, k ∈ BZ(Λ), σ ∈ {↑, ↓}",
+                "d_{qs} : fermion, q ∈ BZ(Λ), s ∈ {↑, ↓}",
+            )
+            .replace(
+                "Σ_k Σ_σ (ε(k) + σ J(k)) c†_{kσ} c_{kσ}",
+                "Σ_p Σ_r (ε(p) + r J(p)) d†_{pr} d_{pr}",
+            )
+            .replace(
+                "Σ_k ⟨c†_{k↑} c_{k↑} − c†_{k↓} c_{k↓}⟩",
+                "Σ_p ⟨d†_{p↑} d_{p↑} − d†_{p↓} d_{p↓}⟩",
+            )
+            .replace("E_σ(k) ≔", "ω_τ(k) ≔")
+            .replace("E_↑(k) − E_↓(k)", "ω_↑(k) − ω_↓(k)")
+            .replace("define H ", "define K ")
+            .replace("claim  H :", "claim  K :")
+            .replace("dispersion of H", "dispersion of K")
+            .replace("state of H", "state of K")
+            .replace("(k)", "(q)")
+            .replace("k_x", "q_x")
+            .replace("k_y", "q_y");
+        assert!(
+            !renamed.contains("c_{k") && !renamed.contains("E_") && !renamed.contains("(k)"),
+            "{renamed}"
+        );
+        let parsed = parse(&renamed, FileId(0));
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let result = elaborate(&parsed.syntax(), FileId(0));
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        assert_eq!(
+            result.module.types.named_types["Mᶻ"].ty,
+            weyl_types::Ty::Zero
+        );
+        assert!(result.module.band_structures["K"].conserves_spin_z());
+    }
+
+    /// A spin-flip term couples ↑ and ↓: `Sᶻ` is broken and the bands are no longer exact.
+    #[test]
+    fn spin_mixing_breaks_sz_and_exact_bands() {
+        let src = ALTERMAGNET.replace(
+            "c†_{kσ} c_{kσ}",
+            "c†_{kσ} c_{kσ} + Σ_k t (c†_{k↑} c_{k↓} + c†_{k↓} c_{k↑})",
+        );
+        let found = codes(&src);
+        assert!(found.contains(&DiagCode::E0320), "{found:?}");
+        assert!(found.contains(&DiagCode::E0101), "{found:?}");
+        let parsed = parse(&src, FileId(0));
+        let result = elaborate(&parsed.syntax(), FileId(0));
+        let bands = &result.module.band_structures["H"];
+        assert!(bands.hermitian() && !bands.conserves_spin_z());
+        assert_eq!(bands.block(0), [0, 1]);
+    }
+
+    #[test]
+    fn incorrect_band_splitting_is_rejected() {
+        let src = ALTERMAGNET.replace("claim  Δ(k) = 2 J(k)", "claim  Δ(k) = J(k)");
+        assert_eq!(codes(&src), [DiagCode::E0340]);
+    }
+
+    #[test]
+    fn spin_even_exchange_harmonic_breaks_the_combined_rotation() {
+        let (model, _) = ALTERMAGNET.split_once("claim  H").unwrap();
+        let src = format!(
+            "{}claim H : invariant under 𝒢\n",
+            model.replace("cos(k_x a) − cos(k_y a)", "cos(k_x a) + cos(k_y a)")
+        );
+        assert_eq!(codes(&src), [DiagCode::E0520]);
+    }
+
+    #[test]
+    fn removing_the_spin_flip_allows_net_magnetization() {
+        let src = ALTERMAGNET.replace("[C₂⊥ ‖ C₄z],", "");
+        assert_eq!(codes(&src), [DiagCode::E0530]);
+    }
+
+    #[test]
+    fn band_and_expectation_claims_require_their_physical_premises() {
+        assert!(
+            codes(&ALTERMAGNET.replace("c†_{kσ} c_{kσ}", "c†_{k↑} c_{k↓}"))
+                .contains(&DiagCode::E0320)
+        );
+        assert!(codes(&ALTERMAGNET.replace(" − c†_{k↓}", " + c†_{k↓}")).contains(&DiagCode::E0530));
+        assert!(codes(&ALTERMAGNET.replace("cos(k_x a)", "cos(k_x)")).contains(&DiagCode::E0510));
     }
 
     fn messages(src: &str) -> String {
@@ -721,5 +833,35 @@ define E ≔ J + J
         assert!(!std::sync::Arc::ptr_eq(&e0_after, &e0_v2));
         assert!(std::sync::Arc::ptr_eq(&e1, &e1_v2));
         assert_eq!(db.stats().elaborate_runs, 4);
+    }
+
+    #[test]
+    fn incremental_db_rechecks_scaling_citations_when_the_proof_library_changes() {
+        let mut db = IncrementalDb::new();
+        let f = FileId(0);
+        db.set_source(
+            f,
+            "given M : lattice model from Critical.Ising\n\
+             define C ≔ scaling_limit of M by theorem IsingLimit\n",
+        );
+        let exact = |db: &IncrementalDb| {
+            db.elaborate_file(f).module.types.named_types["C"]
+                .err
+                .is_exact()
+        };
+
+        assert!(db.set_scaling_verifier(|_, _| false, "rev-1"));
+        assert!(!exact(&db));
+        assert!(!db.set_scaling_verifier(|_, _| false, "rev-1"));
+        assert!(!exact(&db));
+        assert_eq!(db.stats().elaborate_runs, 1);
+
+        // The source is unchanged, but the library now proves the cited theorem.
+        assert!(db.set_scaling_verifier(
+            |data, theorem| data == "Critical.Ising" && theorem == "IsingLimit",
+            "rev-2",
+        ));
+        assert!(exact(&db));
+        assert_eq!(db.stats().elaborate_runs, 2);
     }
 }

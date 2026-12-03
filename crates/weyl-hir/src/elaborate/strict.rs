@@ -329,10 +329,37 @@ impl Elaborator {
                             .insert(name.clone(), strict.clone());
                     }
                 }
+                GivenIdentity::Lattice { description } if !self.momentum_fields.is_empty() => {
+                    if let Some((name, ty)) = description
+                        .split_once("lattice constant ")
+                        .and_then(|(_, clause)| clause.trim_end_matches(')').split_once(':'))
+                        && let Some(strict) = parse_physical_identity(ty, &self.index_registry)
+                    {
+                        self.module
+                            .types
+                            .named_strict
+                            .insert(name.trim().into(), strict);
+                    }
+                }
                 GivenIdentity::Symmetry(spec) => {
                     self.symmetries.push(spec.clone());
                 }
                 _ => {}
+            }
+        }
+        // The components of each declared momentum index are wavevectors.
+        let wavevector = StrictIndices::with_dim([0, -1, 0, 0]);
+        let momenta: Vec<SmolStr> = self
+            .momentum_fields
+            .values()
+            .map(|f| f.momentum.clone())
+            .collect();
+        for k in momenta {
+            for axis in ["x", "y", "z"] {
+                self.module
+                    .types
+                    .named_strict
+                    .insert(format!("{k}_{axis}").into(), wavevector.clone());
             }
         }
         // `units U = 1` for a declared quantity `U` puts its dimension in the quotient:
@@ -448,6 +475,19 @@ impl Elaborator {
         let Some(&root) = self.define_exprs.get(target) else {
             return;
         };
+        if let Some(bands) = self.module.band_structures.get(target)
+            && let Some(group) = self.spin_groups.iter().find(|g| g.name == sym_name)
+            && let Some(invariant) = bands.invariant_under(group)
+        {
+            if invariant {
+                self.verified_symmetries.push(sym);
+            } else {
+                self.diagnostics.push(Diagnostic::error(DiagCode::E0520,
+                    format!("the spin-resolved dispersion of {target} is not invariant under {sym_name}"))
+                    .with_primary_label(span, "the transformed momentum and spin must have the same energy"));
+            }
+            return;
+        }
         // With an explicit action on a finite cluster the claim is decided exactly.
         if let Some(holds) = self
             .exact_spin_invariance(root, sym_name, span)

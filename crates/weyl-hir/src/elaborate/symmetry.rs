@@ -15,7 +15,6 @@
 //! given σ_ij : charge conductivity, response of electric current to electric field in ρ
 //! ```
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use smol_str::SmolStr;
@@ -26,21 +25,93 @@ use weyl_topo::point_group::Mat3;
 use weyl_types::{LatticeHarmonic, Quantity, RepTy, Slot, TensorTy, check_irrep_claim};
 
 use super::Elaborator;
-use crate::hir::{ClaimDecl, ClaimKind, Expr, ExprId, Item, ItemId, ScalarExpr, SiteExpr};
+use super::{ModeLabel, MomentumField};
+use crate::hir::{
+    BandStructure, ClaimDecl, ClaimKind, DomainExpr, Expr, ExprId, Item, ItemId, KFunction,
+    ScalarExpr, SiteExpr,
+};
+
+/// `given ρ : equilibrium state [of H] invariant under 𝒢`.
+#[derive(Debug, Clone)]
+pub(super) struct DeclaredState {
+    pub name: SmolStr,
+    pub group: SmolStr,
+    /// The Hamiltonian whose equilibrium (KMS) state it is, when declared.
+    pub equilibrium_of: Option<SmolStr>,
+    /// Declared as an equilibrium (KMS) state rather than merely an invariant one.
+    pub equilibrium: bool,
+}
+
+impl DeclaredState {
+    /// The refinement type `State<𝒜>{invariant 𝒢, KMS of H}` this declaration denotes.
+    pub fn ty(&self) -> weyl_types::StateTy {
+        weyl_types::StateTy {
+            algebra: None,
+            invariant: Some(self.group.clone()),
+            stationary: self.equilibrium_of.clone(),
+            equilibrium: self.equilibrium,
+            sector: None,
+        }
+    }
+}
 
 /// A declared expectation value or response tensor.
 #[derive(Debug, Clone)]
 pub(super) struct TensorQuantity {
+    pub name: SmolStr,
     pub base: SmolStr,
     pub quantity: Quantity,
     /// Indices fixed by the declaration (the `z` of a `z-spin conductivity`).
-    pub fixed: Vec<u8>,
+    pub fixed: Vec<(usize, u8)>,
     pub state: SmolStr,
     pub description: String,
 }
 
-/// A function of `k` as `Σ (parameter monomial) · harmonic`.
-type KFunction = BTreeMap<String, LatticeHarmonic>;
+/// Whether `h` is unchanged by the momentum part of every element of `group`.
+fn momentum_invariant(f: &KFunction, group: &weyl_types::SpinGroup) -> bool {
+    f.values().all(|h| {
+        group
+            .elements
+            .iter()
+            .all(|g| h.transform(&g.momentum()) == *h)
+    })
+}
+
+impl BandStructure {
+    /// `g H g⁻¹ = H` for every element of a spin group, when the one-particle matrix
+    /// is in a form the group acts on: a single band, or two spin-½ bands with `Sᶻ`
+    /// conserved (the spin-resolved bands must be exchanged as the group demands).
+    pub(super) fn invariant_under(&self, group: &weyl_types::SpinGroup) -> Option<bool> {
+        if self.labels.len() == 1 {
+            return Some(momentum_invariant(self.entry(0, 0), group));
+        }
+        let up = self.spin.iter().position(|s| *s == Some(1))?;
+        let down = self.spin.iter().position(|s| *s == Some(-1))?;
+        if self.labels.len() != 2 || !self.conserves_spin_z() {
+            return None;
+        }
+        let (up, down) = (self.entry(up, up), self.entry(down, down));
+        let trace = k_add(up, down, 1);
+        let splitting = k_add(up, down, -1);
+        Some(
+            momentum_invariant(&trace, group)
+                && splitting.values().all(|h| group.admits_spin_splitting(h)),
+        )
+    }
+}
+
+/// An index bound by `Σ` around a quadratic term.
+#[derive(Debug, Clone)]
+struct Binder {
+    name: SmolStr,
+    domain: SmolStr,
+}
+
+/// The one-particle matrix accumulated from the terms of a quadratic operator.
+struct Quadratic {
+    field: Option<SmolStr>,
+    matrix: Vec<KFunction>,
+}
 
 fn axis_of(c: char) -> Option<u8> {
     match c {
@@ -51,19 +122,23 @@ fn axis_of(c: char) -> Option<u8> {
     }
 }
 
+fn add_harmonic(out: &mut KFunction, key: String, term: LatticeHarmonic) {
+    let sum = match out.get(&key) {
+        Some(previous) => previous.add(&term),
+        None => term,
+    };
+    if sum.is_zero() {
+        out.remove(&key);
+    } else {
+        out.insert(key, sum);
+    }
+}
+
 fn k_add(a: &KFunction, b: &KFunction, sign: i64) -> KFunction {
     let mut out = a.clone();
+    let sign = Rational::from_i64(sign);
     for (key, f) in b {
-        let f = f.scale(&Rational::from_i64(sign));
-        let sum = match out.get(key) {
-            Some(prev) => prev.add(&f),
-            None => f,
-        };
-        if sum.is_zero() {
-            out.remove(key);
-        } else {
-            out.insert(key.clone(), sum);
-        }
+        add_harmonic(&mut out, key.clone(), f.scale(&sign));
     }
     out
 }
@@ -78,8 +153,7 @@ fn k_mul(a: &KFunction, b: &KFunction) -> KFunction {
                 .filter(|s| !s.is_empty())
                 .collect();
             names.sort_unstable();
-            let single: KFunction = [(names.join("·"), fa.mul(fb))].into_iter().collect();
-            out = k_add(&out, &single, 1);
+            add_harmonic(&mut out, names.join("·"), fa.mul(fb));
         }
     }
     out
@@ -105,9 +179,9 @@ impl Elaborator {
     /// Returns whether the declaration was one of these.
     pub(super) fn collect_symmetry_given(&mut self, names: &[SmolStr], desc: &str) -> bool {
         let lower = desc.to_lowercase();
-        let Some(name) = names.first() else {
+        if names.is_empty() {
             return false;
-        };
+        }
         if lower.contains("equilibrium state") || lower.contains("state invariant") {
             let Some(group) = desc
                 .split("under")
@@ -116,9 +190,21 @@ impl Elaborator {
             else {
                 return false;
             };
+            let equilibrium_of = desc
+                .split_once("state of ")
+                .and_then(|(_, h)| h.split_whitespace().next())
+                .map(SmolStr::new);
             self.symmetric_states
-                .push((name.clone(), SmolStr::new(group)));
+                .extend(names.iter().map(|name| DeclaredState {
+                    name: name.clone(),
+                    group: SmolStr::new(group),
+                    equilibrium_of: equilibrium_of.clone(),
+                    equilibrium: lower.contains("equilibrium"),
+                }));
             return true;
+        }
+        if super::states::response_clause(desc).is_some() {
+            return false;
         }
         let has = |word: &str| lower.contains(word);
         let (quantity, fixed) = if has("conductivity") && has("spin") {
@@ -126,7 +212,10 @@ impl Elaborator {
                 .into_iter()
                 .find(|c| lower.contains(&format!("{c}-spin")))
                 .and_then(axis_of);
-            (Quantity::spin_conductivity(), axis.into_iter().collect())
+            (
+                Quantity::spin_conductivity(),
+                axis.into_iter().enumerate().collect(),
+            )
         } else if has("conductivity") {
             (Quantity::conductivity(), Vec::new())
         } else if has("magnetization") || has("spin density") || has("spin polarization") {
@@ -148,32 +237,388 @@ impl Elaborator {
             .rsplit_once(" in ")
             .map(|(_, s)| SmolStr::new(s.split_whitespace().next().unwrap_or("")))
             .unwrap_or_default();
-        self.tensor_quantities.push(TensorQuantity {
-            base: SmolStr::new(name.split('_').next().unwrap_or(name)),
-            quantity,
-            fixed,
-            state,
-            description: desc.trim().to_string(),
-        });
+        for name in names {
+            self.tensor_quantities.push(TensorQuantity {
+                name: name.clone(),
+                base: SmolStr::new(name.split('_').next().unwrap_or(name)),
+                quantity: quantity.clone(),
+                fixed: fixed.clone(),
+                state: state.clone(),
+                description: desc.trim().to_string(),
+            });
+        }
+        true
+    }
+
+    /// Whether `name` is a momentum variable: a declared momentum index, the parameter
+    /// of a function, or a momentum bound by the quadratic form being read.
+    fn is_momentum_var(&self, name: &str) -> bool {
+        self.momentum_fields.values().any(|f| f.momentum == name)
+            || self.momentum_binders.borrow().iter().any(|b| b == name)
+            || self.module.items.iter().any(|(_, item)| {
+                matches!(item, Item::Define(d) if d.is_function && d.fn_params.iter().any(|p| p == name))
+            })
+    }
+
+    /// `k_x` for a momentum variable `k`: the axis it names.
+    fn momentum_component(&self, name: &str) -> Option<u8> {
+        let compact: String = name
+            .chars()
+            .filter(|c| *c != '_' && *c != '{' && *c != '}')
+            .collect();
+        let axis = compact.chars().last()?;
+        let base = &compact[..compact.len() - axis.len_utf8()];
+        (!base.is_empty() && self.is_momentum_var(base))
+            .then(|| axis_of(axis))
+            .flatten()
+    }
+
+    /// The one-particle matrix of `Σ_k Σ_ab h_ab(k) c†_{ka} c_{kb}` written as any sum of
+    /// such terms, with fixed or summed internal labels.
+    pub(super) fn band_structure(&self, root: ExprId) -> Option<BandStructure> {
+        self.quadratic_form(root, Vec::new())
+    }
+
+    fn quadratic_form(&self, root: ExprId, binders: Vec<Binder>) -> Option<BandStructure> {
+        let mut acc = Quadratic {
+            field: None,
+            matrix: Vec::new(),
+        };
+        let mut binders = binders;
+        let saved = self.momentum_binders.borrow().len();
+        let result =
+            self.collect_quadratic(root, &k_const(Rational::one()), &mut binders, &mut acc);
+        self.momentum_binders.borrow_mut().truncate(saved);
+        result?;
+        let name = acc.field?;
+        let field = &self.momentum_fields[&name];
+        let labels = if field.labels.is_empty() {
+            vec![SmolStr::default()]
+        } else {
+            field.labels.clone()
+        };
+        let spin = (0..labels.len())
+            .map(|a| field.internal.as_ref().and_then(|_| field.spin(a)))
+            .collect();
+        Some(BandStructure {
+            field: name,
+            labels,
+            spin,
+            matrix: acc.matrix,
+        })
+    }
+
+    fn collect_quadratic(
+        &self,
+        id: ExprId,
+        coeff: &KFunction,
+        binders: &mut Vec<Binder>,
+        acc: &mut Quadratic,
+    ) -> Option<()> {
+        let negated = || k_add(&KFunction::new(), coeff, -1);
+        let is_op = |id: ExprId| self.module.types.get_expr(id).is_some_and(|t| t.ty.is_op());
+        match &self.module.exprs[id] {
+            Expr::Add(a, b) => {
+                self.collect_quadratic(*a, coeff, binders, acc)?;
+                self.collect_quadratic(*b, coeff, binders, acc)
+            }
+            Expr::Sub(a, b) => {
+                self.collect_quadratic(*a, coeff, binders, acc)?;
+                self.collect_quadratic(*b, &negated(), binders, acc)
+            }
+            Expr::Neg(a) => self.collect_quadratic(*a, &negated(), binders, acc),
+            Expr::Scale(s, a) => {
+                let c = k_mul(coeff, &self.k_scalar(s, 0)?);
+                self.collect_quadratic(*a, &c, binders, acc)
+            }
+            Expr::Sum {
+                binder,
+                domain: DomainExpr::Named(domain),
+                body,
+            } => {
+                binders.push(Binder {
+                    name: binder.clone(),
+                    domain: domain.clone(),
+                });
+                let out = self.collect_quadratic(*body, coeff, binders, acc);
+                binders.pop();
+                out
+            }
+            Expr::Mul(left, right) if !is_op(*left) => {
+                // A scalar factor; momentum variables in it are read once the term is known.
+                self.collect_term(*left, *right, coeff, binders, acc)
+            }
+            Expr::Mul(left, annihilation) => {
+                let (scalar, creation) = match &self.module.exprs[*left] {
+                    Expr::Scale(s, op) => (Some(Err(s.clone())), *op),
+                    Expr::Mul(s, op) if !is_op(*s) => (Some(Ok(*s)), *op),
+                    _ => (None, *left),
+                };
+                self.quadratic_term(scalar, creation, *annihilation, coeff, binders, acc)
+            }
+            _ => None,
+        }
+    }
+
+    /// `f · O` with a scalar `f`: the operator `O` must itself be a single quadratic term.
+    fn collect_term(
+        &self,
+        scalar: ExprId,
+        op: ExprId,
+        coeff: &KFunction,
+        binders: &mut Vec<Binder>,
+        acc: &mut Quadratic,
+    ) -> Option<()> {
+        if let Expr::Mul(creation, annihilation) = self.module.exprs[op]
+            && matches!(self.module.exprs[creation], Expr::Adjoint(_))
+        {
+            return self.quadratic_term(
+                Some(Ok(scalar)),
+                creation,
+                annihilation,
+                coeff,
+                binders,
+                acc,
+            );
+        }
+        let c = k_mul(coeff, &self.k_function(scalar, 0)?);
+        self.collect_quadratic(op, &c, binders, acc)
+    }
+
+    fn quadratic_term(
+        &self,
+        scalar: Option<Result<ExprId, ScalarExpr>>,
+        creation: ExprId,
+        annihilation: ExprId,
+        coeff: &KFunction,
+        binders: &[Binder],
+        acc: &mut Quadratic,
+    ) -> Option<()> {
+        let Expr::Adjoint(inner) = self.module.exprs[creation] else {
+            return None;
+        };
+        let mode = |id: ExprId| match &self.module.exprs[id] {
+            Expr::Gen {
+                generator,
+                site: SiteExpr::Var(site),
+                ..
+            } => Some((generator.clone(), site.clone())),
+            _ => None,
+        };
+        let (field_c, sub_c) = mode(inner)?;
+        let (field_a, sub_a) = mode(annihilation)?;
+        let field: &MomentumField = self.momentum_fields.get(&field_c)?;
+        if field_a != field_c || acc.field.as_ref().is_some_and(|f| *f != field_c) {
+            return None;
+        }
+        let bound = |v: &str| binders.iter().any(|b| b.name == v);
+        let (k_c, label_c) = field.split(&sub_c, bound)?;
+        let (k_a, label_a) = field.split(&sub_a, bound)?;
+        // Momentum is conserved: both modes carry the same summed momentum over the zone.
+        let momentum = binders.iter().find(|b| b.name == k_c)?;
+        if k_a != k_c || !(momentum.domain == momentum.name || momentum.domain == field.zone) {
+            return None;
+        }
+        self.momentum_binders
+            .borrow_mut()
+            .push(momentum.name.clone());
+        let base = match scalar {
+            None => coeff.clone(),
+            Some(Ok(id)) => k_mul(coeff, &self.k_function(id, 0)?),
+            Some(Err(s)) => k_mul(coeff, &self.k_scalar(&s, 0)?),
+        };
+        // Every other summed index ranges over the internal labels.
+        let internal: Vec<&Binder> = binders.iter().filter(|b| b.name != k_c).collect();
+        let n = field.labels.len().max(1);
+        let compact = |d: &str| d.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        let full_set = format!("{{{}}}", field.labels.join(","));
+        if field.internal.is_none() && !internal.is_empty()
+            || internal
+                .iter()
+                .any(|b| !(b.domain == b.name || compact(&b.domain) == full_set))
+        {
+            return None;
+        }
+        if acc.matrix.is_empty() {
+            acc.matrix = vec![KFunction::new(); n * n];
+            acc.field = Some(field_c.clone());
+        }
+        let total = n.checked_pow(internal.len() as u32)?;
+        for assignment in 0..total {
+            let value = |name: &str| {
+                let at = internal.iter().position(|b| b.name == name)?;
+                Some(assignment / n.pow(at as u32) % n)
+            };
+            let index = |label: &ModeLabel| match label {
+                ModeLabel::Single => Some(0),
+                ModeLabel::Label(i) => Some(*i),
+                ModeLabel::Var(v) => value(v),
+            };
+            let (a, b) = (index(&label_c)?, index(&label_a)?);
+            // An internal index in the coefficient is its eigenvalue (σ = ±1 for spin-½).
+            let mut term = KFunction::new();
+            for (monomial, h) in &base {
+                let mut sign = 1;
+                let mut rest = Vec::new();
+                for name in monomial.split('·').filter(|n| !n.is_empty()) {
+                    match value(name) {
+                        Some(label) => sign *= field.spin(label)?,
+                        None => rest.push(name),
+                    }
+                }
+                add_harmonic(
+                    &mut term,
+                    rest.join("·"),
+                    h.scale(&Rational::from_i64(sign)),
+                );
+            }
+            let entry = &mut acc.matrix[a * n + b];
+            *entry = k_add(entry, &term, 1);
+        }
+        Some(())
+    }
+
+    /// `Σ_k ⟨O(k)⟩` or `⟨Σ_k O(k)⟩` with a quadratic `O`: the summed binders and `O`.
+    fn summed_expectation(&self, root: ExprId) -> Option<(Vec<Binder>, ExprId)> {
+        let mut binders = Vec::new();
+        let mut at = root;
+        while let Expr::Sum {
+            binder,
+            domain: DomainExpr::Named(domain),
+            body,
+        } = &self.module.exprs[at]
+        {
+            binders.push(Binder {
+                name: binder.clone(),
+                domain: domain.clone(),
+            });
+            at = *body;
+        }
+        let Expr::Braket {
+            bra: None,
+            op: Some(op),
+            ket: None,
+        } = &self.module.exprs[at]
+        else {
+            return None;
+        };
+        Some((binders, *op))
+    }
+
+    /// The `2Sᶻ`-density of a quadratic operator: `M = c · diag(2Sᶻ_a)` with `c ≠ 0`.
+    fn spin_density(&self, root: ExprId) -> Option<(BandStructure, ExprId)> {
+        let (binders, op) = self.summed_expectation(root)?;
+        let form = self.quadratic_form(op, binders)?;
+        let n = form.labels.len();
+        let mut scale = None;
+        for a in 0..n {
+            for b in 0..n {
+                let entry = form.entry(a, b);
+                if a != b {
+                    if !entry.is_empty() {
+                        return None;
+                    }
+                    continue;
+                }
+                let spin = form.spin[a]?;
+                let expected = scale.get_or_insert_with(|| k_add(&KFunction::new(), entry, spin));
+                if expected.is_empty() || k_add(&KFunction::new(), expected, spin) != *entry {
+                    return None;
+                }
+            }
+        }
+        Some((form, op))
+    }
+
+    /// Whether a declared spin density vanishes in the state it is taken in: the state is
+    /// invariant under a spin group that forbids `⟨Sᶻ⟩`, and the Hamiltonian it is the
+    /// equilibrium state of is invariant under that group.
+    pub(super) fn spin_density_zero(&self, root: ExprId) -> Option<bool> {
+        let (form, _) = self.spin_density(root)?;
+        let state = self.expectation_state()?;
+        let group = self.spin_groups.iter().find(|g| g.name == state.group)?;
+        let hamiltonian = match &state.equilibrium_of {
+            Some(h) => self.module.band_structures.get(h),
+            None => {
+                let mut on_field = self
+                    .module
+                    .band_structures
+                    .values()
+                    .filter(|b| b.field == form.field);
+                match (on_field.next(), on_field.next()) {
+                    (Some(only), None) => Some(only),
+                    _ => None,
+                }
+            }
+        };
+        Some(
+            hamiltonian
+                .is_some_and(|h| h.field == form.field && h.invariant_under(group) == Some(true))
+                && group.forbids(
+                    &Quantity::Expectation(TensorTy::spin()),
+                    &[(vec![2], Rational::one())],
+                ),
+        )
+    }
+
+    /// The state an unlabelled `⟨·⟩` is taken in: the only declared state.
+    fn expectation_state(&self) -> Option<&DeclaredState> {
+        match self.symmetric_states.as_slice() {
+            [only] => Some(only),
+            _ => None,
+        }
+    }
+
+    pub(super) fn is_momentum_argument(&self, args: &[ExprId]) -> bool {
+        matches!(args, [id] if matches!(&self.module.exprs[*id], Expr::ScalarRef(n) if self.is_momentum_var(n)))
+    }
+
+    /// `E_↑` for `define E_σ(k) ≔ one-particle dispersion of H`: the operator and label.
+    pub(super) fn band_call(&self, name: &str) -> Option<(SmolStr, SmolStr)> {
+        if let Some((h, None)) = self.band_functions.get(name) {
+            return Some((h.clone(), SmolStr::default()));
+        }
+        let (base, label) = name.rsplit_once('_')?;
+        let label = label
+            .strip_prefix('{')
+            .and_then(|l| l.strip_suffix('}'))
+            .unwrap_or(label);
+        match self.band_functions.get(base)? {
+            (h, Some(_)) => Some((h.clone(), SmolStr::new(label))),
+            (_, None) => None,
+        }
+    }
+
+    pub(super) fn check_band_equation(&mut self, lhs: ExprId, rhs: ExprId, span: Span) -> bool {
+        let harmonic_call = |id| matches!(&self.module.exprs[id], Expr::Call { args, .. } if self.is_momentum_argument(args));
+        let (lhs_call, rhs_call) = (harmonic_call(lhs), harmonic_call(rhs));
+        if !lhs_call && !rhs_call {
+            return false;
+        }
+        let (left, right) = (self.k_function(lhs, 0), self.k_function(rhs, 0));
+        if !(lhs_call && left.is_some() || rhs_call && right.is_some()) {
+            return false;
+        }
+        if left != right {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    DiagCode::E0340,
+                    "claimed momentum-space equality does not hold",
+                )
+                .with_primary_label(span, "the lattice harmonic coefficients must agree"),
+            );
+        }
         true
     }
 
     fn k_linear(&self, id: ExprId) -> Option<Linear> {
         let named = |name: &str| -> Option<Linear> {
-            let compact: String = name
-                .chars()
-                .filter(|c| *c != '_' && *c != '{' && *c != '}')
-                .collect();
-            let mut chars = compact.chars();
-            if chars.next() == Some('k')
-                && let (Some(axis), None) = (chars.next().and_then(axis_of), chars.next())
-            {
+            if let Some(axis) = self.momentum_component(name) {
                 let mut v = [0; 3];
                 v[axis as usize] = 1;
                 return Some(Linear::Vector(v));
             }
             // A lattice constant: lengths are measured in units of it.
-            // (Declared inside the lattice description, it has no entry of its own.)
             match self.module.types.named_strict.get(name) {
                 Some(strict) => (strict.dim == weyl_types::DimVec::from_arr([0, 1, 0, 0]))
                     .then_some(Linear::Int(1)),
@@ -242,7 +687,7 @@ impl Elaborator {
     fn k_scalar(&self, s: &ScalarExpr, depth: u32) -> Option<KFunction> {
         match s {
             ScalarExpr::Int(n) => Some(k_const(Rational::from_i64(*n))),
-            ScalarExpr::Var(name) => Some(self.k_param(name)),
+            ScalarExpr::Var(name) => self.k_param(name),
             ScalarExpr::Neg(inner) => {
                 Some(k_add(&KFunction::new(), &self.k_scalar(inner, depth)?, -1))
             }
@@ -251,36 +696,40 @@ impl Elaborator {
         }
     }
 
-    fn k_param(&self, name: &str) -> KFunction {
-        // The bound variable of `f(k)` written after a function name is not a factor.
-        if name == "k" || self.units.declared_units.iter().any(|u| u == name) {
-            return k_const(Rational::one());
+    fn k_param(&self, name: &str) -> Option<KFunction> {
+        if super::strict::TRANSCENDENTALS.contains(&name)
+            || name == "i"
+            || self.is_momentum_var(name)
+            || self.momentum_component(name).is_some()
+        {
+            return None;
         }
-        [(name.to_string(), LatticeHarmonic::constant(Rational::one()))]
-            .into_iter()
-            .collect()
+        if self.units.declared_units.iter().any(|u| u == name) {
+            return Some(k_const(Rational::one()));
+        }
+        Some([(name.to_string(), LatticeHarmonic::constant(Rational::one()))].into())
     }
 
     /// The expression as a trigonometric polynomial in `k` with symbolic coefficients.
     fn k_function(&self, id: ExprId, depth: u32) -> Option<KFunction> {
-        if depth > 64 {
+        if depth > 64
+            || self.module.types.get_expr(id).is_some_and(|t| {
+                matches!(t.ty, weyl_types::Ty::Scalar(weyl_types::ScalarTy::Complex))
+            })
+        {
             return None;
         }
         let d = depth + 1;
-        // A trigonometric function without an argument the reader understands.
-        if self.bare_trig(id).is_some() {
-            return None;
-        }
         Some(match &self.module.exprs[id] {
             Expr::Number(n) => k_const(Rational::from_i64(*n)),
             Expr::ScalarRef(name) => match self.define_exprs.get(name) {
                 Some(body) if *body != id => self.k_function(*body, d)?,
-                _ => self.k_param(name),
+                _ => self.k_param(name)?,
             },
             Expr::Ref { name, indices, .. } if indices.is_empty() => {
                 match self.define_exprs.get(name) {
                     Some(body) if *body != id => self.k_function(*body, d)?,
-                    _ => self.k_param(name),
+                    _ => self.k_param(name)?,
                 }
             }
             Expr::Call { callee, args } if matches!(callee.as_str(), "cos" | "sin") => {
@@ -298,41 +747,22 @@ impl Elaborator {
                 };
                 [(String::new(), f)].into_iter().collect()
             }
-            Expr::Call { callee, .. } => {
+            Expr::Call { callee, args } => {
+                if !self.is_momentum_argument(args) {
+                    return None;
+                }
+                if self.module.symbols.get(callee).is_none()
+                    && let Some((h, label)) = self.band_call(callee)
+                {
+                    return self.module.band_structures.get(&h)?.band(&label).cloned();
+                }
                 let body = *self.define_exprs.get(callee)?;
                 self.k_function(body, d)?
             }
             Expr::Neg(inner) => k_add(&KFunction::new(), &self.k_function(*inner, d)?, -1),
             Expr::Add(a, b) => k_add(&self.k_function(*a, d)?, &self.k_function(*b, d)?, 1),
             Expr::Sub(a, b) => k_add(&self.k_function(*a, d)?, &self.k_function(*b, d)?, -1),
-            // In a juxtaposed product `t sin(k_x a)` reads as `(t · sin) · (k_x a)`.
-            Expr::Mul(a, b) => {
-                let trig = |f: &str, arg: ExprId| -> Option<KFunction> {
-                    let Linear::Vector(n) = self.k_linear(arg)? else {
-                        return None;
-                    };
-                    let one = Rational::one();
-                    let h = if f == "cos" {
-                        LatticeHarmonic::cos(n, one)
-                    } else {
-                        LatticeHarmonic::sin(n, one)
-                    };
-                    Some([(String::new(), h)].into_iter().collect())
-                };
-                if let Some(f) = self.bare_trig(*a) {
-                    trig(f, *b)?
-                } else if let Expr::Mul(x, f) = &self.module.exprs[*a]
-                    && let Some(f) = self.bare_trig(*f)
-                {
-                    k_mul(&self.k_function(*x, d)?, &trig(f, *b)?)
-                } else if let Expr::Scale(s, f) = &self.module.exprs[*a]
-                    && let Some(f) = self.bare_trig(*f)
-                {
-                    k_mul(&self.k_scalar(s, d)?, &trig(f, *b)?)
-                } else {
-                    k_mul(&self.k_function(*a, d)?, &self.k_function(*b, d)?)
-                }
-            }
+            Expr::Mul(a, b) => k_mul(&self.k_function(*a, d)?, &self.k_function(*b, d)?),
             Expr::Scale(s, inner) => k_mul(&self.k_scalar(s, d)?, &self.k_function(*inner, d)?),
             Expr::Pow { base, exp } if (0..=8).contains(exp) => {
                 let f = self.k_function(*base, d)?;
@@ -340,19 +770,6 @@ impl Elaborator {
             }
             _ => return None,
         })
-    }
-
-    fn bare_trig(&self, id: ExprId) -> Option<&'static str> {
-        let name = match &self.module.exprs[id] {
-            Expr::ScalarRef(name) => name.as_str(),
-            Expr::Ref { name, indices, .. } if indices.is_empty() => name.as_str(),
-            _ => return None,
-        };
-        match name {
-            "cos" => Some("cos"),
-            "sin" => Some("sin"),
-            _ => None,
-        }
     }
 
     fn k_function_named(&self, name: &str) -> Option<KFunction> {
@@ -363,7 +780,7 @@ impl Elaborator {
     /// Intercept the symmetry claims; `true` if the statement was one and is settled.
     pub(super) fn try_symmetry_claim(&mut self, stmt: &SyntaxNode, item_id: ItemId) -> bool {
         let span = stmt.span(self.file);
-        let raw = stmt.trimmed_text();
+        let raw = super::uncommented(stmt);
         let body = raw
             .trim()
             .strip_prefix("claim")
@@ -590,6 +1007,38 @@ impl Elaborator {
         true
     }
 
+    /// `Lᵀ` for each branch `k = L s` of a locus `k_a = 0` or `k_a = ± k_b`, where the
+    /// components belong to a momentum variable.
+    fn locus_branches(&self, locus: &str) -> Option<Vec<Mat3>> {
+        let (lhs, rhs) = locus.split_once('=')?;
+        let a = self.momentum_component(lhs.trim())? as usize;
+        let rhs: String = rhs.chars().filter(|c| !c.is_whitespace()).collect();
+        let identity: Mat3 = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+        // Row a of L is `sign · e_b`: column a of Lᵀ.
+        let branch = |b: Option<usize>, sign: i8| {
+            let mut lt = identity;
+            for row in &mut lt {
+                row[a] = 0;
+            }
+            if let Some(b) = b {
+                lt[b][a] = sign;
+            }
+            lt
+        };
+        if rhs == "0" {
+            return Some(vec![branch(None, 0)]);
+        }
+        let (signs, component): (&[i8], &str) = if let Some(rest) = rhs.strip_prefix('±') {
+            (&[1, -1], rest)
+        } else if let Some(rest) = rhs.strip_prefix('−').or_else(|| rhs.strip_prefix('-')) {
+            (&[-1], rest)
+        } else {
+            (&[1], rhs.strip_prefix('+').unwrap_or(&rhs))
+        };
+        let b = self.momentum_component(component)? as usize;
+        (a != b).then(|| signs.iter().map(|s| branch(Some(b), *s)).collect())
+    }
+
     /// `Δ(k) = 0 on k_x = ± k_y`.
     fn node_claim(&mut self, body: &str, span: Span) -> bool {
         let Some((equation, locus)) = body.split_once(" on ") else {
@@ -605,35 +1054,19 @@ impl Elaborator {
         let Some(function) = self.k_function_named(target) else {
             return false;
         };
-        let compact: String = locus
-            .chars()
-            .filter(|c| !c.is_whitespace() && *c != '_')
-            .collect();
-        // Lᵀ for each branch of the locus k = L s.
-        let diag: Mat3 = [[1, 1, 0], [0, 0, 0], [0, 0, 1]];
-        let anti: Mat3 = [[1, -1, 0], [0, 0, 0], [0, 0, 1]];
-        let branches: Vec<Mat3> = match compact.as_str() {
-            "kx=±ky" | "ky=±kx" => vec![diag, anti],
-            "kx=ky" | "ky=kx" => vec![diag],
-            "kx=−ky" | "kx=-ky" | "ky=−kx" | "ky=-kx" => vec![anti],
-            "kx=0" => vec![[[0, 0, 0], [0, 1, 0], [0, 0, 1]]],
-            "ky=0" => vec![[[1, 0, 0], [0, 0, 0], [0, 0, 1]]],
-            "kz=0" => vec![[[1, 0, 0], [0, 1, 0], [0, 0, 0]]],
-            _ => {
-                self.sym_error(
-                    DiagCode::E0530,
-                    span,
-                    format!(
-                        "the locus `{}` is not one the checker can restrict to",
-                        locus.trim()
-                    ),
-                    "unsupported locus",
-                    "T-Select",
-                    "supported: k_x = ± k_y, k_x = k_y, k_x = − k_y, k_x = 0, k_y = 0, k_z = 0"
-                        .into(),
-                );
-                return true;
-            }
+        let Some(branches) = self.locus_branches(locus) else {
+            self.sym_error(
+                DiagCode::E0530,
+                span,
+                format!(
+                    "the locus `{}` is not one the checker can restrict to",
+                    locus.trim()
+                ),
+                "unsupported locus",
+                "T-Select",
+                "supported: a momentum component set to 0, or equated to ±, + or − another".into(),
+            );
+            return true;
         };
         let nonzero = function
             .values()
@@ -667,6 +1100,35 @@ impl Elaborator {
         } else {
             return false;
         };
+
+        let target = lhs.trim();
+        // Any one-body density `Σ_k ⟨c† h c⟩`: only a spin density can be forced to vanish.
+        if let Some(id) = self.define_exprs.get(target)
+            && self
+                .summed_expectation(*id)
+                .and_then(|(binders, op)| self.quadratic_form(op, binders))
+                .is_some()
+        {
+            let zero = self
+                .module
+                .types
+                .get_expr(*id)
+                .is_some_and(|t| t.ty == weyl_types::Ty::Zero);
+            if zero != wants_zero {
+                let message = if zero {
+                    format!("symmetry forces it to vanish: `{target}`")
+                } else {
+                    format!(
+                        "`{target}` is not forced to vanish by the equilibrium state and Hamiltonian"
+                    )
+                };
+                self.diagnostics.push(
+                    Diagnostic::error(DiagCode::E0530, message)
+                        .with_primary_label(span, "spin-density selection rule"),
+                );
+            }
+            return true;
+        }
 
         // Split into signed terms.
         let mut terms: Vec<(Rational, String)> = Vec::new();
@@ -750,7 +1212,13 @@ impl Elaborator {
                 return false;
             };
             let weight = coeff * &Rational::from_i64(factor);
-            let full = |axes: &[u8]| -> Vec<u8> { q.fixed.iter().chain(axes).copied().collect() };
+            let full = |axes: &[u8]| -> Vec<u8> {
+                let mut components = axes.to_vec();
+                for &(slot, axis) in &q.fixed {
+                    components.insert(slot, axis);
+                }
+                components
+            };
             if axes.len() + q.fixed.len() != q.quantity.rank() {
                 self.sym_error(
                     DiagCode::E0530,
@@ -789,8 +1257,8 @@ impl Elaborator {
         let group = self
             .symmetric_states
             .iter()
-            .find(|(state, _)| *state == q.state)
-            .and_then(|(_, group)| self.spin_groups.iter().find(|g| g.name == *group))
+            .find(|state| state.name == q.state)
+            .and_then(|state| self.spin_groups.iter().find(|g| g.name == state.group))
             .cloned();
         let Some(group) = group else {
             self.sym_error(
