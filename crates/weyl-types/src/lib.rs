@@ -47,10 +47,10 @@ pub use traits::{
     ModularTheory, PauliAlgebraFamily, PauliGrading, Relation, SpaceKind, TopoTheory,
 };
 pub use ty::{
-    AlgId, AnyonCharge, CellOffset, ChargeSet, DimVec, GradeSet, HamTy, Herm, IndexKind,
-    IndexMismatch, IndexRegistry, IndexVal, Kind, ModelTy, NonUniqueFusion, OpTy, OpTyId, Parity,
-    PauliGrade, RatExp, RegionClassId, ScalarTy, StrictIndices, SuppTemplate, TopoIndex, Ty,
-    TypeInterner, Typed, VectorKind, fuse_unique,
+    AlgId, AnyonCharge, CellOffset, ChargeSet, CovTy, DimVec, FunctionalTy, GradeSet, HamTy, Herm,
+    IndexKind, IndexMismatch, IndexRegistry, IndexVal, Kind, ModelTy, NonUniqueFusion, OpTy,
+    OpTyId, Parity, PauliGrade, RatExp, RegionClassId, ScalarTy, StateTy, StrictIndices,
+    SuppTemplate, TheoryTy, TopoIndex, Ty, TypeInterner, Typed, VectorKind, fuse_unique,
 };
 
 #[cfg(test)]
@@ -59,6 +59,72 @@ mod tests {
     use weyl_syntax::{DiagCode, Span};
 
     use super::*;
+
+    #[test]
+    fn parallel_carriers_and_scaling_provenance() {
+        let interner = TypeInterner::new();
+        for (carrier, description) in [
+            (Ty::Cov(CovTy::Amplitude), "covariant amplitude"),
+            (Ty::Cov(CovTy::LoopIntegral), "loop integral"),
+            (Ty::Cov(CovTy::IbpRelation), "integration-by-parts relation"),
+            (Ty::Functional(FunctionalTy::Correlator), "correlator"),
+            (
+                Ty::States(StateTy {
+                    algebra: Some(AlgId(7)),
+                    stationary: Some("H".into()),
+                    sector: Some("S".into()),
+                    ..StateTy::default()
+                }),
+                "moment cone (states stationary under H in sector S)",
+            ),
+            (Ty::Theory(TheoryTy::Conformal), "continuum CFT data"),
+        ] {
+            assert!(carrier.as_op().is_none() && carrier.as_model().is_none());
+            assert_eq!(
+                Typed::exact(carrier).explain(&interner),
+                format!("{description}, exact")
+            );
+        }
+        let grade = Err::epistemic(EpiKind::from_source(
+            EpiSource::ScalingLimit,
+            EpiMethod::ConservativeBound,
+        ));
+        let limit = ValueInfo::with_err(grade.clone(), Valuation::constant());
+        let exact = ValueInfo::exact_nonzero();
+        assert_eq!(add_err(&limit, &exact), grade);
+        assert_eq!(mul_err(&exact, &limit), grade);
+        assert!(!grade.leq(&Err::exact()));
+        assert_eq!(grade.to_string(), "Epi{ScalingLimit}");
+    }
+
+    /// An equilibrium state of H lies in the moment cone of H; a stationary state need not
+    /// be an equilibrium state, and the cone of another Hamiltonian is unrelated.
+    #[test]
+    fn state_refinements_are_subtypes() {
+        let cone = StateTy {
+            stationary: Some("H".into()),
+            ..StateTy::default()
+        };
+        let equilibrium = StateTy {
+            invariant: Some("G".into()),
+            stationary: Some("H".into()),
+            equilibrium: true,
+            ..StateTy::default()
+        };
+        assert!(equilibrium.refines(&cone));
+        assert!(equilibrium.refines(&StateTy::default()));
+        assert!(!cone.refines(&equilibrium));
+        let other = StateTy {
+            stationary: Some("K".into()),
+            ..StateTy::default()
+        };
+        assert!(!equilibrium.refines(&other));
+        let in_sector = StateTy {
+            sector: Some("S".into()),
+            ..cone.clone()
+        };
+        assert!(!equilibrium.refines(&in_sector));
+    }
 
     #[test]
     fn trunc_monomial_ideal_lattice_axioms() {

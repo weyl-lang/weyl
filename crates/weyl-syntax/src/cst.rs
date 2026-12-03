@@ -47,6 +47,10 @@ pub enum SyntaxKind {
     ConservesClause,
     /// High-level construction (`gauge ℤ₂ in M`, `stack(M₁, M₂)`, …).
     CombinatorExpr,
+    /// An explicit bridge between formalisms on a definition RHS.
+    BridgeExpr,
+    /// One operand of a bridge: an expression, or the Lean name after `theorem`.
+    BridgeOperand,
     ExpandSpec,
     Clause,
 

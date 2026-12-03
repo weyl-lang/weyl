@@ -29,6 +29,7 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 use weyl_num::Rational;
 use weyl_topo::PointGroup;
@@ -449,7 +450,7 @@ fn rank_of(mut rows: Vec<Vec<Rational>>) -> usize {
 }
 
 /// The fiber a tensor index lives in.
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Slot {
     /// A spin component; transforms by the spin matrix.
     Spin,
@@ -473,7 +474,7 @@ impl Slot {
 }
 
 /// How an observable transforms: one fiber per index, and two scalar signs.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct TensorTy {
     pub slots: Vec<Slot>,
     /// Odd under antilinear elements beyond what its spin indices already account for:
@@ -546,19 +547,25 @@ impl TensorTy {
 }
 
 /// What kind of object a tensor is; this decides how antilinear elements constrain it.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Quantity {
     /// An expectation value `⟨A⟩` in a state invariant under the group.
     Expectation(TensorTy),
     /// A linear-response coefficient `χ_AB`: the response of `A` to the field that
     /// couples to `B` (for a conductivity, both are currents).
-    Response { response: TensorTy, field: TensorTy },
+    Response {
+        response: TensorTy,
+        field: TensorTy,
+        /// Onsager transposition acts within this tensor only for the same observable.
+        same_observable: bool,
+    },
 }
 
 impl Quantity {
     /// The charge conductivity `σ_ij`.
     pub fn conductivity() -> Self {
         Self::Response {
+            same_observable: true,
             response: TensorTy::current(),
             field: TensorTy::current(),
         }
@@ -567,6 +574,7 @@ impl Quantity {
     /// The spin conductivity `σ^a_ij`, indices `(a, i, j)`.
     pub fn spin_conductivity() -> Self {
         Self::Response {
+            same_observable: false,
             response: TensorTy::spin_current(),
             field: TensorTy::current(),
         }
@@ -579,16 +587,18 @@ impl Quantity {
     fn slots(&self) -> Box<dyn Iterator<Item = Slot> + '_> {
         match self {
             Self::Expectation(t) => Box::new(t.slots.iter().copied()),
-            Self::Response { response, field } => {
-                Box::new(response.slots.iter().chain(&field.slots).copied())
-            }
+            Self::Response {
+                response, field, ..
+            } => Box::new(response.slots.iter().chain(&field.slots).copied()),
         }
     }
 
     fn scalar_sign(&self, g: &SpinGroupElem) -> i32 {
         match self {
             Self::Expectation(t) => t.scalar_sign(g),
-            Self::Response { response, field } => response.scalar_sign(g) * field.scalar_sign(g),
+            Self::Response {
+                response, field, ..
+            } => response.scalar_sign(g) * field.scalar_sign(g),
         }
     }
 
@@ -598,14 +608,20 @@ impl Quantity {
     fn constrained_by_antilinear(&self) -> bool {
         match self {
             Self::Expectation(_) => true,
-            Self::Response { response, field } => response == field,
+            Self::Response {
+                same_observable, ..
+            } => *same_observable,
         }
     }
 
     /// Where the response block ends, when antilinear elements exchange the blocks.
     fn transposition(&self) -> Option<usize> {
         match self {
-            Self::Response { response, field } if response == field => Some(response.slots.len()),
+            Self::Response {
+                response,
+                same_observable: true,
+                ..
+            } => Some(response.slots.len()),
             _ => None,
         }
     }

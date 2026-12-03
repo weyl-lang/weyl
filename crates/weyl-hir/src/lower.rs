@@ -121,7 +121,9 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
         out_err: Err::exact(),
         state: NodeState::Done,
     });
-    produced_by.insert(SmolStr::new("H"), model_node);
+    if let Some(h) = query::model_hamiltonian(hir) {
+        produced_by.insert(h, model_node);
+    }
 
     for (item_id, item) in hir.items.iter() {
         match item {
@@ -337,12 +339,11 @@ fn split_hamiltonian(hir: &HirModule) -> (Vec<HamTerm>, Vec<HamTerm>) {
             .collect();
         return (h0, v);
     }
-    let h0 = query::ham_terms(hir, "H₀");
-    let v = query::ham_terms(hir, "V");
-    if h0.is_empty() && v.is_empty() {
-        return (Vec::new(), query::ham_terms(hir, "H"));
-    }
-    (h0, v)
+    // Without an `expand … around H₀`, nothing is declared unperturbed.
+    let v = query::model_hamiltonian(hir)
+        .map(|h| query::ham_terms(hir, &h))
+        .unwrap_or_default();
+    (Vec::new(), v)
 }
 
 /// Human name of a region class for a term summed over `domain`.

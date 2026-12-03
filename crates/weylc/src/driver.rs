@@ -6,13 +6,74 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use weyl_hir::{DeriveGraph, HirModule, IncrementalDb, SirModel, elaborate, lower_to_sir};
+use weyl_hir::{
+    DeriveGraph, HirModule, IncrementalDb, SirModel, elaborate_with_scaling_proofs, lower_to_sir,
+};
 use weyl_mcp::{SessionBudget, TelemetryRecord};
 use weyl_oracle::Verdict;
 use weyl_syntax::{Diagnostic, FileId, Parse, SourceMap, format_cst, parse};
 use weyl_tir::TirKernel;
 
 use crate::pass::{Estimate, HeuristicScheduler, NamedSeries, PassCx};
+
+/// Lean source checking `theorem` against the convergence proposition of the lattice
+/// family `model`. Both are names relative to `WeylLib`: a family `P.F` is the declaration
+/// `WeylLib.P.F` in module `WeylLib.P`, and a theorem name is looked up from the family's
+/// namespace (a qualified theorem `Q.T` also imports `WeylLib.Q`). Only quoted name
+/// components are interpolated; anything else is rejected.
+fn scaling_check_source(model: &str, theorem: &str) -> Option<String> {
+    fn components(name: &str) -> Option<Vec<String>> {
+        name.split('.')
+            .map(|part| {
+                (!part.is_empty() && part.chars().all(|c| c.is_alphanumeric() || c == '_'))
+                    .then(|| format!("«{part}»"))
+            })
+            .collect()
+    }
+    let module_of = |parts: &[String]| format!("WeylLib.{}", parts[..parts.len() - 1].join("."));
+    let model = components(model)?;
+    let theorem = components(theorem)?;
+    // A family must name its module; a bare name has nowhere to be imported from.
+    if model.len() < 2 {
+        return None;
+    }
+    let mut imports = vec!["WeylLib.Scaling".to_string(), module_of(&model)];
+    if theorem.len() > 1 {
+        imports.push(module_of(&theorem));
+    }
+    imports.dedup();
+    let mut source: String = imports.iter().map(|m| format!("import {m}\n")).collect();
+    let _ = write!(
+        source,
+        "set_option autoImplicit false\nopen {namespace} in\n\
+         theorem {SCALING_CHECK} : WeylLib.ScalingFamily.Converges WeylLib.{model} := {theorem}\n\
+         #print axioms {SCALING_CHECK}\n",
+        namespace = module_of(&model),
+        model = model.join("."),
+        theorem = theorem.join("."),
+    );
+    Some(source)
+}
+
+const SCALING_CHECK: &str = "weyl_checked_scaling_limit";
+
+/// Kernel-check a `scaling_limit … by theorem` citation, admitting only standard axioms.
+fn verify_scaling(model: &str, theorem: &str) -> bool {
+    let Some(source) = scaling_check_source(model, theorem) else {
+        return false;
+    };
+    let names = [SCALING_CHECK.to_string()];
+    weyl_lean::lean::LeanProject::discover()
+        .verified(&source, &names, &[])
+        .is_ok_and(|output| weyl_lean::lean::audited(&output, &names, &[]))
+}
+
+/// Revision of everything [`verify_scaling`] depends on besides the Weyl source.
+fn scaling_proof_revision() -> String {
+    weyl_lean::lean::LeanProject::discover()
+        .library_revision()
+        .unwrap_or_default()
+}
 
 /// Output of the frontend type-checking stage (`CompileSession::check`).
 #[derive(Debug, Clone)]
@@ -92,7 +153,7 @@ impl CompileSession {
     /// Stage 2: two-pass CST → HIR elaboration and physical type checking.
     pub fn check(&self) -> CheckOutput {
         let parsed = self.parse();
-        let elab = elaborate(&parsed.syntax(), self.file_id);
+        let elab = elaborate_with_scaling_proofs(&parsed.syntax(), self.file_id, verify_scaling);
         self.finish_check(&parsed, elab.module, elab.diagnostics)
     }
 
@@ -103,6 +164,8 @@ impl CompileSession {
     pub fn check_incremental(&self, db: &mut IncrementalDb) -> CheckOutput {
         db.set_source(self.file_id, self.source_text());
         let parsed = db.parse_file(self.file_id);
+        // Scaling citations are checked against the Lean library, an input of its own.
+        db.set_scaling_verifier(verify_scaling, scaling_proof_revision());
         let elab = db.elaborate_file(self.file_id);
         self.finish_check(&parsed, elab.module.clone(), elab.diagnostics.clone())
     }
@@ -338,5 +401,34 @@ mod incremental_tests {
         session.set_source_text(SRC.replace("claim", "claim  "));
         let third = session.check_incremental(&mut db);
         assert_eq!(render(&session, &third), render(&session, &session.check()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scaling_check_source;
+
+    #[test]
+    fn scaling_check_imports_the_family_module_and_states_its_convergence() {
+        let source = scaling_check_source("Critical.Ising", "IsingLimit").unwrap();
+        assert_eq!(
+            source,
+            "import WeylLib.Scaling\nimport WeylLib.«Critical»\n\
+             set_option autoImplicit false\nopen WeylLib.«Critical» in\n\
+             theorem weyl_checked_scaling_limit : WeylLib.ScalingFamily.Converges \
+             WeylLib.«Critical».«Ising» := «IsingLimit»\n\
+             #print axioms weyl_checked_scaling_limit\n"
+        );
+        let cross = scaling_check_source("Critical.Ising", "Proofs.Ising.limit").unwrap();
+        assert!(cross.contains("import WeylLib.«Proofs».«Ising»\n"));
+        // Unqualified families and anything outside the name alphabet are not checkable.
+        for (model, theorem) in [
+            ("Ising", "IsingLimit"),
+            ("Critical.Ising", "sorry := by"),
+            ("Critical.Ising»", "T"),
+            ("Critical..Ising", "T"),
+        ] {
+            assert_eq!(scaling_check_source(model, theorem), None);
+        }
     }
 }

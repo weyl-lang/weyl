@@ -53,6 +53,28 @@ pub struct BoundaryEnd {
     pub termination: BoundaryTermination,
     /// Sublattice label of the dangling edges of a rough end that declares them.
     pub dangling: Option<SmolStr>,
+    /// The index naming the boundary cells in that declaration (`i` in `d_i`).
+    #[serde(default)]
+    pub cell_index: Option<SmolStr>,
+}
+
+/// `… with dangling edges d_i`: the edge label `d` and the cell index `i`.
+pub fn dangling_edges(description: &str) -> Option<(SmolStr, Option<SmolStr>)> {
+    let (_, rest) = description.split_once("dangling edges")?;
+    let word = rest.split_whitespace().next()?;
+    let word = word.trim_end_matches([',', ';']);
+    match word.split_once('_') {
+        Some((label, index)) => {
+            let index = index.trim_start_matches('{').trim_end_matches('}');
+            (!label.is_empty()).then(|| {
+                (
+                    SmolStr::new(label),
+                    (!index.is_empty()).then(|| SmolStr::new(index)),
+                )
+            })
+        }
+        None => (!word.is_empty()).then(|| (SmolStr::new(word), None)),
+    }
 }
 
 /// Where a region class sits relative to the open ends.
@@ -309,6 +331,7 @@ impl Lattice {
                         name: name.clone(),
                         termination: *termination,
                         dangling: dangling_edge_prefix.clone(),
+                        cell_index: dangling_edges(description).and_then(|(_, index)| index),
                     };
                     // `at y = 0` is the bottom end; any other stated row is the top end.
                     let compact: String = description.split_whitespace().collect();
@@ -356,6 +379,15 @@ impl Lattice {
             TOP => self.top.as_ref().map(|b| &b.name),
             _ => None,
         }
+    }
+
+    /// The boundary whose declaration names its cells by `index` (`d_i` names them `i`).
+    pub fn boundary_of_index(&self, index: &str) -> Option<&SmolStr> {
+        [self.bottom.as_ref(), self.top.as_ref()]
+            .into_iter()
+            .flatten()
+            .find(|b| b.cell_index.as_deref() == Some(index))
+            .map(|b| &b.name)
     }
 
     /// Region class of a sublattice that exists on one boundary row only.

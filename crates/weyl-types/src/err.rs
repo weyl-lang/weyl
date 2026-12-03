@@ -385,11 +385,22 @@ fn enumerate_compositions(
 /// Epistemic uncertainty source tag (static type component).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum EpiSource {
-    PadeSpread { family: String },
-    TruncationAt { var: SmolStr, order: u32 },
-    MonteCarlo { samples: u64 },
-    NeuralPotential { model: String },
+    PadeSpread {
+        family: String,
+    },
+    TruncationAt {
+        var: SmolStr,
+        order: u32,
+    },
+    MonteCarlo {
+        samples: u64,
+    },
+    NeuralPotential {
+        model: String,
+    },
     External(String),
+    /// Continuum extrapolation without a proof of convergence.
+    ScalingLimit,
 }
 
 /// Static propagation strategy for epistemic uncertainties.
@@ -470,6 +481,7 @@ impl fmt::Display for EpiKind {
                 EpiSource::TruncationAt { var, order } => format!("TruncationAt({var}^{order})"),
                 EpiSource::MonteCarlo { samples } => format!("MonteCarlo({samples})"),
                 EpiSource::NeuralPotential { model } => format!("Neural({model})"),
+                EpiSource::ScalingLimit => "ScalingLimit".to_string(),
                 EpiSource::External(name) => name.clone(),
             })
             .collect();
