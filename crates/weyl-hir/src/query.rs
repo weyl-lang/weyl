@@ -144,6 +144,9 @@ fn collect_refs(
             }
         }
         Expr::Braket { op: Some(op), .. } => visit(*op),
+        Expr::Morphism(crate::hir::TheoryMorphism::Fourier { source, .. }) => {
+            out.insert(source.clone());
+        }
         Expr::Ref { name, .. } | Expr::ScalarRef(name) => {
             out.insert(name.clone());
         }

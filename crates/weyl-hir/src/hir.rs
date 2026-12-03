@@ -8,9 +8,10 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
-use weyl_canonical::PauliAxis;
+use weyl_canonical::{CRational, PauliAxis};
+use weyl_num::Rational;
 use weyl_syntax::Span;
-use weyl_types::{Kind, Trunc, TypeInterner, Typed};
+use weyl_types::{Kind, LatticeHarmonic, Trunc, TypeInterner, Typed};
 
 use crate::arena::{Arena, Idx};
 
@@ -114,6 +115,8 @@ pub struct BandStructure {
     pub spin: Vec<Option<i64>>,
     /// Row-major `h_ab(k)`, real trigonometric polynomials with symbolic coefficients.
     pub matrix: Vec<KFunction>,
+    /// Imaginary parts in the same row-major order.
+    pub imaginary: Vec<KFunction>,
 }
 
 impl BandStructure {
@@ -121,10 +124,27 @@ impl BandStructure {
         &self.matrix[a * self.labels.len() + b]
     }
 
-    /// `h_ab(k)* = h_ba(k)`: the entries are real, so `h` must be symmetric.
+    pub fn imaginary_entry(&self, a: usize, b: usize) -> &KFunction {
+        &self.imaginary[a * self.labels.len() + b]
+    }
+
+    /// Hermitian conjugation transposes the matrix and negates its imaginary part.
     pub fn hermitian(&self) -> bool {
         let n = self.labels.len();
-        (0..n).all(|a| (0..a).all(|b| self.entry(a, b) == self.entry(b, a)))
+        (0..n).all(|a| {
+            (0..=a).all(|b| {
+                let (im, transposed) = (self.imaginary_entry(a, b), self.imaginary_entry(b, a));
+                self.entry(a, b) == self.entry(b, a)
+                    && im.len() == transposed.len()
+                    && im
+                        .iter()
+                        .all(|(key, h)| transposed.get(key).is_some_and(|v| h.add(v).is_zero()))
+            })
+        })
+    }
+
+    fn couples(&self, a: usize, b: usize) -> bool {
+        !self.entry(a, b).is_empty() || !self.imaginary_entry(a, b).is_empty()
     }
 
     /// The labels coupled to `a` through non-zero off-diagonal entries.
@@ -135,9 +155,7 @@ impl BandStructure {
         while at < block.len() {
             let x = block[at];
             for y in 0..n {
-                if !block.contains(&y)
-                    && (!self.entry(x, y).is_empty() || !self.entry(y, x).is_empty())
-                {
+                if !block.contains(&y) && (self.couples(x, y) || self.couples(y, x)) {
                     block.push(y);
                 }
             }
@@ -150,16 +168,153 @@ impl BandStructure {
     /// The exact band of a label whose block is 1×1.
     pub fn band(&self, label: &str) -> Option<&KFunction> {
         let a = self.labels.iter().position(|l| l == label)?;
-        (self.block(a).len() == 1).then(|| self.entry(a, a))
+        (self.block(a).len() == 1 && self.imaginary_entry(a, a).is_empty())
+            .then(|| self.entry(a, a))
     }
 
     /// `[Sᶻ, H] = 0`: every label carries `Sᶻ` and no entry connects different `Sᶻ`.
     pub fn conserves_spin_z(&self) -> bool {
         let n = self.labels.len();
         self.spin.iter().all(Option::is_some)
-            && (0..n).all(|a| {
-                (0..n).all(|b| self.spin[a] == self.spin[b] || self.entry(a, b).is_empty())
+            && (0..n).all(|a| (0..n).all(|b| self.spin[a] == self.spin[b] || !self.couples(a, b)))
+    }
+
+    /// `inverse_fourier`: each `cos(n·k)` and `sin(n·k)` splits into the two directed hops
+    /// `±n`, using `sin θ = (e^{iθ} − e^{−iθ}) / 2i`.
+    pub fn to_real(&self) -> RealSpaceHamiltonian {
+        let half = CRational::ratio(1, 2);
+        let matrix = self
+            .matrix
+            .iter()
+            .zip(&self.imaginary)
+            .map(|(re, im)| {
+                let mut entry = HoppingEntry::new();
+                for (imaginary, part) in [(false, re), (true, im)] {
+                    for (key, h) in part {
+                        for ((delta, sine), coeff) in h.terms() {
+                            let amplitude = part_amplitude(coeff, imaginary);
+                            if delta == [0; 3] {
+                                add_hopping(&mut entry, delta, key, amplitude);
+                                continue;
+                            }
+                            let forward = if sine {
+                                &(&amplitude * &half) * &(-CRational::i())
+                            } else {
+                                &amplitude * &half
+                            };
+                            let backward = if sine { -&forward } else { forward.clone() };
+                            add_hopping(&mut entry, delta, key, forward);
+                            add_hopping(&mut entry, delta.map(|n| -n), key, backward);
+                        }
+                    }
+                }
+                entry
             })
+            .collect();
+        RealSpaceHamiltonian {
+            field: self.field.clone(),
+            labels: self.labels.clone(),
+            spin: self.spin.clone(),
+            matrix,
+        }
+    }
+}
+
+/// Directed hopping amplitudes keyed by (cell displacement, parameter monomial).
+/// Each coefficient is a Gaussian rational.
+pub type HoppingEntry = std::collections::BTreeMap<([i32; 3], String), CRational>;
+
+/// A translation-invariant quadratic fermion operator in real space,
+/// `Σ_r Σ_ab Σ_δ t_ab(δ) c†_{r,a} c_{r+δ,b}`, with the same label layout as
+/// [`BandStructure`]; `fourier` maps it exactly to its Bloch matrix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RealSpaceHamiltonian {
+    pub field: SmolStr,
+    pub labels: Vec<SmolStr>,
+    pub spin: Vec<Option<i64>>,
+    /// Row-major `t_ab`, indexed like [`BandStructure::matrix`].
+    pub matrix: Vec<HoppingEntry>,
+}
+
+impl RealSpaceHamiltonian {
+    /// `t_ab(δ)* = t_ba(−δ)`.
+    pub fn hermitian(&self) -> bool {
+        let n = self.labels.len();
+        self.matrix.iter().enumerate().all(|(at, entry)| {
+            let transposed = &self.matrix[(at % n) * n + at / n];
+            entry.iter().all(|((delta, key), value)| {
+                transposed.get(&(delta.map(|v| -v), key.clone())) == Some(&value.conj())
+            })
+        })
+    }
+
+    /// `fourier`: with `c_r = Σ_k e^{ik·r} c_k / √N`, a directed hop `δ` carries `e^{ik·δ}`.
+    pub fn to_momentum(&self) -> BandStructure {
+        let (matrix, imaginary) = self
+            .matrix
+            .iter()
+            .map(|entry| {
+                let (mut re, mut im) = (KFunction::new(), KFunction::new());
+                for ((delta, key), amplitude) in entry {
+                    let cos = |q: &Rational| LatticeHarmonic::cos(*delta, q.clone());
+                    let sin = |q: &Rational| LatticeHarmonic::sin(*delta, q.clone());
+                    let (a, b) = (&amplitude.re, &amplitude.im);
+                    add_harmonic(&mut re, key.clone(), cos(a).sub(&sin(b)));
+                    add_harmonic(&mut im, key.clone(), sin(a).add(&cos(b)));
+                }
+                (re, im)
+            })
+            .unzip();
+        BandStructure {
+            field: self.field.clone(),
+            labels: self.labels.clone(),
+            spin: self.spin.clone(),
+            matrix,
+            imaginary,
+        }
+    }
+}
+
+/// Add `term` to a sparse map, dropping the key when the sum cancels.
+fn accumulate<K: Ord, V>(
+    map: &mut std::collections::BTreeMap<K, V>,
+    key: K,
+    term: V,
+    add: impl FnOnce(&V, &V) -> V,
+    is_zero: impl Fn(&V) -> bool,
+) {
+    use std::collections::btree_map::Entry;
+    match map.entry(key) {
+        Entry::Vacant(slot) => {
+            if !is_zero(&term) {
+                slot.insert(term);
+            }
+        }
+        Entry::Occupied(mut slot) => {
+            let sum = add(slot.get(), &term);
+            if is_zero(&sum) {
+                slot.remove();
+            } else {
+                slot.insert(sum);
+            }
+        }
+    }
+}
+
+pub(crate) fn add_harmonic(out: &mut KFunction, key: String, term: LatticeHarmonic) {
+    accumulate(out, key, term, LatticeHarmonic::add, LatticeHarmonic::is_zero);
+}
+
+pub(crate) fn add_hopping(entry: &mut HoppingEntry, delta: [i32; 3], key: &str, term: CRational) {
+    accumulate(entry, (delta, key.to_owned()), term, |a, b| a + b, CRational::is_zero);
+}
+
+/// A real coefficient placed in the real or the imaginary part.
+pub(crate) fn part_amplitude(coeff: &Rational, imaginary: bool) -> CRational {
+    if imaginary {
+        CRational::new(Rational::zero(), coeff.clone())
+    } else {
+        CRational::real(coeff.clone())
     }
 }
 
@@ -171,6 +326,7 @@ pub struct HirModule {
     pub hamiltonian: Option<SmolStr>,
     /// Quadratic momentum-space operators, keyed by the defined name.
     pub band_structures: std::collections::BTreeMap<SmolStr, BandStructure>,
+    pub real_space_hoppings: std::collections::BTreeMap<SmolStr, RealSpaceHamiltonian>,
     pub items: Arena<Item>,
     pub exprs: Arena<Expr>,
     pub types: TypeTable,
@@ -285,10 +441,20 @@ pub enum StateExpr {
     },
 }
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FourierDirection {
+    ToMomentum,
+    ToReal,
+}
+
 /// A theory morphism with a premise and an error contract (the family of `dual`,
 /// `gauge` and the Schrieffer–Wolff `expand`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TheoryMorphism {
+    Fourier {
+        source: SmolStr,
+        direction: FourierDirection,
+    },
     /// `scaling_limit of M [by theorem T]`: lattice critical point → continuum CFT.
     ScalingLimit {
         model: SmolStr,
@@ -738,6 +904,10 @@ pub fn format_expr(id: ExprId, hir: &HirModule) -> String {
             format_expr(*observable, hir),
             format_expr(*field, hir)
         ),
+        Expr::Morphism(TheoryMorphism::Fourier { source, direction }) => match direction {
+            FourierDirection::ToMomentum => format!("fourier of {source}"),
+            FourierDirection::ToReal => format!("inverse_fourier of {source}"),
+        },
         Expr::Morphism(TheoryMorphism::ScalingLimit { model, theorem }) => match theorem {
             Some(t) => format!("scaling_limit of {model} by theorem {t}"),
             None => format!("scaling_limit of {model}"),

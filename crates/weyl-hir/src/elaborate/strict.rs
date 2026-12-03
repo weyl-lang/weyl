@@ -329,10 +329,10 @@ impl Elaborator {
                             .insert(name.clone(), strict.clone());
                     }
                 }
-                GivenIdentity::Lattice { description } if !self.momentum_fields.is_empty() => {
+                GivenIdentity::Lattice { description } if !self.indexed_fermions.is_empty() => {
                     if let Some((name, ty)) = description
                         .split_once("lattice constant ")
-                        .and_then(|(_, clause)| clause.trim_end_matches(')').split_once(':'))
+                        .and_then(|(_, clause)| clause.split(')').next()?.split_once(':'))
                         && let Some(strict) = parse_physical_identity(ty, &self.index_registry)
                     {
                         self.module
@@ -349,11 +349,31 @@ impl Elaborator {
         }
         // The components of each declared momentum index are wavevectors.
         let wavevector = StrictIndices::with_dim([0, -1, 0, 0]);
-        let momenta: Vec<SmolStr> = self
-            .momentum_fields
+        let mut momenta: Vec<SmolStr> = self
+            .indexed_fermions
             .values()
-            .map(|f| f.momentum.clone())
+            .filter_map(|f| f.momentum.clone())
             .collect();
+        // A dispersion declaration also binds its momentum, including when the field
+        // declaration introduces only the real-space coordinate.
+        for (stmt, item) in &self.stmt_item_ids {
+            let Some(Item::Define(decl)) = item.map(|id| &self.module.items[id]) else {
+                continue;
+            };
+            if !decl.is_function {
+                continue;
+            }
+            let tokens = stmt.descendants_tokens();
+            let rhs = tokens
+                .iter()
+                .skip_while(|t| t.kind() != weyl_syntax::TokenKind::ColonEq)
+                .skip(1)
+                .filter(|t| !t.kind().is_trivia())
+                .map(|t| t.text());
+            if rhs.take(5).eq(["one", "-", "particle", "dispersion", "of"]) {
+                momenta.extend(decl.fn_params.iter().cloned());
+            }
+        }
         for k in momenta {
             for axis in ["x", "y", "z"] {
                 self.module

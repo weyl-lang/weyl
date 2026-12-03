@@ -14,10 +14,10 @@ pub use arena::{Arena, Idx};
 pub use elaborate::{ElaborateResult, elaborate, elaborate_with_scaling_proofs};
 pub use hir::{
     BoundaryTermination, CheckDecl, ClaimDecl, ClaimKind, CompIdx, CompareDecl, ConservedSummary,
-    DefineDecl, DomainExpr, EstimateDecl, ExpandDecl, Expr, ExprId, FamilyTemplates, GivenDecl,
-    GivenIdentity, HirModule, Item, ItemId, RequireDecl, RequireKind, ScalarExpr, SiteExpr,
-    SolveDecl, SpanMap, StateExpr, SymbolInfo, SymbolTable, TheoremDecl, TheoryMorphism, TypeTable,
-    UnitsDecl, VarId,
+    DefineDecl, DomainExpr, EstimateDecl, ExpandDecl, Expr, ExprId, FamilyTemplates,
+    FourierDirection, GivenDecl, GivenIdentity, HirModule, Item, ItemId, RequireDecl, RequireKind,
+    ScalarExpr, SiteExpr, SolveDecl, SpanMap, StateExpr, SymbolInfo, SymbolTable, TheoremDecl,
+    TheoryMorphism, TypeTable, UnitsDecl, VarId,
 };
 pub use lattice::{Extent, IndexError, Lattice, RegionClass, RegionKind, Topology};
 pub use lower::lower_to_sir;

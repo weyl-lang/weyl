@@ -185,6 +185,11 @@ impl LatticeHarmonic {
         Self::default()
     }
 
+    /// Nonzero coefficients in the canonical cosine/sine basis.
+    pub fn terms(&self) -> impl Iterator<Item = (([i32; 3], bool), &Rational)> {
+        self.terms.iter().map(|(mode, value)| (*mode, value))
+    }
+
     /// `coeff · cos(n·k)`.
     pub fn cos(n: [i32; 3], coeff: Rational) -> Self {
         let mut out = Self::zero();

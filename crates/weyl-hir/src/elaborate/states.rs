@@ -374,6 +374,17 @@ impl Elaborator {
                     typed,
                 ))
             }
+            ("fourier" | "inverse_fourier", [W("of"), O(h)]) => {
+                use crate::hir::FourierDirection::{ToMomentum, ToReal};
+                let direction = if head == "fourier" {
+                    ToMomentum
+                } else {
+                    ToReal
+                };
+                let source = name_of(h).ok_or("expected a named quadratic Hamiltonian")?;
+                let (morphism, typed) = self.fourier_morphism(name, &source, direction)?;
+                Ok((Expr::Morphism(morphism), typed))
+            }
             ("scaling_limit", [W("of"), O(m), rest @ ..]) => {
                 let model = name_of(m).ok_or("a lattice model is named by an identifier")?;
                 let (morphism, typed) = self.scaling_limit_morphism(&model, rest)?;

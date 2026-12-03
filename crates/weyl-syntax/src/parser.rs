@@ -423,11 +423,14 @@ impl<'a> Parser<'a> {
         let head = match tokens {
             [a, b, c, ..]
                 if b.text == "_"
-                    && matches!((a.text, c.text), ("moment", "cone") | ("scaling", "limit")) =>
+                    && matches!(
+                        (a.text, c.text),
+                        ("moment", "cone") | ("scaling", "limit") | ("inverse", "fourier")
+                    ) =>
             {
                 3
             }
-            [a, ..] if a.text == "response" => 1,
+            [a, ..] if matches!(a.text, "response" | "fourier") => 1,
             _ => return false,
         };
         self.next_non_trivia_index(self.pos + head)
