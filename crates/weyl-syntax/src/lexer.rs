@@ -133,6 +133,7 @@ pub fn lex(src: &str) -> Vec<LexToken<'_>> {
         // 4. String literals
         if first == '"' {
             pos += 1;
+            let mut closed = false;
             while pos < len {
                 let c = src[pos..].chars().next().unwrap();
                 pos += c.len_utf8();
@@ -140,11 +141,16 @@ pub fn lex(src: &str) -> Vec<LexToken<'_>> {
                     let next = src[pos..].chars().next().unwrap();
                     pos += next.len_utf8();
                 } else if c == '"' {
+                    closed = true;
                     break;
                 }
             }
             tokens.push(LexToken {
-                kind: TokenKind::StringLit,
+                kind: if closed {
+                    TokenKind::StringLit
+                } else {
+                    TokenKind::Unknown
+                },
                 form: TokenForm::Canonical,
                 start,
                 text: &src[start..pos],

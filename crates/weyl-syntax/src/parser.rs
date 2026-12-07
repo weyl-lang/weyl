@@ -34,6 +34,7 @@ pub fn parse(src: &str, file: FileId) -> Parse {
         builder: GreenNodeBuilder::new(),
         diagnostics: Vec::new(),
         combinator_depth: 0,
+        expr_depth: 0,
     };
     parser.parse_source_file();
     let green = parser.builder.finish();
@@ -51,6 +52,8 @@ struct Parser<'a> {
     diagnostics: Vec<Diagnostic>,
     /// Nesting depth of high-level constructions being parsed.
     combinator_depth: u32,
+    /// Nesting depth of parenthesized expressions.
+    expr_depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -561,6 +564,8 @@ impl<'a> Parser<'a> {
                     self.bump();
                 }
             }
+        } else {
+            self.error_at_current(DiagCode::E0002, "expected an expression after `≔`");
         }
 
         self.eat_stmt_trivia();
@@ -613,6 +618,8 @@ impl<'a> Parser<'a> {
                     self.bump();
                 }
             }
+        } else {
+            self.error_at_current(DiagCode::E0002, "expected an expression after `≔`");
         }
 
         self.eat_inline_trivia();
@@ -886,7 +893,11 @@ impl<'a> Parser<'a> {
             self.eat_inline_trivia();
             self.bump(); // operator
             self.eat_inline_trivia();
+            let before = self.pos;
             self.parse_mul_expr();
+            if self.pos == before {
+                self.error_at_current(DiagCode::E0002, "expected an operand after binary operator");
+            }
             self.builder.finish_node();
         }
     }
@@ -894,7 +905,9 @@ impl<'a> Parser<'a> {
     /// Explicit multiplicative / tensor / group-action precedence: `/`, `*`, `·`, `⊗`, `⊠`, `▷`
     fn parse_mul_expr(&mut self) {
         let cp = self.builder.checkpoint();
+        let lhs_start = self.pos;
         self.parse_unary_or_bigop();
+        let had_lhs = self.pos > lhs_start;
         while let Some(
             TokenKind::Slash
             | TokenKind::Cross
@@ -905,31 +918,48 @@ impl<'a> Parser<'a> {
             | TokenKind::Act,
         ) = self.peek_same_line_kind()
         {
+            if !had_lhs {
+                self.error_at_current(
+                    DiagCode::E0002,
+                    "expected an operand before binary operator",
+                );
+            }
             self.builder.start_node_at(cp, SyntaxKind::BinaryExpr);
             self.eat_inline_trivia();
             self.bump();
             self.eat_inline_trivia();
+            let before = self.pos;
             self.parse_unary_or_bigop();
+            if self.pos == before {
+                self.error_at_current(DiagCode::E0002, "expected an operand after binary operator");
+            }
             self.builder.finish_node();
         }
     }
 
     /// Unary prefix (`−`, `-`, `+`), big operators (`Σ`, `∏`), or juxtaposition.
     fn parse_unary_or_bigop(&mut self) {
+        let mut prefix_count = 0usize;
+        while matches!(self.raw_kind(), Some(TokenKind::Minus | TokenKind::Plus)) {
+            self.builder.start_node(SyntaxKind::UnaryExpr);
+            self.bump();
+            self.eat_inline_trivia();
+            prefix_count += 1;
+        }
+        let body_start = self.pos;
         match self.raw_kind() {
-            Some(TokenKind::Minus | TokenKind::Plus) => {
-                self.builder.start_node(SyntaxKind::UnaryExpr);
-                self.bump();
-                self.eat_inline_trivia();
-                self.parse_unary_or_bigop();
-                self.builder.finish_node();
-            }
             Some(TokenKind::Sum) => self.parse_big_op(SyntaxKind::SumExpr),
             Some(TokenKind::Prod) => self.parse_big_op(SyntaxKind::ProdExpr),
             _ => match self.combinator_head() {
                 Some(head) => self.parse_combinator_expr(head),
                 None => self.parse_juxtapose_expr(),
             },
+        }
+        if prefix_count > 0 && self.pos == body_start {
+            self.error_at_current(DiagCode::E0002, "expected an operand after unary operator");
+        }
+        for _ in 0..prefix_count {
+            self.builder.finish_node();
         }
     }
 
@@ -958,6 +988,7 @@ impl<'a> Parser<'a> {
             "condense" if starts_operand => Some("condense"),
             "boundary" if next_word == Some("terms") => Some("boundary"),
             "dual" if next_kind == Some(TokenKind::KwOf) => Some("dual"),
+            "duality" if starts_operand => Some("duality"),
             "integrate" if next_word == Some("out") => Some("integrate"),
             "paramagnet" if next_kind == Some(TokenKind::KwOn) => Some("paramagnet"),
             _ => None,
@@ -972,8 +1003,18 @@ impl<'a> Parser<'a> {
     /// `head operand (separator operand)*`, all on one line. Operands are parsed at
     /// multiplicative precedence, so `condense A in 𝒞₁ ⊠ 𝒞₂` takes the whole product.
     fn parse_combinator_expr(&mut self, head: &'static str) {
+        const MAX_EXPR_DEPTH: usize = 256;
         self.builder.start_node(SyntaxKind::CombinatorExpr);
         self.bump(); // head word
+        if self.expr_depth >= MAX_EXPR_DEPTH {
+            self.error_at_current(DiagCode::E0002, "expression nesting exceeds parser limit");
+            while !self.at_eof() && self.raw_kind() != Some(TokenKind::Newline) {
+                self.bump();
+            }
+            self.builder.finish_node();
+            return;
+        }
+        self.expr_depth += 1;
         self.combinator_depth += 1;
         while let Some(next) = self.peek_same_line_kind() {
             let next_idx = self.next_non_trivia_index(self.pos);
@@ -984,6 +1025,7 @@ impl<'a> Parser<'a> {
                 ("condense", TokenKind::KwIn) => true,
                 ("boundary", TokenKind::KwOf | TokenKind::KwAt) => true,
                 ("dual", TokenKind::KwOf | TokenKind::KwUnder) => true,
+                ("duality", TokenKind::Mapsto | TokenKind::Comma) => true,
                 ("integrate", TokenKind::KwIn | TokenKind::KwTo) => true,
                 ("paramagnet", TokenKind::KwOn) => true,
                 ("gauge", TokenKind::Ident) => matches!(word, Some("flux" | "energy")),
@@ -1011,11 +1053,13 @@ impl<'a> Parser<'a> {
             }
         }
         self.combinator_depth -= 1;
+        self.expr_depth -= 1;
         self.builder.finish_node();
     }
 
     /// `Σ_{...} body` or `∏_{...} body` (binds tighter than `+`/`−`, looser than juxtaposition).
     fn parse_big_op(&mut self, kind: SyntaxKind) {
+        const MAX_EXPR_DEPTH: usize = 256;
         self.builder.start_node(kind);
         self.bump(); // `Σ` or `∏`
         // Optional subscript domain immediately following (e.g. `_v`, `_{l ∋ v}`, `_{v ∈ V}`)
@@ -1027,6 +1071,15 @@ impl<'a> Parser<'a> {
             self.builder.finish_node();
         }
         self.eat_inline_trivia();
+        if self.expr_depth >= MAX_EXPR_DEPTH {
+            self.error_at_current(DiagCode::E0002, "expression nesting exceeds parser limit");
+            while !self.at_eof() && self.raw_kind() != Some(TokenKind::Newline) {
+                self.bump();
+            }
+            self.builder.finish_node();
+            return;
+        }
+        self.expr_depth += 1;
         if self.can_start_primary_same_line()
             || matches!(
                 self.raw_kind(),
@@ -1035,6 +1088,7 @@ impl<'a> Parser<'a> {
         {
             self.parse_unary_or_bigop();
         }
+        self.expr_depth -= 1;
         self.builder.finish_node();
     }
 
@@ -1244,27 +1298,61 @@ impl<'a> Parser<'a> {
                     depth -= 1;
                     self.bump();
                 }
+                Some(TokenKind::Newline) => break,
                 Some(_) => self.bump(),
                 None => break,
             }
+        }
+        if depth > 0 {
+            self.error_at_current(DiagCode::E0003, "unclosed `{` in script");
         }
     }
 
     fn parse_angle_script_body(&mut self) {
         self.bump(); // `⟨`
+        let mut closed = false;
         while !self.at_eof() {
-            let k = self.raw_kind();
-            self.bump();
-            if k == Some(TokenKind::RAngle) || k == Some(TokenKind::Newline) {
-                break;
+            match self.raw_kind() {
+                Some(TokenKind::RAngle) => {
+                    self.bump();
+                    closed = true;
+                    break;
+                }
+                Some(TokenKind::Newline) | None => break,
+                Some(_) => self.bump(),
             }
+        }
+        if !closed {
+            self.error_at_current(DiagCode::E0003, "unclosed `⟨` in script");
         }
     }
 
     fn parse_paren_expr(&mut self) {
+        const MAX_EXPR_DEPTH: usize = 256;
         self.builder.start_node(SyntaxKind::ParenExpr);
         self.bump(); // `(`
         self.eat_inline_trivia();
+        if self.expr_depth >= MAX_EXPR_DEPTH {
+            self.error_at_current(DiagCode::E0002, "expression nesting exceeds parser limit");
+            let mut depth = 1usize;
+            while !self.at_eof() && depth > 0 {
+                match self.raw_kind() {
+                    Some(TokenKind::LParen) => {
+                        depth += 1;
+                        self.bump();
+                    }
+                    Some(TokenKind::RParen) => {
+                        depth -= 1;
+                        self.bump();
+                    }
+                    Some(TokenKind::Newline) => break,
+                    _ => self.bump(),
+                }
+            }
+            self.builder.finish_node();
+            return;
+        }
+        self.expr_depth += 1;
         if self.raw_kind() != Some(TokenKind::RParen) {
             self.parse_expr();
             while !self.at_eof() {
@@ -1282,6 +1370,7 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+        self.expr_depth -= 1;
         if self.raw_kind() == Some(TokenKind::RParen) {
             self.bump();
         } else {
@@ -1291,8 +1380,30 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_set_literal(&mut self) {
+        const MAX_EXPR_DEPTH: usize = 256;
         self.builder.start_node(SyntaxKind::SetLiteral);
         self.bump(); // `{`
+        if self.expr_depth >= MAX_EXPR_DEPTH {
+            self.error_at_current(DiagCode::E0002, "expression nesting exceeds parser limit");
+            let mut depth = 1usize;
+            while !self.at_eof() && depth > 0 {
+                match self.raw_kind() {
+                    Some(TokenKind::LBrace) => {
+                        depth += 1;
+                        self.bump();
+                    }
+                    Some(TokenKind::RBrace) => {
+                        depth -= 1;
+                        self.bump();
+                    }
+                    Some(TokenKind::Newline) => break,
+                    _ => self.bump(),
+                }
+            }
+            self.builder.finish_node();
+            return;
+        }
+        self.expr_depth += 1;
         while !self.at_eof() {
             self.eat_inline_trivia();
             match self.raw_kind() {
@@ -1310,6 +1421,7 @@ impl<'a> Parser<'a> {
                 None => break,
             }
         }
+        self.expr_depth -= 1;
         if self.raw_kind() == Some(TokenKind::RBrace) {
             self.bump();
         } else {
@@ -1320,9 +1432,31 @@ impl<'a> Parser<'a> {
 
     /// `[A, B]` or `[A, B]₊`
     fn parse_comm_expr(&mut self) {
+        const MAX_EXPR_DEPTH: usize = 256;
         self.builder.start_node(SyntaxKind::CommExpr);
         self.bump(); // `[`
         self.eat_inline_trivia();
+        if self.expr_depth >= MAX_EXPR_DEPTH {
+            self.error_at_current(DiagCode::E0002, "expression nesting exceeds parser limit");
+            let mut depth = 1usize;
+            while !self.at_eof() && depth > 0 {
+                match self.raw_kind() {
+                    Some(TokenKind::LBracket) => {
+                        depth += 1;
+                        self.bump();
+                    }
+                    Some(TokenKind::RBracket | TokenKind::RBracketPlus) => {
+                        depth -= 1;
+                        self.bump();
+                    }
+                    Some(TokenKind::Newline) => break,
+                    _ => self.bump(),
+                }
+            }
+            self.builder.finish_node();
+            return;
+        }
+        self.expr_depth += 1;
         if !matches!(
             self.raw_kind(),
             Some(TokenKind::RBracket | TokenKind::RBracketPlus | TokenKind::Comma)
@@ -1340,6 +1474,7 @@ impl<'a> Parser<'a> {
                 self.parse_expr();
             }
         }
+        self.expr_depth -= 1;
         self.eat_inline_trivia();
         match self.raw_kind() {
             Some(TokenKind::RBracket | TokenKind::RBracketPlus) => self.bump(),

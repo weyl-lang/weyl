@@ -502,7 +502,7 @@ mod tests {
             assert_eq!(bands.imaginary, expected.imaginary);
             assert_eq!(bands.spin, expected.spin);
             assert!(bands.hermitian() && bands.conserves_spin_z());
-            assert_eq!(result.module.types.named_types["Mᶻ"].ty, Ty::Zero);
+            assert!(result.module.types.named_types["Mᶻ"].ty.is_scalar_zero());
             let types = &result.module.types.named_types;
             assert!(types[name].err.is_exact());
             assert_eq!(types[name], types[local]);

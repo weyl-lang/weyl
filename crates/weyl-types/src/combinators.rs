@@ -394,10 +394,12 @@ impl AnyonTheory for AbelianTheory {
 // Model type rules
 // =============================================================================
 
-fn rule_error(span: Span, rule: &str, msg: String) -> Diagnostic {
-    Diagnostic::error(DiagCode::E0101, msg.clone())
-        .with_primary_label(span, format!("`{rule}` is ill-typed here"))
-        .with_reasoning(rule, Some(span), msg)
+fn rule_error(span: Span, rule: &str, msg: String) -> Box<Diagnostic> {
+    Box::new(
+        Diagnostic::error(DiagCode::E0101, msg.clone())
+            .with_primary_label(span, format!("`{rule}` is ill-typed here"))
+            .with_reasoning(rule, Some(span), msg),
+    )
 }
 
 /// The operator type every model starts from: a Hermitian, bosonic operator whose grade and
@@ -419,8 +421,7 @@ pub fn erase_model_to_op(model: &ModelTy) -> OpTy {
 /// `Stack`: two uncoupled systems on the same lattice. The algebra is the graded tensor
 /// product, the symmetry the direct product, the topological order the Deligne product at
 /// the joint fixed point.
-#[allow(clippy::result_large_err)]
-pub fn rule_stack(m1: &ModelTy, m2: &ModelTy, span: Span) -> Result<ModelTy, Diagnostic> {
+pub fn rule_stack(m1: &ModelTy, m2: &ModelTy, span: Span) -> Result<ModelTy, Box<Diagnostic>> {
     if m1.lattice != m2.lattice {
         return Err(rule_error(
             span,
@@ -472,7 +473,6 @@ pub fn rule_stack(m1: &ModelTy, m2: &ModelTy, span: Span) -> Result<ModelTy, Dia
 
 /// `Couple`: add a Hermitian local coupling `V`. The symmetry shrinks to the stabilizer of
 /// `V`, and the topological-order index is only claimed at `V = 0`.
-#[allow(clippy::result_large_err)]
 pub fn rule_couple(
     m: &ModelTy,
     v: &OpTy,
@@ -480,7 +480,7 @@ pub fn rule_couple(
     stabilizer: Option<SmolStr>,
     max_diam: i32,
     span: Span,
-) -> Result<ModelTy, Diagnostic> {
+) -> Result<ModelTy, Box<Diagnostic>> {
     if v.herm != Herm::Herm {
         return Err(rule_error(
             span,
@@ -523,13 +523,12 @@ pub fn rule_couple(
 /// `Gauge`: gauge the on-site abelian symmetry `N` of a two-dimensional paramagnet. The
 /// result has qubits (`Qudit⟨N⟩`) on edges, Gauss stars and flux plaquettes, the dual
 /// 1-form symmetry, and topological order `D(N)` at the fixed point.
-#[allow(clippy::result_large_err)]
 pub fn rule_gauge(
     matter: &ModelTy,
     group: &str,
     gauged_op: OpTy,
     span: Span,
-) -> Result<ModelTy, Diagnostic> {
+) -> Result<ModelTy, Box<Diagnostic>> {
     let Some(symmetry) = &matter.symmetry else {
         return Err(rule_error(
             span,
@@ -569,7 +568,6 @@ pub fn rule_gauge(
 
 /// `BoundaryTerms`: fixed-point boundary terms condensing the Lagrangian algebra `L`. The
 /// result carries the refinement "condenses `L` on this boundary".
-#[allow(clippy::result_large_err)]
 pub fn rule_boundary_terms(
     bulk: &ModelTy,
     theory: &AbelianTheory,
@@ -577,7 +575,7 @@ pub fn rule_boundary_terms(
     algebra: &[SmolStr],
     terms_op: OpTy,
     span: Span,
-) -> Result<ModelTy, Diagnostic> {
+) -> Result<ModelTy, Box<Diagnostic>> {
     if bulk.topo.is_none() {
         return Err(rule_error(
             span,
@@ -587,15 +585,17 @@ pub fn rule_boundary_terms(
     }
     if !theory.is_lagrangian(algebra) {
         let names: Vec<&str> = algebra.iter().map(SmolStr::as_str).collect();
-        return Err(Diagnostic::error(
-            DiagCode::E0360,
-            format!(
-                "{{{}}} is not a Lagrangian subgroup of {}",
-                names.join(", "),
-                theory.name
-            ),
-        )
-        .with_primary_label(span, "not a Lagrangian algebra"));
+        return Err(Box::new(
+            Diagnostic::error(
+                DiagCode::E0360,
+                format!(
+                    "{{{}}} is not a Lagrangian subgroup of {}",
+                    names.join(", "),
+                    theory.name
+                ),
+            )
+            .with_primary_label(span, "not a Lagrangian algebra"),
+        ));
     }
     Ok(ModelTy {
         condensates: vec![(SmolStr::new(boundary), algebra.to_vec())],
@@ -606,7 +606,6 @@ pub fn rule_boundary_terms(
 
 /// `Dual`: map a model through a bond-algebra isomorphism. The type only promises equal
 /// spectra in the corresponding sectors; the topological order is carried through `D`.
-#[allow(clippy::result_large_err)]
 pub fn rule_dual(
     m: &ModelTy,
     duality: &str,
@@ -614,7 +613,7 @@ pub fn rule_dual(
     dual_op: OpTy,
     dual_topo: Option<TopoIndex>,
     span: Span,
-) -> Result<ModelTy, Diagnostic> {
+) -> Result<ModelTy, Box<Diagnostic>> {
     if !in_domain {
         return Err(rule_error(
             span,
@@ -631,16 +630,310 @@ pub fn rule_dual(
     })
 }
 
+/// `Dual` on a bond-algebra operator (`Op` rather than a full `Model`), e.g.
+/// `dual of (R + x S) under KW(∂Λ)`: checks bond-algebra membership and concludes the type of
+/// the image from the type of the operand. A bond-algebra isomorphism preserves the adjoint
+/// and the fermion grading, so `D(a)` has the hermiticity, parity and algebra of `a`; it claims
+/// no `Model` fixed-point topological order. Support and Pauli grading are those of the image
+/// generators and are read off the image families by the caller.
+pub fn rule_dual_op(
+    duality: &str,
+    in_domain: bool,
+    operand: &OpTy,
+    span: Span,
+) -> Result<OpTy, Box<Diagnostic>> {
+    if !in_domain {
+        return Err(rule_error(
+            span,
+            "Dual",
+            format!("a term of the operator lies outside the bond algebra of `{duality}`"),
+        ));
+    }
+    Ok(OpTy {
+        supp: crate::ty::SuppTemplate::default(),
+        ..operand.clone()
+    })
+}
+
+/// A generator of a bond algebra as a phased Pauli string: `phase · ⊗ σ^{axis}` over
+/// `(cell offset, site)`.
+pub type PauliString = (
+    weyl_canonical::Phase,
+    BTreeMap<(crate::ty::CellOffset, SmolStr), weyl_canonical::PauliAxis>,
+);
+
+/// How the generators of a bond algebra are translated over their index domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Translations {
+    /// Along `x` only: a boundary chain `cells(∂Λ)`.
+    Chain,
+    /// Along `x` and `y`: a family over the bulk of a two-dimensional lattice.
+    Plane,
+}
+
+fn shifted(s: &PauliString, d: [i32; 2]) -> PauliString {
+    (
+        s.0,
+        s.1.iter()
+            .map(|((c, site), ax)| {
+                (
+                    (
+                        crate::ty::CellOffset::new(c.0[0] + d[0], c.0[1] + d[1]),
+                        site.clone(),
+                    ),
+                    *ax,
+                )
+            })
+            .collect(),
+    )
+}
+
+fn commute(a: &PauliString, b: &PauliString) -> bool {
+    a.1.iter()
+        .filter(|(k, ax)| b.1.get(*k).is_some_and(|bx| bx != *ax))
+        .count()
+        % 2
+        == 0
+}
+
+/// Product of Pauli strings in the given order, with its phase.
+fn product<'a>(factors: impl Iterator<Item = &'a PauliString>) -> PauliString {
+    let mut acc: PauliString = (weyl_canonical::Phase::One, BTreeMap::new());
+    for f in factors {
+        acc.0 = acc.0 * f.0;
+        for (site, ax) in &f.1 {
+            match acc.1.get(site).copied() {
+                Some(a) => {
+                    let (p, c) = a.mul(*ax);
+                    acc.0 = acc.0 * p;
+                    match c {
+                        Some(c) => {
+                            acc.1.insert(site.clone(), c);
+                        }
+                        None => {
+                            acc.1.remove(site);
+                        }
+                    }
+                }
+                None => {
+                    acc.1.insert(site.clone(), *ax);
+                }
+            }
+        }
+    }
+    acc
+}
+
+/// Basis of the kernel over 𝔽₂ of `instance ↦ Pauli string (mod phase)`: the multiplicative
+/// relations `∏ g = phase · 1` among the instances.
+fn relations(instances: &[PauliString]) -> Vec<Vec<bool>> {
+    let mut slots: Vec<(crate::ty::CellOffset, SmolStr)> = Vec::new();
+    for s in instances {
+        for k in s.1.keys() {
+            if !slots.contains(k) {
+                slots.push(k.clone());
+            }
+        }
+    }
+    let n = instances.len();
+    // Rows: [symplectic vector | identity], reduced on the symplectic part.
+    let mut rows: Vec<Vec<bool>> = instances
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let mut row = vec![false; 2 * slots.len() + n];
+            for (k, ax) in &s.1 {
+                let j = slots.iter().position(|x| x == k).unwrap_or(0);
+                let (x, z) = match ax {
+                    weyl_canonical::PauliAxis::X => (true, false),
+                    weyl_canonical::PauliAxis::Y => (true, true),
+                    weyl_canonical::PauliAxis::Z => (false, true),
+                };
+                row[2 * j] = x;
+                row[2 * j + 1] = z;
+            }
+            row[2 * slots.len() + i] = true;
+            row
+        })
+        .collect();
+    let width = 2 * slots.len();
+    let mut pivot_row = 0;
+    for col in 0..width {
+        let Some(r) = (pivot_row..n).find(|&r| rows[r][col]) else {
+            continue;
+        };
+        rows.swap(pivot_row, r);
+        for r in 0..n {
+            if r != pivot_row && rows[r][col] {
+                let pivot = rows[pivot_row].clone();
+                rows[r].iter_mut().zip(pivot).for_each(|(a, b)| *a ^= b);
+            }
+        }
+        pivot_row += 1;
+    }
+    rows[pivot_row..]
+        .iter()
+        .map(|r| r[width..].to_vec())
+        .collect()
+}
+
+fn rank(rows: &[Vec<bool>]) -> usize {
+    let mut rows = rows.to_vec();
+    let width = rows.first().map_or(0, Vec::len);
+    let mut r = 0;
+    for col in 0..width {
+        let Some(p) = (r..rows.len()).find(|&i| rows[i][col]) else {
+            continue;
+        };
+        rows.swap(r, p);
+        for i in 0..rows.len() {
+            if i != r && rows[i][col] {
+                let pivot = rows[r].clone();
+                rows[i].iter_mut().zip(pivot).for_each(|(a, b)| *a ^= b);
+            }
+        }
+        r += 1;
+    }
+    r
+}
+
+/// Formation rule of `Duality(𝔅 → 𝔅′)`: the map `gₖ ↦ D(gₖ)` between translation-covariant
+/// families of local Pauli generators extends to an isomorphism of bond algebras iff it
+/// preserves the adjoint, every commutation relation between translated generators, and every
+/// local multiplicative relation with its phase. Locality holds because every image is a finite
+/// string. Relations that only close around the whole system (`∏ᵢ Zᵢ Zᵢ₊₁ = 1` on a ring)
+/// are not required to match: the type only promises equal spectra sector by sector.
+pub fn check_bond_isomorphism(
+    duality: &str,
+    labels: &[(String, String)],
+    generators: &[PauliString],
+    images: &[PauliString],
+    translations: Translations,
+    span: Span,
+) -> Result<(), Box<Diagnostic>> {
+    let fail = |msg: String| Err(rule_error(span, "Duality", msg));
+    let reach = generators
+        .iter()
+        .chain(images)
+        .flat_map(|s| s.1.keys().map(|(c, _)| c.0[0].abs().max(c.0[1].abs())))
+        .max()
+        .unwrap_or(0);
+    for (k, (g, d)) in generators.iter().zip(images).enumerate() {
+        if g.0.is_real() != d.0.is_real() {
+            return fail(format!(
+                "`{duality}` does not preserve the adjoint: `{}` is {} but its image `{}` is not",
+                labels[k].0,
+                if g.0.is_real() {
+                    "Hermitian"
+                } else {
+                    "anti-Hermitian"
+                },
+                labels[k].1
+            ));
+        }
+        if d.1.is_empty() {
+            return fail(format!(
+                "`{duality}` maps the generator `{}` to a multiple of the identity",
+                labels[k].0
+            ));
+        }
+    }
+    let shifts = |r: i32| -> Vec<[i32; 2]> {
+        match translations {
+            Translations::Chain => (-r..=r).map(|dx| [dx, 0]).collect(),
+            Translations::Plane => (-r..=r)
+                .flat_map(|dx| (-r..=r).map(move |dy| [dx, dy]))
+                .collect(),
+        }
+    };
+    // Two strings of reach `≤ R` only overlap within a shift of `2R`.
+    for d in shifts(2 * reach + 1) {
+        for (a, (ga, da)) in generators.iter().zip(images).enumerate() {
+            for (b, (gb, db)) in generators.iter().zip(images).enumerate() {
+                let before = commute(ga, &shifted(gb, d));
+                let after = commute(da, &shifted(db, d));
+                if before != after {
+                    let at = match translations {
+                        Translations::Chain => format!("shifted by {}", d[0]),
+                        Translations::Plane => format!("shifted by ({}, {})", d[0], d[1]),
+                    };
+                    return fail(format!(
+                        "`{duality}` does not preserve multiplication: `{}` and `{}` {at} {} but their images `{}` and `{}` {}",
+                        labels[a].0,
+                        labels[b].0,
+                        if before { "commute" } else { "anticommute" },
+                        labels[a].1,
+                        labels[b].1,
+                        if after { "commute" } else { "anticommute" },
+                    ));
+                }
+            }
+        }
+    }
+    // Local relations: on a window larger than any relation of strings of this reach, the
+    // instances must satisfy the same relations, with the same phases, before and after.
+    let window = match translations {
+        Translations::Chain => 4 * reach + 4,
+        Translations::Plane => 2 * reach + 3,
+    };
+    let cells: Vec<[i32; 2]> = match translations {
+        Translations::Chain => (0..window).map(|x| [x, 0]).collect(),
+        Translations::Plane => (0..window)
+            .flat_map(|x| (0..window).map(move |y| [x, y]))
+            .collect(),
+    };
+    let place = |set: &[PauliString]| -> Vec<PauliString> {
+        cells
+            .iter()
+            .flat_map(|&c| set.iter().map(move |s| shifted(s, c)))
+            .collect()
+    };
+    let (src, dst) = (place(generators), place(images));
+    let (rel_src, rel_dst) = (relations(&src), relations(&dst));
+    let joint: Vec<Vec<bool>> = rel_src.iter().chain(&rel_dst).cloned().collect();
+    let full = rank(&joint);
+    if rank(&rel_src) < full {
+        return fail(format!(
+            "`{duality}` is not injective: the images satisfy a local relation the generators do not"
+        ));
+    }
+    if rank(&rel_dst) < full {
+        return fail(format!(
+            "`{duality}` does not preserve multiplication: the generators satisfy a local relation the images do not"
+        ));
+    }
+    for rel in &rel_src {
+        let pick = |set: &[PauliString]| {
+            product(set.iter().zip(rel).filter(|(_, b)| **b).map(|(s, _)| s)).0
+        };
+        if pick(&src) != pick(&dst) {
+            return fail(format!(
+                "`{duality}` does not preserve multiplication: a product of generators equal to a phase times the identity maps to a different phase"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Theorem 6 (admissibility): the type a rule synthesized, erased to an operator type, must
 /// agree with the type of the expansion re-checked by the core rules.
-#[allow(clippy::result_large_err)]
 pub fn check_admissible(
     construct: &str,
     synthesized: &ModelTy,
     expansion: &OpTy,
     span: Span,
-) -> Result<(), Diagnostic> {
-    let erased = erase_model_to_op(synthesized);
+) -> Result<(), Box<Diagnostic>> {
+    check_op_admissible(construct, &erase_model_to_op(synthesized), expansion, span)
+}
+
+/// Theorem 6 for a rule whose conclusion is already an operator type (`Dual-Op`): the
+/// synthesized `Op` type must agree with the type of the expansion re-checked by the core rules.
+pub fn check_op_admissible(
+    construct: &str,
+    erased: &OpTy,
+    expansion: &OpTy,
+    span: Span,
+) -> Result<(), Box<Diagnostic>> {
     let grades = |g: &GradeSet| -> Vec<String> {
         let mut out: Vec<String> = match g {
             GradeSet::Single(x) => vec![format!("{x:?}")],
@@ -668,7 +961,7 @@ pub fn check_admissible(
     if mismatches.is_empty() {
         return Ok(());
     }
-    Err(Diagnostic::error(
+    Err(Box::new(Diagnostic::error(
         DiagCode::E0001,
         format!(
             "internal compiler error: the type rule for `{construct}` disagrees with its expansion ({})",
@@ -679,13 +972,17 @@ pub fn check_admissible(
     .with_reasoning(
         "Theorem-6",
         Some(span),
-        "the erased `Model[…]` type must equal the core type of the expansion".to_string(),
-    ))
+        "the synthesized type, with `Model[…]` erased to `Op`, must equal the core type of the expansion"
+            .to_string(),
+    )))
 }
 
 #[cfg(test)]
 mod tests {
+    use weyl_canonical::{PauliAxis, Phase};
     use weyl_topo::AbelianDouble;
+
+    use crate::ty::CellOffset;
 
     use super::*;
 
@@ -781,5 +1078,77 @@ mod tests {
         );
         // The doubled theory has six Lagrangian subgroups.
         assert_eq!(d.deligne(&d).lagrangians().len(), 6);
+    }
+
+    fn pauli(factors: &[(i32, &str, PauliAxis)]) -> PauliString {
+        (
+            Phase::One,
+            factors
+                .iter()
+                .map(|&(dx, site, a)| ((CellOffset::new(dx, 0), SmolStr::new(site)), a))
+                .collect(),
+        )
+    }
+
+    fn check(gens: &[PauliString], imgs: &[PauliString]) -> Option<String> {
+        let labels: Vec<(String, String)> = (0..gens.len())
+            .map(|k| (format!("g{k}"), format!("h{k}")))
+            .collect();
+        check_bond_isomorphism(
+            "K",
+            &labels,
+            gens,
+            imgs,
+            Translations::Chain,
+            Span::default(),
+        )
+        .err()
+        .map(|d| d.message)
+    }
+
+    #[test]
+    fn bond_isomorphisms_preserve_commutation_and_relations() {
+        use PauliAxis::{X, Z};
+        // Kramers–Wannier on the dangling chain: Z_i Z_{i+1} ↦ X_{i+1}, X_i ↦ Z_i Z_{i+1}.
+        let zz = pauli(&[(0, "d", Z), (1, "d", Z)]);
+        assert!(
+            check(
+                &[zz.clone(), pauli(&[(0, "d", X)])],
+                &[pauli(&[(1, "d", X)]), zz.clone()]
+            )
+            .is_none()
+        );
+        // Images commute where the generators do not.
+        let e = check(
+            &[zz.clone(), pauli(&[(0, "d", X)])],
+            &[pauli(&[(0, "d", Z)]), zz.clone()],
+        )
+        .unwrap();
+        assert!(e.contains("does not preserve multiplication"), "{}", e);
+        // Distinct generators with the same image.
+        let e = check(
+            &[pauli(&[(0, "a", Z)]), pauli(&[(0, "b", Z)])],
+            &[pauli(&[(0, "a", Z)]), pauli(&[(0, "a", Z)])],
+        )
+        .unwrap();
+        assert!(e.contains("not injective"), "{e}");
+        // `Z_a · Z_b · Z_a Z_b = 1` has no counterpart among the images.
+        let e = check(
+            &[
+                pauli(&[(0, "a", Z)]),
+                pauli(&[(0, "b", Z)]),
+                pauli(&[(0, "a", Z), (0, "b", Z)]),
+            ],
+            &[
+                pauli(&[(0, "a", Z)]),
+                pauli(&[(0, "b", Z)]),
+                pauli(&[(0, "c", Z)]),
+            ],
+        )
+        .unwrap();
+        assert!(e.contains("local relation"), "{e}");
+        // The identity is not an image.
+        let e = check(&[pauli(&[(0, "a", Z)])], &[(Phase::One, BTreeMap::new())]).unwrap();
+        assert!(e.contains("identity"), "{e}");
     }
 }

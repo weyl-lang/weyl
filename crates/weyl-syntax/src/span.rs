@@ -83,9 +83,10 @@ pub struct SourceFile {
 impl SourceFile {
     pub fn new(id: FileId, name: impl Into<String>, text: impl Into<String>) -> Self {
         let text = text.into();
+        let bytes = text.as_bytes();
         let mut line_starts = vec![0u32];
-        for (idx, b) in text.bytes().enumerate() {
-            if b == b'\n' {
+        for (idx, &b) in bytes.iter().enumerate() {
+            if b == b'\n' || (b == b'\r' && bytes.get(idx + 1) != Some(&b'\n')) {
                 line_starts.push((idx + 1) as u32);
             }
         }

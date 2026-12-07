@@ -20,7 +20,7 @@ pub use hir::{
     TheoryMorphism, TypeTable, UnitsDecl, VarId,
 };
 pub use lattice::{Extent, IndexError, Lattice, RegionClass, RegionKind, Topology};
-pub use lower::lower_to_sir;
+pub use lower::{lower_sir_for_expand, lower_to_sir};
 pub use query::{DeltaQTable, HamTerm, IncrementalDb, QueryStats, Revision, TypeDb};
 pub use sir::{
     BoundarySpec, ClusterSymmetry, CovariantCouplings, DeriveGraph, EffectiveHamiltonian,
@@ -153,10 +153,7 @@ expand H_eff ≔ pCUT of H around H₀ to O(x¹⁵)
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         let result = elaborate(&parsed.syntax(), FileId(0));
         assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
-        assert_eq!(
-            result.module.types.named_types["Mᶻ"].ty,
-            weyl_types::Ty::Zero
-        );
+        assert!(result.module.types.named_types["Mᶻ"].ty.is_scalar_zero());
 
         let rescaled = src
             .replace("σ J(k)", "3 σ J(k)")
@@ -199,10 +196,7 @@ expand H_eff ≔ pCUT of H around H₀ to O(x¹⁵)
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         let result = elaborate(&parsed.syntax(), FileId(0));
         assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
-        assert_eq!(
-            result.module.types.named_types["Mᶻ"].ty,
-            weyl_types::Ty::Zero
-        );
+        assert!(result.module.types.named_types["Mᶻ"].ty.is_scalar_zero());
         assert!(result.module.band_structures["K"].conserves_spin_z());
     }
 

@@ -1329,7 +1329,7 @@ impl Elaborator {
                 .module
                 .types
                 .get_expr(*id)
-                .is_some_and(|t| t.ty == weyl_types::Ty::Zero);
+                .is_some_and(|t| t.ty.is_scalar_zero() && t.err.is_exact());
             if zero != wants_zero {
                 let message = if zero {
                     format!("symmetry forces it to vanish: `{target}`")
@@ -1384,7 +1384,23 @@ impl Elaborator {
             // An optional integer factor, then `base_indices` or `baseᶻ`.
             let text = text.trim();
             let digits = text.chars().take_while(char::is_ascii_digit).count();
-            let factor = text[..digits].parse::<i64>().unwrap_or(1);
+            let factor = if digits == 0 {
+                1i64
+            } else {
+                match text[..digits].parse::<i64>() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                DiagCode::E0101,
+                                format!("integer coefficient `{}` overflows i64", &text[..digits]),
+                            )
+                            .with_primary_label(span, "coefficient out of range"),
+                        );
+                        return true;
+                    }
+                }
+            };
             let name: String = text[digits..].split_whitespace().collect();
             let (base, indices) = match name.split_once('_') {
                 Some((b, i)) => (b.to_string(), i.to_string()),

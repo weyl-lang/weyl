@@ -1061,18 +1061,34 @@ impl Elaborator {
                     excitations,
                 },
             )
-        } else if let Some(strict) =
-            strict::parse_physical_identity(&type_desc, &self.index_registry)
-        {
-            (
-                Kind::Real,
-                GivenIdentity::Physical {
-                    strict,
-                    description: type_desc,
-                },
-            )
         } else {
-            (Kind::Real, GivenIdentity::Other(type_desc))
+            let parsed_phys =
+                strict::parse_physical_identity_checked(&type_desc, &self.index_registry);
+            if let Some(strict) = parsed_phys.strict {
+                for unknown in parsed_phys.unknown_clauses {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            DiagCode::E0101,
+                            format!(
+                                "unrecognized physical identity clause `{unknown}` in `given` declaration"
+                            ),
+                        )
+                        .with_primary_label(
+                            stmt.span(self.file),
+                            format!("unknown modifier `{unknown}`"),
+                        ),
+                    );
+                }
+                (
+                    Kind::Real,
+                    GivenIdentity::Physical {
+                        strict,
+                        description: type_desc,
+                    },
+                )
+            } else {
+                (Kind::Real, GivenIdentity::Other(type_desc))
+            }
         };
 
         Item::Given(GivenDecl {
@@ -1471,8 +1487,9 @@ impl Elaborator {
                     Some(weyl_canonical::Grade::Even),
                 );
                 self.module.types.set_expr(body_id, typed.clone());
-            } else if self.spin_density_zero(body_id) == Some(true) {
-                typed.ty = Ty::Zero;
+            } else if self.spin_density_zero(body_id) == Some(true) && typed.err.epi.is_exact() {
+                let strict = self.strict_of(body_id);
+                typed.ty = Ty::scalar_zero(strict);
                 self.module.types.set_expr(body_id, typed.clone());
             } else if typed.ty.is_op()
                 && let Some(nf) = self.fermion_nf(body_id, &mut fermi::ModeTable::default(), 0)
@@ -1514,12 +1531,43 @@ impl Elaborator {
         match node.kind() {
             SyntaxKind::CombinatorExpr => self.elaborate_model_morphism(node),
             SyntaxKind::NumberLit => {
-                let n = node.trimmed_text().parse::<i64>().unwrap_or(0);
-                let id = self.alloc_expr(Expr::Number(n), span);
-                self.module
-                    .types
-                    .set_expr(id, Typed::exact(Ty::Scalar(ScalarTy::Int)));
-                id
+                let raw = node.trimmed_text();
+                if let Ok(n) = raw.parse::<i64>() {
+                    let id = self.alloc_expr(Expr::Number(n), span);
+                    self.module
+                        .types
+                        .set_expr(id, Typed::exact(Ty::Scalar(ScalarTy::Int)));
+                    id
+                } else if let Some((num, den)) =
+                    parse_vulgar_fraction(&raw).or_else(|| parse_decimal_rational(&raw))
+                {
+                    let num_id = self.alloc_expr(Expr::Number(num), span);
+                    self.module
+                        .types
+                        .set_expr(num_id, Typed::exact(Ty::Scalar(ScalarTy::Int)));
+                    let den_id = self.alloc_expr(Expr::Number(den), span);
+                    self.module
+                        .types
+                        .set_expr(den_id, Typed::exact(Ty::Scalar(ScalarTy::Int)));
+                    let id = self.alloc_expr(Expr::Div(num_id, den_id), span);
+                    self.module
+                        .types
+                        .set_expr(id, Typed::exact(Ty::Scalar(ScalarTy::Real)));
+                    id
+                } else {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            DiagCode::E0101,
+                            format!("numeric literal `{raw}` is out of range or unsupported"),
+                        )
+                        .with_primary_label(span, "invalid numeric literal"),
+                    );
+                    let id = self.alloc_expr(Expr::Phrase(raw), span);
+                    self.module
+                        .types
+                        .set_expr(id, Typed::exact(Ty::Scalar(ScalarTy::Real)));
+                    id
+                }
             }
             SyntaxKind::NameRef => {
                 let name = SmolStr::new(node.trimmed_text());
@@ -1597,24 +1645,107 @@ impl Elaborator {
                     }
                     TokenKind::Slash => {
                         let id = self.alloc_expr(Expr::Div(lhs, rhs), span);
+                        if is_literal_zero(&self.module.exprs, rhs) {
+                            self.diagnostics.push(
+                                Diagnostic::error(DiagCode::E0530, "division by literal zero")
+                                    .with_primary_label(span, "divisor is 0"),
+                            );
+                        }
                         if let Some(lt) = lhs_ty {
-                            if matches!(rhs_ty.as_ref().map(|t| &t.ty), Some(Ty::Zero)) {
-                                self.diagnostics.push(
-                                    Diagnostic::error(
-                                        DiagCode::E0530,
-                                        "division by a symmetry-forbidden Zero quantity",
-                                    )
-                                    .with_primary_label(span, "divisor has type Zero"),
-                                );
-                            }
-                            self.module.types.set_expr(id, lt);
+                            let typed = if let Some(rt) = &rhs_ty {
+                                if let Err(d) = weyl_types::check_div_operand(rt, span) {
+                                    self.diagnostics.push(d);
+                                }
+                                let l_val = self.expr_valuation(lhs, &lt);
+                                let r_val = self.expr_valuation(rhs, rt);
+                                let l_info = if lt.ty.is_zero() && lt.err.is_exact() {
+                                    ValueInfo::exact_zero()
+                                } else {
+                                    ValueInfo::with_err(lt.err.clone(), l_val.clone())
+                                };
+                                let r_info = ValueInfo::with_err(rt.err.clone(), r_val.clone());
+                                let err = weyl_types::div_err(&l_info, &r_info);
+
+                                match (&lt.ty, &rt.ty) {
+                                    (Ty::Scalar(a), Ty::Scalar(b)) => {
+                                        Typed::new(Ty::Scalar(promote_scalar(*a, *b)), err)
+                                    }
+                                    (_, Ty::Scalar(st) | Ty::Series { base: st, .. })
+                                        if lt.ty.is_op() =>
+                                    {
+                                        let sclass = self.scalar_class(rhs, *st);
+                                        let mut scaled = synth_scale(
+                                            &mut self.module.interner,
+                                            sclass,
+                                            &r_info,
+                                            &lt,
+                                        );
+                                        scaled.err = err;
+                                        let inv_strict = self.strict_of(rhs).inv();
+                                        let mut mul_diags = Vec::new();
+                                        let scaled = self.with_strict(&scaled, |s| {
+                                            strict::strict_mul(&inv_strict, s, span, &mut mul_diags)
+                                        });
+                                        self.diagnostics.extend(mul_diags);
+                                        scaled
+                                    }
+                                    _ if rt.ty.is_op() => {
+                                        let is_scalar_comm = !lt.ty.is_op()
+                                            && matches!(self.module.exprs[rhs], Expr::Comm { .. })
+                                            && get_op_ty(&self.module, rhs).is_some_and(|op| {
+                                                matches!(&op.reps.pauli, weyl_types::GradeSet::Single(g) if g.factors.is_empty())
+                                            });
+                                        if is_scalar_comm {
+                                            Typed::new(lt.ty, err)
+                                        } else {
+                                            self.diagnostics.push(
+                                                Diagnostic::error(
+                                                    DiagCode::E0530,
+                                                    "cannot divide by an operator; division requires a scalar or series denominator",
+                                                )
+                                                .with_primary_label(span, "operator denominator"),
+                                            );
+                                            if lt.ty.is_op() {
+                                                let mut combined = self.combine_mul_with_val(
+                                                    &lt, l_val, rt, r_val, span,
+                                                );
+                                                if let Some(op_id) = combined.ty.as_op() {
+                                                    let mut op =
+                                                        self.module.interner.get_op(op_id).clone();
+                                                    op.herm = weyl_types::Herm::Gen;
+                                                    combined.ty =
+                                                        Ty::op(self.module.interner.intern_op(op));
+                                                }
+                                                combined.err = err;
+                                                combined
+                                            } else {
+                                                Typed::new(lt.ty, err)
+                                            }
+                                        }
+                                    }
+                                    _ => Typed::new(lt.ty, err),
+                                }
+                            } else {
+                                lt
+                            };
+                            self.module.types.set_expr(id, typed);
                         }
                         id
                     }
                     TokenKind::Star | TokenKind::Cdot => {
                         let id = self.alloc_expr(Expr::Mul(lhs, rhs), span);
                         if let (Some(lt), Some(rt)) = (lhs_ty, rhs_ty) {
-                            let res = self.combine_mul(&lt, &rt, span);
+                            let l_val = self.expr_valuation(lhs, &lt);
+                            let r_val = self.expr_valuation(rhs, &rt);
+                            let res = match (&lt.ty, &rt.ty) {
+                                (Ty::Scalar(_), _) if rt.ty.is_op() => {
+                                    self.scale_op(lhs, &lt, l_val, &rt, r_val, span)
+                                }
+                                (_, Ty::Scalar(_)) if lt.ty.is_op() => {
+                                    self.scale_op(rhs, &rt, r_val, &lt, l_val, span)
+                                }
+                                _ => self.combine_mul_with_val(&lt, l_val, &rt, r_val, span),
+                            };
                             self.module.types.set_expr(id, res);
                         }
                         id
@@ -1706,22 +1837,30 @@ impl Elaborator {
                 self.note_index_use(&site);
                 indices.push(site);
             }
-            let id = self.elaborate_name_ref(SmolStr::new(&base), indices, span);
-            return if has_dagger {
-                self.wrap_adjoint(id, span)
-            } else {
-                id
-            };
+            let mut id = self.elaborate_name_ref(SmolStr::new(&base), indices, span);
+            if has_dagger {
+                id = self.wrap_adjoint(id, span);
+            }
+            if let Some(sup_str) = sups.first()
+                && let Ok(exp) = sup_str.parse::<i32>()
+            {
+                id = self.wrap_pow(id, exp, span);
+            }
+            return id;
         }
 
         // 2. Check if the exact full name is a known symbol (e.g. `H₀`, `H_eff`, `κ₁`, `E_bulk`, `e₀`)
         if self.module.symbols.get(&full_name).is_some() {
-            let id = self.elaborate_name_ref(SmolStr::new(full_name), SmallVec::new(), span);
-            return if has_dagger {
-                self.wrap_adjoint(id, span)
-            } else {
-                id
-            };
+            let mut id = self.elaborate_name_ref(SmolStr::new(full_name), SmallVec::new(), span);
+            if has_dagger {
+                id = self.wrap_adjoint(id, span);
+            }
+            if let Some(sup_str) = sups.first()
+                && let Ok(exp) = sup_str.parse::<i32>()
+            {
+                id = self.wrap_pow(id, exp, span);
+            }
+            return id;
         }
 
         if let Some(info) = &base_sym
@@ -1796,11 +1935,17 @@ impl Elaborator {
                 typed
             };
             self.module.types.set_expr(id, typed);
-            return if has_dagger {
+            let mut id = if has_dagger {
                 self.wrap_adjoint(id, span)
             } else {
                 id
             };
+            if let Some(sup_str) = sups.first()
+                && let Ok(exp) = sup_str.parse::<i32>()
+            {
+                id = self.wrap_pow(id, exp, span);
+            }
+            return id;
         }
 
         // 3. Generator with component superscript + site subscript (`σˣ_l`, `σᶻ_{d_i}`, `σᶻ_{d_{i+1}}`)
@@ -1808,8 +1953,17 @@ impl Elaborator {
             let axis = match sups.first().map(String::as_str) {
                 Some("x" | "X") => PauliAxis::X,
                 Some("y" | "Y") => PauliAxis::Y,
-                Some("z" | "Z") => PauliAxis::Z,
-                _ => PauliAxis::Z,
+                Some("z" | "Z") | None => PauliAxis::Z,
+                Some(other) => {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            DiagCode::E0101,
+                            format!("unknown Pauli component `{other}` on generator `{base}`"),
+                        )
+                        .with_primary_label(span, "expected x, y, or z"),
+                    );
+                    PauliAxis::Z
+                }
             };
             let site_str = subs.first().cloned().unwrap_or_else(|| "l".to_string());
             let site_expr = parse_site_expr(&site_str);
@@ -1848,16 +2002,20 @@ impl Elaborator {
             };
         }
 
-        // 4. Power of a scalar / small parameter (`x¹⁵`, `x²`)
+        // 4. Power of a numeric literal, scalar, small parameter (`2³`, `x¹⁵`, `x²`), or Pauli operator (`A²`)
         if let Some(sup_str) = sups.first()
             && let Ok(exp) = sup_str.parse::<i32>()
         {
-            let base_id = self.elaborate_name_ref(SmolStr::new(&base), SmallVec::new(), span);
-            let id = self.alloc_expr(Expr::Pow { base: base_id, exp }, span);
-            if let Some(bt) = self.module.types.get_expr(base_id).cloned() {
-                self.module.types.set_expr(id, bt);
-            }
-            return id;
+            let base_id = if let Ok(n) = base.parse::<i64>() {
+                let lit = self.alloc_expr(Expr::Number(n), span);
+                self.module
+                    .types
+                    .set_expr(lit, Typed::exact(Ty::Scalar(ScalarTy::Real)));
+                lit
+            } else {
+                self.elaborate_name_ref(SmolStr::new(&base), SmallVec::new(), span)
+            };
+            return self.wrap_pow(base_id, exp, span);
         }
 
         // Fallback: treat full compact name as reference
@@ -1867,6 +2025,37 @@ impl Elaborator {
         } else {
             id
         }
+    }
+
+    fn wrap_pow(&mut self, base_id: ExprId, exp: i32, span: Span) -> ExprId {
+        let id = self.alloc_expr(Expr::Pow { base: base_id, exp }, span);
+        if let Some(mut bt) = self.module.types.get_expr(base_id).cloned() {
+            if let Some(op_id) = bt.ty.as_op() {
+                let mut op = self.module.interner.get_op(op_id).clone();
+                if exp >= 0 && exp % 2 == 0 {
+                    if matches!(op.reps.pauli, weyl_types::GradeSet::Single(_)) {
+                        op.reps.pauli =
+                            weyl_types::GradeSet::Single(weyl_types::PauliGrade::identity());
+                        op.supp.sites.clear();
+                        op.reps.anyon = weyl_types::ChargeSet::trivial();
+                    } else {
+                        op.reps.pauli = weyl_types::GradeSet::Mixed(SmallVec::new());
+                    }
+                    op.reps.parity = weyl_types::ParitySet::Even;
+                }
+                if exp == 0 {
+                    op.reps.anyon = weyl_types::ChargeSet::trivial();
+                    op.reps.parity = weyl_types::ParitySet::Even;
+                }
+                if let Some(dim) = op.reps.spacetime.dim.try_scale(exp) {
+                    op.reps.spacetime.dim = dim;
+                }
+                let new_op = self.module.interner.intern_op(op);
+                bt.ty = Ty::op(new_op);
+            }
+            self.module.types.set_expr(id, bt);
+        }
+        id
     }
 
     fn wrap_adjoint(&mut self, inner: ExprId, span: Span) -> ExprId {
@@ -2004,8 +2193,48 @@ impl Elaborator {
                 );
             }
         }
+        // A series coefficient below the truncation order is exact; at or above
+        // it the coefficient is part of the remainder.
+        let below = |trunc: &weyl_types::Trunc| match args.get(3).map(|id| &self.module.exprs[*id])
+        {
+            Some(Expr::Number(n))
+                if name == "spin_exchange" && *n >= 0 && trunc.vars.len() == 1 =>
+            {
+                let order = weyl_types::ExponentVector([*n as u32].into_iter().collect());
+                !trunc.generators.iter().any(|g| g.divides(&order))
+            }
+            _ => false,
+        };
+        let arg_err = args
+            .iter()
+            .filter_map(|id| self.module.types.get_expr(*id))
+            .map(|arg| {
+                let mut err = arg.err.clone();
+                if below(&err.trunc) {
+                    err.trunc = weyl_types::Trunc::exact();
+                }
+                err
+            })
+            .fold(Err::exact(), |acc, arg| acc.join(&arg));
+        if trig && args.len() != 1 {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    DiagCode::E0101,
+                    format!("`{name}` expects exactly 1 argument, got {}", args.len()),
+                )
+                .with_primary_label(span, "invalid arity"),
+            );
+        }
         let typed = if declared {
-            self.module.types.named_types.get(name.as_str()).cloned()
+            self.module
+                .types
+                .named_types
+                .get(name.as_str())
+                .cloned()
+                .map(|mut t| {
+                    t.err = t.err.join(&arg_err);
+                    t
+                })
         } else {
             let source = if let Some((h, _)) = &band {
                 self.module
@@ -2017,30 +2246,24 @@ impl Elaborator {
             } else {
                 Err::exact()
             };
-            // A series coefficient below the truncation order is exact; at or above
-            // it the coefficient is part of the remainder.
-            let below =
-                |trunc: &weyl_types::Trunc| match args.get(3).map(|id| &self.module.exprs[*id]) {
-                    Some(Expr::Number(n))
-                        if name == "spin_exchange" && *n >= 0 && trunc.vars.len() == 1 =>
-                    {
-                        let order = weyl_types::ExponentVector([*n as u32].into_iter().collect());
-                        !trunc.generators.iter().any(|g| g.divides(&order))
-                    }
-                    _ => false,
-                };
-            let err = args
-                .iter()
-                .filter_map(|id| self.module.types.get_expr(*id))
-                .map(|arg| {
-                    let mut err = arg.err.clone();
-                    if below(&err.trunc) {
-                        err.trunc = weyl_types::Trunc::exact();
-                    }
-                    err
-                })
-                .fold(source, |acc, arg| acc.join(&arg));
-            Some(Typed::new(Ty::Scalar(ScalarTy::Real), err))
+            let ret_scalar = if trig
+                && args.iter().any(|id| {
+                    self.module.types.get_expr(*id).is_some_and(|t| {
+                        matches!(
+                            t.ty,
+                            Ty::Scalar(ScalarTy::Complex)
+                                | Ty::Series {
+                                    base: ScalarTy::Complex,
+                                    ..
+                                }
+                        )
+                    })
+                }) {
+                ScalarTy::Complex
+            } else {
+                ScalarTy::Real
+            };
+            Some(Typed::new(Ty::Scalar(ret_scalar), source.join(&arg_err)))
         };
         let id = self.alloc_expr(
             Expr::Call {
@@ -2081,7 +2304,9 @@ impl Elaborator {
                 ) if rt.ty.is_op() => {
                     let sclass = match st {
                         ScalarTy::Complex => {
-                            if matches!(&self.module.exprs[acc], Expr::ScalarRef(s) if s == "i") {
+                            if matches!(&self.module.exprs[acc], Expr::ScalarRef(s) if s == "i")
+                                && self.module.symbols.get("i").is_none()
+                            {
                                 ScalarClass::PureImaginary
                             } else {
                                 ScalarClass::Complex
@@ -2100,6 +2325,32 @@ impl Elaborator {
                     );
                     // T-Idx-Mul: the coefficient's dimension, parities and O(3) character.
                     let coeff_strict = self.strict_of(acc);
+                    let mut mul_diags = Vec::new();
+                    let scaled = self.with_strict(&scaled, |s| {
+                        strict::strict_mul(&coeff_strict, s, span, &mut mul_diags)
+                    });
+                    self.diagnostics.extend(mul_diags);
+                    self.module.types.set_expr(id, scaled);
+                    acc = id;
+                }
+                (
+                    Some(lt),
+                    Some(Typed {
+                        ty: Ty::Scalar(st),
+                        err: r_err,
+                    }),
+                ) if lt.ty.is_op() => {
+                    let sclass = self.scalar_class(rhs, *st);
+                    let scalar_expr =
+                        expr_to_scalar(&self.module.exprs[rhs], rhs, *st == ScalarTy::Complex);
+                    let id = self.alloc_expr(Expr::Scale(scalar_expr, acc), span);
+                    let scaled = synth_scale(
+                        &mut self.module.interner,
+                        sclass,
+                        &ValueInfo::with_err(r_err.clone(), Valuation::constant()),
+                        lt,
+                    );
+                    let coeff_strict = self.strict_of(rhs);
                     let mut mul_diags = Vec::new();
                     let scaled = self.with_strict(&scaled, |s| {
                         strict::strict_mul(&coeff_strict, s, span, &mut mul_diags)
@@ -2241,6 +2492,7 @@ impl Elaborator {
         let mut domain = None;
         let mut body_node: Option<SyntaxNode> = None;
 
+        let prev_bound_len = self.bound_indices.len();
         for child in node.children() {
             if child.kind() == SyntaxKind::SubscriptArg {
                 let raw = child.trimmed_text();
@@ -2252,6 +2504,31 @@ impl Elaborator {
                 let (b, d) = parse_big_op_subscript(cleaned.trim());
                 binder = b;
                 domain = d;
+                if let Some(sym) = self.module.symbols.get(&binder)
+                    && let Item::Given(g) = &self.module.items[sym.item]
+                    && matches!(
+                        g.identity,
+                        GivenIdentity::Physical { .. }
+                            | GivenIdentity::PositiveInteger
+                            | GivenIdentity::Integer
+                            | GivenIdentity::RealNumber
+                            | GivenIdentity::SmallParameter
+                    )
+                {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            DiagCode::E0210,
+                            format!("bound index `{binder}` shadows declared parameter `{binder}`"),
+                        )
+                        .with_primary_label(
+                            span,
+                            format!("index `{binder}` collides with declared scalar `{binder}`"),
+                        )
+                        .with_help(
+                            "use a fresh index variable that does not shadow a `given` parameter",
+                        ),
+                    );
+                }
                 self.bound_indices.push(binder.clone());
             } else {
                 body_node = Some(child);
@@ -2276,12 +2553,13 @@ impl Elaborator {
             .map(|n| self.elaborate_expr(n))
             .unwrap_or_else(|| self.alloc_expr(Expr::Number(0), span));
         self.region_ctx.pop();
+        self.bound_indices.truncate(prev_bound_len);
 
         // Specialize symbolic star `∏_{l ∋ v} σˣ_l` and plaquette `∏_{l ∈ ∂p} σᶻ_l`
         // onto canonical 4-edge representative unit-cell supports so T-Comm and T-Pcut
         // verify `[A_v, B_p] = 0` via the genuine Pauli symplectic bicharacter!
         let synth_ty = if is_prod {
-            self.synthesize_canonical_product(&domain, body_id, span)
+            self.synthesize_canonical_product(&binder, &domain, body_id, span)
         } else {
             self.module.types.get_expr(body_id).cloned()
         };
@@ -2311,6 +2589,7 @@ impl Elaborator {
     /// are verified algebraically by `weyl-types`!
     fn synthesize_canonical_product(
         &mut self,
+        binder: &str,
         domain: &DomainExpr,
         body_id: ExprId,
         span: Span,
@@ -2318,8 +2597,18 @@ impl Elaborator {
         let axis = match &self.module.exprs[body_id] {
             Expr::Gen {
                 comp: CompIdx::Pauli(ax),
+                site,
                 ..
-            } => *ax,
+            } => {
+                let uses_binder = match site {
+                    SiteExpr::Var(v) | SiteExpr::Raw(v) => v == binder,
+                    SiteExpr::Indexed { var, .. } => var == binder,
+                };
+                if !uses_binder {
+                    return self.module.types.get_expr(body_id).cloned();
+                }
+                *ax
+            }
             _ => return self.module.types.get_expr(body_id).cloned(),
         };
 
@@ -2368,7 +2657,7 @@ impl Elaborator {
     fn refine_mode_bracket(&mut self, id: ExprId, lt: &Typed, rt: &Typed, ty: Typed) -> Typed {
         let has_modes = |t: &Typed, interner: &weyl_types::TypeInterner| {
             t.ty.as_op()
-                .is_some_and(|op| interner.get_op(op).reps.modes)
+                .is_some_and(|op| interner.get_op(op).reps.has_modes())
         };
         let interner = &self.module.interner;
         if !(has_modes(lt, interner) || has_modes(rt, interner)) || !ty.ty.is_op() {
@@ -2378,7 +2667,15 @@ impl Elaborator {
             return ty;
         };
         if weyl_canonical::OperatorAlgebra::is_zero(&poly) {
-            return Typed::new(Ty::Zero, ty.err);
+            let (alg, spacetime) = ty
+                .ty
+                .as_op()
+                .map(|op_id| {
+                    let op = self.module.interner.get_op(op_id);
+                    (op.alg, op.reps.spacetime.clone())
+                })
+                .unwrap_or_else(|| (AlgId(0), weyl_types::StrictIndices::default()));
+            return Typed::new(Ty::op_zero(alg, spacetime), ty.err);
         }
         weyl_types::refine_herm_grade(
             &mut self.module.interner,
@@ -2391,9 +2688,9 @@ impl Elaborator {
     fn elaborate_comm(&mut self, node: &SyntaxNode) -> ExprId {
         let span = node.span(self.file);
         let anti = node
-            .descendants_tokens()
+            .significant_children()
             .iter()
-            .any(|t| t.kind() == TokenKind::RBracketPlus);
+            .any(|e| matches!(e, SyntaxElement::Token(t) if t.kind() == TokenKind::RBracketPlus));
         let operands: Vec<SyntaxNode> = node.children();
         let lhs = operands
             .first()
@@ -2422,29 +2719,47 @@ impl Elaborator {
 
     fn elaborate_braket(&mut self, node: &SyntaxNode) -> ExprId {
         let span = node.span(self.file);
-        let mut bra = None;
-        let mut ket = None;
+        let mut bra_parts = String::new();
+        let mut ket_parts = String::new();
         let mut op = None;
         let mut pipe_count = 0usize;
+        let has_pipes = node
+            .children_with_tokens()
+            .into_iter()
+            .any(|e| matches!(e, SyntaxElement::Token(t) if t.kind() == TokenKind::Pipe));
 
         for elem in node.children_with_tokens() {
             match elem {
                 SyntaxElement::Token(t) if t.kind() == TokenKind::Pipe => {
                     pipe_count += 1;
                 }
-                SyntaxElement::Token(t) if t.kind() == TokenKind::Ident => {
+                SyntaxElement::Token(t)
+                    if has_pipes
+                        && !t.kind().is_trivia()
+                        && !matches!(t.kind(), TokenKind::LAngle | TokenKind::RAngle) =>
+                {
                     if pipe_count == 0 {
-                        bra = Some(SmolStr::new(t.text()));
+                        bra_parts.push_str(t.text());
                     } else if pipe_count >= 2 {
-                        ket = Some(SmolStr::new(t.text()));
+                        ket_parts.push_str(t.text());
                     }
                 }
-                SyntaxElement::Node(n) if pipe_count <= 1 => {
-                    op = Some(self.elaborate_expr(&n));
+                SyntaxElement::Node(n) => {
+                    if !has_pipes {
+                        op = Some(self.elaborate_expr(&n));
+                    } else if pipe_count == 0 {
+                        bra_parts.push_str(n.trimmed_text().trim());
+                    } else if pipe_count == 1 {
+                        op = Some(self.elaborate_expr(&n));
+                    } else if pipe_count >= 2 {
+                        ket_parts.push_str(n.trimmed_text().trim());
+                    }
                 }
                 _ => {}
             }
         }
+        let bra = (!bra_parts.is_empty()).then(|| SmolStr::new(bra_parts));
+        let ket = (!ket_parts.is_empty()).then(|| SmolStr::new(ket_parts));
 
         let err = op
             .and_then(|o| self.module.types.get_expr(o))
@@ -2458,26 +2773,68 @@ impl Elaborator {
             },
             span,
         );
-        let forbidden = pipe_count > 0
-            && bra == ket
+        let same_state = pipe_count >= 2 && bra.is_some() && bra == ket;
+        let forbidden = same_state
+            && err.epi.is_exact()
             && op.is_some_and(|o| {
                 self.module.types.get_expr(o).is_some_and(|t| t.ty.is_op())
-                    && self.expectation_is_forbidden(o)
+                    && self.expectation_is_forbidden(o, bra.as_deref())
             });
+        let is_real_expectation = (!has_pipes || same_state)
+            && op.is_none_or(|o| {
+                get_op_ty(&self.module, o).is_none_or(|op_ty| op_ty.herm == weyl_types::Herm::Herm)
+            });
+        let base = if is_real_expectation {
+            ScalarTy::Real
+        } else {
+            ScalarTy::Complex
+        };
         let ty = if forbidden {
             // T-Select: the symmetry of the state forbids this expectation value.
-            Ty::Zero
+            // Preserve the operator's strict indices so Zero cannot bypass dimensional/polar checks.
+            let strict = op.map(|o| self.strict_of(o)).unwrap_or_default();
+            Ty::scalar_zero(strict)
         } else if !err.trunc.is_exact() {
             Ty::Series {
-                base: ScalarTy::Real,
+                base,
                 vars: err.trunc.vars.clone(),
                 val: Valuation::constant(),
             }
         } else {
-            Ty::Scalar(ScalarTy::Real)
+            Ty::Scalar(base)
         };
         self.module.types.set_expr(id, Typed::new(ty, err));
         id
+    }
+
+    /// Reliable lower-bound valuation of an expression (for `mul_err` / `Div` / `log`).
+    fn expr_valuation(&self, id: ExprId, typed: &Typed) -> Valuation {
+        if let Ty::Series { val, .. } = &typed.ty {
+            return val.clone();
+        }
+        if typed.ty.is_zero() && typed.err.is_exact() {
+            return Valuation::zero();
+        }
+        match &self.module.exprs[id] {
+            Expr::ScalarRef(name) => {
+                let is_small = self.module.symbols.get(name).is_some_and(|sym| {
+                    matches!(
+                        &self.module.items[sym.item],
+                        Item::Given(GivenDecl {
+                            identity: GivenIdentity::SmallParameter,
+                            ..
+                        })
+                    )
+                });
+                if is_small {
+                    Valuation::of_var(name, 1)
+                } else {
+                    Valuation::constant()
+                }
+            }
+            Expr::Number(0) => Valuation::zero(),
+            _ => Valuation::constant(),
+        }
     }
 
     fn combine_add(&mut self, lt: &Typed, rt: &Typed, span: Span) -> Typed {
@@ -2489,35 +2846,154 @@ impl Elaborator {
                     lt.clone()
                 }
             }
+        } else if let Some((op_id, alg, spacetime)) = match (&lt.ty, &rt.ty) {
+            (
+                Ty::Ham(weyl_types::HamTy::Op(op_id)),
+                Ty::Zero(weyl_types::ZeroOf::Op { alg, spacetime }),
+            )
+            | (
+                Ty::Zero(weyl_types::ZeroOf::Op { alg, spacetime }),
+                Ty::Ham(weyl_types::HamTy::Op(op_id)),
+            ) => Some((*op_id, *alg, spacetime)),
+            _ => None,
+        } {
+            let op = self.module.interner.get_op(op_id);
+            if op.alg != alg {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        DiagCode::E0101,
+                        "cannot add operators from incompatible algebras",
+                    )
+                    .with_primary_label(span, "algebra mismatch"),
+                );
+            } else if let Err(d) =
+                weyl_types::check_strict_add(&self.units, &op.reps.spacetime, spacetime, span)
+            {
+                self.diagnostics.push(d);
+            }
+            let err = weyl_types::add_err(
+                &ValueInfo::with_err(lt.err.clone(), Valuation::constant()),
+                &ValueInfo::with_err(rt.err.clone(), Valuation::constant()),
+            );
+            Typed::new(Ty::op(op_id), err)
         } else {
             let err = weyl_types::add_err(
                 &ValueInfo::with_err(lt.err.clone(), Valuation::constant()),
                 &ValueInfo::with_err(rt.err.clone(), Valuation::constant()),
             );
-            let ty = if matches!(lt.ty, Ty::Series { .. }) {
+            let ty = if lt.ty.is_op() {
                 lt.ty.clone()
-            } else {
+            } else if rt.ty.is_op() {
                 rt.ty.clone()
+            } else if matches!(lt.ty, Ty::Series { .. }) {
+                lt.ty.clone()
+            } else if matches!(rt.ty, Ty::Series { .. }) || lt.ty.is_zero() {
+                rt.ty.clone()
+            } else if rt.ty.is_zero() {
+                lt.ty.clone()
+            } else if let (Ty::Scalar(a), Ty::Scalar(b)) = (&lt.ty, &rt.ty) {
+                Ty::Scalar(promote_scalar(*a, *b))
+            } else {
+                lt.ty.clone()
             };
             Typed::new(ty, err)
         }
     }
 
+    fn scalar_class(&self, scalar_id: ExprId, scalar_ty: ScalarTy) -> ScalarClass {
+        match scalar_ty {
+            ScalarTy::Complex => {
+                if matches!(&self.module.exprs[scalar_id], Expr::ScalarRef(s) if s == "i")
+                    && self.module.symbols.get("i").is_none()
+                {
+                    ScalarClass::PureImaginary
+                } else {
+                    ScalarClass::Complex
+                }
+            }
+            _ => ScalarClass::Real,
+        }
+    }
+
+    fn scale_op(
+        &mut self,
+        scalar_id: ExprId,
+        scalar_typed: &Typed,
+        scalar_val: Valuation,
+        op_typed: &Typed,
+        op_val: Valuation,
+        span: Span,
+    ) -> Typed {
+        let scalar_ty = match scalar_typed.ty {
+            Ty::Scalar(st) => st,
+            _ => ScalarTy::Real,
+        };
+        let sclass = self.scalar_class(scalar_id, scalar_ty);
+        let s_info = if scalar_typed.ty.is_zero() && scalar_typed.err.is_exact() {
+            ValueInfo::exact_zero()
+        } else {
+            ValueInfo::with_err(scalar_typed.err.clone(), scalar_val)
+        };
+        let mut scaled = synth_scale(&mut self.module.interner, sclass, &s_info, op_typed);
+        scaled.err =
+            weyl_types::mul_err(&s_info, &ValueInfo::with_err(op_typed.err.clone(), op_val));
+        let coeff_strict = self.strict_of(scalar_id);
+        let mut mul_diags = Vec::new();
+        let scaled = self.with_strict(&scaled, |s| {
+            strict::strict_mul(&coeff_strict, s, span, &mut mul_diags)
+        });
+        self.diagnostics.extend(mul_diags);
+        scaled
+    }
+
     fn combine_mul(&mut self, lt: &Typed, rt: &Typed, span: Span) -> Typed {
+        self.combine_mul_with_val(lt, Valuation::constant(), rt, Valuation::constant(), span)
+    }
+
+    fn combine_mul_with_val(
+        &mut self,
+        lt: &Typed,
+        l_val: Valuation,
+        rt: &Typed,
+        r_val: Valuation,
+        span: Span,
+    ) -> Typed {
         if lt.ty.is_op() && rt.ty.is_op() {
             match synth_mul_in(&mut self.module.interner, &self.topo, lt, rt, span) {
-                Ok(t) => t,
+                Ok(mut t) => {
+                    t.err = weyl_types::mul_err(
+                        &ValueInfo::with_err(lt.err.clone(), l_val),
+                        &ValueInfo::with_err(rt.err.clone(), r_val),
+                    );
+                    t
+                }
                 Err(d) => {
                     self.diagnostics.push(d);
                     lt.clone()
                 }
             }
         } else {
-            let err = weyl_types::mul_err(
-                &ValueInfo::with_err(lt.err.clone(), Valuation::constant()),
-                &ValueInfo::with_err(rt.err.clone(), Valuation::constant()),
-            );
-            Typed::new(lt.ty.clone(), err)
+            let l_info = if lt.ty.is_zero() && lt.err.is_exact() {
+                ValueInfo::exact_zero()
+            } else {
+                ValueInfo::with_err(lt.err.clone(), l_val)
+            };
+            let r_info = if rt.ty.is_zero() && rt.err.is_exact() {
+                ValueInfo::exact_zero()
+            } else {
+                ValueInfo::with_err(rt.err.clone(), r_val)
+            };
+            let err = weyl_types::mul_err(&l_info, &r_info);
+            let ty = if rt.ty.is_op() {
+                rt.ty.clone()
+            } else if lt.ty.is_op() {
+                lt.ty.clone()
+            } else if let (Ty::Scalar(a), Ty::Scalar(b)) = (&lt.ty, &rt.ty) {
+                Ty::Scalar(promote_scalar(*a, *b))
+            } else {
+                lt.ty.clone()
+            };
+            Typed::new(ty, err)
         }
     }
 
@@ -2769,12 +3245,17 @@ impl Elaborator {
         ) = (&self.module.exprs[lhs], &self.module.exprs[rhs])
         {
             let (a, b, anti) = (*a, *b, *anti);
-            let odd = |id: ExprId| {
-                get_op_ty(&self.module, id)
-                    .is_some_and(|op| op.reps.parity == weyl_canonical::Grade::Odd)
-            };
+            let odd =
+                |id: ExprId| get_op_ty(&self.module, id).is_some_and(|op| op.reps.parity.is_odd());
             if odd(a) && odd(b) {
                 if !anti {
+                    // Any operator commutes with itself (`[c_i, c_i] = 0`); check the exact
+                    // mode normal form (and syntactic identity) before diagnosing E0306.
+                    if self.mode_bracket_equals(a, b, false, 0) == Some(true)
+                        || self.module.exprs[a] == self.module.exprs[b]
+                    {
+                        return;
+                    }
                     self.diagnostics.push(
                         Diagnostic::error(
                             DiagCode::E0306,
@@ -2934,7 +3415,22 @@ impl Elaborator {
                     }
                 }
                 SyntaxKind::ExpandSpec => {
-                    truncs.push(parse_expand_spec_trunc(&child.trimmed_text()));
+                    let spec_text = child.trimmed_text();
+                    match try_parse_expand_spec_trunc(&spec_text) {
+                        Some(t) => truncs.push(t),
+                        None => {
+                            self.diagnostics.push(
+                                Diagnostic::error(
+                                    DiagCode::E0101,
+                                    format!("cannot parse expansion truncation `{spec_text}`"),
+                                )
+                                .with_primary_label(
+                                    child.span(self.file),
+                                    "malformed truncation order",
+                                ),
+                            );
+                        }
+                    }
                 }
                 SyntaxKind::SectorClause => {
                     sector = Some(child.trimmed_text());
@@ -3156,17 +3652,27 @@ impl Elaborator {
             );
             return;
         }
-        let epi = EpiKind::from_source(
+        let pade_epi = EpiKind::from_source(
             EpiSource::PadeSpread {
                 family: method.clone(),
             },
             EpiMethod::JointEnsemble,
         );
+        // Project out only the extrapolated variable `var`, preserving any truncation in
+        // remaining variables of a multivariate series and retaining existing epistemic sources.
+        let out_err = if let Some(src_typed) = self.module.types.named_types.get(&source) {
+            Err {
+                trunc: src_typed.err.trunc.extrapolate_var(&var),
+                epi: src_typed.err.epi.join(&pade_epi),
+            }
+        } else {
+            Err::epistemic(pade_epi)
+        };
         for t in &targets {
             self.module.types.set_item(
                 item_id,
                 t.clone(),
-                Typed::new(Ty::Scalar(ScalarTy::Real), Err::epistemic(epi.clone())),
+                Typed::new(Ty::Scalar(ScalarTy::Real), out_err.clone()),
             );
         }
 
@@ -3292,11 +3798,12 @@ fn parse_site_expr(s: &str) -> SiteExpr {
         }
         if let Some((var, delta_s)) = inner.split_once('-').or_else(|| inner.split_once('−'))
             && let Ok(d) = delta_s.trim().parse::<i32>()
+            && let Some(neg_d) = d.checked_neg()
         {
             return SiteExpr::Indexed {
                 prefix: SmolStr::new(prefix),
                 var: SmolStr::new(var.trim()),
-                delta: -d,
+                delta: neg_d,
             };
         }
         return SiteExpr::Indexed {
@@ -3305,18 +3812,32 @@ fn parse_site_expr(s: &str) -> SiteExpr {
             delta: 0,
         };
     }
-    // A bare shifted index `i+1` / `i−1` is the site `i` displaced by one cell.
-    for (sep, sign) in [('+', 1), ('-', -1), ('−', -1)] {
+    // A bare shifted index `i+1` / `i−1` is the site `i` displaced by one cell;
+    // when the base is a literal integer (e.g. `1+1`), fold it to its canonical site `2`.
+    for (sep, neg) in [('+', false), ('-', true), ('−', true)] {
         if let Some((var, delta_s)) = trimmed.split_once(sep)
-            && let Ok(d) = delta_s.trim().parse::<i32>()
             && !var.trim().is_empty()
         {
-            let var = SmolStr::new(var.trim());
-            return SiteExpr::Indexed {
-                prefix: var.clone(),
-                var,
-                delta: sign * d,
-            };
+            let var_t = var.trim();
+            if let (Ok(base), Ok(d)) = (var_t.parse::<i64>(), delta_s.trim().parse::<i64>())
+                && let Some(folded) = if neg {
+                    base.checked_sub(d)
+                } else {
+                    base.checked_add(d)
+                }
+            {
+                return SiteExpr::Var(SmolStr::new(folded.to_string()));
+            }
+            if let Ok(d) = delta_s.trim().parse::<i32>()
+                && let Some(delta) = if neg { d.checked_neg() } else { Some(d) }
+            {
+                let var = SmolStr::new(var_t);
+                return SiteExpr::Indexed {
+                    prefix: var.clone(),
+                    var,
+                    delta,
+                };
+            }
         }
     }
     SiteExpr::Var(SmolStr::new(trimmed))
@@ -3398,43 +3919,132 @@ fn extract_word_after(text: &str, keyword: &str) -> Option<SmolStr> {
     None
 }
 
-pub(crate) fn parse_expand_spec_trunc(spec: &str) -> Trunc {
-    // Handle `to O(x¹⁵)` / `to O(x^15)`
+pub(crate) fn try_parse_expand_spec_trunc(spec: &str) -> Option<Trunc> {
+    // Handle `to O(x¹⁵)` / `to O(x^15)` / `to O(κ₁⁵)`
     if let Some(start) = spec.find("O(") {
         let rest = &spec[start + 2..];
         if let Some(end) = rest.find(')') {
             let inner = rest[..end].trim();
-            // Extract variable prefix + superscript/caret exponent
+            // Extract variable prefix (including Unicode subscripts `₀..=₉`), stopping at
+            // `^` or Unicode superscript digits `⁰..=⁹`.
+            let is_superscript_digit =
+                |c: char| matches!(c, '⁰' | '¹' | '²' | '³' | '⁴' | '⁵' | '⁶' | '⁷' | '⁸' | '⁹');
             let var: String = inner
                 .chars()
-                .take_while(|c| c.is_alphabetic() || *c == '_')
+                .take_while(|c| {
+                    c.is_alphabetic()
+                        || *c == '_'
+                        || ('₀'..='₉').contains(c)
+                        || (c.is_ascii_digit() && !inner.starts_with(*c))
+                })
+                .take_while(|c| *c != '^' && !is_superscript_digit(*c))
                 .collect();
-            let exp_part = inner[var.len()..].trim_start_matches('^');
-            let exp_decoded = decode_superscript(exp_part);
-            if let Ok(n) = exp_decoded.parse::<u32>() {
-                return Trunc::box_trunc(&[(var.as_str(), n)]);
+            if !var.is_empty() {
+                let exp_raw = inner[var.len()..].trim();
+                if exp_raw.is_empty() {
+                    return Some(Trunc::box_trunc(&[(var.as_str(), 1)]));
+                }
+                let exp_part = exp_raw.strip_prefix('^').map(str::trim).unwrap_or(exp_raw);
+                let exp_decoded = decode_superscript(exp_part);
+                if let Ok(n) = exp_decoded.parse::<u32>() {
+                    return Some(Trunc::box_trunc(&[(var.as_str(), n)]));
+                }
             }
         }
+        return None;
     }
     // Handle `to total order 10 in (x, κ₁, κ₂)` (keeping through order 10 => remainder order 11)
     if let Some(idx) = spec.find("total order") {
         let rest = &spec[idx + "total order".len()..];
-        let order: u32 = rest
-            .split_whitespace()
-            .next()
-            .and_then(|w| w.parse::<u32>().ok())
-            .unwrap_or(10);
-        if let (Some(lp), Some(rp)) = (rest.find('('), rest.find(')')) {
+        let order: u32 = rest.split_whitespace().next()?.parse::<u32>().ok()?;
+        let rem_order = order.checked_add(1)?;
+        let (lp, rp) = (rest.find('(')?, rest.find(')')?);
+        if lp < rp {
             let vars_raw: Vec<String> = rest[lp + 1..rp]
                 .split(',')
                 .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
                 .collect();
-            let var_refs: Vec<&str> = vars_raw.iter().map(String::as_str).collect();
-            return Trunc::total_trunc(&var_refs, order + 1);
+            if !vars_raw.is_empty() && vars_raw.iter().all(|s| !s.is_empty()) {
+                let var_refs: Vec<&str> = vars_raw.iter().map(String::as_str).collect();
+                return Some(Trunc::total_trunc(&var_refs, rem_order));
+            }
         }
+        return None;
     }
-    Trunc::box_trunc(&[("x", 15)])
+    None
+}
+
+fn parse_vulgar_fraction(s: &str) -> Option<(i64, i64)> {
+    match s.trim() {
+        "½" => Some((1, 2)),
+        "⅓" => Some((1, 3)),
+        "⅔" => Some((2, 3)),
+        "¼" => Some((1, 4)),
+        "¾" => Some((3, 4)),
+        "⅕" => Some((1, 5)),
+        "⅖" => Some((2, 5)),
+        "⅗" => Some((3, 5)),
+        "⅘" => Some((4, 5)),
+        "⅙" => Some((1, 6)),
+        "⅚" => Some((5, 6)),
+        "⅐" => Some((1, 7)),
+        "⅛" => Some((1, 8)),
+        "⅜" => Some((3, 8)),
+        "⅝" => Some((5, 8)),
+        "⅞" => Some((7, 8)),
+        "⅑" => Some((1, 9)),
+        "⅒" => Some((1, 10)),
+        _ => None,
+    }
+}
+
+/// Promote two scalar types to their common supertype (`Complex > Real > Int > Nat`).
+fn promote_scalar(a: ScalarTy, b: ScalarTy) -> ScalarTy {
+    match (a, b) {
+        (ScalarTy::Complex, _) | (_, ScalarTy::Complex) => ScalarTy::Complex,
+        (ScalarTy::Real, _) | (_, ScalarTy::Real) => ScalarTy::Real,
+        (ScalarTy::Int, _) | (_, ScalarTy::Int) => ScalarTy::Int,
+        (ScalarTy::Nat, _) | (_, ScalarTy::Nat) => ScalarTy::Nat,
+        (ScalarTy::Bool, ScalarTy::Bool) => ScalarTy::Bool,
+    }
+}
+
+/// True iff `id` is a syntactic literal zero (`0`, `-0`, `0.0` lowered to `0 / 1`, etc.).
+pub(super) fn is_literal_zero(exprs: &crate::Arena<Expr>, id: ExprId) -> bool {
+    match &exprs[id] {
+        Expr::Number(0) => true,
+        Expr::Neg(inner) => is_literal_zero(exprs, *inner),
+        Expr::Div(num, _) => is_literal_zero(exprs, *num),
+        _ => false,
+    }
+}
+
+/// Parse a decimal literal (e.g. `0.5`, `1.25`) into a reduced `(numerator, denominator)` pair.
+fn parse_decimal_rational(raw: &str) -> Option<(i64, i64)> {
+    let (int_part, frac_part) = raw.split_once('.')?;
+    if int_part.is_empty()
+        || frac_part.is_empty()
+        || !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let frac_trimmed = frac_part.trim_end_matches('0');
+    let int_val = int_part.parse::<i128>().ok()?;
+    if frac_trimmed.is_empty() {
+        return Some((i64::try_from(int_val).ok()?, 1));
+    }
+    let pow10 = 10i128.checked_pow(u32::try_from(frac_trimmed.len()).ok()?)?;
+    let frac_val = frac_trimmed.parse::<i128>().ok()?;
+    let num = int_val.checked_mul(pow10)?.checked_add(frac_val)?;
+    let (mut a, mut b) = (num, pow10);
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    let g = a.max(1);
+    Some((i64::try_from(num / g).ok()?, i64::try_from(pow10 / g).ok()?))
 }
 
 /// Helper accessor for SIR lowering to inspect an interned `OpTy`.

@@ -30,20 +30,107 @@ use crate::rules::{UnitContext, check_strict_add};
 use crate::traits::{GradingGroup, PauliGrading};
 use crate::ty::{AnyonCharge, ChargeSet, GradeSet, PauliGrade, StrictIndices};
 
+/// Bitmask of operator algebra families present in an operator's tensor factors.
+///
+/// Replaces a single boolean `modes` flag so Pauli, fermion (CAR), boson (CCR), Majorana,
+/// spin-$S$, and non-abelian group-qudit factors remain distinguishable under tensor
+/// products and sums.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct AlgFactors(pub u8);
+
+impl AlgFactors {
+    pub const EMPTY: Self = Self(0);
+    pub const PAULI: Self = Self(1 << 0);
+    pub const FERMION: Self = Self(1 << 1);
+    pub const BOSON: Self = Self(1 << 2);
+    pub const MAJORANA: Self = Self(1 << 3);
+    pub const SPIN: Self = Self(1 << 4);
+    pub const GROUP_QUDIT: Self = Self(1 << 5);
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn contains(self, flag: Self) -> bool {
+        (self.0 & flag.0) == flag.0
+    }
+
+    /// True if any non-Pauli operator factor (fermion, boson, Majorana, spin, group qudit)
+    /// is present, so the Pauli bicharacter alone cannot decide exchange with another
+    /// non-Pauli operator.
+    pub const fn has_non_pauli(self) -> bool {
+        (self.0 & !Self::PAULI.0) != 0
+    }
+}
+
+/// Fermion parity sectors present in an operator (a non-empty subset of `{Even, Odd}`).
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ParitySet {
+    #[default]
+    Even,
+    Odd,
+    Mixed,
+}
+
+impl ParitySet {
+    pub const fn from_grade(grade: Grade) -> Self {
+        match grade {
+            Grade::Even => Self::Even,
+            Grade::Odd => Self::Odd,
+        }
+    }
+
+    pub const fn from_opt_grade(grade: Option<Grade>) -> Self {
+        match grade {
+            Some(Grade::Even) => Self::Even,
+            Some(Grade::Odd) => Self::Odd,
+            None => Self::Mixed,
+        }
+    }
+
+    pub const fn is_even(self) -> bool {
+        matches!(self, Self::Even)
+    }
+
+    pub const fn is_odd(self) -> bool {
+        matches!(self, Self::Odd)
+    }
+
+    /// True if the operator has an even-parity component (purely even or mixed).
+    pub const fn contains_even(self) -> bool {
+        matches!(self, Self::Even | Self::Mixed)
+    }
+
+    /// Tensor product of parity sectors.
+    pub const fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Even, x) | (x, Self::Even) => x,
+            (Self::Odd, Self::Odd) => Self::Even,
+            (Self::Mixed, _) | (_, Self::Mixed) => Self::Mixed,
+        }
+    }
+
+    /// Direct sum of parity sectors.
+    pub const fn union(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Even, Self::Even) => Self::Even,
+            (Self::Odd, Self::Odd) => Self::Odd,
+            _ => Self::Mixed,
+        }
+    }
+}
+
 /// Representation labels of an operator, one per grading symmetry.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Reps {
     /// Character of the Pauli grading group ℤ₂^{2n}; a direct sum when mixed.
     pub pauli: GradeSet,
-    /// The operator contains a fermion, boson or Majorana mode factor. The Pauli grading
-    /// then covers only the Pauli (spin) factor and says nothing about how the mode
-    /// factors exchange: a missing grade means "unknown", never "commutes". Bosons are
-    /// parity-even with identity grade, so `parity` alone cannot tell them from Pauli
-    /// operators.
+    /// Algebra families present in this operator (Pauli, fermion, boson, Majorana, spin,
+    /// group qudit). The Pauli bicharacter only covers the Pauli factor.
     #[serde(default)]
-    pub modes: bool,
-    /// Fermion parity character.
-    pub parity: Grade,
+    pub factors: AlgFactors,
+    /// Fermion parity sectors present in this operator (`Even`, `Odd`, or `Mixed`).
+    pub parity: ParitySet,
     /// Element of the fusion ring: the anyon charge, a direct sum of channels.
     pub anyon: ChargeSet,
     /// Dimension, 𝒫/𝒯 characters and O(3) vector type: superselected labels.
@@ -72,18 +159,41 @@ impl Reps {
     pub fn trivial() -> Self {
         Self {
             pauli: GradeSet::identity(),
-            modes: false,
-            parity: Grade::Even,
+            factors: AlgFactors::EMPTY,
+            parity: ParitySet::Even,
             anyon: ChargeSet::trivial(),
             spacetime: StrictIndices::default(),
         }
     }
 
+    /// True if this operator contains any non-Pauli mode/algebra factor.
+    pub const fn has_modes(&self) -> bool {
+        self.factors.has_non_pauli()
+    }
+
     /// A single fermion mode `c` / `c†`: parity-odd, trivial in every other component.
     pub fn fermion_mode() -> Self {
         Self {
-            modes: true,
-            parity: Grade::Odd,
+            factors: AlgFactors::FERMION,
+            parity: ParitySet::Odd,
+            ..Self::trivial()
+        }
+    }
+
+    /// A single boson mode `b` / `b†`: parity-even, non-Pauli mode factor.
+    pub fn boson_mode() -> Self {
+        Self {
+            factors: AlgFactors::BOSON,
+            parity: ParitySet::Even,
+            ..Self::trivial()
+        }
+    }
+
+    /// A single Majorana mode `γ`: parity-odd, non-Pauli mode factor.
+    pub fn majorana_mode() -> Self {
+        Self {
+            factors: AlgFactors::MAJORANA,
+            parity: ParitySet::Odd,
             ..Self::trivial()
         }
     }
@@ -92,6 +202,7 @@ impl Reps {
     pub fn pauli(grade: PauliGrade, charge: AnyonCharge) -> Self {
         Self {
             pauli: GradeSet::Single(grade),
+            factors: AlgFactors::PAULI,
             anyon: ChargeSet::Single(charge),
             ..Self::trivial()
         }
@@ -111,7 +222,7 @@ impl Reps {
         }
         Self {
             pauli: pauli.unwrap_or_else(GradeSet::identity),
-            modes: self.modes || other.modes,
+            factors: self.factors.union(other.factors),
             parity: self.parity.combine(other.parity),
             anyon: self.anyon.fuse_pairwise(theory, &other.anyon),
             spacetime: self.spacetime.mul(&other.spacetime),
@@ -119,8 +230,9 @@ impl Reps {
     }
 
     /// Representation content of a sum: the direct sum in every ring. Spacetime labels
-    /// are superselected (`E0510`, `E0521`, `E0520` when they differ). A sum of parity
-    /// sectors is recorded as odd, which is conservative for every rule that reads it.
+    /// are superselected (`E0510`, `E0521`, `E0520` when they differ). A sum of distinct
+    /// parity sectors is recorded as [`ParitySet::Mixed`], so `T-Ham` still rejects it while
+    /// superselection does not falsely certify a zero expectation value.
     #[allow(clippy::result_large_err)]
     pub fn direct_sum(
         &self,
@@ -130,12 +242,8 @@ impl Reps {
     ) -> Result<Self, Diagnostic> {
         Ok(Self {
             pauli: self.pauli.union(&other.pauli),
-            modes: self.modes || other.modes,
-            parity: if self.parity == other.parity {
-                self.parity
-            } else {
-                Grade::Odd
-            },
+            factors: self.factors.union(other.factors),
+            parity: self.parity.union(other.parity),
             anyon: self.anyon.union(&other.anyon),
             spacetime: check_strict_add(units, &self.spacetime, &other.spacetime, span)?,
         })
@@ -147,7 +255,12 @@ impl Reps {
     /// Pauli operators are parity-even and act on another tensor factor, so they commute
     /// with every mode operator.
     pub fn exchange(&self, other: &Self) -> Exchange {
-        if self.modes && other.modes {
+        if self.has_modes() && other.has_modes() {
+            return Exchange::Unknown;
+        }
+        if self.factors.contains(AlgFactors::GROUP_QUDIT)
+            || other.factors.contains(AlgFactors::GROUP_QUDIT)
+        {
             return Exchange::Unknown;
         }
         let mut common: Option<Phase> = None;
@@ -180,7 +293,7 @@ impl Reps {
             },
             Exchange::Mixed => None,
         };
-        if self.modes || other.modes {
+        if self.has_modes() || other.has_modes() {
             verdict.filter(|&z| z)
         } else {
             verdict
@@ -194,6 +307,6 @@ impl Reps {
     /// The Pauli grading is not consulted: it is a grading of the algebra, not a symmetry
     /// of states.
     pub fn superselection_allows<T: AnyonTheory>(&self, theory: &T) -> bool {
-        self.parity == Grade::Even && self.anyon.net_charges(theory).iter().any(|q| q.0 == 0)
+        self.parity.contains_even() && self.anyon.net_charges(theory).iter().any(|q| q.0 == 0)
     }
 }

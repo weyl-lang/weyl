@@ -23,24 +23,25 @@ pub use bdy::{
     syndrome_hits, synth_syndrome, synth_syndrome_at_row, verify_boundary_condensation,
 };
 pub use combinators::{
-    AbelianTheory, CondenseError, check_admissible, erase_model_to_op, hermitian_op_skeleton,
-    rule_boundary_terms, rule_couple, rule_dual, rule_gauge, rule_stack,
+    AbelianTheory, CondenseError, PauliString, Translations, check_admissible,
+    check_bond_isomorphism, check_op_admissible, erase_model_to_op, hermitian_op_skeleton,
+    rule_boundary_terms, rule_couple, rule_dual, rule_dual_op, rule_gauge, rule_stack,
 };
 pub use err::{
     EpiKind, EpiMethod, EpiSource, Err, ErrLattice, ExponentVector, RuntimeUncertainty, Trunc,
-    Valuation, ValueInfo, VarSet, add_err, mul_err,
+    Valuation, ValueInfo, VarSet, add_err, div_err, mul_err,
 };
 pub use fiber::{Quantity, Slot, SpinGroup, SpinGroupElem, SpinGroupError, TensorTy};
 pub use irrep::{
     LatticeHarmonic, RepTy, check_irrep_claim, expectation_forbidden, matrix_element_forbidden,
 };
-pub use reps::{Exchange, Reps};
+pub use reps::{AlgFactors, Exchange, ParitySet, Reps};
 pub use rules::{
     PcutTermInfo, ScalarClass, SymmetrySpec, UnitContext, check_div_operand, check_hermitian_local,
     check_pcut, check_require_epistemic, check_require_trunc, check_scalar_add, check_strict_add,
     check_symmetry_invariance, check_transcendental_arg, synth_add, synth_add_in_units, synth_comm,
     synth_comm_in, synth_fermion_gen, synth_gen, synth_mul, synth_mul_in, synth_scale,
-    synth_select_braket, synth_select_expectation,
+    synth_select_braket, synth_select_expectation, synth_select_expectation_with_herm,
 };
 pub use traits::{
     AbelianTopoTheory, AlgebraFamily, ChargeTheory, DoubleTopoTheory, GenSpec, GradingGroup,
@@ -50,7 +51,7 @@ pub use ty::{
     AlgId, AnyonCharge, CellOffset, ChargeSet, CovTy, DimVec, FunctionalTy, GradeSet, HamTy, Herm,
     IndexKind, IndexMismatch, IndexRegistry, IndexVal, Kind, ModelTy, NonUniqueFusion, OpTy,
     OpTyId, Parity, PauliGrade, RatExp, RegionClassId, ScalarTy, StateTy, StrictIndices,
-    SuppTemplate, TheoryTy, TopoIndex, Ty, TypeInterner, Typed, VectorKind, fuse_unique,
+    SuppTemplate, TheoryTy, TopoIndex, Ty, TypeInterner, Typed, VectorKind, ZeroOf, fuse_unique,
 };
 
 #[cfg(test)]
@@ -302,7 +303,7 @@ mod tests {
             check_transcendental_arg(
                 &units,
                 "cos",
-                &Ty::Scalar(ScalarTy::Real),
+                &Typed::exact(Ty::Scalar(ScalarTy::Real)),
                 &ka,
                 Span::dummy()
             )
@@ -312,7 +313,7 @@ mod tests {
             check_transcendental_arg(
                 &units,
                 "cos",
-                &Ty::Scalar(ScalarTy::Real),
+                &Typed::exact(Ty::Scalar(ScalarTy::Real)),
                 &wavevec,
                 Span::dummy()
             )
@@ -321,15 +322,24 @@ mod tests {
             DiagCode::E0510
         );
         assert_eq!(
-            check_transcendental_arg(&units, "log", &Ty::Zero, &ka, Span::dummy())
-                .unwrap_err()
-                .code,
+            check_transcendental_arg(
+                &units,
+                "log",
+                &Typed::exact(Ty::scalar_zero(StrictIndices::default())),
+                &ka,
+                Span::dummy()
+            )
+            .unwrap_err()
+            .code,
             DiagCode::E0530
         );
         assert_eq!(
-            check_div_operand(&Ty::Zero, Span::dummy())
-                .unwrap_err()
-                .code,
+            check_div_operand(
+                &Typed::exact(Ty::scalar_zero(StrictIndices::default())),
+                Span::dummy()
+            )
+            .unwrap_err()
+            .code,
             DiagCode::E0530
         );
 
@@ -367,8 +377,8 @@ mod tests {
             supp: SuppTemplate::default(),
             reps: crate::reps::Reps {
                 pauli: GradeSet::identity(),
-                modes: false,
-                parity: weyl_canonical::Grade::Even,
+                factors: crate::reps::AlgFactors::PAULI,
+                parity: crate::reps::ParitySet::Even,
                 anyon: ChargeSet::trivial(),
                 spacetime: StrictIndices::scalar_even([0, 0, 0, 0]),
             },
@@ -535,5 +545,58 @@ mod tests {
         let energy = reg.dim_unit("energy").unwrap();
         let temp = reg.dim_unit("temperature").unwrap();
         assert!(ext_units.dim_eq(&energy, &temp));
+
+        // Row reduction must be order-independent: inserting [0, 1] then [1, 1] spans [1, 0].
+        let mut u = UnitContext::new();
+        u.add_relation_vec(vec![0, 1]);
+        u.add_relation_vec(vec![1, 1]);
+        assert!(u.is_in_span_vec(&[1, 0]));
+
+        // Large modular strict index addition must not overflow u32.
+        let big = IndexVal::Mod {
+            value: 3_000_000_000,
+            modulus: 4_000_000_000,
+        };
+        assert_eq!(
+            big.mul(&big),
+            Some(IndexVal::Mod {
+                value: 2_000_000_000,
+                modulus: 4_000_000_000,
+            })
+        );
+
+        // Dividing O(x^4) by x must decrease precision to O(x^3), never increase to O(x^5).
+        let a = ValueInfo::with_err(
+            Err::perturbative(Trunc::box_trunc(&[("x", 4)])),
+            Valuation::constant(),
+        );
+        let b = ValueInfo::with_err(Err::exact(), Valuation::of_var("x", 1));
+        assert_eq!(div_err(&a, &b).trunc, Trunc::box_trunc(&[("x", 3)]));
+
+        // Odd transcendentals preserve odd parity; antiunitary T selection requires Hermiticity.
+        let mut t_odd = StrictIndices::scalar_even([0, 0, 0, 0]);
+        t_odd.t_parity = Some(Parity::Odd);
+        let sin_res = check_transcendental_arg(
+            &UnitContext::new(),
+            "sin",
+            &Typed::exact(Ty::Scalar(ScalarTy::Real)),
+            &t_odd,
+            Span::dummy(),
+        )
+        .unwrap();
+        assert_eq!(sin_res.t_parity, Some(Parity::Odd));
+
+        let tr = SymmetrySpec {
+            name: "𝒯".into(),
+            has_inversion: false,
+            has_time_reversal: true,
+            generators: vec!["𝒯".into()],
+        };
+        assert!(synth_select_expectation_with_herm(
+            &t_odd, true, true, true, &tr
+        ));
+        assert!(!synth_select_expectation_with_herm(
+            &t_odd, true, true, false, &tr
+        ));
     }
 }

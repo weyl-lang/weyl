@@ -87,10 +87,33 @@ impl SpinGroupElem {
     }
 
     /// A linear operation rotates spin properly; an antilinear one reverses it as well.
-    /// Anything else (reversing spin without conjugation) is not a symmetry operation of
-    /// quantum mechanics.
+    /// Both spin and space matrices must be signed permutation matrices (one `±1` per row
+    /// and column).
     pub fn is_physical(&self) -> bool {
-        mat_det(&self.spin) == if self.antilinear { -1 } else { 1 }
+        let is_signed_perm = |m: &Mat3| -> bool {
+            let mut col_used = [false; 3];
+            for row in m {
+                let mut found = None;
+                for (c, &v) in row.iter().enumerate() {
+                    if v == 1 || v == -1 {
+                        if found.is_some() || col_used[c] {
+                            return false;
+                        }
+                        found = Some(c);
+                        col_used[c] = true;
+                    } else if v != 0 {
+                        return false;
+                    }
+                }
+                if found.is_none() {
+                    return false;
+                }
+            }
+            true
+        };
+        is_signed_perm(&self.spin)
+            && is_signed_perm(&self.space)
+            && mat_det(&self.spin) == if self.antilinear { -1 } else { 1 }
     }
 
     /// The matrix by which momentum transforms.
@@ -360,107 +383,113 @@ impl SpinGroup {
         })
     }
 
-    /// The group average of each basis tensor of `quantity`: row `J` is the invariant
-    /// projection of the basis tensor `e_J`, as coefficients over all components.
-    fn projector(&self, quantity: &Quantity) -> Vec<Vec<Rational>> {
+    /// `T-Select`: whether symmetry forces the combination `Σ c_I T_I` of components of
+    /// `quantity` to vanish. Each component is `(indices, coefficient)`, one index
+    /// (0, 1, 2 for x, y, z) per slot, response slots before field slots.
+    pub fn forbids(&self, quantity: &Quantity, combination: &[(Vec<u8>, Rational)]) -> bool {
         let rank = quantity.rank();
-        let size = 3usize.pow(rank as u32);
         let split = quantity.transposition();
         let acting: Vec<&SpinGroupElem> = self
             .elements
             .iter()
             .filter(|g| !g.antilinear || quantity.constrained_by_antilinear())
             .collect();
-        let weight = Rational::new_i64(1, acting.len() as i64).expect("the identity acts");
-        let mut rows = vec![vec![Rational::zero(); size]; size];
-        for (j, row) in rows.iter_mut().enumerate() {
-            let index = decode(j, rank);
+        // Sparse action of Σ_{g ∈ acting} ρ(g)ᵀ on `combination`: avoids allocating 3^rank × 3^rank.
+        // Note: `forbids` checks `P^T c = 0`, where `P_{j,i} = (1/|G|) Σ_g ρ(g)_{i,j}`, so
+        // `(P^T c)_j = (1/|G|) Σ_g Σ_k c_k ρ(g)_{I_k, j}`.
+        let mut accum: std::collections::BTreeMap<Vec<u8>, Rational> =
+            std::collections::BTreeMap::new();
+        for (index, c) in combination {
+            assert_eq!(index.len(), rank, "one index per tensor slot");
+            if c.is_zero() {
+                continue;
+            }
             for g in &acting {
-                // Signed permutation matrices send a basis tensor to ± a basis tensor.
                 let mut sign = quantity.scalar_sign(g);
-                let mut image = vec![0u8; rank];
-                for (slot, (kind, axis)) in quantity.slots().zip(&index).enumerate() {
-                    let m = kind.matrix(g);
-                    let row_of = (0..3)
-                        .find(|r| m[*r][*axis as usize] != 0)
-                        .expect("an orthogonal matrix has no zero column");
-                    sign *= i32::from(m[row_of][*axis as usize]);
-                    image[slot] = row_of as u8;
-                }
+                // Invert the rotation/matrix action to find the unique `j` with ρ(g)_{index, j} != 0.
+                let mut unrotated = index.clone();
                 if g.antilinear
                     && let Some(cut) = split
                 {
-                    // Onsager: χ_AB ↦ χ_BA, exchange the response and field blocks.
-                    image.rotate_left(cut);
+                    unrotated.rotate_right(cut);
                 }
-                let i = encode(&image);
-                let delta = if sign > 0 {
-                    weight.clone()
-                } else {
-                    -weight.clone()
-                };
-                row[i] = &row[i] + &delta;
+                let mut preimage = vec![0u8; rank];
+                for (slot, (kind, &row)) in quantity.slots().zip(&unrotated).enumerate() {
+                    let m = kind.matrix(g);
+                    let col = (0..3)
+                        .find(|&col| m[row as usize][col] != 0)
+                        .expect("an orthogonal matrix has no zero row");
+                    sign *= i32::from(m[row as usize][col]);
+                    preimage[slot] = col as u8;
+                }
+                let delta = if sign > 0 { c.clone() } else { -c.clone() };
+                accum
+                    .entry(preimage)
+                    .and_modify(|v| *v = &*v + &delta)
+                    .or_insert(delta);
             }
         }
-        rows
-    }
-
-    /// `T-Select`: whether symmetry forces the combination `Σ c_I T_I` of components of
-    /// `quantity` to vanish. Each component is `(indices, coefficient)`, one index
-    /// (0, 1, 2 for x, y, z) per slot, response slots before field slots.
-    pub fn forbids(&self, quantity: &Quantity, combination: &[(Vec<u8>, Rational)]) -> bool {
-        let rank = quantity.rank();
-        let projector = self.projector(quantity);
-        projector.iter().all(|row| {
-            combination
-                .iter()
-                .fold(Rational::zero(), |acc, (index, c)| {
-                    assert_eq!(index.len(), rank, "one index per tensor slot");
-                    &acc + &(c * &row[encode(index)])
-                })
-                .is_zero()
-        })
+        accum.values().all(Rational::is_zero)
     }
 
     /// The number of independent components of `quantity` that symmetry allows.
+    ///
+    /// Uses `rank(P) = Tr(P) = (1/|G|) Σ_{g ∈ G} Tr(ρ(g))` in O(|G| · rank) time and O(1)
+    /// memory instead of materializing the `3^rank × 3^rank` projector matrix.
     pub fn independent_components(&self, quantity: &Quantity) -> usize {
-        rank_of(self.projector(quantity))
-    }
-}
-
-fn encode(index: &[u8]) -> usize {
-    index.iter().fold(0, |acc, i| acc * 3 + usize::from(*i))
-}
-
-fn decode(mut code: usize, rank: usize) -> Vec<u8> {
-    let mut out = vec![0u8; rank];
-    for slot in out.iter_mut().rev() {
-        *slot = (code % 3) as u8;
-        code /= 3;
-    }
-    out
-}
-
-fn rank_of(mut rows: Vec<Vec<Rational>>) -> usize {
-    let cols = rows.first().map_or(0, Vec::len);
-    let mut rank = 0;
-    for col in 0..cols {
-        let Some(found) = (rank..rows.len()).find(|r| !rows[*r][col].is_zero()) else {
-            continue;
-        };
-        rows.swap(rank, found);
-        let pivot = rows[rank].clone();
-        for (r, row) in rows.iter_mut().enumerate() {
-            if r != rank && !row[col].is_zero() {
-                let factor = &row[col] / &pivot[col];
-                for (x, p) in row.iter_mut().zip(&pivot) {
-                    *x = &*x - &(&factor * p);
+        let rank = quantity.rank();
+        let split = quantity.transposition();
+        let acting: Vec<&SpinGroupElem> = self
+            .elements
+            .iter()
+            .filter(|g| !g.antilinear || quantity.constrained_by_antilinear())
+            .collect();
+        let slots: Vec<Slot> = quantity.slots().collect();
+        let mut total_trace = Rational::zero();
+        for g in &acting {
+            let mut tr = Rational::from_i64(i64::from(quantity.scalar_sign(g)));
+            if g.antilinear
+                && let Some(cut) = split
+                && rank > 0
+            {
+                let mut visited = vec![false; rank];
+                for start in 0..rank {
+                    if visited[start] {
+                        continue;
+                    }
+                    // On a cycle s -> (s + rank - cut) % rank, image[new_s] = M_{s} index[s]
+                    // where new_s = (s + rank - cut) % rank. Multiplying the 3×3 matrices along
+                    // the cycle and taking the trace gives the exact fixed-point sum.
+                    let mut prod = [[1i64, 0, 0], [0, 1, 0], [0, 0, 1]];
+                    let mut cur = start;
+                    while !visited[cur] {
+                        visited[cur] = true;
+                        let m = slots[cur].matrix(g);
+                        let mut next_prod = [[0i64; 3]; 3];
+                        for r in 0..3 {
+                            for c in 0..3 {
+                                next_prod[r][c] =
+                                    (0..3).map(|k| i64::from(m[r][k]) * prod[k][c]).sum();
+                            }
+                        }
+                        prod = next_prod;
+                        cur = (cur + rank - cut) % rank;
+                    }
+                    let cycle_tr = prod[0][0] + prod[1][1] + prod[2][2];
+                    tr = &tr * &Rational::from_i64(cycle_tr);
+                }
+            } else {
+                for slot in &slots {
+                    let m = slot.matrix(g);
+                    let slot_tr = i64::from(m[0][0]) + i64::from(m[1][1]) + i64::from(m[2][2]);
+                    tr = &tr * &Rational::from_i64(slot_tr);
                 }
             }
+            total_trace = &total_trace + &tr;
         }
-        rank += 1;
+        let dim = &total_trace / &Rational::from_i64(acting.len() as i64);
+        dim.to_f64().round() as usize
     }
-    rank
 }
 
 /// The fiber a tensor index lives in.

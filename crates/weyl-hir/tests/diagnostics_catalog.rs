@@ -606,3 +606,84 @@ fn registered_strict_index_and_base_dimension() {
         vec![DiagCode::E0510]
     );
 }
+
+#[test]
+fn blind_spot_fixes_end_to_end_hir() {
+    let parse_and_elab = |src: &str| {
+        let parsed = parse(src, FileId(0));
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        elaborate(&parsed.syntax(), FileId(0))
+    };
+
+    // 1. Theorem 5 (Exact non-interference): division propagates denominator epistemic error.
+    let div_src = format!(
+        "{BENCHMARK}\n\
+         define inv_xc ≔ 1 / x_c\n\
+         claim inv_xc = 1\n"
+    );
+    let div_res = parse_and_elab(&div_src);
+    assert!(
+        !div_res.module.types.named_types["inv_xc"]
+            .err
+            .epi
+            .is_exact(),
+        "1 / x_c must retain epistemic error from x_c"
+    );
+    assert!(
+        div_res
+            .diagnostics
+            .iter()
+            .any(|d| d.code == DiagCode::E0330),
+        "claim inv_xc = 1 must be rejected with E0330, got {:?}",
+        div_res.diagnostics
+    );
+
+    // 2. Structured `given` identity parser: compound dimensions work; unknown modifiers fail E0101;
+    //    substrings like "t-odd" inside unrelated words do not falsely trigger parity.
+    let compound = parse_and_elab(
+        "given F : energy per length\n\
+         given f : force\n\
+         define sum ≔ F + f\n",
+    );
+    assert!(
+        compound.diagnostics.is_empty(),
+        "{:?}",
+        compound.diagnostics
+    );
+
+    let bogus_mod = parse_and_elab("given t : energy, bogus_modifier\n");
+    assert!(
+        bogus_mod
+            .diagnostics
+            .iter()
+            .any(|d| d.code == DiagCode::E0101),
+        "unknown modifier in physical given must fail E0101, got {:?}",
+        bogus_mod.diagnostics
+    );
+
+    // 3. Bound sum index shadowing a declared `given` scalar parameter fails E0210.
+    let shadow = parse_and_elab(
+        "given Λ : open chain of 2 sites\n\
+         given σ : qubit on vertices(Λ)\n\
+         given a : length\n\
+         define H ≔ Σ_a σˣ_a\n",
+    );
+    assert!(
+        shadow.diagnostics.iter().any(|d| d.code == DiagCode::E0210),
+        "sum binder shadowing `given a : length` must fail E0210, got {:?}",
+        shadow.diagnostics
+    );
+
+    // 4. Combinator hygiene: `gauge ℤ₂` works even when user declares `given v : real number`.
+    let hygienic = parse_and_elab(
+        "given Λ : square lattice on a cylinder (circumference L, height W)\n\
+         given J : positive integer\n\
+         given v : real number\n\
+         define bulk ≔ gauge ℤ₂ in (J · paramagnet on vertices(Λ)) with flux energy J\n",
+    );
+    assert!(
+        hygienic.diagnostics.is_empty(),
+        "hygienic combinator expansion must not collide with user `given v`: {:?}",
+        hygienic.diagnostics
+    );
+}

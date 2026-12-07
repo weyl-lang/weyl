@@ -19,8 +19,14 @@ use crate::sir::{
     ParamPoly, PassNode, SirModel, TermTags, TermTemplate, TopoData, ValueKind,
 };
 
-/// Deterministically lower a typed [`HirModule`] to `(SirModel, DeriveGraph)`.
-pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
+/// Lower a specific `expand <expand_name> ≔ … of H around H₀` declaration to its own
+/// [`SirModel`], so multi-expansion files never evaluate a second expansion against the
+/// first expansion's Hamiltonian split.
+pub fn lower_sir_for_expand(hir: &HirModule, expand_name: &str) -> SirModel {
+    lower_sir_model(hir, Some(expand_name))
+}
+
+fn lower_sir_model(hir: &HirModule, expand_name: Option<&str>) -> SirModel {
     let mut lattice_name = SmolStr::new("Λ");
     let mut lattice_desc = String::new();
     let mut boundaries = Vec::new();
@@ -28,66 +34,64 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
 
     for (_, item) in hir.items.iter() {
         let Item::Given(g) = item else { continue };
-        {
-            match &g.identity {
-                GivenIdentity::Lattice { description } => {
-                    if let Some(n) = g.names.first() {
-                        lattice_name = n.clone();
-                    }
-                    lattice_desc = description.clone();
+        match &g.identity {
+            GivenIdentity::Lattice { description } => {
+                if let Some(n) = g.names.first() {
+                    lattice_name = n.clone();
                 }
-                GivenIdentity::Boundary {
-                    termination,
-                    description,
-                    ..
-                } => {
-                    if let Some(n) = g.names.first() {
-                        boundaries.push(BoundarySpec {
-                            name: n.clone(),
-                            kind: SmolStr::new(format!("{termination:?}").to_lowercase()),
-                            description: description.clone(),
-                        });
-                    }
-                }
-                GivenIdentity::TopoOrder {
-                    group_name,
-                    excitations,
-                } => {
-                    let theory = query::theory_of(hir);
-                    let double = theory.inner();
-                    let lags: Vec<Vec<String>> = double
-                        .lagrangians()
-                        .into_iter()
-                        .map(|sub| {
-                            sub.elements
-                                .into_iter()
-                                .map(|a| double.anyon_name(a).to_string())
-                                .collect()
-                        })
-                        .collect();
-                    topo = Some(TopoData {
-                        theory_name: SmolStr::new(format!("D({group_name})")),
-                        group_name: group_name.clone(),
-                        lagrangian_subgroups: lags,
-                        excitations: excitations.clone(),
+                lattice_desc = description.clone();
+            }
+            GivenIdentity::Boundary {
+                termination,
+                description,
+                ..
+            } => {
+                if let Some(n) = g.names.first() {
+                    boundaries.push(BoundarySpec {
+                        name: n.clone(),
+                        kind: SmolStr::new(format!("{termination:?}").to_lowercase()),
+                        description: description.clone(),
                     });
                 }
-                _ => {}
             }
+            GivenIdentity::TopoOrder {
+                group_name,
+                excitations,
+            } => {
+                let theory = query::theory_of(hir);
+                let double = theory.inner();
+                let lags: Vec<Vec<String>> = double
+                    .lagrangians()
+                    .into_iter()
+                    .map(|sub| {
+                        sub.elements
+                            .into_iter()
+                            .map(|a| double.anyon_name(a).to_string())
+                            .collect()
+                    })
+                    .collect();
+                topo = Some(TopoData {
+                    theory_name: SmolStr::new(format!("D({group_name})")),
+                    group_name: group_name.clone(),
+                    lagrangian_subgroups: lags,
+                    excitations: excitations.clone(),
+                });
+            }
+            _ => {}
         }
     }
 
     // Translation-invariant templates. The split into H₀ and V follows the `expand … of H
     // around H₀` declaration; without one, the conventional names are used.
     let theory = query::theory_of(hir);
-    let (h0_terms, v_terms) = split_hamiltonian(hir);
+    let (h0_terms, v_terms, v_overrides) = split_hamiltonian_for(hir, expand_name);
     let dq = query::delta_q_table(hir, &hir.catalog, &theory, &h0_terms, &v_terms);
     let mut terms = Vec::new();
     for term in &h0_terms {
-        push_templates(hir, term, true, &dq, &mut terms);
+        push_templates(hir, term, None, true, &dq, &mut terms);
     }
-    for term in &v_terms {
-        push_templates(hir, term, false, &dq, &mut terms);
+    for (term, override_coeff) in v_terms.iter().zip(v_overrides) {
+        push_templates(hir, term, override_coeff, false, &dq, &mut terms);
     }
 
     // Fermion terms have no Pauli template; their model is `SirModel::fermi`.
@@ -95,7 +99,7 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
         terms.retain(|t| !t.local.factors.is_empty());
     }
 
-    let model = SirModel {
+    SirModel {
         name: hir
             .model_title
             .clone()
@@ -108,7 +112,12 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
         terms,
         topo,
         fermi: hir.sw_models.clone(),
-    };
+    }
+}
+
+/// Deterministically lower a typed [`HirModule`] to `(SirModel, DeriveGraph)`.
+pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
+    let model = lower_sir_model(hir, None);
 
     // Build topologically ordered DeriveGraph from `expand`, `estimate`, `compare`
     let mut graph = DeriveGraph::default();
@@ -321,29 +330,150 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
     (model, graph)
 }
 
-/// Split the model Hamiltonian into unperturbed and perturbation terms.
-fn split_hamiltonian(hir: &HirModule) -> (Vec<HamTerm>, Vec<HamTerm>) {
+fn poly_sub(a: &ParamPoly, b: &ParamPoly) -> ParamPoly {
+    let mut map: std::collections::BTreeMap<std::collections::BTreeMap<SmolStr, u32>, Rational> =
+        std::collections::BTreeMap::new();
+    for (m, c) in &a.terms {
+        let slot = map.entry(m.clone()).or_insert_with(Rational::zero);
+        *slot = slot.clone() + c.clone();
+    }
+    for (m, c) in &b.terms {
+        let slot = map.entry(m.clone()).or_insert_with(Rational::zero);
+        *slot = slot.clone() - c.clone();
+    }
+    ParamPoly {
+        terms: map.into_iter().filter(|(_, c)| !c.is_zero()).collect(),
+    }
+}
+
+fn poly_neg(p: &ParamPoly) -> ParamPoly {
+    ParamPoly {
+        terms: p
+            .terms
+            .iter()
+            .map(|(m, c)| (m.clone(), -c.clone()))
+            .collect(),
+    }
+}
+
+/// Canonical structural identity of a Hamiltonian term body, independent of arena `ExprId`,
+/// so `H₀ = Z` and `H = Z + x X` recognize that both occurrences of `Z` are the same operator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TermBodyKey {
+    Family(SmolStr),
+    Pauli(
+        RegionClassId,
+        weyl_canonical::Phase,
+        std::collections::BTreeMap<(weyl_types::CellOffset, SmolStr), weyl_canonical::PauliAxis>,
+    ),
+    Expr(ExprId),
+}
+
+fn term_body_key(hir: &HirModule, term: &HamTerm) -> TermBodyKey {
+    if let Expr::Ref { name, .. } = &hir.exprs[term.body]
+        && let Some(fam) = query::family(hir, name)
+    {
+        return TermBodyKey::Family(fam.name.clone());
+    }
+    if query::product_contains_sum(hir, term.body) {
+        return TermBodyKey::Expr(term.body);
+    }
+    let op_ty = get_op_ty(hir, term.body);
+    let region = match &term.domain {
+        Some(DomainExpr::Cells(b)) => hir.lattice.region_of(b),
+        _ => None,
+    }
+    .or(op_ty.as_ref().map(|o| o.supp.region))
+    .unwrap_or(RegionClassId(0));
+    if let Some((phase, factors)) = query::pauli_expr_phase(hir, term.body, 0) {
+        return TermBodyKey::Pauli(region, phase, factors);
+    }
+    if let Some(op) = op_ty
+        && let GradeSet::Single(g) = &op.reps.pauli
+    {
+        return TermBodyKey::Pauli(region, weyl_canonical::Phase::One, g.factors.clone());
+    }
+    TermBodyKey::Expr(term.body)
+}
+
+/// Split the model Hamiltonian into unperturbed and perturbation terms for either a specific
+/// `expand <name>` declaration or the first `expand` declaration when `expand_name` is `None`.
+fn split_hamiltonian_for(
+    hir: &HirModule,
+    expand_name: Option<&str>,
+) -> (Vec<HamTerm>, Vec<HamTerm>, Vec<Option<ParamPoly>>) {
     let ref_name = |id: ExprId| match &hir.exprs[id] {
         Expr::Ref { name, .. } => Some(name.clone()),
         _ => None,
     };
     for (_, item) in hir.items.iter() {
         let Item::Expand(exp) = item else { continue };
+        if expand_name.is_some_and(|n| exp.name != n) {
+            continue;
+        }
         let (Some(target), Some(around)) = (ref_name(exp.target), ref_name(exp.around)) else {
             continue;
         };
         let h0 = query::ham_terms(hir, &around);
-        let v = query::ham_terms(hir, &target)
-            .into_iter()
-            .filter(|t| !h0.iter().any(|u| u.body == t.body))
-            .collect();
-        return (h0, v);
+        let mut remaining: Vec<(HamTerm, TermBodyKey, Option<ParamPoly>)> =
+            query::ham_terms(hir, &target)
+                .into_iter()
+                .map(|t| {
+                    let key = term_body_key(hir, &t);
+                    let p = query::coeff_poly(hir, &t);
+                    (t, key, p)
+                })
+                .collect();
+        // Compute V = H - H₀ by matching canonical operator keys and domains, subtracting
+        // coefficients (and emitting -u into V when an H₀ term is absent from H).
+        // Never treat two failed `None` polynomial conversions as equal.
+        for u in &h0 {
+            let u_key = term_body_key(hir, u);
+            let u_poly = query::coeff_poly(hir, u);
+            if let Some(u_p) = u_poly {
+                if let Some(pos) = remaining.iter().position(|(t, t_key, t_poly)| {
+                    *t_key == u_key
+                        && t.domain == u.domain
+                        && t.extra_domains == u.extra_domains
+                        && t_poly.as_ref() == Some(&u_p)
+                }) {
+                    remaining.remove(pos);
+                } else if let Some(pos) = remaining.iter().position(|(t, t_key, t_poly)| {
+                    *t_key == u_key
+                        && t.domain == u.domain
+                        && t.extra_domains == u.extra_domains
+                        && t_poly.is_some()
+                }) {
+                    let diff = poly_sub(remaining[pos].2.as_ref().expect("checked"), &u_p);
+                    if diff.terms.is_empty() {
+                        remaining.remove(pos);
+                    } else {
+                        remaining[pos].2 = Some(diff);
+                    }
+                } else {
+                    remaining.push((u.clone(), u_key, Some(poly_neg(&u_p))));
+                }
+            } else if let Some(pos) = remaining.iter().position(|(t, t_key, _)| {
+                *t_key == u_key
+                    && t.domain == u.domain
+                    && t.extra_domains == u.extra_domains
+                    && t.sign == u.sign
+                    && t.coeffs == u.coeffs
+                    && t.recip_coeffs == u.recip_coeffs
+            }) {
+                remaining.remove(pos);
+            }
+        }
+        let (v, overrides): (Vec<_>, Vec<_>) =
+            remaining.into_iter().map(|(t, _, p)| (t, p)).unzip();
+        return (h0, v, overrides);
     }
     // Without an `expand … around H₀`, nothing is declared unperturbed.
     let v = query::model_hamiltonian(hir)
         .map(|h| query::ham_terms(hir, &h))
         .unwrap_or_default();
-    (Vec::new(), v)
+    let overrides = vec![None; v.len()];
+    (Vec::new(), v, overrides)
 }
 
 /// Human name of a region class for a term summed over `domain`.
@@ -371,6 +501,7 @@ fn region_name(hir: &HirModule, region: RegionClassId, domain: Option<&DomainExp
 fn push_templates(
     hir: &HirModule,
     term: &HamTerm,
+    coeff_override: Option<ParamPoly>,
     is_unperturbed: bool,
     dq: &query::DeltaQTable,
     out: &mut Vec<TermTemplate>,
@@ -382,8 +513,31 @@ fn push_templates(
     ) {
         return;
     }
-    let coeff = query::coeff_poly(hir, term)
-        .unwrap_or_else(|| ParamPoly::constant(Rational::from_i64(term.sign)));
+    let mut coeff = if !term.extra_domains.is_empty() {
+        ParamPoly::linear(
+            SmolStr::new(format!("__nested_sum_{}", term.name)),
+            Rational::from_i64(term.sign),
+        )
+    } else {
+        coeff_override
+            .or_else(|| query::coeff_poly(hir, term))
+            .unwrap_or_else(|| {
+                // Never silently turn a non-polynomial coefficient (e.g. `Z / J` or `cos(θ) Z`)
+                // into ±1; tag it with a distinct symbolic placeholder so downstream evaluators
+                // fail closed instead of evaluating the wrong coupling.
+                let label = if !term.recip_coeffs.is_empty() {
+                    let denoms: Vec<String> = term
+                        .recip_coeffs
+                        .iter()
+                        .map(|&id| crate::hir::format_expr(id, hir))
+                        .collect();
+                    format!("__nonpoly_recip_({})", denoms.join("*"))
+                } else {
+                    format!("__nonpoly_coeff_{}", term.name)
+                };
+                ParamPoly::linear(SmolStr::new(label), Rational::from_i64(term.sign))
+            })
+    };
     let op_ty = get_op_ty(hir, term.body);
     let herm = op_ty.as_ref().map(|o| o.herm).unwrap_or(Herm::Gen);
 
@@ -402,16 +556,34 @@ fn push_templates(
         Expr::Ref { name, .. } => query::family(hir, name),
         _ => None,
     };
+    let mut imaginary_pauli = false;
+    if family.is_none()
+        && let Some((phase, _)) = query::pauli_expr_phase(hir, term.body, 0)
+    {
+        match phase {
+            weyl_canonical::Phase::One => {}
+            weyl_canonical::Phase::MinusOne => coeff = poly_neg(&coeff),
+            weyl_canonical::Phase::I | weyl_canonical::Phase::MinusI => {
+                imaginary_pauli = true;
+            }
+        }
+    }
     let domain = term
         .domain
         .clone()
         .or_else(|| family.and_then(|f| family_domain(hir, &f.base)));
     let placements: Vec<(RegionClassId, Option<weyl_types::PauliGrade>)> = match family {
-        Some(fam) => fam
-            .templates
-            .iter()
-            .map(|(region, grade)| (*region, Some(grade.clone())))
-            .collect(),
+        Some(fam) => {
+            let filter_region = match &term.domain {
+                Some(DomainExpr::Cells(b)) => hir.lattice.region_of(b),
+                _ => None,
+            };
+            fam.templates
+                .iter()
+                .filter(|(region, _)| filter_region.is_none_or(|r| **region == r))
+                .map(|(region, grade)| (*region, Some(grade.clone())))
+                .collect()
+        }
         None => {
             let region = match &domain {
                 Some(DomainExpr::Cells(b)) => hir.lattice.region_of(b),
@@ -428,6 +600,22 @@ fn push_templates(
     };
 
     for (region, grade) in placements {
+        // Never lower an unexpanded mixed Pauli grade (e.g. `(X_a + Z_a) Z_b`) or a product
+        // containing an additive sum (e.g. `(X_a + X_a) Z_b`) silently as a unit/identity term.
+        let is_unexpanded = imaginary_pauli
+            || (family.is_none()
+                && (op_ty
+                    .as_ref()
+                    .is_some_and(|o| matches!(o.reps.pauli, GradeSet::Mixed(_)))
+                    || query::product_contains_sum(hir, term.body)));
+        let term_coeff = if is_unexpanded {
+            ParamPoly::linear(
+                SmolStr::new(format!("__mixed_pauli_{}", term.name)),
+                Rational::from_i64(term.sign),
+            )
+        } else {
+            coeff.clone()
+        };
         let factors: Vec<LocalFactor> = grade
             .iter()
             .flat_map(|g| g.factors.iter())
@@ -453,7 +641,7 @@ fn push_templates(
         };
         out.push(TermTemplate {
             name: term.name.clone(),
-            coeff: coeff.clone(),
+            coeff: term_coeff,
             local: LocalOp { factors },
             orbit: OrbitSpec {
                 region_name: region_name(hir, region, domain.as_ref()),

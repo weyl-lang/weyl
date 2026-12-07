@@ -7,7 +7,7 @@ use weyl_syntax::{DiagCode, Diagnostic, Span, SyntaxNode};
 use weyl_types::{
     IndexKind, IndexRegistry, IndexVal, Parity, StrictIndices, SymmetrySpec, Ty, VectorKind,
     check_require_epistemic, check_require_trunc, check_strict_add, check_symmetry_invariance,
-    check_transcendental_arg, synth_select_expectation,
+    check_transcendental_arg, synth_select_expectation_with_herm,
 };
 
 use super::Elaborator;
@@ -16,135 +16,253 @@ use crate::hir::{Expr, ExprId, GivenIdentity, Item, ItemId, RequireDecl, Require
 /// Functions whose argument must be a dimensionless scalar.
 pub(super) const TRANSCENDENTALS: [&str; 7] = ["cos", "sin", "tan", "exp", "log", "cosh", "sinh"];
 
+/// Result of parsing a physical identity description in a `given` declaration.
+#[derive(Debug, Clone)]
+pub(super) struct ParsedPhysicalIdentity {
+    pub strict: Option<StrictIndices>,
+    pub unknown_clauses: Vec<String>,
+}
+
+const BUILTIN_DIMS: [(&str, [i8; 4]); 11] = [
+    ("energy", [1, 0, 0, 0]),
+    ("length", [0, 1, 0, 0]),
+    ("time", [0, 0, 1, 0]),
+    ("charge", [0, 0, 0, 1]),
+    ("frequency", [0, 0, -1, 0]),
+    ("velocity", [0, 1, -1, 0]),
+    ("action", [1, 0, 1, 0]),
+    ("momentum", [1, -1, 1, 0]),
+    ("force", [1, -1, 0, 0]),
+    ("wavevector", [0, -1, 0, 0]),
+    ("dimensionless", [0, 0, 0, 0]),
+];
+
+/// Parse the physical identity written in a `given` type description, e.g.
+/// `energy`, `polar vector, 𝒯-even, 𝒫-odd`, `energy per Θ, valley 1`.
+///
+/// Uses a structured clause-and-token grammar rather than substring matching, and reports
+/// unrecognized clauses when a physical identity contains extra unknown modifiers.
+pub(super) fn parse_physical_identity_checked(
+    desc: &str,
+    registry: &IndexRegistry,
+) -> ParsedPhysicalIdentity {
+    // Strip trailing epistemic annotation (`± σ [from source]`) handled separately by the
+    // error-grade parser.
+    let desc = desc.split_once('±').map_or(desc, |(head, _)| head);
+    let mut found = false;
+    let mut dim = weyl_types::DimVec::zero();
+    let mut vector_kind = VectorKind::Scalar;
+    let mut t_parity = None;
+    let mut p_parity = None;
+    let mut is_spin_half = false;
+    let mut extra = std::collections::BTreeMap::new();
+    let mut unknown_clauses = Vec::new();
+
+    for raw_clause in desc.split(',') {
+        let clause = raw_clause.trim();
+        if clause.is_empty() {
+            continue;
+        }
+        let lower = clause.to_lowercase();
+        let tokens: Vec<&str> = lower
+            .split(|c: char| c.is_whitespace() || c == '=' || c == '·' || c == '*')
+            .filter(|t| !t.is_empty())
+            .collect();
+        if tokens.is_empty() {
+            continue;
+        }
+
+        // Exact parity clauses (no substring matching).
+        if tokens.len() == 1 {
+            match tokens[0] {
+                "𝒯-odd" | "t-odd" => {
+                    t_parity = Some(Parity::Odd);
+                    found = true;
+                    continue;
+                }
+                "𝒯-even" | "t-even" => {
+                    t_parity = Some(Parity::Even);
+                    found = true;
+                    continue;
+                }
+                "𝒫-odd" | "p-odd" => {
+                    p_parity = Some(Parity::Odd);
+                    found = true;
+                    continue;
+                }
+                "𝒫-even" | "p-even" => {
+                    p_parity = Some(Parity::Even);
+                    found = true;
+                    continue;
+                }
+                "pseudoscalar" => {
+                    vector_kind = VectorKind::PseudoScalar;
+                    found = true;
+                    continue;
+                }
+                "scalar" => {
+                    vector_kind = VectorKind::Scalar;
+                    found = true;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+
+        // Vector kind phrases.
+        if tokens.as_slice() == ["polar", "vector"] {
+            vector_kind = VectorKind::Polar;
+            found = true;
+            continue;
+        }
+        if tokens.as_slice() == ["axial", "vector"] {
+            vector_kind = VectorKind::Axial;
+            found = true;
+            continue;
+        }
+
+        // `spin-½` / `spin-1/2` (optionally `on sites(Λ)`).
+        if tokens[0] == "spin-½" || tokens[0] == "spin-1/2" {
+            is_spin_half = true;
+            found = true;
+            continue;
+        }
+
+        // Registered open strict index clause: `<key> [=] <val>`.
+        if tokens.len() == 2
+            && let Some((key, kind)) = registry
+                .slots
+                .iter()
+                .find(|(k, _)| k.to_lowercase() == tokens[0])
+        {
+            let raw = tokens[1];
+            let value = match kind {
+                IndexKind::Additive => raw.parse::<i32>().ok().map(IndexVal::Additive),
+                IndexKind::Mod(m) if *m > 0 => raw.parse::<i64>().ok().map(|v| IndexVal::Mod {
+                    value: v.rem_euclid(i64::from(*m)) as u32,
+                    modulus: *m,
+                }),
+                IndexKind::Mod(_) => None,
+                IndexKind::Tag => Some(IndexVal::Tag(SmolStr::new(raw))),
+            };
+            if let Some(value) = value {
+                extra.insert(key.clone(), value);
+                found = true;
+                continue;
+            }
+        }
+
+        // Compound dimension expression: sequence of builtin or registered dimension factors
+        // joined by `per` / `/` (negating the following factor) or multiplication.
+        let mut clause_dim = weyl_types::DimVec::zero();
+        let mut clause_matched = false;
+        let mut clause_ok = true;
+        let mut sign: i16 = 1;
+        let builtin_count = 4.min(registry.dim_names.len());
+
+        for tok in &tokens {
+            if *tok == "per" || *tok == "/" {
+                sign = -1;
+                continue;
+            }
+            let mut matched_tok = false;
+            for (word, d) in &BUILTIN_DIMS {
+                if let Some(exp) = dim_power(tok, word) {
+                    let Some(s) = sign.checked_mul(exp) else {
+                        clause_ok = false;
+                        break;
+                    };
+                    for (slot, &base_e) in d.iter().enumerate() {
+                        if base_e != 0 {
+                            let Some(delta) = s.checked_mul(i16::from(base_e)) else {
+                                clause_ok = false;
+                                break;
+                            };
+                            let Some(next) = clause_dim.get(slot).checked_add(delta) else {
+                                clause_ok = false;
+                                break;
+                            };
+                            clause_dim.set(slot, next);
+                        }
+                    }
+                    if !clause_ok {
+                        break;
+                    }
+                    matched_tok = true;
+                    break;
+                }
+            }
+            if !clause_ok {
+                break;
+            }
+            if !matched_tok {
+                for (slot, name) in registry.dim_names.iter().enumerate().skip(builtin_count) {
+                    if let Some(exp) = dim_power(tok, &name.to_lowercase()) {
+                        let Some(delta) = sign.checked_mul(exp) else {
+                            clause_ok = false;
+                            break;
+                        };
+                        let Some(next) = clause_dim.get(slot).checked_add(delta) else {
+                            clause_ok = false;
+                            break;
+                        };
+                        clause_dim.set(slot, next);
+                        matched_tok = true;
+                        break;
+                    }
+                }
+            }
+            if matched_tok {
+                clause_matched = true;
+                sign = 1;
+            } else {
+                clause_ok = false;
+                break;
+            }
+        }
+
+        if clause_matched && clause_ok {
+            dim = dim.add(&clause_dim);
+            found = true;
+        } else {
+            unknown_clauses.push(clause.to_string());
+        }
+    }
+
+    if !found {
+        return ParsedPhysicalIdentity {
+            strict: None,
+            unknown_clauses,
+        };
+    }
+
+    if is_spin_half {
+        t_parity = t_parity.or(Some(Parity::Odd));
+        p_parity = p_parity.or(Some(Parity::Even));
+        if vector_kind == VectorKind::Scalar {
+            vector_kind = VectorKind::Axial;
+        }
+    }
+
+    ParsedPhysicalIdentity {
+        strict: Some(StrictIndices {
+            dim,
+            vector_kind,
+            t_parity,
+            p_parity,
+            extra,
+        }),
+        unknown_clauses,
+    }
+}
+
 /// Parse the physical identity written in a `given` type description, e.g.
 /// `energy`, `polar vector, 𝒯-even, 𝒫-odd`, `axial vector`. `None` if it names none.
 pub(super) fn parse_physical_identity(
     desc: &str,
     registry: &IndexRegistry,
 ) -> Option<StrictIndices> {
-    let lower = desc.to_lowercase();
-    let has_word = |w: &str| {
-        lower
-            .split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'))
-            .any(|tok| tok == w)
-    };
-    let mut found = false;
-    let mut dim = [0i8; 4];
-    // `[energy, length, time, charge]` exponents.
-    for (word, d) in [
-        ("energy", [1, 0, 0, 0]),
-        ("length", [0, 1, 0, 0]),
-        ("time", [0, 0, 1, 0]),
-        ("charge", [0, 0, 0, 1]),
-        ("frequency", [0, 0, -1, 0]),
-        ("velocity", [0, 1, -1, 0]),
-        ("action", [1, 0, 1, 0]),
-        ("momentum", [1, -1, 1, 0]),
-        ("force", [1, -1, 0, 0]),
-        ("wavevector", [0, -1, 0, 0]),
-        ("dimensionless", [0, 0, 0, 0]),
-    ] {
-        if has_word(word) {
-            dim = d;
-            found = true;
-            break;
-        }
-    }
-    let vector_kind = if lower.contains("polar vector") {
-        found = true;
-        VectorKind::Polar
-    } else if lower.contains("axial vector") {
-        found = true;
-        VectorKind::Axial
-    } else if lower.contains("pseudoscalar") {
-        found = true;
-        VectorKind::PseudoScalar
-    } else {
-        VectorKind::Scalar
-    };
-    let parity = |symbols: [&str; 2]| {
-        for s in symbols {
-            if lower.contains(&format!("{s}-odd")) {
-                return Some(Parity::Odd);
-            }
-            if lower.contains(&format!("{s}-even")) {
-                return Some(Parity::Even);
-            }
-        }
-        None
-    };
-    let mut t_parity = parity(["𝒯", "t"]);
-    let mut p_parity = parity(["𝒫", "p"]);
-    // A spin is an axial vector, odd under time reversal and even under inversion.
-    if lower.contains("spin-½") || lower.contains("spin-1/2") {
-        found = true;
-        t_parity = t_parity.or(Some(Parity::Odd));
-        p_parity = p_parity.or(Some(Parity::Even));
-    }
-    found |= t_parity.is_some() || p_parity.is_some();
-    // Registered base dimensions (`Θ`, `per Θ`, `Θ^2`) and open strict indices
-    // (`valley 1`, `valley = 1`, `sector A`).
-    let mut dim = weyl_types::DimVec::from_arr(dim);
-    let tokens: Vec<&str> = lower
-        .split(|c: char| c.is_whitespace() || c == ',' || c == '=' || c == '·' || c == '*')
-        .filter(|t| !t.is_empty())
-        .collect();
-    let builtin = 4.min(registry.dim_names.len());
-    for (slot, name) in registry.dim_names.iter().enumerate().skip(builtin) {
-        let name = name.to_lowercase();
-        for (i, tok) in tokens.iter().enumerate() {
-            let Some(exp) = dim_power(tok, &name) else {
-                continue;
-            };
-            let sign = if i > 0 && tokens[i - 1] == "per" {
-                -1
-            } else {
-                1
-            };
-            dim.set(slot, dim.get(slot) + sign * exp);
-            found = true;
-        }
-    }
-    let mut extra = std::collections::BTreeMap::new();
-    for (key, kind) in &registry.slots {
-        let key_lower = key.to_lowercase();
-        let Some(pos) = tokens.iter().position(|t| *t == key_lower) else {
-            continue;
-        };
-        let Some(raw) = tokens.get(pos + 1) else {
-            continue;
-        };
-        let value = match kind {
-            IndexKind::Additive => raw.parse::<i32>().ok().map(IndexVal::Additive),
-            IndexKind::Mod(m) if *m > 0 => raw.parse::<i64>().ok().map(|v| IndexVal::Mod {
-                value: v.rem_euclid(i64::from(*m)) as u32,
-                modulus: *m,
-            }),
-            IndexKind::Mod(_) => None,
-            IndexKind::Tag => Some(IndexVal::Tag(SmolStr::new(*raw))),
-        };
-        if let Some(value) = value {
-            extra.insert(key.clone(), value);
-            found = true;
-        }
-    }
-    if !found {
-        return None;
-    }
-    let vector_kind = if (lower.contains("spin-½") || lower.contains("spin-1/2"))
-        && vector_kind == VectorKind::Scalar
-    {
-        VectorKind::Axial
-    } else {
-        vector_kind
-    };
-    Some(StrictIndices {
-        dim,
-        vector_kind,
-        t_parity,
-        p_parity,
-        extra,
-    })
+    parse_physical_identity_checked(desc, registry).strict
 }
 
 /// Exponent of `name` in a token `name`, `name^k`, `name²`, `name⁻¹`.
@@ -399,13 +517,23 @@ impl Elaborator {
         if let Some(s) = self.module.types.strict.get(&id) {
             return s.clone();
         }
-        // Operators carry their indices in the operator type.
+        // Operators and typed Zeros carry their strict indices directly.
         if let Some(op) = super::get_op_ty(&self.module, id) {
             self.module
                 .types
                 .strict
                 .insert(id, op.reps.spacetime.clone());
             return op.reps.spacetime;
+        }
+        if let Some(strict) = self
+            .module
+            .types
+            .get_expr(id)
+            .and_then(|t| t.ty.zero_strict())
+            .cloned()
+        {
+            self.module.types.strict.insert(id, strict.clone());
+            return strict;
         }
         let span = self
             .module
@@ -422,6 +550,14 @@ impl Elaborator {
                 .named_strict
                 .get(&name)
                 .cloned()
+                .or_else(|| {
+                    self.module
+                        .types
+                        .named_types
+                        .get(&name)
+                        .and_then(|t| t.ty.zero_strict())
+                        .cloned()
+                })
                 .unwrap_or_else(plain),
             Expr::Neg(inner) | Expr::Adjoint(inner) => self.strict_of(inner),
             Expr::Add(a, b) | Expr::Sub(a, b) => {
@@ -436,33 +572,88 @@ impl Elaborator {
             }
             Expr::Mul(a, b) => {
                 let (sa, sb) = (self.strict_of(a), self.strict_of(b));
-                strict_mul(&sa, &sb, span, &mut self.diagnostics)
+                if sa.dim.try_add(&sb.dim).is_none() {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            DiagCode::E0510,
+                            "dimension exponent overflow in product",
+                        )
+                        .with_primary_label(span, "dimension exponent exceeds i16 range"),
+                    );
+                    plain()
+                } else {
+                    strict_mul(&sa, &sb, span, &mut self.diagnostics)
+                }
             }
             Expr::Div(a, b) => {
                 let (sa, sb) = (self.strict_of(a), self.strict_of(b));
-                strict_mul(&sa, &strict_inv(&sb), span, &mut self.diagnostics)
+                let Some(diff_dim) = sa.dim.try_sub(&sb.dim) else {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            DiagCode::E0510,
+                            "dimension exponent overflow in quotient",
+                        )
+                        .with_primary_label(span, "dimension exponent exceeds i16 range"),
+                    );
+                    return plain();
+                };
+                // Compute quotient strict indices without negating `sb.dim` (which would
+                // overflow on `i16::MIN` even for `a / a`).
+                let mut sa_zero_dim = sa;
+                let mut sb_zero_dim = sb;
+                sa_zero_dim.dim = weyl_types::DimVec::default();
+                sb_zero_dim.dim = weyl_types::DimVec::default();
+                let mut out = strict_mul(
+                    &sa_zero_dim,
+                    &strict_inv(&sb_zero_dim),
+                    span,
+                    &mut self.diagnostics,
+                );
+                out.dim = diff_dim;
+                out
             }
             Expr::Pow { base, exp } => {
                 let sb = self.strict_of(base);
-                strict_pow(&sb, exp)
+                if sb.dim.try_scale(exp).is_none() {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            DiagCode::E0510,
+                            format!("dimension exponent overflow raising quantity to power {exp}"),
+                        )
+                        .with_primary_label(span, "dimension exponent exceeds i16 range"),
+                    );
+                    plain()
+                } else {
+                    strict_pow(&sb, exp)
+                }
             }
             Expr::Call { callee, args } if TRANSCENDENTALS.contains(&callee.as_str()) => {
+                let mut result = plain();
                 for arg in args {
                     let arg_strict = self.strict_of(arg);
-                    let arg_ty = self
-                        .module
-                        .types
-                        .get_expr(arg)
-                        .map(|t| t.ty.clone())
-                        .unwrap_or(Ty::Scalar(weyl_types::ScalarTy::Real));
-                    if let Err(d) =
-                        check_transcendental_arg(&self.units, &callee, &arg_ty, &arg_strict, span)
-                    {
-                        self.diagnostics.push(d);
+                    let arg_typed = if super::is_literal_zero(&self.module.exprs, arg) {
+                        weyl_types::Typed::exact(Ty::scalar_zero(arg_strict.clone()))
+                    } else {
+                        self.module.types.get_expr(arg).cloned().unwrap_or_else(|| {
+                            weyl_types::Typed::exact(Ty::Scalar(weyl_types::ScalarTy::Real))
+                        })
+                    };
+                    match check_transcendental_arg(
+                        &self.units,
+                        &callee,
+                        &arg_typed,
+                        &arg_strict,
+                        span,
+                    ) {
+                        Ok(out_strict) => result = out_strict,
+                        Err(d) => self.diagnostics.push(d),
                     }
                 }
-                plain()
+                result
             }
+            Expr::Braket {
+                op: Some(op_id), ..
+            } => self.strict_of(op_id),
             Expr::Call { callee, .. } => self
                 .module
                 .types
@@ -562,28 +753,31 @@ impl Elaborator {
         }
     }
 
-    fn additive_summands(&self, id: ExprId, depth: u32, out: &mut Vec<ExprId>) {
-        if depth > 64 {
-            return;
-        }
-        match &self.module.exprs[id] {
-            Expr::Add(a, b) | Expr::Sub(a, b) => {
-                self.additive_summands(*a, depth + 1, out);
-                self.additive_summands(*b, depth + 1, out);
+    fn additive_summands(&self, root: ExprId, _depth: u32, out: &mut Vec<ExprId>) {
+        let mut stack: Vec<(ExprId, Vec<SmolStr>)> = vec![(root, Vec::new())];
+        while let Some((id, mut active_refs)) = stack.pop() {
+            match &self.module.exprs[id] {
+                Expr::Add(a, b) | Expr::Sub(a, b) => {
+                    stack.push((*b, active_refs.clone()));
+                    stack.push((*a, active_refs));
+                }
+                Expr::Neg(inner) => stack.push((*inner, active_refs)),
+                Expr::Ref { name, .. }
+                    if !active_refs.contains(name)
+                        && self.define_exprs.get(name).is_some_and(|&b| {
+                            b != id
+                                && matches!(
+                                    self.module.exprs[b],
+                                    Expr::Add(..) | Expr::Sub(..) | Expr::Neg(..) | Expr::Scale(..)
+                                )
+                        }) =>
+                {
+                    let target = self.define_exprs[name];
+                    active_refs.push(name.clone());
+                    stack.push((target, active_refs));
+                }
+                _ => out.push(id),
             }
-            Expr::Neg(inner) => self.additive_summands(*inner, depth + 1, out),
-            Expr::Ref { name, .. }
-                if self.define_exprs.get(name).is_some_and(|&b| {
-                    b != id
-                        && matches!(
-                            self.module.exprs[b],
-                            Expr::Add(..) | Expr::Sub(..) | Expr::Neg(..) | Expr::Scale(..)
-                        )
-                }) =>
-            {
-                self.additive_summands(self.define_exprs[name], depth + 1, out);
-            }
-            _ => out.push(id),
         }
     }
 
@@ -597,15 +791,39 @@ impl Elaborator {
     }
 
     /// `T-Select` for an expectation value in a state invariant under a verified symmetry.
-    pub(super) fn expectation_is_forbidden(&mut self, op: ExprId) -> bool {
+    pub(super) fn expectation_is_forbidden(&mut self, op: ExprId, state: Option<&str>) -> bool {
         let strict = self.strict_of(op);
-        // Superselection forbids the expectation when the operator is fermion-odd or no
+        let op_ty = super::get_op_ty(&self.module, op);
+        // Superselection forbids the expectation when the operator is purely fermion-odd or no
         // branch or fusion channel of its charge contains the vacuum.
-        let charge_trivial = super::get_op_ty(&self.module, op)
+        let charge_trivial = op_ty
+            .as_ref()
             .is_none_or(|o| o.reps.superselection_allows(&self.topo));
-        self.verified_symmetries
-            .iter()
-            .any(|sym| synth_select_expectation(&strict, charge_trivial, true, sym))
+        let op_hermitian = op_ty
+            .as_ref()
+            .is_none_or(|o| o.herm == weyl_types::Herm::Herm);
+        let declared_groups: Vec<&str> = state
+            .map(|name| {
+                self.symmetric_states
+                    .iter()
+                    .filter(|st| st.name == name)
+                    .map(|st| st.group.as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let use_equilibrium = declared_groups.is_empty() && matches!(state, None | Some("vac"));
+        self.verified_symmetries.iter().any(|sym| {
+            let applies =
+                use_equilibrium || declared_groups.iter().any(|&g| g == sym.name.as_str());
+            applies
+                && synth_select_expectation_with_herm(
+                    &strict,
+                    charge_trivial,
+                    true,
+                    op_hermitian,
+                    sym,
+                )
+        })
     }
 
     /// `require Δ known to O(x¹¹)` and `require uncertainty of x_c < 10⁻³ [otherwise …]`.
@@ -616,7 +834,19 @@ impl Elaborator {
 
         let kind = if let Some((target, spec)) = body.split_once("known to") {
             let target = SmolStr::new(target.split_whitespace().collect::<String>());
-            let trunc = super::parse_expand_spec_trunc(spec);
+            let Some(trunc) = super::try_parse_expand_spec_trunc(spec) else {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        DiagCode::E0412,
+                        format!(
+                            "malformed truncation specification `{}` in `require`",
+                            spec.trim()
+                        ),
+                    )
+                    .with_primary_label(span, "could not parse truncation order"),
+                );
+                return;
+            };
             match self.module.types.named_types.get(&target).cloned() {
                 Some(typed) => {
                     if let Err(d) = check_require_trunc(&target, &typed.err, &trunc, span) {

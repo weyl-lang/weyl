@@ -196,10 +196,19 @@ pub fn syndrome_hits(
     }
 
     // Shift `g` factors into patch coordinates centered at `(0, y_rep)`.
-    let g_abs: BTreeMap<(i32, i32, SmolStr), PauliAxis> = g
+    let g_abs: BTreeMap<(i64, i64, SmolStr), PauliAxis> = g
         .factors
         .iter()
-        .map(|((off, sub), &ax)| ((off.0[0], off.0[1] + y_rep, sub.clone()), ax))
+        .map(|((off, sub), &ax)| {
+            (
+                (
+                    i64::from(off.0[0]),
+                    i64::from(off.0[1]) + i64::from(y_rep),
+                    sub.clone(),
+                ),
+                ax,
+            )
+        })
         .collect();
 
     let mut hits: Vec<(SmolStr, AnyonId)> = Vec::new();
@@ -210,18 +219,26 @@ pub fn syndrome_hits(
             };
             // Find candidate horizontal shifts `sx` where `tmpl` overlaps `g_abs`.
             let mut candidate_sx = BTreeSet::new();
-            for (tx, ty, t_sub) in tmpl.factors.keys().map(|(o, s)| (o.0[0], o.0[1], s)) {
-                let target_y = y_inst + ty;
+            for (tx, ty, t_sub) in tmpl
+                .factors
+                .keys()
+                .map(|(o, s)| (i64::from(o.0[0]), i64::from(o.0[1]), s))
+            {
+                let target_y = i64::from(y_inst) + ty;
                 for (gx, gy, g_sub) in g_abs.keys() {
                     if *gy == target_y && g_sub == t_sub {
-                        candidate_sx.insert(gx - tx);
+                        candidate_sx.insert(*gx - tx);
                     }
                 }
             }
             for sx in candidate_sx {
                 let mut anticomm = 0u32;
                 for ((off, t_sub), &t_ax) in &tmpl.factors {
-                    let key = (sx + off.0[0], y_inst + off.0[1], t_sub.clone());
+                    let key = (
+                        sx + i64::from(off.0[0]),
+                        i64::from(y_inst) + i64::from(off.0[1]),
+                        t_sub.clone(),
+                    );
                     if let Some(&g_ax) = g_abs.get(&key)
                         && g_ax != t_ax
                     {
@@ -635,14 +652,14 @@ pub fn verify_boundary_condensation<T: TopoTheory>(
             for x in 0..nx {
                 let mut map: PatchPauli = BTreeMap::new();
                 for ((off, sub), &ax) in &tmpl.factors {
-                    let qx = (x + off.0[0]).rem_euclid(nx);
-                    let qy = y_inst + off.0[1];
-                    if qy < 0 || qy > w {
+                    let qx = (i64::from(x) + i64::from(off.0[0])).rem_euclid(i64::from(nx)) as i32;
+                    let qy_i64 = i64::from(y_inst) + i64::from(off.0[1]);
+                    if qy_i64 < 0 || qy_i64 > i64::from(w) {
                         return Err(vec![
                             Diagnostic::error(
                                 DiagCode::E0201,
                                 format!(
-                                    "stabilizer `{}` at row y={y_inst} indexes site `{sub}` at row {qy}, beyond the open boundary of `{}`",
+                                    "stabilizer `{}` at row y={y_inst} indexes site `{sub}` at row {qy_i64}, beyond the open boundary of `{}`",
                                     term.family, patch.boundary_name
                                 ),
                             )
@@ -652,6 +669,7 @@ pub fn verify_boundary_condensation<T: TopoTheory>(
                             ),
                         ]);
                     }
+                    let qy = qy_i64 as i32;
                     let key = (qx, qy, sub.clone());
                     if let Some(prev) = map.get(&key).copied() {
                         if let Some(prod) = prev.mul(ax).1 {
@@ -893,11 +911,11 @@ pub fn verify_boundary_condensation<T: TopoTheory>(
 /// support extent (otherwise a template wraps onto itself and distinct offsets can collapse
 /// onto one site), and the open height must leave a bulk row between the two boundaries.
 fn validate_patch_geometry(patch: &BoundaryPatchSpec, span: Span) -> Result<(), Vec<Diagnostic>> {
-    let mut extent_x = 0i32;
-    let mut extent_y = 0i32;
+    let mut extent_x = 0i64;
+    let mut extent_y = 0i64;
     let mut measure = |g: &PauliGrade| {
-        let xs = g.factors.keys().map(|(off, _)| off.0[0]);
-        let ys = g.factors.keys().map(|(off, _)| off.0[1]);
+        let xs = g.factors.keys().map(|(off, _)| i64::from(off.0[0]));
+        let ys = g.factors.keys().map(|(off, _)| i64::from(off.0[1]));
         if let (Some(lo), Some(hi)) = (xs.clone().min(), xs.max()) {
             extent_x = extent_x.max(hi - lo);
         }
@@ -913,7 +931,7 @@ fn validate_patch_geometry(patch: &BoundaryPatchSpec, span: Span) -> Result<(), 
     }
 
     let mut diags = Vec::new();
-    if patch.n_cells_x < 1 || patch.n_cells_x <= 2 * extent_x {
+    if i64::from(patch.n_cells_x) < 1 || i64::from(patch.n_cells_x) <= 2 * extent_x {
         diags.push(
             Diagnostic::error(
                 DiagCode::E0201,
@@ -929,7 +947,7 @@ fn validate_patch_geometry(patch: &BoundaryPatchSpec, span: Span) -> Result<(), 
             )),
         );
     }
-    if patch.height_w < 1 || patch.height_w <= 2 * extent_y {
+    if i64::from(patch.height_w) < 1 || i64::from(patch.height_w) <= 2 * extent_y {
         diags.push(
             Diagnostic::error(
                 DiagCode::E0201,
@@ -1546,8 +1564,8 @@ mod tests {
                 },
                 reps: crate::reps::Reps {
                     pauli: GradeSet::Single(grade),
-                    modes: false,
-                    parity: weyl_canonical::Grade::Even,
+                    factors: crate::reps::AlgFactors::PAULI,
+                    parity: crate::reps::ParitySet::Even,
                     anyon: charge,
                     spacetime: StrictIndices::default(),
                 },
@@ -1570,8 +1588,8 @@ mod tests {
             supp: SuppTemplate::single(RegionClassId(0), CellOffset::new(0, 0), "u"),
             reps: crate::reps::Reps {
                 pauli: GradeSet::identity(),
-                modes: false,
-                parity: weyl_canonical::Grade::Even,
+                factors: crate::reps::AlgFactors::PAULI,
+                parity: crate::reps::ParitySet::Even,
                 anyon: ChargeSet::Single(AnyonCharge::single("A_v@(0,1)", e)),
                 spacetime: StrictIndices::default(),
             },
@@ -1593,8 +1611,8 @@ mod tests {
             supp: SuppTemplate::single(RegionClassId(1), CellOffset::new(0, 0), "h"),
             reps: crate::reps::Reps {
                 pauli: GradeSet::identity(),
-                modes: false,
-                parity: weyl_canonical::Grade::Even,
+                factors: crate::reps::AlgFactors::PAULI,
+                parity: crate::reps::ParitySet::Even,
                 anyon: ChargeSet::Single(AnyonCharge::single("B_p@(0,0)", m)),
                 spacetime: StrictIndices::default(),
             },
