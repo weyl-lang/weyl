@@ -138,27 +138,38 @@ impl Drop for Process {
 }
 
 fn disk_bytes(path: &Path) -> Result<u64> {
-    let mut bytes = 0u64;
-    for entry in std::fs::read_dir(path)? {
-        let entry = entry?;
-        let metadata = match entry.metadata() {
-            Ok(metadata) => metadata,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e.into()),
-        };
-        if metadata.is_dir() {
-            match disk_bytes(&entry.path()) {
-                Ok(size) => bytes = bytes.saturating_add(size),
-                Err(e)
-                    if e.downcast_ref::<std::io::Error>()
-                        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {}
-                Err(e) => return Err(e),
+    fn walk(path: &Path, seen: &mut std::collections::HashSet<(u64, u64)>) -> Result<u64> {
+        let mut bytes = 0u64;
+        for entry in std::fs::read_dir(path)? {
+            let entry = entry?;
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if metadata.is_dir() {
+                match walk(&entry.path(), seen) {
+                    Ok(size) => bytes = bytes.saturating_add(size),
+                    Err(e)
+                        if e.downcast_ref::<std::io::Error>()
+                            .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {}
+                    Err(e) => return Err(e),
+                }
+            } else {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if !seen.insert((metadata.dev(), metadata.ino())) {
+                        continue;
+                    }
+                }
+                bytes = bytes.saturating_add(metadata.len());
             }
-        } else {
-            bytes = bytes.saturating_add(metadata.len());
         }
+        Ok(bytes)
     }
-    Ok(bytes)
+    let mut seen = std::collections::HashSet::new();
+    walk(path, &mut seen)
 }
 
 #[cfg(target_os = "linux")]
@@ -244,15 +255,19 @@ fn constrain(command: &mut Command, resources: SearchResources) {
 }
 
 fn publish(paths: &ArtifactPaths, output: &Path) -> Result<()> {
-    for (source, suffix) in [
-        (&paths.header, ".h"),
-        (&paths.manifest, ".json"),
-        (&paths.binary, ""),
-    ] {
-        let mut destination = output.as_os_str().to_os_string();
-        destination.push(suffix);
-        std::fs::rename(source, PathBuf::from(destination))?;
-    }
+    let dst_paths: Vec<PathBuf> = [".h", ".json", ""]
+        .into_iter()
+        .map(|suffix| {
+            let mut destination = output.as_os_str().to_os_string();
+            destination.push(suffix);
+            PathBuf::from(destination)
+        })
+        .collect();
+    weyl_mlir::artifact::publish_artifact_files(&[
+        (paths.header.as_path(), dst_paths[0].as_path()),
+        (paths.manifest.as_path(), dst_paths[1].as_path()),
+        (paths.binary.as_path(), dst_paths[2].as_path()),
+    ])?;
     Ok(())
 }
 

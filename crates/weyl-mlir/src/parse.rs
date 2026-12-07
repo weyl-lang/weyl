@@ -145,26 +145,41 @@ impl<'a> Parser<'a> {
     fn integer(&mut self) -> PResult<i128> {
         self.skip_ws();
         let negative = self.eat("-");
-        if self.src[self.pos..].starts_with(b"0x") {
+        let (mag, err_msg) = if self.src[self.pos..].starts_with(b"0x") {
             self.pos += 2;
             let start = self.pos;
             while self.pos < self.src.len() && self.src[self.pos].is_ascii_hexdigit() {
                 self.pos += 1;
             }
             let text = std::str::from_utf8(&self.src[start..self.pos]).unwrap_or("");
-            return match u128::from_str_radix(text, 16) {
-                Ok(v) if !negative && v <= i128::MAX as u128 => Ok(v as i128),
-                _ => self.err("bad hexadecimal literal"),
-            };
-        }
-        let start = self.pos;
-        while self.pos < self.src.len() && self.src[self.pos].is_ascii_digit() {
-            self.pos += 1;
-        }
-        let text = std::str::from_utf8(&self.src[start..self.pos]).unwrap_or("");
-        match text.parse::<i128>() {
-            Ok(v) => Ok(if negative { -v } else { v }),
-            Err(_) => self.err("expected an integer"),
+            (
+                u128::from_str_radix(text, 16).ok(),
+                "bad hexadecimal literal",
+            )
+        } else {
+            let start = self.pos;
+            while self.pos < self.src.len() && self.src[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+            let text = std::str::from_utf8(&self.src[start..self.pos]).unwrap_or("");
+            (text.parse::<u128>().ok(), "expected an integer")
+        };
+        let Some(mag) = mag else {
+            return self.err(err_msg);
+        };
+        let max_pos = i128::MAX as u128;
+        if negative {
+            if mag == max_pos + 1 {
+                Ok(i128::MIN)
+            } else if mag <= max_pos {
+                Ok(-(mag as i128))
+            } else {
+                self.err(err_msg)
+            }
+        } else if mag <= max_pos {
+            Ok(mag as i128)
+        } else {
+            self.err(err_msg)
         }
     }
 
@@ -230,7 +245,11 @@ impl<'a> Parser<'a> {
             Some(b'"') => Ok(Attr::Str(self.string()?)),
             Some(b'@') => {
                 self.pos += 1;
-                Ok(Attr::SymRef(self.ident()?))
+                if self.src.get(self.pos) == Some(&b'"') {
+                    Ok(Attr::SymRef(self.string()?))
+                } else {
+                    Ok(Attr::SymRef(self.ident()?))
+                }
             }
             Some(b'(') => {
                 let (inputs, results) = self.func_type()?;

@@ -105,12 +105,19 @@ fn signed(ty: &Type, v: u128) -> i128 {
     }
 }
 
+struct BufferSlot {
+    buffer: Buffer,
+    read_only: bool,
+    is_global: bool,
+}
+
 /// Runs functions of one module.
 pub struct Interpreter<'m> {
     module: &'m Module,
-    buffers: Vec<Buffer>,
-    /// Buffers that may not be stored to.
-    read_only: Vec<bool>,
+    /// Live buffers keyed by monotonically increasing handles (never reused, preventing
+    /// stale-handle aliasing while allowing immediate reclamation on dealloc/cleanup).
+    buffers: BTreeMap<usize, BufferSlot>,
+    next_handle: usize,
     globals: BTreeMap<&'m str, usize>,
     /// Operations executed so far, a deterministic cost measure.
     pub steps: u64,
@@ -120,8 +127,8 @@ impl<'m> Interpreter<'m> {
     pub fn new(module: &'m Module) -> Self {
         let mut it = Self {
             module,
-            buffers: Vec::new(),
-            read_only: Vec::new(),
+            buffers: BTreeMap::new(),
+            next_handle: 0,
             globals: BTreeMap::new(),
             steps: 0,
         };
@@ -137,9 +144,17 @@ impl<'m> Interpreter<'m> {
                 _ => continue,
             };
             if let Some(name) = op.str_attr("sym_name") {
-                it.globals.insert(name, it.buffers.len());
-                it.buffers.push(buffer);
-                it.read_only.push(true);
+                let handle = it.next_handle;
+                it.next_handle += 1;
+                it.globals.insert(name, handle);
+                it.buffers.insert(
+                    handle,
+                    BufferSlot {
+                        buffer,
+                        read_only: op.attr("constant").is_some(),
+                        is_global: true,
+                    },
+                );
             }
         }
         it
@@ -147,27 +162,35 @@ impl<'m> Interpreter<'m> {
 
     /// Hand a buffer to the interpreter; the handle goes into [`RtValue::MemRef`].
     pub fn add_buffer(&mut self, buffer: Buffer) -> usize {
-        self.buffers.push(buffer);
-        self.read_only.push(false);
-        self.buffers.len() - 1
+        let handle = self.next_handle;
+        self.next_handle += 1;
+        self.buffers.insert(
+            handle,
+            BufferSlot {
+                buffer,
+                read_only: false,
+                is_global: false,
+            },
+        );
+        handle
     }
 
     pub fn buffer(&self, handle: usize) -> &Buffer {
-        &self.buffers[handle]
+        &self.buffers[&handle].buffer
     }
 
     /// The contents of an `f64` buffer.
     pub fn f64_buffer(&self, handle: usize) -> &[f64] {
-        match &self.buffers[handle] {
-            Buffer::F64(v) => v,
+        match self.buffers.get(&handle).map(|s| &s.buffer) {
+            Some(Buffer::F64(v)) => v,
             _ => &[],
         }
     }
 
     /// The contents of an `i64` buffer.
     pub fn i64_buffer(&self, handle: usize) -> &[i64] {
-        match &self.buffers[handle] {
-            Buffer::I64(v) => v,
+        match self.buffers.get(&handle).map(|s| &s.buffer) {
+            Some(Buffer::I64(v)) => v,
             _ => &[],
         }
     }
@@ -183,7 +206,7 @@ impl<'m> Interpreter<'m> {
             (RtValue::F64(_), Type::F64) => true,
             (RtValue::Int(_), t) if t.is_int_like() => true,
             (RtValue::MemRef(h), Type::MemRef { elem, len }) => {
-                let buf = self.buffers.get(*h);
+                let buf = self.buffers.get(h).map(|s| &s.buffer);
                 let elem_ok = matches!(
                     (buf, &**elem),
                     (Some(Buffer::F64(_)), Type::F64) | (Some(Buffer::I64(_)), Type::Int(64))
@@ -211,14 +234,29 @@ impl<'m> Interpreter<'m> {
             });
         }
         let mut env: HashMap<ValueId, RtValue> = HashMap::new();
+        let mut types: HashMap<ValueId, Type> = HashMap::new();
+        let mut allocas: Vec<usize> = Vec::new();
+        let mut call_allocs: Vec<usize> = Vec::new();
         for (a, v) in body.args.iter().zip(args) {
             let v = match v {
                 RtValue::Int(i) => RtValue::Int(mask(&a.ty, *i)),
                 other => *other,
             };
             env.insert(a.id, v);
+            types.insert(a.id, a.ty.clone());
         }
-        Ok(self.block(body, &mut env)?.unwrap_or_default())
+        let result = self.block(body, &mut env, &mut types, &mut allocas, &mut call_allocs);
+        // Always reclaim call-local `alloca` slots; if the call trapped, also reclaim
+        // heap allocations created during this call since no handles are returned.
+        for h in allocas {
+            self.buffers.remove(&h);
+        }
+        if result.is_err() {
+            for h in call_allocs {
+                self.buffers.remove(&h);
+            }
+        }
+        Ok(result?.unwrap_or_default())
     }
 
     /// Run a block; `Some` carries the operands of a `func.return`.
@@ -226,6 +264,9 @@ impl<'m> Interpreter<'m> {
         &mut self,
         region: &Region,
         env: &mut HashMap<ValueId, RtValue>,
+        types: &mut HashMap<ValueId, Type>,
+        allocas: &mut Vec<usize>,
+        call_allocs: &mut Vec<usize>,
     ) -> Result<Option<Vec<RtValue>>, InterpError> {
         for op in &region.ops {
             self.steps += 1;
@@ -247,7 +288,8 @@ impl<'m> Interpreter<'m> {
                     let mut i = lb;
                     while i < ub {
                         env.insert(body.args[0].id, RtValue::Int(i as u64 as u128));
-                        self.block(body, env)?;
+                        types.insert(body.args[0].id, body.args[0].ty.clone());
+                        self.block(body, env, types, allocas, call_allocs)?;
                         i += step;
                     }
                 }
@@ -255,13 +297,14 @@ impl<'m> Interpreter<'m> {
                     let taken = matches!(env[&op.operands[0]], RtValue::Int(1));
                     let region = &op.regions[if taken { 0 } else { 1 }];
                     if !region.ops.is_empty() {
-                        self.block(region, env)?;
+                        self.block(region, env, types, allocas, call_allocs)?;
                     }
                 }
                 _ => {
-                    let result = self.scalar(op, env)?;
+                    let result = self.scalar(op, env, types, allocas, call_allocs)?;
                     if let (Some(v), Some(def)) = (result, op.results.first()) {
                         env.insert(def.id, v);
+                        types.insert(def.id, def.ty.clone());
                     }
                 }
             }
@@ -273,10 +316,13 @@ impl<'m> Interpreter<'m> {
         let (RtValue::MemRef(h), RtValue::Int(i)) = (mem, idx) else {
             return Err(trap(op, "ill-typed memory access"));
         };
-        if matches!(self.buffers[h], Buffer::Freed) {
+        let Some(slot) = self.buffers.get(&h) else {
+            return Err(trap(op, "use of a buffer after `memref.dealloc`"));
+        };
+        if matches!(slot.buffer, Buffer::Freed) {
             return Err(trap(op, "use of a buffer after `memref.dealloc`"));
         }
-        let len = self.buffers[h].len();
+        let len = slot.buffer.len();
         let i = i as u64 as i64;
         if i < 0 || i as usize >= len {
             return Err(InterpError::OutOfBounds {
@@ -292,6 +338,9 @@ impl<'m> Interpreter<'m> {
         &mut self,
         op: &Op,
         env: &HashMap<ValueId, RtValue>,
+        types: &HashMap<ValueId, Type>,
+        allocas: &mut Vec<usize>,
+        call_allocs: &mut Vec<usize>,
     ) -> Result<Option<RtValue>, InterpError> {
         let arg = |i: usize| env[&op.operands[i]];
         let f = |i: usize| match arg(i) {
@@ -351,10 +400,7 @@ impl<'m> Interpreter<'m> {
                     return Err(trap(op, "comparison without a predicate"));
                 };
                 let pred = CmpI::from_code(*value).ok_or_else(|| trap(op, "unknown predicate"))?;
-                // Both operands have one type; without a type table, signed comparison
-                // of `index` and `i64` values sign-extends from 64 bits and `i128` from 128.
-                let wide = int(0) >> 64 != 0 || int(1) >> 64 != 0;
-                let ty = if wide { Type::I128 } else { Type::I64 };
+                let ty = types.get(&op.operands[0]).cloned().unwrap_or(Type::I64);
                 let (a, b) = (int(0), int(1));
                 let (sa, sb) = (signed(&ty, a), signed(&ty, b));
                 RtValue::Int(u128::from(match pred {
@@ -377,11 +423,18 @@ impl<'m> Interpreter<'m> {
                     arg(2)
                 }
             }
-            "arith.index_cast" | "arith.trunci" | "arith.extui" => wrap(int(0)),
-            "arith.sitofp" => RtValue::F64(int(0) as u64 as i64 as f64),
+            "arith.index_cast" => {
+                let src_ty = types.get(&op.operands[0]).cloned().unwrap_or(Type::Index);
+                wrap(signed(&src_ty, int(0)) as u128)
+            }
+            "arith.trunci" | "arith.extui" => wrap(int(0)),
+            "arith.sitofp" => {
+                let ty = types.get(&op.operands[0]).cloned().unwrap_or(Type::I64);
+                RtValue::F64(signed(&ty, int(0)) as f64)
+            }
             "memref.load" => {
                 let (h, i) = self.element(op, arg(0), arg(1))?;
-                match &self.buffers[h] {
+                match &self.buffers[&h].buffer {
                     Buffer::F64(v) => RtValue::F64(v[i]),
                     Buffer::I64(v) => RtValue::Int(v[i] as u64 as u128),
                     Buffer::Freed => return Err(trap(op, "load from a freed buffer")),
@@ -389,20 +442,31 @@ impl<'m> Interpreter<'m> {
             }
             "memref.store" => {
                 let (h, i) = self.element(op, arg(1), arg(2))?;
-                if self.read_only[h] {
+                let slot = self.buffers.get_mut(&h).expect("checked by element");
+                if slot.read_only {
                     return Err(trap(op, "store into a constant global"));
                 }
-                match (&mut self.buffers[h], arg(0)) {
+                match (&mut slot.buffer, arg(0)) {
                     (Buffer::F64(v), RtValue::F64(x)) => v[i] = x,
                     (Buffer::I64(v), RtValue::Int(x)) => v[i] = x as u64 as i64,
                     _ => return Err(trap(op, "store of a value of the wrong type")),
                 }
                 return Ok(None);
             }
-            "memref.dim" => match arg(0) {
-                RtValue::MemRef(h) => RtValue::index(self.buffers[h].len()),
-                _ => return Err(trap(op, "dimension of a non-memref")),
-            },
+            "memref.dim" => {
+                if int(1) != 0 {
+                    return Err(trap(op, "dimension index out of bounds for rank-1 memref"));
+                }
+                match arg(0) {
+                    RtValue::MemRef(h) => match self.buffers.get(&h).map(|s| &s.buffer) {
+                        Some(Buffer::Freed) | None => {
+                            return Err(trap(op, "dimension of a freed buffer"));
+                        }
+                        Some(buf) => RtValue::index(buf.len()),
+                    },
+                    _ => return Err(trap(op, "dimension of a non-memref")),
+                }
+            }
             "memref.get_global" => match op.attr("name") {
                 Some(Attr::SymRef(name)) => match self.globals.get(name.as_str()) {
                     Some(&h) => RtValue::MemRef(h),
@@ -414,21 +478,65 @@ impl<'m> Interpreter<'m> {
                 let Some(Type::MemRef { elem, len }) = out_ty else {
                     return Err(trap(op, "allocation without a memref result"));
                 };
-                let n = match len {
-                    Some(n) => *n as usize,
-                    None => int(0) as usize,
+                let n: usize = match len {
+                    Some(n) => usize::try_from(*n)
+                        .map_err(|_| trap(op, "allocation length overflows usize"))?,
+                    None => {
+                        let raw = signed(&Type::Index, int(0));
+                        if raw < 0 {
+                            return Err(trap(op, "negative allocation length"));
+                        }
+                        usize::try_from(raw)
+                            .map_err(|_| trap(op, "allocation length overflows usize"))?
+                    }
                 };
+                if n.checked_mul(8)
+                    .is_none_or(|bytes| bytes > isize::MAX as usize)
+                {
+                    return Err(trap(op, "allocation size exceeds address space limit"));
+                }
                 // Fresh memory holds no meaningful value: poison it.
                 let buffer = match **elem {
-                    Type::F64 => Buffer::F64(vec![f64::NAN; n]),
-                    Type::Int(64) => Buffer::I64(vec![0x5a5a_5a5a_5a5a_5a5a; n]),
+                    Type::F64 => {
+                        let mut v = Vec::new();
+                        v.try_reserve_exact(n)
+                            .map_err(|_| trap(op, "allocation failed (out of memory)"))?;
+                        v.resize(n, f64::NAN);
+                        Buffer::F64(v)
+                    }
+                    Type::Int(64) => {
+                        let mut v = Vec::new();
+                        v.try_reserve_exact(n)
+                            .map_err(|_| trap(op, "allocation failed (out of memory)"))?;
+                        v.resize(n, 0x5a5a_5a5a_5a5a_5a5a);
+                        Buffer::I64(v)
+                    }
                     _ => return Err(trap(op, "unsupported element type")),
                 };
-                RtValue::MemRef(self.add_buffer(buffer))
+                let handle = self.add_buffer(buffer);
+                if op.name == "memref.alloca" {
+                    allocas.push(handle);
+                } else {
+                    call_allocs.push(handle);
+                }
+                RtValue::MemRef(handle)
             }
             "memref.dealloc" => {
                 match arg(0) {
-                    RtValue::MemRef(h) if !self.read_only[h] => self.buffers[h] = Buffer::Freed,
+                    RtValue::MemRef(h) => match self.buffers.get(&h) {
+                        Some(slot) if !slot.is_global && !matches!(slot.buffer, Buffer::Freed) => {
+                            self.buffers.remove(&h);
+                        }
+                        Some(slot) if slot.is_global => {
+                            return Err(trap(op, "dealloc of a global buffer"));
+                        }
+                        _ => {
+                            return Err(trap(
+                                op,
+                                "double dealloc of a freed or unallocated buffer",
+                            ));
+                        }
+                    },
                     _ => return Err(trap(op, "dealloc of something not allocated")),
                 }
                 return Ok(None);

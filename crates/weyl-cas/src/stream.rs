@@ -86,13 +86,19 @@ pub struct TermRecord<F> {
 }
 
 impl<F> TermRecord<F> {
-    pub fn new(coeff: Vec<F>, mono: Vec<u8>, imaginary: bool) -> Self {
-        let header = TermHeader::new(coeff.len(), mono.len() as u16, imaginary);
-        Self {
+    pub fn try_new(coeff: Vec<F>, mono: Vec<u8>, imaginary: bool) -> Result<Self, CasError> {
+        let mono_len =
+            u16::try_from(mono.len()).map_err(|_| CasError::MonomialTooLong { len: mono.len() })?;
+        let header = TermHeader::new(coeff.len(), mono_len, imaginary);
+        Ok(Self {
             header,
             coeff,
             mono,
-        }
+        })
+    }
+
+    pub fn new(coeff: Vec<F>, mono: Vec<u8>, imaginary: bool) -> Self {
+        Self::try_new(coeff, mono, imaginary).expect("monomial length exceeds u16::MAX")
     }
 
     pub fn is_imaginary(&self) -> bool {

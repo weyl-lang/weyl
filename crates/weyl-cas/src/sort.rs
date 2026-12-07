@@ -15,7 +15,7 @@
 //! hash-table reference the differential tests compare against.
 
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::marker::PhantomData;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -30,6 +30,10 @@ use crate::stream::{CasError, FLAG_IMAGINARY, MemBudget, SpillDir, Stream, TermR
 /// [`Fp`], the prime), which a stream fixes once per coefficient slot.
 pub trait WireCoeff: Field + Send + Sync {
     type Ctx: Copy + Eq + Send + Sync + std::fmt::Debug;
+    /// Per-lane moduli for four canonical residue words, when supported.
+    fn four_moduli(_ctx: &[Self::Ctx]) -> Option<[u64; 4]> {
+        None
+    }
     fn ctx(self) -> Self::Ctx;
     /// The context of a slot that has seen both `a` and `b`, or `None` if they conflict.
     fn join_ctx(a: Self::Ctx, b: Self::Ctx) -> Option<Self::Ctx>;
@@ -39,6 +43,14 @@ pub trait WireCoeff: Field + Send + Sync {
 
 impl WireCoeff for Fp {
     type Ctx = PrimeId;
+
+    fn four_moduli(ctx: &[PrimeId]) -> Option<[u64; 4]> {
+        let ids: [PrimeId; 4] = ctx.try_into().ok()?;
+        if ids.contains(&PrimeId::UNIVERSAL) {
+            return None;
+        }
+        Some(ids.map(PrimeId::modulus))
+    }
 
     fn ctx(self) -> PrimeId {
         self.p
@@ -59,7 +71,7 @@ impl WireCoeff for Fp {
     }
 
     fn from_word(word: u64, ctx: PrimeId) -> Self {
-        Fp { v: word, p: ctx }
+        Fp::new(word, ctx)
     }
 }
 
@@ -157,8 +169,33 @@ fn radix_sort(buf: &[u8], k: usize, offs: &mut [u32], scratch: &mut [u32], depth
     }
 }
 
-fn add_words<F: WireCoeff>(a: u64, b: u64, ctx: F::Ctx) -> u64 {
-    (F::from_word(a, ctx) + F::from_word(b, ctx)).to_word()
+fn add_four_residues(lanes: &mut [u64; 4], words: &[u8; 32], p: &[u64; 4]) {
+    for i in 0..4 {
+        let rhs = u64::from_le_bytes(words[i * 8..i * 8 + 8].try_into().unwrap());
+        // The true difference lies in [-p, p), so its top bit indicates underflow.
+        let diff = (lanes[i] + rhs).wrapping_sub(p[i]);
+        let mask = 0u64.wrapping_sub(diff >> 63);
+        lanes[i] = diff.wrapping_add(mask & p[i]);
+    }
+}
+
+fn accumulate<F: WireCoeff>(
+    acc: &mut [u64],
+    record: &[u8],
+    ctx: &mut [F::Ctx],
+    moduli: Option<&[u64; 4]>,
+) {
+    if let Some(p) = moduli {
+        let lanes: &mut [u64; 4] = acc.try_into().expect("four coefficient slots");
+        let words: &[u8; 32] = record[HEADER_BYTES..HEADER_BYTES + 32].try_into().unwrap();
+        add_four_residues(lanes, words, p);
+    } else {
+        for (i, lane) in acc.iter_mut().enumerate() {
+            let sum = F::from_word(*lane, ctx[i]) + F::from_word(rec_coeff(record, 0, i), ctx[i]);
+            ctx[i] = sum.ctx();
+            *lane = sum.to_word();
+        }
+    }
 }
 
 fn is_zero_word<F: WireCoeff>(w: u64, ctx: F::Ctx) -> bool {
@@ -167,11 +204,17 @@ fn is_zero_word<F: WireCoeff>(w: u64, ctx: F::Ctx) -> bool {
 
 /// Sort the records at `offs` and append them to `out` with like terms merged and
 /// all-zero terms dropped.
-fn sort_and_merge<F: WireCoeff>(buf: &[u8], ctx: &[F::Ctx], offs: &mut [u32], out: &mut Vec<u8>) {
+fn sort_and_merge<F: WireCoeff>(
+    buf: &[u8],
+    ctx: &mut [F::Ctx],
+    offs: &mut [u32],
+    out: &mut Vec<u8>,
+) {
     let k = ctx.len();
     let mut scratch = vec![0u32; offs.len()];
     radix_sort(buf, k, offs, &mut scratch, 0);
     drop(scratch);
+    let moduli = F::four_moduli(ctx);
     let mut acc = vec![0u64; k];
     let mut i = 0;
     while i < offs.len() {
@@ -182,12 +225,14 @@ fn sort_and_merge<F: WireCoeff>(buf: &[u8], ctx: &[F::Ctx], offs: &mut [u32], ou
         }
         let mut j = i + 1;
         while j < offs.len() && rec_key(buf, offs[j] as usize, k) == key {
-            for (slot, a) in acc.iter_mut().enumerate() {
-                *a = add_words::<F>(*a, rec_coeff(buf, offs[j] as usize, slot), ctx[slot]);
-            }
+            accumulate::<F>(&mut acc, &buf[offs[j] as usize..], ctx, moduli.as_ref());
             j += 1;
         }
-        if acc.iter().zip(ctx).any(|(&w, &c)| !is_zero_word::<F>(w, c)) {
+        if acc
+            .iter()
+            .zip(ctx.iter())
+            .any(|(&w, &c)| !is_zero_word::<F>(w, c))
+        {
             write_record(out, key.1, &acc, key.0);
         }
         i = j;
@@ -212,42 +257,6 @@ enum Run {
     File(SpillFile),
 }
 
-/// Copy the record at `*pos` of a contiguous run (in memory or memory-mapped) into
-/// `header`/`body`, advancing `*pos`. `Ok(false)` at the end of the run; a truncated or
-/// malformed record is an error rather than a panic, since a spill file may be damaged.
-fn slice_record(
-    data: &[u8],
-    pos: &mut usize,
-    header: &mut [u8; HEADER_BYTES],
-    body: &mut Vec<u8>,
-) -> io::Result<bool> {
-    if *pos >= data.len() {
-        return Ok(false);
-    }
-    let truncated = || {
-        io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "a spilled run ends inside a record",
-        )
-    };
-    let head = data.get(*pos..*pos + HEADER_BYTES).ok_or_else(truncated)?;
-    header.copy_from_slice(head);
-    let len = rec_len(header, 0);
-    if len < HEADER_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "a spilled record is shorter than its header",
-        ));
-    }
-    let rest = data
-        .get(*pos + HEADER_BYTES..*pos + len)
-        .ok_or_else(truncated)?;
-    body.clear();
-    body.extend_from_slice(rest);
-    *pos += len;
-    Ok(true)
-}
-
 /// Map a finished spill file read-only. `None` when the platform or filesystem cannot map
 /// it (or it is empty), in which case the caller falls back to buffered reads.
 fn map_spill(path: &std::path::Path) -> io::Result<Option<memmap2::Mmap>> {
@@ -263,101 +272,101 @@ fn map_spill(path: &std::path::Path) -> io::Result<Option<memmap2::Mmap>> {
 }
 
 /// Reads the records of one run in order.
-struct Cursor<'a> {
-    src: Src<'a>,
+struct Cursor<D> {
+    src: Src<D>,
+    start: usize,
+    end: usize,
     k: usize,
     live: bool,
-    flag: u16,
-    coeff: Vec<u64>,
-    mono: Vec<u8>,
-    body: Vec<u8>,
 }
 
-enum Src<'a> {
-    Mem { data: &'a [u8], pos: usize },
-    Mapped { map: memmap2::Mmap, pos: usize },
-    File(BufReader<File>),
+enum Src<D> {
+    Mem(D),
+    Mapped(memmap2::Mmap),
+    File {
+        reader: BufReader<File>,
+        record: Vec<u8>,
+    },
 }
 
-impl<'a> Cursor<'a> {
-    fn open(run: &'a Run, k: usize) -> io::Result<Self> {
-        let src = match run {
-            Run::Mem(data) => Src::Mem { data, pos: 0 },
-            Run::File(f) => match map_spill(&f.path)? {
-                Some(map) => Src::Mapped { map, pos: 0 },
-                None => Src::File(BufReader::with_capacity(1 << 16, File::open(&f.path)?)),
-            },
-        };
-        let mut c = Self {
+impl<D: AsRef<[u8]>> Cursor<D> {
+    fn new(src: Src<D>, k: usize) -> Self {
+        Self {
             src,
             k,
-            live: true,
-            flag: 0,
-            coeff: vec![0; k],
-            mono: Vec::new(),
-            body: Vec::new(),
-        };
-        c.advance()?;
-        Ok(c)
+            start: 0,
+            end: 0,
+            live: false,
+        }
     }
 
     fn advance(&mut self) -> io::Result<()> {
-        let mut header = [0u8; HEADER_BYTES];
-        match &mut self.src {
-            Src::Mem { data, pos } => {
-                if !slice_record(data, pos, &mut header, &mut self.body)? {
-                    self.live = false;
-                    return Ok(());
-                }
-            }
-            Src::Mapped { map, pos } => {
-                if !slice_record(map, pos, &mut header, &mut self.body)? {
-                    self.live = false;
-                    return Ok(());
-                }
-            }
-            Src::File(reader) => {
-                let mut filled = 0;
-                while filled < HEADER_BYTES {
-                    let n = reader.read(&mut header[filled..])?;
-                    if n == 0 {
-                        break;
+        let truncated = || io::Error::new(io::ErrorKind::UnexpectedEof, "truncated run record");
+        let data = match &mut self.src {
+            Src::Mem(data) => D::as_ref(data),
+            Src::Mapped(map) => &map[..],
+            Src::File { reader, record } => {
+                self.live = !reader.fill_buf()?.is_empty();
+                if self.live {
+                    record.resize(HEADER_BYTES, 0);
+                    reader.read_exact(record)?;
+                    let len = rec_len(record, 0);
+                    if len < HEADER_BYTES {
+                        return Err(truncated());
                     }
-                    filled += n;
+                    record.resize(len, 0);
+                    reader.read_exact(&mut record[HEADER_BYTES..])?;
                 }
-                if filled == 0 {
-                    self.live = false;
-                    return Ok(());
-                }
-                if filled < HEADER_BYTES {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "a spilled run ends inside a record header",
-                    ));
-                }
-                let len = rec_len(&header, 0);
-                self.body.resize(len - HEADER_BYTES, 0);
-                reader.read_exact(&mut self.body)?;
+                return Ok(());
             }
+        };
+        self.start = self.end;
+        self.live = self.start < data.len();
+        if self.live {
+            let rest = &data[self.start..];
+            let header = rest.get(..HEADER_BYTES).ok_or_else(truncated)?;
+            let len = rec_len(header, 0);
+            if len < HEADER_BYTES || len > rest.len() {
+                return Err(truncated());
+            }
+            self.end += len;
         }
-        self.flag = rec_flag(&header, 0);
-        let mono_len = rec_mono_len(&header, 0);
-        for (slot, c) in self.coeff.iter_mut().enumerate() {
-            *c = u64::from_le_bytes(
-                self.body[8 * slot..8 * slot + 8]
-                    .try_into()
-                    .expect("8 bytes"),
-            );
-        }
-        self.mono.clear();
-        self.mono
-            .extend_from_slice(&self.body[8 * self.k..8 * self.k + mono_len]);
         Ok(())
     }
 
-    fn key(&self) -> (&[u8], u16) {
-        (&self.mono, self.flag)
+    fn record(&self) -> &[u8] {
+        match &self.src {
+            Src::Mem(data) => &data.as_ref()[self.start..self.end],
+            Src::Mapped(map) => &map[self.start..self.end],
+            Src::File { record, .. } => record,
+        }
     }
+
+    fn key(&self) -> (&[u8], u16) {
+        rec_key(self.record(), 0, self.k)
+    }
+}
+
+impl<'a> Cursor<&'a [u8]> {
+    fn open(run: &'a Run, k: usize) -> io::Result<Self> {
+        let src = match run {
+            Run::Mem(data) => Src::Mem(data.as_slice()),
+            Run::File(file) => file_src(file)?,
+        };
+        let mut cursor = Cursor::new(src, k);
+        cursor.advance()?;
+        Ok(cursor)
+    }
+}
+
+fn file_src<D>(file: &SpillFile) -> io::Result<Src<D>> {
+    Ok(match map_spill(&file.path)? {
+        Some(map) => Src::Mapped(map),
+        None => Src::File {
+            reader: BufReader::with_capacity(1 << 16, File::open(&file.path)?),
+            record: Vec::new(),
+        },
+    })
 }
 
 /// Tournament tree of losers over the heads of the runs.
@@ -371,7 +380,7 @@ const NO_SOURCE: usize = usize::MAX;
 impl LoserTree {
     /// Whether source `a` is ahead of source `b`: smaller key, ties to the lower index,
     /// exhausted sources last. `NO_SOURCE` is ahead of everything (used while building).
-    fn ahead(cursors: &[Cursor<'_>], a: usize, b: usize) -> bool {
+    fn ahead(cursors: &[Cursor<&[u8]>], a: usize, b: usize) -> bool {
         if a == NO_SOURCE {
             return true;
         }
@@ -386,7 +395,7 @@ impl LoserTree {
         }
     }
 
-    fn replay(&mut self, cursors: &[Cursor<'_>], mut s: usize) {
+    fn replay(&mut self, cursors: &[Cursor<&[u8]>], mut s: usize) {
         let k = cursors.len();
         let mut t = (s + k) / 2;
         while t > 0 {
@@ -398,7 +407,7 @@ impl LoserTree {
         self.tree[0] = s;
     }
 
-    fn new(cursors: &[Cursor<'_>]) -> Self {
+    fn new(cursors: &[Cursor<&[u8]>]) -> Self {
         let mut tree = Self {
             tree: vec![NO_SOURCE; cursors.len().max(1)],
         };
@@ -409,12 +418,16 @@ impl LoserTree {
     }
 }
 
-/// Receives one merged term: its component flag, coefficient words and monomial.
-type Emit<'a> = dyn FnMut(u16, &[u64], &[u8]) -> io::Result<()> + 'a;
+/// Receives one merged term: its component flag, coefficient words, monomial, and active ctx.
+type Emit<'a, C> = dyn FnMut(u16, &[u64], &[u8], &[C]) -> io::Result<()> + 'a;
 
-/// k-way merge of sorted runs: `emit(flag, coeff, mono)` for every surviving term in key
+/// k-way merge of sorted runs: `emit(flag, coeff, mono, ctx)` for every surviving term in key
 /// order, like terms of different runs merged and all-zero terms dropped.
-fn merge_runs<F: WireCoeff>(runs: &[Run], ctx: &[F::Ctx], emit: &mut Emit<'_>) -> io::Result<()> {
+fn merge_runs<F: WireCoeff>(
+    runs: &[Run],
+    ctx: &mut [F::Ctx],
+    emit: &mut Emit<'_, F::Ctx>,
+) -> io::Result<()> {
     let k = ctx.len();
     let mut cursors = Vec::with_capacity(runs.len());
     for run in runs {
@@ -426,9 +439,9 @@ fn merge_runs<F: WireCoeff>(runs: &[Run], ctx: &[F::Ctx], emit: &mut Emit<'_>) -
     let mut tree = LoserTree::new(&cursors);
     let mut pending = false;
     let mut flag = 0u16;
+    let moduli = F::four_moduli(ctx);
     let mut acc = vec![0u64; k];
     let mut mono: Vec<u8> = Vec::new();
-    let nonzero = |acc: &[u64]| acc.iter().zip(ctx).any(|(&w, &c)| !is_zero_word::<F>(w, c));
     loop {
         let w = tree.tree[0];
         if !cursors[w].live {
@@ -436,24 +449,34 @@ fn merge_runs<F: WireCoeff>(runs: &[Run], ctx: &[F::Ctx], emit: &mut Emit<'_>) -
         }
         let head = &cursors[w];
         if pending && head.key() == (mono.as_slice(), flag) {
-            for (slot, a) in acc.iter_mut().enumerate() {
-                *a = add_words::<F>(*a, head.coeff[slot], ctx[slot]);
-            }
+            accumulate::<F>(&mut acc, head.record(), ctx, moduli.as_ref());
         } else {
-            if pending && nonzero(&acc) {
-                emit(flag, &acc, &mono)?;
+            if pending
+                && acc
+                    .iter()
+                    .zip(ctx.iter())
+                    .any(|(&w, &c)| !is_zero_word::<F>(w, c))
+            {
+                emit(flag, &acc, &mono, ctx)?;
             }
             pending = true;
-            flag = head.flag;
-            acc.copy_from_slice(&head.coeff);
+            flag = head.key().1;
+            for (slot, a) in acc.iter_mut().enumerate() {
+                *a = rec_coeff(head.record(), 0, slot);
+            }
             mono.clear();
-            mono.extend_from_slice(&head.mono);
+            mono.extend_from_slice(head.key().0);
         }
         cursors[w].advance()?;
         tree.replay(&cursors, w);
     }
-    if pending && nonzero(&acc) {
-        emit(flag, &acc, &mono)?;
+    if pending
+        && acc
+            .iter()
+            .zip(ctx.iter())
+            .any(|(&w, &c)| !is_zero_word::<F>(w, c))
+    {
+        emit(flag, &acc, &mono, ctx)?;
     }
     Ok(())
 }
@@ -481,6 +504,7 @@ static SINK_ID: AtomicU64 = AtomicU64::new(0);
 pub struct SortingSink<F: WireCoeff> {
     /// Coefficient slots per term; `0` until the first term fixes it.
     n_primes: usize,
+    width_locked: bool,
     ctx: Vec<F::Ctx>,
     buf: Vec<u8>,
     offsets: Vec<u32>,
@@ -511,6 +535,7 @@ impl<F: WireCoeff> SortingSink<F> {
         );
         Self {
             n_primes,
+            width_locked: n_primes > 0,
             ctx: Vec::new(),
             buf: Vec::new(),
             offsets: Vec::new(),
@@ -541,8 +566,9 @@ impl<F: WireCoeff> SortingSink<F> {
     }
 
     fn try_push(&mut self, coeff: &[F], mono: &[u8], imaginary: bool) -> Result<(), CasError> {
-        if self.n_primes == 0 && self.ctx.is_empty() {
+        if !self.width_locked {
             self.n_primes = coeff.len();
+            self.width_locked = true;
         }
         if coeff.len() != self.n_primes {
             return Err(CasError::WidthMismatch {
@@ -584,12 +610,11 @@ impl<F: WireCoeff> SortingSink<F> {
     /// Sort the buffer into a run.
     fn sorted_run(&mut self) -> Vec<u8> {
         let buf = &self.buf;
-        let ctx = &self.ctx;
-        let k = ctx.len();
+        let k = self.ctx.len();
         let n = self.offsets.len();
         let mut out = Vec::new();
         if self.threads == 1 || n < PARALLEL_MIN_TERMS {
-            sort_and_merge::<F>(buf, ctx, &mut self.offsets, &mut out);
+            sort_and_merge::<F>(buf, &mut self.ctx, &mut self.offsets, &mut out);
             return out;
         }
         // Sample splitters, then one key range per thread; like terms share a range, so
@@ -607,14 +632,16 @@ impl<F: WireCoeff> SortingSink<F> {
             let r = splitters.partition_point(|&s| rec_key(buf, s as usize, k) <= key);
             ranges[r].push(o);
         }
-        let parts: Vec<Vec<u8>> = std::thread::scope(|scope| {
+        let base_ctx = &self.ctx;
+        let parts: Vec<(Vec<u8>, Vec<F::Ctx>)> = std::thread::scope(|scope| {
             let handles: Vec<_> = ranges
                 .iter_mut()
                 .map(|range| {
                     scope.spawn(move || {
                         let mut part = Vec::new();
-                        sort_and_merge::<F>(buf, ctx, range, &mut part);
-                        part
+                        let mut local_ctx = base_ctx.clone();
+                        sort_and_merge::<F>(buf, &mut local_ctx, range, &mut part);
+                        (part, local_ctx)
                     })
                 })
                 .collect();
@@ -623,8 +650,13 @@ impl<F: WireCoeff> SortingSink<F> {
                 .map(|h| h.join().expect("a sorting thread panicked"))
                 .collect()
         });
-        out.reserve(parts.iter().map(Vec::len).sum());
-        for part in parts {
+        out.reserve(parts.iter().map(|(p, _)| p.len()).sum());
+        for (part, local_ctx) in parts {
+            for (slot, c) in self.ctx.iter_mut().zip(local_ctx) {
+                if let Some(joined) = F::join_ctx(*slot, c) {
+                    *slot = joined;
+                }
+            }
             out.extend_from_slice(&part);
         }
         out
@@ -685,7 +717,7 @@ impl<F: WireCoeff> SortingSink<F> {
 
     /// Merge `runs` into one run, on disk when there is a spill directory.
     fn merge_to_run(&mut self, runs: &[Run]) -> Result<Run, CasError> {
-        let ctx = self.ctx.clone();
+        let mut ctx = self.ctx.clone();
         match self.spill.clone() {
             Some(dir) => {
                 std::fs::create_dir_all(&dir)?;
@@ -695,12 +727,13 @@ impl<F: WireCoeff> SortingSink<F> {
                 let mut writer = BufWriter::with_capacity(1 << 16, File::create(&file.path)?);
                 let mut record = Vec::new();
                 let mut bytes = 0u64;
-                merge_runs::<F>(runs, &ctx, &mut |flag, coeff, mono| {
+                merge_runs::<F>(runs, &mut ctx, &mut |flag, coeff, mono, _| {
                     record.clear();
                     write_record(&mut record, flag, coeff, mono);
                     bytes += record.len() as u64;
                     writer.write_all(&record)
                 })?;
+                self.ctx = ctx;
                 writer.flush()?;
                 self.stats.spilled_runs += 1;
                 self.stats.spilled_bytes += bytes;
@@ -708,10 +741,11 @@ impl<F: WireCoeff> SortingSink<F> {
             }
             None => {
                 let mut out = Vec::new();
-                merge_runs::<F>(runs, &ctx, &mut |flag, coeff, mono| {
+                merge_runs::<F>(runs, &mut ctx, &mut |flag, coeff, mono, _| {
                     write_record(&mut out, flag, coeff, mono);
                     Ok(())
                 })?;
+                self.ctx = ctx;
                 Ok(Run::Mem(out))
             }
         }
@@ -732,17 +766,24 @@ impl<F: WireCoeff> SortingSink<F> {
             self.runs.push(merged);
             self.stats.merge_passes += 1;
         }
-        let ctx = self.ctx.clone();
-        let mut records: Vec<TermRecord<F>> = Vec::new();
-        merge_runs::<F>(&self.runs, &ctx, &mut |flag, coeff, mono| {
-            let coeff = coeff
-                .iter()
-                .zip(&ctx)
-                .map(|(&w, &c)| F::from_word(w, c))
-                .collect();
-            records.push(TermRecord::new(coeff, mono.to_vec(), flag != 0));
+        let mut ctx = self.ctx.clone();
+        let mut raw_records: Vec<(u16, Vec<u64>, Vec<u8>)> = Vec::new();
+        merge_runs::<F>(&self.runs, &mut ctx, &mut |flag, coeff, mono, _| {
+            raw_records.push((flag, coeff.to_vec(), mono.to_vec()));
             Ok(())
         })?;
+        self.ctx = ctx.clone();
+        let records: Vec<TermRecord<F>> = raw_records
+            .into_iter()
+            .map(|(flag, coeff, mono)| {
+                let coeff = coeff
+                    .iter()
+                    .zip(&ctx)
+                    .map(|(&w, &c)| F::from_word(w, c))
+                    .collect();
+                TermRecord::new(coeff, mono, flag != 0)
+            })
+            .collect();
         self.runs.clear();
         self.stats.terms_out = records.len() as u64;
         Ok((Stream::from_sorted(records, self.n_primes), self.stats))
@@ -767,17 +808,18 @@ impl<F: WireCoeff> SortingSink<F> {
             self.runs.push(merged);
             self.stats.merge_passes += 1;
         }
-        let ctx = self.ctx.clone();
+        let mut ctx = self.ctx.clone();
         let mut count = 0u64;
-        merge_runs::<F>(&self.runs, &ctx, &mut |flag, coeff, mono| {
+        merge_runs::<F>(&self.runs, &mut ctx, &mut |flag, coeff, mono, cur_ctx| {
             let coeff = coeff
                 .iter()
-                .zip(&ctx)
+                .zip(cur_ctx)
                 .map(|(&w, &c)| F::from_word(w, c))
                 .collect();
             count += 1;
             emit(TermRecord::new(coeff, mono.to_vec(), flag != 0))
         })?;
+        self.ctx = ctx;
         self.runs.clear();
         self.stats.terms_out = count;
         Ok(self.stats)
@@ -801,7 +843,7 @@ impl<F: WireCoeff> SortingSink<F> {
             self.stats.merge_passes += 1;
         }
 
-        let ctx = self.ctx.clone();
+        let mut ctx = self.ctx.clone();
         let mut terms_out = 0u64;
         let final_run = if self.runs.is_empty() {
             Run::Mem(Vec::new())
@@ -826,13 +868,14 @@ impl<F: WireCoeff> SortingSink<F> {
                     let mut writer = BufWriter::with_capacity(1 << 16, File::create(&file.path)?);
                     let mut record = Vec::new();
                     let mut bytes = 0u64;
-                    merge_runs::<F>(&runs, &ctx, &mut |flag, coeff, mono| {
+                    merge_runs::<F>(&runs, &mut ctx, &mut |flag, coeff, mono, _| {
                         record.clear();
                         write_record(&mut record, flag, coeff, mono);
                         bytes += record.len() as u64;
                         terms_out += 1;
                         writer.write_all(&record)
                     })?;
+                    self.ctx = ctx.clone();
                     writer.flush()?;
                     self.stats.spilled_runs += 1;
                     self.stats.spilled_bytes += bytes;
@@ -840,11 +883,12 @@ impl<F: WireCoeff> SortingSink<F> {
                 }
                 None => {
                     let mut out = Vec::new();
-                    merge_runs::<F>(&runs, &ctx, &mut |flag, coeff, mono| {
+                    merge_runs::<F>(&runs, &mut ctx, &mut |flag, coeff, mono, _| {
                         write_record(&mut out, flag, coeff, mono);
                         terms_out += 1;
                         Ok(())
                     })?;
+                    self.ctx = ctx.clone();
                     Run::Mem(out)
                 }
             };
@@ -865,39 +909,25 @@ pub struct SortedStream<F: WireCoeff> {
     /// Kept alive so the spill file stays on disk while `reader` reads it.
     _run: Run,
     disk_backed: bool,
-    reader: OwnedSrc,
+    reader: Cursor<Vec<u8>>,
     ctx: Vec<F::Ctx>,
     n_primes: usize,
-    body: Vec<u8>,
     done: bool,
     _marker: PhantomData<F>,
-}
-
-enum OwnedSrc {
-    Mem { data: Vec<u8>, pos: usize },
-    Mapped { map: memmap2::Mmap, pos: usize },
-    File(BufReader<File>),
 }
 
 impl<F: WireCoeff> SortedStream<F> {
     fn open(run: Run, ctx: Vec<F::Ctx>, n_primes: usize) -> Result<Self, CasError> {
         let (disk_backed, reader, kept_run) = match run {
-            Run::Mem(data) => (false, OwnedSrc::Mem { data, pos: 0 }, Run::Mem(Vec::new())),
-            Run::File(f) => {
-                let reader = match map_spill(&f.path)? {
-                    Some(map) => OwnedSrc::Mapped { map, pos: 0 },
-                    None => OwnedSrc::File(BufReader::with_capacity(1 << 16, File::open(&f.path)?)),
-                };
-                (true, reader, Run::File(f))
-            }
+            Run::Mem(data) => (false, Src::Mem(data), Run::Mem(Vec::new())),
+            Run::File(f) => (true, file_src(&f)?, Run::File(f)),
         };
         Ok(Self {
             _run: kept_run,
             disk_backed,
-            reader,
+            reader: Cursor::new(reader, ctx.len()),
             ctx,
             n_primes,
-            body: Vec::new(),
             done: false,
             _marker: PhantomData,
         })
@@ -930,78 +960,23 @@ impl<F: WireCoeff> Iterator for SortedStream<F> {
         if self.done {
             return None;
         }
-        let mut header = [0u8; HEADER_BYTES];
-        match &mut self.reader {
-            OwnedSrc::Mem { data, pos } => {
-                match slice_record(data, pos, &mut header, &mut self.body) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        self.done = true;
-                        return None;
-                    }
-                    Err(e) => {
-                        self.done = true;
-                        return Some(Err(CasError::Io(e)));
-                    }
-                }
-            }
-            OwnedSrc::Mapped { map, pos } => {
-                match slice_record(map, pos, &mut header, &mut self.body) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        self.done = true;
-                        return None;
-                    }
-                    Err(e) => {
-                        self.done = true;
-                        return Some(Err(CasError::Io(e)));
-                    }
-                }
-            }
-            OwnedSrc::File(reader) => {
-                let mut filled = 0;
-                while filled < HEADER_BYTES {
-                    match reader.read(&mut header[filled..]) {
-                        Ok(0) => break,
-                        Ok(n) => filled += n,
-                        Err(e) => {
-                            self.done = true;
-                            return Some(Err(CasError::Io(e)));
-                        }
-                    }
-                }
-                if filled == 0 {
-                    self.done = true;
-                    return None;
-                }
-                if filled < HEADER_BYTES {
-                    self.done = true;
-                    return Some(Err(CasError::Io(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "a spilled run ends inside a record header",
-                    ))));
-                }
-                let len = rec_len(&header, 0);
-                self.body.resize(len - HEADER_BYTES, 0);
-                if let Err(e) = reader.read_exact(&mut self.body) {
-                    self.done = true;
-                    return Some(Err(CasError::Io(e)));
-                }
-            }
+        if let Err(error) = self.reader.advance() {
+            self.done = true;
+            return Some(Err(CasError::Io(error)));
         }
-        let flag = rec_flag(&header, 0);
-        let mono_len = rec_mono_len(&header, 0);
-        let k = self.ctx.len();
-        let mut coeff = Vec::with_capacity(k);
-        for (slot, &c) in self.ctx.iter().enumerate() {
-            let w = u64::from_le_bytes(
-                self.body[8 * slot..8 * slot + 8]
-                    .try_into()
-                    .expect("8 bytes"),
-            );
-            coeff.push(F::from_word(w, c));
+        if !self.reader.live {
+            self.done = true;
+            return None;
         }
-        let mono = self.body[8 * k..8 * k + mono_len].to_vec();
+        let record = self.reader.record();
+        let coeff = self
+            .ctx
+            .iter()
+            .enumerate()
+            .map(|(slot, &ctx)| F::from_word(rec_coeff(record, 0, slot), ctx))
+            .collect();
+        let (mono, flag) = self.reader.key();
+        let mono = mono.to_vec();
         Some(Ok(TermRecord::new(coeff, mono, flag != 0)))
     }
 }
@@ -1078,20 +1053,21 @@ mod tests {
         let map = map_spill(&path)
             .unwrap()
             .expect("a non-empty spill file maps");
-        let (mut pos, mut header, mut body) = (0, [0u8; HEADER_BYTES], Vec::new());
-        assert!(slice_record(&map, &mut pos, &mut header, &mut body).unwrap());
-        assert_eq!(rec_flag(&header, 0), 0);
-        assert!(slice_record(&map, &mut pos, &mut header, &mut body).unwrap());
-        assert_eq!(rec_flag(&header, 0), 1);
-        assert!(!slice_record(&map, &mut pos, &mut header, &mut body).unwrap());
-        drop(map);
+        let mut cursor = Cursor::<&[u8]>::new(Src::Mapped(map), 1);
+        cursor.advance().unwrap();
+        assert_eq!(cursor.key(), (&b"ab"[..], 0));
+        cursor.advance().unwrap();
+        assert_eq!(cursor.key(), (&b"c"[..], 1));
+        cursor.advance().unwrap();
+        assert!(!cursor.live);
+        drop(cursor);
         // A damaged file is an error, not a panic.
         std::fs::write(&path, &buf[..buf.len() - 1]).unwrap();
         let map = map_spill(&path).unwrap().unwrap();
-        let mut pos = 0;
-        assert!(slice_record(&map, &mut pos, &mut header, &mut body).unwrap());
-        assert!(slice_record(&map, &mut pos, &mut header, &mut body).is_err());
-        drop(map);
+        let mut cursor = Cursor::<&[u8]>::new(Src::Mapped(map), 1);
+        cursor.advance().unwrap();
+        assert!(cursor.advance().is_err());
+        drop(cursor);
         std::fs::write(&path, b"").unwrap();
         assert!(map_spill(&path).unwrap().is_none());
         let _ = std::fs::remove_file(&path);

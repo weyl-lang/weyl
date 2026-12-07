@@ -115,25 +115,41 @@ fn resources(module: &crate::ir::Module, kernels: &[(&str, &TirKernel)]) -> Reso
             _ => 0,
         })
         .sum();
+    // All tensor kernels share one TLS scratch array sized to the largest scratch_len in
+    // the artifact, which stays resident on the calling thread alongside any subsequent call.
+    let shared_tls_bytes = kernels
+        .iter()
+        .filter_map(|(_, kernel)| match kernel {
+            TirKernel::Tensor(program) => program.scratch_len().ok().map(|n| n as u64 * 8),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
     let largest_invocation_bytes = kernels
         .iter()
         .map(|(name, kernel)| {
             let buffers = match kernel {
                 TirKernel::Tensor(program) => {
-                    (program.input_len().unwrap() as u64
-                        + program.output_len().unwrap() as u64
-                        + program.scratch_len().unwrap() as u64)
-                        * 8
+                    (program.input_len().unwrap() as u64 + program.output_len().unwrap() as u64) * 8
                 }
                 TirKernel::AffineMap(map) => {
                     (map.inputs.len() as u64 + map.outputs.len() as u64) * 8
                 }
-                TirKernel::MatVec { basis, .. } => basis.dim() as u64 * 16,
+                TirKernel::MatVec { basis, .. } => {
+                    let paired = module.func(name).is_some_and(|f| {
+                        matches!(
+                            f.attr("function_type"),
+                            Some(Attr::FuncType { inputs, .. }) if inputs.len() == 4
+                        )
+                    });
+                    basis.dim() as u64 * if paired { 32 } else { 16 }
+                }
                 TirKernel::SeriesTable { .. } => 16,
                 TirKernel::MultiSeriesTable { vars, .. }
                 | TirKernel::OperatorSeries { vars, .. } => (vars.len() as u64 + 1) * 8,
             };
             buffers
+                + shared_tls_bytes
                 + module
                     .func(name)
                     .map_or(0, |f| f.regions.iter().map(|r| stack(&r.ops)).sum())
@@ -234,8 +250,9 @@ pub fn compile(
     {
         return Err(AotError::Invalid("reserved native symbol prefix".into()));
     }
-    let raw_names: Vec<_> = (0..kernels.len())
-        .map(|i| format!("weyl_raw_{i}"))
+    let raw_names: Vec<_> = kernels
+        .iter()
+        .map(|(name, _)| format!("weyl_raw_{name}"))
         .collect();
     let raw: Vec<_> = raw_names
         .iter()
@@ -257,59 +274,145 @@ pub fn compile(
         "/* Generated Weyl numerical interface. Buffers are caller-owned and disjoint.\n * Returns 0 on success, -1 for null, -3 for wrong length. */\n#pragma once\n#include <stddef.h>\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n",
     );
     let mut c = String::from("#include <stddef.h>\n#include <stdint.h>\n");
+    let max_tensor_scratch = kernels
+        .iter()
+        .filter_map(|(_, k)| match k {
+            TirKernel::Tensor(p) => p.scratch_len().ok(),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    if max_tensor_scratch > 0 {
+        writeln!(
+            c,
+            "static _Thread_local double __weyl_tensor_scratch[{max_tensor_scratch}];"
+        )
+        .unwrap();
+    }
     let mut exports = Vec::new();
     for ((symbol, kernel), raw) in kernels.iter().zip(&raw_names) {
-        let (input_len, output_len) = match kernel {
-            TirKernel::Tensor(program) => {
-                (program.input_len().unwrap(), program.output_len().unwrap())
+        let func = module.func(raw).ok_or_else(|| {
+            AotError::Invalid(format!("lowered module is missing symbol `{raw}`"))
+        })?;
+        let (fn_inputs, fn_results) = match func.attr("function_type") {
+            Some(crate::ir::Attr::FuncType { inputs, results }) => {
+                (inputs.as_slice(), results.as_slice())
             }
-            TirKernel::AffineMap(map) => (map.inputs.len(), map.outputs.len()),
-            TirKernel::MatVec { basis, .. } => (basis.dim(), basis.dim()),
-            TirKernel::SeriesTable { .. } => (1, 1),
+            _ => {
+                return Err(AotError::Invalid(format!(
+                    "lowered function `{raw}` is missing a function_type"
+                )));
+            }
+        };
+        let (input_len, output_len, call) = match kernel {
+            TirKernel::Tensor(program) => {
+                let input_len = program.input_len().unwrap();
+                let output_len = program.output_len().unwrap();
+                let scratch_len = program.scratch_len().unwrap();
+                if fn_inputs.len() != 3 || !fn_results.is_empty() {
+                    return Err(AotError::Invalid(format!(
+                        "tensor kernel `{symbol}` lowered to unexpected signature"
+                    )));
+                }
+                let memref = "double *, double *, int64_t, int64_t, int64_t";
+                writeln!(c, "extern void {raw}({memref}, {memref}, {memref});").unwrap();
+                let scratch = if scratch_len == 0 {
+                    "(double *)0"
+                } else {
+                    "__weyl_tensor_scratch"
+                };
+                (
+                    input_len,
+                    output_len,
+                    format!(
+                        "{raw}((double *)input, (double *)input, 0, {input_len}, 1, output, output, 0, {output_len}, 1, {scratch}, {scratch}, 0, {scratch_len}, 1);"
+                    ),
+                )
+            }
+            TirKernel::AffineMap(map) => {
+                let (input_len, output_len) = (map.inputs.len(), map.outputs.len());
+                if fn_inputs.len() != 2 || !fn_results.is_empty() {
+                    return Err(AotError::Invalid(format!(
+                        "affine kernel `{symbol}` lowered to unexpected signature"
+                    )));
+                }
+                let memref = "double *, double *, int64_t, int64_t, int64_t";
+                writeln!(c, "extern void {raw}({memref}, {memref});").unwrap();
+                (
+                    input_len,
+                    output_len,
+                    format!(
+                        "{raw}((double *)input, (double *)input, 0, {input_len}, 1, output, output, 0, {output_len}, 1);"
+                    ),
+                )
+            }
+            TirKernel::MatVec { basis, .. } => {
+                let dim = basis.dim();
+                let memref = "double *, double *, int64_t, int64_t, int64_t";
+                if fn_inputs.len() == 2 && fn_results.is_empty() {
+                    writeln!(c, "extern void {raw}({memref}, {memref});").unwrap();
+                    (
+                        dim,
+                        dim,
+                        format!(
+                            "{raw}((double *)input, (double *)input, 0, {dim}, 1, output, output, 0, {dim}, 1);"
+                        ),
+                    )
+                } else if fn_inputs.len() == 4 && fn_results.is_empty() {
+                    let paired = dim.checked_mul(2).ok_or_else(|| {
+                        AotError::Invalid(format!("matvec `{symbol}` buffer length overflow"))
+                    })?;
+                    writeln!(
+                        c,
+                        "extern void {raw}({memref}, {memref}, {memref}, {memref});"
+                    )
+                    .unwrap();
+                    (
+                        paired,
+                        paired,
+                        format!(
+                            "double *in_a = (double *)input; double *in_b = in_a + {dim}; double *out_a = output; double *out_b = output + {dim}; {raw}(in_a, in_a, 0, {dim}, 1, in_b, in_b, 0, {dim}, 1, out_a, out_a, 0, {dim}, 1, out_b, out_b, 0, {dim}, 1);"
+                        ),
+                    )
+                } else {
+                    return Err(AotError::Invalid(format!(
+                        "matvec kernel `{symbol}` lowered to unsupported signature ({} inputs, {} results)",
+                        fn_inputs.len(),
+                        fn_results.len()
+                    )));
+                }
+            }
+            TirKernel::SeriesTable { .. } => {
+                if fn_inputs != [crate::ir::Type::F64] || fn_results != [crate::ir::Type::F64] {
+                    return Err(AotError::Invalid(format!(
+                        "series kernel `{symbol}` lowered to unsupported signature for C wrapper"
+                    )));
+                }
+                writeln!(c, "extern double {raw}(double);").unwrap();
+                (1, 1, format!("output[0] = {raw}(input[0]);"))
+            }
             TirKernel::MultiSeriesTable { vars, .. } | TirKernel::OperatorSeries { vars, .. } => {
-                (vars.len(), 1)
+                let input_len = vars.len();
+                if fn_inputs.len() != 1 || fn_results != [crate::ir::Type::F64] {
+                    return Err(AotError::Invalid(format!(
+                        "multi-series kernel `{symbol}` lowered to unsupported signature for C wrapper"
+                    )));
+                }
+                let memref = "double *, double *, int64_t, int64_t, int64_t";
+                writeln!(c, "extern double {raw}({memref});").unwrap();
+                (
+                    input_len,
+                    1,
+                    format!(
+                        "output[0] = {raw}((double *)input, (double *)input, 0, {input_len}, 1);"
+                    ),
+                )
             }
         };
         let declaration = format!(
             "int {symbol}(const double *input, size_t input_len, double *output, size_t output_len)"
         );
         writeln!(header, "{declaration};").unwrap();
-        let memref = "double *, double *, int64_t, int64_t, int64_t";
-        let call = match kernel {
-            TirKernel::Tensor(program) => {
-                // Intermediates live in a fixed per-thread buffer of the library, so
-                // calls on different threads never share it and no call allocates.
-                let scratch_len = program.scratch_len().unwrap();
-                writeln!(c, "extern void {raw}({memref}, {memref}, {memref});").unwrap();
-                let scratch = if scratch_len == 0 {
-                    "(double *)0".to_string()
-                } else {
-                    writeln!(
-                        c,
-                        "static _Thread_local double {raw}_scratch[{scratch_len}];"
-                    )
-                    .unwrap();
-                    format!("{raw}_scratch")
-                };
-                format!(
-                    "{raw}((double *)input, (double *)input, 0, {input_len}, 1, output, output, 0, {output_len}, 1, {scratch}, {scratch}, 0, {scratch_len}, 1);"
-                )
-            }
-            TirKernel::MatVec { .. } | TirKernel::AffineMap(_) => {
-                writeln!(c, "extern void {raw}({memref}, {memref});").unwrap();
-                format!(
-                    "{raw}((double *)input, (double *)input, 0, {input_len}, 1, output, output, 0, {output_len}, 1);"
-                )
-            }
-            TirKernel::SeriesTable { .. } => {
-                writeln!(c, "extern double {raw}(double);").unwrap();
-                format!("output[0] = {raw}(input[0]);")
-            }
-            TirKernel::MultiSeriesTable { .. } | TirKernel::OperatorSeries { .. } => {
-                writeln!(c, "extern double {raw}({memref});").unwrap();
-                format!("output[0] = {raw}((double *)input, (double *)input, 0, {input_len}, 1);")
-            }
-        };
         writeln!(c, "{declaration} {{\n if (input_len != {input_len} || output_len != {output_len}) return -3;\n if ((input_len && !input) || (output_len && !output)) return -1;\n {call}\n return 0;\n}}").unwrap();
         exports.push(KernelExport {
             symbol: (*symbol).into(),
@@ -376,16 +479,36 @@ pub fn compile(
     };
     let json =
         serde_json::to_vec_pretty(&manifest).map_err(|e| AotError::Invalid(e.to_string()))?;
-    std::fs::write(scratch.0.join("header"), header)?;
-    std::fs::write(scratch.0.join("manifest"), json)?;
-    std::fs::rename(scratch.0.join("header"), &header_path)?;
-    std::fs::rename(scratch.0.join("manifest"), &manifest_path)?;
-    std::fs::rename(binary, output)?;
+    let header_src = scratch.0.join("header");
+    let manifest_src = scratch.0.join("manifest");
+    std::fs::write(&header_src, header)?;
+    std::fs::write(&manifest_src, json)?;
+    publish_artifact_files(&[
+        (&header_src, &header_path),
+        (&manifest_src, &manifest_path),
+        (&binary, output),
+    ])?;
     Ok(Artifact {
         binary: output.into(),
         header: header_path,
         manifest: manifest_path,
     })
+}
+
+/// Publish an artifact's `(source, destination)` file set with pre-flight directory checks.
+pub fn publish_artifact_files(pairs: &[(&Path, &Path)]) -> std::io::Result<()> {
+    for &(_, dst) in pairs {
+        if dst.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::IsADirectory,
+                format!("artifact destination `{}` is a directory", dst.display()),
+            ));
+        }
+    }
+    for &(src, dst) in pairs {
+        std::fs::rename(src, dst)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

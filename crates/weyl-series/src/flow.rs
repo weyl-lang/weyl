@@ -187,8 +187,11 @@ impl FlowFunc {
         for ta in &self.terms {
             for tb in &other.terms {
                 raw.push(FlowTerm {
-                    p: ta.p + tb.p,
-                    q: ta.q + tb.q,
+                    p: ta
+                        .p
+                        .checked_add(tb.p)
+                        .expect("flow polynomial degree overflow"),
+                    q: ta.q.checked_add(tb.q).expect("flow decay rate overflow"),
                     coeff: &ta.coeff * &tb.coeff,
                 });
             }
@@ -263,8 +266,8 @@ pub fn integrate_flow_ode(mu: u32, rhs: &FlowFunc) -> FlowFunc {
         let group = &terms[start..i];
         if q == mu {
             for t in group {
-                let p_next = t.p + 1;
-                let coeff = t.coeff.clone() / Rational::from_i64(p_next as i64);
+                let p_next = t.p.checked_add(1).expect("flow polynomial degree overflow");
+                let coeff = t.coeff.clone() / Rational::from_i64(i64::from(p_next));
                 raw.push(FlowTerm {
                     p: p_next,
                     q: mu,
@@ -384,8 +387,6 @@ fn solve_flow_rec(seq: &[i32], memo: &mut HashMap<Vec<i32>, FlowFunc>) -> FlowFu
         memo.insert(seq.to_vec(), f.clone());
         return f;
     }
-    let total_m: i64 = seq.iter().map(|&x| x as i64).sum();
-    let mu = total_m.unsigned_abs() as u32;
     let mut rhs = FlowFunc::zero();
     for split in 1..seq.len() {
         let left = &seq[..split];
@@ -407,7 +408,13 @@ fn solve_flow_rec(seq: &[i32], memo: &mut HashMap<Vec<i32>, FlowFunc>) -> FlowFu
         let prod = f_left.mul(&f_right).scale(&Rational::from_i64(sgn_diff));
         rhs = rhs.add(&prod);
     }
-    let res = integrate_flow_ode(mu, &rhs);
+    let res = if rhs.is_zero() {
+        FlowFunc::zero()
+    } else {
+        let total_m: i64 = seq.iter().map(|&x| x as i64).sum();
+        let mu = u32::try_from(total_m.unsigned_abs()).expect("flow decay rate overflow");
+        integrate_flow_ode(mu, &rhs)
+    };
     memo.insert(seq.to_vec(), res.clone());
     res
 }

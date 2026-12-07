@@ -49,6 +49,25 @@ impl<'m> Verifier<'m> {
         Ok(())
     }
 
+    fn check_type(&self, op: &Op, ty: &Type) -> VResult {
+        match ty {
+            Type::Int(bits) if *bits == 0 || *bits > 128 => self.fail(
+                op,
+                format!("unsupported integer width `{ty}` (supported: 1..=128)"),
+            ),
+            Type::MemRef { elem, .. } => {
+                if !matches!(**elem, Type::F64 | Type::Int(64)) {
+                    return self.fail(
+                        op,
+                        format!("unsupported memref element type `{elem}` (supported: f64, i64)"),
+                    );
+                }
+                self.check_type(op, elem)
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn operand_types(&self, op: &Op) -> Result<Vec<Type>, VerifyError> {
         op.operands
             .iter()
@@ -66,6 +85,7 @@ impl<'m> Verifier<'m> {
     fn region(&mut self, parent: &Op, region: &Region, terminator: &str) -> VResult {
         let saved = self.scope.clone();
         for a in &region.args {
+            self.check_type(parent, &a.ty)?;
             self.define(parent, a.id, &a.ty)?;
         }
         let Some((last, body)) = region.ops.split_last() else {
@@ -88,6 +108,9 @@ impl<'m> Verifier<'m> {
     fn op(&mut self, op: &Op) -> VResult {
         let ins = self.operand_types(op)?;
         let outs: Vec<Type> = op.results.iter().map(|r| r.ty.clone()).collect();
+        for ty in &outs {
+            self.check_type(op, ty)?;
+        }
         let no_regions = |v: &Self| {
             if op.regions.is_empty() {
                 Ok(())
@@ -121,12 +144,27 @@ impl<'m> Verifier<'m> {
                 no_regions(self)?;
                 match (op.attr("value"), outs.as_slice()) {
                     (Some(Attr::Float(_)), [Type::F64]) if ins.is_empty() => {}
-                    (Some(Attr::Int { value, ty }), [out]) if ins.is_empty() && ty == out => {
+                    (Some(Attr::Int { value, ty }), [out])
+                        if ins.is_empty() && ty == out && ty.is_int_like() =>
+                    {
+                        if let Type::Int(bits) = ty
+                            && (*bits == 0 || *bits > 128)
+                        {
+                            return self.fail(
+                                op,
+                                format!("unsupported integer width `{ty}` (supported: 1..=128)"),
+                            );
+                        }
                         let fits = match ty {
                             Type::Int(1) => (0..=1).contains(value),
                             Type::Int(bits) if *bits < 128 => {
-                                let half = 1i128 << (bits - 1);
-                                (-half..2 * half).contains(value)
+                                let min = -(1i128 << (bits - 1));
+                                let max_u = (1u128 << bits) - 1;
+                                *value >= min && (*value <= 0 || (*value as u128) <= max_u)
+                            }
+                            Type::Index => {
+                                *value >= i128::from(i64::MIN)
+                                    && (*value <= 0 || (*value as u128) <= u128::from(u64::MAX))
                             }
                             _ => true,
                         };
@@ -154,6 +192,14 @@ impl<'m> Verifier<'m> {
                 no_regions(self)?;
                 match ins.as_slice() {
                     [a, b] if a == b && a.is_int_like() => {
+                        if let Type::Int(bits) = a
+                            && (*bits == 0 || *bits > 128)
+                        {
+                            return self.fail(
+                                op,
+                                format!("unsupported integer width `{a}` (supported: 1..=128)"),
+                            );
+                        }
                         sig(self, &[a.clone(), a.clone()], std::slice::from_ref(a))?
                     }
                     _ => return self.fail(op, "takes two integers of one type"),
@@ -388,6 +434,9 @@ pub fn verify(module: &Module) -> Result<(), VerifyError> {
         let Some(Attr::FuncType { inputs, results }) = op.attr("function_type") else {
             return v.fail(op, "needs a `function_type`");
         };
+        for ty in inputs.iter().chain(results) {
+            v.check_type(op, ty)?;
+        }
         let [body] = op.regions.as_slice() else {
             return v.fail(op, "needs exactly one region");
         };

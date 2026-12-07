@@ -15,7 +15,11 @@ use crate::ir::{Claim, GroupTerm, Kind, Prop, Sort, SumTerm, Term, Theorem};
 /// The `WeylLib` modules, in the order `WeylLib.lean` imports them. Their sources are
 /// compiled in, so the declaration index below always matches the library this crate
 /// was built with.
-pub const LIBRARY_MODULES: [(&str, &str); 7] = [
+pub const LIBRARY_MODULES: [(&str, &str); 10] = [
+    (
+        "RibbonDefs",
+        include_str!("../../../lean/WeylLib/RibbonDefs.lean"),
+    ),
     ("Ribbon", include_str!("../../../lean/WeylLib/Ribbon.lean")),
     (
         "Modular",
@@ -38,6 +42,11 @@ pub const LIBRARY_MODULES: [(&str, &str); 7] = [
         "Duality",
         include_str!("../../../lean/WeylLib/Duality.lean"),
     ),
+    (
+        "Metatheory",
+        include_str!("../../../lean/WeylLib/Metatheory.lean"),
+    ),
+    ("Topo", include_str!("../../../lean/WeylLib/Topo.lean")),
 ];
 
 /// The fully qualified names a module declares (private ones excluded: they cannot be
@@ -152,14 +161,53 @@ pub fn header(text: &str) -> String {
     let is_ident = |c: char| c.is_alphanumeric() || "_'!?.".contains(c);
     for token in text.split(|c: char| !is_ident(c)) {
         let parts: Vec<&str> = token.split('.').filter(|p| !p.is_empty()).collect();
+        let mut matched = false;
         for start in 0..parts.len() {
             if let Some(found) = index.get(&parts[start..].join(".")) {
                 modules.extend(found.iter().copied());
+                matched = true;
+            }
+        }
+        // A fully or partially qualified constructor or projection (e.g.
+        // `WeylLib.Metatheory.Parity.even`) ends with a member name not indexed as a
+        // top-level declaration; look up its parent type/namespace suffix as well.
+        if !matched && parts.len() >= 2 {
+            let parent = &parts[..parts.len() - 1];
+            for start in 0..parent.len() {
+                if let Some(found) = index.get(&parent[start..].join(".")) {
+                    modules.extend(found.iter().copied());
+                }
             }
         }
     }
-    if modules.is_empty() {
+    // Pull in the full `Ribbon` tactic/group bundle only when the text actually uses those
+    // tactics or concrete group types; otherwise stay on the lightweight `RibbonDefs`.
+    const HEAVY_RIBBON_TOKENS: [&str; 12] = [
+        "ring",
+        "ring_nf",
+        "field_simp",
+        "linear_combination",
+        "abel",
+        "group",
+        "ZMod",
+        "DihedralGroup",
+        "QuaternionGroup",
+        "Equiv.Perm",
+        "deriving",
+        "Fintype",
+    ];
+    let needs_heavy_ribbon = text
+        .split(|c: char| !is_ident(c))
+        .any(|tok| HEAVY_RIBBON_TOKENS.contains(&tok));
+    if needs_heavy_ribbon {
         modules.insert("Ribbon");
+    }
+    if modules.is_empty() {
+        modules.insert("RibbonDefs");
+    }
+    // `Ribbon` already re-exports `RibbonDefs`, so avoid redundant imports.
+    if modules.contains("Ribbon") {
+        modules.remove("RibbonDefs");
     }
     let mut out: String = LIBRARY_MODULES
         .iter()
@@ -303,12 +351,50 @@ fn generic_sum(sum: &SumTerm, names: &Names<'_>) -> String {
         .filter(|(_, d)| d != names.declared_group)
         .map(|(v, d)| format!("{v} ∈ {}", (names.subgroup)(d)))
         .collect();
+    fn collect_group_vars(t: &GroupTerm, out: &mut std::collections::HashSet<String>) {
+        match t {
+            GroupTerm::One => {}
+            GroupTerm::Var(v) => {
+                out.insert(v.clone());
+            }
+            GroupTerm::Inv(a) => collect_group_vars(a, out),
+            GroupTerm::Mul(a, b) => {
+                collect_group_vars(a, out);
+                collect_group_vars(b, out);
+            }
+        }
+    }
+    let mut used_vars: std::collections::HashSet<String> =
+        sum.binders.iter().map(|(v, _)| v.clone()).collect();
+    for (_, domain) in &sum.binders {
+        used_vars.insert(domain.clone());
+        used_vars.insert((names.subgroup)(domain));
+    }
+    if let Some(inv) = &sum.inv_card {
+        used_vars.insert(inv.clone());
+        used_vars.insert((names.subgroup)(inv));
+    }
+    used_vars.insert(names.declared_group.to_string());
+    used_vars.insert(names.group.to_string());
+    collect_group_vars(&sum.g, &mut used_vars);
+    collect_group_vars(&sum.h, &mut used_vars);
+    if let Some((mu, a, b)) = &sum.alt {
+        used_vars.insert(mu.clone());
+        collect_group_vars(a, &mut used_vars);
+        collect_group_vars(b, &mut used_vars);
+    }
+    let mut label_var = "p".to_string();
+    let mut suffix = 0usize;
+    while used_vars.contains(&label_var) {
+        label_var = format!("p_{suffix}");
+        suffix += 1;
+    }
     conditions.push(format!(
-        "p = ({}, {})",
+        "{label_var} = ({}, {})",
         group_term(&sum.g),
         group_term(&sum.h)
     ));
-    let mut out = format!("(fun p : {0} × {0} => ", names.group);
+    let mut out = format!("(fun {label_var} : {0} × {0} => ", names.group);
     for (v, _) in &sum.binders {
         out.push_str(&format!("∑ {v} : {}, ", names.group));
     }
@@ -565,7 +651,14 @@ pub fn group_source(group: &FinGroup) -> String {
 
 /// Whether Lean can decide a case over `ℚ`: every cocycle of it has values ±1.
 pub fn instance_decidable(case: &Case) -> bool {
-    case.cocycles.iter().all(|(_, c)| c.den <= 2)
+    case.cocycles.iter().all(|(_, c)| {
+        c.den > 0
+            && c.values.iter().all(|&v| {
+                let den = u64::from(c.den);
+                let r = u64::from(v) % den;
+                r == 0 || r * 2 == den
+            })
+    })
 }
 
 /// A Lean file that decides the translated claim on `group`, one theorem per case, each
@@ -621,8 +714,9 @@ pub fn instance_source(
         let mut table = vec![false; n * n];
         for (i, a) in elements.iter().enumerate() {
             for (j, b) in elements.iter().enumerate() {
+                let den = u64::from(cocycle.den);
                 table[*a as usize * n + *b as usize] =
-                    cocycle.value(i as u32, j as u32) * 2 == cocycle.den;
+                    (u64::from(cocycle.value(i as u32, j as u32)) % den) * 2 == den;
             }
         }
         Some(table)
@@ -743,7 +837,7 @@ mod tests {
                 .map(String::from)
                 .collect()
         };
-        assert_eq!(imports("(x : Nat) = x"), ["Ribbon"]);
+        assert_eq!(imports("(x : Nat) = x"), ["RibbonDefs"]);
         assert_eq!(imports("exact WeylLib.Ribbon.boundary_S H"), ["Boundary"]);
         assert_eq!(imports("exact Ribbon.ST_cubed h"), ["Modular"]);
         assert_eq!(imports("rw [conjCount]"), ["Duality"]);
@@ -751,9 +845,16 @@ mod tests {
         assert_eq!(imports("exact Sectors.card_sectors K"), ["DoubleCoset"]);
         assert_eq!(
             imports("(L : Gauge.Lattice) (Ribbon.S x)"),
-            ["Ribbon", "Gauge"]
+            ["RibbonDefs", "Gauge"]
+        );
+        // Heavy tactic / concrete-group snippets still pull in the full `Ribbon` bundle.
+        assert_eq!(imports("by ring"), ["Ribbon"]);
+        assert_eq!(imports("exact exact_noninterference"), ["Metatheory"]);
+        assert_eq!(
+            imports("WeylLib.Metatheory.Parity.even = WeylLib.Metatheory.Parity.even"),
+            ["Metatheory"]
         );
         // Private declarations cannot be named, so they select nothing.
-        assert_eq!(imports("slant_add"), ["Ribbon"]);
+        assert_eq!(imports("slant_add"), ["RibbonDefs"]);
     }
 }

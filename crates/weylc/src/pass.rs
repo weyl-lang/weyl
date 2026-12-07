@@ -447,7 +447,20 @@ impl Pass for ClusterEvalPass {
                 ),
             );
         };
-        let order = p.order.unwrap_or(trunc_order).min(trunc_order);
+        let order = match p.order {
+            Some(req) if req > trunc_order => {
+                return pcut_failure(
+                    node,
+                    DiagCode::E0412,
+                    format!(
+                        "requested order {req} exceeds declared truncation order {trunc_order} of `{}`",
+                        exp.name
+                    ),
+                );
+            }
+            Some(req) => req,
+            None => trunc_order,
+        };
 
         // Every other small parameter is set to zero; positive integers must drop out.
         let mut small: Vec<SmolStr> = Vec::new();
@@ -467,8 +480,21 @@ impl Pass for ClusterEvalPass {
             fixed: None,
         };
 
+        // Use `cx.sir` for the primary (first) expansion (preserving any e-graph rewrites
+        // applied to it), and lower a dedicated SIR split for any additional `expand` item.
+        let primary_expand = cx.hir.items.iter().find_map(|(_, item)| match item {
+            Item::Expand(e) => Some(e.name.as_str()),
+            _ => None,
+        });
+        let dedicated_sir = if primary_expand != Some(exp.name.as_str()) {
+            Some(weyl_hir::lower_sir_for_expand(&cx.hir, &exp.name))
+        } else {
+            None
+        };
+        let eval_sir = dedicated_sir.as_ref().unwrap_or(&cx.sir);
+
         // The selection rule is read off the instantiated strip.
-        let delta_q = match delta_q_values(&cx.sir, &cx.hir.lattice, &roles) {
+        let delta_q = match delta_q_values(eval_sir, &cx.hir.lattice, &roles) {
             Ok(dq) => dq,
             Err(e) => {
                 return pcut_failure(
@@ -511,7 +537,7 @@ impl Pass for ClusterEvalPass {
         // Work of every evaluation of this node, for the telemetry.
         let mut work = weyl_series::cluster::EvalStats::default();
         let series = match vacuum_energy_series_with(
-            &cx.sir,
+            eval_sir,
             &cx.hir.lattice,
             &roles,
             order,
@@ -682,7 +708,7 @@ impl Pass for ClusterEvalPass {
             .collect();
         if !dispersions.is_empty() {
             let hops = match one_particle_series_with(
-                &cx.sir,
+                eval_sir,
                 &cx.hir.lattice,
                 &roles,
                 series.reached,
@@ -793,7 +819,20 @@ impl Pass for ClusterEvalPass {
                     ),
                 );
             }
-            let alt_order = p.alt_order.unwrap_or(alt_trunc_order).min(alt_trunc_order);
+            let alt_order = match p.alt_order {
+                Some(req) if req > alt_trunc_order => {
+                    return pcut_failure(
+                        node,
+                        DiagCode::E0412,
+                        format!(
+                            "requested alternate order {req} exceeds declared alternate truncation order {alt_trunc_order} of `{}`",
+                            exp.name
+                        ),
+                    );
+                }
+                Some(req) => req,
+                None => alt_trunc_order,
+            };
             let mut runs = Vec::new();
             for &value in p.integer_values.iter().filter(|_| alt_order > 0) {
                 let at: BTreeMap<SmolStr, i64> =
@@ -826,7 +865,7 @@ impl Pass for ClusterEvalPass {
                         ),
                     )
                 };
-                let delta_q = match delta_q_values(&cx.sir, &cx.hir.lattice, &roles) {
+                let delta_q = match delta_q_values(eval_sir, &cx.hir.lattice, &roles) {
                     Ok(dq) => dq,
                     Err(e) => return fail(node, e),
                 };
@@ -837,7 +876,7 @@ impl Pass for ClusterEvalPass {
                     _ => PcutExpansion::with_order(&delta_q, alt_order),
                 };
                 let vac = match vacuum_energy_series_with(
-                    &cx.sir,
+                    eval_sir,
                     &cx.hir.lattice,
                     &roles,
                     alt_order,
@@ -900,7 +939,7 @@ impl Pass for ClusterEvalPass {
                 let mut hop_reached = None;
                 if !dispersions.is_empty() {
                     let hops = match one_particle_series_with(
-                        &cx.sir,
+                        eval_sir,
                         &cx.hir.lattice,
                         &roles,
                         vac.reached,
@@ -1160,6 +1199,7 @@ impl Pass for FreeFermionOraclePass {
                         size_l: None,
                         comparisons: None,
                         unreduced_control: None,
+                        counterexample: None,
                     }),
                     hints: Vec::new(),
                 };
@@ -1443,14 +1483,19 @@ impl Pass for EdOraclePass {
             Precision::DoubleDouble => "double-double",
         };
 
-        // The multi-parameter series of the compared operator, grouped by the values of
-        // the fixed parameters. The single-variable series are the free-fermion oracle's.
-        let mut groups: BTreeMap<BTreeMap<String, i64>, Vec<&NamedSeries>> = BTreeMap::new();
+        // The multi-parameter series of the compared operator, grouped by the expand item
+        // and the values of the fixed parameters. The single-variable series are the
+        // free-fermion oracle's.
+        let mut groups: BTreeMap<(String, BTreeMap<String, i64>), Vec<&NamedSeries>> =
+            BTreeMap::new();
         for s in cx.series.iter().filter(|s| {
             (p.target.is_empty() || s.source == p.target)
                 && matches!(s.kernel, TirKernel::MultiSeriesTable { .. })
         }) {
-            groups.entry(s.fixed.clone()).or_default().push(s);
+            groups
+                .entry((s.source.clone(), s.fixed.clone()))
+                .or_default()
+                .push(s);
         }
         let densities = weyl_hir::query::vacuum_densities(&cx.hir);
 
@@ -1496,7 +1541,7 @@ impl Pass for EdOraclePass {
         if verdict.is_pass() {
             let (size_l, height_w) = (size_l.expect("checked"), height_w.expect("checked"));
             let n_groups = groups.len() as u64;
-            for (index, (fixed, members)) in groups.iter().enumerate() {
+            for (index, ((source, fixed), members)) in groups.iter().enumerate() {
                 let vars: Vec<SmolStr> = match &members[0].kernel {
                     TirKernel::MultiSeriesTable { vars, .. } => {
                         vars.iter().map(SmolStr::new).collect()
@@ -1620,8 +1665,14 @@ impl Pass for EdOraclePass {
                             at.insert(s.clone(), Rational::from_i64(i64::from(value)));
                         }
                     }
-                    match crate::control::unreduced_control(&cx.hir, control_l, height_w, &at, None)
-                    {
+                    match crate::control::unreduced_control_for_expand(
+                        &cx.hir,
+                        Some(source.as_str()),
+                        control_l,
+                        height_w,
+                        &at,
+                        None,
+                    ) {
                         Ok(report) => {
                             let agrees = report.max_difference < crate::control::CONTROL_TOLERANCE;
                             controls.push(serde_json::json!({ "at": fixed, "agrees": agrees, "report": report }));
@@ -1650,6 +1701,7 @@ impl Pass for EdOraclePass {
                 let share = budget_ms.saturating_sub(spent) / (n_groups - index as u64);
                 let claim = Claim::ExactDiagonalization(Box::new(EdRequest {
                     hir: cx.hir.clone(),
+                    expand_name: Some(source.clone()),
                     size_l,
                     height_w,
                     vars,
@@ -1772,6 +1824,13 @@ impl Pass for EdOraclePass {
                 size_l,
                 comparisons: (!comparisons.is_empty()).then(|| serde_json::json!(comparisons)),
                 unreduced_control: (!controls.is_empty()).then(|| serde_json::json!(controls)),
+                counterexample: match &verdict {
+                    Verdict::Fail(d) => d
+                        .counterexample
+                        .as_ref()
+                        .and_then(|c| serde_json::to_value(c).ok()),
+                    _ => None,
+                },
             }),
             hints: match &verdict {
                 Verdict::Inconclusive { reason } => vec![reason.clone()],
@@ -2010,21 +2069,35 @@ pub const ORACLE_CHECK: &str = "oracle.check";
 /// A threshold literal: `0.001`, `1e-3`, `10⁻³`, `10^-3`, `5·10⁻⁴`.
 pub fn parse_threshold(text: &str) -> Option<f64> {
     let mut plain = String::new();
+    let mut in_superscript = false;
     for c in text.trim().chars() {
+        let sup = match c {
+            '⁰' => Some('0'),
+            '¹' => Some('1'),
+            '²' => Some('2'),
+            '³' => Some('3'),
+            '⁴' => Some('4'),
+            '⁵' => Some('5'),
+            '⁶' => Some('6'),
+            '⁷' => Some('7'),
+            '⁸' => Some('8'),
+            '⁹' => Some('9'),
+            '⁻' => Some('-'),
+            '⁺' => Some('+'),
+            _ => None,
+        };
+        if let Some(ch) = sup {
+            if !in_superscript {
+                plain.push('^');
+                in_superscript = true;
+            }
+            plain.push(ch);
+            continue;
+        }
+        in_superscript = false;
         match c {
-            '⁰' => plain.push('0'),
-            '¹' => plain.push('1'),
-            '²' => plain.push('2'),
-            '³' => plain.push('3'),
-            '⁴' => plain.push('4'),
-            '⁵' => plain.push('5'),
-            '⁶' => plain.push('6'),
-            '⁷' => plain.push('7'),
-            '⁸' => plain.push('8'),
-            '⁹' => plain.push('9'),
-            '⁻' | '−' => plain.push('-'),
-            '⁺' => plain.push('+'),
-            '^' | ' ' => {}
+            '−' => plain.push('-'),
+            ' ' => {}
             '·' | '×' => plain.push('*'),
             c => plain.push(c),
         }
@@ -2032,16 +2105,16 @@ pub fn parse_threshold(text: &str) -> Option<f64> {
     let value = match plain.split_once('*') {
         Some((mantissa, power)) => mantissa.trim().parse::<f64>().ok()? * power_of_ten(power)?,
         None => match power_of_ten(&plain) {
-            Some(v) if plain.starts_with("10") && plain.len() > 2 && !plain.contains('.') => v,
-            _ => plain.parse::<f64>().ok()?,
+            Some(v) => v,
+            None => plain.parse::<f64>().ok()?,
         },
     };
     value.is_finite().then_some(value)
 }
 
-/// `10<exponent>` with the caret already removed (`10-3`).
+/// `10^<exponent>` (from `10^-3` or `10⁻³`).
 fn power_of_ten(text: &str) -> Option<f64> {
-    let exponent: i32 = text.trim().strip_prefix("10")?.parse().ok()?;
+    let exponent: i32 = text.trim().strip_prefix("10^")?.parse().ok()?;
     Some(10f64.powi(exponent))
 }
 
@@ -2321,47 +2394,77 @@ impl HeuristicScheduler {
     ) -> PassOutcome {
         let node = &mut graph.nodes[id];
         node.state = NodeState::Running;
+        fn parse_params<T: serde::de::DeserializeOwned>(
+            node: &mut PassNode,
+        ) -> Result<T, Box<Diagnostic>> {
+            let raw = if node.params.is_null() {
+                serde_json::Value::Object(serde_json::Map::new())
+            } else {
+                node.params.clone()
+            };
+            serde_json::from_value(raw).map_err(|e| {
+                node.state = NodeState::Failed;
+                Box::new(Diagnostic::error(
+                    DiagCode::E0412,
+                    format!("invalid parameters for pass `{}`: {e}", node.pass),
+                ))
+            })
+        }
         match node.pass.as_str() {
             PcutCoeffsPass::NAME => {
-                let params: PcutCoeffsParams =
-                    serde_json::from_value(node.params.clone()).unwrap_or_default();
+                let params: PcutCoeffsParams = match parse_params(node) {
+                    Ok(p) => p,
+                    Err(diag) => return PassOutcome::Failed(*diag),
+                };
                 PcutCoeffsPass.run(node, cx, &params)
             }
             ClusterEvalPass::NAME => {
-                let params: ClusterEvalParams =
-                    serde_json::from_value(node.params.clone()).unwrap_or_default();
+                let params: ClusterEvalParams = match parse_params(node) {
+                    Ok(p) => p,
+                    Err(diag) => return PassOutcome::Failed(*diag),
+                };
                 ClusterEvalPass.run(node, cx, &params)
             }
             DlogPadePass::NAME => {
-                let params: DlogPadeParams =
-                    serde_json::from_value(node.params.clone()).unwrap_or_default();
+                let params: DlogPadeParams = match parse_params(node) {
+                    Ok(p) => p,
+                    Err(diag) => return PassOutcome::Failed(*diag),
+                };
                 DlogPadePass.run(node, cx, &params)
             }
             FreeFermionOraclePass::NAME => {
-                let params: OracleParams =
-                    serde_json::from_value(node.params.clone()).unwrap_or_default();
+                let params: OracleParams = match parse_params(node) {
+                    Ok(p) => p,
+                    Err(diag) => return PassOutcome::Failed(*diag),
+                };
                 FreeFermionOraclePass.run(node, cx, &params)
             }
             EdOraclePass::NAME => {
-                let params: EdOracleParams =
-                    serde_json::from_value(node.params.clone()).unwrap_or_default();
+                let params: EdOracleParams = match parse_params(node) {
+                    Ok(p) => p,
+                    Err(diag) => return PassOutcome::Failed(*diag),
+                };
                 EdOraclePass.run(node, cx, &params)
             }
             crate::sw_pass::SwExpandPass::NAME => {
-                let params: crate::sw_pass::SwExpandParams =
-                    serde_json::from_value(node.params.clone()).unwrap_or_default();
+                let params: crate::sw_pass::SwExpandParams = match parse_params(node) {
+                    Ok(p) => p,
+                    Err(diag) => return PassOutcome::Failed(*diag),
+                };
                 crate::sw_pass::SwExpandPass.run(node, cx, &params)
             }
             crate::sw_observables::SpinExchangePass::NAME => {
-                crate::sw_observables::SpinExchangePass.run(
-                    node,
-                    cx,
-                    &crate::sw_observables::Params::default(),
-                )
+                let params: crate::sw_observables::Params = match parse_params(node) {
+                    Ok(p) => p,
+                    Err(diag) => return PassOutcome::Failed(*diag),
+                };
+                crate::sw_observables::SpinExchangePass.run(node, cx, &params)
             }
             crate::sw_pass::SwSpectrumOraclePass::NAME => {
-                let params: crate::sw_pass::SwOracleParams =
-                    serde_json::from_value(node.params.clone()).unwrap_or_default();
+                let params: crate::sw_pass::SwOracleParams = match parse_params(node) {
+                    Ok(p) => p,
+                    Err(diag) => return PassOutcome::Failed(*diag),
+                };
                 crate::sw_pass::SwSpectrumOraclePass.run(node, cx, &params)
             }
             ORACLE_CHECK => {
@@ -2393,6 +2496,7 @@ impl HeuristicScheduler {
                     size_l: None,
                     comparisons: None,
                     unreduced_control: None,
+                    counterexample: None,
                 });
                 rec.hints.push(reason);
                 PassOutcome::Done { telemetry: rec }

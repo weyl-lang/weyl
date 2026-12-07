@@ -101,7 +101,8 @@ fn check_name(name: &str) -> Result<(), LowerError> {
     let ok = !name.is_empty()
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         && !name.starts_with(|c: char| c.is_ascii_digit())
-        && !name.starts_with(TABLE_PREFIX);
+        && !name.starts_with(TABLE_PREFIX)
+        && !name.contains("__");
     if ok {
         Ok(())
     } else {
@@ -744,31 +745,18 @@ fn emit_dd_add(
     (b_hi, b_lo): (ValueId, ValueId),
 ) -> (ValueId, ValueId) {
     let (s, e) = emit_two_sum(b, a_hi, b_hi);
-    let lo_sum = b.bin("arith.addf", a_lo, b_lo);
-    let e2 = b.bin("arith.addf", e, lo_sum);
-    emit_two_sum(b, s, e2)
+    let (t, f) = emit_two_sum(b, a_lo, b_lo);
+    let c = b.bin("arith.addf", e, t);
+    let (v_hi, v_lo) = emit_two_sum(b, s, c);
+    let w = b.bin("arith.addf", f, v_lo);
+    emit_two_sum(b, v_hi, w)
 }
 
-/// Dekker/Veltkamp TwoProd: exact `(p, err)` with `p + err = a * b`.
+/// Exact FMA TwoProd: `(p, err)` with `p + err = a * b`, avoiding Dekker splitter overflow.
 fn emit_two_prod_dekker(b: &mut Builder, a: ValueId, rhs: ValueId) -> (ValueId, ValueId) {
-    let splitter = b.f64(134_217_729.0); // 2^27 + 1
     let p = b.bin("arith.mulf", a, rhs);
-    let ca = b.bin("arith.mulf", splitter, a);
-    let ca_minus_a = b.bin("arith.subf", ca, a);
-    let a_hi = b.bin("arith.subf", ca, ca_minus_a);
-    let a_lo = b.bin("arith.subf", a, a_hi);
-    let cb = b.bin("arith.mulf", splitter, rhs);
-    let cb_minus_b = b.bin("arith.subf", cb, rhs);
-    let b_hi = b.bin("arith.subf", cb, cb_minus_b);
-    let b_lo = b.bin("arith.subf", rhs, b_hi);
-    let ah_bh = b.bin("arith.mulf", a_hi, b_hi);
-    let t1 = b.bin("arith.subf", ah_bh, p);
-    let ah_bl = b.bin("arith.mulf", a_hi, b_lo);
-    let t2 = b.bin("arith.addf", t1, ah_bl);
-    let al_bh = b.bin("arith.mulf", a_lo, b_hi);
-    let t3 = b.bin("arith.addf", t2, al_bh);
-    let al_bl = b.bin("arith.mulf", a_lo, b_lo);
-    let err = b.bin("arith.addf", t3, al_bl);
+    let neg_p = b.un("arith.negf", p);
+    let err = b.value("math.fma", &[a, rhs, neg_p], Type::F64, &[]);
     (p, err)
 }
 

@@ -484,15 +484,20 @@ fn product_value(words: &[(u64, i8)], w: u64) -> Option<i8> {
     (rest == 0).then_some(value)
 }
 
-/// Scale `v` to unit norm; `None` if it vanishes.
+/// Scale `v` to unit norm; `None` if it vanishes or has non-finite entries.
 fn normalize<R: Real>(v: &mut [R]) -> Option<R> {
-    let norm = dot(v, v).sqrt();
-    if norm.to_f64() == 0.0 || !norm.to_f64().is_finite() {
+    let max_abs = v.iter().map(|x| x.to_f64().abs()).fold(0.0f64, f64::max);
+    if max_abs == 0.0 || !max_abs.is_finite() {
         return None;
     }
-    let inv = R::ONE / norm;
-    scale(v, inv);
-    Some(norm)
+    let s = R::from_f64(max_abs);
+    par_update(v, |_, x| *x / s);
+    let unit_norm = dot(v, v).sqrt();
+    if unit_norm.to_f64() == 0.0 || !unit_norm.to_f64().is_finite() {
+        return None;
+    }
+    par_update(v, |_, x| *x / unit_norm);
+    Some(unit_norm * s)
 }
 
 fn scale<R: Real>(v: &mut [R], c: R) {
@@ -629,10 +634,22 @@ pub struct MomentumProjector {
 impl MomentumProjector {
     /// `perm` is translation by one cell and `period` the number of cells.
     pub fn new(perm: Vec<u32>, period: usize, momentum: Momentum) -> Result<Self, String> {
+        if period == 0 {
+            return Err("translation period must be positive".to_string());
+        }
         if momentum == Momentum::Pi && period % 2 == 1 {
             return Err(format!(
                 "momentum π does not exist on a ring of {period} cells"
             ));
+        }
+        let dim = perm.len();
+        let mut hit = vec![false; dim];
+        for &target in &perm {
+            let t = target as usize;
+            if t >= dim || hit[t] {
+                return Err("translation of the sector is not a valid permutation".to_string());
+            }
+            hit[t] = true;
         }
         // T^period must be the identity.
         let ok = par_map(perm.len().div_ceil(CHUNK), perm.len(), |c| {
@@ -706,6 +723,9 @@ const NONE: u32 = u32::MAX;
 impl MomentumBasis {
     /// `perm` is translation by one cell and `period` the number of cells.
     pub fn new(perm: &[u32], period: usize, momentum: Momentum) -> Result<Self, String> {
+        if period == 0 {
+            return Err("translation period must be positive".to_string());
+        }
         if momentum == Momentum::Pi && period % 2 == 1 {
             return Err(format!(
                 "momentum π does not exist on a ring of {period} cells"
@@ -717,6 +737,14 @@ impl MomentumBasis {
             ));
         }
         let dim = perm.len();
+        let mut hit = vec![false; dim];
+        for &target in perm {
+            let t = target as usize;
+            if t >= dim || hit[t] {
+                return Err("translation of the sector is not a valid permutation".to_string());
+            }
+            hit[t] = true;
+        }
         let mut index = vec![NONE; dim];
         let mut odd = vec![false; dim];
         let mut seen = vec![false; dim];
@@ -867,18 +895,38 @@ pub(crate) fn jacobi<R: Real>(mut a: Vec<Vec<R>>) -> (Vec<R>, Vec<Vec<R>>) {
                 .collect()
         })
         .collect();
-    let scale: f64 = a
+    let raw_scale: f64 = a
         .iter()
         .flatten()
         .map(|x| x.to_f64().abs())
-        .fold(0.0, f64::max)
-        .max(f64::MIN_POSITIVE);
+        .fold(0.0, f64::max);
+    if raw_scale == 0.0 || !raw_scale.is_finite() {
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by(|&i, &j| {
+            a[i][i]
+                .partial_cmp(&a[j][j])
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let values = order.iter().map(|&i| a[i][i]).collect();
+        let vectors = (0..n)
+            .map(|r| order.iter().map(|&i| v[r][i]).collect())
+            .collect();
+        return (values, vectors);
+    }
+    // Rescale entries into [-1, 1] by direct division so subnormal scales (e.g. 2^-1074)
+    // do not overflow `1 / raw_scale` to infinity.
+    let scale_r = R::from_f64(raw_scale);
+    for row in a.iter_mut() {
+        for x in row.iter_mut() {
+            *x = *x / scale_r;
+        }
+    }
     for _sweep in 0..64 {
         let off: f64 = (0..n)
             .flat_map(|i| (0..i).map(move |j| (i, j)))
             .map(|(i, j)| a[i][j].to_f64().abs())
             .fold(0.0, f64::max);
-        if off <= R::EPSILON * scale {
+        if off <= R::EPSILON {
             break;
         }
         for p in 0..n {
@@ -886,9 +934,12 @@ pub(crate) fn jacobi<R: Real>(mut a: Vec<Vec<R>>) -> (Vec<R>, Vec<Vec<R>>) {
                 if a[p][q].to_f64() == 0.0 {
                     continue;
                 }
-                // Rotation angle from the stable formula t = sgn(θ)/(|θ| + √(θ² + 1)).
+                // Rotation angle from the stable formula t = sgn(θ)/(|θ| + √(θ² + 1)),
+                // using the asymptotic 1/(2θ) branch when |θ| is huge so θ² cannot overflow.
                 let theta = (a[q][q] - a[p][p]) / (a[p][q] + a[p][q]);
-                let t = {
+                let t = if theta.abs().to_f64() > 1e150 {
+                    R::ONE / (theta + theta)
+                } else {
                     let root = (theta * theta + R::ONE).sqrt();
                     let t = R::ONE / (theta.abs() + root);
                     if theta < R::ZERO { -t } else { t }
@@ -919,7 +970,7 @@ pub(crate) fn jacobi<R: Real>(mut a: Vec<Vec<R>>) -> (Vec<R>, Vec<Vec<R>>) {
             .partial_cmp(&a[j][j])
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    let values = order.iter().map(|&i| a[i][i]).collect();
+    let values = order.iter().map(|&i| a[i][i] * scale_r).collect();
     let vectors = (0..n)
         .map(|r| order.iter().map(|&i| v[r][i]).collect())
         .collect();
@@ -967,6 +1018,22 @@ pub fn lowest_eigenvalue<R: Real>(
     projector: Option<&MomentumProjector>,
     opts: &LanczosOpts,
 ) -> Result<Eigenvalue<R>, String> {
+    if start.len() != h.dim() {
+        return Err(format!(
+            "start vector length {} does not match Hamiltonian dimension {}",
+            start.len(),
+            h.dim()
+        ));
+    }
+    if let Some(p) = projector
+        && p.perm.len() != h.dim()
+    {
+        return Err(format!(
+            "momentum projector dimension {} does not match Hamiltonian dimension {}",
+            p.perm.len(),
+            h.dim()
+        ));
+    }
     let mut v = match projector {
         Some(p) => p.apply(&start),
         None => start,
@@ -994,7 +1061,26 @@ pub fn lowest_eigenvalue<R: Real>(
         {
             w = p.apply(&w);
         }
-        let b = dot(&w, &w).sqrt();
+        // Scaled Euclidean norm so large finite vectors (e.g. entries ~1e200) do not
+        // overflow `dot(&w, &w)` to infinity before taking the square root.
+        let w_max: f64 = w.iter().map(|x| x.to_f64().abs()).fold(0.0, f64::max);
+        if !w_max.is_finite() {
+            return Err("non-finite Lanczos residual vector".into());
+        }
+        let b = if w_max == 0.0 {
+            R::ZERO
+        } else {
+            let s = R::from_f64(w_max);
+            let mut sum_sq = R::ZERO;
+            for &x in &w {
+                let y = x / s;
+                sum_sq = sum_sq + y * y;
+            }
+            sum_sq.sqrt() * s
+        };
+        if !b.to_f64().is_finite() {
+            return Err("non-finite Lanczos subdiagonal norm".into());
+        }
 
         // Ritz problem of the m × m tridiagonal matrix.
         let mut t = vec![vec![R::ZERO; m]; m];
@@ -1005,7 +1091,13 @@ pub fn lowest_eigenvalue<R: Real>(
                 t[i + 1][i] = beta[i];
             }
         }
+        if t.iter().flatten().any(|x| !x.to_f64().is_finite()) {
+            return Err("non-finite Lanczos tridiagonal matrix".into());
+        }
         let (values, vectors) = jacobi(t);
+        if values.iter().any(|x| !x.to_f64().is_finite()) {
+            return Err("non-finite Lanczos Ritz value".into());
+        }
         let theta = values[0];
         let last = vectors[m - 1][0];
         let residual = (b * last).to_f64().abs();
@@ -1017,15 +1109,18 @@ pub fn lowest_eigenvalue<R: Real>(
         let spread = values
             .iter()
             .map(|x| x.to_f64().abs())
-            .fold(1.0f64, f64::max);
+            .chain(std::iter::once(b.to_f64().abs()))
+            .fold(0.0f64, f64::max);
         let floor = 64.0 * R::EPSILON * spread;
-        // The quadratic bound needs a gap; a single Ritz value has none.
+        // The quadratic bound is only an a-posteriori estimate once the residual itself is
+        // small; stopping on `residual^2 / gap <= floor` while `residual >> floor` can halt
+        // prematurely on a nearly-invariant subspace before discovering lower eigenvalues.
         let bound = if gap.is_finite() && gap > residual {
-            (residual * residual / gap).min(residual)
+            (residual * (residual / gap)).min(residual)
         } else {
             residual
         };
-        let converged = bound <= floor || b.to_f64() <= floor;
+        let converged = residual.is_finite() && (residual <= floor || b.to_f64() <= floor);
         best = Some(Eigenvalue {
             value: theta,
             error: bound.max(floor),
@@ -1038,7 +1133,9 @@ pub fn lowest_eigenvalue<R: Real>(
             break;
         }
         beta.push(b);
-        scale(&mut w, R::ONE / b);
+        for x in w.iter_mut() {
+            *x = *x / b;
+        }
         v = w;
     }
     best.ok_or_else(|| "no Lanczos step was taken".to_string())

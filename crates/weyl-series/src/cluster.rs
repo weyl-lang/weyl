@@ -209,16 +209,15 @@ fn region_distance(class: u32) -> Option<Result<i32, i32>> {
 /// Horizontal and vertical reach of the model's templates, in unit cells.
 struct Reach {
     /// Cells spanned by one perturbation operator.
-    s_v: i32,
+    s_v: i64,
     /// Rows spanned by one perturbation operator, minus one.
-    h_v: i32,
-    /// Cells an `H₀` term reaches to the left and to the right of its anchor.
-    e_lo: i32,
-    e_hi: i32,
+    h_v: i64,
+    /// Horizontal span of an `H₀` term (`max_x - min_x`), invariant under shifting the anchor.
+    e_hx: i64,
     /// Rows an `H₀` term spans, minus one.
-    e_hy: i32,
-    d_bot: i32,
-    d_top: i32,
+    e_hy: i64,
+    d_bot: i64,
+    d_top: i64,
 }
 
 impl Reach {
@@ -226,8 +225,7 @@ impl Reach {
         let mut r = Self {
             s_v: 1,
             h_v: 0,
-            e_lo: 0,
-            e_hi: 0,
+            e_hx: 0,
             e_hy: 0,
             d_bot: 0,
             d_top: 0,
@@ -235,16 +233,16 @@ impl Reach {
         for t in &sir.terms {
             let (x0, x1) = x_extent(t);
             let (y0, y1) = y_extent(t);
+            let (x0, x1, y0, y1) = (i64::from(x0), i64::from(x1), i64::from(y0), i64::from(y1));
             if t.tags.is_unperturbed {
-                r.e_lo = r.e_lo.max(-x0);
-                r.e_hi = r.e_hi.max(x1);
+                r.e_hx = r.e_hx.max(x1 - x0);
                 r.e_hy = r.e_hy.max(y1 - y0);
             } else if mentions(&t.coeff, &roles.vars) {
                 r.s_v = r.s_v.max(x1 - x0 + 1);
                 r.h_v = r.h_v.max(y1 - y0);
                 match region_distance(t.orbit.region_class.0) {
-                    Some(Ok(d)) => r.d_bot = r.d_bot.max(d + y1.max(0)),
-                    Some(Err(d)) => r.d_top = r.d_top.max(d - y0.min(0)),
+                    Some(Ok(d)) => r.d_bot = r.d_bot.max(i64::from(d) + y1.max(0)),
+                    Some(Err(d)) => r.d_top = r.d_top.max(i64::from(d) - y0.min(0)),
                     None => {}
                 }
             }
@@ -253,17 +251,23 @@ impl Reach {
     }
 
     /// Cells between the anchors of the outermost `H₀` terms one operator can toggle.
-    fn e_hx(&self) -> i32 {
-        self.e_lo + self.e_hi
+    fn e_hx(&self) -> i64 {
+        self.e_hx
     }
 
     /// Cells one perturbation operator can move an excitation.
-    fn hop(&self) -> i32 {
-        self.s_v - 1 + self.e_hx()
+    fn hop(&self) -> i64 {
+        self.s_v.saturating_sub(1).saturating_add(self.e_hx)
     }
 
-    fn rows(&self, k: i32) -> i32 {
-        (self.d_bot + self.d_top + k * self.h_v + 2 * self.e_hy + 2).max(3)
+    fn rows(&self, k: i64) -> i32 {
+        let total = self
+            .d_bot
+            .saturating_add(self.d_top)
+            .saturating_add(k.saturating_mul(self.h_v))
+            .saturating_add(self.e_hy.saturating_mul(2))
+            .saturating_add(2);
+        i32::try_from(total.max(3)).unwrap_or(i32::MAX)
     }
 }
 
@@ -275,10 +279,14 @@ impl StripSize {
     /// `L_c > k · s_V + e_H` no cluster meets its own periodic image. Vertically, the strip
     /// keeps the perturbed rows of each end `k · h_V + 2 e_H + 2` rows apart.
     pub fn for_order(sir: &SirModel, roles: &ParamRoles, max_order: u32) -> Self {
-        let k = max_order.max(1) as i32;
+        let k = i64::from(max_order.max(1));
         let r = Reach::of(sir, roles);
+        let lc_i64 = k
+            .saturating_mul(r.s_v)
+            .saturating_add(r.e_hx())
+            .saturating_add(1);
         Self {
-            lc: (k * r.s_v + r.e_hx() + 1).max(3),
+            lc: i32::try_from(lc_i64.max(3)).unwrap_or(i32::MAX),
             wc: r.rows(k),
         }
     }
@@ -394,10 +402,10 @@ impl StripModel {
         let mut v = Vec::new();
         for t in &sir.terms {
             let fits = |y: i32| {
-                t.local
-                    .factors
-                    .iter()
-                    .all(|f| lattice.site_exists(&f.sublattice, y + f.offset.0[1], wc))
+                t.local.factors.iter().all(|f| {
+                    i32::try_from(i64::from(y) + i64::from(f.offset.0[1]))
+                        .is_ok_and(|ys| lattice.site_exists(&f.sublattice, ys, wc))
+                })
             };
             let rows: Vec<i32> = match row_of(t.orbit.region_class.0) {
                 Some(row) => {
@@ -435,7 +443,11 @@ impl StripModel {
                     template: t.name.clone(),
                     reason: "a perturbation term carries no small parameter".to_string(),
                 });
-            } else if values.len() > 1 || values.keys().any(|e| e.iter().sum::<u32>() != 1) {
+            } else if values.len() > 1
+                || values
+                    .keys()
+                    .any(|e| e.iter().filter(|&&x| x == 1).count() != 1 || e.iter().any(|&x| x > 1))
+            {
                 return Err(ClusterError::Coefficient {
                     template: t.name.clone(),
                     reason: format!(
@@ -449,14 +461,50 @@ impl StripModel {
                 continue;
             };
             let var = exps.iter().position(|&x| x == 1).unwrap_or(0);
+            // Canonicalize same-site Pauli products before wrapping onto the ring so
+            // repeated factors at the same original site are combined rather than
+            // misdiagnosed as periodic self-overlap.
+            let mut site_axes: BTreeMap<
+                (weyl_types::CellOffset, SmolStr),
+                weyl_canonical::PauliAxis,
+            > = BTreeMap::new();
+            let mut local_phase = Phase::One;
+            for f in &t.local.factors {
+                let skey = (f.offset, f.sublattice.clone());
+                match site_axes.get(&skey).copied() {
+                    None => {
+                        site_axes.insert(skey, f.axis);
+                    }
+                    Some(prev) => {
+                        let (p, prod) = prev.mul(f.axis);
+                        local_phase = local_phase * p;
+                        match prod {
+                            Some(axis) => {
+                                site_axes.insert(skey, axis);
+                            }
+                            None => {
+                                site_axes.remove(&skey);
+                            }
+                        }
+                    }
+                }
+            }
             for &y in &rows {
                 for x in 0..lc {
-                    let mut factors = Vec::with_capacity(t.local.factors.len());
-                    for f in &t.local.factors {
+                    let mut factors = Vec::with_capacity(site_axes.len());
+                    for ((offset, sublattice), &axis) in &site_axes {
+                        let y_site =
+                            i32::try_from(i64::from(y) + i64::from(offset.0[1])).map_err(|_| {
+                                ClusterError::Unsupported(format!(
+                                    "template `{}` vertical coordinate overflows",
+                                    t.name
+                                ))
+                            })?;
                         let key = (
-                            (x + f.offset.0[0]).rem_euclid(lc),
-                            y + f.offset.0[1],
-                            f.sublattice.clone(),
+                            (i64::from(x) + i64::from(offset.0[0])).rem_euclid(i64::from(lc))
+                                as i32,
+                            y_site,
+                            sublattice.clone(),
                         );
                         let Some(&q) = index.get(&key) else {
                             return Err(ClusterError::Unsupported(format!(
@@ -464,10 +512,11 @@ impl StripModel {
                                 t.name
                             )));
                         };
-                        factors.push((q, f.axis));
+                        factors.push((q, axis));
                     }
-                    let (phase, word) = PauliWord::from_factors(factors);
-                    if word.weight() != t.local.factors.len() {
+                    let (wrap_phase, word) = PauliWord::from_factors(factors);
+                    let phase = local_phase * wrap_phase;
+                    if word.weight() != site_axes.len() {
                         return Err(ClusterError::Unsupported(format!(
                             "template `{}` overlaps its periodic image on a ring of {lc} cells",
                             t.name
@@ -2315,7 +2364,7 @@ fn one_particle_impl(
     let g_bound = reach.hop().max(1);
     let g = {
         let probe = StripSize {
-            lc: 2 * g_bound + 3,
+            lc: i32::try_from(g_bound.saturating_mul(2).saturating_add(3)).unwrap_or(i32::MAX),
             wc: reach.rows(1),
         };
         let prep = prepare(sir, lattice, roles, probe, 1)?;
@@ -2333,13 +2382,33 @@ fn one_particle_impl(
         }
         range
     };
-    let n = whole.unwrap_or((max_order.max(1) as i32 - 1) * g + 1);
+    let k = i64::from(max_order.max(1));
+    let n = whole.map_or_else(
+        || {
+            (k - 1)
+                .checked_mul(i64::from(g))
+                .and_then(|v| v.checked_add(1))
+                .expect("strip segment overflow")
+        },
+        i64::from,
+    );
     // `H₀` terms a segment operator can toggle are anchored in
     // `−e_hi ..= n + s_v − 2 + e_lo`.
-    let last_touched = n + reach.s_v - 2 + reach.e_lo;
+    let last_touched = n
+        .saturating_add(reach.s_v)
+        .saturating_sub(2)
+        .saturating_add(reach.e_hx);
+    let lc = i32::try_from(
+        last_touched
+            .saturating_add(1)
+            .saturating_add(reach.e_hx)
+            .saturating_add(2)
+            .max(3),
+    )
+    .unwrap_or(i32::MAX);
     let size = StripSize {
-        lc: (last_touched + 1 + reach.e_hi + 2).max(3),
-        wc: reach.rows(max_order.max(1) as i32),
+        lc,
+        wc: reach.rows(k),
     };
     let prep = prepare(sir, lattice, roles, size, max_order)?;
     let (strip, dyn_) = &prep.models[0];
@@ -2431,7 +2500,13 @@ fn one_particle_impl(
 
     // Position on the line through the segment: cells beyond the last one a segment
     // operator can touch are the ones to its left, seen around the ring.
-    let line = |cell: i32| if cell > last_touched { cell - lc } else { cell };
+    let line = |cell: i32| {
+        if i64::from(cell) > last_touched {
+            cell - lc
+        } else {
+            cell
+        }
+    };
 
     // Order 0: H_eff = E_ref + ε₀ Q, and Q = 1 on the band.
     let mut hops: BTreeMap<i32, Vec<Rational>> = BTreeMap::new();

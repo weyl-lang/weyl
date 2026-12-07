@@ -205,30 +205,99 @@ pub fn closed_element(
     group_name: &str,
     subgroups: &[(String, Vec<u32>)],
 ) -> Result<RibbonElement, String> {
-    fn closed(t: &Term) -> bool {
-        match t {
-            Term::Label(..) | Term::Unknown(_) => false,
-            Term::Boundary(_) | Term::Vacuum | Term::Sum(_) => true,
-            Term::S(a) | Term::T(a) => closed(a),
-            Term::Mul(a, b) => closed(a) && closed(b),
+    fn check_group_term(gt: &GroupTerm, bound: &[String]) -> Result<(), String> {
+        match gt {
+            GroupTerm::Var(v) => {
+                if bound.iter().any(|b| b == v) {
+                    Ok(())
+                } else {
+                    Err(format!("unbound group variable `{v}` in closed element"))
+                }
+            }
+            GroupTerm::One => Ok(()),
+            GroupTerm::Mul(a, b) => {
+                check_group_term(a, bound)?;
+                check_group_term(b, bound)
+            }
+            GroupTerm::Inv(a) => check_group_term(a, bound),
         }
     }
-    if !closed(term) {
-        return Err(format!("`{term}` is not a closed element of the algebra"));
-    }
-    fn twisted(t: &Term) -> bool {
+    fn check_closed(
+        t: &Term,
+        group_name: &str,
+        subgroups: &[(String, Vec<u32>)],
+    ) -> Result<(), String> {
         match t {
-            Term::Sum(sum) => sum.alt.is_some(),
-            Term::S(a) | Term::T(a) => twisted(a),
-            Term::Mul(a, b) => twisted(a) || twisted(b),
-            _ => false,
+            Term::Label(..) | Term::Unknown(_) => {
+                Err(format!("`{t}` is not a closed element of the algebra"))
+            }
+            Term::Vacuum => Ok(()),
+            Term::Boundary(name) => {
+                if subgroups.iter().any(|(n, _)| n == name) {
+                    Ok(())
+                } else {
+                    Err(format!("unknown subgroup `{name}` in closed element"))
+                }
+            }
+            Term::Sum(sum) => {
+                if sum.alt.is_some() {
+                    return Err(format!(
+                        "`{t}` depends on a cocycle, which has no value here"
+                    ));
+                }
+                let mut bound = Vec::new();
+                for (var, dom) in &sum.binders {
+                    if dom != group_name && !subgroups.iter().any(|(n, _)| n == dom) {
+                        return Err(format!("unknown sum domain `{dom}` in closed element"));
+                    }
+                    bound.push(var.clone());
+                }
+                if let Some(dom) = &sum.inv_card
+                    && dom != group_name
+                    && !subgroups.iter().any(|(n, _)| n == dom)
+                {
+                    return Err(format!(
+                        "unknown cardinality domain `{dom}` in closed element"
+                    ));
+                }
+                check_group_term(&sum.g, &bound)?;
+                check_group_term(&sum.h, &bound)
+            }
+            Term::S(a) | Term::T(a) => check_closed(a, group_name, subgroups),
+            Term::Mul(a, b) => {
+                check_closed(a, group_name, subgroups)?;
+                check_closed(b, group_name, subgroups)
+            }
         }
     }
-    if twisted(term) {
-        return Err(format!(
-            "`{term}` depends on a cocycle, which has no value here"
-        ));
+    let mut seen_names = std::collections::BTreeSet::new();
+    for (name, elems) in subgroups {
+        if name == group_name {
+            return Err(format!(
+                "subgroup parameter `{name}` collides with ambient group name `{group_name}`"
+            ));
+        }
+        if !seen_names.insert(name.as_str()) {
+            return Err(format!(
+                "duplicate subgroup name `{name}` in closed element"
+            ));
+        }
+        let uniq: std::collections::BTreeSet<u32> = elems.iter().copied().collect();
+        if elems.is_empty()
+            || uniq.len() != elems.len()
+            || !uniq.contains(&0)
+            || elems.iter().any(|&e| e >= group.order)
+            || !elems.iter().all(|&a| {
+                uniq.contains(&group.inverse(a))
+                    && elems.iter().all(|&b| uniq.contains(&group.multiply(a, b)))
+            })
+        {
+            return Err(format!(
+                "`{name}` is not a valid subgroup of `{group_name}`"
+            ));
+        }
     }
+    check_closed(term, group_name, subgroups)?;
     let mut env = Env {
         group,
         group_name,
@@ -253,6 +322,9 @@ pub fn evaluate_claim(
     group: &FinGroup,
 ) -> Result<Vec<Case>, String> {
     theorem.validate()?;
+    let mut with_claim = theorem.clone();
+    with_claim.claims = vec![claim.clone()];
+    with_claim.validate()?;
     // Every choice of the subgroup parameters, abelian where declared so.
     let all = group.subgroups();
     let abelian = |s: &Vec<u32>| s.iter().all(|a| s.iter().all(|b| group.commute(*a, *b)));

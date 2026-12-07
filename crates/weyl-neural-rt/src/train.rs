@@ -69,7 +69,29 @@ pub fn fit(
             "training needs data and at least one member".to_string(),
         ));
     }
+    if options.hidden.contains(&0) {
+        return Err(NeuralError::Shape(
+            "hidden layer widths must be positive".to_string(),
+        ));
+    }
     let species = options.species.len();
+    for (configuration, target) in data {
+        if !target.is_finite() {
+            return Err(NeuralError::Shape(
+                "training target energy is not finite".to_string(),
+            ));
+        }
+        if configuration.species.len() != configuration.positions.len() {
+            return Err(NeuralError::Shape(
+                "configuration species and position counts differ".to_string(),
+            ));
+        }
+        if let Some(s) = configuration.species.iter().find(|s| **s >= species) {
+            return Err(NeuralError::Shape(format!(
+                "species {s} is not one of the {species} declared"
+            )));
+        }
+    }
     let width = options.descriptor.width(species);
     let descriptors: Vec<Vec<Vec<f64>>> = data
         .iter()
@@ -78,11 +100,6 @@ pub fn fit(
     // The range of every component, per central species.
     let mut ranges = vec![vec![(f64::INFINITY, f64::NEG_INFINITY); width]; species];
     for ((configuration, _), per_atom) in data.iter().zip(&descriptors) {
-        if let Some(s) = configuration.species.iter().find(|s| **s >= species) {
-            return Err(NeuralError::Shape(format!(
-                "species {s} is not one of the {species} declared"
-            )));
-        }
         for (atom, descriptor) in per_atom.iter().enumerate() {
             for (range, x) in ranges[configuration.species[atom]]
                 .iter_mut()
@@ -106,7 +123,11 @@ pub fn fit(
     };
     // Energies are fitted per atom around their mean, which the output bias absorbs.
     let atoms_total: usize = data.iter().map(|(c, _)| c.atoms()).sum();
-    let mean_per_atom = data.iter().map(|(_, e)| e).sum::<f64>() / atoms_total as f64;
+    let mean_per_atom = if atoms_total == 0 {
+        0.0
+    } else {
+        data.iter().map(|(_, e)| e).sum::<f64>() / atoms_total as f64
+    };
     let root = DetRng::from_u64(options.seed);
     let mut errors = Vec::new();
     for m in 0..options.members {
@@ -176,7 +197,13 @@ pub fn fit(
         };
         let mut squared = 0.0;
         for (configuration, target) in data {
-            squared += (member.predict(configuration)?.energy - target).powi(2);
+            let r = member.predict(configuration)?.energy - target;
+            if !r.is_finite() {
+                return Err(NeuralError::Shape(
+                    "training produced a non-finite residual".to_string(),
+                ));
+            }
+            squared += r * r;
         }
         errors.push((squared / data.len() as f64).sqrt());
     }

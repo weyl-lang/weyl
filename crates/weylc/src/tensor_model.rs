@@ -79,8 +79,11 @@ impl Context {
     }
     /// The defining expression of a category, through aliases.
     fn resolve<'a>(&'a self, mut text: &'a str) -> &'a str {
-        while let Some(defined) = self.categories.get(text) {
-            text = defined;
+        for _ in 0..=self.categories.len() {
+            match self.categories.get(text) {
+                Some(defined) => text = defined,
+                None => break,
+            }
         }
         text
     }
@@ -233,12 +236,14 @@ impl Context {
         }
         self.bind(name)?;
         if let Some(g) = call(value, "GInjectivePEPS") {
-            self.groups.insert(
-                name.into(),
-                GInjectivePeps::new(
-                    FinGroup::named(g).ok_or_else(|| format!("unknown group {g}"))?,
-                ),
-            );
+            let group = FinGroup::named(g).ok_or_else(|| format!("unknown group {g}"))?;
+            if u64::from(group.order).saturating_pow(4) > 4_000_000 {
+                return Err(format!(
+                    "G-injective PEPS for `{g}` (order {}) exceeds the projector entry budget",
+                    group.order
+                ));
+            }
+            self.groups.insert(name.into(), GInjectivePeps::new(group));
             return Ok(format!("{name}: G-injective tensor"));
         }
         if let Some(body) = call(value, "perturb") {
@@ -366,9 +371,23 @@ impl Context {
                 .lattices
                 .get(args[1])
                 .ok_or_else(|| format!("unknown honeycomb torus {}", args[1]))?;
+            if lx < 2 || ly < 2 {
+                return Err(format!(
+                    "honeycomb torus requires circumference and height >= 2, got {lx}×{ly}"
+                ));
+            }
+            let cells = u64::from(lx).saturating_mul(u64::from(ly));
+            if cells > 1024 {
+                return Err(format!(
+                    "honeycomb torus {lx}×{ly} ({cells} cells) exceeds the 1024-cell geometric budget"
+                ));
+            }
             let peps = StringNetPeps::from_fusion(self.category(c)?)?;
             let net = self.levin_wen(args[0])?;
-            let configurations = (net.category.simples() as u128).checked_pow(3 * lx * ly);
+            let configurations = 3u32
+                .checked_mul(lx)
+                .and_then(|n| n.checked_mul(ly))
+                .and_then(|exp| (net.category.simples() as u128).checked_pow(exp));
             if configurations.is_none_or(|n| n > CONFIGURATION_BUDGET) {
                 return Err(format!(
                     "closed PEPS contraction on a {lx}×{ly} torus exceeds the budget of {CONFIGURATION_BUDGET} edge configurations"
@@ -516,17 +535,28 @@ pub fn analyze(root: &SyntaxNode, file: FileId) -> TensorProgram {
                     if let Err(e) = context.bind(name) {
                         Err(e)
                     } else if let Some(c) = body.strip_prefix("fusioncategory") {
-                        context.category(c).map(|_| {
-                            context.categories.insert(name.into(), c.into());
-                            format!("{name}: fusion category")
-                        })
+                        let canonical = context.resolve(c).to_string();
+                        if name == canonical {
+                            Err(format!("cyclic fusion category alias `{name}`"))
+                        } else {
+                            context.category(&canonical).map(|_| {
+                                context.categories.insert(name.into(), canonical);
+                                format!("{name}: fusion category")
+                            })
+                        }
                     } else if let Some(body) = body
                         .strip_prefix("honeycomblatticeonatorus(circumference")
                         .and_then(|s| s.strip_suffix(')'))
                     {
                         body.split_once(",height")
                             .ok_or("expected torus circumference and height".into())
-                            .and_then(|(x, y)| Ok((integer(x)? as u32, integer(y)? as u32)))
+                            .and_then(|(x, y)| {
+                                let lx = u32::try_from(integer(x)?)
+                                    .map_err(|_| format!("torus circumference {x} exceeds u32"))?;
+                                let ly = u32::try_from(integer(y)?)
+                                    .map_err(|_| format!("torus height {y} exceeds u32"))?;
+                                Ok((lx, ly))
+                            })
                             .and_then(|(x, y)| {
                                 if x == 0 || y == 0 {
                                     Err("torus circumference and height must be positive".into())
@@ -547,9 +577,9 @@ pub fn analyze(root: &SyntaxNode, file: FileId) -> TensorProgram {
             }
             SyntaxKind::DefineStmt => {
                 let body = text.strip_prefix("define").unwrap_or(&text);
-                match body.split_once('≔') {
+                match body.split_once('≔').or_else(|| body.split_once(":=")) {
                     Some((name, value)) => context.define(name, value),
-                    None => Err("expected a tensor definition using ≔".into()),
+                    None => Err("expected a tensor definition using ≔ or :=".into()),
                 }
             }
             SyntaxKind::ClaimStmt => context.claim(text.strip_prefix("claim").unwrap_or(&text)),

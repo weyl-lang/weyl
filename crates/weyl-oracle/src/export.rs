@@ -43,8 +43,7 @@ pub fn export_model(
     let mut at = at.clone();
     for (extent, value) in [(&lattice.circumference, l), (&lattice.height, w)] {
         if let Some(Extent::Symbol(s)) = extent {
-            at.entry(s.clone())
-                .or_insert_with(|| Rational::from_i64(i64::from(value)));
+            at.insert(s.clone(), Rational::from_i64(i64::from(value)));
         }
     }
     let model = MicroModel::place(sir, lattice, l as i32, w as i32)?;

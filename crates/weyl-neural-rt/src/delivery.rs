@@ -83,9 +83,14 @@ impl RuntimeSpec {
                 policy.threshold * unit_factor(policy.quantity, unit, model).map_err(bad)?
             }
         };
-        match &policy.otherwise {
+        if threshold.is_nan() || threshold < 0.0 {
+            return Err(bad(
+                "confidence thresholds must be nonnegative and not NaN".into()
+            ));
+        }
+        let is_hard = match &policy.otherwise {
             Some(action) => match &self.fallback {
-                Some(command) if command.name == *action => {}
+                Some(command) if command.name == *action => false,
                 Some(command) => {
                     return Err(bad(format!(
                         "`otherwise {action}` names no configured fallback (the runtime's is `{}`)",
@@ -98,14 +103,87 @@ impl RuntimeSpec {
                     )));
                 }
             },
-            None => match policy.quantity {
-                GateQuantity::Energy => self.gate.hard_energy = true,
-                GateQuantity::Force => self.gate.hard_force = true,
-            },
+            None => true,
+        };
+        match (policy.quantity, is_hard) {
+            (GateQuantity::Energy, true) => {
+                self.gate.hard_energy = true;
+                self.gate.hard_energy_sigma_per_atom = Some(
+                    self.gate
+                        .hard_energy_sigma_per_atom
+                        .map_or(threshold, |prev| prev.min(threshold)),
+                );
+            }
+            (GateQuantity::Energy, false) => {
+                self.gate.soft_energy_sigma_per_atom = Some(
+                    self.gate
+                        .soft_energy_sigma_per_atom
+                        .map_or(threshold, |prev| prev.min(threshold)),
+                );
+            }
+            (GateQuantity::Force, true) => {
+                if let Some(axis) = policy.component {
+                    if axis >= 3 {
+                        return Err(bad(format!(
+                            "invalid force axis component {axis} (expected 0, 1, or 2)"
+                        )));
+                    }
+                    self.gate.hard_force_axis_sigma[axis] = Some(
+                        self.gate.hard_force_axis_sigma[axis]
+                            .map_or(threshold, |prev| prev.min(threshold)),
+                    );
+                } else {
+                    self.gate.hard_force = true;
+                    self.gate.hard_force_sigma = Some(
+                        self.gate
+                            .hard_force_sigma
+                            .map_or(threshold, |prev| prev.min(threshold)),
+                    );
+                }
+            }
+            (GateQuantity::Force, false) => {
+                if let Some(axis) = policy.component {
+                    if axis >= 3 {
+                        return Err(bad(format!(
+                            "invalid force axis component {axis} (expected 0, 1, or 2)"
+                        )));
+                    }
+                    self.gate.soft_force_axis_sigma[axis] = Some(
+                        self.gate.soft_force_axis_sigma[axis]
+                            .map_or(threshold, |prev| prev.min(threshold)),
+                    );
+                } else {
+                    self.gate.soft_force_sigma = Some(
+                        self.gate
+                            .soft_force_sigma
+                            .map_or(threshold, |prev| prev.min(threshold)),
+                    );
+                }
+            }
         }
+        // Keep the top-level summary thresholds equal to the tightest applied surface policy.
         match policy.quantity {
-            GateQuantity::Energy => self.gate.max_energy_sigma_per_atom = threshold,
-            GateQuantity::Force => self.gate.max_force_sigma = threshold,
+            GateQuantity::Energy => {
+                let tightest = [
+                    self.gate.hard_energy_sigma_per_atom,
+                    self.gate.soft_energy_sigma_per_atom,
+                ]
+                .into_iter()
+                .flatten()
+                .reduce(f64::min);
+                if let Some(t) = tightest {
+                    self.gate.max_energy_sigma_per_atom = t;
+                }
+            }
+            GateQuantity::Force => {
+                let tightest = [self.gate.hard_force_sigma, self.gate.soft_force_sigma]
+                    .into_iter()
+                    .flatten()
+                    .reduce(f64::min);
+                if let Some(t) = tightest {
+                    self.gate.max_force_sigma = t;
+                }
+            }
         }
         self.gate.check()
     }
@@ -135,6 +213,9 @@ pub struct SurfaceGatePolicy {
     pub target: String,
     /// The quantity `target` was resolved to by its declared dimension.
     pub quantity: GateQuantity,
+    /// Optional Cartesian force axis (`0 = x`, `1 = y`, `2 = z`) for component gates like `F_x`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub component: Option<usize>,
     /// The threshold in `unit` (model units when `unit` is `None`).
     pub threshold: f64,
     pub unit: Option<String>,
@@ -181,7 +262,7 @@ fn unit_factor(quantity: GateQuantity, unit: &str, model: &ModelUnits) -> Result
         }
         GateQuantity::Force => {
             let (e, l) = unit
-                .split_once('/')
+                .rsplit_once('/')
                 .ok_or_else(|| format!("`{unit}` is not a force unit (energy/length)"))?;
             let fe =
                 energy_in_ev(e.trim()).ok_or_else(|| format!("`{e}` is not an energy unit"))?;

@@ -899,7 +899,7 @@ impl GaugeProgram {
 // Evaluation on a finite instance
 // ---------------------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Cell {
     Vertex(u32),
     Edge(u32),
@@ -1085,9 +1085,7 @@ impl Instance<'_> {
     fn eval(&self, expr: &Expr, env: &mut Env) -> Result<QuditOp, String> {
         let g = self.group;
         Ok(match expr {
-            Expr::Num(k) => {
-                self.scalar(Rational::new_i64(*k as i64, 1).map_err(|e| e.to_string())?)
-            }
+            Expr::Num(k) => self.scalar(Rational::from_u64(*k)),
             Expr::InvCard(name) => {
                 let size = self.domain(name, env)?.len() as i64;
                 self.scalar(Rational::new_i64(1, size).map_err(|e| e.to_string())?)
@@ -1352,17 +1350,17 @@ impl GaugeProgram {
                             ) if domain == n && arg == var => {
                                 let family = self.find(base, &Some(Sup::Arg(GroupTerm::One)))?;
                                 let premise = self.claims.iter().position(
-                                |(c, _)| matches!(c, Claim::Representation { target } if *target == family),
-                            )?;
+                                    |(c, _)| matches!(c, Claim::Representation { target } if *target == family),
+                                )?;
                                 let unitary = self.claims.iter().position(|(c, _)| {
-                                matches!(c, Claim::Property { target, property: Property::Unitary } if *target == family)
-                            });
+                                    matches!(c, Claim::Property { target, property: Property::Unitary } if *target == family)
+                                })?;
                                 Some(Basis::Rule {
                                     rule: format!(
-                                        "the average of the representation `{}` over `{n}` is a projector",
+                                        "the average of the unitary representation `{}` over `{n}` is a Hermitian projector",
                                         self.defs[family].head()
                                     ),
-                                    premises: std::iter::once(premise).chain(unitary).collect(),
+                                    premises: vec![premise, unitary],
                                 })
                             }
                             _ => None,
@@ -1577,27 +1575,44 @@ impl GaugeProgram {
             &mut Env::default(),
             &mut terms,
         )?;
-        let on_boundary = |t: &&Term| t.cell.is_some_and(|c| inst.on_boundary(c));
-        let vertex = terms
+        let minus_one = Cyclotomic::from_rational(inst.n, Rational::from_i64(-1));
+        let mut net_by_cell: std::collections::BTreeMap<Cell, QuditOp> =
+            std::collections::BTreeMap::new();
+        for t in &terms {
+            let Some(cell) = t.cell else { continue };
+            if !inst.on_boundary(cell) {
+                continue;
+            }
+            let signed = if t.negative {
+                t.op.scale(&minus_one)
+            } else {
+                t.op.clone()
+            };
+            net_by_cell
+                .entry(cell)
+                .and_modify(|acc| *acc = acc.add(g, &signed))
+                .or_insert(signed);
+        }
+        net_by_cell.retain(|_, op| !op.is_zero());
+        let (vertex_cell, vertex_op) = net_by_cell
             .iter()
-            .filter(on_boundary)
-            .find(|t| matches!(t.cell, Some(Cell::Vertex(_))))
-            .ok_or("the Hamiltonian has no vertex term on the boundary")?;
-        let edge = terms
+            .find(|(c, _)| matches!(c, Cell::Vertex(_)))
+            .ok_or("the Hamiltonian has no nonzero vertex term on the boundary")?;
+        let (&Cell::Edge(e), edge_op) = net_by_cell
             .iter()
-            .filter(on_boundary)
-            .find(|t| matches!(t.cell, Some(Cell::Edge(_))))
-            .ok_or("the Hamiltonian has no edge term on the boundary")?;
-        let Some(Cell::Edge(e)) = edge.cell else {
+            .find(|(c, _)| matches!(c, Cell::Edge(_)))
+            .ok_or("the Hamiltonian has no nonzero edge term on the boundary")?
+        else {
             unreachable!("filtered")
         };
         let allowed: Vec<u32> = (0..g.order)
-            .filter(|k| !edge.op.mul(g, &QuditOp::delta(inst.n, e, *k)).is_zero())
+            .filter(|k| !edge_op.mul(g, &QuditOp::delta(inst.n, e, *k)).is_zero())
             .collect();
         let mut gauged = Vec::new();
         for x in 0..g.order {
-            let transformation = inst.apply(family, vertex.cell, Some(x), &Env::default())?;
-            if transformation.mul(g, &vertex.op) == vertex.op {
+            let transformation =
+                inst.apply(family, Some(*vertex_cell), Some(x), &Env::default())?;
+            if transformation.mul(g, vertex_op) == *vertex_op {
                 gauged.push(x);
             }
         }
@@ -2236,11 +2251,11 @@ pub fn analyze(
         })();
         match parsed {
             Ok(def) => {
-                if program
-                    .defs
-                    .iter()
-                    .any(|d| d.base == def.base && d.sup == def.sup)
-                {
+                if program.defs.iter().any(|d| {
+                    d.base == def.base
+                        && (d.sup == def.sup
+                            || matches!((&d.sup, &def.sup), (DefSup::Param(_), DefSup::Param(_))))
+                }) {
                     program.diagnostics.push(error(
                         DiagCode::E0101,
                         span,

@@ -59,13 +59,17 @@ impl SeriesKey {
             Self::Vacuum(m) => (0, m),
             Self::Hopping { delta, monomial } => (*delta, monomial),
         };
-        delta.abs() <= 127 && monomial.iter().all(|&e| e < 256)
+        (-127..=127).contains(&delta) && monomial.iter().all(|&e| e < 256)
     }
 
     /// The monomial bytes: a kind byte, the displacement (biased by 128), then one byte
     /// per parameter exponent. Byte order is the series order: vacuum first, then
     /// hoppings by displacement, each by exponents.
     pub fn encode(&self) -> Vec<u8> {
+        assert!(
+            self.encodable(),
+            "SeriesKey out of encodable range (|delta| <= 127, exponents < 256)"
+        );
         let (kind, delta, monomial) = match self {
             Self::Vacuum(m) => (0u8, 0i32, m),
             Self::Hopping { delta, monomial } => (1u8, *delta, monomial),
@@ -80,8 +84,8 @@ impl SeriesKey {
         let (&delta, exps) = rest.split_first()?;
         let monomial: Vec<u32> = exps.iter().map(|&e| u32::from(e)).collect();
         match kind {
-            0 => Some(Self::Vacuum(monomial)),
-            1 => Some(Self::Hopping {
+            0 if delta == 128 => Some(Self::Vacuum(monomial)),
+            1 if delta != 0 => Some(Self::Hopping {
                 delta: i32::from(delta) - 128,
                 monomial,
             }),
@@ -162,8 +166,15 @@ impl StreamPlan {
         weights: &[i64],
         min_primes: usize,
     ) -> Result<Self, ClusterError> {
-        let weight_sum: u64 = weights.iter().map(|w| w.unsigned_abs()).sum();
-        let n = &bound.numerator_bound * BigUint::from(weight_sum.max(1));
+        let weight_sum = weights.iter().fold(BigUint::zero(), |acc, w| {
+            acc + BigUint::from(w.unsigned_abs())
+        });
+        let weight_factor = if weight_sum.is_zero() {
+            BigUint::one()
+        } else {
+            weight_sum
+        };
+        let n = &bound.numerator_bound * weight_factor;
         let primes =
             PrimePlan::for_known_denominator_at_least(&bound.denominator, &n, min_primes)?.primes;
         Ok(Self {
@@ -444,6 +455,11 @@ pub fn reconstruct(
 ) -> Result<BTreeMap<SeriesKey, Rational>, ClusterError> {
     let mut out = BTreeMap::new();
     for record in stream.iter() {
+        if record.is_imaginary() {
+            return Err(ClusterError::Overflow(
+                "cannot reconstruct an imaginary term into a real series".to_string(),
+            ));
+        }
         let key = SeriesKey::decode(&record.mono).ok_or_else(|| {
             ClusterError::Overflow("a term of the stream is not a series term".to_string())
         })?;
@@ -455,12 +471,15 @@ pub fn reconstruct(
                 "a coefficient vector does not match the prime plan".to_string(),
             ));
         }
-        let residues: Vec<(u64, u64)> = record
-            .coeff
-            .iter()
-            .zip(&plan.primes)
-            .map(|(c, p)| (c.value(), p.modulus()))
-            .collect();
+        let mut residues = Vec::with_capacity(record.coeff.len());
+        for (c, p) in record.coeff.iter().zip(&plan.primes) {
+            if c.p != *p && c.p != PrimeId::UNIVERSAL {
+                return Err(ClusterError::Overflow(
+                    "a coefficient lane does not belong to the planned prime field".to_string(),
+                ));
+            }
+            residues.push((c.value(), p.modulus()));
+        }
         let value = weyl_num::reconstruct_with_denominator(&residues, d)?;
         if !value.is_zero() {
             out.insert(key, value);

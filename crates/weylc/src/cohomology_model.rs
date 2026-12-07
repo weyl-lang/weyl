@@ -95,8 +95,8 @@ impl Context {
         }
         Ok((g, omega.clone()))
     }
-    fn define(&mut self, name: &str, body: &str) -> Result<(), String> {
-        if self.cocycles.contains_key(name)
+    fn is_bound(&self, name: &str) -> bool {
+        self.cocycles.contains_key(name)
             || self.doubles.contains_key(name)
             || self.spts.contains_key(name)
             || self.gsds.contains_key(name)
@@ -105,7 +105,10 @@ impl Context {
             || self.categories.contains_key(name)
             || self.witnesses.contains_key(name)
             || self.edges.contains_key(name)
-        {
+            || self.lattices.contains_key(name)
+    }
+    fn define(&mut self, name: &str, body: &str) -> Result<(), String> {
+        if self.is_bound(name) {
             return Err(format!("duplicate definition {name}"));
         }
         if let Some((which, spec)) = body.split_once("ofH") {
@@ -379,18 +382,23 @@ pub fn analyze(root: &SyntaxNode, file: FileId) -> CohomologyProgram {
                             .and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?)))
                         {
                             Some(sizes) => {
-                                if ctx.lattices.insert(name.into(), sizes).is_some() {
-                                    Err("duplicate lattice".into())
+                                if ctx.is_bound(name) {
+                                    Err(format!("duplicate declaration {name}"))
                                 } else {
+                                    ctx.lattices.insert(name.into(), sizes);
                                     Ok(())
                                 }
                             }
                             None => Err("invalid torus extents".into()),
                         }
                     } else if let Some(g) = body.strip_prefix("finitegroup=") {
-                        ctx.group(g).map(|g| {
-                            ctx.groups.insert(name.into(), g);
-                        })
+                        if ctx.is_bound(name) {
+                            Err(format!("duplicate declaration {name}"))
+                        } else {
+                            ctx.group(g).map(|g| {
+                                ctx.groups.insert(name.into(), g);
+                            })
+                        }
                     } else {
                         Err(format!("unsupported declaration: {body}"))
                     }
@@ -399,7 +407,10 @@ pub fn analyze(root: &SyntaxNode, file: FileId) -> CohomologyProgram {
                 }
             }
             SyntaxKind::ClaimStmt => {
-                claims.push((text.trim_start_matches("claim").to_string(), span));
+                claims.push((
+                    text.strip_prefix("claim").unwrap_or(&text).to_string(),
+                    span,
+                ));
                 Ok(())
             }
             _ => Err("unsupported statement in cohomology model".into()),

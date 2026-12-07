@@ -9,7 +9,7 @@ use weyl_hir::{
 use weyl_num::Rational as Q;
 use weyl_syntax::{DiagCode, Diagnostic};
 
-type Matrix = Vec<Vec<Q>>;
+type SparseColumns = Vec<BTreeMap<usize, Q>>;
 
 fn q(n: i64) -> Q {
     Q::from_i64(n)
@@ -40,10 +40,11 @@ fn act(term: &FermiTerm, mut state: u64) -> Option<(u64, i64)> {
     Some((state, sign))
 }
 
-fn project(terms: &[FermiTerm], sites: usize) -> Result<Matrix, String> {
+fn project(terms: &[FermiTerm], sites: usize) -> Result<SparseColumns, String> {
     let states: Vec<u64> = (0..1 << sites).map(|s| occupation(s, sites)).collect();
-    let mut matrix = vec![vec![q(0); states.len()]; states.len()];
-    for (col, state) in states.iter().enumerate() {
+    let indices: BTreeMap<_, _> = states.iter().copied().zip(0..).collect();
+    let mut columns = Vec::with_capacity(states.len());
+    for state in &states {
         let mut images: BTreeMap<u64, Q> = BTreeMap::new();
         for term in terms {
             if !term.im.is_zero() {
@@ -54,39 +55,58 @@ fn project(terms: &[FermiTerm], sites: usize) -> Result<Matrix, String> {
                 *value = value.clone() + q(sign) * term.re.clone();
             }
         }
-        for (image, value) in images {
-            if let Some(row) = states.iter().position(|s| *s == image) {
-                matrix[row][col] = value;
-            } else if !value.is_zero() {
+        let mut column = BTreeMap::new();
+        for (image, value) in images.into_iter().filter(|(_, v)| !v.is_zero()) {
+            if let Some(&row) = indices.get(&image) {
+                column.insert(row, value);
+            } else {
                 return Err("effective Hamiltonian leaves the singly occupied subspace".into());
             }
         }
+        columns.push(column);
     }
-    Ok(matrix)
+    Ok(columns)
 }
 
-fn exchanges(matrix: &Matrix, sites: usize) -> Result<Vec<Q>, String> {
+fn exchanges(columns: &SparseColumns, sites: usize) -> Result<Vec<Q>, String> {
     let pairs: Vec<(usize, usize)> = (0..sites)
         .flat_map(|i| (i + 1..sites).map(move |j| (i, j)))
         .collect();
-    let couplings: Vec<Q> = pairs
+    // Each single-spin-flip matrix element is J_ij / 2.
+    let half_couplings: Vec<Q> = pairs
         .iter()
-        .map(|(i, j)| q(2) * matrix[1 << i][1 << j].clone())
+        .map(|(i, j)| {
+            columns[1 << j]
+                .get(&(1 << i))
+                .cloned()
+                .unwrap_or_else(Q::zero)
+        })
         .collect();
-    let mut rebuilt = vec![vec![q(0); 1 << sites]; 1 << sites];
-    for ((i, j), coupling) in pairs.iter().zip(&couplings) {
-        for state in 0..1 << sites {
-            if ((state >> i) & 1) != ((state >> j) & 1) {
-                rebuilt[state][state] = rebuilt[state][state].clone() - coupling.clone() / q(2);
-                let flipped = state ^ (1 << i) ^ (1 << j);
-                rebuilt[flipped][state] = rebuilt[flipped][state].clone() + coupling.clone() / q(2);
+    let active: Vec<_> = pairs
+        .iter()
+        .zip(&half_couplings)
+        .filter(|(_, half)| !half.is_zero())
+        .map(|(&(i, j), half)| ((1usize << i) | (1usize << j), half))
+        .collect();
+    for (state, column) in columns.iter().enumerate() {
+        let mut expected = BTreeMap::new();
+        let mut diagonal = Q::zero();
+        for &(mask, half) in &active {
+            if (state & mask).count_ones() == 1 {
+                diagonal = diagonal - half.clone();
+                expected.insert(state ^ mask, half.clone());
             }
         }
+        if !diagonal.is_zero() {
+            expected.insert(state, diagonal);
+        }
+        if expected != *column {
+            return Err(
+                "projected operator is not the extracted sum of J_ij (S_i.S_j - 1/4)".into(),
+            );
+        }
     }
-    if rebuilt != *matrix {
-        return Err("projected operator is not the extracted sum of J_ij (S_i.S_j - 1/4)".into());
-    }
-    Ok(couplings)
+    Ok(half_couplings.into_iter().map(|half| q(2) * half).collect())
 }
 
 fn diagnostic(message: impl Into<String>) -> Diagnostic {
@@ -251,8 +271,8 @@ impl Evaluator<'_> {
                         .iter()
                         .find(|(e, _)| e == &[order])
                         .map_or(&[][..], |(_, t)| t.as_slice());
-                    let matrix = project(terms, sites)?;
-                    self.cache.insert(key.clone(), exchanges(&matrix, sites)?);
+                    let columns = project(terms, sites)?;
+                    self.cache.insert(key.clone(), exchanges(&columns, sites)?);
                 }
                 let index = (0..sites)
                     .flat_map(|a| (a + 1..sites).map(move |b| (a, b)))

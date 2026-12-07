@@ -102,7 +102,12 @@ impl LeanOutput {
     pub fn axioms_of(&self, name: &str) -> Option<Vec<String>> {
         let none = format!("'{name}' does not depend on any axioms");
         let some = format!("'{name}' depends on axioms: [");
-        for m in self.infos() {
+        for m in self
+            .messages
+            .iter()
+            .rev()
+            .filter(|m| m.severity == Severity::Info)
+        {
             let flat = m.text.replace('\n', " ");
             if flat.contains(&none) {
                 return Some(Vec::new());
@@ -122,12 +127,23 @@ impl LeanOutput {
     }
 }
 
+/// Cached `lake env` resolution so subsequent Lean checks invoke `lean` directly
+/// without spawning `lake` to re-parse `lakefile.toml` and `lake-manifest.json`.
+#[derive(Debug, Clone)]
+struct LeanEnv {
+    lean_bin: PathBuf,
+    lean_path: String,
+    lean_src_path: Option<String>,
+}
+
 /// The pinned Lean project.
 #[derive(Debug, Clone)]
 pub struct LeanProject {
     dir: PathBuf,
     // One-use results distributed from a batch to its ordinary reporting paths.
     batch_results: Arc<Mutex<BTreeMap<String, LeanOutput>>>,
+    // Lazily resolved `lean` binary and `LEAN_PATH` / `LEAN_SRC_PATH` from `lake env`.
+    lean_env: Arc<Mutex<Option<Option<LeanEnv>>>>,
 }
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -154,6 +170,7 @@ impl LeanProject {
         Self {
             dir: dir.into(),
             batch_results: Arc::default(),
+            lean_env: Arc::default(),
         }
     }
 
@@ -257,6 +274,72 @@ impl LeanProject {
         Some(inputs)
     }
 
+    /// Fingerprint scoped to the transitive `WeylLib.*` import closure of `source`.
+    ///
+    /// If `source` explicitly imports specific `WeylLib.<Mod>` modules (and not the
+    /// umbrella `WeylLib`), only those modules and their transitive `WeylLib` dependencies
+    /// are hashed alongside the toolchain and Lake manifests, so editing unrelated modules
+    /// (e.g. `WeylLib/Scaling.lean` or `WeylLib/Metatheory.lean`) does not invalidate the
+    /// cache. When `source` imports the umbrella `WeylLib` or has no `WeylLib.*` imports,
+    /// falls back to the full [`Self::library_fingerprint`].
+    fn library_fingerprint_for(&self, source: &str) -> Option<Vec<(String, Vec<u8>)>> {
+        let roots = direct_weyl_imports(source);
+        if roots.is_empty() || roots.iter().any(|m| m == "WeylLib") {
+            return self.library_fingerprint();
+        }
+        let mut closure = std::collections::BTreeSet::new();
+        let mut queue: std::collections::VecDeque<String> = roots.into_iter().collect();
+        while let Some(module) = queue.pop_front() {
+            if module == "WeylLib" {
+                return self.library_fingerprint();
+            }
+            if !closure.insert(module.clone()) {
+                continue;
+            }
+            let rel_lean = module.replace('.', "/") + ".lean";
+            let lean_path = self.dir.join(&rel_lean);
+            if let Ok(text) = std::fs::read_to_string(&lean_path) {
+                for dep in direct_weyl_imports(&text) {
+                    if !closure.contains(&dep) {
+                        queue.push_back(dep);
+                    }
+                }
+            }
+        }
+        let build = self.dir.join(".lake/build/lib/lean");
+        let mut files: Vec<PathBuf> = ["lakefile.toml", "lake-manifest.json"]
+            .map(|f| self.dir.join(f))
+            .into_iter()
+            .filter(|p| p.is_file())
+            .collect();
+        for module in &closure {
+            let rel = module.replace('.', "/");
+            let lean_file = self.dir.join(format!("{rel}.lean"));
+            if lean_file.is_file() {
+                files.push(lean_file);
+            }
+            let hash_file = build.join(format!("{rel}.olean.hash"));
+            if hash_file.is_file() {
+                files.push(hash_file);
+            }
+        }
+        files.sort();
+        files.dedup();
+        let mut inputs = vec![(
+            "lean-toolchain".to_string(),
+            std::fs::read(self.dir.join("lean-toolchain")).ok()?,
+        )];
+        for path in files {
+            let name = path
+                .strip_prefix(&self.dir)
+                .ok()?
+                .to_string_lossy()
+                .into_owned();
+            inputs.push((name, std::fs::read(&path).ok()?));
+        }
+        Some(inputs)
+    }
+
     /// Digest of [`Self::library_fingerprint`]: it changes exactly when a check of the
     /// same source may change its result. `None` when the library is not installed.
     pub fn library_revision(&self) -> Option<String> {
@@ -266,7 +349,7 @@ impl LeanProject {
     }
 
     fn cache_key(&self, source: &str, mode: &str) -> Option<String> {
-        let inputs = (self.library_fingerprint()?, source, mode);
+        let inputs = (self.library_fingerprint_for(source)?, source, mode);
         Some(sha256_hex(&serde_json::to_vec(&inputs).ok()?))
     }
 
@@ -379,7 +462,52 @@ impl LeanProject {
         )
     }
 
-    /// Elaborate `source` as a file of its own in a fresh Lean process.
+    /// Resolve `lean` binary and `LEAN_PATH` / `LEAN_SRC_PATH` from `lake env` once and
+    /// cache them for subsequent invocations.
+    fn resolve_lean_env(&self) -> Option<LeanEnv> {
+        if let Ok(guard) = self.lean_env.lock()
+            && let Some(cached) = guard.as_ref()
+        {
+            return cached.clone();
+        }
+        let resolved = Command::new("lake")
+            .args([
+                "env",
+                "sh",
+                "-c",
+                "printf '%s\\n%s\\n%s\\n' \"$(command -v lean)\" \"$LEAN_PATH\" \"$LEAN_SRC_PATH\"",
+            ])
+            .current_dir(&self.dir)
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let mut lines = text.lines();
+                let bin = lines.next()?.trim();
+                let lean_path = lines.next()?.trim();
+                let lean_src_path = lines
+                    .next()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                if bin.is_empty() || lean_path.is_empty() {
+                    return None;
+                }
+                Some(LeanEnv {
+                    lean_bin: PathBuf::from(bin),
+                    lean_path: lean_path.to_string(),
+                    lean_src_path,
+                })
+            });
+        if let Ok(mut guard) = self.lean_env.lock() {
+            *guard = Some(resolved.clone());
+        }
+        resolved
+    }
+
+    /// Elaborate `source` as a file of its own in a fresh Lean process, invoking `lean`
+    /// directly with the cached `LEAN_PATH` when available (falling back to `lake env lean`).
     pub fn run(&self, source: &str) -> Result<LeanOutput, String> {
         let generated = self.dir.join("Generated");
         std::fs::create_dir_all(&generated).map_err(|e| e.to_string())?;
@@ -391,12 +519,23 @@ impl LeanProject {
         let relative = format!("Generated/{stem}.lean");
         let path = self.dir.join(&relative);
         std::fs::write(&path, source).map_err(|e| e.to_string())?;
-        let output = Command::new("lake")
-            .args(["env", "lean", &relative])
-            .current_dir(&self.dir)
-            .output();
+        let output = if let Some(env) = self.resolve_lean_env() {
+            let mut cmd = Command::new(&env.lean_bin);
+            cmd.arg(&relative)
+                .env("LEAN_PATH", &env.lean_path)
+                .current_dir(&self.dir);
+            if let Some(src_path) = &env.lean_src_path {
+                cmd.env("LEAN_SRC_PATH", src_path);
+            }
+            cmd.output()
+        } else {
+            Command::new("lake")
+                .args(["env", "lean", &relative])
+                .current_dir(&self.dir)
+                .output()
+        };
         let _ = std::fs::remove_file(&path);
-        let output = output.map_err(|e| format!("could not start `lake`: {e}"))?;
+        let output = output.map_err(|e| format!("could not start `lean`/`lake`: {e}"))?;
         let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
         text.push_str(&String::from_utf8_lossy(&output.stderr));
         Ok(LeanOutput {
@@ -404,6 +543,22 @@ impl LeanProject {
             messages: parse_messages(&text, &relative),
         })
     }
+}
+
+/// Extract direct `WeylLib` / `WeylLib.<Sub>` module names from `import` lines in `source`.
+fn direct_weyl_imports(source: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in source.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("import ") else {
+            continue;
+        };
+        let module = rest.split_whitespace().next().unwrap_or("");
+        if module == "WeylLib" || module.starts_with("WeylLib.") {
+            out.push(module.to_string());
+        }
+    }
+    out
 }
 
 /// Split Lean's output into messages. Errors and warnings start with
@@ -540,6 +695,36 @@ mod tests {
             }
             assert_eq!(calls.get(), 2);
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cache_fingerprint_ignores_unimported_modules() {
+        let dir = std::env::temp_dir().join(format!(
+            "weyl-lean-closure-test-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(dir.join("WeylLib")).unwrap();
+        std::fs::write(dir.join("lean-toolchain"), "test-toolchain").unwrap();
+        std::fs::write(dir.join("WeylLib/Dep.lean"), "-- dep").unwrap();
+        std::fs::write(dir.join("WeylLib/Target.lean"), "import WeylLib.Dep\n").unwrap();
+        std::fs::write(dir.join("WeylLib/Unrelated.lean"), "-- v1").unwrap();
+
+        let project = LeanProject::at(&dir);
+        let src = "import WeylLib.Target\ntheorem t : True := .intro\n";
+        let key_before = project.cache_key(src, "goals").unwrap();
+
+        // Editing an unrelated module must NOT invalidate the cache key.
+        std::fs::write(dir.join("WeylLib/Unrelated.lean"), "-- v2 changed").unwrap();
+        let key_after_unrelated = project.cache_key(src, "goals").unwrap();
+        assert_eq!(key_before, key_after_unrelated);
+
+        // Editing a transitive dependency MUST invalidate the cache key.
+        std::fs::write(dir.join("WeylLib/Dep.lean"), "-- dep changed").unwrap();
+        let key_after_dep = project.cache_key(src, "goals").unwrap();
+        assert_ne!(key_before, key_after_dep);
+
         let _ = std::fs::remove_dir_all(dir);
     }
 

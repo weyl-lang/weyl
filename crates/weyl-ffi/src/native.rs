@@ -118,12 +118,18 @@ impl NativeKernels {
     /// Use compiled matvecs to supply a dense matrix to the chosen numerical solver.
     pub fn spectrum(&self, index: usize, backend: &str) -> Result<Vec<f64>, FfiError> {
         let export = self.export(index)?;
-        if !matches!(export.kernel, TirKernel::MatVec { .. }) {
+        let TirKernel::MatVec {
+            basis, precision, ..
+        } = &export.kernel
+        else {
             return Err(error("spectrum requires a matvec kernel"));
-        }
-        let n = export.input_len;
-        if export.output_len != n {
-            return Err(error("matrix must be square"));
+        };
+        let n = basis.dim();
+        if *precision != weyl_tir::Precision::F64 || export.input_len != n || export.output_len != n
+        {
+            return Err(error(
+                "native dense real spectrum requires an f64 real matvec kernel (paired complex or double-double layouts are not supported)",
+            ));
         }
         let mut matrix = vec![
             0.0;

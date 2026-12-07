@@ -7,10 +7,19 @@
 namespace weyl {
 
 DenseSolver::DenseSolver(std::size_t n, rust::Slice<const double> row_major) {
-  if (row_major.size() != n * n) {
-    throw std::invalid_argument("expected " + std::to_string(n * n) + " entries for a " +
-                                std::to_string(n) + " x " + std::to_string(n) + " matrix, got " +
-                                std::to_string(row_major.size()));
+  if (n == 0) {
+    if (!row_major.empty()) {
+      throw std::invalid_argument("expected 0 entries for a 0 x 0 matrix, got " +
+                                  std::to_string(row_major.size()));
+    }
+    Eigen::MatrixXd a(0, 0);
+    solver_.compute(a);
+    return;
+  }
+  if (row_major.size() / n != n || row_major.size() % n != 0) {
+    throw std::invalid_argument("matrix entry count " + std::to_string(row_major.size()) +
+                                " does not match " + std::to_string(n) + " x " +
+                                std::to_string(n));
   }
   Eigen::MatrixXd a(n, n);
   for (std::size_t i = 0; i < n; ++i) {
@@ -23,7 +32,7 @@ DenseSolver::DenseSolver(std::size_t n, rust::Slice<const double> row_major) {
     }
   }
   const double scale = a.cwiseAbs().maxCoeff();
-  if (n > 0 && (a - a.transpose()).cwiseAbs().maxCoeff() > 1e-12 * (scale > 1.0 ? scale : 1.0)) {
+  if (scale > 0.0 && (a - a.transpose()).cwiseAbs().maxCoeff() > 1e-12 * scale) {
     throw std::invalid_argument("the matrix is not symmetric");
   }
   solver_.compute(a);

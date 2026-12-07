@@ -260,9 +260,8 @@ fn read_bench_estimates(
     let mut out = std::collections::BTreeMap::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&d) else {
-            continue;
-        };
+        let entries = std::fs::read_dir(&d)
+            .with_context(|| format!("reading benchmark directory {}", d.display()))?;
         for entry in entries {
             let path = entry?.path();
             if path.is_dir() {
@@ -304,7 +303,16 @@ fn run_benches(
 ) -> Result<std::collections::BTreeMap<String, BenchEstimate>> {
     let criterion_dir = target_dir.join("criterion");
     // Stale results must not stand in for a benchmark that no longer runs.
-    let _ = std::fs::remove_dir_all(&criterion_dir);
+    if let Err(e) = std::fs::remove_dir_all(&criterion_dir)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(e).with_context(|| {
+            format!(
+                "removing stale criterion directory {}",
+                criterion_dir.display()
+            )
+        });
+    }
     let status = std::process::Command::new(env!("CARGO"))
         .current_dir(tree)
         .env("CARGO_TARGET_DIR", target_dir)
@@ -387,7 +395,13 @@ fn bench_gate(update: bool, reference: BenchReference) -> Result<()> {
         BenchReference::File if update => (Default::default(), true),
         BenchReference::File => (read_baseline_file(&baseline_path)?, true),
         BenchReference::GitRef(git_ref) => {
-            let tree = target.join("bench-base-tree");
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let tag = format!("bench-base-{}-{stamp}", std::process::id());
+            let tree = target.join(format!("{tag}-tree"));
+            let base_target = target.join(format!("{tag}-target"));
             let git = |args: &[&str]| -> Result<()> {
                 let status = std::process::Command::new("git")
                     .current_dir(&root)
@@ -399,8 +413,6 @@ fn bench_gate(update: bool, reference: BenchReference) -> Result<()> {
                 }
                 Ok(())
             };
-            let _ = git(&["worktree", "remove", "--force", &tree.to_string_lossy()]);
-            let _ = std::fs::remove_dir_all(&tree);
             git(&[
                 "worktree",
                 "add",
@@ -409,14 +421,22 @@ fn bench_gate(update: bool, reference: BenchReference) -> Result<()> {
                 git_ref,
             ])?;
             println!("Benchmarking reference {git_ref} ...");
-            let measured = run_benches(&tree, &target.join("bench-base"));
+            let measured = run_benches(&tree, &base_target);
             let _ = git(&["worktree", "remove", "--force", &tree.to_string_lossy()]);
+            let _ = std::fs::remove_dir_all(&base_target);
             (measured?, false)
         }
     };
 
     println!("Benchmarking the current tree ...");
-    let measured = run_benches(&root, &target)?;
+    let cur_stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let cur_target = target.join(format!("bench-cur-{}-{cur_stamp}", std::process::id()));
+    let measured = run_benches(&root, &cur_target);
+    let _ = std::fs::remove_dir_all(&cur_target);
+    let measured = measured?;
     if update {
         std::fs::create_dir_all(baseline_path.parent().context("baseline directory")?)?;
         let medians: std::collections::BTreeMap<&String, f64> =

@@ -38,6 +38,8 @@ pub enum JitError {
     TooManyQubits(u32),
     #[error("a real-valued kernel cannot compile a matrix with imaginary terms")]
     Complex,
+    #[error("invalid TIR kernel: {0}")]
+    InvalidKernel(String),
     #[error("Cranelift: {0}")]
     Codegen(String),
 }
@@ -52,10 +54,10 @@ struct Term {
 
 /// A `MatVec` kernel compiled to native code (supports both full and sector-reduced bases).
 pub struct CompiledMatVec {
-    pub basis_dim: usize,
-    pub precision: Precision,
+    basis_dim: usize,
+    precision: Precision,
     /// Words that contribute (those with a real phase and a nonzero coefficient).
-    pub n_terms: usize,
+    n_terms: usize,
     /// Backing tables for sector-reduced bases (`states` and per-term `perm`); empty for full basis.
     states: Vec<i64>,
     perm: Vec<i64>,
@@ -94,6 +96,21 @@ impl Drop for CompiledMatVec {
 const ROWS_PER_TASK: usize = 1 << 14;
 
 impl CompiledMatVec {
+    /// Basis dimension fixed when this kernel was compiled.
+    pub fn basis_dim(&self) -> usize {
+        self.basis_dim
+    }
+
+    /// Floating-point precision fixed when this kernel was compiled.
+    pub fn precision(&self) -> Precision {
+        self.precision
+    }
+
+    /// Number of contributing Pauli terms compiled into this kernel.
+    pub fn n_terms(&self) -> usize {
+        self.n_terms
+    }
+
     /// Run the kernel over all rows, in parallel when the basis is large.
     fn run(&self, input: *const f64, output: *mut f64) {
         let dim = self.basis_dim;
@@ -174,6 +191,9 @@ struct LoweredBasis {
 
 /// The contributing words of a kernel as flip mask, sign mask and signed coefficient.
 fn lower_terms(kernel: &TirKernel) -> Result<(LoweredBasis, Precision, Vec<Term>), JitError> {
+    kernel
+        .validate_numerical_shape()
+        .map_err(JitError::InvalidKernel)?;
     let TirKernel::MatVec {
         basis,
         terms,
@@ -208,7 +228,19 @@ fn lower_terms(kernel: &TirKernel) -> Result<(LoweredBasis, Precision, Vec<Term>
         if term.coeff.is_zero() {
             continue;
         }
-        let mut coeff = Dd::from_rational(&term.coeff);
+        // Lower F64 coefficients directly via exact IEEE-754 `Rational::to_f64` so the f64
+        // JIT matches the TIR reference interpreter bit-for-bit; use `Dd::from_rational`
+        // for DoubleDouble kernels.
+        let mut coeff = match precision {
+            Precision::F64 => Dd::from_f64(term.coeff.to_f64()),
+            Precision::DoubleDouble => Dd::from_rational(&term.coeff),
+        };
+        if !coeff.hi.is_finite() || !coeff.lo.is_finite() {
+            return Err(JitError::Codegen(format!(
+                "non-finite lowered coefficient for rational {}",
+                term.coeff
+            )));
+        }
         match phase {
             Phase::One => {}
             Phase::MinusOne => coeff = -coeff,
@@ -518,8 +550,8 @@ pub fn compile_matvec(kernel: &TirKernel) -> Result<CompiledMatVec, JitError> {
 
 /// A complex-valued `MatVec` kernel compiled to native code (supports full and sector bases).
 pub struct CompiledComplexMatVec {
-    pub basis_dim: usize,
-    pub n_terms: usize,
+    basis_dim: usize,
+    n_terms: usize,
     states: Vec<i64>,
     perm: Vec<i64>,
     /// `fn(in_re, in_im, out_re, out_im, states, perm, start, end)`.
@@ -548,6 +580,16 @@ impl Drop for CompiledComplexMatVec {
 }
 
 impl CompiledComplexMatVec {
+    /// Basis dimension fixed when this kernel was compiled.
+    pub fn basis_dim(&self) -> usize {
+        self.basis_dim
+    }
+
+    /// Number of contributing Pauli terms compiled into this kernel.
+    pub fn n_terms(&self) -> usize {
+        self.n_terms
+    }
+
     pub fn apply_f64(&self, in_re: &[f64], in_im: &[f64], out_re: &mut [f64], out_im: &mut [f64]) {
         assert_eq!(in_re.len(), self.basis_dim);
         assert_eq!(in_im.len(), self.basis_dim);
@@ -570,9 +612,22 @@ impl CompiledComplexMatVec {
 
 /// JIT-compile a complex [`TirKernel::MatVec`] (supporting `Phase::I`/`MinusI` and sector bases).
 pub fn compile_complex_matvec(kernel: &TirKernel) -> Result<CompiledComplexMatVec, JitError> {
-    let TirKernel::MatVec { basis, terms, .. } = kernel else {
+    kernel
+        .validate_numerical_shape()
+        .map_err(JitError::InvalidKernel)?;
+    let TirKernel::MatVec {
+        basis,
+        terms,
+        precision,
+    } = kernel
+    else {
         return Err(JitError::UnsupportedKernel);
     };
+    if *precision != Precision::F64 {
+        return Err(JitError::InvalidKernel(
+            "complex JIT matvec only supports f64 precision".to_string(),
+        ));
+    }
     let n = basis.n_qubits;
     if n > 62 {
         return Err(JitError::TooManyQubits(n));
@@ -815,6 +870,9 @@ impl CompiledSeries {
 
 /// JIT-compile a [`TirKernel::SeriesTable`] using Horner's rule.
 pub fn compile_series(kernel: &TirKernel) -> Result<CompiledSeries, JitError> {
+    kernel
+        .validate_numerical_shape()
+        .map_err(JitError::InvalidKernel)?;
     let TirKernel::SeriesTable { coeffs, .. } = kernel else {
         return Err(JitError::UnsupportedKernel);
     };

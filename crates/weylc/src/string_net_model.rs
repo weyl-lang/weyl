@@ -171,8 +171,8 @@ pub fn analyze(root: &SyntaxNode, file: FileId) -> StringNetProgram {
                 }
             }
             SyntaxKind::DefineStmt => {
-                if let Some((name, body)) =
-                    text.strip_prefix("define").and_then(|x| x.split_once('≔'))
+                let body = text.strip_prefix("define").unwrap_or(&text);
+                if let Some((name, body)) = body.split_once('≔').or_else(|| body.split_once(":="))
                 {
                     if definition.is_some() {
                         out.diagnostics.push(error(
@@ -191,9 +191,10 @@ pub fn analyze(root: &SyntaxNode, file: FileId) -> StringNetProgram {
                     ));
                 }
             }
-            SyntaxKind::ClaimStmt => {
-                claims.push((text.trim_start_matches("claim").to_string(), span))
-            }
+            SyntaxKind::ClaimStmt => claims.push((
+                text.strip_prefix("claim").unwrap_or(&text).to_string(),
+                span,
+            )),
             _ => out.diagnostics.push(error(
                 DiagCode::E0370,
                 span,
@@ -214,6 +215,14 @@ pub fn analyze(root: &SyntaxNode, file: FileId) -> StringNetProgram {
         out.diagnostics.push(error(DiagCode::E0370,root.span(file),"declare a fusion category, honeycomb torus, StringNet edge space, and LevinWen Hamiltonian"));
         return out;
     };
+    if lat == cat || lat == ham || cat == ham {
+        out.diagnostics.push(error(
+            DiagCode::E0370,
+            span,
+            "fusion category, lattice, and Hamiltonian must have distinct names",
+        ));
+        return out;
+    }
     if space != format!("StringNet<{cat}>onedges({lat})") {
         out.diagnostics.push(error(
             DiagCode::E0370,

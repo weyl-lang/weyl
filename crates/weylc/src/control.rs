@@ -50,11 +50,36 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
+fn scaled_norm(v: &[f64]) -> f64 {
+    let max_abs = v.iter().map(|x| x.abs()).fold(0.0f64, f64::max);
+    if max_abs == 0.0 || !max_abs.is_finite() {
+        return max_abs;
+    }
+    let sum_sq: f64 = v
+        .iter()
+        .map(|&x| {
+            let y = x / max_abs;
+            y * y
+        })
+        .sum();
+    max_abs * sum_sq.sqrt()
+}
+
 /// Lowest eigenvalue of the tridiagonal matrix `(alpha, beta)` by bisection on its Sturm
-/// sequence.
+/// sequence, scaled by the largest entry magnitude so both very small and very large spectra
+/// are resolved without underflow or overflow.
 fn lowest_ritz(alpha: &[f64], beta: &[f64]) -> f64 {
-    let radius = alpha.iter().chain(beta).fold(1.0f64, |m, x| m.max(x.abs())) * 3.0;
-    let (mut lo, mut hi) = (-radius, radius);
+    if alpha.is_empty() {
+        return f64::NAN;
+    }
+    if alpha.iter().chain(beta).any(|x| !x.is_finite()) {
+        return f64::NAN;
+    }
+    let scale = alpha.iter().chain(beta).fold(0.0f64, |m, x| m.max(x.abs()));
+    if scale == 0.0 {
+        return 0.0;
+    }
+    let (mut lo, mut hi) = (-3.0f64, 3.0f64);
     for _ in 0..200 {
         let mid = 0.5 * (lo + hi);
         let mut below = false;
@@ -63,9 +88,10 @@ fn lowest_ritz(alpha: &[f64], beta: &[f64]) -> f64 {
             let off = if i == 0 {
                 0.0
             } else {
-                beta[i - 1] * beta[i - 1]
+                let b = beta[i - 1] / scale;
+                b * b
             };
-            d = alpha[i] - mid - off / if d == 0.0 { f64::MIN_POSITIVE } else { d };
+            d = alpha[i] / scale - mid - off / if d == 0.0 { f64::MIN_POSITIVE } else { d };
             if d < 0.0 {
                 below = true;
                 break;
@@ -73,7 +99,7 @@ fn lowest_ritz(alpha: &[f64], beta: &[f64]) -> f64 {
         }
         if below { hi = mid } else { lo = mid }
     }
-    0.5 * (lo + hi)
+    0.5 * (lo + hi) * scale
 }
 
 /// Compare the reduced solver with the unreduced Hamiltonian on an `l × w` cylinder at
@@ -83,7 +109,19 @@ fn lowest_ritz(alpha: &[f64], beta: &[f64]) -> f64 {
 /// Without the `jit` feature there is no fast full-space matvec, so no control is made.
 #[cfg(not(feature = "jit"))]
 pub fn unreduced_control(
+    hir: &HirModule,
+    l: u32,
+    w: u32,
+    at: &BTreeMap<SmolStr, Rational>,
+    band: Option<&SmolStr>,
+) -> Result<ControlReport, String> {
+    unreduced_control_for_expand(hir, None, l, w, at, band)
+}
+
+#[cfg(not(feature = "jit"))]
+pub fn unreduced_control_for_expand(
     _hir: &HirModule,
+    _expand_name: Option<&str>,
     _l: u32,
     _w: u32,
     _at: &BTreeMap<SmolStr, Rational>,
@@ -100,12 +138,28 @@ pub fn unreduced_control(
     at: &BTreeMap<SmolStr, Rational>,
     band: Option<&SmolStr>,
 ) -> Result<ControlReport, String> {
-    let (sir, _) = weyl_hir::lower_to_sir(hir);
+    unreduced_control_for_expand(hir, None, l, w, at, band)
+}
+
+#[cfg(feature = "jit")]
+pub fn unreduced_control_for_expand(
+    hir: &HirModule,
+    expand_name: Option<&str>,
+    l: u32,
+    w: u32,
+    at: &BTreeMap<SmolStr, Rational>,
+    band: Option<&SmolStr>,
+) -> Result<ControlReport, String> {
+    let sir = match expand_name {
+        Some(name) => weyl_hir::lower_sir_for_expand(hir, name),
+        None => weyl_hir::lower_to_sir(hir).0,
+    };
     let model = MicroModel::place(&sir, &hir.lattice, l as i32, w as i32)?;
     let n = model.n_qubits;
-    let kernel = EdOracle::build_microscopic_matvec(hir, l, w, at, Precision::F64)?;
+    let kernel =
+        EdOracle::build_microscopic_matvec_for_expand(hir, expand_name, l, w, at, Precision::F64)?;
     let compiled = weyl_jit_clif::compile_matvec(&kernel).map_err(|e| e.to_string())?;
-    let dim = compiled.basis_dim;
+    let dim = compiled.basis_dim();
 
     // The conserved terms, straight from the microscopic words: those commuting with
     // every term, each at its eigenvalue of lowest energy.
@@ -156,7 +210,14 @@ pub fn unreduced_control(
         let basis = MomentumBasis::new(&perm, l as usize, Momentum::Zero)?;
         let h = BlockHamiltonian::<f64>::new(&red, &sector, &basis, at)?;
         let start = basis.project(&sector.reference_state::<f64>(&red)?);
-        let reduced = lowest_eigenvalue(&h, start, None, &LanczosOpts::default())?.value;
+        let ev = lowest_eigenvalue(&h, start, None, &LanczosOpts::default())?;
+        if !ev.converged {
+            return Err(format!(
+                "reduced Lanczos did not converge in {reference:?} (residual {:.2e} after {} iterations)",
+                ev.residual, ev.iterations
+            ));
+        }
+        let reduced = ev.value;
 
         // Unreduced energy: Lanczos in the full space, projected at every step onto the
         // conserved eigenvalues, the sector's symmetry eigenvalues and momentum zero.
@@ -212,7 +273,7 @@ pub fn unreduced_control(
             })
             .collect();
         let mut v = project(&start);
-        let norm = dot(&v, &v).sqrt();
+        let norm = scaled_norm(&v);
         if norm < 1e-9 {
             return Err(format!(
                 "the sector of {reference:?} is empty in the full space"
@@ -223,24 +284,54 @@ pub fn unreduced_control(
         let (mut alpha, mut beta): (Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new());
         let mut hv = vec![0.0; dim];
         let mut unreduced = f64::INFINITY;
+        let mut converged = false;
+        let mut op_scale = 0.0f64;
         for step in 0..400 {
             compiled.apply_f64(&v, &mut hv);
             let mut w = project(&hv);
             let a = dot(&w, &v);
+            if !a.is_finite() {
+                return Err(format!(
+                    "unreduced control produced a non-finite diagonal in {reference:?}"
+                ));
+            }
             alpha.push(a);
             let b_prev = beta.last().copied().unwrap_or(0.0);
             for i in 0..dim {
                 w[i] -= a * v[i] + b_prev * previous[i];
             }
-            let b = dot(&w, &w).sqrt();
+            let b = scaled_norm(&w);
+            if !b.is_finite() {
+                return Err(format!(
+                    "unreduced control produced a non-finite residual in {reference:?}"
+                ));
+            }
+            op_scale = op_scale.max(a.abs()).max(b);
             let theta = lowest_ritz(&alpha, &beta);
-            let settled = (theta - unreduced).abs() < 1e-13 && step > 8;
+            if !theta.is_finite() {
+                return Err(format!(
+                    "unreduced control produced a non-finite Ritz value in {reference:?}"
+                ));
+            }
+            let tol_scale = op_scale.max(f64::MIN_POSITIVE);
+            let settled = (theta - unreduced).abs() <= 1e-13 * tol_scale && step > 8;
             unreduced = theta;
-            if settled || b < 1e-12 {
+            if settled || b <= 1e-12 * op_scale {
+                converged = true;
                 break;
             }
             beta.push(b);
             previous = std::mem::replace(&mut v, w.iter().map(|x| x / b).collect());
+        }
+        if !converged {
+            return Err(format!(
+                "unreduced control Lanczos did not converge in {reference:?}"
+            ));
+        }
+        if !reduced.is_finite() || !unreduced.is_finite() {
+            return Err(format!(
+                "unreduced control produced a non-finite energy in {reference:?}"
+            ));
         }
         points.push(ControlPoint {
             sector: format!("{reference:?}"),
@@ -248,15 +339,24 @@ pub fn unreduced_control(
             unreduced,
         });
     }
-    let max_difference = points
-        .iter()
-        .map(|p| (p.reduced - p.unreduced).abs())
-        .fold(0.0, f64::max);
+    let mut max_difference = 0.0f64;
+    for p in &points {
+        let diff = (p.reduced - p.unreduced).abs();
+        if !diff.is_finite() {
+            return Err(format!(
+                "non-finite energy difference in control sector {}",
+                p.sector
+            ));
+        }
+        if diff > max_difference {
+            max_difference = diff;
+        }
+    }
     Ok(ControlReport {
         size_l: l,
         height_w: w,
         qubits: n,
-        kernel_terms: compiled.n_terms,
+        kernel_terms: compiled.n_terms(),
         points,
         max_difference,
     })

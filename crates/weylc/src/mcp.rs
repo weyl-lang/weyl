@@ -157,14 +157,20 @@ fn unix_ms() -> u64 {
 fn verdict_json(v: &Verdict) -> Value {
     match v {
         Verdict::Pass => json!({ "verdict": "pass" }),
-        Verdict::Fail(d) => json!({
-            "verdict": "fail",
-            "observable": d.observable,
-            "message": d.message,
-            "residual_slope": d.residual_slope,
-            "expected_slope": d.expected_slope,
-            "first_bad_order": d.first_bad_order,
-        }),
+        Verdict::Fail(d) => {
+            let mut doc = json!({
+                "verdict": "fail",
+                "observable": d.observable,
+                "message": d.message,
+                "residual_slope": d.residual_slope,
+                "expected_slope": d.expected_slope,
+                "first_bad_order": d.first_bad_order,
+            });
+            if let Some(ce) = &d.counterexample {
+                doc["counterexample"] = json!(ce);
+            }
+            doc
+        }
         Verdict::Inconclusive { reason } => json!({ "verdict": "inconclusive", "reason": reason }),
     }
 }
@@ -820,6 +826,7 @@ impl McpSession {
                 "run_id": run_id,
                 "status": "rejected",
                 "reason": rejection.to_string(),
+                "counterexample": rejection.counterexample(),
             }),
         };
         self.record(action, Some(candidate), result, Vec::new(), None, started)
