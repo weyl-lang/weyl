@@ -36,6 +36,7 @@ fn numerical_workloads_keep_their_structure_through_native_scheduling() {
         .unwrap();
     let mut input = child.stdin.take().unwrap();
     let mut output = BufReader::new(child.stdout.take().unwrap());
+    initialize(&mut input, &mut output);
     let mut call = |name: &str, args: Value| {
         writeln!(input,"{}",json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}})).unwrap();
         input.flush().unwrap();
@@ -128,6 +129,7 @@ fn native_subsets_map_workloads_and_clean_up_with_the_session() {
         .unwrap();
     let mut input = child.stdin.take().unwrap();
     let mut output = BufReader::new(child.stdout.take().unwrap());
+    initialize(&mut input, &mut output);
     let mut call = |name: &str, args: Value| {
         writeln!(input,"{}",json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}})).unwrap();
         input.flush().unwrap();
@@ -181,4 +183,28 @@ fn native_subsets_map_workloads_and_clean_up_with_the_session() {
         .collect();
     assert!(left.is_empty(), "{left:?}");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Runs the MCP `initialize` handshake so later requests belong to a session.
+fn initialize(input: &mut impl Write, output: &mut impl BufRead) {
+    writeln!(
+        input,
+        "{}",
+        json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{
+            "protocolVersion":"2025-06-18","capabilities":{},
+            "clientInfo":{"name":"numerical-mcp-test","version":"0"}}})
+    )
+    .unwrap();
+    input.flush().unwrap();
+    let mut line = String::new();
+    output.read_line(&mut line).unwrap();
+    let reply: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(reply["result"]["serverInfo"]["name"], "weylc", "{reply}");
+    writeln!(
+        input,
+        "{}",
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+    )
+    .unwrap();
+    input.flush().unwrap();
 }

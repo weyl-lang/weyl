@@ -1,5 +1,7 @@
 namespace WeylLib.Topo
 
+universe u
+
 /-- Abstract fusion category carrier for `fusion category` theorem parameters. -/
 class FusionCategory (F : Type u) where
 
