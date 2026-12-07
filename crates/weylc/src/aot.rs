@@ -409,18 +409,18 @@ fn eval_paired_matvec(
         .map(|(i, &s)| (s, i))
         .collect();
     if precision == weyl_tir::Precision::DoubleDouble {
-        let in_dd: Vec<weyl_num::Dd> = (0..dim)
-            .map(|i| weyl_num::Dd {
+        let in_dd: Vec<weyl_num::dd::Dd> = (0..dim)
+            .map(|i| weyl_num::dd::Dd {
                 hi: input[i],
                 lo: input[dim + i],
             })
             .collect();
-        let mut out_dd = vec![weyl_num::Dd::ZERO; dim];
+        let mut out_dd = vec![weyl_num::dd::Dd::ZERO; dim];
         for term in terms {
             if term.coeff.is_zero() {
                 continue;
             }
-            let c = weyl_num::Dd::from_rational(&term.coeff);
+            let c = weyl_num::dd::Dd::from_rational(&term.coeff);
             for (col, &ket) in basis.states.iter().enumerate() {
                 let amp = in_dd[col];
                 let mut target = ket;
@@ -438,8 +438,8 @@ fn eval_paired_matvec(
                     }
                 }
                 let sign = match phase {
-                    Phase::One => weyl_num::Dd::ONE,
-                    Phase::MinusOne => -weyl_num::Dd::ONE,
+                    Phase::One => weyl_num::dd::Dd::ONE,
+                    Phase::MinusOne => -weyl_num::dd::Dd::ONE,
                     _ => bail!("complex double-double matvec is not supported"),
                 };
                 if let Some(&row) = index_of.get(&target) {

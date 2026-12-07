@@ -36,8 +36,13 @@ jobs:
       - name: Install build and test dependencies
         run: |
           rustup update stable --no-self-update
+          # The `mlir` feature's native-artifact tests drive mlir-opt, mlir-translate and
+          # clang; Toolchain::discover finds them under /usr/lib/llvm-<N>/bin.
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-snapshot.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-snapshot.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" | sudo tee /etc/apt/sources.list.d/llvm-23.list
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libeigen3-dev libclang-dev liblapack-dev libblas-dev python3-dev python3-numpy python3-scipy
+          sudo apt-get install -y --no-install-recommends libeigen3-dev libclang-dev liblapack-dev libblas-dev python3-dev python3-numpy python3-scipy clang-23 mlir-23-tools
+          /usr/lib/llvm-23/bin/mlir-opt --version
 
       - name: Restore Cargo downloads
         uses: actions/cache/restore@v6

@@ -1,25 +1,24 @@
 #include "weyl-ffi/cxx/eigen_bridge.h"
 
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
 namespace weyl {
 
 DenseSolver::DenseSolver(std::size_t n, rust::Slice<const double> row_major) {
-  if (n == 0) {
-    if (!row_major.empty()) {
-      throw std::invalid_argument("expected 0 entries for a 0 x 0 matrix, got " +
-                                  std::to_string(row_major.size()));
-    }
-    Eigen::MatrixXd a(0, 0);
-    solver_.compute(a);
-    return;
+  const std::string shape = std::to_string(n) + " x " + std::to_string(n);
+  if (n != 0 && n > std::numeric_limits<std::size_t>::max() / n) {
+    throw std::invalid_argument("a " + shape + " matrix has more entries than std::size_t counts");
   }
-  if (row_major.size() / n != n || row_major.size() % n != 0) {
-    throw std::invalid_argument("matrix entry count " + std::to_string(row_major.size()) +
-                                " does not match " + std::to_string(n) + " x " +
-                                std::to_string(n));
+  if (row_major.size() != n * n) {
+    throw std::invalid_argument("expected " + std::to_string(n * n) + " entries for a " + shape +
+                                " matrix, got " + std::to_string(row_major.size()));
+  }
+  if (n == 0) {
+    solver_.compute(Eigen::MatrixXd(0, 0));
+    return;
   }
   Eigen::MatrixXd a(n, n);
   for (std::size_t i = 0; i < n; ++i) {

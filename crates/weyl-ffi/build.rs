@@ -37,6 +37,10 @@ fn main() {
             .write_to_file(out.join("lapack_abi.rs"))
             .expect("write the bindings");
         if let Ok(dirs) = std::env::var("WEYL_LAPACK_LIB_DIR") {
+            // DT_RPATH rather than DT_RUNPATH: the loader searches a DT_RPATH for the
+            // dependencies of everything this library loads, so liblapack finds its own
+            // libblas and libgfortran in the same directories.
+            println!("cargo:rustc-link-arg=-Wl,--disable-new-dtags");
             for dir in dirs.split(':').filter(|d| !d.is_empty()) {
                 println!("cargo:rustc-link-search=native={dir}");
                 println!("cargo:rustc-link-arg=-Wl,-rpath,{dir}");

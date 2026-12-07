@@ -167,10 +167,10 @@ fn cxx_exceptions_arrive_as_errors() {
     );
 }
 
-/// The newest `cdylib` cargo built for this package that exports `symbol` and does not
-/// contain `without`. Cargo keeps one per feature set, in directories next to this
-/// test's own, and the uplifted `target/debug` copy may come from any of them.
-fn shared_library(symbol: &str, without: Option<&str>) -> PathBuf {
+/// The newest `cdylib` cargo built for this package that exports `symbol`. Cargo keeps
+/// one per feature set, in directories next to this test's own, and the uplifted
+/// `target/debug` copy may come from any of them.
+fn shared_library(symbol: &str) -> PathBuf {
     let exe = std::env::current_exe().unwrap();
     let mut candidates: Vec<PathBuf> = exe
         .ancestors()
@@ -189,10 +189,8 @@ fn shared_library(symbol: &str, without: Option<&str>) -> PathBuf {
     candidates
         .into_iter()
         .filter(|path| {
-            std::fs::read(path).is_ok_and(|bytes| {
-                let has = |s: &str| bytes.windows(s.len()).any(|w| w == s.as_bytes());
-                has(symbol) && !without.is_some_and(has)
-            })
+            std::fs::read(path)
+                .is_ok_and(|bytes| bytes.windows(symbol.len()).any(|w| w == symbol.as_bytes()))
         })
         .max_by_key(|path| std::fs::metadata(path).and_then(|m| m.modified()).ok())
         .unwrap_or_else(|| {
@@ -226,9 +224,10 @@ fn header_and_library_agree_on_the_abi_version() {
 
 #[test]
 fn a_c_program_uses_the_library() {
-    // A library built with the `python` feature needs libpython, which a plain C
-    // program does not link.
-    let library = shared_library("weyl_kernel_eval_at", Some("PyInit_weyl"));
+    // A library built with the `python` feature records libpython as a dynamic
+    // dependency, so a plain C program links and loads it like any other build;
+    // under `--all-features` it is the only build there is.
+    let library = shared_library("weyl_kernel_eval_at");
     let Some(cc) = compiler() else {
         eprintln!("skipped: no C compiler");
         return;
@@ -351,7 +350,7 @@ int main(void) {{
 #[cfg(feature = "python")]
 #[test]
 fn python_imports_the_module() {
-    let library = shared_library("PyInit_weyl", None);
+    let library = shared_library("PyInit_weyl");
     let dir = std::env::temp_dir().join(format!("weyl-ffi-py-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::copy(&library, dir.join("weyl.so")).unwrap();
