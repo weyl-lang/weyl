@@ -684,7 +684,19 @@ pub fn trivializes_on_subgroup(
     }
     let g = group.subgroup(subgroup);
     let w = omega.restrict(subgroup);
-    let cols = (g.order as usize - 1).pow(2);
+    if w.values.iter().all(|&v| v == 0) {
+        return Ok(Some(NCocycle::trivial(g.order, 2)));
+    }
+    let m = g.order as usize - 1;
+    let cols = m
+        .checked_pow(2)
+        .ok_or("bar resolution exceeds address space")?;
+    let rows = cols
+        .checked_mul(m)
+        .ok_or("bar resolution exceeds address space")?;
+    if cols.checked_mul(rows).is_none_or(|x| x > 20_000_000) {
+        return Err("bar resolution exceeds the 20 million entry budget".into());
+    }
     let rhs = tuples(g.order - 1, 3)
         .map(|a| BigInt::from(w.value(&a.iter().map(|x| x + 1).collect::<Vec<_>>())))
         .collect();

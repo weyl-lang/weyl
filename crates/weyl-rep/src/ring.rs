@@ -68,7 +68,10 @@ impl<L: Ord + Clone> RingElem<L> {
 
     pub fn add(&mut self, label: L, n: u32) {
         if n > 0 {
-            *self.parts.entry(label).or_insert(0) += n;
+            let entry = self.parts.entry(label).or_insert(0);
+            *entry = entry
+                .checked_add(n)
+                .expect("representation multiplicity overflow");
         }
     }
 
@@ -104,7 +107,11 @@ impl<L: Ord + Clone> RingElem<L> {
         for (a, na) in &self.parts {
             for (b, nb) in &rhs.parts {
                 for (c, n) in ring.tensor(a, b) {
-                    out.add(c, n * na * nb);
+                    let mult = n
+                        .checked_mul(*na)
+                        .and_then(|x| x.checked_mul(*nb))
+                        .expect("representation multiplicity overflow");
+                    out.add(c, mult);
                 }
             }
         }
@@ -126,9 +133,10 @@ impl<L: Ord + Clone> RingElem<L> {
 
     /// The total dimension, when every constituent has an integer dimension.
     pub fn dim<R: RepRing<Label = L>>(&self, ring: &R) -> Option<u64> {
-        self.parts
-            .iter()
-            .try_fold(0u64, |acc, (l, n)| Some(acc + ring.dim(l)? * u64::from(*n)))
+        self.parts.iter().try_fold(0u64, |acc, (l, n)| {
+            let term = ring.dim(l)?.checked_mul(u64::from(*n))?;
+            acc.checked_add(term)
+        })
     }
 
     /// Render as `A₁ ⊕ 2E`.
@@ -154,18 +162,38 @@ impl<L: Ord + fmt::Debug> fmt::Debug for RingElem<L> {
 }
 
 /// The Wigner–Eckart selection rule: `⟨bra| O |ket⟩` vanishes identically unless the
-/// unit occurs in `bra* ⊗ O ⊗ ket`.
+/// unit occurs in `bra* ⊗ O ⊗ ket`. Uses support-only fusion so arbitrarily large
+/// multiplicities can never overflow to zero and certify a false selection zero.
 pub fn matrix_element_forbidden<R: RepRing>(
     ring: &R,
     bra: &RingElem<R::Label>,
     op: &RingElem<R::Label>,
     ket: &RingElem<R::Label>,
 ) -> bool {
-    bra.dual(ring)
-        .tensor(op, ring)
-        .tensor(ket, ring)
-        .invariants(ring)
-        == 0
+    let unit = ring.unit();
+    let mut bra_op: std::collections::BTreeSet<R::Label> = std::collections::BTreeSet::new();
+    for a in bra.support() {
+        let a_dual = ring.dual(a);
+        for b in op.support() {
+            for (c, n) in ring.tensor(&a_dual, b) {
+                if n > 0 {
+                    bra_op.insert(c);
+                }
+            }
+        }
+    }
+    for ab in &bra_op {
+        for k in ket.support() {
+            if ring
+                .tensor(ab, k)
+                .into_iter()
+                .any(|(c, n)| n > 0 && c == unit)
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 // ---------------------------------------------------------------------------------------
@@ -222,12 +250,36 @@ impl RepRing for AbelianRing {
     }
 
     fn dual(&self, a: &Vec<i64>) -> Vec<i64> {
-        self.reduce(&a.iter().map(|q| -q).collect::<Vec<_>>())
+        assert_eq!(a.len(), self.moduli.len(), "charge of the wrong length");
+        a.iter()
+            .zip(&self.moduli)
+            .map(|(q, n)| {
+                if *n == 0 {
+                    q.checked_neg().expect("unbounded abelian charge overflow")
+                } else {
+                    (-i128::from(*q)).rem_euclid(i128::from(*n)) as i64
+                }
+            })
+            .collect()
     }
 
     fn tensor(&self, a: &Vec<i64>, b: &Vec<i64>) -> Vec<(Vec<i64>, u32)> {
-        let sum: Vec<i64> = a.iter().zip(b).map(|(x, y)| x + y).collect();
-        vec![(self.reduce(&sum), 1)]
+        assert_eq!(a.len(), self.moduli.len(), "charge of the wrong length");
+        assert_eq!(b.len(), self.moduli.len(), "charge of the wrong length");
+        let sum: Vec<i64> = a
+            .iter()
+            .zip(b)
+            .zip(&self.moduli)
+            .map(|((x, y), n)| {
+                if *n == 0 {
+                    x.checked_add(*y)
+                        .expect("unbounded abelian charge overflow")
+                } else {
+                    (i128::from(*x) + i128::from(*y)).rem_euclid(i128::from(*n)) as i64
+                }
+            })
+            .collect();
+        vec![(sum, 1)]
     }
 
     fn dim(&self, _: &Vec<i64>) -> Option<u64> {
@@ -333,8 +385,13 @@ impl RepRing for Su2Ring {
 
     /// Clebsch–Gordan series `j₁ ⊗ j₂ = |j₁ − j₂| ⊕ … ⊕ (j₁ + j₂)`.
     fn tensor(&self, a: &u32, b: &u32) -> Vec<(u32, u32)> {
-        let lo = a.abs_diff(*b);
-        (lo..=a + b).step_by(2).map(|c| (c, 1)).collect()
+        let lo = u64::from(a.abs_diff(*b));
+        let hi = u64::from(*a) + u64::from(*b);
+        assert!(
+            hi <= u64::from(u32::MAX),
+            "SU(2) doubled spin sum overflow ({a} + {b})"
+        );
+        (lo..=hi).step_by(2).map(|c| (c as u32, 1)).collect()
     }
 
     fn dim(&self, a: &u32) -> Option<u64> {
@@ -369,6 +426,9 @@ impl FusionRing {
     /// Check unit, duality and associativity of the structure constants.
     pub fn new(names: Vec<String>, n: Vec<Vec<Vec<u32>>>) -> Result<Self, String> {
         let k = names.len();
+        if k == 0 {
+            return Err("fusion ring must have at least one object (unit 0)".into());
+        }
         if n.len() != k
             || n.iter()
                 .any(|r| r.len() != k || r.iter().any(|c| c.len() != k))
@@ -386,10 +446,10 @@ impl FusionRing {
         let mut duals = Vec::with_capacity(k);
         for a in 0..k {
             let found: Vec<usize> = (0..k)
-                .filter(|b| n[a][*b][0] == 1 && n[*b][a][0] == 1)
+                .filter(|b| n[a][*b][0] != 0 || n[*b][a][0] != 0)
                 .collect();
             match found.as_slice() {
-                [b] => duals.push(*b),
+                [b] if n[a][*b][0] == 1 && n[*b][a][0] == 1 => duals.push(*b),
                 _ => return Err(format!("`{}` has no unique dual", names[a])),
             }
         }
@@ -397,8 +457,12 @@ impl FusionRing {
             for b in 0..k {
                 for c in 0..k {
                     for d in 0..k {
-                        let left: u32 = (0..k).map(|e| n[a][b][e] * n[e][c][d]).sum();
-                        let right: u32 = (0..k).map(|e| n[b][c][e] * n[a][e][d]).sum();
+                        let left: u128 = (0..k)
+                            .map(|e| u128::from(n[a][b][e]) * u128::from(n[e][c][d]))
+                            .sum();
+                        let right: u128 = (0..k)
+                            .map(|e| u128::from(n[b][c][e]) * u128::from(n[a][e][d]))
+                            .sum();
                         if left != right {
                             return Err(format!(
                                 "fusion is not associative at ({}, {}, {})",

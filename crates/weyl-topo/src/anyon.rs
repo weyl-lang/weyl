@@ -49,9 +49,26 @@ impl RootOfUnity {
     }
 
     pub fn mul_phase(self, rhs: Self) -> Self {
-        let num = self.num as i64 * rhs.den as i64 + rhs.num as i64 * self.den as i64;
-        let den = self.den * rhs.den;
-        Self::new(num, den)
+        let g = u64::from(gcd_u32(self.den, rhs.den));
+        let d1 = u64::from(self.den) / g;
+        let d2 = u64::from(rhs.den) / g;
+        let lcd = u128::from(d1) * u128::from(rhs.den);
+        let num = u128::from(self.num) * u128::from(d2) + u128::from(rhs.num) * u128::from(d1);
+        let r = num % lcd;
+        let mut a = r;
+        let mut b = lcd;
+        while b != 0 {
+            let t = a % b;
+            a = b;
+            b = t;
+        }
+        let red_g = a.max(1);
+        let red_num = u32::try_from(r / red_g).expect("RootOfUnity numerator overflow");
+        let red_den = u32::try_from(lcd / red_g).expect("RootOfUnity denominator overflow");
+        Self {
+            num: red_num,
+            den: red_den,
+        }
     }
 
     pub fn conj(self) -> Self {

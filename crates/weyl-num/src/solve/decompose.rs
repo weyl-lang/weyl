@@ -378,10 +378,28 @@ impl Change {
         Self { forward, inverse }
     }
 
+    /// Invert a unit upper triangular integer matrix with checked `i64` arithmetic.
+    fn invert_unit_upper(upper: &[Vec<i64>]) -> Option<Vec<Vec<i64>>> {
+        let vars = upper.len();
+        let mut upper_inverse = vec![vec![0i64; vars]; vars];
+        for col in 0..vars {
+            for i in (0..vars).rev() {
+                let unit = i64::from(i == col);
+                let mut rest = 0i64;
+                for k in (i + 1)..vars {
+                    let prod = upper[i][k].checked_mul(upper_inverse[k][col])?;
+                    rest = rest.checked_add(prod)?;
+                }
+                upper_inverse[i][col] = unit.checked_sub(rest)?;
+            }
+        }
+        Some(upper_inverse)
+    }
+
     /// Unit lower triangular matrices with small entries: every unknown gains multiples
     /// of the earlier ones, which gives the earlier ones pure powers among the leading
-    /// monomials.
-    fn shear(vars: usize, attempt: usize) -> Self {
+    /// monomials. Returns `None` if the exact integer inverse would overflow `i64`.
+    fn shear(vars: usize, attempt: usize) -> Option<Self> {
         let mut upper = vec![vec![0i64; vars]; vars];
         let mut seed = 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(attempt as u64 + 1);
         for (i, row) in upper.iter_mut().enumerate() {
@@ -393,41 +411,59 @@ impl Change {
                 *x = [1, -1, 2, -2, 3][(seed % 5) as usize];
             }
         }
-        // Back substitution: the inverse of a unit upper triangular integer matrix.
-        let mut upper_inverse = vec![vec![0i64; vars]; vars];
-        for col in 0..vars {
-            for i in (0..vars).rev() {
-                let unit = i64::from(i == col);
-                let rest: i64 = (i + 1..vars)
-                    .map(|k| upper[i][k] * upper_inverse[k][col])
-                    .sum();
-                upper_inverse[i][col] = unit - rest;
-            }
-        }
+        let upper_inverse = Self::invert_unit_upper(&upper)?;
         let transpose = |m: &[Vec<i64>]| -> Vec<Vec<i64>> {
             (0..vars)
                 .map(|i| (0..vars).map(|j| m[j][i]).collect())
                 .collect()
         };
-        Self {
+        Some(Self {
             forward: transpose(&upper),
             inverse: transpose(&upper_inverse),
+        })
+    }
+
+    /// Generate up to `limit` subsets of `0..vars` of size `dim` in reverse-lexicographic
+    /// order without materializing all `C(vars, dim)` combinations.
+    fn last_combinations(vars: usize, dim: usize, limit: usize) -> Vec<Vec<usize>> {
+        if limit == 0 || dim > vars {
+            return Vec::new();
         }
+        if dim == 0 {
+            return vec![Vec::new()];
+        }
+        let mut out = Vec::with_capacity(limit.min(PERMUTATION_ATTEMPTS));
+        let mut cur: Vec<usize> = (vars - dim..vars).collect();
+        loop {
+            out.push(cur.clone());
+            if out.len() >= limit {
+                break;
+            }
+            let Some(i) = (0..dim).rev().find(|&idx| {
+                if idx == 0 {
+                    cur[0] > 0
+                } else {
+                    cur[idx] > cur[idx - 1] + 1
+                }
+            }) else {
+                break;
+            };
+            cur[i] -= 1;
+            for (j, slot) in cur.iter_mut().enumerate().skip(i + 1) {
+                *slot = vars - (dim - j);
+            }
+        }
+        out
     }
 
     /// The coordinate systems tried for a piece of dimension `dim`: the given one, the
-    /// permutations that put `dim` of the unknowns last, then shears.
-    fn candidates(vars: usize, dim: usize) -> Vec<Self> {
-        let mut out = Vec::new();
-        for subset in super::factor::combinations(vars, dim)
+    /// permutations that put `dim` of the unknowns last, then shears (generated lazily).
+    fn candidates(vars: usize, dim: usize) -> impl Iterator<Item = Self> {
+        let perms = Self::last_combinations(vars, dim, PERMUTATION_ATTEMPTS)
             .into_iter()
-            .rev()
-            .take(PERMUTATION_ATTEMPTS)
-        {
-            out.push(Self::permutation(vars, &subset));
-        }
-        out.extend((0..SHEAR_ATTEMPTS).map(|k| Self::shear(vars, k)));
-        out
+            .map(move |subset| Self::permutation(vars, &subset));
+        let shears = (0..SHEAR_ATTEMPTS).filter_map(move |k| Self::shear(vars, k));
+        perms.chain(shears)
     }
 
     fn images(n: u32, vars: usize, matrix: &[Vec<i64>]) -> Vec<Poly> {
@@ -644,7 +680,7 @@ impl Engine {
         // The first coordinate system in free position, or one with a single sheet if
         // a permutation of the unknowns gives one.
         let mut position: Option<Position> = None;
-        for (k, change) in Change::candidates(vars, dim).into_iter().enumerate() {
+        for (k, change) in Change::candidates(vars, dim).enumerate() {
             if position.is_some() && k >= PERMUTATION_ATTEMPTS.min(8) {
                 break;
             }

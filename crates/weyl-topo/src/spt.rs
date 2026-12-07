@@ -203,12 +203,10 @@ pub fn edge_symmetry(
     if omega.degree != 3 || !omega.is_cocycle(group) {
         return Err("SPT edge requires a normalized 3-cocycle".into());
     }
-    if sites < 3
-        || group
-            .order
-            .checked_pow(sites as u32)
-            .is_none_or(|n| n > 4096)
-    {
+    let sites_u32 = u32::try_from(sites).map_err(|_| {
+        "SPT edge needs a ring of at least 3 sites and at most 4096 configurations".to_string()
+    })?;
+    if !(3..=4096).contains(&sites) || group.order.checked_pow(sites_u32).is_none_or(|n| n > 4096) {
         return Err(
             "SPT edge needs a ring of at least 3 sites and at most 4096 configurations".into(),
         );

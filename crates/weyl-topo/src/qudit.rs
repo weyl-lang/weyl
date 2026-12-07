@@ -294,6 +294,11 @@ impl QuditOp {
     }
 
     pub fn add(&self, group: &FinGroup, rhs: &Self) -> Self {
+        assert_eq!(
+            self.n, rhs.n,
+            "QuditOp fields Q(ζ_{}) and Q(ζ_{}) do not mix",
+            self.n, rhs.n
+        );
         let sites = self.union(rhs);
         let mut out = self.extended(&sites);
         for (term, c) in rhs.extended(&sites).terms {
@@ -303,6 +308,13 @@ impl QuditOp {
     }
 
     pub fn scale(&self, by: &Cyclotomic) -> Self {
+        assert_eq!(
+            self.n,
+            by.order(),
+            "QuditOp field Q(ζ_{}) and scalar Q(ζ_{}) do not mix",
+            self.n,
+            by.order()
+        );
         if by.is_zero() {
             return Self::zero(self.n);
         }
@@ -440,11 +452,13 @@ impl QuditOp {
     }
 
     pub fn is_hermitian(&self, group: &FinGroup) -> bool {
-        self.adjoint(group) == *self
+        let norm = self.clone().normalized(group);
+        norm.adjoint(group) == norm
     }
 
     pub fn is_projector(&self, group: &FinGroup) -> bool {
-        self.is_hermitian(group) && self.mul(group, self) == *self
+        let norm = self.clone().normalized(group);
+        norm.adjoint(group) == norm && norm.mul(group, &norm) == norm
     }
 
     pub fn is_unitary(&self, group: &FinGroup) -> bool {
@@ -457,7 +471,7 @@ impl QuditOp {
             self.sites.iter().all(|s| sites.contains(s)),
             "the trace is over the support at least"
         );
-        let order = i64::from(group.order);
+        let order = num_bigint::BigInt::from(group.order);
         let outside = (sites.len() - self.sites.len()) as u32;
         let mut total = Cyclotomic::zero(self.n);
         for (term, c) in &self.terms {
@@ -466,7 +480,8 @@ impl QuditOp {
             }
             // A site without a projection contributes |G|, one with a projection 1.
             let free = term.iter().filter(|(_, k)| *k == ANY).count() as u32 + outside;
-            total = &total + &(c * &Cyclotomic::from_i64(self.n, order.pow(free)));
+            let mult = weyl_num::Rational::from_bigint(order.pow(free));
+            total = &total + &(c * &Cyclotomic::from_rational(self.n, mult));
         }
         total
     }
@@ -476,11 +491,27 @@ impl QuditOp {
     /// the first site most significant. Built by acting on basis states, not through the
     /// product rule. Returns `(p, matrix)`.
     pub fn dense_mod_p(&self, group: &FinGroup, sites: &[u32]) -> (u64, Vec<Vec<u64>>) {
-        let full = self.expanded(group, sites);
         let order = u64::from(group.order);
-        let dim = order.pow(sites.len() as u32) as usize;
+        let n_sites = u32::try_from(sites.len()).expect("dense_mod_p site count overflow");
+        let dim_u64 = order
+            .checked_pow(n_sites)
+            .expect("dense_mod_p Hilbert dimension overflow");
+        let dim = usize::try_from(dim_u64).expect("dense_mod_p Hilbert dimension overflow");
+        assert!(
+            dim.checked_mul(dim).is_some(),
+            "dense_mod_p dense matrix size overflow"
+        );
+        let full = self.expanded(group, sites);
+        let divides_any_denom = |prime: u64| -> bool {
+            let p_big = num_bigint::BigUint::from(prime);
+            full.iter().any(|(_, c)| {
+                c.coeffs()
+                    .iter()
+                    .any(|q| (q.denom() % &p_big) == num_bigint::BigUint::from(0u32))
+            })
+        };
         let mut p = (1u64 << 31) / u64::from(self.n) * u64::from(self.n) + 1;
-        while !is_prime_u64(p) {
+        while !is_prime_u64(p) || divides_any_denom(p) {
             p += u64::from(self.n);
         }
         let pow = |mut b: u64, mut e: u64| {

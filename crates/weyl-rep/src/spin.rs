@@ -68,10 +68,13 @@ impl Doublets {
         })
     }
 
-    /// The modes are distinct and `S⁺, S⁻, S^z` close into su(2): `[S⁺, S⁻] = 2 S^z`.
+    /// The modes are distinct, fit in `u64` occupations, and `S⁺, S⁻, S^z` close into su(2): `[S⁺, S⁻] = 2 S^z`.
     pub fn check(&self) -> Result<(), String> {
         let mut seen = std::collections::BTreeSet::new();
         for &(u, d) in &self.0 {
+            if u >= 64 || d >= 64 {
+                return Err("spin doublet mode index must be < 64".into());
+            }
             if !seen.insert(u) || !seen.insert(d) {
                 return Err("a mode appears in two spin doublets".into());
             }
@@ -98,11 +101,10 @@ fn comm(a: &FermiPoly, b: &FermiPoly) -> FermiPoly {
     a.mul(b).sub(&b.mul(a))
 }
 
-/// The spherical-tensor ranks present in `op` under the spin rotations: `{0}` exactly when
-/// it is invariant. Each `ΔS^z = q` component holds ranks `k ≥ |q|`; the highest is
-/// `q + n − 1`, where `ad_{S⁺}ⁿ` is the first power that kills the component. The result
-/// lists, for each `q`, that highest rank.
-pub fn tensor_ranks(doublets: &Doublets, op: &FermiPoly) -> BTreeMap<i64, u32> {
+/// The spherical-tensor ranks present in `op` under the spin rotations, in doubled units
+/// `(2 ΔS^z, 2 k)` so half-integer spinor operators (e.g. `c†_↑` with `2 ΔS^z = 1, 2k = 1`)
+/// are represented without truncation. `{ (0, 0) }` holds iff `op` is invariant.
+pub fn tensor_ranks_doubled(doublets: &Doublets, op: &FermiPoly) -> BTreeMap<i64, u32> {
     let mut by_q: BTreeMap<i64, FermiPoly> = BTreeMap::new();
     for (word, c) in op.terms() {
         let q2 = doublets.two_delta_sz(word);
@@ -116,14 +118,30 @@ pub fn tensor_ranks(doublets: &Doublets, op: &FermiPoly) -> BTreeMap<i64, u32> {
         if part.is_zero() {
             continue;
         }
-        // ΔS^z of a fermion word is an integer: one creator and one annihilator per unit.
-        let q = q2 / 2;
         let mut n = 0i64;
         while !part.is_zero() && n < 64 {
             part = comm(&sp, &part);
             n += 1;
         }
-        out.insert(q, (q + n - 1).max(q.abs()) as u32);
+        let k2 = (q2 + 2 * (n - 1)).max(q2.abs()) as u32;
+        out.insert(q2, k2);
+    }
+    out
+}
+
+/// The spherical-tensor ranks present in `op` under the spin rotations: `{0}` exactly when
+/// it is invariant. Each `ΔS^z = q` component holds ranks `k ≥ |q|`; the highest is
+/// `q + n − 1`, where `ad_{S⁺}ⁿ` is the first power that kills the component. The result
+/// lists, for each `q`, that highest rank (for integer-spin operators; use
+/// [`tensor_ranks_doubled`] for half-integer spinors).
+pub fn tensor_ranks(doublets: &Doublets, op: &FermiPoly) -> BTreeMap<i64, u32> {
+    let mut out = BTreeMap::new();
+    for (q2, k2) in tensor_ranks_doubled(doublets, op) {
+        let q = q2 / 2;
+        let k = k2.div_ceil(2);
+        out.entry(q)
+            .and_modify(|prev: &mut u32| *prev = (*prev).max(k))
+            .or_insert(k);
     }
     out
 }
@@ -233,6 +251,18 @@ fn spin_content_weighted(
     doublets.check()?;
     let mut states = states.to_vec();
     states.sort_unstable();
+    if states.windows(2).any(|w| w[0] == w[1]) {
+        return Err("duplicate occupation state in basis".into());
+    }
+    if let (Some(g), Some(p)) = (group, psi)
+        && p.len() != g.elements.len()
+    {
+        return Err(format!(
+            "character has {} entries for a group of order {}",
+            p.len(),
+            g.elements.len()
+        ));
+    }
     if !closed_under(&doublets.s_plus(), &states) || !closed_under(&doublets.s_minus(), &states) {
         return Err("the subspace is not closed under spin rotations".into());
     }

@@ -20,12 +20,17 @@ impl FinGroup {
     /// Construct the cyclic group $\mathbb{Z}_n$ of order $n \ge 1$.
     pub fn cyclic(n: u32) -> Self {
         assert!(n >= 1, "group order must be >= 1");
-        let mut mul = vec![0u32; (n * n) as usize];
-        let mut inv = vec![0u32; n as usize];
+        let n_usize = n as usize;
+        let table_len = n_usize
+            .checked_mul(n_usize)
+            .expect("cyclic group multiplication table size overflow");
+        let mut mul = vec![0u32; table_len];
+        let mut inv = vec![0u32; n_usize];
         for a in 0..n {
             inv[a as usize] = (n - a) % n;
             for b in 0..n {
-                mul[(a * n + b) as usize] = (a + b) % n;
+                mul[a as usize * n_usize + b as usize] =
+                    ((u64::from(a) + u64::from(b)) % u64::from(n)) as u32;
             }
         }
         Self {
@@ -40,8 +45,13 @@ impl FinGroup {
     pub fn direct_product(g1: &Self, g2: &Self) -> Self {
         let n1 = g1.order;
         let n2 = g2.order;
-        let order = n1 * n2;
-        let mut mul = vec![0u32; (order * order) as usize];
+        let order = n1
+            .checked_mul(n2)
+            .expect("direct product group order overflow");
+        let table_len = (order as usize)
+            .checked_mul(order as usize)
+            .expect("direct product multiplication table size overflow");
+        let mut mul = vec![0u32; table_len];
         let mut inv = vec![0u32; order as usize];
 
         for a1 in 0..n1 {
@@ -53,7 +63,7 @@ impl FinGroup {
                     for b2 in 0..n2 {
                         let b = b1 * n2 + b2;
                         let c = g1.multiply(a1, b1) * n2 + g2.multiply(a2, b2);
-                        mul[(a * order + b) as usize] = c;
+                        mul[a as usize * order as usize + b as usize] = c;
                     }
                 }
             }
@@ -73,7 +83,7 @@ impl FinGroup {
 
     #[inline]
     pub fn multiply(&self, a: u32, b: u32) -> u32 {
-        self.mul[(a * self.order + b) as usize]
+        self.mul[a as usize * self.order as usize + b as usize]
     }
 
     #[inline]
@@ -116,7 +126,13 @@ impl FinGroup {
     /// Validate group axioms (identity, inverses, associativity).
     pub fn validate(&self) -> bool {
         let n = self.order;
-        if n == 0 || self.mul.len() != (n * n) as usize || self.inv.len() != n as usize {
+        let Some(table_len) = (n as usize).checked_mul(n as usize) else {
+            return false;
+        };
+        if n == 0 || self.mul.len() != table_len || self.inv.len() != n as usize {
+            return false;
+        }
+        if self.mul.iter().any(|&x| x >= n) || self.inv.iter().any(|&x| x >= n) {
             return false;
         }
         for a in 0..n {
@@ -200,7 +216,8 @@ impl FinGroup {
         }
         let mut inv = vec![u32::MAX; order as usize];
         for a in 0..order {
-            inv[a as usize] = (0..order).find(|b| mul[(a * order + b) as usize] == 0)?;
+            inv[a as usize] =
+                (0..order).find(|&b| mul[a as usize * order as usize + b as usize] == 0)?;
         }
         let group = Self {
             name: name.into(),
@@ -337,7 +354,13 @@ impl FinGroup {
             })
             .collect();
         if let Some((a, b)) = ascii.split_once('x') {
-            return Some(Self::direct_product(&Self::named(a)?, &Self::named(b)?));
+            let g1 = Self::named(a)?;
+            let g2 = Self::named(b)?;
+            let total = g1.order.checked_mul(g2.order)?;
+            if total > 1024 {
+                return None;
+            }
+            return Some(Self::direct_product(&g1, &g2));
         }
         let (letter, digits) = ascii.split_at(ascii.chars().next()?.len_utf8());
         let n: u32 = digits.parse().ok()?;

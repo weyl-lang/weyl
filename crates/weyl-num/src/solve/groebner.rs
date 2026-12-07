@@ -48,8 +48,10 @@ pub fn groebner_basis(generators: &[Poly], limits: GroebnerLimits) -> Option<Vec
         let lm = f.leading().expect("nonzero").0.clone();
         for (i, g) in basis.iter().enumerate() {
             let gm = g.leading().expect("nonzero").0;
-            // Product criterion: coprime leading monomials reduce to zero.
-            if gm.lcm(&lm) != gm.mul(&lm) {
+            // Product criterion: coprime leading monomials (disjoint variable supports)
+            // reduce to zero without needing to multiply their exponents.
+            let coprime = gm.0.iter().zip(&lm.0).all(|(&a, &b)| a == 0 || b == 0);
+            if !coprime {
                 pairs.insert((gm.lcm(&lm).degree(), i, j));
             }
         }
@@ -163,22 +165,42 @@ pub fn dimension(basis: &[Poly], vars: usize) -> Option<usize> {
     if leads.iter().any(|m| m.is_one()) {
         return None;
     }
-    assert!(
-        vars <= 24,
-        "the independent-set search is exponential in the variable count"
-    );
-    let supports: Vec<u32> = leads
+    if leads.is_empty() {
+        return Some(vars);
+    }
+    // Each leading monomial requires at least one variable from its support to be excluded
+    // from the independent set (minimum hitting set over `supports`).
+    let mut supports: Vec<Vec<usize>> = leads
         .iter()
         .map(|m| {
             m.0.iter()
                 .enumerate()
-                .fold(0, |acc, (i, e)| acc | (u32::from(*e > 0) << i))
+                .filter_map(|(i, &e)| (e > 0).then_some(i))
+                .collect()
         })
         .collect();
-    (0..1u32 << vars)
-        .filter(|set| supports.iter().all(|s| s & !set != 0))
-        .map(|set| set.count_ones() as usize)
-        .max()
+    supports.sort_by_key(Vec::len);
+    fn min_hitting_set(clauses: &[Vec<usize>], excluded: usize, best: &mut usize) {
+        if excluded >= *best {
+            return;
+        }
+        let Some(clause) = clauses.first() else {
+            *best = excluded;
+            return;
+        };
+        for &v in clause {
+            let rest: Vec<Vec<usize>> = clauses
+                .iter()
+                .skip(1)
+                .filter(|c| !c.contains(&v))
+                .cloned()
+                .collect();
+            min_hitting_set(&rest, excluded + 1, best);
+        }
+    }
+    let mut min_excluded = vars;
+    min_hitting_set(&supports, 0, &mut min_excluded);
+    Some(vars - min_excluded)
 }
 
 /// The monomials outside the leading-term ideal, for a zero-dimensional ideal: a basis of

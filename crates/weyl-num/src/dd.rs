@@ -12,7 +12,6 @@
 use std::ops::{Add, Div, Mul, Neg, Sub};
 
 use crate::Rational;
-use num_bigint::{BigInt, BigUint, Sign};
 
 /// A double-double number `hi + lo`. The layout is fixed (`hi` then `lo`), so a slice of
 /// them is a slice of `f64` pairs for generated code.
@@ -66,36 +65,64 @@ impl Dd {
     }
 
     pub fn sqrt(self) -> Self {
-        if self.hi <= 0.0 {
+        if self.hi == 0.0 && self.lo == 0.0 {
             return Self::ZERO;
         }
+        if self.hi < 0.0 || (self.hi == 0.0 && self.lo < 0.0) {
+            return Self::from_f64(f64::NAN);
+        }
+        if !self.hi.is_finite() {
+            return Self::from_f64(self.hi.sqrt());
+        }
+        // Scale extreme magnitudes by an exact power of 4 so `ax * ax` never overflows or underflows.
+        let (scaled, rescale) = if self.hi > 1e150 {
+            let s = f64::from_bits((1023u64 - 512) << 52); // 2^-512
+            let r = f64::from_bits((1023u64 + 256) << 52); // 2^256
+            (
+                Self {
+                    hi: self.hi * s,
+                    lo: self.lo * s,
+                },
+                r,
+            )
+        } else if self.hi < 1e-150 {
+            let s = f64::from_bits((1023u64 + 512) << 52); // 2^512
+            let r = f64::from_bits((1023u64 - 256) << 52); // 2^-256
+            (
+                Self {
+                    hi: self.hi * s,
+                    lo: self.lo * s,
+                },
+                r,
+            )
+        } else {
+            (self, 1.0)
+        };
         // One Newton step on the double-precision root, carried out in double-double.
-        let x = 1.0 / self.hi.sqrt();
-        let ax = self.hi * x;
-        let diff = (self - Self::from_f64(ax) * Self::from_f64(ax)).hi;
+        let x = 1.0 / scaled.hi.sqrt();
+        let ax = scaled.hi * x;
+        let diff = (scaled - Self::from_f64(ax) * Self::from_f64(ax)).hi;
         let (hi, lo) = quick_two_sum(ax, diff * x * 0.5);
-        Self { hi, lo }
+        Self {
+            hi: hi * rescale,
+            lo: lo * rescale,
+        }
     }
 
-    /// The nearest double-double to a nonnegative integer.
-    fn from_biguint(n: &BigUint) -> Self {
-        // Horner over 32-bit digits, most significant first; each step is exact until the
-        // value exceeds 106 bits, after which it rounds like any double-double product.
-        let radix = Self::from_f64(4294967296.0);
-        n.iter_u32_digits().rev().fold(Self::ZERO, |acc, d| {
-            acc * radix + Self::from_f64(f64::from(d))
-        })
-    }
-
-    fn from_bigint(n: &BigInt) -> Self {
-        let (sign, mag) = (n.sign(), n.magnitude());
-        let v = Self::from_biguint(mag);
-        if sign == Sign::Minus { -v } else { v }
-    }
-
-    /// The double-double nearest to a rational, up to one rounding of the final division.
+    /// The double-double nearest to a rational: exact nearest `hi = q.to_f64()` plus the
+    /// exact nearest `lo = (q - hi).to_f64()` computed from the rational residual, matching
+    /// MLIR's lowering bit-for-bit without truncating intermediate bits.
     pub fn from_rational(q: &Rational) -> Self {
-        Self::from_bigint(q.numer()) / Self::from_biguint(q.denom())
+        let hi = q.to_f64();
+        if !hi.is_finite() || hi == 0.0 {
+            return Self::from_f64(hi);
+        }
+        let Some(hi_rat) = Rational::from_f64_exact(hi) else {
+            return Self::from_f64(hi);
+        };
+        let lo = (q - &hi_rat).to_f64();
+        let (hi, lo) = quick_two_sum(hi, lo);
+        Self { hi, lo }
     }
 }
 
@@ -193,7 +220,7 @@ impl Real for f64 {
         x
     }
     fn from_rational(q: &Rational) -> Self {
-        Dd::from_rational(q).to_f64()
+        q.to_f64()
     }
     fn to_f64(self) -> f64 {
         self
@@ -237,6 +264,7 @@ impl Real for Dd {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use num_bigint::BigInt;
 
     fn dd(x: f64) -> Dd {
         Dd::from_f64(x)
@@ -284,6 +312,20 @@ mod tests {
         let y = Dd::from_rational(&big);
         assert_eq!((y - dd(2f64.powi(92))).to_f64(), 1.0);
         assert_eq!(Dd::from_rational(&Rational::from_i64(-7)).to_f64(), -7.0);
+        // Huge numerator and denominator whose ratio is finite (~1.0) must not produce NaN.
+        let pow2048: BigInt = BigInt::from(1u32) << 2048u32;
+        let near_one = Rational::new(&pow2048 + 1, pow2048).unwrap();
+        let d = Dd::from_rational(&near_one);
+        assert!(d.hi.is_finite() && d.lo.is_finite(), "{d:?}");
+        assert_eq!(d.to_f64(), 1.0);
+        // Exact representable powers of two with >1000-bit operands.
+        let pow1000: BigInt = BigInt::from(1u32) << 1000u32;
+        let big_pow = Rational::new(pow1000.clone(), BigInt::from(1)).unwrap();
+        let small_pow = Rational::new(BigInt::from(1), pow1000).unwrap();
+        assert_eq!(big_pow.to_f64(), 2f64.powi(1000));
+        assert_eq!(small_pow.to_f64(), 2f64.powi(-1000));
+        assert_eq!(Dd::from_rational(&big_pow).to_f64(), 2f64.powi(1000));
+        assert_eq!(Dd::from_rational(&small_pow).to_f64(), 2f64.powi(-1000));
     }
 
     #[test]

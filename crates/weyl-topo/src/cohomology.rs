@@ -30,10 +30,13 @@ pub struct Cocycle {
 impl Cocycle {
     /// The trivial cocycle on a group of the given order.
     pub fn trivial(order: u32) -> Self {
+        let len = (order as usize)
+            .checked_mul(order as usize)
+            .expect("cocycle table size overflow");
         Self {
             order,
             den: 1,
-            values: vec![0; (order * order) as usize],
+            values: vec![0; len],
         }
     }
 
@@ -43,20 +46,29 @@ impl Cocycle {
 
     /// `ω(a, b)` as a fraction of a turn: numerator over [`Cocycle::den`].
     pub fn value(&self, a: u32, b: u32) -> u32 {
-        self.values[(a * self.order + b) as usize]
+        self.values[a as usize * self.order as usize + b as usize]
     }
 
     /// `ω(a, b) / ω(b, a)` as a fraction of a turn. For commuting `a`, `b` this is the
     /// value at `b` of a one-dimensional character of the centralizer of `a`; it depends
     /// only on the cohomology class.
     pub fn commutator_phase(&self, a: u32, b: u32) -> u32 {
-        (self.value(a, b) + self.den - self.value(b, a)) % self.den
+        let den = u64::from(self.den);
+        let ab = u64::from(self.value(a, b)) % den;
+        let ba = u64::from(self.value(b, a)) % den;
+        ((ab + den - ba) % den) as u32
     }
 
     /// Whether the cocycle condition and the normalization hold on `group`.
     pub fn is_cocycle(&self, group: &FinGroup) -> bool {
         let n = group.order;
-        if self.order != n || self.den == 0 || self.values.len() != (n * n) as usize {
+        let Some(len) = (n as usize).checked_mul(n as usize) else {
+            return false;
+        };
+        if self.order != n || self.den == 0 || self.values.len() != len {
+            return false;
+        }
+        if self.values.iter().any(|&v| v >= self.den) {
             return false;
         }
         let den = u64::from(self.den);
@@ -77,11 +89,14 @@ impl Cocycle {
     /// The pullback along a map of elements, `ω'(a, b) = ω(f(a), f(b))` (for an
     /// automorphism `f`, another cocycle on the same group).
     pub fn pullback(&self, f: impl Fn(u32) -> u32) -> Self {
-        let n = self.order;
+        let n = self.order as usize;
+        let len = n.checked_mul(n).expect("cocycle table size overflow");
         Self {
-            order: n,
+            order: self.order,
             den: self.den,
-            values: (0..n * n).map(|i| self.value(f(i / n), f(i % n))).collect(),
+            values: (0..len)
+                .map(|i| self.value(f((i / n) as u32), f((i % n) as u32)))
+                .collect(),
         }
     }
 }
@@ -89,6 +104,7 @@ impl Cocycle {
 /// `H²(H, U(1))` with generators.
 #[derive(Debug, Clone)]
 pub struct SecondCohomology {
+    group: FinGroup,
     order: u32,
     /// The orders `d_i > 1` of the cyclic factors.
     pub invariants: Vec<u32>,
@@ -228,6 +244,7 @@ impl SecondCohomology {
         }
 
         let mut out = Self {
+            group: group.clone(),
             order: n,
             invariants: Vec::new(),
             columns: Vec::new(),
@@ -311,10 +328,10 @@ impl SecondCohomology {
 
     /// The class of a cocycle; `None` if it is not one.
     pub fn class_of(&self, cocycle: &Cocycle) -> Option<Vec<u32>> {
-        let n = self.order;
-        if cocycle.order != n {
+        if !cocycle.is_cocycle(&self.group) {
             return None;
         }
+        let n = self.order;
         let m = n - 1;
         let den = i128::from(cocycle.den);
         let mut class = Vec::with_capacity(self.invariants.len());

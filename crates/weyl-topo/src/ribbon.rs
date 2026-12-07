@@ -75,6 +75,7 @@ impl RibbonElement {
     }
 
     pub fn add_term(&mut self, g: u32, h: u32, c: &Cyclotomic) {
+        assert_eq!(c.order(), self.n, "RibbonElement cyclotomic field mismatch");
         if c.is_zero() {
             return;
         }
@@ -90,6 +91,7 @@ impl RibbonElement {
     }
 
     pub fn add(&self, rhs: &Self) -> Self {
+        assert_eq!(self.n, rhs.n, "RibbonElement cyclotomic field mismatch");
         let mut out = self.clone();
         for (g, h, c) in rhs.terms() {
             out.add_term(g, h, c);
@@ -98,6 +100,7 @@ impl RibbonElement {
     }
 
     pub fn sub(&self, rhs: &Self) -> Self {
+        assert_eq!(self.n, rhs.n, "RibbonElement cyclotomic field mismatch");
         let mut out = self.clone();
         for (g, h, c) in rhs.terms() {
             out.add_term(g, h, &-c);
@@ -106,6 +109,11 @@ impl RibbonElement {
     }
 
     pub fn scale(&self, by: &Cyclotomic) -> Self {
+        assert_eq!(
+            by.order(),
+            self.n,
+            "RibbonElement cyclotomic field mismatch"
+        );
         let mut out = Self::zero(self.n);
         for (g, h, c) in self.terms() {
             out.add_term(g, h, &(c * by));

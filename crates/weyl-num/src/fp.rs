@@ -137,7 +137,7 @@ impl Fp {
         } else if b == PrimeId::UNIVERSAL {
             a
         } else {
-            debug_assert_eq!(a, b, "Fp operands must belong to the same prime field");
+            assert_eq!(a, b, "Fp operands must belong to the same prime field");
             a
         }
     }

@@ -28,10 +28,13 @@ pub(crate) fn state_word(occ: Occupation) -> FermiPoly {
 pub(crate) fn on_vacuum(op: &FermiPoly) -> Vec<(Occupation, CRational)> {
     let mut out = Vec::new();
     for (word, c) in op.terms() {
-        if !word.annihilators().is_empty() {
+        if !word.annihilators().is_empty() || word.creators().iter().any(|&m| m >= 64) {
             continue;
         }
-        let occ = word.creators().iter().fold(0u64, |acc, m| acc | (1 << m));
+        let occ = word
+            .creators()
+            .iter()
+            .fold(0u64, |acc, m| acc | (1u64 << m));
         // The normal form orders creators like `state_word`, up to a sign it records.
         let reference = state_word(occ);
         let (ref_word, ref_c) = reference
@@ -90,6 +93,9 @@ pub fn character(
     }
     let mut sorted = states.to_vec();
     sorted.sort_unstable();
+    if sorted.windows(2).any(|w| w[0] == w[1]) {
+        return Err("duplicate occupation state in basis".into());
+    }
     let states = &sorted[..];
     let mut chi = Vec::with_capacity(group.order());
     for g in &group.elements {
@@ -142,6 +148,13 @@ pub fn covariant_dimension(
     states: &[Occupation],
     psi: &[CRational],
 ) -> Result<u64, String> {
+    if psi.len() != group.order() {
+        return Err(format!(
+            "character has {} entries for a group of order {}",
+            psi.len(),
+            group.order()
+        ));
+    }
     let chi = character(group, states)?;
     let sum = chi.iter().zip(psi).fold(CRational::zero(), |acc, (c, p)| {
         let norm = CRational::real(&(&c.re * &c.re) + &(&c.im * &c.im));

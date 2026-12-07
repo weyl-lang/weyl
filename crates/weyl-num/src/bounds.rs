@@ -106,11 +106,10 @@ impl PriorBound {
         for s in &scaled {
             lcm = lcm.lcm(s.denom());
         }
-        let weight_den = if inputs.weight_denominator.is_zero() {
-            BigUint::one()
-        } else {
-            inputs.weight_denominator.clone()
-        };
+        if inputs.weight_denominator.is_zero() {
+            return Err(NumError::DivisionByZero);
+        }
+        let weight_den = inputs.weight_denominator.clone();
         let denominator = &lcm * &weight_den;
 
         // Σ_m |lcm · s_m| is an integer; the weight denominator is already spent on the weights.
@@ -149,6 +148,9 @@ impl PriorBound {
     /// Residue of the integer `D_k · c` modulo the prime `p`, for a coefficient `c` whose
     /// denominator divides `D_k`.
     pub fn scaled_residue(&self, c: &Rational, p: u64) -> Result<u64, NumError> {
+        if p == 0 || self.denominator.is_zero() {
+            return Err(NumError::DivisionByZero);
+        }
         let scaled = c * &Rational::from_bigint(BigInt::from(self.denominator.clone()));
         if !scaled.is_integer() {
             return Err(NumError::DenominatorMismatch);
@@ -205,12 +207,18 @@ impl PrimePlan {
         n: &BigUint,
         at_least: usize,
     ) -> Result<Self, NumError> {
+        if d.is_zero() {
+            return Err(NumError::DivisionByZero);
+        }
         Self::select_at_least(d, &(n << 1usize), at_least)
     }
 
     /// Primes `p ∤ D` with `∏ p > 2N`: enough to recover the integer `D · c`, `|D · c| ≤ N`,
     /// from its centered CRT representative.
     pub fn for_known_denominator(d: &BigUint, n: &BigUint) -> Result<Self, NumError> {
+        if d.is_zero() {
+            return Err(NumError::DivisionByZero);
+        }
         Self::select(d, &(n << 1usize))
     }
 
