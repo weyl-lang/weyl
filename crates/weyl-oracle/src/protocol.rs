@@ -35,7 +35,7 @@ use crate::ed::{
     lowest_eigenvalue,
 };
 use crate::micro::{MicroModel, Reduced, ZLoop, eval_poly};
-use crate::{Budget, OracleDiag, Verdict};
+use crate::{Budget, OracleCounterexample, OracleDiag, RayPointWitness, Verdict};
 
 /// What an observable is, in terms the solver can compute.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -210,7 +210,7 @@ fn judge(
     };
     if r >= size_l {
         out.note = format!(
-            "the first omitted order {r} is not below L = {size_l}: clusters wrapping the ring enter at order L, so a larger ring is needed"
+            "the first omitted order {r} is not below wrap order {size_l}: clusters wrapping the ring enter at order {size_l}, so a larger ring is needed"
         );
         return out;
     }
@@ -259,12 +259,16 @@ fn judge(
         );
         return out;
     }
-    // The next order competes inside the window (typically the residual changes sign, and
-    // a plain slope means nothing). If the known orders are right, g(t) = residual / t^r
-    // is analytic at 0 and its linear extrapolations to t = 0 from successive pairs of
-    // points agree; a wrong order m < r makes g grow like t^(m−r), and the extrapolations
-    // grow with it by the ratio of successive t at least.
-    if usable.len() >= 4 {
+    // The next order competes inside the window (typically the residual changes sign, as
+    // for `ω(π)`, and a plain slope means nothing). If the known orders are right,
+    // g(t) = residual / t^r is analytic at 0 and its linear extrapolations to t = 0 from
+    // successive pairs of points agree; a wrong order m < r makes g grow like t^(m−r), and
+    // the extrapolations grow with it by the ratio of successive t at least. The window
+    // must be wide (t_3 >= 1.5 t_0) for that growth to show.
+    if usable.len() >= 4
+        && usable[..4].windows(2).all(|w| w[0].0 < w[1].0)
+        && usable[3].0 >= 1.5 * usable[0].0
+    {
         let g: Vec<(f64, f64)> = usable[..4]
             .iter()
             .map(|&(t, res)| (t, res / t.powf(expected)))
@@ -273,31 +277,46 @@ fn judge(
             .windows(2)
             .map(|w| (w[0].1 * w[1].0 - w[1].1 * w[0].0) / (w[1].0 - w[0].0))
             .collect();
-        let (lo, hi) = extrapolated
-            .iter()
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &a| {
-                (lo.min(a), hi.max(a))
-            });
-        let scale = lo.abs().max(hi.abs());
-        if scale > 0.0 && hi - lo <= 0.3 * scale {
-            let a = extrapolated[0];
-            out.fitted_slope = Some(expected);
-            out.window = Some((g[0].0, g[3].0));
-            out.status = RayStatus::Pass;
-            out.note = format!(
-                "orders {r} and {} compete in the window; residual / t^{r} extrapolates to a finite {a:.3e} at t = 0 from every pair of the four smallest t",
-                r + 1
-            );
-            return out;
+        if extrapolated.iter().all(|a| a.is_finite()) {
+            let (lo, hi) = extrapolated
+                .iter()
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &a| {
+                    (lo.min(a), hi.max(a))
+                });
+            let scale = lo.abs().max(hi.abs());
+            if scale > 0.0 && hi - lo <= 0.3 * scale {
+                let a = extrapolated[0];
+                out.fitted_slope = Some(expected);
+                out.window = Some((g[0].0, g[3].0));
+                out.status = RayStatus::Pass;
+                out.note = format!(
+                    "orders {r} and {} compete in the window; residual / t^{r} extrapolates to a finite {a:.3e} at t = 0 from every pair of the four smallest t",
+                    r + 1
+                );
+                return out;
+            }
         }
     }
     // A failure needs a clean power law below the expected one: one sign, and the same
     // local slope on both halves of the window.
     let local = |p: (f64, f64), q: (f64, f64)| (q.1.abs() / p.1.abs()).ln() / (q.0 / p.0).ln();
     let clean = same_sign(head) && (local(head[0], head[1]) - local(head[1], head[2])).abs() <= 0.5;
+    let min_valid_slope = f64::from(known_order + 1) - 0.5;
     if !clean {
         out.note = format!(
             "the residual is not a power law in the window (apparent slope {s:.2}): higher orders are not under control on this ray"
+        );
+        return out;
+    }
+    // A series known through `known_order` is mathematically valid whenever its remainder
+    // decays at least as fast as `t^(known_order + 1)`, even if the parity heuristic
+    // predicted a higher order `r = known_order + 2`.
+    if s >= min_valid_slope {
+        out.status = RayStatus::Pass;
+        out.note = format!(
+            "residual decays with slope {s:.2} >= {} (valid O(t^{}) remainder)",
+            known_order + 1,
+            known_order + 1
         );
         return out;
     }
@@ -401,6 +420,11 @@ fn run<R: Real>(claim: &EdClaim, budget: &Budget) -> (Verdict, Option<EdReport>)
     if claim.rays.is_empty() || claim.t_values.len() < 3 {
         return inconclusive("the protocol needs at least one ray and three values of t");
     }
+    if claim.t_values.iter().any(|t| *t <= Rational::zero())
+        || !claim.t_values.windows(2).all(|w| w[0] < w[1])
+    {
+        return inconclusive("t_values must be positive and strictly increasing");
+    }
     if let Some(ray) = claim.rays.iter().find(|r| r.len() != claim.vars.len()) {
         return inconclusive(format!(
             "ray {ray:?} does not have one component per expansion variable"
@@ -434,8 +458,91 @@ fn run<R: Real>(claim: &EdClaim, budget: &Budget) -> (Verdict, Option<EdReport>)
         band: None,
         wall_ms: 0,
     };
+    // Smallest perturbation order at which a connected cluster can wrap the ring of length L.
+    let horizontal_span = |unperturbed: bool| -> u64 {
+        claim
+            .sir
+            .terms
+            .iter()
+            .filter(|t| t.tags.is_unperturbed == unperturbed)
+            .filter_map(|t| {
+                let lo = t
+                    .local
+                    .factors
+                    .iter()
+                    .map(|f| i64::from(f.offset.0[0]))
+                    .min()?;
+                let hi = t
+                    .local
+                    .factors
+                    .iter()
+                    .map(|f| i64::from(f.offset.0[0]))
+                    .max()?;
+                Some(hi.abs_diff(lo))
+            })
+            .max()
+            .unwrap_or(0)
+    };
+    let max_step = horizontal_span(false)
+        .saturating_add(horizontal_span(true))
+        .max(1);
+    let wrap_order = u64::from(claim.size_l)
+        .div_ceil(max_step)
+        .min(u64::from(u32::MAX)) as u32;
+
     for ray in &claim.rays {
-        let generic = point(claim, ray, &Rational::one());
+        // Choose a generic point on the ray where every term active at any sampled t is
+        // nonzero, so Reduced::new never permanently drops a term that only vanishes at t = 1.
+        let mut ever_active = vec![false; model.terms.len()];
+        for t in &claim.t_values {
+            let at = point(claim, ray, t);
+            for (idx, term) in model.terms.iter().enumerate() {
+                if !ever_active[idx] {
+                    match eval_poly(&term.coeff, &at) {
+                        Ok(v) if !v.is_zero() => ever_active[idx] = true,
+                        Ok(_) => {}
+                        Err(e) => return inconclusive(format!("parameter evaluation: {e}")),
+                    }
+                }
+            }
+        }
+        let mut generic = point(claim, ray, &Rational::one());
+        let covers_all = |at: &BTreeMap<SmolStr, Rational>| -> Result<bool, String> {
+            for (idx, term) in model.terms.iter().enumerate() {
+                if ever_active[idx] && eval_poly(&term.coeff, at)?.is_zero() {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
+        let mut covered = match covers_all(&generic) {
+            Ok(c) => c,
+            Err(e) => return inconclusive(format!("parameter evaluation: {e}")),
+        };
+        if !covered {
+            let mut candidates: Vec<Rational> = claim.t_values.clone();
+            for k in 2i64..=64 {
+                candidates.push(Rational::from_i64(k));
+                candidates.push(Rational::new_i64(1, k + 1).expect("nonzero denominator"));
+            }
+            for cand in &candidates {
+                let at = point(claim, ray, cand);
+                match covers_all(&at) {
+                    Ok(true) => {
+                        generic = at;
+                        covered = true;
+                        break;
+                    }
+                    Ok(false) => {}
+                    Err(e) => return inconclusive(format!("parameter evaluation: {e}")),
+                }
+            }
+            if !covered {
+                return inconclusive(
+                    "could not find a generic point on the ray where all active terms are simultaneously nonzero",
+                );
+            }
+        }
         let red = match Reduced::new(&model, &generic) {
             Ok(r) => r,
             Err(e) => return inconclusive(format!("stabilizer reduction: {e}")),
@@ -478,7 +585,7 @@ fn run<R: Real>(claim: &EdClaim, budget: &Budget) -> (Verdict, Option<EdReport>)
             };
             // Building the momentum basis needs one vector of the whole sector and the
             // orbit tables (6 bytes per state).
-            let bytes = sector.dim() as u64 * (R::BYTES + 10);
+            let bytes = (sector.dim() as u64).saturating_mul(R::BYTES + 10);
             if bytes.saturating_mul(2) > budget.max_mem_bytes {
                 return inconclusive(format!(
                     "a sector of dimension 2^{} needs {} MiB for its orbit tables; the memory budget is {} MiB",
@@ -557,9 +664,8 @@ fn run<R: Real>(claim: &EdClaim, budget: &Budget) -> (Verdict, Option<EdReport>)
                     Err(e) => return inconclusive(format!("sector Hamiltonian: {e}")),
                 };
                 // Reorthogonalized Lanczos keeps its vectors: as many as fit.
-                let max_vectors = ((budget.max_mem_bytes / 2 / (h.dim().max(1) as u64 * R::BYTES))
-                    as usize)
-                    .min(200);
+                let denom = (h.dim().max(1) as u64).saturating_mul(R::BYTES);
+                let max_vectors = ((budget.max_mem_bytes / 2 / denom) as usize).min(200);
                 if max_vectors < 16 {
                     return inconclusive(format!(
                         "a momentum block of dimension {} leaves room for only {max_vectors} Lanczos vectors in the memory budget of {} MiB",
@@ -587,9 +693,36 @@ fn run<R: Real>(claim: &EdClaim, budget: &Budget) -> (Verdict, Option<EdReport>)
         }
 
         for obs in &claim.observables {
-            let Some(coeffs) = obs
-                .series
-                .along_ray(ray, series_order(&obs.series))
+            // Reorder the ray direction by variable name to match `obs.series`'s own variable
+            // order, rejecting missing, duplicate, or extra variables.
+            let series_vars = match &obs.series {
+                TirKernel::MultiSeriesTable { vars, .. }
+                | TirKernel::OperatorSeries { vars, .. } => Some(vars.as_slice()),
+                _ => None,
+            };
+            let aligned_ray: Option<Vec<Rational>> = series_vars.and_then(|sv| {
+                let mut claim_map = std::collections::HashMap::new();
+                for (name, val) in claim.vars.iter().zip(ray.iter()) {
+                    if claim_map.insert(name.as_str(), val.clone()).is_some() {
+                        return None;
+                    }
+                }
+                if sv.len() != claim_map.len() {
+                    return None;
+                }
+                let mut seen = std::collections::HashSet::new();
+                let mut dir = Vec::with_capacity(sv.len());
+                for v in sv {
+                    if !seen.insert(v.as_str()) {
+                        return None;
+                    }
+                    dir.push(claim_map.get(v.as_str())?.clone());
+                }
+                Some(dir)
+            });
+            let Some(coeffs) = aligned_ray
+                .as_deref()
+                .and_then(|dir| obs.series.along_ray(dir, series_order(&obs.series)))
                 .filter(|c| !c.is_empty())
             else {
                 return inconclusive(format!(
@@ -640,12 +773,21 @@ fn run<R: Real>(claim: &EdClaim, budget: &Budget) -> (Verdict, Option<EdReport>)
             }
             report
                 .outcomes
-                .push(judge(&obs.name, ray, &coeffs, claim.size_l, residuals));
+                .push(judge(&obs.name, ray, &coeffs, wrap_order, residuals));
         }
     }
     report.wall_ms = t0.elapsed().as_millis() as u64;
 
     let verdict = if let Some(bad) = report.outcomes.iter().find(|o| o.status == RayStatus::Fail) {
+        let worst_point = bad
+            .residuals
+            .iter()
+            .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+            .map(|&(t, residual, numerical_error)| RayPointWitness {
+                t,
+                residual,
+                numerical_error,
+            });
         Verdict::Fail(OracleDiag {
             oracle: "oracle.ed".to_string(),
             observable: bad.observable.clone(),
@@ -658,6 +800,17 @@ fn run<R: Real>(claim: &EdClaim, budget: &Budget) -> (Verdict, Option<EdReport>)
                 "L = {}, W = {}, {} effective qubits, fit window {:?}",
                 claim.size_l, claim.height_w, report.effective_qubits, bad.window
             )],
+            counterexample: Some(Box::new(OracleCounterexample::RayResidual {
+                observable: bad.observable.clone(),
+                ray: bad.ray.clone(),
+                size_l: claim.size_l,
+                height_w: claim.height_w,
+                fit_window: bad.window,
+                fitted_slope: bad.fitted_slope,
+                expected_slope: bad.expected_slope,
+                first_bad_order: bad.first_bad_order,
+                worst_point,
+            })),
         })
     } else if let Some(open) = report
         .outcomes
@@ -682,7 +835,8 @@ fn run<R: Real>(claim: &EdClaim, budget: &Budget) -> (Verdict, Option<EdReport>)
 /// term when it carries no truncation.
 fn series_order(series: &TirKernel) -> u32 {
     match series {
-        TirKernel::MultiSeriesTable { terms, err, .. } => err
+        TirKernel::MultiSeriesTable { terms, err, .. }
+        | TirKernel::OperatorSeries { terms, err, .. } => err
             .trunc
             .generators
             .iter()
@@ -692,7 +846,10 @@ fn series_order(series: &TirKernel) -> u32 {
             .unwrap_or_else(|| {
                 terms
                     .iter()
-                    .map(|(e, _)| e.iter().sum::<u32>())
+                    .map(|(e, _)| {
+                        let deg: u64 = e.iter().map(|&x| u64::from(x)).sum();
+                        u32::try_from(deg).unwrap_or(u32::MAX)
+                    })
                     .max()
                     .unwrap_or(0)
             }),

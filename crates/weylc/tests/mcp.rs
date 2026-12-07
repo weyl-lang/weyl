@@ -413,11 +413,21 @@ fn rewrites_take_effect_only_when_proved_equivalent() {
     assert_eq!(now["sir"], reordered);
     assert_eq!(now["rewrites_accepted"], 1);
 
-    // Dropping a template changes the operator: rejected, and nothing changes.
+    // Dropping a template changes the operator: rejected with an exact counterexample,
+    // and nothing changes.
     let mut dropped = reordered.clone();
     dropped["terms"].as_array_mut().unwrap().pop();
     let result = propose(&mut s, dropped);
     assert_eq!(result["status"], "rejected", "{result}");
+    let ce = &result["counterexample"];
+    assert_eq!(ce["kind"], "normal_form_mismatch", "{result}");
+    assert!(
+        ce["word"].is_string() && !ce["word"].as_str().unwrap().is_empty(),
+        "{ce}"
+    );
+    assert_eq!(ce["got_real"], "0", "{ce}");
+    assert_ne!(ce["expected_real"], "0", "{ce}");
+    assert_ne!(ce["delta_real"], "0", "{ce}");
     let after = s
         .call_tool("weyl.graph.inspect", &json!({ "templates": true }))
         .unwrap();

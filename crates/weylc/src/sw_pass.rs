@@ -500,8 +500,12 @@ impl Pass for SwExpandPass {
                 .collect(),
             reduced,
         };
-        // The node's tag is the remainder actually left: O(order + 1) in the parameters.
-        node.out_err = Err::perturbative(result.trunc());
+        // The node's tag is the remainder actually left: O(order + 1) in the parameters,
+        // preserving any inherited epistemic uncertainty from the input model.
+        node.out_err = Err {
+            trunc: result.trunc(),
+            epi: node.out_err.epi.clone(),
+        };
         if let Some(obj) = node.params.as_object_mut() {
             obj.insert("order".into(), serde_json::json!(order));
             obj.insert(
@@ -662,6 +666,13 @@ impl Pass for SwSpectrumOraclePass {
                 "rays": report.rays,
             })),
             unreduced_control: None,
+            counterexample: match &verdict {
+                Verdict::Fail(d) => d
+                    .counterexample
+                    .as_ref()
+                    .and_then(|c| serde_json::to_value(c).ok()),
+                _ => None,
+            },
         });
         match &verdict {
             Verdict::Fail(d) => rec.hints.push(d.message.clone()),

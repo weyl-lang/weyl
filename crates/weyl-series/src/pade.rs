@@ -168,6 +168,16 @@ fn eval_f64(p: &[f64], x: (f64, f64)) -> (f64, f64) {
     acc
 }
 
+fn derivative_poly(p: &[Rational]) -> Poly {
+    let out: Poly = p
+        .iter()
+        .enumerate()
+        .skip(1)
+        .map(|(i, c)| c * &Rational::from_i64(i as i64))
+        .collect();
+    trim(out)
+}
+
 fn derivative(p: &[f64]) -> Vec<f64> {
     p.iter()
         .enumerate()
@@ -400,6 +410,26 @@ fn physical_pole(p: &Poly, q: &Poly) -> Result<(f64, f64), Unusable> {
             .into());
         }
     }
+    // Reject exact multiple poles using the exact polynomial gcd(Q, Q') and near-multiple
+    // poles where two roots of Q cluster at the physical pole.
+    let q_poly: Poly = q.to_vec();
+    let q_mult = gcd(&q_poly, &derivative_poly(&q_poly));
+    if degree(&q_mult).is_some_and(|d| d >= 1) {
+        let mf: Vec<f64> = q_mult.iter().map(Rational::to_f64).collect();
+        if roots(&mf)
+            .iter()
+            .any(|z| (z.0 - pole).hypot(z.1) <= DEFECT_TOLERANCE * pole)
+        {
+            return Err("the physical pole is not simple".to_string().into());
+        }
+    }
+    let cluster_count = poles
+        .iter()
+        .filter(|z| (z.0 - pole).hypot(z.1) <= DEFECT_TOLERANCE * pole)
+        .count();
+    if cluster_count > 1 {
+        return Err("the physical pole is not simple".to_string().into());
+    }
     let num = eval_f64(&pf, (pole, 0.0)).0;
     let den = eval_f64(&derivative(&qf), (pole, 0.0)).0;
     if den == 0.0 {
@@ -408,11 +438,11 @@ fn physical_pole(p: &Poly, q: &Poly) -> Result<(f64, f64), Unusable> {
     let residue = num / den;
     // A closing gap Δ ∼ (x_c − x)^p has residue +p > 0. The nearest positive real
     // singularity decides: a farther positive-residue pole is not used instead.
-    if residue.is_nan() || residue <= 0.0 {
+    if !residue.is_finite() || residue <= 0.0 {
         return Err(Unusable {
             reason: format!(
                 "divergence, not a gap closure: the nearest positive real pole {pole:.6} has residue \
-                 {residue:.6} ≤ 0, so the gap diverges or stays finite there instead of closing"
+                 {residue:.6} (non-finite or ≤ 0), so the gap diverges or stays finite there instead of closing"
             ),
             divergent: true,
         });

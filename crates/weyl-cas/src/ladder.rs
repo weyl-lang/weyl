@@ -146,7 +146,16 @@ impl LadderWord {
     /// The word translated by `d` sites.
     pub fn shifted(&self, d: i32) -> Self {
         Self {
-            factors: self.factors.iter().map(|&(s, op)| (s + d, op)).collect(),
+            factors: self
+                .factors
+                .iter()
+                .map(|&(s, op)| {
+                    (
+                        s.checked_add(d).expect("ladder site coordinate overflow"),
+                        op,
+                    )
+                })
+                .collect(),
         }
     }
 
@@ -184,6 +193,18 @@ impl LadderWord {
 
     /// Add `scale · self · other` to `acc`.
     pub fn mul_into(&self, other: &Self, scale: i64, acc: &mut BTreeMap<LadderWord, i64>) {
+        let mut wide: BTreeMap<LadderWord, i128> = BTreeMap::new();
+        self.mul_into_i128(other, i128::from(scale), &mut wide);
+        for (word, delta) in wide {
+            if delta == 0 {
+                continue;
+            }
+            let slot = acc.entry(word).or_insert(0);
+            *slot = i64::try_from(i128::from(*slot) + delta).expect("ladder coefficient overflow");
+        }
+    }
+
+    fn mul_into_i128(&self, other: &Self, scale: i128, acc: &mut BTreeMap<LadderWord, i128>) {
         // Sites where the product is `1 − N` double the number of words.
         let mut fixed: Vec<(i32, LadderOp)> =
             Vec::with_capacity(self.factors.len() + other.factors.len());
@@ -211,6 +232,11 @@ impl LadderWord {
                 j += 1;
             }
         }
+        assert!(
+            holes.len() < 64,
+            "ladder contraction on {} hole sites exceeds 63-bit subset enumeration",
+            holes.len()
+        );
         for subset in 0u64..(1u64 << holes.len()) {
             let mut factors = fixed.clone();
             for (b, &site) in holes.iter().enumerate() {
@@ -241,8 +267,17 @@ impl LadderWord {
         if !self.overlaps(other) {
             return;
         }
-        self.mul_into(other, scale, acc);
-        other.mul_into(self, -scale, acc);
+        let mut wide: BTreeMap<LadderWord, i128> = BTreeMap::new();
+        let s = i128::from(scale);
+        self.mul_into_i128(other, s, &mut wide);
+        other.mul_into_i128(self, -s, &mut wide);
+        for (word, delta) in wide {
+            if delta == 0 {
+                continue;
+            }
+            let slot = acc.entry(word).or_insert(0);
+            *slot = i64::try_from(i128::from(*slot) + delta).expect("ladder coefficient overflow");
+        }
     }
 
     /// Apply the word to the occupation state `state` (bit `s` set when site `s` is

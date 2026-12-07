@@ -61,7 +61,7 @@ def hamiltonian(model, basis):
     for term in model["x_terms"]:
         target = basis ^ np.uint64(int(term["mask"], 16))
         cols = np.searchsorted(basis, target)
-        if not np.array_equal(basis[cols], target):
+        if np.any(cols >= dim) or not np.array_equal(basis[cols], target):
             raise SystemExit("an X~ term leaves the sector: the export is inconsistent")
         coeff = np.full(dim, rational(term["coeff"]))
         h = h + sp.csr_matrix((coeff, (cols, rows)), shape=(dim, dim))
@@ -75,13 +75,21 @@ def translate(model, basis):
         on = ((basis >> np.uint64(bit)) & np.uint64(1)).astype(bool)
         out[on] ^= np.uint64(int(column, 16))
     perm = np.searchsorted(basis, out)
-    if not np.array_equal(basis[perm], out):
+    if np.any(perm >= len(basis)) or not np.array_equal(basis[perm], out):
         raise SystemExit("translation leaves the sector: the export is inconsistent")
+    if len(np.unique(perm)) != len(basis):
+        raise SystemExit("translation is not a bijection on the sector: the export is inconsistent")
     return perm
 
 
-def momentum_basis(perm, momentum):
+def momentum_basis(perm, period, momentum):
     """Columns: the normalized orbit sums with phases e^{ikr} (k = 0 or pi)."""
+    if period <= 0:
+        raise SystemExit(f"invalid translation period {period}")
+    if momentum not in ("0", "pi"):
+        raise SystemExit(f"unsupported momentum label {momentum!r} (expected '0' or 'pi')")
+    if momentum == "pi" and period % 2 == 1:
+        raise SystemExit(f"momentum pi does not exist for odd period {period}")
     dim = len(perm)
     seen = np.zeros(dim, dtype=bool)
     rows, cols, vals = [], [], []
@@ -93,10 +101,16 @@ def momentum_basis(perm, momentum):
         seen[start] = True
         nxt = perm[start]
         while nxt != start:
+            if seen[nxt]:
+                raise SystemExit("translation orbit is not a cycle: the export is inconsistent")
             orbit.append(nxt)
             seen[nxt] = True
             nxt = perm[nxt]
         length = len(orbit)
+        if period % length != 0:
+            raise SystemExit(
+                f"translation orbit length {length} does not divide declared period {period}"
+            )
         if momentum == "pi" and length % 2 == 1:
             continue  # the alternating sum of an odd orbit vanishes
         signs = [(-1.0) ** r if momentum == "pi" else 1.0 for r in range(length)]
@@ -121,19 +135,35 @@ def main(path):
     if model.get("schema") != "weyl.ed-model":
         raise SystemExit(f"unsupported schema {model.get('schema')!r}")
     worst = 0.0
+    comparisons = 0
+    period = int(model["translation"]["period"])
     for sector in model["sectors"]:
         basis = sector_basis(model, sector)
         h = hamiltonian(model, basis)
         perm = translate(model, basis)
+        dim = len(basis)
+        t_mat = sp.csr_matrix((np.ones(dim), (perm, np.arange(dim))), shape=(dim, dim))
+        comm = (t_mat @ h - h @ t_mat).tocsr()
+        if comm.nnz > 0 and float(np.max(np.abs(comm.data))) > 1e-12:
+            raise SystemExit(
+                f"translation does not commute with H in sector {sector['name']}: the export is inconsistent"
+            )
         for momentum, expected in sector["expected"].items():
-            b = momentum_basis(perm, momentum)
+            b = momentum_basis(perm, period, momentum)
             energy = lowest((b.T @ h @ b).tocsr())
             difference = abs(energy - expected)
+            if not (np.isfinite(energy) and np.isfinite(expected) and np.isfinite(difference)):
+                raise SystemExit(
+                    f"non-finite energy or difference in sector {sector['name']} k={momentum}"
+                )
             worst = max(worst, difference)
+            comparisons += 1
             print(
                 f"{sector['name']:<14} k = {momentum:<2}  dim {b.shape[1]:>8}  "
                 f"E = {energy:+.12f}  oracle {expected:+.12f}  |diff| = {difference:.2e}"
             )
+    if comparisons == 0:
+        raise SystemExit("export contains no sector expectations to verify")
     print(f"largest difference: {worst:.2e} (tolerance {TOLERANCE:.0e})")
     return 0 if worst <= TOLERANCE else 1
 

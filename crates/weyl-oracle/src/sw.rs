@@ -25,7 +25,7 @@
 use weyl_hir::{EffectiveHamiltonian, FermiSwModel, FermiTerm, SymmetryGenerator};
 use weyl_num::{PRIMES_63, Rational, mod_inv_u64};
 
-use crate::{OracleDiag, Verdict};
+use crate::{OracleCounterexample, OracleDiag, Verdict};
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct SpectralError {
@@ -58,6 +58,9 @@ pub fn diagonalize_sw(
             "SW diagonalization requires one parameter and one declared spin doublet per site"
                 .into(),
         );
+    }
+    if modes >= 64 || binom_exceeds(modes, sites, MAX_BLOCK) {
+        return Err(format!("half-filled ED block exceeds {MAX_BLOCK} states"));
     }
     let states: Vec<u64> = (0..1u64 << modes)
         .filter(|s| s.count_ones() as usize == sites)
@@ -130,22 +133,54 @@ pub fn diagonalize_sw(
             exact[i][j] += hopping * perturbation[i][j];
         }
     }
+    if exact.iter().flatten().any(|x| !x.is_finite()) {
+        return Err("nonfinite assembled exact ED matrix".into());
+    }
+    if effective.vars.len() != 1 || effective.vars[0] != model.perturbations[0].0 {
+        return Err(format!(
+            "effective Hamiltonian variables {:?} do not match single perturbation `{}`",
+            effective.vars, model.perturbations[0].0
+        ));
+    }
+    if effective.modes != model.modes {
+        return Err("effective Hamiltonian modes do not match microscopic model".into());
+    }
     for (exponent, terms) in &effective.terms {
+        if exponent.len() != 1 {
+            return Err(format!(
+                "effective Hamiltonian term exponent length {} != 1",
+                exponent.len()
+            ));
+        }
         let coefficient = matrix(terms, &spins)?;
         let weight = hopping.powi(i32::from(exponent[0]));
+        if !weight.is_finite() {
+            return Err("nonfinite ED expansion weight".into());
+        }
         for i in 0..spins.len() {
             for j in 0..spins.len() {
                 approx[i][j] += weight * coefficient[i][j];
             }
         }
     }
+    if approx.iter().flatten().any(|x| !x.is_finite()) {
+        return Err("nonfinite assembled effective ED matrix".into());
+    }
     let (exact, _) = crate::ed::jacobi(exact);
     let (approx, _) = crate::ed::jacobi(approx);
-    let max_error = exact
-        .iter()
-        .zip(&approx)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0., f64::max);
+    if exact.iter().any(|x| !x.is_finite()) || approx.iter().any(|x| !x.is_finite()) {
+        return Err("nonfinite ED eigenvalues".into());
+    }
+    let mut max_error = 0.0f64;
+    for (a, b) in exact.iter().zip(&approx) {
+        let diff = (a - b).abs();
+        if !diff.is_finite() {
+            return Err("nonfinite ED eigenvalue difference".into());
+        }
+        if diff > max_error {
+            max_error = diff;
+        }
+    }
     Ok(SpectralError {
         target: model.name.to_string(),
         parameter: model.perturbations[0].0.to_string(),
@@ -260,21 +295,61 @@ fn matmul(a: &Matrix, b: &Matrix, n: usize, p: u64) -> Matrix {
     out
 }
 
-/// The matrix of an operator on the span of `states`; `Err` with the offending state if
-/// the operator leaves the span.
-fn block_matrix(terms: &[FermiTerm], states: &[u64], p: u64, i_unit: u64) -> Result<Matrix, u64> {
+fn binom_exceeds(n: usize, k: usize, limit: usize) -> bool {
+    let k = k.min(n - k);
+    let mut acc: u128 = 1;
+    for i in 1..=k {
+        acc = acc * (n - k + i) as u128 / i as u128;
+        if acc > limit as u128 {
+            return true;
+        }
+    }
+    false
+}
+
+fn prime_divides_any_denom(model: &FermiSwModel, effective: &EffectiveHamiltonian, p: u64) -> bool {
+    use num_bigint::BigUint;
+    let m = BigUint::from(p);
+    let zero = BigUint::from(0u32);
+    let bad = |t: &FermiTerm| (t.re.denom() % &m) == zero || (t.im.denom() % &m) == zero;
+    model.h0.iter().any(bad)
+        || model
+            .perturbations
+            .iter()
+            .any(|(_, terms)| terms.iter().any(bad))
+        || effective
+            .terms
+            .iter()
+            .any(|(_, terms)| terms.iter().any(bad))
+}
+
+enum BlockError {
+    LeavesBlock(u64),
+    BadPrime,
+}
+
+/// The matrix of an operator on the span of `states`; `Err` if the operator leaves the
+/// span or a coefficient denominator is divisible by `p`.
+fn block_matrix(
+    terms: &[FermiTerm],
+    states: &[u64],
+    p: u64,
+    i_unit: u64,
+) -> Result<Matrix, BlockError> {
     let n = states.len();
     let mut m = vec![0u64; n * n];
     for term in terms {
         let (Some(re), Some(im)) = (residue(&term.re, p), residue(&term.im, p)) else {
-            continue;
+            return Err(BlockError::BadPrime);
         };
         let coeff = add(re, mul(im, i_unit, p), p);
         for (col, &state) in states.iter().enumerate() {
             let Some((image, negative)) = act(term, state) else {
                 continue;
             };
-            let row = states.binary_search(&image).map_err(|_| state)?;
+            let row = states
+                .binary_search(&image)
+                .map_err(|_| BlockError::LeavesBlock(state))?;
             let value = if negative { (p - coeff) % p } else { coeff };
             m[row * n + col] = add(m[row * n + col], value, p);
         }
@@ -558,7 +633,12 @@ fn blocks(model: &FermiSwModel) -> Vec<Vec<u64>> {
     groups.into_values().collect()
 }
 
-fn fail(observable: &str, message: String, first_bad_order: Option<u32>) -> Verdict {
+fn fail(
+    observable: &str,
+    message: String,
+    first_bad_order: Option<u32>,
+    counterexample: OracleCounterexample,
+) -> Verdict {
     Verdict::Fail(OracleDiag {
         oracle: "sw_spectrum".to_string(),
         observable: observable.to_string(),
@@ -571,6 +651,7 @@ fn fail(observable: &str, message: String, first_bad_order: Option<u32>) -> Verd
             "the check rebuilds H and H_eff as Fock-space matrices and does not use the generator"
                 .to_string(),
         ],
+        counterexample: Some(Box::new(counterexample)),
     })
 }
 
@@ -587,29 +668,116 @@ pub fn check_sw_spectrum(
     }
     let order = effective.order as usize;
     let n_vars = model.perturbations.len();
+    let mut var_perm = Vec::with_capacity(effective.vars.len());
+    let mut seen_vars = std::collections::HashSet::new();
+    for vname in &effective.vars {
+        if !seen_vars.insert(vname.as_str()) {
+            return (
+                fail(
+                    name,
+                    format!("effective Hamiltonian lists duplicate parameter `{vname}`"),
+                    None,
+                    OracleCounterexample::SwBlockViolation {
+                        violation: "duplicate_effective_var".to_string(),
+                        monomial: Some(vname.to_string()),
+                        order: None,
+                        block_dim: 0,
+                        state_bits: None,
+                        prime: 0,
+                    },
+                ),
+                report,
+            );
+        }
+        let Some(pos) = model.perturbations.iter().position(|(n, _)| n == vname) else {
+            return (
+                fail(
+                    name,
+                    format!("effective Hamiltonian references unknown parameter `{vname}`"),
+                    None,
+                    OracleCounterexample::SwBlockViolation {
+                        violation: "unknown_effective_var".to_string(),
+                        monomial: Some(vname.to_string()),
+                        order: None,
+                        block_dim: 0,
+                        state_bits: None,
+                        prime: 0,
+                    },
+                ),
+                report,
+            );
+        };
+        var_perm.push(pos);
+    }
     let sectors = blocks(model);
     report.blocks = sectors.len();
     report.largest_block = sectors.iter().map(Vec::len).max().unwrap_or(0);
     report.powers = MAX_POWER;
     let skipped = sectors.iter().filter(|s| s.len() > MAX_BLOCK).count();
 
-    // Rays x_j = r_j t: the diagonal, and two with distinct small integer weights.
-    let rays: Vec<Vec<u64>> = [[1u64, 1, 1, 1], [1, 2, 3, 5], [3, 1, 4, 2]]
-        .iter()
-        .take(if n_vars == 1 { 1 } else { 3 })
-        .map(|r| (0..n_vars).map(|j| r[j % 4]).collect())
-        .collect();
+    // Rays x_j = r_j t:
+    // - For n_vars == 1: the unit ray [1] is exact at all orders.
+    // - For n_vars > 1: include all n_vars coordinate rays e_j (which check every first-order
+    //   parameter coefficient and every pure-variable term x_j^d independently and exactly),
+    //   plus the diagonal ray [1, ..., 1] and three deterministic SplitMix64-derived mixed rays
+    //   with 48-bit nonzero coordinates so no low-degree algebraic nullspace (such as finite
+    //   differences across Vandermonde rays) can hide cross-term errors.
+    let mut rays: Vec<Vec<u64>> = Vec::new();
+    if n_vars <= 1 {
+        rays.push(vec![1u64; n_vars]);
+    } else {
+        // Coordinate rays e_j: exact, independent check for every linear and pure-power term.
+        for j in 0..n_vars {
+            let mut unit = vec![0u64; n_vars];
+            unit[j] = 1;
+            rays.push(unit);
+        }
+        // Pairwise rays e_i + e_j: exact, full-rank check for every mixed quadratic monomial
+        // x_i x_j (combined with coordinate rays e_i and e_j).
+        if order >= 2 && n_vars <= 8 {
+            for i in 0..n_vars {
+                for j in (i + 1)..n_vars {
+                    let mut pair = vec![0u64; n_vars];
+                    pair[i] = 1;
+                    pair[j] = 1;
+                    rays.push(pair);
+                }
+            }
+        }
+        rays.push(vec![1u64; n_vars]);
+        let mixed_count = (n_vars as u64).max(4);
+        for ray_idx in 0u64..mixed_count {
+            let ray = (0..n_vars)
+                .map(|j| {
+                    let mut z = 0x9E37_79B9_7F4A_7C15u64
+                        .wrapping_mul(ray_idx.wrapping_add(1))
+                        .wrapping_add(
+                            (j as u64)
+                                .wrapping_add(1)
+                                .wrapping_mul(0xBF58_476D_1CE4_E5B9),
+                        );
+                    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                    z ^= z >> 31;
+                    (z & ((1u64 << 48) - 1)).max(1)
+                })
+                .collect();
+            rays.push(ray);
+        }
+    }
     report.rays = rays.len();
 
     let primes: Vec<u64> = PRIMES_63
         .iter()
         .copied()
-        .filter(|p| p % 4 == 1)
+        .filter(|&p| p % 4 == 1 && !prime_divides_any_denom(model, effective, p))
         .take(2)
         .collect();
     report.primes = primes.len();
     if primes.is_empty() {
-        let reason = "no prime ≡ 1 (mod 4) in the prime table".to_string();
+        let reason =
+            "no prime ≡ 1 (mod 4) in the prime table is coprime to all rational denominators"
+                .to_string();
         return (Verdict::Inconclusive { reason }, report);
     }
 
@@ -620,19 +788,65 @@ pub fn check_sw_spectrum(
         for states in sectors.iter().filter(|s| s.len() <= MAX_BLOCK) {
             let n = states.len();
             let build = |terms: &[FermiTerm]| block_matrix(terms, states, p, i_unit);
-            let Ok(h0) = build(&model.h0) else {
-                return (
-                    fail(name, "H₀ leaves its own symmetry block".into(), None),
-                    report,
-                );
+            let h0 = match build(&model.h0) {
+                Ok(m) => m,
+                Err(BlockError::BadPrime) => {
+                    return (
+                        Verdict::Inconclusive {
+                            reason: format!("denominator divisible by selected prime {p}"),
+                        },
+                        report,
+                    );
+                }
+                Err(BlockError::LeavesBlock(state)) => {
+                    return (
+                        fail(
+                            name,
+                            "H₀ leaves its own symmetry block".into(),
+                            None,
+                            OracleCounterexample::SwBlockViolation {
+                                violation: "h0_leaves_block".to_string(),
+                                monomial: None,
+                                order: Some(0),
+                                block_dim: n,
+                                state_bits: Some(format!("{state:#b}")),
+                                prime: p,
+                            },
+                        ),
+                        report,
+                    );
+                }
             };
             let mut v = Vec::new();
-            for (_, terms) in &model.perturbations {
+            for (var_name, terms) in &model.perturbations {
                 match build(terms) {
                     Ok(m) => v.push(m),
-                    Err(_) => {
+                    Err(BlockError::BadPrime) => {
+                        return (
+                            Verdict::Inconclusive {
+                                reason: format!("denominator divisible by selected prime {p}"),
+                            },
+                            report,
+                        );
+                    }
+                    Err(BlockError::LeavesBlock(state)) => {
                         let msg = "a perturbation leaves its symmetry block".to_string();
-                        return (fail(name, msg, None), report);
+                        return (
+                            fail(
+                                name,
+                                msg,
+                                None,
+                                OracleCounterexample::SwBlockViolation {
+                                    violation: "perturbation_leaves_block".to_string(),
+                                    monomial: Some(var_name.to_string()),
+                                    order: Some(1),
+                                    block_dim: n,
+                                    state_bits: Some(format!("{state:#b}")),
+                                    prime: p,
+                                },
+                            ),
+                            report,
+                        );
                     }
                 }
             }
@@ -646,20 +860,57 @@ pub fn check_sw_spectrum(
                         // 1. Block diagonality: [H_eff_e, H₀] = 0.
                         report.comparisons += 1;
                         if matmul(&m, &h0, n, p) != matmul(&h0, &m, n, p) {
-                            let msg = format!(
-                                "the coefficient of {} does not commute with H₀",
-                                effective.format_monomial(exponent)
+                            let monomial = effective.format_monomial(exponent);
+                            let msg =
+                                format!("the coefficient of {monomial} does not commute with H₀");
+                            return (
+                                fail(
+                                    name,
+                                    msg,
+                                    Some(degree),
+                                    OracleCounterexample::SwBlockViolation {
+                                        violation: "non_commuting_h0".to_string(),
+                                        monomial: Some(monomial),
+                                        order: Some(degree),
+                                        block_dim: n,
+                                        state_bits: None,
+                                        prime: p,
+                                    },
+                                ),
+                                report,
                             );
-                            return (fail(name, msg, Some(degree)), report);
                         }
                         eff.push((exponent, m));
                     }
-                    Err(state) => {
-                        let msg = format!(
-                            "the coefficient of {} maps the state {state:#b} out of its symmetry block",
-                            effective.format_monomial(exponent)
+                    Err(BlockError::BadPrime) => {
+                        return (
+                            Verdict::Inconclusive {
+                                reason: format!("denominator divisible by selected prime {p}"),
+                            },
+                            report,
                         );
-                        return (fail(name, msg, Some(degree)), report);
+                    }
+                    Err(BlockError::LeavesBlock(state)) => {
+                        let monomial = effective.format_monomial(exponent);
+                        let msg = format!(
+                            "the coefficient of {monomial} maps the state {state:#b} out of its symmetry block"
+                        );
+                        return (
+                            fail(
+                                name,
+                                msg,
+                                Some(degree),
+                                OracleCounterexample::SwBlockViolation {
+                                    violation: "effective_leaves_block".to_string(),
+                                    monomial: Some(monomial),
+                                    order: Some(degree),
+                                    block_dim: n,
+                                    state_bits: Some(format!("{state:#b}")),
+                                    prime: p,
+                                },
+                            ),
+                            report,
+                        );
                     }
                 }
             }
@@ -680,8 +931,8 @@ pub fn check_sw_spectrum(
                     if degree > order {
                         continue;
                     }
-                    let weight = exponent.iter().zip(ray).fold(1u64, |acc, (k, r)| {
-                        mul(acc, pow(*r % p, u64::from(*k), p), p)
+                    let weight = exponent.iter().zip(&var_perm).fold(1u64, |acc, (k, &pos)| {
+                        mul(acc, pow(ray[pos] % p, u64::from(*k), p), p)
                     });
                     for (slot, x) in dressed[degree].iter_mut().zip(m) {
                         *slot = add(*slot, mul(*x, weight, p), p);
@@ -708,7 +959,8 @@ pub fn check_sw_spectrum(
                         for (d, dressed_d) in pd.iter().enumerate() {
                             report.comparisons += 1;
                             let lhs = pb.get(d).map_or(0, |m| trace_of_product(w, m, n, p));
-                            if lhs == trace_of_product(w, dressed_d, n, p) {
+                            let rhs = trace_of_product(w, dressed_d, n, p);
+                            if lhs == rhs {
                                 continue;
                             }
                             let msg = if word == "1" {
@@ -720,7 +972,24 @@ pub fn check_sw_spectrum(
                                     "Tr {word}·H^{power} and Tr {word}·H_eff^{power} differ at order {d} in a block of dimension {n}: the levels of the effective Hamiltonian sit in the wrong irreps of the symmetry at that order"
                                 )
                             };
-                            return (fail(name, msg, Some(d as u32)), report);
+                            return (
+                                fail(
+                                    name,
+                                    msg,
+                                    Some(d as u32),
+                                    OracleCounterexample::SwTraceMismatch {
+                                        weight_word: word.clone(),
+                                        power,
+                                        order: d as u32,
+                                        block_dim: n,
+                                        ray: ray.clone(),
+                                        prime: p,
+                                        bare_trace_mod_p: lhs,
+                                        dressed_trace_mod_p: rhs,
+                                    },
+                                ),
+                                report,
+                            );
                         }
                     }
                     if power < MAX_POWER {
@@ -871,5 +1140,63 @@ mod tests {
             Verdict::Fail(d) => assert!(d.message.contains("Tr S⃗²·H^1"), "{}", d.message),
             other => panic!("expected a failure, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn five_parameter_rays_distinguish_first_and_fifth_variables() {
+        let diag = vec![term(1, &[0], &[0])];
+        let m = FermiSwModel {
+            name: "H_eff".into(),
+            modes: vec!["c_0".into(), "c_1".into()],
+            h0: vec![],
+            perturbations: vec![
+                ("x1".into(), diag.clone()),
+                ("x2".into(), vec![]),
+                ("x3".into(), vec![]),
+                ("x4".into(), vec![]),
+                ("x5".into(), vec![]),
+            ],
+            order: 1,
+            symmetry: None,
+            spin: None,
+        };
+        let wrong = EffectiveHamiltonian {
+            name: "H_eff".into(),
+            modes: m.modes.clone(),
+            vars: m.perturbations.iter().map(|(v, _)| v.clone()).collect(),
+            order: 1,
+            terms: vec![(vec![0, 0, 0, 0, 1], diag)],
+            reduced: None,
+            transfers: vec![],
+        };
+        assert!(matches!(check_sw_spectrum(&m, &wrong).0, Verdict::Fail(_)));
+    }
+
+    #[test]
+    fn sw_diagonalize_rejects_large_mode_count_without_enumerating() {
+        let modes = 64;
+        let sites = modes / 2;
+        let m = FermiSwModel {
+            name: "H_eff".into(),
+            modes: (0..modes).map(|i| format!("c_{i}").into()).collect(),
+            h0: vec![],
+            perturbations: vec![("t".into(), vec![])],
+            order: 1,
+            symmetry: None,
+            spin: Some(SpinRotations {
+                group: "𝒮".into(),
+                doublets: (0..sites as u32).map(|i| (2 * i, 2 * i + 1)).collect(),
+            }),
+        };
+        let eff = EffectiveHamiltonian {
+            name: "H_eff".into(),
+            modes: m.modes.clone(),
+            vars: vec!["t".into()],
+            order: 1,
+            terms: vec![],
+            reduced: None,
+            transfers: vec![],
+        };
+        assert!(diagonalize_sw(&m, &eff, Rational::new_i64(1, 10).unwrap()).is_err());
     }
 }

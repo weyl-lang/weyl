@@ -185,6 +185,11 @@ fn optimize_with_checkpoint(
             Err(e) => return Err(e.into()),
         }
     };
+    for (name, kernel) in kernels {
+        kernel
+            .validate_numerical_shape()
+            .map_err(|e| anyhow::anyhow!("invalid kernel `{name}`: {e}"))?;
+    }
     let reference = weyl_ffi::Kernels::new(kernels.iter().map(|(_, k)| (*k).clone()).collect());
     let expected = params
         .workloads
@@ -192,7 +197,21 @@ fn optimize_with_checkpoint(
         .map(|w| -> Result<Vec<f64>> {
             let kernel = reference.get(w.kernel)?;
             Ok(match kernel {
-                TirKernel::MatVec { .. } | TirKernel::AffineMap(_) | TirKernel::Tensor(_) => {
+                TirKernel::MatVec {
+                    basis,
+                    terms,
+                    precision,
+                } => {
+                    let dim = basis.dim();
+                    if w.input.len() == dim && *precision == weyl_tir::Precision::F64 {
+                        reference.apply(w.kernel, &w.input)?
+                    } else if w.input.len() == dim * 2 {
+                        eval_paired_matvec(basis, terms, *precision, &w.input)?
+                    } else {
+                        reference.apply(w.kernel, &w.input)?
+                    }
+                }
+                TirKernel::AffineMap(_) | TirKernel::Tensor(_) => {
                     reference.apply(w.kernel, &w.input)?
                 }
                 TirKernel::SeriesTable { .. }
@@ -350,15 +369,19 @@ fn optimize_with_checkpoint(
             failures.join("; ")
         );
     };
-    for (source, suffix) in [
-        (&artifact.header, ".h"),
-        (&artifact.manifest, ".json"),
-        (&artifact.binary, ""),
-    ] {
-        let mut destination = output.as_os_str().to_os_string();
-        destination.push(suffix);
-        std::fs::rename(source, PathBuf::from(destination))?;
-    }
+    let dst_paths: Vec<PathBuf> = [".h", ".json", ""]
+        .into_iter()
+        .map(|suffix| {
+            let mut destination = output.as_os_str().to_os_string();
+            destination.push(suffix);
+            PathBuf::from(destination)
+        })
+        .collect();
+    weyl_mlir::artifact::publish_artifact_files(&[
+        (artifact.header.as_path(), dst_paths[0].as_path()),
+        (artifact.manifest.as_path(), dst_paths[1].as_path()),
+        (artifact.binary.as_path(), dst_paths[2].as_path()),
+    ])?;
     Ok(OptimizationReport {
         selected: params.candidates[selected_candidate].clone(),
         selected_candidate,
@@ -367,6 +390,109 @@ fn optimize_with_checkpoint(
         budget_exhausted: Instant::now() >= deadline,
         usage: None,
     })
+}
+
+/// Reference evaluation of a paired-buffer `MatVec` kernel (`2 * dim` doubles: either
+/// `[in_hi, in_lo]` for double-double real kernels or `[in_re, in_im]` for complex `f64`).
+fn eval_paired_matvec(
+    basis: &weyl_tir::SectorBasis,
+    terms: &[weyl_tir::PauliTerm],
+    precision: weyl_tir::Precision,
+    input: &[f64],
+) -> Result<Vec<f64>> {
+    use weyl_canonical::{PauliAxis, Phase};
+    let dim = basis.dim();
+    let index_of: std::collections::HashMap<u64, usize> = basis
+        .states
+        .iter()
+        .enumerate()
+        .map(|(i, &s)| (s, i))
+        .collect();
+    if precision == weyl_tir::Precision::DoubleDouble {
+        let in_dd: Vec<weyl_num::Dd> = (0..dim)
+            .map(|i| weyl_num::Dd {
+                hi: input[i],
+                lo: input[dim + i],
+            })
+            .collect();
+        let mut out_dd = vec![weyl_num::Dd::ZERO; dim];
+        for term in terms {
+            if term.coeff.is_zero() {
+                continue;
+            }
+            let c = weyl_num::Dd::from_rational(&term.coeff);
+            for (col, &ket) in basis.states.iter().enumerate() {
+                let amp = in_dd[col];
+                let mut target = ket;
+                let mut phase = term.phase;
+                for (site, axis) in term.word.entries() {
+                    let bit = (ket >> site) & 1;
+                    match axis {
+                        PauliAxis::X => target ^= 1u64 << site,
+                        PauliAxis::Y => {
+                            target ^= 1u64 << site;
+                            phase = phase * if bit == 0 { Phase::I } else { Phase::MinusI };
+                        }
+                        PauliAxis::Z if bit == 1 => phase = phase.neg(),
+                        PauliAxis::Z => {}
+                    }
+                }
+                let sign = match phase {
+                    Phase::One => weyl_num::Dd::ONE,
+                    Phase::MinusOne => -weyl_num::Dd::ONE,
+                    _ => bail!("complex double-double matvec is not supported"),
+                };
+                if let Some(&row) = index_of.get(&target) {
+                    out_dd[row] = out_dd[row] + c * sign * amp;
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(2 * dim);
+        out.extend(out_dd.iter().map(|d| d.hi));
+        out.extend(out_dd.iter().map(|d| d.lo));
+        return Ok(out);
+    }
+    let (in_re, in_im) = (&input[..dim], &input[dim..]);
+    let mut out_re = vec![0.0f64; dim];
+    let mut out_im = vec![0.0f64; dim];
+    for term in terms {
+        if term.coeff.is_zero() {
+            continue;
+        }
+        let c = term.coeff.to_f64();
+        for (col, &ket) in basis.states.iter().enumerate() {
+            let (ar, ai) = (in_re[col], in_im[col]);
+            if ar == 0.0 && ai == 0.0 {
+                continue;
+            }
+            let mut target = ket;
+            let mut phase = term.phase;
+            for (site, axis) in term.word.entries() {
+                let bit = (ket >> site) & 1;
+                match axis {
+                    PauliAxis::X => target ^= 1u64 << site,
+                    PauliAxis::Y => {
+                        target ^= 1u64 << site;
+                        phase = phase * if bit == 0 { Phase::I } else { Phase::MinusI };
+                    }
+                    PauliAxis::Z if bit == 1 => phase = phase.neg(),
+                    PauliAxis::Z => {}
+                }
+            }
+            let (dr, di) = match phase {
+                Phase::One => (c * ar, c * ai),
+                Phase::MinusOne => (-c * ar, -c * ai),
+                Phase::I => (-c * ai, c * ar),
+                Phase::MinusI => (c * ai, -c * ar),
+            };
+            if let Some(&row) = index_of.get(&target) {
+                out_re[row] += dr;
+                out_im[row] += di;
+            }
+        }
+    }
+    out_re.extend(out_im);
+    Ok(out_re)
 }
 
 #[cfg(test)]

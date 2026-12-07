@@ -67,6 +67,9 @@ pub struct SdpLayout {
 
 impl SdpLayout {
     pub fn validate(&self, map: &AffineMap) -> Result<(), String> {
+        if map.rows.len() != map.outputs.len() || map.offset.len() != map.outputs.len() {
+            return Err("affine map rows/offset length does not match outputs".into());
+        }
         let mut end = 1usize;
         let mut names = BTreeSet::new();
         if self.blocks.is_empty() {

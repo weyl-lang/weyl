@@ -23,6 +23,69 @@ use weyl_num::Rational;
 use weyl_syntax::{DiagCode, Diagnostic};
 use weyl_tir::{PauliTerm, Precision, SectorBasis, TirKernel};
 
+/// One sample point on a ray where the ED residual exceeded expectation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RayPointWitness {
+    pub t: f64,
+    pub residual: f64,
+    pub numerical_error: f64,
+}
+
+/// Concrete original-space witness returned when an oracle rejects a derivation (CEGAR feedback).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum OracleCounterexample {
+    /// Exact rational coefficient mismatch against a closed-form reference (e.g. free fermions).
+    CoefficientMismatch {
+        observable: String,
+        order: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delta: Option<i32>,
+        got: String,
+        expected: String,
+        difference: String,
+    },
+    /// Finite-size ED residual mismatch along a parameter ray.
+    RayResidual {
+        observable: String,
+        ray: Vec<String>,
+        size_l: u32,
+        height_w: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fit_window: Option<(f64, f64)>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fitted_slope: Option<f64>,
+        expected_slope: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        first_bad_order: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worst_point: Option<RayPointWitness>,
+    },
+    /// Schrieffer–Wolff block-diagonality or symmetry-sector violation on a Fock-space block.
+    SwBlockViolation {
+        violation: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        monomial: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        order: Option<u32>,
+        block_dim: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state_bits: Option<String>,
+        prime: u64,
+    },
+    /// Schrieffer–Wolff isospectral trace mismatch `Tr(w·H^k) != Tr(w·H_eff^k) (mod p)`.
+    SwTraceMismatch {
+        weight_word: String,
+        power: u32,
+        order: u32,
+        block_dim: usize,
+        ray: Vec<u64>,
+        prime: u64,
+        bare_trace_mod_p: u64,
+        dressed_trace_mod_p: u64,
+    },
+}
+
 /// Structured diagnostic returned on [`Verdict::Fail`] (also fed to LLM telemetry).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OracleDiag {
@@ -34,6 +97,9 @@ pub struct OracleDiag {
     pub first_bad_order: Option<u32>,
     pub precision: Precision,
     pub hints: Vec<String>,
+    /// Concrete original-space counterexample witness for CEGAR / proposer feedback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counterexample: Option<Box<OracleCounterexample>>,
 }
 
 impl OracleDiag {
@@ -113,6 +179,9 @@ pub enum Claim {
 #[derive(Debug, Clone)]
 pub struct EdRequest {
     pub hir: HirModule,
+    /// Optional `expand` item name whose Hamiltonian split should be lowered.
+    /// `None` lowers the primary (first) `expand` item.
+    pub expand_name: Option<String>,
     pub size_l: u32,
     pub height_w: u32,
     /// Expansion variables, in the order of the series' exponent vectors.
@@ -211,28 +280,30 @@ impl Oracle for FreeFermionOracle {
 
     fn check(&self, claim: &Claim, _budget: &Budget) -> Verdict {
         type Exact = Box<dyn Fn(u32) -> Rational>;
-        let (observable, series, exact): (&String, &TirKernel, Exact) = match claim {
-            Claim::FreeFermionGroundEnergy { observable, series } => {
-                (observable, series, Box::new(Self::exact_e0_coeff))
-            }
-            Claim::FreeFermionHopping {
-                observable,
-                delta,
-                series,
-            } => {
-                let delta = *delta;
-                (
+        let (observable, delta, series, exact): (&String, Option<i32>, &TirKernel, Exact) =
+            match claim {
+                Claim::FreeFermionGroundEnergy { observable, series } => {
+                    (observable, None, series, Box::new(Self::exact_e0_coeff))
+                }
+                Claim::FreeFermionHopping {
                     observable,
+                    delta,
                     series,
-                    Box::new(move |k| Self::exact_hopping_coeff(delta, k)),
-                )
-            }
-            Claim::ExactDiagonalization { .. } => {
-                return Verdict::Inconclusive {
-                    reason: "claim is not a free-fermion comparison".to_string(),
-                };
-            }
-        };
+                } => {
+                    let delta = *delta;
+                    (
+                        observable,
+                        Some(delta),
+                        series,
+                        Box::new(move |k| Self::exact_hopping_coeff(delta, k)),
+                    )
+                }
+                Claim::ExactDiagonalization { .. } => {
+                    return Verdict::Inconclusive {
+                        reason: "claim is not a free-fermion comparison".to_string(),
+                    };
+                }
+            };
         let TirKernel::SeriesTable { coeffs, .. } = series else {
             return Verdict::Inconclusive {
                 reason: "expected TirKernel::SeriesTable".to_string(),
@@ -246,6 +317,7 @@ impl Oracle for FreeFermionOracle {
         for (order, got) in coeffs.iter().enumerate() {
             let expected = exact(order as u32);
             if *got != expected {
+                let diff = got.clone() - expected.clone();
                 return Verdict::Fail(OracleDiag {
                     oracle: self.name().to_string(),
                     observable: observable.clone(),
@@ -259,6 +331,14 @@ impl Oracle for FreeFermionOracle {
                     hints: vec![format!(
                         "verify linked-cluster contributions entering at order {order}"
                     )],
+                    counterexample: Some(Box::new(OracleCounterexample::CoefficientMismatch {
+                        observable: observable.clone(),
+                        order: order as u32,
+                        delta,
+                        got: got.to_string(),
+                        expected: expected.to_string(),
+                        difference: diff.to_string(),
+                    })),
                 });
             }
         }
@@ -285,7 +365,22 @@ impl EdOracle {
         at: &BTreeMap<SmolStr, Rational>,
         precision: Precision,
     ) -> Result<TirKernel, String> {
-        let (sir, _) = weyl_hir::lower_to_sir(hir);
+        Self::build_microscopic_matvec_for_expand(hir, None, l, w, at, precision)
+    }
+
+    /// Same as [`Self::build_microscopic_matvec`], optionally selecting a specific `expand` item.
+    pub fn build_microscopic_matvec_for_expand(
+        hir: &HirModule,
+        expand_name: Option<&str>,
+        l: u32,
+        w: u32,
+        at: &BTreeMap<SmolStr, Rational>,
+        precision: Precision,
+    ) -> Result<TirKernel, String> {
+        let sir = match expand_name {
+            Some(name) => weyl_hir::lower_sir_for_expand(hir, name),
+            None => weyl_hir::lower_to_sir(hir).0,
+        };
         let model = micro::MicroModel::place(&sir, &hir.lattice, l as i32, w as i32)?;
         if model.n_qubits > 24 {
             return Err(format!(
@@ -331,7 +426,10 @@ impl EdOracle {
                 None,
             );
         };
-        let (sir, _) = weyl_hir::lower_to_sir(&req.hir);
+        let sir = match req.expand_name.as_deref() {
+            Some(name) => weyl_hir::lower_sir_for_expand(&req.hir, name),
+            None => weyl_hir::lower_to_sir(&req.hir).0,
+        };
         let ed_claim = protocol::EdClaim {
             sir,
             lattice: req.hir.lattice.clone(),
@@ -410,7 +508,20 @@ mod tests {
             series: bad,
         };
         match oracle.check(&bad_claim, &Budget::default()) {
-            Verdict::Fail(diag) => assert_eq!(diag.first_bad_order, Some(4)),
+            Verdict::Fail(diag) => {
+                assert_eq!(diag.first_bad_order, Some(4));
+                assert_eq!(
+                    diag.counterexample.as_deref(),
+                    Some(&OracleCounterexample::CoefficientMismatch {
+                        observable: "e0".into(),
+                        order: 4,
+                        delta: None,
+                        got: "1/64".into(),
+                        expected: "-1/64".into(),
+                        difference: "1/32".into(),
+                    })
+                );
+            }
             other => panic!("expected Fail at order 4, got {other:?}"),
         }
     }

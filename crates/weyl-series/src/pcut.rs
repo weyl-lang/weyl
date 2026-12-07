@@ -321,7 +321,17 @@ impl FastRat {
                         return Self::zero();
                     }
                     let g = gcd_u64(sum.unsigned_abs(), *d1);
-                    return Self::Small(sum / (g as i64), *d1 / g);
+                    let q_mag = sum.unsigned_abs() / g;
+                    let q = if sum < 0 {
+                        if q_mag == (i64::MAX as u64) + 1 {
+                            i64::MIN
+                        } else {
+                            -(q_mag as i64)
+                        }
+                    } else {
+                        q_mag as i64
+                    };
+                    return Self::Small(q, *d1 / g);
                 }
                 let g = gcd_u64(*d1, *d2);
                 let d1_g = (*d1 / g) as i128;
@@ -629,17 +639,13 @@ impl Hasher for FxHasher {
 type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
 
 #[inline]
-fn cand_elem(seq: &[i32], idx: usize, kind: u8) -> i32 {
+fn cand_elem(seq: &[i32], idx: usize, kind: u8) -> i64 {
     let k = seq.len();
     match kind {
-        0 => seq[idx],
-        1 => seq[idx]
-            .checked_neg()
-            .expect("delta_q == i32::MIN cannot be negated"),
-        2 => seq[k - 1 - idx],
-        3 => seq[k - 1 - idx]
-            .checked_neg()
-            .expect("delta_q == i32::MIN cannot be negated"),
+        0 => i64::from(seq[idx]),
+        1 => -i64::from(seq[idx]),
+        2 => i64::from(seq[k - 1 - idx]),
+        3 => -i64::from(seq[k - 1 - idx]),
         _ => unreachable!(),
     }
 }
@@ -668,12 +674,16 @@ fn canonicalize_seq(seq: &[i32]) -> (SeqKey, i8) {
     let mut best_sign = 1_i8;
     let mut identical_zero = false;
 
+    let has_i32_min = seq.contains(&i32::MIN);
     for kind in 1_u8..4 {
-        match compare_candidates(seq, kind, best_kind) {
+        let ord = compare_candidates(seq, kind, best_kind);
+        match ord {
             Ordering::Less => {
-                best_kind = kind;
-                best_sign = sign_of[kind as usize];
-                identical_zero = false;
+                if !has_i32_min || (kind != 1 && kind != 3) {
+                    best_kind = kind;
+                    best_sign = sign_of[kind as usize];
+                    identical_zero = false;
+                }
             }
             Ordering::Equal => {
                 if sign_of[kind as usize] != best_sign {
@@ -698,7 +708,8 @@ fn canonicalize_seq(seq: &[i32]) -> (SeqKey, i8) {
     let key = if len <= 16 {
         let mut buf = [0_i32; 16];
         for (i, slot) in buf[..len].iter_mut().enumerate() {
-            *slot = cand_elem(seq, i, best_kind);
+            *slot = i32::try_from(cand_elem(seq, i, best_kind))
+                .expect("canonicalized delta_q fits i32");
         }
         SeqKey::Inline {
             len: len as u8,
@@ -707,7 +718,10 @@ fn canonicalize_seq(seq: &[i32]) -> (SeqKey, i8) {
     } else {
         let mut v = Vec::with_capacity(len);
         for i in 0..len {
-            v.push(cand_elem(seq, i, best_kind));
+            v.push(
+                i32::try_from(cand_elem(seq, i, best_kind))
+                    .expect("canonicalized delta_q fits i32"),
+            );
         }
         SeqKey::Heap(v)
     };
@@ -794,8 +808,14 @@ fn accumulate_splits_rhs(
                 let coeff = ta.coeff.mul(&tb.coeff).mul_i64(scale);
                 if !coeff.is_zero() {
                     rhs_raw.push(FastTerm {
-                        p: ta.p + tb.p,
-                        q: ta.q + tb.q,
+                        p: ta
+                            .p
+                            .checked_add(tb.p)
+                            .expect("fast flow polynomial degree overflow"),
+                        q: ta
+                            .q
+                            .checked_add(tb.q)
+                            .expect("fast flow decay rate overflow"),
                         coeff,
                     });
                 }
@@ -963,11 +983,14 @@ fn dfs_intermediate_layer(
                 FastFlow::zero()
             } else {
                 let canon_slice = canon_key.as_slice();
-                let mu = canon_slice
-                    .iter()
-                    .map(|&x| x as i64)
-                    .sum::<i64>()
-                    .unsigned_abs() as u32;
+                let mu = u32::try_from(
+                    canon_slice
+                        .iter()
+                        .map(|&x| x as i64)
+                        .sum::<i64>()
+                        .unsigned_abs(),
+                )
+                .expect("fast flow decay rate overflow");
                 accumulate_splits_rhs(canon_slice, memo, &mut scratch.rhs_raw);
                 integrate_fast_flow(mu, &scratch.rhs_raw, &mut scratch.out_raw)
             };
@@ -1282,8 +1305,12 @@ fn decode_rational(num_bytes: &[u8], den_bytes: &[u8]) -> Result<Rational, PcutC
             return Err(PcutCacheError::MalformedData("zero rational denominator"));
         }
         if d <= i64::MAX as u64 {
-            return Rational::new_i64(n, d as i64)
-                .map_err(|_| PcutCacheError::MalformedData("invalid rational"));
+            let r = Rational::new_i64(n, d as i64)
+                .map_err(|_| PcutCacheError::MalformedData("invalid rational"))?;
+            if r.numer().to_signed_bytes_le() != num_bytes || r.denom().to_bytes_le() != den_bytes {
+                return Err(PcutCacheError::MalformedData("unreduced rational in cache"));
+            }
+            return Ok(r);
         }
     }
 
@@ -1479,7 +1506,14 @@ pub fn decode_cache(bytes: &[u8]) -> Result<(Vec<i32>, Vec<CoeffTable>), PcutCac
             }
             true
         }
-        0 => false,
+        0 => {
+            if dq.len() <= 256 {
+                return Err(PcutCacheError::MalformedData(
+                    "raw mode is non-canonical when allowed_delta_q has <= 256 entries",
+                ));
+            }
+            false
+        }
         _ => {
             return Err(PcutCacheError::MalformedData(
                 "invalid sequence encoding mode",
@@ -1514,7 +1548,13 @@ pub fn decode_cache(bytes: &[u8]) -> Result<(Vec<i32>, Vec<CoeffTable>), PcutCac
                 }
             } else {
                 for _ in 0..expected_ord {
-                    m.push(cur.read_i32()?);
+                    let val = cur.read_i32()?;
+                    if dq.binary_search(&val).is_err() {
+                        return Err(PcutCacheError::MalformedData(
+                            "sequence element not in allowed_delta_q",
+                        ));
+                    }
+                    m.push(val);
                 }
             }
             if let Some((prev_m, _)) = entries.last()
@@ -1560,11 +1600,13 @@ pub fn save_cache_file(
     }
     let bytes = encode_cache(allowed_delta_q, tables);
     let pid = std::process::id();
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let file_name = path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("pcut_cache");
-    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{pid}"));
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
     fs::write(&tmp_path, &bytes)?;
     fs::rename(&tmp_path, path)?;
     Ok(())

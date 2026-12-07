@@ -27,12 +27,16 @@ pub enum Precision {
 pub struct SectorBasis {
     pub n_qubits: u32,
     pub label: String,
-    /// Computational-basis bitstrings spanning the sector (empty => full $2^n$ space).
+    /// Explicitly enumerated computational-basis bitstrings spanning the sector.
     pub states: Vec<u64>,
 }
 
 impl SectorBasis {
     pub fn full(n_qubits: u32) -> Self {
+        assert!(
+            n_qubits < 64,
+            "SectorBasis::full qubit count {n_qubits} overflows"
+        );
         let dim = 1u64 << n_qubits;
         Self {
             n_qubits,
@@ -224,7 +228,8 @@ impl TirKernel {
         let mut terms: Vec<(Vec<u32>, Rational)> =
             terms.into_iter().filter(|(_, c)| !c.is_zero()).collect();
         terms.sort_by(|(a, _), (b, _)| {
-            let (da, db): (u32, u32) = (a.iter().sum(), b.iter().sum());
+            let da: u64 = a.iter().map(|&e| u64::from(e)).sum();
+            let db: u64 = b.iter().map(|&e| u64::from(e)).sum();
             da.cmp(&db).then_with(|| b.cmp(a))
         });
         Self::MultiSeriesTable { vars, terms, err }
@@ -244,8 +249,11 @@ impl TirKernel {
         }
         let mut out = vec![Rational::zero(); max_degree as usize + 1];
         for (exps, c) in terms {
-            let degree: u32 = exps.iter().sum();
-            if degree > max_degree {
+            if exps.len() != vars.len() {
+                return None;
+            }
+            let degree: u64 = exps.iter().map(|&e| u64::from(e)).sum();
+            if degree > u64::from(max_degree) {
                 continue;
             }
             let mut value = c.clone();

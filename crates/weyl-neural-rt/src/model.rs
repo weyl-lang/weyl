@@ -22,19 +22,33 @@ pub enum Activation {
 }
 
 impl Activation {
+    fn sigmoid(x: f64) -> f64 {
+        if x >= 0.0 {
+            1.0 / (1.0 + (-x).exp())
+        } else {
+            let e = x.exp();
+            e / (1.0 + e)
+        }
+    }
+
     fn value(self, x: f64) -> f64 {
         match self {
             Activation::Tanh => x.tanh(),
-            Activation::Silu => x / (1.0 + (-x).exp()),
+            Activation::Silu => x * Self::sigmoid(x),
         }
     }
 
     fn derivative(self, x: f64) -> f64 {
         match self {
-            Activation::Tanh => 1.0 - x.tanh().powi(2),
+            Activation::Tanh => {
+                let e = (-2.0 * x.abs()).exp();
+                let d = 1.0 + e;
+                4.0 * e / (d * d)
+            }
             Activation::Silu => {
-                let s = 1.0 / (1.0 + (-x).exp());
-                s + x * s * (1.0 - s)
+                let s = Self::sigmoid(x);
+                let one_minus_s = Self::sigmoid(-x);
+                s + x * s * one_minus_s
             }
         }
     }
@@ -58,7 +72,7 @@ impl Network {
         }
         let mut width = inputs;
         for (w, b) in self.weights.iter().zip(&self.biases) {
-            if w.len() != b.len() || w.iter().any(|row| row.len() != width) {
+            if w.is_empty() || w.len() != b.len() || w.iter().any(|row| row.len() != width) {
                 return bad("has a layer of the wrong shape");
             }
             if w.iter().flatten().chain(b).any(|x| !x.is_finite()) {
@@ -177,7 +191,7 @@ impl Descriptor {
             return (0.0, 0.0);
         }
         let (eta, mu) = self.radial[k];
-        let x = std::f64::consts::PI * r / self.cutoff;
+        let x = std::f64::consts::PI * (r / self.cutoff);
         let (cut, d_cut) = (
             0.5 * (x.cos() + 1.0),
             -0.5 * std::f64::consts::PI / self.cutoff * x.sin(),
@@ -270,7 +284,7 @@ impl Committee {
             || self.ranges.iter().any(|r| {
                 r.len() != width
                     || r.iter()
-                        .any(|(lo, hi)| lo.is_nan() || hi.is_nan() || lo > hi)
+                        .any(|(lo, hi)| !lo.is_finite() || !hi.is_finite() || lo > hi)
             })
         {
             return bad(format!(
@@ -342,9 +356,13 @@ impl Committee {
         let mut factors = Vec::with_capacity(descriptor.len());
         for (x, (lo, hi)) in descriptor.iter().zip(&self.ranges[species]) {
             let width = hi - lo;
-            let factor = if width > 0.0 { 2.0 / width } else { 0.0 };
-            scaled.push((x - lo) * factor - if width > 0.0 { 1.0 } else { 0.0 });
-            factors.push(factor);
+            if width > 0.0 {
+                scaled.push(2.0 * ((x - lo) / width) - 1.0);
+                factors.push(2.0 / width);
+            } else {
+                scaled.push(0.0);
+                factors.push(0.0);
+            }
         }
         (scaled, factors)
     }
@@ -395,6 +413,9 @@ impl Committee {
                 }
                 let (a, b) = (configuration.positions[i], configuration.positions[j]);
                 let r = distance(&a, &b);
+                if r >= self.descriptor.cutoff {
+                    continue;
+                }
                 // ∂E_i/∂r_ij through every radial function of j's species.
                 let slope: f64 = (0..k)
                     .map(|c| {
@@ -402,6 +423,9 @@ impl Committee {
                         gradient[component] * factors[component] * self.descriptor.radial(c, r).1
                     })
                     .sum();
+                if slope == 0.0 {
+                    continue;
+                }
                 for axis in 0..3 {
                     let unit = (a[axis] - b[axis]) / r;
                     forces[i][axis] -= slope * unit;

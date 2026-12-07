@@ -196,13 +196,18 @@ impl<'a> KirMachine<'a> {
         }
     }
 
-    /// `Q` of a basis state.
-    pub fn q_of(&self, state: &[u8]) -> i64 {
+    /// `Q` of a basis state, accumulated in `i128` to prevent wrap-around.
+    pub fn q_of_i128(&self, state: &[u8]) -> i128 {
         self.q_terms
             .iter()
             .filter(|t| t.sign_flip ^ parity(&t.dep, state))
-            .map(|t| t.cost)
+            .map(|t| i128::from(t.cost))
             .sum()
+    }
+
+    /// `Q` of a basis state.
+    pub fn q_of(&self, state: &[u8]) -> i64 {
+        i64::try_from(self.q_of_i128(state)).expect("quasiparticle number overflow")
     }
 
     fn sink(&self) -> SortingSink<Fp> {
@@ -240,19 +245,30 @@ impl<'a> KirMachine<'a> {
 
     /// The product of two coefficient vectors, times `i^quarter_turns` and the phases of
     /// the two factors: `(coefficients, imaginary)`.
-    fn phase_product(a: &TermRecord<Fp>, b: &TermRecord<Fp>, negate: bool) -> (Vec<Fp>, bool) {
+    fn phase_product(
+        a: &TermRecord<Fp>,
+        b: &TermRecord<Fp>,
+        negate: bool,
+    ) -> Result<(Vec<Fp>, bool), CasError> {
+        if a.coeff.len() != b.coeff.len() {
+            return Err(CasError::CoefficientContext {
+                slot: a.coeff.len().min(b.coeff.len()),
+            });
+        }
         // i^{fa} · i^{fb}: both imaginary gives i² = −1.
         let both = a.is_imaginary() && b.is_imaginary();
-        let coeff = a
-            .coeff
-            .iter()
-            .zip(&b.coeff)
-            .map(|(x, y)| {
-                let p = *x * *y;
-                if negate ^ both { -p } else { p }
-            })
-            .collect();
-        (coeff, a.is_imaginary() ^ b.is_imaginary())
+        let mut coeff = Vec::with_capacity(a.coeff.len());
+        for (slot, (x, y)) in a.coeff.iter().zip(&b.coeff).enumerate() {
+            if x.p != y.p
+                && x.p != weyl_num::PrimeId::UNIVERSAL
+                && y.p != weyl_num::PrimeId::UNIVERSAL
+            {
+                return Err(CasError::CoefficientContext { slot });
+            }
+            let p = *x * *y;
+            coeff.push(if negate ^ both { -p } else { p });
+        }
+        Ok((coeff, a.is_imaginary() ^ b.is_imaginary()))
     }
 
     fn add_exponents(&self, a: &[u8], b: &[u8]) -> Result<Vec<u8>, CasError> {
@@ -307,7 +323,7 @@ impl<'a> KirMachine<'a> {
                         let mut mono = self.add_exponents(&x.mono[..nv], &y.mono[..nv])?;
                         mono.extend(xa.iter().zip(ya).map(|(p, q)| p ^ q));
                         mono.extend(xb.iter().zip(yb).map(|(p, q)| p ^ q));
-                        let (coeff, imaginary) = Self::phase_product(x, y, parity(xb, ya));
+                        let (coeff, imaginary) = Self::phase_product(x, y, parity(xb, ya))?;
                         sink.push_flagged(&coeff, &mono, imaginary);
                     }
                 }
@@ -322,7 +338,7 @@ impl<'a> KirMachine<'a> {
                         let (xa, xb) = (&x.mono[nv..nv + sb], &x.mono[nv + sb..]);
                         let mut mono = self.add_exponents(&x.mono[..nv], &st.mono[..nv])?;
                         mono.extend(bits.iter().zip(xa).map(|(p, q)| p ^ q));
-                        let (coeff, imaginary) = Self::phase_product(x, st, parity(xb, bits));
+                        let (coeff, imaginary) = Self::phase_product(x, st, parity(xb, bits))?;
                         sink.push_flagged(&coeff, &mono, imaginary);
                     }
                 }
@@ -337,7 +353,7 @@ impl<'a> KirMachine<'a> {
                 for rec in self.stream(*a)?.iter() {
                     self.check_len(rec, self.layout.state_len(), "state")?;
                     let keep = quasiparticle_number
-                        .is_none_or(|q| self.q_of(&rec.mono[nv..]) == i64::from(q));
+                        .is_none_or(|q| self.q_of_i128(&rec.mono[nv..]) == i128::from(q));
                     if keep {
                         sink.push_flagged(&rec.coeff, &rec.mono, rec.is_imaginary());
                     }

@@ -96,17 +96,50 @@ pub struct Gate {
     /// A force-spread violation is a hard error even when a fallback is configured.
     #[serde(default)]
     pub hard_force: bool,
+    /// Tightest hard energy-spread threshold from surface `require` declarations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hard_energy_sigma_per_atom: Option<f64>,
+    /// Tightest soft energy-spread threshold from surface `require … otherwise …` declarations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soft_energy_sigma_per_atom: Option<f64>,
+    /// Tightest hard force-spread threshold from surface `require` declarations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hard_force_sigma: Option<f64>,
+    /// Tightest soft force-spread threshold from surface `require … otherwise …` declarations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soft_force_sigma: Option<f64>,
+    /// Per-axis `(x, y, z)` hard force-component thresholds (for `F_x`, `F_y`, `F_z`).
+    #[serde(default, skip_serializing_if = "is_all_none")]
+    pub hard_force_axis_sigma: [Option<f64>; 3],
+    /// Per-axis `(x, y, z)` soft force-component thresholds (for `F_x`, `F_y`, `F_z`).
+    #[serde(default, skip_serializing_if = "is_all_none")]
+    pub soft_force_axis_sigma: [Option<f64>; 3],
+}
+
+fn is_all_none(arr: &[Option<f64>; 3]) -> bool {
+    arr.iter().all(Option::is_none)
 }
 
 impl Gate {
     pub fn check(&self) -> Result<(), NeuralError> {
+        let extras = [
+            self.hard_energy_sigma_per_atom,
+            self.soft_energy_sigma_per_atom,
+            self.hard_force_sigma,
+            self.soft_force_sigma,
+        ]
+        .into_iter()
+        .chain(self.hard_force_axis_sigma)
+        .chain(self.soft_force_axis_sigma)
+        .flatten();
         if [
             self.max_energy_sigma_per_atom,
             self.max_force_sigma,
             self.domain_margin,
         ]
-        .iter()
-        .any(|value| value.is_nan() || *value < 0.0)
+        .into_iter()
+        .chain(extras)
+        .any(|value| value.is_nan() || value < 0.0)
         {
             return Err(NeuralError::Format(
                 "confidence thresholds must be nonnegative and not NaN".into(),
@@ -246,33 +279,36 @@ impl Runtime {
         ))
     }
 
-    /// What the gate has against a prediction, if anything; the first of energy spread,
-    /// force spread, extrapolation.
+    /// What the gate has against a prediction, if anything; the first of hard violations,
+    /// extrapolation, soft energy spread, soft force spread.
     pub fn violation(
         &self,
         configuration: &Configuration,
         prediction: &Prediction,
     ) -> Option<Violation> {
-        if let Some((atom, component, value, low, high)) = self
+        self.violation_with_hardness(configuration, prediction)
+            .map(|(v, _)| v)
+    }
+
+    fn violation_with_hardness(
+        &self,
+        configuration: &Configuration,
+        prediction: &Prediction,
+    ) -> Option<(Violation, bool)> {
+        let ood = self
             .committee
             .out_of_domain(configuration, self.gate.domain_margin)
-        {
-            return Some(Violation::OutOfDomain {
-                atom,
-                component,
-                value,
-                low,
-                high,
-            });
-        }
+            .map(
+                |(atom, component, value, low, high)| Violation::OutOfDomain {
+                    atom,
+                    component,
+                    value,
+                    low,
+                    high,
+                },
+            );
         let atoms = configuration.atoms().max(1) as f64;
         let sigma_per_atom = prediction.energy_variance.sqrt() / atoms;
-        if sigma_per_atom.is_nan() || sigma_per_atom > self.gate.max_energy_sigma_per_atom {
-            return Some(Violation::EnergySpread {
-                sigma_per_atom,
-                threshold: self.gate.max_energy_sigma_per_atom,
-            });
-        }
         let worst = prediction
             .force_variance
             .iter()
@@ -285,12 +321,147 @@ impl Runtime {
                     acc
                 }
             });
-        if worst.1.is_nan() || worst.1 > self.gate.max_force_sigma {
-            return Some(Violation::ForceSpread {
-                sigma: worst.1,
-                threshold: self.gate.max_force_sigma,
-                atom: worst.0,
-            });
+
+        // Hard violations must never be masked by a simultaneous soft violation.
+        // Surface `require ... < threshold` policies use strict `<` (so equality violates).
+        if let Some(threshold) = self.gate.hard_energy_sigma_per_atom {
+            if sigma_per_atom.is_nan() || sigma_per_atom >= threshold {
+                return Some((
+                    Violation::EnergySpread {
+                        sigma_per_atom,
+                        threshold,
+                    },
+                    true,
+                ));
+            }
+        } else if self.gate.hard_energy
+            && (sigma_per_atom.is_nan() || sigma_per_atom > self.gate.max_energy_sigma_per_atom)
+        {
+            return Some((
+                Violation::EnergySpread {
+                    sigma_per_atom,
+                    threshold: self.gate.max_energy_sigma_per_atom,
+                },
+                true,
+            ));
+        }
+        for (axis, thresh_opt) in self.gate.hard_force_axis_sigma.iter().enumerate() {
+            if let Some(threshold) = *thresh_opt {
+                let axis_worst = prediction
+                    .force_variance
+                    .iter()
+                    .enumerate()
+                    .map(|(atom, v)| (atom, v[axis].sqrt()))
+                    .fold((0usize, 0.0f64), |acc, (atom, s)| {
+                        if s.is_nan() || s > acc.1 {
+                            (atom, s)
+                        } else {
+                            acc
+                        }
+                    });
+                if axis_worst.1.is_nan() || axis_worst.1 >= threshold {
+                    return Some((
+                        Violation::ForceSpread {
+                            sigma: axis_worst.1,
+                            threshold,
+                            atom: axis_worst.0,
+                        },
+                        true,
+                    ));
+                }
+            }
+        }
+        if let Some(threshold) = self.gate.hard_force_sigma {
+            if worst.1.is_nan() || worst.1 >= threshold {
+                return Some((
+                    Violation::ForceSpread {
+                        sigma: worst.1,
+                        threshold,
+                        atom: worst.0,
+                    },
+                    true,
+                ));
+            }
+        } else if self.gate.hard_force && (worst.1.is_nan() || worst.1 > self.gate.max_force_sigma)
+        {
+            return Some((
+                Violation::ForceSpread {
+                    sigma: worst.1,
+                    threshold: self.gate.max_force_sigma,
+                    atom: worst.0,
+                },
+                true,
+            ));
+        }
+
+        if let Some(v) = ood {
+            return Some((v, false));
+        }
+        if let Some(threshold) = self.gate.soft_energy_sigma_per_atom {
+            if sigma_per_atom.is_nan() || sigma_per_atom >= threshold {
+                return Some((
+                    Violation::EnergySpread {
+                        sigma_per_atom,
+                        threshold,
+                    },
+                    false,
+                ));
+            }
+        } else if sigma_per_atom.is_nan() || sigma_per_atom > self.gate.max_energy_sigma_per_atom {
+            return Some((
+                Violation::EnergySpread {
+                    sigma_per_atom,
+                    threshold: self.gate.max_energy_sigma_per_atom,
+                },
+                false,
+            ));
+        }
+        for (axis, thresh_opt) in self.gate.soft_force_axis_sigma.iter().enumerate() {
+            if let Some(threshold) = *thresh_opt {
+                let axis_worst = prediction
+                    .force_variance
+                    .iter()
+                    .enumerate()
+                    .map(|(atom, v)| (atom, v[axis].sqrt()))
+                    .fold((0usize, 0.0f64), |acc, (atom, s)| {
+                        if s.is_nan() || s > acc.1 {
+                            (atom, s)
+                        } else {
+                            acc
+                        }
+                    });
+                if axis_worst.1.is_nan() || axis_worst.1 >= threshold {
+                    return Some((
+                        Violation::ForceSpread {
+                            sigma: axis_worst.1,
+                            threshold,
+                            atom: axis_worst.0,
+                        },
+                        false,
+                    ));
+                }
+            }
+        }
+        if let Some(threshold) = self.gate.soft_force_sigma {
+            if worst.1.is_nan() || worst.1 >= threshold {
+                return Some((
+                    Violation::ForceSpread {
+                        sigma: worst.1,
+                        threshold,
+                        atom: worst.0,
+                    },
+                    false,
+                ));
+            }
+        } else if worst.1.is_nan() || worst.1 > self.gate.max_force_sigma {
+            return Some((
+                Violation::ForceSpread {
+                    sigma: worst.1,
+                    threshold: self.gate.max_force_sigma,
+                    atom: worst.0,
+                },
+                false,
+            ));
         }
         None
     }
@@ -331,7 +502,7 @@ impl Runtime {
                 "committee produced a non-finite energy, force, or uncertainty".into(),
             ));
         }
-        let Some(reason) = self.violation(configuration, &prediction) else {
+        let Some((reason, hard)) = self.violation_with_hardness(configuration, &prediction) else {
             return Ok(Evaluation {
                 energy: prediction.energy,
                 forces: prediction.forces,
@@ -342,11 +513,6 @@ impl Runtime {
                 },
                 provenance: Provenance::Neural,
             });
-        };
-        let hard = match reason {
-            Violation::EnergySpread { .. } => self.gate.hard_energy,
-            Violation::ForceSpread { .. } => self.gate.hard_force,
-            Violation::OutOfDomain { .. } => false,
         };
         let fallback = if hard { None } else { self.fallback.as_ref() };
         let Some(fallback) = fallback else {

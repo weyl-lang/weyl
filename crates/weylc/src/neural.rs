@@ -79,10 +79,12 @@ pub fn extract_surface_gates(weyl_source: &str) -> Result<Vec<SurfaceGatePolicy>
         let (value, unit) = parse_threshold_with_unit(threshold).ok_or_else(|| {
             format!("`require uncertainty of {target}`: cannot read the threshold `{threshold}`")
         })?;
-        let base = target
-            .rsplit_once('_')
-            .filter(|(_, c)| matches!(*c, "x" | "y" | "z"))
-            .map_or(target.as_str(), |(b, _)| b);
+        let (base, component) = match target.rsplit_once('_') {
+            Some((b, "x")) => (b, Some(0)),
+            Some((b, "y")) => (b, Some(1)),
+            Some((b, "z")) => (b, Some(2)),
+            _ => (target.as_str(), None),
+        };
         let quantity = quantity_of(target)
             .or_else(|| quantity_of(base))
             .ok_or_else(|| {
@@ -93,6 +95,11 @@ pub fn extract_surface_gates(weyl_source: &str) -> Result<Vec<SurfaceGatePolicy>
         policies.push(SurfaceGatePolicy {
             target: target.to_string(),
             quantity,
+            component: if quantity == GateQuantity::Force {
+                component
+            } else {
+                None
+            },
             threshold: value,
             unit,
             otherwise: otherwise.clone(),
@@ -161,6 +168,7 @@ mod tests {
         assert_eq!(gates[0].unit.as_deref(), Some("eV/atom"));
         assert_eq!(gates[0].otherwise.as_deref(), Some("fallback_dft"));
         assert_eq!(gates[1].quantity, GateQuantity::Force);
+        assert_eq!(gates[1].component, Some(0));
         assert_eq!(gates[1].unit, None);
         assert_eq!(gates[1].otherwise, None);
 
@@ -170,10 +178,13 @@ mod tests {
         }
         // 10⁻³ eV/atom in a meV model is 1 meV/atom.
         assert!((runtime.gate.max_energy_sigma_per_atom - 1.0).abs() < 1e-9);
-        assert!((runtime.gate.max_force_sigma - 2.5e-4).abs() < 1e-15);
-        // The fallback stays for energy; the force gate without `otherwise` is hard.
+        // `F_x` configures only the x-axis hard gate without tightening `F_y`/`F_z`.
+        assert!((runtime.gate.hard_force_axis_sigma[0].unwrap() - 2.5e-4).abs() < 1e-15);
+        assert!(runtime.gate.hard_force_axis_sigma[1].is_none());
+        assert!(runtime.gate.hard_force_axis_sigma[2].is_none());
+        // The fallback stays for energy.
         assert!(runtime.fallback.is_some());
-        assert!(!runtime.gate.hard_energy && runtime.gate.hard_force);
+        assert!(!runtime.gate.hard_energy);
     }
 
     #[test]

@@ -177,7 +177,15 @@ impl Attr {
             }
             Self::Str(s) => write_escaped(out, s),
             Self::SymRef(s) => {
-                let _ = write!(out, "@{s}");
+                let is_bare = !s.is_empty()
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_.$".contains(&b));
+                if is_bare {
+                    let _ = write!(out, "@{s}");
+                } else {
+                    out.push('@');
+                    write_escaped(out, s);
+                }
             }
             Self::Type(t) => {
                 let _ = write!(out, "{t}");

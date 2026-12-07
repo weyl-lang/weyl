@@ -127,6 +127,7 @@ fn layer5(hir: &weyl_hir::HirModule, j: i64, series: &[Terms; 3]) -> Option<u32>
     };
     let claim = Claim::ExactDiagonalization(Box::new(EdRequest {
         hir: hir.clone(),
+        expand_name: None,
         z_loops: Vec::new(),
         size_l: 8,
         height_w: 2,

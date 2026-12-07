@@ -1,3 +1,4 @@
+import WeylLib.RibbonDefs
 import WeylLib.Ribbon
 import WeylLib.Modular
 import WeylLib.Boundary
@@ -5,3 +6,5 @@ import WeylLib.Gauge
 import WeylLib.Twisted
 import WeylLib.DoubleCoset
 import WeylLib.Duality
+import WeylLib.Metatheory
+import WeylLib.Topo

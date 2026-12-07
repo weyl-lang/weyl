@@ -13,6 +13,7 @@ pub mod proof;
 
 use std::collections::BTreeMap;
 
+use smol_str::SmolStr;
 use weyl_canonical::Phase;
 use weyl_hir::query::{poly_add, poly_scale};
 use weyl_hir::{LocalFactor, LocalOp, ParamPoly, SirModel, TermTemplate};
@@ -21,7 +22,8 @@ use weyl_types::{GradeSet, PauliGrade};
 
 pub use egraph::{EGraph, ENode, Extracted, Factor, Id, Limits};
 pub use proof::{
-    EquivalenceProof, NormalKey, ProofStep, RewriteRejection, normal_form, verify_sir_equivalence,
+    EquivalenceProof, NormalFormCounterexample, NormalKey, ProofStep, RewriteCounterexample,
+    RewriteRejection, TypeMismatchCounterexample, normal_form, verify_sir_equivalence,
 };
 
 /// Deterministic SIR rewriter.
@@ -100,8 +102,26 @@ impl SirRewriter {
                 rewritten.push(t.clone());
                 continue;
             };
-            // An imaginary phase has no place in a rational coefficient: leave the template.
-            if !phase.is_real() || word == factors {
+            // An imaginary phase has no place in a rational coefficient. For bulk templates
+            // (`region_class == 0`), cancelling factors at a different `(y_offset, sublattice)`
+            // would expand the open-strip placement rows (e.g. sublattice `u` ends at W-1
+            // while `h` exists through W). Boundary templates sit on a single fixed row.
+            let placement_footprint = |fs: &[Factor]| -> Vec<(i32, SmolStr)> {
+                if t.orbit.region_class.0 != 0 {
+                    return Vec::new();
+                }
+                let mut fp: Vec<(i32, SmolStr)> = fs
+                    .iter()
+                    .map(|f| (f.site.0.0[1], f.site.1.clone()))
+                    .collect();
+                fp.sort();
+                fp.dedup();
+                fp
+            };
+            if !phase.is_real()
+                || word == factors
+                || placement_footprint(&word) != placement_footprint(&factors)
+            {
                 rewritten.push(t.clone());
                 continue;
             }
@@ -179,13 +199,67 @@ impl SirRewriter {
             }
         }
 
-        // 3. Merge templates with the same local operator, then drop zero coefficients.
+        // 3. Merge templates with the same local operator and identical boundary exclusions,
+        // then drop zero coefficients.
+        let mut specialized_by_name: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+        for t in &rewritten {
+            if t.orbit.region_class.0 != 0 {
+                let entry = specialized_by_name.entry(t.name.to_string()).or_default();
+                if !entry.contains(&t.orbit.region_class.0) {
+                    entry.push(t.orbit.region_class.0);
+                    entry.sort_unstable();
+                }
+            }
+        }
         let mut merged: Vec<TermTemplate> = Vec::new();
-        let mut index: BTreeMap<(u32, bool, String), usize> = BTreeMap::new();
+        /// Everything but the coefficient that identifies a template for merging.
+        type MergeKey = (
+            u32,
+            bool,
+            Option<String>,
+            Vec<String>,
+            Vec<u32>,
+            Vec<(i32, SmolStr)>,
+            String,
+        );
+        let mut index: BTreeMap<MergeKey, usize> = BTreeMap::new();
         for t in rewritten {
+            let exclusions = if t.orbit.region_class.0 == 0 {
+                specialized_by_name
+                    .get(t.name.as_str())
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let mut axes: Vec<String> = t
+                .orbit
+                .translation_axes
+                .iter()
+                .map(|a| format!("{a:?}"))
+                .collect();
+            axes.sort();
+            axes.dedup();
+            let placement_footprint: Vec<(i32, SmolStr)> = if t.orbit.region_class.0 == 0 {
+                let mut fp: Vec<(i32, SmolStr)> = t
+                    .local
+                    .factors
+                    .iter()
+                    .map(|f| (f.offset.0[1], f.sublattice.clone()))
+                    .collect();
+                fp.sort();
+                fp.dedup();
+                fp
+            } else {
+                Vec::new()
+            };
             let key = (
                 t.orbit.region_class.0,
                 t.tags.is_unperturbed,
+                t.tags.is_unperturbed.then(|| t.name.to_string()),
+                axes,
+                exclusions,
+                placement_footprint,
                 format!("{:?}", t.local.factors),
             );
             match index.get(&key).copied() {
@@ -540,10 +614,20 @@ mod tests {
         // Coefficient changed.
         let mut wrong_coeff = before.clone();
         wrong_coeff.terms[0].coeff = ParamPoly::linear("x", Rational::from_i64(2));
-        assert!(matches!(
-            rewriter.accept_candidate(&before, &wrong_coeff),
-            Err(RewriteRejection::NotEquivalent(_))
-        ));
+        let err = rewriter
+            .accept_candidate(&before, &wrong_coeff)
+            .unwrap_err();
+        assert!(matches!(err, RewriteRejection::NotEquivalent(_)));
+        match err.counterexample() {
+            RewriteCounterexample::NormalFormMismatch(w) => {
+                assert_eq!(w.part, "V");
+                assert_eq!(w.word, "X@(0,0)[d]");
+                assert_eq!(w.expected_real, "x");
+                assert_eq!(w.got_real, "2·x");
+                assert_eq!(w.delta_real, "x");
+            }
+            other => panic!("expected NormalFormMismatch, got {other:?}"),
+        }
         // Sign flipped by a small amount in a rational coefficient.
         let mut off_by_epsilon = before.clone();
         off_by_epsilon.terms[1].coeff =

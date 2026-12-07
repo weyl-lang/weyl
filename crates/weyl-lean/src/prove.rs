@@ -262,6 +262,11 @@ impl Sandbox {
         if let Some(error) = output.first_error() {
             return Ok(GoalState::Error(error));
         }
+        if !output.success {
+            return Ok(GoalState::Error(
+                "Lean exited unsuccessfully without reporting diagnostics".to_string(),
+            ));
+        }
         let goals: Vec<&str> = output
             .messages
             .iter()
@@ -329,7 +334,7 @@ impl Sandbox {
                 words.join(", "),
                 limit
             );
-            let output = self.project.run(&source)?;
+            let output = self.project.goals(&source)?;
             if let Some(error) = output.first_error() {
                 return Err(format!("lemma search failed: {error}"));
             }
@@ -547,7 +552,7 @@ pub fn verify_recorded_batch(
 /// Commands whose effect outlives the `namespace … end` a batch wraps each file in.
 /// Instances are not listed: generated files only declare them for their own
 /// (namespaced) types, where they cannot reach another file.
-const GLOBAL_COMMANDS: [&str; 15] = [
+const GLOBAL_COMMANDS: [&str; 18] = [
     "attribute",
     "macro",
     "macro_rules",
@@ -563,16 +568,20 @@ const GLOBAL_COMMANDS: [&str; 15] = [
     "initialize",
     "export",
     "unif_hint",
+    "set_option",
+    "declare_syntax_cat",
+    "register_simp_attr",
 ];
 
 /// The imports of a generated file, and whether it may share a Lean file with others.
-fn batch_profile(source: &str) -> (Vec<&str>, bool) {
+fn batch_profile(source: &str) -> (Vec<String>, bool) {
     let mut imports = Vec::new();
-    let mut isolated = true;
+    let mut isolated = !source.contains("WeylBatch") && !source.contains("_root_");
     for line in source.lines() {
-        if let Some(module) = line.strip_prefix("import ") {
-            imports.push(module.trim());
-        } else if line
+        let trimmed = line.trim();
+        if let Some(module) = trimmed.strip_prefix("import ") {
+            imports.push(module.trim().to_string());
+        } else if trimmed
             .split_whitespace()
             .next()
             .is_some_and(|w| GLOBAL_COMMANDS.contains(&w))
@@ -586,20 +595,24 @@ fn batch_profile(source: &str) -> (Vec<&str>, bool) {
 }
 
 /// Check independent generated files, sharing one Lean process among files with the same
-/// imports. Each file sits in a namespace of its own, so every theorem is elaborated in
-/// exactly the environment its own file gives it (an import missing from one file cannot
-/// be supplied by another). A batch counts only if every theorem in it passes the full
-/// audit; otherwise each file is checked alone, so callers receive that file's own
-/// diagnostics and line numbers. The result is aligned with `jobs`.
+/// imports. Each file sits in a unique per-batch namespace of its own, so every theorem is
+/// elaborated in the environment its own file gives it (an import missing from one file
+/// cannot be supplied by another, and sibling batch declarations cannot be named). A batch
+/// counts only if every theorem in it passes the full audit; otherwise each file is checked
+/// alone, so callers receive that file's own diagnostics and line numbers. The result is
+/// aligned with `jobs`.
 pub fn verify_batch(
     project: &LeanProject,
     jobs: &[(String, Vec<String>)],
 ) -> Result<Vec<LeanOutput>, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static BATCH_SEQ: AtomicU64 = AtomicU64::new(1);
+
     let mut outputs: Vec<Option<LeanOutput>> = jobs
         .iter()
         .map(|(source, names)| project.recall_verified(source, names))
         .collect();
-    let mut groups: std::collections::BTreeMap<Vec<&str>, Vec<usize>> = Default::default();
+    let mut groups: std::collections::BTreeMap<Vec<String>, Vec<usize>> = Default::default();
     for (i, (source, _)) in jobs.iter().enumerate() {
         let (imports, isolated) = batch_profile(source);
         if outputs[i].is_none() && isolated {
@@ -607,17 +620,20 @@ pub fn verify_batch(
         }
     }
     for (imports, members) in groups.iter().filter(|(_, m)| m.len() > 1) {
+        let seq = BATCH_SEQ.fetch_add(1, Ordering::Relaxed);
+        let batch_prefix = format!("WeylBatch_{}_{}", std::process::id(), seq);
         let mut source: String = imports.iter().map(|m| format!("import {m}\n")).collect();
         let mut names = Vec::new();
         for &i in members {
             let (file, reports) = &jobs[i];
-            source.push_str(&format!("\nnamespace WeylBatch{i}\n"));
+            let ns = format!("{batch_prefix}_{i}");
+            source.push_str(&format!("\nnamespace {ns}\n"));
             for line in file.lines().filter(|l| !l.starts_with("import ")) {
                 source.push_str(line);
                 source.push('\n');
             }
-            source.push_str(&format!("end WeylBatch{i}\n"));
-            names.extend(reports.iter().map(|n| format!("WeylBatch{i}.{n}")));
+            source.push_str(&format!("end {ns}\n"));
+            names.extend(reports.iter().map(|n| format!("{ns}.{n}")));
         }
         let output = project.run(&source)?;
         if !audited(&output, &names, &[]) {
@@ -625,9 +641,13 @@ pub fn verify_batch(
         }
         for &i in members {
             let (file, reports) = &jobs[i];
+            let ns_dot = format!("{batch_prefix}_{i}.");
             let mut individual = output.clone();
+            individual
+                .messages
+                .retain(|m| !m.text.contains(&batch_prefix) || m.text.contains(&ns_dot));
             for message in &mut individual.messages {
-                message.text = message.text.replace(&format!("WeylBatch{i}."), "");
+                message.text = message.text.replace(&ns_dot, "");
             }
             project.remember_verified(file, reports, &individual);
             outputs[i] = Some(individual);

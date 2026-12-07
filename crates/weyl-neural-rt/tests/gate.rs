@@ -126,6 +126,12 @@ fn a_committee_is_accurate_inside_and_gated_outside() {
         domain_margin: 0.0,
         hard_energy: false,
         hard_force: false,
+        hard_energy_sigma_per_atom: None,
+        soft_energy_sigma_per_atom: None,
+        hard_force_sigma: None,
+        soft_force_sigma: None,
+        hard_force_axis_sigma: [None; 3],
+        soft_force_axis_sigma: [None; 3],
     };
     let runtime = Runtime {
         committee: committee.clone(),

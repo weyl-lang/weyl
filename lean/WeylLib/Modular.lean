@@ -4,7 +4,8 @@ Milestone L1: the modular relations of the ribbon labels.
 `S⁴ = 1` holds on every label. `(ST)³ = S²` holds on a label `(g, h)` exactly under the
 hypothesis `g h = h g`, which the statements carry explicitly.
 -/
-import WeylLib.Ribbon
+import WeylLib.RibbonDefs
+import Mathlib.Tactic.Group
 
 namespace WeylLib
 

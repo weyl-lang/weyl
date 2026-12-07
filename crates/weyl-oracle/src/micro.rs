@@ -139,6 +139,12 @@ impl MicroModel {
             for x in 0..l {
                 for label in &labels {
                     if lattice.site_exists(label, y, w) {
+                        if index.len() >= 128 {
+                            return Err(
+                                "more than 128 qubits exceed the 128 the ED oracle's bit masks hold"
+                                    .to_string(),
+                            );
+                        }
                         let id = index.len() as u32;
                         index.insert((x, y, label.clone()), id);
                     }
@@ -146,11 +152,6 @@ impl MicroModel {
             }
         }
         let n_qubits = index.len();
-        if n_qubits > 128 {
-            return Err(format!(
-                "{n_qubits} qubits exceed the 128 the ED oracle's bit masks hold"
-            ));
-        }
         let mut shift = vec![0u32; n_qubits];
         for ((x, y, label), &id) in &index {
             shift[id as usize] = index[&((x + 1) % l, *y, label.clone())];
@@ -165,10 +166,10 @@ impl MicroModel {
         let mut terms = Vec::new();
         for t in &sir.terms {
             let fits = |y: i32| {
-                t.local
-                    .factors
-                    .iter()
-                    .all(|f| lattice.site_exists(&f.sublattice, y + f.offset.0[1], w))
+                t.local.factors.iter().all(|f| {
+                    i32::try_from(i64::from(y) + i64::from(f.offset.0[1]))
+                        .is_ok_and(|ys| lattice.site_exists(&f.sublattice, ys, w))
+                })
             };
             let rows: Vec<i32> = match region_row(t.orbit.region_class.0, w) {
                 Some(row) if fits(row) => vec![row],
@@ -182,20 +183,63 @@ impl MicroModel {
                     .filter(|&y| fits(y) && !special.get(&t.name).is_some_and(|r| r.contains(&y)))
                     .collect(),
             };
+            // Canonicalize same-site Pauli products before wrapping onto the ring so
+            // repeated factors at the same original site (e.g. X_0 Y_0 X_0 = -Y_0) are
+            // combined rather than misdiagnosed as periodic self-overlap.
+            let mut site_axes: BTreeMap<(weyl_types::CellOffset, SmolStr), PauliAxis> =
+                BTreeMap::new();
+            let mut phase = weyl_canonical::Phase::One;
+            for f in &t.local.factors {
+                let skey = (f.offset, f.sublattice.clone());
+                match site_axes.get(&skey).copied() {
+                    None => {
+                        site_axes.insert(skey, f.axis);
+                    }
+                    Some(prev) => {
+                        let (p, prod) = prev.mul(f.axis);
+                        phase = phase * p;
+                        match prod {
+                            Some(axis) => {
+                                site_axes.insert(skey, axis);
+                            }
+                            None => {
+                                site_axes.remove(&skey);
+                            }
+                        }
+                    }
+                }
+            }
+            if !phase.is_real() {
+                return Err(format!(
+                    "template `{}` simplifies to an imaginary phase ({phase})",
+                    t.name
+                ));
+            }
+            let mut coeff = t.coeff.clone();
+            if phase == weyl_canonical::Phase::MinusOne {
+                for (_, c) in &mut coeff.terms {
+                    *c = -c.clone();
+                }
+            }
             for &row in &rows {
                 for cell in 0..l {
                     let (mut x, mut z) = (0u128, 0u128);
-                    for f in &t.local.factors {
+                    for ((offset, sublattice), axis) in &site_axes {
+                        let y_site = i32::try_from(i64::from(row) + i64::from(offset.0[1]))
+                            .map_err(|_| {
+                                format!("template `{}` vertical coordinate overflows", t.name)
+                            })?;
                         let key = (
-                            (cell + f.offset.0[0]).rem_euclid(l),
-                            row + f.offset.0[1],
-                            f.sublattice.clone(),
+                            (i64::from(cell) + i64::from(offset.0[0])).rem_euclid(i64::from(l))
+                                as i32,
+                            y_site,
+                            sublattice.clone(),
                         );
                         let q = *index.get(&key).ok_or_else(|| {
                             format!("template `{}` reaches a missing site", t.name)
                         })?;
                         let bit = 1u128 << q;
-                        let (fx, fz) = match f.axis {
+                        let (fx, fz) = match axis {
                             PauliAxis::X => (bit, 0),
                             PauliAxis::Z => (0, bit),
                             PauliAxis::Y => (bit, bit),
@@ -214,7 +258,7 @@ impl MicroModel {
                         unperturbed: t.tags.is_unperturbed,
                         cell,
                         row,
-                        coeff: t.coeff.clone(),
+                        coeff: coeff.clone(),
                         x,
                         z,
                     });
@@ -420,8 +464,14 @@ impl Reduced {
     /// generic point of the family of parameter values the reduction will be used at).
     pub fn new(model: &MicroModel, generic: &BTreeMap<SmolStr, Rational>) -> Result<Self, String> {
         let mut active = Vec::new();
+        let mut constants = Vec::new();
         for t in &model.terms {
             if !eval_poly(&t.coeff, generic)?.is_zero() {
+                if t.x == 0 && t.z == 0 {
+                    // Pure identity energy offset: commutes with everything, eigenvalue +1.
+                    constants.push((t.coeff.clone(), 1));
+                    continue;
+                }
                 if t.css_type().is_none() {
                     return Err(format!(
                         "term `{}` mixes X and Z factors; the reduction handles CSS models only",
@@ -439,7 +489,6 @@ impl Reduced {
         // Conserved generators of each type with the eigenvalue of lowest energy.
         let mut ech = [Echelon::default(), Echelon::default()];
         let mut eigen: [Vec<i8>; 2] = [Vec::new(), Vec::new()];
-        let mut constants = Vec::new();
         let slot = |ty: CssType| if ty == CssType::X { 0 } else { 1 };
         for (t, _) in active.iter().zip(&conserved).filter(|(_, c)| **c) {
             let ty = t.css_type().expect("checked");
@@ -456,10 +505,6 @@ impl Reduced {
             }
             let value = -sign;
             let s = slot(ty);
-            let index = eigen[s].len();
-            if index >= 128 {
-                return Err("more than 128 conserved generators of one type".to_string());
-            }
             let (rest, combo) = ech[s].reduce(t.mask());
             if rest == 0 {
                 // A product relation among conserved terms: the chosen eigenvalues must
@@ -476,9 +521,11 @@ impl Reduced {
                         t.template
                     ));
                 }
-                // Dependent generators still need a slot so later indices stay aligned.
-                eigen[s].push(value);
             } else {
+                let index = eigen[s].len();
+                if index >= 128 {
+                    return Err("more than 128 conserved generators of one type".to_string());
+                }
                 eigen[s].push(value);
                 ech[s].insert(t.mask(), index);
             }

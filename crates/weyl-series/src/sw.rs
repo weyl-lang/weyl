@@ -460,7 +460,7 @@ fn decompose_in<W: Monomial, Fr: Frame<W>>(
     else {
         return Err(irrational(0));
     };
-    let roots = rational_roots(&coeffs, h0);
+    let roots = rational_roots(&coeffs, h0).map_err(SwError::Internal)?;
     if roots.len() != degree {
         return Err(irrational(roots.len()));
     }
@@ -502,65 +502,301 @@ fn decompose_in<W: Monomial, Fr: Frame<W>>(
     Ok(out)
 }
 
-/// The rational roots of the monic polynomial `Σ_k coeffs[k] λ^k`.
+/// All distinct rational roots of the monic polynomial `Σ_k coeffs[k] λ^k`.
 ///
-/// The roots are energy differences of `h0`, so their denominators divide a small
-/// multiple of the common denominator of its coefficients; candidates on that grid
-/// inside the root bound are tested exactly.
-fn rational_roots<W: Monomial>(coeffs: &[Rational], h0: &Poly<W>) -> Vec<Rational> {
-    use num_bigint::BigInt;
+/// Clears denominators to a primitive integer polynomial, strips `λ = 0`, solves degree 1
+/// and degree 2 exactly (scale-invariant), and uses the Rational Root Theorem with exact
+/// synthetic-division deflation for higher degrees. Returns `Err` only if an unfactorable
+/// high-degree polynomial exceeds the computational search limit, so callers never confuse
+/// a resource cutoff with a proven irrational spectrum.
+fn rational_roots<W: Monomial>(coeffs: &[Rational], h0: &Poly<W>) -> Result<Vec<Rational>, String> {
+    use num_bigint::{BigInt, BigUint, Sign};
     use num_integer::Integer;
-    use num_traits::{One, ToPrimitive};
+    use num_traits::{One, Signed, ToPrimitive, Zero};
 
-    let degree = coeffs.len() - 1;
+    let degree = coeffs.len().saturating_sub(1);
     if degree == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let mut denominator = BigInt::one();
-    for (_, c) in h0.terms() {
-        for part in [&c.re, &c.im] {
-            denominator = denominator.lcm(&BigInt::from(part.denom().clone()));
+
+    // Clear denominators to obtain a primitive integer polynomial Σ a[k] λ^k with a[d] > 0.
+    let mut lcm_den = BigUint::one();
+    for c in coeffs {
+        lcm_den = lcm_den.lcm(c.denom());
+    }
+    let mut a: Vec<BigInt> = coeffs
+        .iter()
+        .map(|c| {
+            let scale = BigInt::from(&lcm_den / c.denom());
+            c.numer() * scale
+        })
+        .collect();
+    normalize_int_poly(&mut a);
+
+    let mut roots: Vec<Rational> = Vec::new();
+    let push_root = |roots: &mut Vec<Rational>, r: Rational| {
+        if !roots.contains(&r) {
+            roots.push(r);
         }
-    }
-    // Fujiwara bound: every root has modulus at most 2 max_k |c_{d−k}|^{1/k}.
-    let bound = (1..=degree)
-        .map(|k| coeffs[degree - k].abs().to_f64().powf(1.0 / k as f64))
-        .fold(0.0f64, f64::max)
-        * 2.0
-        + 1.0;
-    let eval = |x: &Rational| {
-        coeffs
-            .iter()
-            .rev()
-            .fold(Rational::zero(), |acc, c| &(&acc * x) + c)
     };
-    let mut best = Vec::new();
-    for multiple in [1u32, 2, 3, 4, 6, 12] {
-        let grid = &denominator * BigInt::from(multiple);
-        let Some(grid_f) = grid.to_f64() else {
-            break;
-        };
-        let reach = (bound * grid_f).ceil();
-        if !reach.is_finite() || reach > 4.0e6 {
-            break;
+
+    // Strip all λ = 0 factors first.
+    while a.len() > 1 && a[0].is_zero() {
+        push_root(&mut roots, Rational::zero());
+        a.remove(0);
+    }
+
+    // Repeatedly solve or deflate until degree 0 or no rational roots remain.
+    while a.len() > 1 {
+        let deg = a.len() - 1;
+        if deg == 1 {
+            if let Ok(r) = Rational::new(-a[0].clone(), a[1].clone()) {
+                push_root(&mut roots, r);
+            }
+            return Ok(roots);
         }
-        let mut roots = Vec::new();
-        for n in -(reach as i64)..=reach as i64 {
-            let Ok(x) = Rational::new(BigInt::from(n), grid.clone()) else {
-                continue;
+        if deg == 2 {
+            // Exact discriminant Δ = b² − 4ac.
+            let disc = &a[1] * &a[1] - BigInt::from(4) * &a[2] * &a[0];
+            if !disc.is_negative() {
+                let s = disc.sqrt();
+                if &s * &s == disc {
+                    let two_a = BigInt::from(2) * &a[2];
+                    if let Ok(r1) = Rational::new(-&a[1] + &s, two_a.clone()) {
+                        push_root(&mut roots, r1);
+                    }
+                    if let Ok(r2) = Rational::new(-&a[1] - &s, two_a) {
+                        push_root(&mut roots, r2);
+                    }
+                }
+            }
+            return Ok(roots);
+        }
+
+        // Degree >= 3: Rational Root Theorem (p | a[0], q | a[deg], gcd(p, q) = 1).
+        let p_divs = positive_divisors(a[0].magnitude(), 4096);
+        let q_divs = positive_divisors(a[deg].magnitude(), 512);
+        if let (Some(ps), Some(qs)) = (p_divs, q_divs) {
+            let mut found = None;
+            'search: for q in &qs {
+                for p in &ps {
+                    if !p.gcd(q).is_one() {
+                        continue;
+                    }
+                    for sign in [Sign::Plus, Sign::Minus] {
+                        let p_int = BigInt::from_biguint(sign, p.clone());
+                        let q_int = BigInt::from(q.clone());
+                        if eval_homog(&a, &p_int, &q_int).is_zero() {
+                            found = Some((p_int, q_int));
+                            break 'search;
+                        }
+                    }
+                }
+            }
+            let Some((p_int, q_int)) = found else {
+                // Rational Root Theorem was exhaustive: no further rational roots exist.
+                return Ok(roots);
             };
-            if eval(&x).is_zero() {
-                roots.push(x);
+            if let Ok(r) = Rational::new(p_int.clone(), q_int.clone()) {
+                push_root(&mut roots, r);
+            }
+            a = deflate_int_poly(&a, &p_int, &q_int);
+            normalize_int_poly(&mut a);
+            continue;
+        }
+
+        // Fallback when |a[0]| or |a[deg]| has too many or unfactorable divisors:
+        // bounded grid search on the H₀ denominator lattice, returning a resource error
+        // if the bound is exceeded so we never misclassify it as IrrationalSpectrum.
+        let mut denominator = BigInt::one();
+        for (_, c) in h0.terms() {
+            for part in [&c.re, &c.im] {
+                denominator = denominator.lcm(&BigInt::from(part.denom().clone()));
             }
         }
-        if roots.len() > best.len() {
-            best = roots;
+        let deg_f = deg;
+        let bound = (1..=deg_f)
+            .map(|k| {
+                Rational::new(a[deg_f - k].clone(), a[deg_f].clone())
+                    .map(|r| r.abs().to_f64().powf(1.0 / k as f64))
+                    .unwrap_or(f64::INFINITY)
+            })
+            .fold(0.0f64, f64::max)
+            * 2.0
+            + 1.0;
+        let mut found_in_grid = None;
+        let mut exceeded = false;
+        'grid: for multiple in [1u32, 2, 3, 4, 6, 12] {
+            let grid = &denominator * BigInt::from(multiple);
+            let Some(grid_f) = grid.to_f64() else {
+                exceeded = true;
+                break;
+            };
+            let reach = (bound * grid_f).ceil();
+            if !reach.is_finite() || reach > 4.0e6 {
+                exceeded = true;
+                break;
+            }
+            for n in -(reach as i64)..=reach as i64 {
+                if n == 0 {
+                    continue;
+                }
+                let Ok(cand) = Rational::new(BigInt::from(n), grid.clone()) else {
+                    continue;
+                };
+                let p_int = cand.numer().clone();
+                let q_int = BigInt::from(cand.denom().clone());
+                if eval_homog(&a, &p_int, &q_int).is_zero() {
+                    found_in_grid = Some((p_int, q_int));
+                    break 'grid;
+                }
+            }
         }
-        if best.len() == degree {
-            break;
+        if let Some((p_int, q_int)) = found_in_grid {
+            if let Ok(r) = Rational::new(p_int.clone(), q_int.clone()) {
+                push_root(&mut roots, r);
+            }
+            a = deflate_int_poly(&a, &p_int, &q_int);
+            normalize_int_poly(&mut a);
+            continue;
+        }
+        if exceeded {
+            return Err(format!(
+                "rational root search exceeded divisor and grid bounds for degree-{deg} minimal polynomial"
+            ));
+        }
+        return Ok(roots);
+    }
+
+    Ok(roots)
+}
+
+fn normalize_int_poly(a: &mut Vec<num_bigint::BigInt>) {
+    use num_integer::Integer;
+    use num_traits::{Signed, Zero};
+    while a.len() > 1 && a.last().is_some_and(Zero::is_zero) {
+        a.pop();
+    }
+    let mut g = num_bigint::BigInt::zero();
+    for c in a.iter() {
+        g = g.gcd(&c.abs());
+    }
+    if !g.is_zero() && g != num_bigint::BigInt::from(1) {
+        for c in a.iter_mut() {
+            *c = &*c / &g;
         }
     }
-    best
+    if a.last().is_some_and(Signed::is_negative) {
+        for c in a.iter_mut() {
+            *c = -&*c;
+        }
+    }
+}
+
+/// Evaluate `q^d · P(p/q) = Σ_{k=0}^d a[k] p^k q^{d-k}` exactly in `BigInt`.
+fn eval_homog(
+    a: &[num_bigint::BigInt],
+    p: &num_bigint::BigInt,
+    q: &num_bigint::BigInt,
+) -> num_bigint::BigInt {
+    use num_traits::One;
+    let mut acc = a.last().cloned().unwrap_or_default();
+    let mut q_pow = num_bigint::BigInt::one();
+    for c in a.iter().rev().skip(1) {
+        q_pow *= q;
+        acc = acc * p + c * &q_pow;
+    }
+    acc
+}
+
+/// Exact division of primitive integer polynomial `a` by `(q λ - p)` (assuming `P(p/q) = 0`).
+fn deflate_int_poly(
+    a: &[num_bigint::BigInt],
+    p: &num_bigint::BigInt,
+    q: &num_bigint::BigInt,
+) -> Vec<num_bigint::BigInt> {
+    let d = a.len() - 1;
+    let mut out = vec![num_bigint::BigInt::from(0); d];
+    let mut rem = a[d].clone();
+    for k in (0..d).rev() {
+        let coeff = &rem / q;
+        out[k] = coeff.clone();
+        rem = &a[k] + &coeff * p;
+    }
+    out
+}
+
+/// All positive divisors of `n > 0` if `n` factors completely by trial division up to 10_000
+/// (plus at most one remaining prime cofactor) and has at most `max_divisors` divisors.
+fn positive_divisors(
+    n: &num_bigint::BigUint,
+    max_divisors: usize,
+) -> Option<Vec<num_bigint::BigUint>> {
+    use num_bigint::BigUint;
+    use num_integer::Integer;
+    use num_traits::{One, Zero};
+
+    if n.is_zero() {
+        return None;
+    }
+    let mut rem = n.clone();
+    let mut factors: Vec<(BigUint, u32)> = Vec::new();
+
+    // Factor out 2 first.
+    let mut exp2 = 0u32;
+    while rem.is_even() {
+        rem >>= 1;
+        exp2 += 1;
+    }
+    if exp2 > 0 {
+        factors.push((BigUint::from(2u32), exp2));
+    }
+
+    // Trial division by odd integers up to 10_000.
+    let mut d = 3u32;
+    while d <= 10_000 && !rem.is_one() {
+        let d_big = BigUint::from(d);
+        if &d_big * &d_big > rem {
+            break;
+        }
+        let mut e = 0u32;
+        while (&rem % d).is_zero() {
+            rem /= d;
+            e += 1;
+        }
+        if e > 0 {
+            factors.push((d_big, e));
+        }
+        d += 2;
+    }
+
+    // If a cofactor exceeds 10_000^2, we cannot assume it is prime without factoring.
+    if !rem.is_one() {
+        if rem > BigUint::from(100_000_000u64) {
+            return None;
+        }
+        factors.push((rem, 1));
+    }
+
+    let mut total = 1usize;
+    for &(_, e) in &factors {
+        total = total.checked_mul((e as usize) + 1)?;
+        if total > max_divisors {
+            return None;
+        }
+    }
+    let mut divs = vec![BigUint::one()];
+    for (p, e) in factors {
+        let base_len = divs.len();
+        let mut p_pow = BigUint::one();
+        for _ in 0..e {
+            p_pow *= &p;
+            for i in 0..base_len {
+                divs.push(&divs[i] * &p_pow);
+            }
+        }
+    }
+    Some(divs)
 }
 
 fn degree_of(e: &[u8]) -> u32 {
@@ -609,7 +845,12 @@ pub fn schrieffer_wolff_in<W: Monomial, Fr: Frame<W>>(
     problem: &SwProblem<W>,
     opts: &SwOptions,
 ) -> Result<SwResult<W>, SwError> {
-    assert!(opts.order <= 200, "exponents are stored in a byte");
+    if opts.order > 200 {
+        return Err(SwError::Internal(format!(
+            "requested SW order {} exceeds maximum supported order 200",
+            opts.order
+        )));
+    }
     if !problem.h0.is_hermitian() {
         return Err(SwError::NotHermitian {
             what: "H₀".into()

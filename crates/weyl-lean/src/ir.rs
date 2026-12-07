@@ -316,6 +316,16 @@ impl Theorem {
                                     ));
                                 }
                             }
+                            let mut seen_binders: std::collections::HashSet<&str> =
+                                Default::default();
+                            for (v, _) in &sum.binders {
+                                if !seen_binders.insert(v.as_str()) {
+                                    return Err(format!(
+                                        "claim `{}` has duplicate summation binder `{v}`",
+                                        claim.name
+                                    ));
+                                }
+                            }
                             check_group_in(&sum.g, &sum.binders)?;
                             check_group_in(&sum.h, &sum.binders)?;
                             if let Some((mu, a, b)) = &sum.alt {

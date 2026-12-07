@@ -227,6 +227,16 @@ impl Kernels {
     pub fn apply(&self, index: usize, input: &[f64]) -> Result<Vec<f64>, FfiError> {
         let kernel = self.get(index)?;
         if let TirKernel::Tensor(program) = kernel {
+            let expected = program.input_len().map_err(|message| FfiError::Backend {
+                backend: "TIR",
+                message,
+            })?;
+            if input.len() != expected {
+                return Err(FfiError::Length {
+                    expected,
+                    found: input.len(),
+                });
+            }
             return program
                 .evaluate(input)
                 .map_err(|message| FfiError::Backend {

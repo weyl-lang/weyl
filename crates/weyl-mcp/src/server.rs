@@ -167,29 +167,43 @@ where
     let errors_tx = lines_tx.clone();
     let filter = tokio::spawn(async move {
         let mut input = BufReader::new(read);
-        let mut line = String::new();
+        let mut raw = Vec::new();
         loop {
-            line.clear();
-            match input.read_line(&mut line).await {
-                Ok(0) | Err(_) => break,
+            raw.clear();
+            match input.read_until(b'\n', &mut raw).await {
+                Ok(0) => return Ok(()),
+                Err(e) => return Err(e),
                 Ok(_) => {}
             }
+            let line = match std::str::from_utf8(&raw) {
+                Ok(s) => s,
+                Err(e) => {
+                    if errors_tx
+                        .send(parse_error_reply(&format!("invalid UTF-8: {e}")))
+                        .is_err()
+                    {
+                        return Ok(());
+                    }
+                    continue;
+                }
+            };
             let text = line.trim();
             if text.is_empty() {
                 continue;
             }
             if let Err(e) = serde_json::from_str::<Value>(text) {
                 if errors_tx.send(parse_error_reply(&e.to_string())).is_err() {
-                    break;
+                    return Ok(());
                 }
                 continue;
             }
             if to_rmcp.write_all(line.as_bytes()).await.is_err() {
-                break;
+                return Ok(());
             }
-            let _ = to_rmcp.flush().await;
+            if to_rmcp.flush().await.is_err() {
+                return Ok(());
+            }
         }
-        // Dropping `to_rmcp` closes the server's input.
     });
     let forward = tokio::spawn(async move {
         let mut replies = BufReader::new(from_rmcp);
@@ -197,38 +211,78 @@ where
         loop {
             line.clear();
             match replies.read_line(&mut line).await {
-                Ok(0) | Err(_) => break,
+                Ok(0) => return Ok(()),
+                Err(e) => return Err(e),
                 Ok(_) => {
                     if lines_tx.send(line.trim_end().to_string()).is_err() {
-                        break;
+                        return Ok(());
                     }
                 }
             }
         }
     });
-    let output = tokio::spawn(async move {
+    let mut output = tokio::spawn(async move {
         let mut write = write;
         while let Some(mut line) = lines_rx.recv().await {
             line.push('\n');
-            if write.write_all(line.as_bytes()).await.is_err() {
-                break;
-            }
-            let _ = write.flush().await;
+            write.write_all(line.as_bytes()).await?;
+            write.flush().await?;
         }
+        Ok::<(), std::io::Error>(())
     });
 
     let server = WeylServer::new(backend);
-    let result = match server.serve((rmcp_read, rmcp_write)).await {
-        Ok(running) => running
-            .waiting()
-            .await
-            .map(|_| ())
-            .map_err(|e| ServerError(format!("MCP server task failed: {e}"))),
-        Err(e) => Err(ServerError(format!("MCP handshake failed: {e}"))),
+    let serve_fut = async {
+        match server.serve((rmcp_read, rmcp_write)).await {
+            Ok(running) => running
+                .waiting()
+                .await
+                .map(|_| ())
+                .map_err(|e| ServerError(format!("MCP server task failed: {e}"))),
+            Err(e) => Err(ServerError(format!("MCP handshake failed: {e}"))),
+        }
     };
-    filter.abort();
-    let _ = forward.await;
-    let _ = output.await;
+    tokio::pin!(serve_fut);
+
+    let mut output_done = false;
+    let mut output_err: Option<std::io::Error> = None;
+    let mut result = tokio::select! {
+        res = &mut serve_fut => res,
+        out = &mut output => {
+            output_done = true;
+            match out {
+                Ok(Err(e)) => {
+                    output_err = Some(e);
+                    Err(ServerError(format!(
+                        "MCP transport I/O error: {}",
+                        output_err.as_ref().expect("just set")
+                    )))
+                }
+                Ok(Ok(())) => serve_fut.await,
+                Err(e) => Err(ServerError(format!("MCP output task failed: {e}"))),
+            }
+        }
+    };
+    let filter_err = if filter.is_finished() {
+        filter.await.ok().and_then(Result::err)
+    } else {
+        filter.abort();
+        None
+    };
+    let forward_err = if result.is_err() && !forward.is_finished() {
+        forward.abort();
+        None
+    } else {
+        forward.await.ok().and_then(Result::err)
+    };
+    if !output_done {
+        output_err = output.await.ok().and_then(Result::err);
+    }
+    if result.is_ok()
+        && let Some(err) = output_err.or(forward_err).or(filter_err)
+    {
+        result = Err(ServerError(format!("MCP transport I/O error: {err}")));
+    }
     result
 }
 

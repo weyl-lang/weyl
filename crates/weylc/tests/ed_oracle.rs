@@ -104,6 +104,7 @@ fn mutated_series_is_rejected_with_its_order() {
     let request = |terms: Vec<(Vec<u32>, Rational)>| {
         Claim::ExactDiagonalization(Box::new(EdRequest {
             hir: report.hir.clone(),
+            expand_name: None,
             z_loops: Vec::new(),
             size_l: 8,
             height_w: 2,
