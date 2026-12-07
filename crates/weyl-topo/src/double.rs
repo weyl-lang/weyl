@@ -221,8 +221,12 @@ impl QuantumDouble {
     /// elements of `G`) and a cocycle on it.
     pub fn multiplicities(&self, subgroup: &[u32], cocycle: &Cocycle) -> Result<Vec<u32>, String> {
         let g = &self.group;
-        if cocycle.order as usize != subgroup.len() {
-            return Err("the cocycle is not on this subgroup".to_string());
+        if !g.is_subgroup(subgroup) {
+            return Err("the given subset is not a valid sorted subgroup".to_string());
+        }
+        let sub_group = g.subgroup(subgroup);
+        if !cocycle.is_cocycle(&sub_group) {
+            return Err("the cocycle is not valid on this subgroup".to_string());
         }
         let local = |x: u32| subgroup.binary_search(&x).ok().map(|i| i as u32);
         let cosets = g.left_cosets(subgroup);

@@ -136,7 +136,8 @@ fn groebner_fp(generators: &[FpPoly], p: u64, limits: GroebnerLimits) -> Option<
         let lm = f.leading().expect("nonzero").0.clone();
         for (i, g) in basis.iter().enumerate() {
             let gm = g.leading().expect("nonzero").0;
-            if gm.lcm(&lm) != gm.mul(&lm) {
+            let coprime = gm.0.iter().zip(&lm.0).all(|(&a, &b)| a == 0 || b == 0);
+            if !coprime {
                 pairs.insert((gm.lcm(&lm).degree(), i, j));
             }
         }
@@ -402,9 +403,26 @@ pub fn groebner_modular(
     let mut previous: Option<Vec<Poly>> = None;
     let mut p = ((1u64 << 31) / u64::from(n)) * u64::from(n) + 1;
     const MAX_PRIMES: usize = 48;
+    let is_bad_prime = |prime: u64| -> bool {
+        let p_big = BigUint::from(prime);
+        generators.iter().any(|g| {
+            g.terms().any(|(_, c)| {
+                let any_denom = c.coeffs().iter().any(|q| (q.denom() % &p_big).is_zero());
+                let all_num_zero = !c.is_zero()
+                    && c.coeffs()
+                        .iter()
+                        .all(|q| (q.numer().magnitude() % &p_big).is_zero());
+                any_denom || all_num_zero
+            })
+        })
+    };
     while report.primes.len() + report.discarded.len() < MAX_PRIMES {
         p += u64::from(n);
         if !is_prime_u64(p) {
+            continue;
+        }
+        if is_bad_prime(p) {
+            report.discarded.push(p);
             continue;
         }
         let Some((new_shape, coordinates)) = basis_at_prime(&generators, n, p, limits).ok()? else {
@@ -523,7 +541,15 @@ pub fn groebner_modular(
                 .zip(known)
                 .all(|(g, monomials)| g.leading().map(|l| l.0) == monomials.last());
             if leads_kept && verify_groebner(&candidate, &generators).is_ok() {
-                return Some((candidate, report));
+                // `verify_groebner` establishes ⟨generators⟩ ⊆ ⟨candidate⟩. Certify the
+                // reverse inclusion ⟨candidate⟩ ⊆ ⟨generators⟩ so an unlucky-prime strict
+                // overideal (such as `[1]` or `{x², z}`) can never be accepted.
+                let exact_match = crate::solve::groebner::groebner_basis(&generators, limits)
+                    .is_some_and(|exact| candidate.iter().all(|c| c.normal_form(&exact).is_zero()));
+                if exact_match {
+                    return Some((candidate, report));
+                }
+                return None;
             }
         }
         previous = Some(candidate);

@@ -251,20 +251,56 @@ impl ExactTensor {
             .enumerate()
             .map(|(i, k)| (k, i))
             .collect();
-        let mut vectors: BTreeMap<Vec<usize>, Vec<Cyclotomic>> = BTreeMap::new();
+        // Sparse Gaussian elimination over Q(ζ_n): avoids densifying large sparse tensors
+        // such as G-injective projectors.
+        let mut sparse_rows: BTreeMap<Vec<usize>, BTreeMap<usize, Cyclotomic>> = BTreeMap::new();
         for (k, v) in &self.entries {
+            if v.is_zero() {
+                continue;
+            }
             let key = row_legs.iter().map(|&i| k[i]).collect();
             let col: Vec<_> = cols.iter().map(|&i| k[i]).collect();
-            vectors
+            sparse_rows
                 .entry(key)
-                .or_insert_with(|| vec![Cyclotomic::zero(self.n); index.len()])[index[&col]] =
-                v.clone();
+                .or_default()
+                .insert(index[&col], v.clone());
         }
-        let mut echelon = crate::linalg::Echelon::default();
-        for v in vectors.into_values() {
-            echelon.insert(v);
+        let mut pivots: BTreeMap<usize, BTreeMap<usize, Cyclotomic>> = BTreeMap::new();
+        for (_, mut row) in sparse_rows {
+            while let Some((&col, _)) = row.first_key_value() {
+                if let Some(piv) = pivots.get(&col) {
+                    let factor = row.remove(&col).expect("first key");
+                    for (&c, pv) in piv {
+                        if c == col {
+                            continue;
+                        }
+                        let delta = &factor * pv;
+                        match row.get_mut(&c) {
+                            Some(cur) => {
+                                *cur = &*cur - &delta;
+                                if cur.is_zero() {
+                                    row.remove(&c);
+                                }
+                            }
+                            None => {
+                                let neg = -&delta;
+                                if !neg.is_zero() {
+                                    row.insert(c, neg);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let inv = row[&col].inv().expect("nonzero pivot in cyclotomic field");
+                    for val in row.values_mut() {
+                        *val = &*val * &inv;
+                    }
+                    pivots.insert(col, row);
+                    break;
+                }
+            }
         }
-        Ok(echelon.pivots().len())
+        Ok(pivots.len())
     }
 }
 

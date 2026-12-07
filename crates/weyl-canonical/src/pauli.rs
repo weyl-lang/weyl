@@ -158,7 +158,7 @@ impl fmt::Display for PauliWord {
 
 #[inline]
 const fn encode_entry(site: u32, axis: PauliAxis) -> u32 {
-    debug_assert!(site < (1u32 << 30), "site index must fit in 30 bits");
+    assert!(site < (1u32 << 30), "site index must fit in 30 bits");
     (site << 2) | (axis as u32)
 }
 

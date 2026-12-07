@@ -59,6 +59,13 @@ pub fn project<W: Generators>(
     op: &Poly<W>,
     chi: &[CRational],
 ) -> Poly<W> {
+    assert_eq!(
+        chi.len(),
+        group.order(),
+        "character vector length {} must match group order {}",
+        chi.len(),
+        group.order()
+    );
     let mut sum = Poly::zero();
     for (g, c) in group.elements.iter().zip(chi) {
         sum = sum.add(&g.apply(op).scale(&c.conj()));
@@ -69,6 +76,13 @@ pub fn project<W: Generators>(
 
 /// `χ(P)=−1, χ(S)=1` for a one-dimensional representation given on every element.
 pub fn character_label<W: Generators>(group: &SymmetryGroup<W>, chi: &[CRational]) -> String {
+    assert_eq!(
+        chi.len(),
+        group.order(),
+        "character vector length {} must match group order {}",
+        chi.len(),
+        group.order()
+    );
     group
         .generators
         .iter()

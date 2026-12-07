@@ -11,7 +11,7 @@ use std::fmt;
 
 use weyl_num::Rational;
 
-use crate::ring::{RepRing, RingElem, Su2Ring};
+use crate::ring::{RepRing, Su2Ring};
 
 /// An exact real number `±√q` with `q ≥ 0` rational.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,7 +86,51 @@ impl SqrtRational {
     }
 
     pub fn to_f64(&self) -> f64 {
-        let v = self.square.to_f64().sqrt();
+        if self.square.is_zero() {
+            return 0.0;
+        }
+        // Extract an even power of 2 (`2^(2*half_exp)`) so converting `square` to `f64`
+        // cannot overflow or underflow when the square root itself is representable.
+        let num_bits = self.square.numer().bits() as i64;
+        let den_bits = self.square.denom().bits() as i64;
+        let half_exp = (num_bits - den_bits) / 2;
+        let pow2_rat = |mut exp: u64| -> Rational {
+            let mut base = Rational::from_i64(2);
+            let mut acc = Rational::one();
+            while exp > 0 {
+                if exp & 1 == 1 {
+                    acc = &acc * &base;
+                }
+                exp >>= 1;
+                if exp > 0 {
+                    base = &base * &base;
+                }
+            }
+            acc
+        };
+        let scaled = if half_exp > 0 {
+            &self.square / &pow2_rat((2 * half_exp) as u64)
+        } else if half_exp < 0 {
+            &self.square * &pow2_rat((2 * (-half_exp)) as u64)
+        } else {
+            self.square.clone()
+        };
+        let mant = scaled.to_f64().sqrt();
+        let v = if half_exp > i64::from(i32::MAX) {
+            f64::INFINITY
+        } else if half_exp < i64::from(i32::MIN) {
+            0.0
+        } else {
+            let exp = half_exp as i32;
+            // Split large exponents so `2.0f64.powi` never overflows/underflows prematurely.
+            if exp > 1022 {
+                mant * 2.0_f64.powi(1022) * 2.0_f64.powi(exp - 1022)
+            } else if exp < -1022 {
+                mant * 2.0_f64.powi(-1022) * 2.0_f64.powi(exp + 1022)
+            } else {
+                mant * 2.0_f64.powi(exp)
+            }
+        };
         if self.negative { -v } else { v }
     }
 }
@@ -115,6 +159,7 @@ fn sign(k: i64) -> Rational {
 
 /// Whether doubled spins `a, b, c` satisfy the triangle rule with an integer sum.
 pub fn triangle(a: u32, b: u32, c: u32) -> bool {
+    let (a, b, c) = (u64::from(a), u64::from(b), u64::from(c));
     c <= a + b && a <= b + c && b <= a + c && (a + b + c).is_multiple_of(2)
 }
 
@@ -128,8 +173,10 @@ fn delta_sq(a: u32, b: u32, c: u32) -> Rational {
 /// The Clebsch–Gordan coefficient `⟨j₁ m₁; j₂ m₂ | J M⟩` (all arguments doubled), by
 /// Racah's formula.
 pub fn clebsch_gordan(j1: u32, m1: i32, j2: u32, m2: i32, j: u32, m: i32) -> SqrtRational {
-    let valid_m = |jj: u32, mm: i32| mm.unsigned_abs() <= jj && (jj as i32 - mm) % 2 == 0;
-    if m1 + m2 != m
+    let valid_m = |jj: u32, mm: i32| {
+        u64::from(mm.unsigned_abs()) <= u64::from(jj) && (i64::from(jj) - i64::from(mm)) % 2 == 0
+    };
+    if i64::from(m1) + i64::from(m2) != i64::from(m)
         || !triangle(j1, j2, j)
         || !valid_m(j1, m1)
         || !valid_m(j2, m2)
@@ -190,12 +237,12 @@ pub fn six_j(j1: u32, j2: u32, j3: u32, j4: u32, j5: u32, j6: u32) -> SqrtRation
         .fold(Rational::one(), |acc, &(a, b, c)| &acc * &delta_sq(a, b, c));
     let a: Vec<i64> = triads
         .iter()
-        .map(|&(a, b, c)| i64::from(a + b + c) / 2)
+        .map(|&(a, b, c)| (i64::from(a) + i64::from(b) + i64::from(c)) / 2)
         .collect();
     let b = [
-        i64::from(j1 + j2 + j4 + j5) / 2,
-        i64::from(j2 + j3 + j5 + j6) / 2,
-        i64::from(j3 + j1 + j6 + j4) / 2,
+        (i64::from(j1) + i64::from(j2) + i64::from(j4) + i64::from(j5)) / 2,
+        (i64::from(j2) + i64::from(j3) + i64::from(j5) + i64::from(j6)) / 2,
+        (i64::from(j3) + i64::from(j1) + i64::from(j6) + i64::from(j4)) / 2,
     ];
     let lo = *a.iter().max().expect("four triads");
     let hi = *b.iter().min().expect("three sums");
@@ -232,7 +279,8 @@ pub fn wigner_eckart(
 pub fn spin_reduced(j: u32) -> SqrtRational {
     let j = i64::from(j);
     // j(j+1)(2j+1) with doubled j: (j/2)(j/2+1)(j+1) = j(j+2)(j+1)/4.
-    SqrtRational::sqrt(&Rational::new_i64(j * (j + 2) * (j + 1), 4).expect("nonzero"))
+    let num = &(&Rational::from_i64(j) * &Rational::from_i64(j + 2)) * &Rational::from_i64(j + 1);
+    SqrtRational::sqrt(&(&num / &Rational::from_i64(4)))
 }
 
 /// The spectrum of the scalar coupling `T^k(1) · U^k(2)` on the total-spin multiplets of
@@ -252,7 +300,7 @@ pub fn scalar_coupling_spectrum(
         .tensor(&j1, &j2)
         .into_iter()
         .map(|(jt, _)| {
-            let phase = sign(i64::from(j1 + j2 + jt) / 2);
+            let phase = sign((i64::from(j1) + i64::from(j2) + i64::from(jt)) / 2);
             let value = SqrtRational::rational(&phase)
                 .mul(&six_j(jt, j2, j1, k, j1, j2))
                 .mul(reduced1)
@@ -270,13 +318,41 @@ pub fn pair_couplings(j1: u32, j2: u32) -> Vec<u32> {
 }
 
 /// The number of linearly independent SU(2)-invariant operators on sites of spins `spins`
+/// (doubled): `dim End_{SU(2)}(⊗ V_j) = Σ_J (multiplicity of J)²`, in `u128`.
+pub fn invariant_operator_count_u128(spins: &[u32]) -> u128 {
+    let mut mults: std::collections::BTreeMap<u32, u128> =
+        std::collections::BTreeMap::from([(0, 1)]);
+    for &j in spins {
+        let mut next: std::collections::BTreeMap<u32, u128> = std::collections::BTreeMap::new();
+        for (j1, m) in mults {
+            let lo = j1.abs_diff(j);
+            let hi = j1.checked_add(j).expect("SU(2) spin sum overflow");
+            let mut k = lo;
+            while k <= hi {
+                let slot = next.entry(k).or_insert(0);
+                *slot = slot.checked_add(m).expect("SU(2) multiplicity overflow");
+                match k.checked_add(2) {
+                    Some(nk) => k = nk,
+                    None => break,
+                }
+            }
+        }
+        mults = next;
+    }
+    mults
+        .into_values()
+        .try_fold(0u128, |acc, n| {
+            let sq = n.checked_mul(n)?;
+            acc.checked_add(sq)
+        })
+        .expect("invariant operator count overflow")
+}
+
+/// The number of linearly independent SU(2)-invariant operators on sites of spins `spins`
 /// (doubled): `dim End_{SU(2)}(⊗ V_j) = Σ_J (multiplicity of J)²`.
 pub fn invariant_operator_count(spins: &[u32]) -> u64 {
-    let ring = Su2Ring;
-    let space = spins.iter().fold(RingElem::unit(&ring), |acc, &j| {
-        acc.tensor(&RingElem::simple(j), &ring)
-    });
-    space.parts().map(|(_, n)| u64::from(n).pow(2)).sum()
+    u64::try_from(invariant_operator_count_u128(spins))
+        .expect("invariant operator count exceeds u64")
 }
 
 #[cfg(test)]

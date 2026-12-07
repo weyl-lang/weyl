@@ -88,6 +88,8 @@ pub enum FusionError {
 pub struct Morphism {
     pub dom: Vec<Simple>,
     pub cod: Vec<Simple>,
+    /// Field order `n` of the parent category's coefficient field `Q(ζ_n)`.
+    pub field_order: u32,
     /// For every total charge with a nonzero block: rows are the comb states of `cod`,
     /// columns those of `dom`.
     pub blocks: BTreeMap<Simple, Matrix>,
@@ -96,8 +98,12 @@ pub struct Morphism {
 impl Morphism {
     /// The scalar of an endomorphism of the unit.
     pub fn scalar(&self) -> Option<Cyclotomic> {
-        (self.dom.is_empty() && self.cod.is_empty())
-            .then(|| self.blocks.get(&0).map(|m| m[0][0].clone()))?
+        (self.dom.is_empty() && self.cod.is_empty()).then(|| {
+            self.blocks
+                .get(&0)
+                .map(|m| m[0][0].clone())
+                .unwrap_or_else(|| Cyclotomic::zero(self.field_order))
+        })
     }
 }
 
@@ -841,6 +847,7 @@ impl FusionData {
         Morphism {
             dom: wires.to_vec(),
             cod: wires.to_vec(),
+            field_order: self.n,
             blocks,
         }
     }
@@ -852,13 +859,32 @@ impl FusionData {
         cod: &[Simple],
         blocks: BTreeMap<Simple, Matrix>,
     ) -> Result<Morphism, FusionError> {
+        if dom.iter().any(|&a| a >= self.names.len()) || cod.iter().any(|&a| a >= self.names.len())
+        {
+            return Err(FusionError::Shape(
+                "morphism domain or codomain references an unknown simple object".to_string(),
+            ));
+        }
         let mut kept = BTreeMap::new();
         for (c, m) in blocks {
+            if c >= self.names.len() {
+                return Err(FusionError::Shape(format!(
+                    "block total charge {c} is out of range"
+                )));
+            }
             let (rows, cols) = (self.states(cod, c).len(), self.states(dom, c).len());
             if m.len() != rows || m.iter().any(|row| row.len() != cols) {
                 return Err(FusionError::Shape(format!(
                     "the block of total charge {} is not {rows} × {cols}",
                     self.names[c]
+                )));
+            }
+            if let Some(bad) = m.iter().flatten().find(|x| x.order() != self.n) {
+                return Err(FusionError::Shape(format!(
+                    "block of total charge {} has coefficient in Q(ζ_{}), expected Q(ζ_{})",
+                    self.names[c],
+                    bad.order(),
+                    self.n
                 )));
             }
             if m.iter().flatten().any(|x| !x.is_zero()) {
@@ -868,6 +894,7 @@ impl FusionData {
         Ok(Morphism {
             dom: dom.to_vec(),
             cod: cod.to_vec(),
+            field_order: self.n,
             blocks: kept,
         })
     }
@@ -979,6 +1006,12 @@ impl FusionData {
 
     /// `after ∘ first`.
     pub fn compose(&self, first: &Morphism, after: &Morphism) -> Result<Morphism, FusionError> {
+        if first.field_order != self.n || after.field_order != self.n {
+            return Err(FusionError::Shape(format!(
+                "morphism coefficient field does not match category field Q(ζ_{})",
+                self.n
+            )));
+        }
         if first.cod != after.dom {
             return Err(FusionError::Shape(
                 "the codomain of the first morphism is not the domain of the second".to_string(),
@@ -996,6 +1029,7 @@ impl FusionData {
         Ok(Morphism {
             dom: first.dom.clone(),
             cod: after.cod.clone(),
+            field_order: self.n,
             blocks,
         })
     }
@@ -1174,7 +1208,12 @@ impl FusionData {
                 blocks.insert(total, matrix);
             }
         }
-        Ok(Morphism { dom, cod, blocks })
+        Ok(Morphism {
+            dom,
+            cod,
+            field_order: self.n,
+            blocks,
+        })
     }
 
     /// The pointed category of `Z_N` with trivial associator and braiding

@@ -26,13 +26,42 @@ pub enum NumError {
 }
 
 /// Exact arbitrary-precision rational number `num / den` kept in lowest terms with `den > 0`.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 pub struct Rational {
     num: BigInt,
     den: BigUint,
 }
 
+impl<'de> Deserialize<'de> for Rational {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct RawRational {
+            num: BigInt,
+            den: BigUint,
+        }
+        let raw = RawRational::deserialize(deserializer)?;
+        if raw.den.is_zero() {
+            return Err(serde::de::Error::custom(
+                "rational denominator cannot be zero",
+            ));
+        }
+        Ok(Self::from_parts_normalized(raw.num, raw.den))
+    }
+}
+
 impl Rational {
+    /// Non-negative arbitrary-precision GCD of two integer-valued rationals (or `None` if either is non-integer).
+    pub fn gcd_integers(&self, other: &Self) -> Option<Self> {
+        if !self.is_integer() || !other.is_integer() {
+            return None;
+        }
+        let g = self.num.magnitude().gcd(other.num.magnitude());
+        Some(Self {
+            num: BigInt::from(g),
+            den: BigUint::one(),
+        })
+    }
+
     pub fn zero() -> Self {
         Self {
             num: BigInt::zero(),
@@ -57,6 +86,13 @@ impl Rational {
     pub fn from_bigint(n: BigInt) -> Self {
         Self {
             num: n,
+            den: BigUint::one(),
+        }
+    }
+
+    pub fn from_u64(n: u64) -> Self {
+        Self {
+            num: BigInt::from(n),
             den: BigUint::one(),
         }
     }
@@ -100,6 +136,13 @@ impl Rational {
         &self.den
     }
 
+    /// Exact fractional part `self - floor(self) ∈ [0, 1)` computed via integer division.
+    pub fn fract_euclid(&self) -> Self {
+        let d = BigInt::from(self.den.clone());
+        let rem = self.num.mod_floor(&d);
+        Self::from_parts_normalized(rem, self.den.clone())
+    }
+
     pub fn is_zero(&self) -> bool {
         self.num.is_zero()
     }
@@ -115,10 +158,110 @@ impl Rational {
         Self::new(BigInt::from(self.den.clone()), self.num.clone())
     }
 
+    /// Exact rational representation of any finite IEEE-754 `f64` (`None` for NaN/infinity).
+    pub fn from_f64_exact(x: f64) -> Option<Self> {
+        if !x.is_finite() {
+            return None;
+        }
+        if x == 0.0 {
+            return Some(Self::zero());
+        }
+        let bits = x.to_bits();
+        let neg = (bits >> 63) != 0;
+        let raw_exp = ((bits >> 52) & 0x7ff) as i32;
+        let frac = bits & ((1u64 << 52) - 1);
+        let (mant, exp) = if raw_exp == 0 {
+            (frac, -1074i32)
+        } else {
+            (frac | (1u64 << 52), raw_exp - 1023 - 52)
+        };
+        let tz = mant.trailing_zeros() as i32;
+        let m = mant >> tz;
+        let e = exp + tz;
+        let (num, den) = if e >= 0 {
+            (BigUint::from(m) << (e as u32), BigUint::one())
+        } else {
+            (BigUint::from(m), BigUint::one() << ((-e) as u32))
+        };
+        let sign = if neg { Sign::Minus } else { Sign::Plus };
+        Some(Self {
+            num: BigInt::from_biguint(sign, num),
+            den,
+        })
+    }
+
     pub fn to_f64(&self) -> f64 {
-        let n = self.num.to_f64().unwrap_or(f64::NAN);
-        let d = self.den.to_f64().unwrap_or(f64::NAN);
-        n / d
+        if self.num.is_zero() {
+            return 0.0;
+        }
+        let neg = self.num.sign() == Sign::Minus;
+        let a = self.num.magnitude();
+        let b = &self.den;
+        let diff = a.bits() as i64 - b.bits() as i64;
+        if diff > 1024 {
+            return if neg {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            };
+        }
+        if diff < -1075 {
+            return if neg { -0.0 } else { 0.0 };
+        }
+        let mut exp = diff;
+        let less = if exp >= 0 {
+            *a < (b << (exp as u64))
+        } else {
+            (a << ((-exp) as u64)) < *b
+        };
+        if less {
+            exp -= 1;
+        }
+        if exp > 1023 {
+            return if neg {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            };
+        }
+        if exp < -1075 {
+            return if neg { -0.0 } else { 0.0 };
+        }
+        let scale = if exp >= -1022 { 52 - exp } else { 1074 };
+        let (mut q, rem, div) = if scale >= 0 {
+            let (q, rem) = (a << (scale as u64)).div_rem(b);
+            (q, rem, std::borrow::Cow::Borrowed(b))
+        } else {
+            let d = b << ((-scale) as u64);
+            let (q, rem) = a.div_rem(&d);
+            (q, rem, std::borrow::Cow::Owned(d))
+        };
+        match (&rem << 1u32).cmp(div.as_ref()) {
+            Ordering::Greater => q += 1u32,
+            Ordering::Equal if q.bit(0) => q += 1u32,
+            _ => {}
+        }
+        let mut q_u64 = q.to_u64().unwrap_or(0);
+        let sign_bit = (neg as u64) << 63;
+        let bits = if exp >= -1022 {
+            if q_u64 == (1u64 << 53) {
+                q_u64 >>= 1;
+                exp += 1;
+            }
+            if exp > 1023 {
+                return if neg {
+                    f64::NEG_INFINITY
+                } else {
+                    f64::INFINITY
+                };
+            }
+            sign_bit | (((exp + 1023) as u64) << 52) | (q_u64 & ((1u64 << 52) - 1))
+        } else if q_u64 == (1u64 << 52) {
+            sign_bit | (1u64 << 52)
+        } else {
+            sign_bit | q_u64
+        };
+        f64::from_bits(bits)
     }
 }
 
@@ -299,6 +442,9 @@ pub fn crt_merge_unsigned(residues: &[(u64, u64)]) -> Result<(BigUint, BigUint),
     if residues.is_empty() {
         return Err(NumError::EmptyResidues);
     }
+    if residues.iter().any(|&(_, p)| p == 0) {
+        return Err(NumError::DivisionByZero);
+    }
     let mut acc = BigInt::from(residues[0].0 % residues[0].1);
     let mut modulus = BigInt::from(residues[0].1);
 
@@ -348,14 +494,13 @@ pub fn rational_reconstruct(a: &BigUint, m: &BigUint) -> Option<Rational> {
     if m <= &BigUint::one() {
         return None;
     }
+    let bound = ((m - BigUint::one()) >> 1usize).sqrt();
+    if bound.is_zero() {
+        return None;
+    }
     let a_red = a % m;
     if a_red.is_zero() {
         return Some(Rational::zero());
-    }
-
-    let bound = (m >> 1usize).sqrt();
-    if bound.is_zero() {
-        return None;
     }
     let bound_i = BigInt::from(bound.clone());
 

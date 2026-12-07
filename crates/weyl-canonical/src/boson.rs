@@ -41,12 +41,18 @@ impl BoseWord {
         &self.factors
     }
 
-    /// Change of a U(1) charge that assigns `charge(mode)` to each quantum of a mode.
-    pub fn charge_change(&self, charge: impl Fn(u32) -> i64) -> i64 {
+    /// Change of a U(1) charge that assigns `charge(mode)` to each quantum of a mode,
+    /// accumulated in `i128` to avoid overflow.
+    pub fn charge_change_i128(&self, charge: impl Fn(u32) -> i64) -> i128 {
         self.factors
             .iter()
-            .map(|f| charge(f.mode) * (i64::from(f.cre) - i64::from(f.ann)))
+            .map(|f| i128::from(charge(f.mode)) * (i128::from(f.cre) - i128::from(f.ann)))
             .sum()
+    }
+
+    /// Change of a U(1) charge that assigns `charge(mode)` to each quantum of a mode.
+    pub fn charge_change(&self, charge: impl Fn(u32) -> i64) -> i64 {
+        i64::try_from(self.charge_change_i128(charge)).expect("boson charge change overflow")
     }
 }
 
@@ -81,7 +87,13 @@ impl Monomial for BoseWord {
                             factorial = &factorial * &Rational::from_i64(i64::from(k));
                         }
                         let weight = &(&factorial * &binomial(l.ann, k)) * &binomial(r.cre, k);
-                        let (cre, ann) = (l.cre + r.cre - k, l.ann + r.ann - k);
+                        let cre = l
+                            .cre
+                            .checked_add(r.cre - k)
+                            .expect("boson creation exponent overflow");
+                        let ann = (l.ann - k)
+                            .checked_add(r.ann)
+                            .expect("boson annihilation exponent overflow");
                         for (factors, c) in &partial {
                             let mut factors = factors.clone();
                             if cre != 0 || ann != 0 {
@@ -163,7 +175,8 @@ impl Poly<BoseWord> {
 
     /// Whether the operator commutes with the charge `Σ charge(mode) n_mode`.
     pub fn conserves(&self, charge: impl Fn(u32) -> i64) -> bool {
-        self.terms().all(|(w, _)| w.charge_change(&charge) == 0)
+        self.terms()
+            .all(|(w, _)| w.charge_change_i128(&charge) == 0)
     }
 
     /// Action on the unnormalized number state `Π_m (a†_m)^{occ[m]} |0⟩`, in the same
@@ -184,7 +197,9 @@ impl Poly<BoseWord> {
                     amp = &amp * &Rational::from_i64(i64::from(state[m]));
                     state[m] -= 1;
                 }
-                state[m] += u32::from(f.cre);
+                state[m] = state[m]
+                    .checked_add(u32::from(f.cre))
+                    .expect("boson occupation overflow");
             }
             out.push((state, coeff.scale(&amp)));
         }

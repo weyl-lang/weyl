@@ -28,18 +28,7 @@ pub struct LittleGroup {
 }
 
 fn reduce(k: &Wavevector) -> Wavevector {
-    k.clone().map(|x| {
-        // x − ⌊x⌋ ∈ [0, 1).
-        let floor = x.to_f64().floor() as i64;
-        let mut r = &x - &Rational::from_i64(floor);
-        while r < Rational::zero() {
-            r = &r + &Rational::one();
-        }
-        while r >= Rational::one() {
-            r = &r - &Rational::one();
-        }
-        r
-    })
+    k.clone().map(|x| x.fract_euclid())
 }
 
 /// `(R⁻¹)ᵀ k` for the point-group element `g`.

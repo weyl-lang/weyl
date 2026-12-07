@@ -290,6 +290,13 @@ fn eval_big(f: &[BigInt], x: &BigInt, m: &BigInt) -> BigInt {
 
 /// All roots of `f` in `Q(ζ_n)`, each once.
 pub fn roots_in_field(f: &UniPoly) -> Roots {
+    if f.is_zero() {
+        return Roots {
+            roots: Vec::new(),
+            cofactor: f.clone(),
+            complete: false,
+        };
+    }
     let n = f.n;
     let mut cofactor = f.squarefree();
     let mut roots: Vec<Cyclotomic> = Vec::new();

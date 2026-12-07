@@ -220,10 +220,22 @@ impl FermiWord {
         self.cre.len() as i32 - self.ann.len() as i32
     }
 
+    /// Change of a U(1) charge that assigns `charge(mode)` to each mode, accumulated in `i128`.
+    pub fn charge_change_i128(&self, charge: impl Fn(u32) -> i64) -> i128 {
+        self.cre
+            .iter()
+            .map(|m| i128::from(charge(*m)))
+            .sum::<i128>()
+            - self
+                .ann
+                .iter()
+                .map(|m| i128::from(charge(*m)))
+                .sum::<i128>()
+    }
+
     /// Change of a U(1) charge that assigns `charge(mode)` to each mode.
     pub fn charge_change(&self, charge: impl Fn(u32) -> i64) -> i64 {
-        self.cre.iter().map(|m| charge(*m)).sum::<i64>()
-            - self.ann.iter().map(|m| charge(*m)).sum::<i64>()
+        i64::try_from(self.charge_change_i128(charge)).expect("fermion charge change overflow")
     }
 
     /// `self · c_mode`, or `None` if it vanishes.
@@ -339,7 +351,8 @@ impl Poly<FermiWord> {
     /// Whether every term changes the charge `Σ charge(mode) n_mode` by zero, i.e. the
     /// operator commutes with that charge.
     pub fn conserves(&self, charge: impl Fn(u32) -> i64) -> bool {
-        self.terms().all(|(w, _)| w.charge_change(&charge) == 0)
+        self.terms()
+            .all(|(w, _)| w.charge_change_i128(&charge) == 0)
     }
 
     /// Action on the occupation-number basis state `state` (bit `m` set = mode `m`

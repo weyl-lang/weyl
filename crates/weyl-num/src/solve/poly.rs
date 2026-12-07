@@ -23,14 +23,26 @@ impl Monomial {
     }
 
     pub fn degree(&self) -> u32 {
-        self.0.iter().map(|e| u32::from(*e)).sum()
+        u32::try_from(self.degree_u64()).expect("monomial degree overflow")
+    }
+
+    fn degree_u64(&self) -> u64 {
+        self.0.iter().map(|e| u64::from(*e)).sum()
     }
 
     pub fn mul(&self, rhs: &Self) -> Self {
-        Self(self.0.iter().zip(&rhs.0).map(|(a, b)| a + b).collect())
+        assert_eq!(self.0.len(), rhs.0.len(), "monomial arity mismatch");
+        Self(
+            self.0
+                .iter()
+                .zip(&rhs.0)
+                .map(|(a, b)| a.checked_add(*b).expect("monomial exponent overflow"))
+                .collect(),
+        )
     }
 
     pub fn divides(&self, rhs: &Self) -> bool {
+        assert_eq!(self.0.len(), rhs.0.len(), "monomial arity mismatch");
         self.0.iter().zip(&rhs.0).all(|(a, b)| a <= b)
     }
 
@@ -41,6 +53,7 @@ impl Monomial {
     }
 
     pub fn lcm(&self, rhs: &Self) -> Self {
+        assert_eq!(self.0.len(), rhs.0.len(), "monomial arity mismatch");
         Self(self.0.iter().zip(&rhs.0).map(|(a, b)| *a.max(b)).collect())
     }
 
@@ -51,16 +64,19 @@ impl Monomial {
 
 impl Ord for Monomial {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.degree().cmp(&other.degree()).then_with(|| {
-            // The monomial with the smaller exponent in the last differing variable is larger.
-            for (a, b) in self.0.iter().zip(&other.0).rev() {
-                match a.cmp(b) {
-                    Ordering::Equal => continue,
-                    other => return other.reverse(),
+        self.degree_u64()
+            .cmp(&other.degree_u64())
+            .then_with(|| self.0.len().cmp(&other.0.len()))
+            .then_with(|| {
+                // The monomial with the smaller exponent in the last differing variable is larger.
+                for (a, b) in self.0.iter().zip(&other.0).rev() {
+                    match a.cmp(b) {
+                        Ordering::Equal => continue,
+                        other => return other.reverse(),
+                    }
                 }
-            }
-            Ordering::Equal
-        })
+                Ordering::Equal
+            })
     }
 }
 
@@ -140,6 +156,8 @@ impl Poly {
     }
 
     pub fn add_term(&mut self, m: Monomial, c: &Cyclotomic) {
+        assert_eq!(m.0.len(), self.vars, "monomial arity mismatch");
+        assert_eq!(c.order(), self.n, "cyclotomic field mismatch");
         if c.is_zero() {
             return;
         }
@@ -159,6 +177,8 @@ impl Poly {
     }
 
     pub fn add(&self, rhs: &Self) -> Self {
+        assert_eq!(self.n, rhs.n, "polynomial field mismatch");
+        assert_eq!(self.vars, rhs.vars, "polynomial arity mismatch");
         let mut out = self.clone();
         for (m, c) in rhs.terms() {
             out.add_term(m.clone(), c);
@@ -167,6 +187,8 @@ impl Poly {
     }
 
     pub fn sub(&self, rhs: &Self) -> Self {
+        assert_eq!(self.n, rhs.n, "polynomial field mismatch");
+        assert_eq!(self.vars, rhs.vars, "polynomial arity mismatch");
         let mut out = self.clone();
         for (m, c) in rhs.terms() {
             out.add_term(m.clone(), &-c);
@@ -175,6 +197,7 @@ impl Poly {
     }
 
     pub fn scale(&self, by: &Cyclotomic) -> Self {
+        assert_eq!(by.order(), self.n, "cyclotomic field mismatch");
         let mut out = Self::zero(self.n, self.vars);
         if !by.is_zero() {
             for (m, c) in self.terms() {
@@ -186,12 +209,18 @@ impl Poly {
 
     /// `self − c · m · rhs`, in place.
     pub fn sub_multiple(&mut self, c: &Cyclotomic, m: &Monomial, rhs: &Self) {
+        assert_eq!(self.n, rhs.n, "polynomial field mismatch");
+        assert_eq!(self.vars, rhs.vars, "polynomial arity mismatch");
+        assert_eq!(m.0.len(), self.vars, "monomial arity mismatch");
+        assert_eq!(c.order(), self.n, "cyclotomic field mismatch");
         for (m2, c2) in rhs.terms() {
             self.add_term(m.mul(m2), &-&(c * c2));
         }
     }
 
     pub fn mul(&self, rhs: &Self) -> Self {
+        assert_eq!(self.n, rhs.n, "polynomial field mismatch");
+        assert_eq!(self.vars, rhs.vars, "polynomial arity mismatch");
         let mut out = Self::zero(self.n, self.vars);
         for (m, c) in self.terms() {
             for (m2, c2) in rhs.terms() {
@@ -213,6 +242,7 @@ impl Poly {
 
     /// The value at a point.
     pub fn eval(&self, point: &[Cyclotomic]) -> Cyclotomic {
+        assert_eq!(point.len(), self.vars, "evaluation point arity mismatch");
         let mut total = Cyclotomic::zero(self.n);
         for (m, c) in self.terms() {
             let mut term = c.clone();
@@ -228,10 +258,13 @@ impl Poly {
 
     /// Replace every variable by a polynomial in `to_vars` variables.
     pub fn substitute(&self, images: &[Poly], to_vars: usize) -> Self {
+        assert_eq!(images.len(), self.vars, "substitution image arity mismatch");
         let mut out = Self::zero(self.n, to_vars);
         for (m, c) in self.terms() {
             let mut term = Self::constant(self.n, to_vars, c.clone());
             for (image, e) in images.iter().zip(&m.0) {
+                assert_eq!(image.n, self.n, "substitution field mismatch");
+                assert_eq!(image.vars, to_vars, "substitution target arity mismatch");
                 for _ in 0..*e {
                     term = term.mul(image);
                 }

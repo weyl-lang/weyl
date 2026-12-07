@@ -49,6 +49,16 @@ impl Generators for FermiWord {
 
     /// `{a_i, a_j†} = δ_ij`, `{a_i, a_j} = 0` for the images of every mode involved.
     fn check_relations(images: &BTreeMap<u32, Poly<Self>>) -> Result<(), String> {
+        for (i, a) in images {
+            if !a
+                .terms()
+                .all(|(w, _)| (w.creators().len() + w.annihilators().len()) % 2 == 1)
+            {
+                return Err(format!(
+                    "the image of c_{i} must have odd fermion parity to anticommute with untouched modes"
+                ));
+            }
+        }
         let modes = involved(images);
         let image = |m: u32| images.get(&m).cloned().unwrap_or_else(|| Self::base(m));
         let imgs: Vec<(u32, Poly<Self>)> = modes.iter().map(|m| (*m, image(*m))).collect();

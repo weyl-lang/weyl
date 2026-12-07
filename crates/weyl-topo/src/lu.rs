@@ -160,25 +160,42 @@ pub fn check_lu_inequivalent(
                         )
                     };
                     let mut remaining = y.clone();
+                    let mut undecidable = false;
                     for v in x {
-                        let found = remaining.iter().position(|w| {
+                        let mut found = None;
+                        let mut overflowed = false;
+                        for (i, w) in remaining.iter().enumerate() {
+                            if let (Some(rv), Some(rw)) = (v.as_rational(), w.as_rational()) {
+                                if rv == rw {
+                                    found = Some(i);
+                                    break;
+                                }
+                                continue;
+                            }
                             let mut a = v.order();
                             let mut b = w.order();
                             while b != 0 {
                                 (a, b) = (b, a % b);
                             }
                             let Some(n) = (v.order() / a).checked_mul(w.order()) else {
-                                return false;
+                                overflowed = true;
+                                continue;
                             };
-                            v.embed(n) == w.embed(n)
-                        });
+                            if v.embed(n) == w.embed(n) {
+                                found = Some(i);
+                                break;
+                            }
+                        }
                         if let Some(i) = found {
                             remaining.remove(i);
+                        } else if overflowed {
+                            undecidable = true;
+                            break;
                         } else {
                             return Ok(separation());
                         }
                     }
-                    if !remaining.is_empty() {
+                    if !undecidable && !remaining.is_empty() {
                         return Ok(separation());
                     }
                 }

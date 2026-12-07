@@ -612,7 +612,9 @@ impl DeltaQRule {
         let epsilon_0 = i64::try_from(g.checked_mul(2).ok_or("epsilon_0 overflow")?)
             .map_err(|_| "epsilon_0 exceeds i64".to_string())?;
         let sum_w: i128 = terms.iter().map(|t| i128::from(t.weight)).sum();
-        let e_ref = i64::try_from(-sum_w).map_err(|_| "e_ref exceeds i64".to_string())?;
+        let max_energy =
+            i64::try_from(sum_w).map_err(|_| "energy bound exceeds i64".to_string())?;
+        let e_ref = -max_energy;
 
         let gens: Vec<(Phase, PauliWord)> =
             terms.iter().map(|t| (t.phase, t.word.clone())).collect();
@@ -683,7 +685,8 @@ impl DeltaQRule {
 
     /// Exact $H_0$ eigenvalue $E_{\mathrm{ref}} + \varepsilon_0 Q(s, \ell)$.
     pub fn energy_h0(&self, state: &StabilizerState) -> i64 {
-        self.e_ref + self.epsilon_0 * self.energy_q(state)
+        (i128::from(self.e_ref) + i128::from(self.epsilon_0) * i128::from(self.energy_q(state)))
+            as i64
     }
 
     /// Apply a phaseless [`PauliWord`] (`Phase::One`) to `state`, returning

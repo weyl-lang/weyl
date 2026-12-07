@@ -115,9 +115,23 @@ impl Cyclotomic {
         }
     }
 
-    /// `e^{2πi·num/den}` as an element of `Q(ζ_n)`; `None` unless `den` divides `n`.
+    /// `e^{2πi·num/den}` as an element of `Q(ζ_n)`; `None` unless the reduced denominator
+    /// divides `n`.
     pub fn root_of_unity(n: u32, num: i64, den: u32) -> Option<Self> {
-        (den != 0 && n.is_multiple_of(den)).then(|| Self::root(n, num * i64::from(n / den)))
+        if n == 0 || den == 0 {
+            return None;
+        }
+        let r = num.rem_euclid(i64::from(den)) as u32;
+        if r == 0 {
+            return Some(Self::one(n));
+        }
+        let g = num_integer::gcd(r, den);
+        let red_num = r / g;
+        let red_den = den / g;
+        if !n.is_multiple_of(red_den) {
+            return None;
+        }
+        Some(Self::root(n, i64::from(red_num) * i64::from(n / red_den)))
     }
 
     /// The `n` of the field this element lives in.
@@ -232,7 +246,7 @@ impl Cyclotomic {
 
     /// The same number as an element of `Q(ζ_m)`, for `n | m`.
     pub fn embed(&self, m: u32) -> Option<Self> {
-        if !m.is_multiple_of(self.n) {
+        if m == 0 || !m.is_multiple_of(self.n) {
             return None;
         }
         let step = (m / self.n) as usize;

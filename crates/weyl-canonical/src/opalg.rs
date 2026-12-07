@@ -425,7 +425,12 @@ impl Monomial for ParamWord {
         let mut powers = self.powers.clone();
         for &(v, p) in &rhs.powers {
             match powers.binary_search_by_key(&v, |x| x.0) {
-                Ok(at) => powers[at].1 += p,
+                Ok(at) => {
+                    powers[at].1 = powers[at]
+                        .1
+                        .checked_add(p)
+                        .expect("parameter exponent overflow");
+                }
                 Err(at) => powers.insert(at, (v, p)),
             }
         }
