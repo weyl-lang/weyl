@@ -268,8 +268,7 @@ pub fn refine_herm_grade(
     };
     let mut op = interner.get_op(id).clone();
     op.herm = herm;
-    // A parity-mixed operator is treated as odd: it cannot be a Hamiltonian term.
-    op.reps.parity = grade.unwrap_or(Grade::Odd);
+    op.reps.parity = crate::reps::ParitySet::from_opt_grade(grade);
     Typed::new(Ty::op(interner.intern_op(op)), typed.err.clone())
 }
 
@@ -440,7 +439,7 @@ mod tests {
         };
         let op = interner.get_op(id);
         assert_eq!(op.herm, Herm::Herm);
-        assert_eq!(op.reps.parity, Grade::Even);
+        assert_eq!(op.reps.parity, crate::reps::ParitySet::Even);
     }
 
     #[test]

@@ -59,12 +59,16 @@ impl RepTy {
         self.multiplicities
             .iter()
             .enumerate()
-            .map(|(i, m)| m * self.group.table.degree(i))
-            .sum()
+            .try_fold(0u32, |acc, (i, &m)| {
+                let term = m.checked_mul(self.group.table.degree(i))?;
+                acc.checked_add(term)
+            })
+            .expect("representation dimension overflow")
     }
 
     pub fn is_irreducible(&self) -> bool {
-        self.multiplicities.iter().sum::<u32>() == 1
+        self.multiplicities.iter().filter(|&&m| m == 1).count() == 1
+            && self.multiplicities.iter().all(|&m| m <= 1)
     }
 
     pub fn contains_trivial(&self) -> bool {
@@ -77,10 +81,13 @@ impl RepTy {
 
     /// Whether every irrep of `other` (with multiplicity) occurs in `self`.
     pub fn contains(&self, other: &Self) -> bool {
-        self.multiplicities
-            .iter()
-            .zip(&other.multiplicities)
-            .all(|(a, b)| a >= b)
+        self.group.name == other.group.name
+            && self.multiplicities.len() == other.multiplicities.len()
+            && self
+                .multiplicities
+                .iter()
+                .zip(&other.multiplicities)
+                .all(|(a, b)| a >= b)
     }
 
     /// `self ⊗ rhs`, decomposed.
@@ -101,7 +108,10 @@ impl RepTy {
             .multiplicities
             .iter()
             .zip(&rhs.multiplicities)
-            .map(|(a, b)| a + b)
+            .map(|(a, b)| {
+                a.checked_add(*b)
+                    .expect("representation multiplicity overflow")
+            })
             .collect();
         Self::with(&self.group, sum)
     }
@@ -206,7 +216,11 @@ impl LatticeHarmonic {
 
     fn add_term(&mut self, n: [i32; 3], sine: bool, coeff: Rational) {
         let flip = n.iter().find(|x| **x != 0).is_some_and(|x| *x < 0);
-        let n = if flip { n.map(|x| -x) } else { n };
+        let n = if flip {
+            n.map(|x| x.checked_neg().expect("lattice harmonic mode overflow"))
+        } else {
+            n
+        };
         let coeff = if flip && sine { -coeff } else { coeff };
         if sine && n == [0, 0, 0] {
             return;
@@ -253,8 +267,22 @@ impl LatticeHarmonic {
         for ((n, sn), a) in &self.terms {
             for ((m, sm), b) in &rhs.terms {
                 let c = &(a * b) * &half;
-                let sum = [n[0] + m[0], n[1] + m[1], n[2] + m[2]];
-                let diff = [n[0] - m[0], n[1] - m[1], n[2] - m[2]];
+                let sum = [
+                    n[0].checked_add(m[0])
+                        .expect("lattice harmonic mode overflow"),
+                    n[1].checked_add(m[1])
+                        .expect("lattice harmonic mode overflow"),
+                    n[2].checked_add(m[2])
+                        .expect("lattice harmonic mode overflow"),
+                ];
+                let diff = [
+                    n[0].checked_sub(m[0])
+                        .expect("lattice harmonic mode overflow"),
+                    n[1].checked_sub(m[1])
+                        .expect("lattice harmonic mode overflow"),
+                    n[2].checked_sub(m[2])
+                        .expect("lattice harmonic mode overflow"),
+                ];
                 match (sn, sm) {
                     // cos A cos B = [cos(A − B) + cos(A + B)]/2
                     (false, false) => {
@@ -308,12 +336,12 @@ impl LatticeHarmonic {
     pub fn around_trim(&self, twice: [i32; 3]) -> Self {
         let mut out = Self::zero();
         for ((n, sine), c) in &self.terms {
-            let phase: i32 = n.iter().zip(twice).map(|(a, b)| a * b).sum();
-            let c = if phase.rem_euclid(2) == 1 {
-                -c.clone()
-            } else {
-                c.clone()
-            };
+            let odd = n
+                .iter()
+                .zip(twice)
+                .fold(0u32, |acc, (a, b)| acc ^ ((a & 1) as u32 & (b & 1) as u32))
+                == 1;
+            let c = if odd { -c.clone() } else { c.clone() };
             out.add_term(*n, *sine, c);
         }
         out

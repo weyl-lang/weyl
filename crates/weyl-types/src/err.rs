@@ -74,7 +74,13 @@ impl ExponentVector {
     /// Monomial multiplication (componentwise addition of exponents).
     pub fn mul_mono(&self, other: &Self) -> Self {
         debug_assert_eq!(self.0.len(), other.0.len());
-        Self(self.0.iter().zip(&other.0).map(|(a, b)| a + b).collect())
+        Self(
+            self.0
+                .iter()
+                .zip(&other.0)
+                .map(|(a, b)| a.checked_add(*b).expect("truncation exponent overflow"))
+                .collect(),
+        )
     }
 
     /// Monomial least common multiple (componentwise maximum of exponents).
@@ -90,7 +96,8 @@ impl ExponentVector {
     }
 
     pub fn total_degree(&self) -> u32 {
-        self.0.iter().copied().sum()
+        let sum: u64 = self.0.iter().map(|&e| u64::from(e)).sum();
+        u32::try_from(sum).unwrap_or(u32::MAX)
     }
 }
 
@@ -100,10 +107,34 @@ impl ExponentVector {
 /// - `Exact` = zero ideal $\emptyset$ (bottom element $\bot$).
 /// - `join` = ideal sum $I + J$.
 /// - `meet` = ideal intersection $I \cap J$.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct Trunc {
     pub vars: VarSet,
     pub generators: Vec<ExponentVector>,
+}
+
+impl<'de> Deserialize<'de> for Trunc {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct RawTrunc {
+            vars: VarSet,
+            generators: Vec<ExponentVector>,
+        }
+        let raw = RawTrunc::deserialize(deserializer)?;
+        if !raw.vars.vars.windows(2).all(|w| w[0] < w[1]) {
+            return Err(serde::de::Error::custom(
+                "Trunc.vars must be strictly sorted without duplicates",
+            ));
+        }
+        let n = raw.vars.len();
+        if let Some(bad) = raw.generators.iter().find(|g| g.0.len() != n) {
+            return Err(serde::de::Error::custom(format!(
+                "Trunc generator length {} does not match variable count {n}",
+                bad.0.len()
+            )));
+        }
+        Ok(Self::from_generators(raw.vars, raw.generators))
+    }
 }
 
 impl Trunc {
@@ -153,12 +184,18 @@ impl Trunc {
         if var_names.is_empty() {
             return Self::exact();
         }
+        if order == 0 {
+            return Self::unit();
+        }
         let vars = VarSet::new(var_names.iter().map(|v| SmolStr::new(*v)).collect());
         let k = vars.len();
         let mut gens = Vec::new();
         let mut cur = vec![0u32; k];
         enumerate_compositions(k, 0, order, &mut cur, &mut gens);
-        Self::from_generators(vars, gens)
+        // All compositions are distinct monomials of the same total degree `order`, so
+        // none divides another; skip O(N^2) `dickson_reduce`.
+        gens.sort();
+        canonicalize_varset(vars, gens)
     }
 
     pub fn is_exact(&self) -> bool {
@@ -245,6 +282,32 @@ impl Trunc {
         Self::from_generators(unified, gens)
     }
 
+    /// Shift truncation remainder downward by a divisor's valuation:
+    /// dividing `O(x^n)` by a quantity of valuation `x^k` yields `O(x^{n-k})` (saturating at 0).
+    pub fn div_by_valuation(&self, val: &Valuation) -> Self {
+        if self.generators.is_empty()
+            || val.has_constant_term()
+            || val.support_ideal.generators.is_empty()
+        {
+            return self.clone();
+        }
+        let unified = self.vars.union(&val.support_ideal.vars);
+        let a = self.embed(&unified);
+        let d = val.support_ideal.embed(&unified);
+        let mut gens = Vec::with_capacity(a.len() * d.len());
+        for ga in &a {
+            for gd in &d {
+                let shifted: smallvec::SmallVec<[u32; 4]> =
+                    ga.0.iter()
+                        .zip(gd.0.iter())
+                        .map(|(&ea, &ed)| ea.saturating_sub(ed))
+                        .collect();
+                gens.push(ExponentVector(shifted));
+            }
+        }
+        Self::from_generators(unified, gens)
+    }
+
     /// Formal derivative with respect to `var`: drops the exponent of `var` by 1.
     pub fn derivative(&self, var: &str) -> Self {
         let Some(idx) = self.vars.index_of(var) else {
@@ -279,6 +342,20 @@ impl Trunc {
             }
         }
         Self::from_generators(VarSet { vars: new_vars }, gens)
+    }
+
+    /// Project out an extrapolated variable `var` for `estimate ... in var`:
+    /// generators involving `var` are absorbed into the epistemic source, while any
+    /// truncation ideal in the remaining variables is preserved.
+    pub fn extrapolate_var(&self, var: &str) -> Self {
+        self.substitute_zero(var)
+    }
+
+    /// True iff this ideal is the unit ideal $\langle 1 \rangle$ (contains the constant monomial $1$).
+    pub fn is_unit(&self) -> bool {
+        self.generators
+            .iter()
+            .any(|g| g.0.iter().all(|&exp| exp == 0))
     }
 }
 
@@ -618,6 +695,13 @@ impl Valuation {
     pub fn from_ideal(support_ideal: Trunc) -> Self {
         Self { support_ideal }
     }
+
+    /// True iff the valuation lower bound allows a nonzero constant term (valuation 0,
+    /// i.e. `support_ideal == ⟨1⟩`). Returns `false` for exact zero or any series
+    /// provably vanishing at the expansion point ($v \ge 1$).
+    pub fn has_constant_term(&self) -> bool {
+        self.support_ideal.is_unit()
+    }
 }
 
 impl Default for Valuation {
@@ -682,6 +766,27 @@ pub fn mul_err(a: &ValueInfo, b: &ValueInfo) -> Err {
     let term1 = a.err.trunc.mul_ideal(&b.valuation.support_ideal);
     let term2 = b.err.trunc.mul_ideal(&a.valuation.support_ideal);
     let term3 = a.err.trunc.mul_ideal(&b.err.trunc);
+    let trunc = term1.join(&term2).join(&term3);
+    let epi = a.err.epi.join(&b.err.epi);
+    Err { trunc, epi }
+}
+
+/// Arithmetic error propagation for division `a / b`.
+///
+/// Unlike multiplication, dividing by a positive-valuation quantity `b` shifts the
+/// truncation remainder *downward* (decreasing precision), never upward.
+pub fn div_err(a: &ValueInfo, b: &ValueInfo) -> Err {
+    if a.is_exact_zero && a.err.is_exact() {
+        return Err::exact();
+    }
+    let term1 = a.err.trunc.div_by_valuation(&b.valuation);
+    let b_rel = b
+        .err
+        .trunc
+        .div_by_valuation(&b.valuation)
+        .div_by_valuation(&b.valuation);
+    let term2 = b_rel.mul_ideal(&a.valuation.support_ideal);
+    let term3 = term1.mul_ideal(&b_rel);
     let trunc = term1.join(&term2).join(&term3);
     let epi = a.err.epi.join(&b.err.epi);
     Err { trunc, epi }

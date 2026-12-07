@@ -12,16 +12,17 @@ use smol_str::SmolStr;
 use weyl_canonical::{CRational, FermiPoly, FermiWord, OperatorAlgebra};
 use weyl_rep::{Auto, SymmetryGroup};
 
-/// A site written in a mapping: `sign · i + offset`, or a fixed site (`sign = 0`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A site written in a mapping: `sign · var + offset`, or a fixed site (`sign = 0`).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SitePat {
     sign: i64,
     offset: i64,
+    var: Option<SmolStr>,
 }
 
 impl SitePat {
-    fn at(&self, site: i64) -> i64 {
-        self.sign * site + self.offset
+    fn at(&self, site: i64) -> Option<i64> {
+        self.sign.checked_mul(site)?.checked_add(self.offset)
     }
 
     fn is_fixed(&self) -> bool {
@@ -100,12 +101,20 @@ fn parse_site(s: &str) -> Result<SitePat, String> {
         };
         let end = tail.find(['+', '-']).unwrap_or(tail.len());
         let (term, next) = tail.split_at(end);
-        let s = if neg { -1 } else { 1 };
-        if let Ok(n) = term.parse::<i64>() {
-            offset += s * n;
+        let s = if neg { -1i64 } else { 1i64 };
+        if !term.is_empty() && term.chars().all(|c| c.is_ascii_digit()) {
+            let n = term
+                .parse::<i64>()
+                .map_err(|_| format!("site index offset `{term}` overflows i64"))?;
+            let delta = s
+                .checked_mul(n)
+                .ok_or_else(|| format!("site index `{body}` overflows i64"))?;
+            offset = offset
+                .checked_add(delta)
+                .ok_or_else(|| format!("site index `{body}` overflows i64"))?;
         } else if !term.is_empty() && term.chars().all(|c| c.is_alphanumeric()) {
             if var.as_deref().is_some_and(|v| v != term) || sign != 0 {
-                return Err(format!("the site `{s}` uses more than one index"));
+                return Err(format!("the site `{body}` uses more than one index"));
             }
             var = Some(term.to_string());
             sign = s;
@@ -114,7 +123,11 @@ fn parse_site(s: &str) -> Result<SitePat, String> {
         }
         rest = next;
     }
-    Ok(SitePat { sign, offset })
+    Ok(SitePat {
+        sign,
+        offset,
+        var: var.map(SmolStr::new),
+    })
 }
 
 /// `c↑_i`, `c↓_{3−i}`.
@@ -226,10 +239,22 @@ pub(crate) fn parse_action(group: &SmolStr, with_desc: &str) -> Option<Result<Ra
                     ));
                 }
                 let image = parse_image(r)?;
-                if image.iter().any(|(_, _, s)| !s.is_fixed()) && site.is_fixed() {
+                if site.is_fixed() {
+                    if image.iter().any(|(_, _, s)| !s.is_fixed()) {
+                        return Err(format!(
+                            "`{}` has a fixed site but its image uses an index",
+                            l.trim()
+                        ));
+                    }
+                } else if let Some((_, _, bad)) = image
+                    .iter()
+                    .find(|(_, _, s)| !s.is_fixed() && s.var != site.var)
+                {
                     return Err(format!(
-                        "`{}` has a fixed site but its image uses an index",
-                        l.trim()
+                        "`{}` binds index `{}` but its image uses unbound index `{}`",
+                        l.trim(),
+                        site.var.as_deref().unwrap_or(""),
+                        bad.var.as_deref().unwrap_or("")
                     ));
                 }
                 maps.push(RawMap { field, site, image });
@@ -283,7 +308,12 @@ impl RawAction {
                         if !fields.contains(field) {
                             return Err(format!("`{field}` is not a fermion field"));
                         }
-                        let at = pat.at(site);
+                        let at = pat.at(site).ok_or_else(|| {
+                            format!(
+                                "`{}` sends `{}_{site}` to an overflowing site index on `{field}`",
+                                g.name, map.field
+                            )
+                        })?;
                         let to = mode(field, at).ok_or_else(|| {
                             format!(
                                 "`{}` sends `{}_{site}` to `{field}_{at}`, which is not a mode of the cluster",
@@ -317,16 +347,38 @@ mod tests {
 
     #[test]
     fn parses_site_patterns() {
-        assert_eq!(parse_site("i").unwrap(), SitePat { sign: 1, offset: 0 });
+        assert_eq!(
+            parse_site("i").unwrap(),
+            SitePat {
+                sign: 1,
+                offset: 0,
+                var: Some(SmolStr::new("i")),
+            }
+        );
         assert_eq!(
             parse_site("{3−i}").unwrap(),
             SitePat {
                 sign: -1,
-                offset: 3
+                offset: 3,
+                var: Some(SmolStr::new("i")),
             }
         );
-        assert_eq!(parse_site("{i+1}").unwrap(), SitePat { sign: 1, offset: 1 });
-        assert_eq!(parse_site("2").unwrap(), SitePat { sign: 0, offset: 2 });
+        assert_eq!(
+            parse_site("{i+1}").unwrap(),
+            SitePat {
+                sign: 1,
+                offset: 1,
+                var: Some(SmolStr::new("i")),
+            }
+        );
+        assert_eq!(
+            parse_site("2").unwrap(),
+            SitePat {
+                sign: 0,
+                offset: 2,
+                var: None,
+            }
+        );
         assert!(parse_site("{i+j}").is_err());
     }
 

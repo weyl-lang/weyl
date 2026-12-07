@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use rustc_hash::FxHashMap;
 use smol_str::SmolStr;
-use weyl_canonical::{Grade, PauliAxis};
+use weyl_canonical::PauliAxis;
 use weyl_syntax::{DiagCode, Diagnostic, Span};
 use weyl_topo::{AnyonId, AnyonSubgroup, AnyonTheory};
 use weyl_types::{
@@ -457,7 +457,7 @@ impl Elaborator {
                     .with_primary_label(span, "lattice too small for the support radius")
                     .with_help(format!(
                         "use a periodic size of at least {}",
-                        2 * self.r_max
+                        2 * i64::from(self.r_max)
                     )),
             );
         }
@@ -746,8 +746,8 @@ impl Elaborator {
                     },
                     reps: weyl_types::Reps {
                         pauli: grade.clone(),
-                        modes: false,
-                        parity: Grade::Even,
+                        factors: weyl_types::AlgFactors::PAULI,
+                        parity: weyl_types::ParitySet::Even,
                         anyon: charge,
                         spacetime: StrictIndices::default(),
                     },
@@ -838,7 +838,11 @@ impl Elaborator {
             Expr::Mul(a, b) => self
                 .eval_scalar_expr(*a, point, depth + 1)
                 .mul(self.eval_scalar_expr(*b, point, depth + 1)),
-            Expr::Div(a, _) => self.eval_scalar_expr(*a, point, depth + 1),
+            Expr::Div(a, b) => match self.eval_scalar_expr(*b, point, depth + 1) {
+                CoeffAt::Zero => CoeffAt::Unknown(SmolStr::new("<pole>")),
+                CoeffAt::Unknown(n) => CoeffAt::Unknown(n),
+                CoeffAt::NonZero => self.eval_scalar_expr(*a, point, depth + 1),
+            },
             Expr::Add(a, b) | Expr::Sub(a, b) => {
                 match (
                     self.eval_scalar_expr(*a, point, depth + 1),
@@ -1020,13 +1024,28 @@ impl Elaborator {
             return;
         }
 
-        // Evaluate each coefficient at θ and keep the surviving terms.
+        // Evaluate each coefficient at θ and combine signed coefficients of identical
+        // stabilizers so cancelled terms such as `H₀ - H₀` do not stay active.
         let point = parse_point(&point_text);
-        let mut active_terms: Vec<ActivePatchTerm> = Vec::new();
+        let mut active_by_key: Vec<(String, ActivePatchTerm, Option<crate::sir::ParamPoly>)> =
+            Vec::new();
         for term in &terms {
-            let value = term.coeffs.iter().fold(CoeffAt::NonZero, |acc, c| {
+            let mut value = term.coeffs.iter().fold(CoeffAt::NonZero, |acc, c| {
                 acc.mul(self.eval_scalar(c, &point))
             });
+            for &denom in &term.recip_coeffs {
+                match self.eval_scalar_expr(denom, &point, 0) {
+                    CoeffAt::Zero => {
+                        value = CoeffAt::Unknown(SmolStr::new("<pole>"));
+                        break;
+                    }
+                    CoeffAt::Unknown(n) => {
+                        value = CoeffAt::Unknown(n);
+                        break;
+                    }
+                    CoeffAt::NonZero => {}
+                }
+            }
             match value {
                 CoeffAt::Zero => continue,
                 CoeffAt::Unknown(param) => {
@@ -1051,14 +1070,68 @@ impl Elaborator {
                 CoeffAt::NonZero => {}
             }
 
+            let signed_poly = query::coeff_poly(&self.module, term).map(|mut p| {
+                let is_family = matches!(&self.module.exprs[term.body], Expr::Ref { name, .. } if self.family_by_name(name).is_some());
+                if !is_family
+                    && let Some((weyl_canonical::Phase::MinusOne, _)) =
+                        query::pauli_expr_phase(&self.module, term.body, 0)
+                {
+                    p = crate::sir::ParamPoly {
+                        terms: p
+                            .terms
+                            .into_iter()
+                            .map(|(m, c)| (m, -c))
+                            .collect(),
+                    };
+                }
+                p
+            });
+            let push_or_combine =
+                |active_by_key: &mut Vec<(
+                    String,
+                    ActivePatchTerm,
+                    Option<crate::sir::ParamPoly>,
+                )>,
+                 key: String,
+                 patch_term: ActivePatchTerm,
+                 poly: Option<crate::sir::ParamPoly>| {
+                    if let Some((_, _, slot_poly)) =
+                        active_by_key.iter_mut().find(|(k, _, _)| *k == key)
+                    {
+                        if let (Some(a), Some(b)) = (slot_poly.as_ref(), poly.as_ref()) {
+                            let mut map: BTreeMap<BTreeMap<SmolStr, u32>, weyl_num::Rational> =
+                                BTreeMap::new();
+                            for (m, c) in a.terms.iter().chain(b.terms.iter()) {
+                                let e = map
+                                    .entry(m.clone())
+                                    .or_insert_with(weyl_num::Rational::zero);
+                                *e = e.clone() + c.clone();
+                            }
+                            *slot_poly = Some(crate::sir::ParamPoly {
+                                terms: map.into_iter().filter(|(_, c)| !c.is_zero()).collect(),
+                            });
+                        } else {
+                            *slot_poly = None;
+                        }
+                    } else {
+                        active_by_key.push((key, patch_term, poly));
+                    }
+                };
+
             if let Expr::Ref { name, .. } = &self.module.exprs[term.body]
                 && let Some(fam) = self.family_by_name(name)
             {
-                active_terms.push(ActivePatchTerm {
-                    family: fam.name.clone(),
-                    templates_by_region: fam.templates.clone(),
-                    y_domain: fam.y_domain,
-                });
+                let key = format!("fam:{}", fam.name);
+                push_or_combine(
+                    &mut active_by_key,
+                    key,
+                    ActivePatchTerm {
+                        family: fam.name.clone(),
+                        templates_by_region: fam.templates.clone(),
+                        y_domain: fam.y_domain,
+                    },
+                    signed_poly,
+                );
                 continue;
             }
 
@@ -1091,14 +1164,25 @@ impl Elaborator {
                 );
                 return;
             };
-            active_terms.push(ActivePatchTerm {
-                family: term.name.clone(),
-                templates_by_region: BTreeMap::from([(row_region, grade)]),
-                y_domain: YDomain::SingleRow {
-                    at_top: row_region == TOP,
+            let key = format!("bare:{}:{:?}", row_region.0, grade);
+            push_or_combine(
+                &mut active_by_key,
+                key,
+                ActivePatchTerm {
+                    family: term.name.clone(),
+                    templates_by_region: BTreeMap::from([(row_region, grade)]),
+                    y_domain: YDomain::SingleRow {
+                        at_top: row_region == TOP,
+                    },
                 },
-            });
+                signed_poly,
+            );
         }
+        let active_terms: Vec<ActivePatchTerm> = active_by_key
+            .into_iter()
+            .filter(|(_, _, poly)| !matches!(poly, Some(p) if p.terms.is_empty()))
+            .map(|(_, term, _)| term)
+            .collect();
 
         // Bulk anchors: one bulk stabilizer per anyon-labelled family, on the bulk row.
         let anchor_row = self.bulk_row();
@@ -1108,22 +1192,18 @@ impl Elaborator {
                 continue;
             }
             if let Some(tmpl) = fam.templates_by_region.get(&BULK) {
-                let shifted = PauliGrade {
-                    factors: tmpl
-                        .factors
-                        .iter()
-                        .map(|((off, sub), &ax)| {
-                            (
-                                (
-                                    CellOffset::new(off.0[0], off.0[1] + anchor_row),
-                                    sub.clone(),
-                                ),
-                                ax,
-                            )
-                        })
-                        .collect(),
-                };
-                anchors.push((shifted, fam.excitation));
+                let mut factors = BTreeMap::new();
+                let mut ok = true;
+                for ((off, sub), &ax) in &tmpl.factors {
+                    let Some(y) = off.0[1].checked_add(anchor_row) else {
+                        ok = false;
+                        break;
+                    };
+                    factors.insert((CellOffset::new(off.0[0], y), sub.clone()), ax);
+                }
+                if ok {
+                    anchors.push((PauliGrade { factors }, fam.excitation));
+                }
             }
         }
 

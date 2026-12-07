@@ -61,6 +61,8 @@ const VOCABULARY: &[&str] = &[
     "boundary",
     "terms",
     "dual",
+    "duality",
+    "↦",
     "integrate",
     "out",
     "paramagnet",

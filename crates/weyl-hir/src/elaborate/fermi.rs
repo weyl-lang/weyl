@@ -369,7 +369,7 @@ impl Cluster {
     fn mode(&self, species: &SmolStr, site: i64) -> Option<u32> {
         let s = self.species.iter().position(|x| x == species)? as i64;
         let site0 = if self.periodic {
-            (site - 1).rem_euclid(self.n_sites)
+            ((i128::from(site) - 1).rem_euclid(i128::from(self.n_sites))) as i64
         } else if (1..=self.n_sites).contains(&site) {
             site - 1
         } else {
@@ -442,9 +442,9 @@ impl Elaborator {
                 })
         };
         match site {
-            SiteExpr::Indexed { prefix, var, delta } if prefix == var => {
-                Ok(lookup(var)? + i64::from(*delta))
-            }
+            SiteExpr::Indexed { prefix, var, delta } if prefix == var => lookup(var)?
+                .checked_add(i64::from(*delta))
+                .ok_or_else(|| format!("site index `{var}` + {delta} overflows i64")),
             SiteExpr::Indexed { prefix, .. } => {
                 Err(format!("`{prefix}_…` is not a site of the chain"))
             }
@@ -514,9 +514,60 @@ impl Elaborator {
                     x.commutator(&y)
                 }
             }
-            Expr::Sum { binder, body, .. } => {
+            Expr::Sum {
+                binder,
+                domain,
+                body,
+            } => {
+                let sites: Vec<i64> = match domain {
+                    crate::DomainExpr::Named(name)
+                        if name == binder
+                            || super::site_lattice(name) == self.geom.name.as_str() =>
+                    {
+                        (1..=cluster.n_sites).collect()
+                    }
+                    crate::DomainExpr::Named(name) => {
+                        let trimmed = name
+                            .trim()
+                            .trim_start_matches('{')
+                            .trim_end_matches('}')
+                            .trim();
+                        if let Some((a, b)) = trimmed
+                            .split_once("..=")
+                            .or_else(|| trimmed.split_once(".."))
+                        {
+                            let inclusive = trimmed.contains("..=");
+                            let start = a.trim().parse::<i64>().map_err(|_| {
+                                format!("unsupported sum domain `{name}` on finite cluster")
+                            })?;
+                            let end = b.trim().parse::<i64>().map_err(|_| {
+                                format!("unsupported sum domain `{name}` on finite cluster")
+                            })?;
+                            if inclusive {
+                                (start..=end).collect()
+                            } else {
+                                (start..end).collect()
+                            }
+                        } else if let Ok(k) = trimmed.parse::<i64>() {
+                            vec![k]
+                        } else {
+                            let parts: Result<Vec<i64>, _> = trimmed
+                                .split(',')
+                                .map(|p| p.trim().parse::<i64>())
+                                .collect();
+                            parts.map_err(|_| {
+                                format!("unsupported sum domain `{name}` on finite cluster")
+                            })?
+                        }
+                    }
+                    _ => {
+                        return Err(format!(
+                            "unsupported sum domain `{domain:?}` on finite cluster"
+                        ));
+                    }
+                };
                 let mut total = SymFermi::zero();
-                for site in 1..=cluster.n_sites {
+                for site in sites {
                     env.push((binder.clone(), site));
                     let term = self.cluster_nf(*body, env, cluster, table, d);
                     env.pop();
@@ -661,14 +712,60 @@ impl Elaborator {
             ));
             return;
         }
-        let order = trunc
+        if !trunc.vars.is_empty() {
+            let missing: Vec<&str> = perturbations
+                .iter()
+                .map(|(n, _)| n.as_str())
+                .filter(|n| trunc.vars.index_of(n).is_none())
+                .collect();
+            let extra: Vec<&str> = trunc
+                .vars
+                .vars
+                .iter()
+                .map(SmolStr::as_str)
+                .filter(|v| !perturbations.iter().any(|(n, _)| n.as_str() == *v))
+                .collect();
+            if !missing.is_empty() || !extra.is_empty() {
+                let mut detail = Vec::new();
+                if !missing.is_empty() {
+                    detail.push(format!(
+                        "perturbation parameter(s) {} are not bounded by the truncation ideal",
+                        missing.join(", ")
+                    ));
+                }
+                if !extra.is_empty() {
+                    detail.push(format!(
+                        "truncation parameter(s) {} do not appear in the perturbation",
+                        extra.join(", ")
+                    ));
+                }
+                self.diagnostics.push(fail(
+                    DiagCode::E0412,
+                    format!("`{name}`: {}", detail.join("; ")),
+                    "mismatched expansion parameter",
+                    "expand to a remainder ideal over the same small parameters that appear in V",
+                ));
+                return;
+            }
+        }
+        let min_rem_degree = trunc
             .generators
             .iter()
             .map(|g| g.total_degree())
             .min()
-            .unwrap_or(3)
-            .saturating_sub(1)
-            .max(1);
+            .unwrap_or(3);
+        if min_rem_degree <= 1 {
+            self.diagnostics.push(fail(
+                DiagCode::E0412,
+                format!(
+                    "`{name}`: Schrieffer–Wolff expansion requires a truncation remainder of order at least 2 (got {min_rem_degree})"
+                ),
+                "truncation order too low",
+                "specify a remainder of order at least 2, such as `to O(t²)`",
+            ));
+            return;
+        }
+        let order = min_rem_degree - 1;
         // A declared symmetry of H₀ under which every V_j transforms by a one-dimensional
         // representation χ_j grades the expansion: the order-e term transforms by Π χ_j^{e_j},
         // so H_eff can be reduced onto the operators of those characters.
@@ -848,11 +945,24 @@ impl Elaborator {
             } else {
                 format!(" (the part multiplying {params})")
             };
-            let ranks = weyl_rep::spin::tensor_ranks(&doublets, piece);
+            let fmt_half = |twice: i64| -> String {
+                if twice % 2 == 0 {
+                    format!("{}", twice / 2)
+                } else {
+                    format!("{twice}/2")
+                }
+            };
+            let ranks = weyl_rep::spin::tensor_ranks_doubled(&doublets, piece);
             let parts: Vec<String> = ranks
                 .iter()
-                .filter(|(_, k)| **k > 0)
-                .map(|(q, k)| format!("rank ≤ {k} with ΔS^z = {q}"))
+                .filter(|(_, k2)| **k2 > 0)
+                .map(|(q2, k2)| {
+                    format!(
+                        "rank ≤ {} with ΔS^z = {}",
+                        fmt_half(i64::from(*k2)),
+                        fmt_half(*q2)
+                    )
+                })
                 .collect();
             let names = cluster.mode_names();
             let commutator = doublets

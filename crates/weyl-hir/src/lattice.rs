@@ -444,7 +444,7 @@ impl Lattice {
     /// Height of the reference strip for support radius `r_max`: every row closer than
     /// `r_max` to an open end is its own class, and at least one bulk row remains.
     pub fn ref_height(&self, r_max: i32) -> i32 {
-        (2 * r_max.max(1) + 1).max(3)
+        r_max.max(1).saturating_mul(2).saturating_add(1).max(3)
     }
 
     /// Region class of row `y` on a reference strip of height `w` (rows
@@ -593,7 +593,13 @@ impl Lattice {
             if !self.is_sublattice(label) {
                 return Err(IndexError::UnknownSublattice(label.clone()));
             }
-            let row = y + off.0[1];
+            let row_i64 = i64::from(y) + i64::from(off.0[1]);
+            let Ok(row) = i32::try_from(row_i64) else {
+                return Err(IndexError::CrossesBoundary {
+                    label: label.clone(),
+                    row: if row_i64 < 0 { i32::MIN } else { i32::MAX },
+                });
+            };
             if !self.site_exists(label, row, w) {
                 return Err(IndexError::CrossesBoundary {
                     label: label.clone(),
@@ -609,7 +615,7 @@ impl Lattice {
     pub fn check_self_overlap(&self, r_max: i32) -> Result<(), IndexError> {
         if self.periodic_x()
             && let Some(Extent::Fixed(size)) = self.circumference
-            && size < 2 * r_max
+            && i64::from(size) < 2 * i64::from(r_max)
         {
             return Err(IndexError::SelfOverlap {
                 extent: r_max,
@@ -618,7 +624,7 @@ impl Lattice {
         }
         if !self.open_y()
             && let Some(Extent::Fixed(size)) = self.height
-            && size < 2 * r_max
+            && i64::from(size) < 2 * i64::from(r_max)
         {
             return Err(IndexError::SelfOverlap {
                 extent: r_max,
@@ -652,10 +658,10 @@ impl Lattice {
 
 /// Horizontal and vertical extent (in cells) of a set of templates.
 pub fn extents<'a>(grades: impl Iterator<Item = &'a PauliGrade>) -> (i32, i32) {
-    let (mut dx, mut dy) = (0, 0);
+    let (mut dx, mut dy) = (0i64, 0i64);
     for g in grades {
-        let xs = g.factors.keys().map(|(off, _)| off.0[0]);
-        let ys = g.factors.keys().map(|(off, _)| off.0[1]);
+        let xs = g.factors.keys().map(|(off, _)| i64::from(off.0[0]));
+        let ys = g.factors.keys().map(|(off, _)| i64::from(off.0[1]));
         if let (Some(lo), Some(hi)) = (xs.clone().min(), xs.max()) {
             dx = dx.max(hi - lo);
         }
@@ -663,7 +669,10 @@ pub fn extents<'a>(grades: impl Iterator<Item = &'a PauliGrade>) -> (i32, i32) {
             dy = dy.max(hi - lo);
         }
     }
-    (dx, dy)
+    (
+        i32::try_from(dx).unwrap_or(i32::MAX),
+        i32::try_from(dy).unwrap_or(i32::MAX),
+    )
 }
 
 #[cfg(test)]

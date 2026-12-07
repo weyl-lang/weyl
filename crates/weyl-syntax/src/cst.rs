@@ -139,6 +139,21 @@ pub struct GreenNode {
     pub children: Vec<GreenElement>,
 }
 
+impl Drop for GreenNode {
+    fn drop(&mut self) {
+        // Iteratively drain unique child subtrees so dropping deep flat operator spines
+        // never overflows the native call stack.
+        let mut stack = std::mem::take(&mut self.children);
+        while let Some(elem) = stack.pop() {
+            if let GreenElement::Node(arc) = elem
+                && let Ok(mut node) = Arc::try_unwrap(arc)
+            {
+                stack.extend(std::mem::take(&mut node.children));
+            }
+        }
+    }
+}
+
 impl GreenNode {
     pub fn new(kind: SyntaxKind, children: Vec<GreenElement>) -> Arc<Self> {
         let text_len = children.iter().map(GreenElement::text_len).sum();
@@ -150,9 +165,12 @@ impl GreenNode {
     }
 
     pub fn write_text(&self, out: &mut String) {
-        for child in &self.children {
-            match child {
-                GreenElement::Node(n) => n.write_text(out),
+        let mut stack: Vec<&GreenElement> = self.children.iter().rev().collect();
+        while let Some(elem) = stack.pop() {
+            match elem {
+                GreenElement::Node(n) => {
+                    stack.extend(n.children.iter().rev());
+                }
                 GreenElement::Token(t) => out.push_str(&t.text),
             }
         }
@@ -335,9 +353,12 @@ impl SyntaxNode {
     }
 
     fn collect_tokens(&self, out: &mut Vec<SyntaxToken>) {
-        for elem in self.children_with_tokens() {
+        let mut stack: Vec<SyntaxElement> = self.children_with_tokens().into_iter().rev().collect();
+        while let Some(elem) = stack.pop() {
             match elem {
-                SyntaxElement::Node(n) => n.collect_tokens(out),
+                SyntaxElement::Node(n) => {
+                    stack.extend(n.children_with_tokens().into_iter().rev());
+                }
                 SyntaxElement::Token(t) => out.push(t),
             }
         }
@@ -346,29 +367,23 @@ impl SyntaxNode {
     /// Pretty-print the CST structure (for `weylc dump-ir --emit cst`).
     pub fn dump_tree(&self) -> String {
         let mut out = String::new();
-        self.write_tree(&mut out, 0);
-        out
-    }
-
-    fn write_tree(&self, out: &mut String, indent: usize) {
-        let (s, e) = self.text_range();
-        let _ = writeln!(out, "{:indent$}{:?}@{s}..{e}", "", self.kind());
-        for elem in self.children_with_tokens() {
+        let mut stack: Vec<(SyntaxElement, usize)> = vec![(SyntaxElement::Node(self.clone()), 0)];
+        while let Some((elem, indent)) = stack.pop() {
             match elem {
-                SyntaxElement::Node(n) => n.write_tree(out, indent + 2),
+                SyntaxElement::Node(n) => {
+                    let (s, e) = n.text_range();
+                    let _ = writeln!(out, "{:indent$}{:?}@{s}..{e}", "", n.kind());
+                    for child in n.children_with_tokens().into_iter().rev() {
+                        stack.push((child, indent + 2));
+                    }
+                }
                 SyntaxElement::Token(t) => {
-                    let (ts, te) = t.text_range();
-                    let _ = writeln!(
-                        out,
-                        "{:w$}{:?}@{ts}..{te} {:?}",
-                        "",
-                        t.kind(),
-                        t.text(),
-                        w = indent + 2
-                    );
+                    let (s, e) = t.text_range();
+                    let _ = writeln!(out, "{:indent$}{:?}@{s}..{e} {:?}", "", t.kind(), t.text());
                 }
             }
         }
+        out
     }
 }
 

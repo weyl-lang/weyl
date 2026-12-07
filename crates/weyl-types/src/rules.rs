@@ -2,7 +2,7 @@
 //! `T-Scale`, `T-Comm`, `T-Ham`, `T-Pcut`).
 
 use smol_str::SmolStr;
-use weyl_canonical::{Grade, PauliAxis, Phase};
+use weyl_canonical::{PauliAxis, Phase};
 use weyl_syntax::{DiagCode, Diagnostic, Span};
 
 use weyl_topo::AnyonTheory;
@@ -172,6 +172,14 @@ pub fn synth_add_in_units(
     let a = interner.get_op(lhs_id).clone();
     let b = interner.get_op(rhs_id).clone();
 
+    if a.alg != b.alg {
+        return Err(Diagnostic::error(
+            DiagCode::E0101,
+            "cannot add operators from incompatible algebras",
+        )
+        .with_primary_label(span, "algebra mismatch"));
+    }
+
     let op = OpTy {
         alg: a.alg,
         supp: a.supp.union(&b.supp),
@@ -209,7 +217,7 @@ pub fn synth_scale(
     if coeff_class == ScalarClass::PureImaginary {
         op.reps.spacetime.t_parity = op.reps.spacetime.t_parity.map(Parity::flip);
     } else if coeff_class == ScalarClass::Complex {
-        op.reps.spacetime.t_parity = None;
+        op.reps.spacetime.t_parity = Some(Parity::Mixed);
     }
     let id = interner.intern_op(op);
     let err = mul_err(
@@ -251,6 +259,53 @@ pub fn synth_comm_in<T: AnyonTheory>(
     anti: bool,
     span: Span,
 ) -> Result<(Typed, Option<bool>), Diagnostic> {
+    if let Some((alg_a, st_a, alg_b, st_b)) = match (&lhs.ty, &rhs.ty) {
+        (
+            Ty::Zero(crate::ty::ZeroOf::Op {
+                alg: alg_a,
+                spacetime: st_a,
+            }),
+            Ty::Zero(crate::ty::ZeroOf::Op {
+                alg: alg_b,
+                spacetime: st_b,
+            }),
+        ) => Some((*alg_a, (**st_a).clone(), *alg_b, (**st_b).clone())),
+        (
+            Ty::Zero(crate::ty::ZeroOf::Op {
+                alg: alg_a,
+                spacetime: st_a,
+            }),
+            Ty::Ham(crate::ty::HamTy::Op(rhs_id)),
+        ) => {
+            let b = interner.get_op(*rhs_id);
+            Some((*alg_a, (**st_a).clone(), b.alg, b.reps.spacetime.clone()))
+        }
+        (
+            Ty::Ham(crate::ty::HamTy::Op(lhs_id)),
+            Ty::Zero(crate::ty::ZeroOf::Op {
+                alg: alg_b,
+                spacetime: st_b,
+            }),
+        ) => {
+            let a = interner.get_op(*lhs_id);
+            Some((a.alg, a.reps.spacetime.clone(), *alg_b, (**st_b).clone()))
+        }
+        _ => None,
+    } {
+        if alg_a != alg_b {
+            return Err(Diagnostic::error(
+                DiagCode::E0101,
+                "cannot take bracket of operators from incompatible algebras",
+            )
+            .with_primary_label(span, "algebra mismatch"));
+        }
+        let err = mul_err(
+            &ValueInfo::with_err(lhs.err.clone(), Valuation::constant()),
+            &ValueInfo::with_err(rhs.err.clone(), Valuation::constant()),
+        );
+        let spacetime = st_a.mul(&st_b);
+        return Ok((Typed::new(Ty::op_zero(alg_a, spacetime), err), Some(true)));
+    }
     let (Some(lhs_id), Some(rhs_id)) = (lhs.ty.as_op(), rhs.ty.as_op()) else {
         return Err(Diagnostic::error(
             DiagCode::E0101,
@@ -261,6 +316,14 @@ pub fn synth_comm_in<T: AnyonTheory>(
     let a = interner.get_op(lhs_id).clone();
     let b = interner.get_op(rhs_id).clone();
 
+    if a.alg != b.alg {
+        return Err(Diagnostic::error(
+            DiagCode::E0101,
+            "cannot take bracket of operators from incompatible algebras",
+        )
+        .with_primary_label(span, "algebra mismatch"));
+    }
+
     let is_zero = a.reps.bracket_vanishes(&b.reps, anti);
 
     if is_zero == Some(true) {
@@ -268,7 +331,8 @@ pub fn synth_comm_in<T: AnyonTheory>(
             &ValueInfo::with_err(lhs.err.clone(), Valuation::constant()),
             &ValueInfo::with_err(rhs.err.clone(), Valuation::constant()),
         );
-        return Ok((Typed::new(Ty::Zero, err), Some(true)));
+        let spacetime = a.reps.spacetime.mul(&b.reps.spacetime);
+        return Ok((Typed::new(Ty::op_zero(a.alg, spacetime), err), Some(true)));
     }
 
     let prod = synth_mul_in(interner, theory, lhs, rhs, span)?;
@@ -317,7 +381,7 @@ pub fn check_hermitian_local(
         diags.push(d);
     }
 
-    if op.reps.parity != Grade::Even {
+    if !op.reps.parity.is_even() {
         diags.push(
             Diagnostic::error(
                 DiagCode::E0305,
@@ -401,7 +465,7 @@ pub fn check_pcut(
             let tj = &h0_terms[j];
             let op_i = interner.get_op(ti.op_ty);
             let op_j = interner.get_op(tj.op_ty);
-            if op_i.reps.modes && op_j.reps.modes {
+            if op_i.reps.has_modes() && op_j.reps.has_modes() {
                 diags.push(
                     Diagnostic::error(DiagCode::E0413, "the terms of H₀ are not shown to commute")
                         .with_primary_label(
@@ -490,12 +554,15 @@ impl UnitContext {
 
     /// Add an arbitrary rank-`k` integer exponent relation `rel = 0` in the quotient.
     pub fn add_relation_vec(&mut self, mut r: Vec<i64>) {
+        let Some(mut r_piv) = r.iter().position(|&v| v != 0) else {
+            return;
+        };
         for idx in 0..self.echelon.len() {
             let piv = self.echelon[idx].0;
-            if piv >= r.len() {
-                r.resize(piv + 1, 0);
+            if r_piv < piv {
+                break;
             }
-            if r[piv] == 0 {
+            if r_piv > piv {
                 continue;
             }
             let max_len = r.len().max(self.echelon[idx].1.len());
@@ -515,16 +582,18 @@ impl UnitContext {
             }
             self.echelon[idx].1 = new_erow;
             r = new_r;
-        }
-        if let Some(piv) = r.iter().position(|&v| v != 0) {
-            if r[piv] < 0 {
-                for v in &mut r {
-                    *v = -*v;
-                }
+            match r.iter().position(|&v| v != 0) {
+                Some(p) => r_piv = p,
+                None => return,
             }
-            self.echelon.push((piv, r));
-            self.echelon.sort_by_key(|(p, _)| *p);
         }
+        if r[r_piv] < 0 {
+            for v in &mut r {
+                *v = -*v;
+            }
+        }
+        self.echelon.push((r_piv, r));
+        self.echelon.sort_by_key(|(p, _)| *p);
     }
 
     pub fn is_in_span_vec(&self, v: &[i64]) -> bool {
@@ -618,23 +687,41 @@ pub fn check_strict_add(
         )
         .with_primary_label(span, "polar/axial mismatch"));
     }
-    if let (Some(ta), Some(tb)) = (lhs.t_parity, rhs.t_parity)
-        && ta != tb
-    {
-        return Err(Diagnostic::error(
-            DiagCode::E0520,
-            format!("time-reversal parity mismatch in addition: 𝒯-{ta} vs 𝒯-{tb}"),
-        )
-        .with_primary_label(span, "𝒯-parity mismatch"));
+    match (lhs.t_parity, rhs.t_parity) {
+        (Some(Parity::Mixed), Some(Parity::Even | Parity::Odd))
+        | (Some(Parity::Even | Parity::Odd), Some(Parity::Mixed)) => {
+            return Err(Diagnostic::error(
+                DiagCode::E0520,
+                "cannot add a term with definite 𝒯-parity to one with mixed/broken 𝒯-parity",
+            )
+            .with_primary_label(span, "mixed 𝒯-parity"));
+        }
+        (Some(ta), Some(tb)) if ta != tb => {
+            return Err(Diagnostic::error(
+                DiagCode::E0520,
+                format!("time-reversal parity mismatch in addition: 𝒯-{ta} vs 𝒯-{tb}"),
+            )
+            .with_primary_label(span, "𝒯-parity mismatch"));
+        }
+        _ => {}
     }
-    if let (Some(pa), Some(pb)) = (lhs.p_parity, rhs.p_parity)
-        && pa != pb
-    {
-        return Err(Diagnostic::error(
-            DiagCode::E0520,
-            format!("spatial-inversion parity mismatch in addition: 𝒫-{pa} vs 𝒫-{pb}"),
-        )
-        .with_primary_label(span, "𝒫-parity mismatch"));
+    match (lhs.p_parity, rhs.p_parity) {
+        (Some(Parity::Mixed), Some(Parity::Even | Parity::Odd))
+        | (Some(Parity::Even | Parity::Odd), Some(Parity::Mixed)) => {
+            return Err(Diagnostic::error(
+                DiagCode::E0520,
+                "cannot add a term with definite 𝒫-parity to one with mixed/broken 𝒫-parity",
+            )
+            .with_primary_label(span, "mixed 𝒫-parity"));
+        }
+        (Some(pa), Some(pb)) if pa != pb => {
+            return Err(Diagnostic::error(
+                DiagCode::E0520,
+                format!("spatial-inversion parity mismatch in addition: 𝒫-{pa} vs 𝒫-{pb}"),
+            )
+            .with_primary_label(span, "𝒫-parity mismatch"));
+        }
+        _ => {}
     }
     for (key, va) in lhs.extra.iter().chain(&rhs.extra) {
         if va.is_conflict() {
@@ -646,14 +733,35 @@ pub fn check_strict_add(
         }
     }
     for (key, va) in &lhs.extra {
-        if let Some(vb) = rhs.extra.get(key)
-            && va != vb
-        {
+        match rhs.extra.get(key) {
+            Some(vb) if va != vb => {
+                return Err(Diagnostic::error(
+                    DiagCode::E0510,
+                    format!("strict index `{key}` mismatch in addition: {va:?} vs {vb:?}"),
+                )
+                .with_primary_label(span, "incompatible strict index"));
+            }
+            None if !va.is_identity() => {
+                return Err(Diagnostic::error(
+                    DiagCode::E0510,
+                    format!(
+                        "strict index `{key}` is non-trivial ({va:?}) on only one side of addition"
+                    ),
+                )
+                .with_primary_label(span, "missing strict index on right operand"));
+            }
+            _ => {}
+        }
+    }
+    for (key, vb) in &rhs.extra {
+        if !lhs.extra.contains_key(key) && !vb.is_identity() {
             return Err(Diagnostic::error(
                 DiagCode::E0510,
-                format!("strict index `{key}` mismatch in addition: {va:?} vs {vb:?}"),
+                format!(
+                    "strict index `{key}` is non-trivial ({vb:?}) on only one side of addition"
+                ),
             )
-            .with_primary_label(span, "incompatible strict index"));
+            .with_primary_label(span, "missing strict index on left operand"));
         }
     }
     let mut extra = lhs.extra.clone();
@@ -665,10 +773,12 @@ pub fn check_strict_add(
         vector_kind: lhs.vector_kind,
         t_parity: match (lhs.t_parity, rhs.t_parity) {
             (Some(a), Some(b)) if a == b => Some(a),
+            (Some(a), None) | (None, Some(a)) => Some(a),
             _ => None,
         },
         p_parity: match (lhs.p_parity, rhs.p_parity) {
             (Some(a), Some(b)) if a == b => Some(a),
+            (Some(a), None) | (None, Some(a)) => Some(a),
             _ => None,
         },
         extra,
@@ -687,21 +797,35 @@ pub fn check_scalar_add(
 }
 
 /// Validate a transcendental function argument (`cos`, `sin`, `tan`, `exp`, `log`):
-/// dimensionless (`E0510`), scalar (`E0521`), and non-`Zero` for `log` (`E0530`).
+/// dimensionless (`E0510`), scalar (`E0521`), and non-`Zero @ Exact` / nonzero constant term
+/// for `log` (`E0530`).
 #[allow(clippy::result_large_err)]
 pub fn check_transcendental_arg(
     units: &UnitContext,
     fn_name: &str,
-    arg_ty: &Ty,
+    arg: &Typed,
     arg_strict: &StrictIndices,
     span: Span,
 ) -> Result<StrictIndices, Diagnostic> {
-    if fn_name == "log" && matches!(arg_ty, Ty::Zero) {
+    if fn_name == "log" && arg.ty.is_zero() && arg.err.is_exact() {
         return Err(Diagnostic::error(
             DiagCode::E0530,
             "logarithm of a symmetry-forbidden Zero quantity",
         )
-        .with_primary_label(span, "argument to `log` has type Zero"));
+        .with_primary_label(span, "argument to `log` has type Zero @ exact"));
+    }
+    if fn_name == "log"
+        && let Ty::Series { val, .. } = &arg.ty
+        && !val.has_constant_term()
+    {
+        return Err(Diagnostic::error(
+            DiagCode::E0530,
+            "formal logarithm requires a series with nonzero constant term (valuation 0)",
+        )
+        .with_primary_label(
+            span,
+            "series vanishes at expansion point; log is not a formal power series",
+        ));
     }
     if !units.is_dimensionless(&arg_strict.dim) {
         return Err(Diagnostic::error(
@@ -723,18 +847,48 @@ pub fn check_transcendental_arg(
         )
         .with_primary_label(span, "non-scalar argument"));
     }
-    Ok(StrictIndices::scalar_even([0, 0, 0, 0]))
+    let map_parity = |p: Option<Parity>| match fn_name {
+        // Odd functions: f(-x) = -f(x) preserve parity.
+        "sin" | "tan" | "sinh" => p.or(Some(Parity::Even)),
+        // Even functions: f(-x) = f(x) turn both Even and Odd into Even; Mixed stays Mixed.
+        "cos" | "cosh" => match p {
+            Some(Parity::Mixed) => Some(Parity::Mixed),
+            _ => Some(Parity::Even),
+        },
+        // Neither even nor odd (exp, log, etc.): Even stays Even; Odd or Mixed becomes Mixed.
+        _ => match p {
+            Some(Parity::Odd | Parity::Mixed) => Some(Parity::Mixed),
+            _ => Some(Parity::Even),
+        },
+    };
+    let mut out = StrictIndices::scalar_even([0, 0, 0, 0]);
+    out.t_parity = map_parity(arg_strict.t_parity);
+    out.p_parity = map_parity(arg_strict.p_parity);
+    Ok(out)
 }
 
-/// Reject division by a symmetry-forbidden `Ty::Zero` value (`E0530`).
+/// Reject division by an exact `Zero` quantity or a formal series vanishing at the
+/// expansion point (`E0530`).
 #[allow(clippy::result_large_err)]
-pub fn check_div_operand(rhs_ty: &Ty, span: Span) -> Result<(), Diagnostic> {
-    if matches!(rhs_ty, Ty::Zero) {
+pub fn check_div_operand(rhs: &Typed, span: Span) -> Result<(), Diagnostic> {
+    if rhs.ty.is_zero() && rhs.err.is_exact() {
         return Err(Diagnostic::error(
             DiagCode::E0530,
             "division by a symmetry-forbidden Zero quantity",
         )
-        .with_primary_label(span, "divisor has type Zero"));
+        .with_primary_label(span, "divisor has type Zero @ exact"));
+    }
+    if let Ty::Series { val, .. } = &rhs.ty
+        && !val.has_constant_term()
+    {
+        return Err(Diagnostic::error(
+            DiagCode::E0530,
+            "formal division requires a series with nonzero constant term (valuation 0)",
+        )
+        .with_primary_label(
+            span,
+            "series vanishes at expansion point; inverse is a Laurent series",
+        ));
     }
     Ok(())
 }
@@ -749,7 +903,7 @@ pub fn check_symmetry_invariance(
     span: Span,
 ) -> Result<(), Diagnostic> {
     if sym.has_inversion
-        && (strict.p_parity == Some(Parity::Odd)
+        && (matches!(strict.p_parity, Some(Parity::Odd | Parity::Mixed))
             || matches!(
                 strict.vector_kind,
                 VectorKind::Polar | VectorKind::PseudoScalar
@@ -758,33 +912,36 @@ pub fn check_symmetry_invariance(
         return Err(Diagnostic::error(
             DiagCode::E0520,
             format!(
-                "`{label}` is 𝒫-odd and breaks inversion symmetry declared in `{}`",
+                "`{label}` is not 𝒫-even and breaks inversion symmetry declared in `{}`",
                 sym.name
             ),
         )
-        .with_primary_label(span, "𝒫-odd term violates symmetry")
+        .with_primary_label(span, "term violates inversion symmetry")
         .with_reasoning(
             "T-Sym",
             Some(span),
             format!(
-                "strict indices carry {:?} / p_parity={:?}, which transforms non-trivially under 𝒫 ∈ {}",
+                "strict indices carry {:?} / p_parity={:?}, which is not invariant under 𝒫 ∈ {}",
                 strict.vector_kind, strict.p_parity, sym.name
             ),
         ));
     }
-    if sym.has_time_reversal && strict.t_parity == Some(Parity::Odd) {
+    if sym.has_time_reversal && matches!(strict.t_parity, Some(Parity::Odd | Parity::Mixed)) {
         return Err(Diagnostic::error(
             DiagCode::E0520,
             format!(
-                "`{label}` is 𝒯-odd and breaks time-reversal symmetry declared in `{}`",
+                "`{label}` is not 𝒯-even and breaks time-reversal symmetry declared in `{}`",
                 sym.name
             ),
         )
-        .with_primary_label(span, "𝒯-odd term violates symmetry")
+        .with_primary_label(span, "term violates time-reversal symmetry")
         .with_reasoning(
             "T-Sym",
             Some(span),
-            format!("term is 𝒯-odd while antiunitary 𝒯 ∈ {}", sym.name),
+            format!(
+                "term has t_parity={:?} while antiunitary 𝒯 ∈ {}",
+                strict.t_parity, sym.name
+            ),
         ));
     }
     if !irrep_is_trivial {
@@ -802,10 +959,32 @@ pub fn check_symmetry_invariance(
 
 /// `T-Select`: returns `true` if expectation value `⟨O⟩` in a `sym`-invariant equilibrium
 /// state is symmetry-forbidden and therefore synthesizes `Ty::Zero`.
+///
+/// Assumes `O` is Hermitian; for general (possibly non-Hermitian) operators, use
+/// [`synth_select_expectation_with_herm`].
 pub fn synth_select_expectation(
     op_strict: &StrictIndices,
     op_charge_trivial: bool,
     op_irrep_trivial: bool,
+    eq_state_sym: &SymmetrySpec,
+) -> bool {
+    synth_select_expectation_with_herm(
+        op_strict,
+        op_charge_trivial,
+        op_irrep_trivial,
+        true,
+        eq_state_sym,
+    )
+}
+
+/// `T-Select` with explicit Hermiticity: antiunitary time reversal `𝒯` forces `⟨O⟩ = -⟨O⟩*`,
+/// which vanishes only when `O` is Hermitian (`⟨O⟩ ∈ ℝ`). Unitary inversion `𝒫` forces
+/// `⟨O⟩ = -⟨O⟩ = 0` regardless of Hermiticity.
+pub fn synth_select_expectation_with_herm(
+    op_strict: &StrictIndices,
+    op_charge_trivial: bool,
+    op_irrep_trivial: bool,
+    op_hermitian: bool,
     eq_state_sym: &SymmetrySpec,
 ) -> bool {
     if !op_charge_trivial || !op_irrep_trivial {
@@ -820,7 +999,7 @@ pub fn synth_select_expectation(
     {
         return true;
     }
-    if eq_state_sym.has_time_reversal && op_strict.t_parity == Some(Parity::Odd) {
+    if op_hermitian && eq_state_sym.has_time_reversal && op_strict.t_parity == Some(Parity::Odd) {
         return true;
     }
     false
@@ -998,14 +1177,14 @@ mod tests {
     fn mode_generators_are_marked_and_refinement_keeps_the_mark() {
         let mut interner = TypeInterner::default();
         let c = mode(&mut interner, "i");
-        assert!(op(&interner, &c).reps.modes);
+        assert!(op(&interner, &c).reps.has_modes());
         let boson = refine_herm_grade(&mut interner, &c, Herm::Gen, Some(Grade::Even));
         assert!(
-            op(&interner, &boson).reps.modes,
+            op(&interner, &boson).reps.has_modes(),
             "a boson is even with identity grade but still a mode"
         );
         let x = pauli(&mut interner, PauliAxis::X, "l");
-        assert!(!op(&interner, &x).reps.modes);
+        assert!(!op(&interner, &x).reps.has_modes());
     }
 
     #[test]
@@ -1032,8 +1211,8 @@ mod tests {
         // γ_i γ_j is anti-Hermitian; the bicharacter (ε = +1) would have said Hermitian.
         let p = synth_mul(&mut interner, &g1, &g2, Span::dummy()).unwrap();
         assert_eq!(op(&interner, &p).herm, Herm::Gen);
-        assert!(op(&interner, &p).reps.modes);
-        assert_eq!(op(&interner, &p).reps.parity, Grade::Even);
+        assert!(op(&interner, &p).reps.has_modes());
+        assert_eq!(op(&interner, &p).reps.parity, crate::reps::ParitySet::Even);
     }
 
     #[test]
@@ -1044,7 +1223,7 @@ mod tests {
         // Pauli operators commute with mode operators: [X, c] = 0 exactly.
         let (ty, verdict) = synth_comm(&mut interner, &x, &c, false, Span::dummy()).unwrap();
         assert_eq!(verdict, Some(true));
-        assert_eq!(ty.ty, Ty::Zero);
+        assert!(ty.ty.is_op_zero());
         // {X, c} = 2Xc may or may not vanish as far as the types know: no `Some(false)`.
         let (ty, verdict) = synth_comm(&mut interner, &x, &c, true, Span::dummy()).unwrap();
         assert_eq!(verdict, None);
@@ -1063,7 +1242,7 @@ mod tests {
         let (_, comm) = synth_comm(&mut interner, &x, &z, false, Span::dummy()).unwrap();
         assert_eq!(comm, Some(false));
         let (ty, anti) = synth_comm(&mut interner, &x, &z, true, Span::dummy()).unwrap();
-        assert_eq!((ty.ty, anti), (Ty::Zero, Some(true)));
+        assert!(ty.ty.is_op_zero() && anti == Some(true));
     }
 
     #[test]
@@ -1249,5 +1428,127 @@ mod tests {
         let d =
             check_boundary_charge_absorption(&catalog, &ising, "t", &o, Span::dummy()).unwrap_err();
         assert_eq!(d.code, DiagCode::E0311);
+    }
+
+    #[test]
+    fn blind_spot_fixes_strict_parity_cross_algebra_zero_and_err() {
+        let mut interner = TypeInterner::default();
+        let units = UnitContext::new();
+
+        // 1. Complex scaling produces Parity::Mixed, which is rejected by time-reversal invariance
+        //    and cannot be added to a definite-parity quantity.
+        let x = pauli(&mut interner, PauliAxis::X, "l");
+        let scaled = synth_scale(
+            &mut interner,
+            ScalarClass::Complex,
+            &ValueInfo::exact_nonzero(),
+            &x,
+        );
+        let s_op = op(&interner, &scaled);
+        assert_eq!(s_op.reps.spacetime.t_parity, Some(Parity::Mixed));
+        let sym_t = SymmetrySpec {
+            name: "𝒢".into(),
+            has_inversion: false,
+            has_time_reversal: true,
+            generators: vec!["𝒯".into()],
+        };
+        assert_eq!(
+            check_symmetry_invariance("O", &s_op.reps.spacetime, true, &sym_t, Span::dummy())
+                .unwrap_err()
+                .code,
+            DiagCode::E0520
+        );
+
+        // 2. Parity transitivity: (Even + None) + Odd must still fail E0520.
+        let even = StrictIndices::scalar_even([0, 0, 0, 0]);
+        let unspec = StrictIndices::default();
+        let odd = StrictIndices::default().with_parities(Some(Parity::Odd), Some(Parity::Even));
+        let sum_en = check_strict_add(&units, &even, &unspec, Span::dummy()).unwrap();
+        assert_eq!(sum_en.t_parity, Some(Parity::Even));
+        assert_eq!(
+            check_strict_add(&units, &sum_en, &odd, Span::dummy())
+                .unwrap_err()
+                .code,
+            DiagCode::E0520
+        );
+
+        // 3. Open strict index: non-identity value on only one side fails E0510; identity (0) passes.
+        let v1 = StrictIndices::default().with_index(
+            "valley",
+            crate::ty::IndexVal::Mod {
+                value: 1,
+                modulus: 2,
+            },
+        );
+        let v0 = StrictIndices::default().with_index(
+            "valley",
+            crate::ty::IndexVal::Mod {
+                value: 0,
+                modulus: 2,
+            },
+        );
+        assert_eq!(
+            check_strict_add(&units, &v1, &unspec, Span::dummy())
+                .unwrap_err()
+                .code,
+            DiagCode::E0510
+        );
+        assert!(check_strict_add(&units, &v0, &unspec, Span::dummy()).is_ok());
+
+        // 4. Cross-algebra Add and Comm both fail with E0101.
+        let other_alg = synth_gen(
+            &mut interner,
+            AlgId(1),
+            PauliAxis::X,
+            CellOffset::new(0, 0),
+            "l",
+            RegionClassId(0),
+            AnyonCharge::trivial(),
+        );
+        assert_eq!(
+            synth_add(&mut interner, &x, &other_alg, Span::dummy())
+                .unwrap_err()
+                .code,
+            DiagCode::E0101
+        );
+        assert_eq!(
+            synth_comm(&mut interner, &x, &other_alg, false, Span::dummy())
+                .unwrap_err()
+                .code,
+            DiagCode::E0101
+        );
+
+        // 5. Division/log on non-exact Zero @ O(x^5) does NOT falsely trigger E0530, while
+        //    formal Series with valuation > 0 DOES trigger E0530.
+        let approx_zero = Typed::new(
+            Ty::scalar_zero(StrictIndices::default()),
+            Err::perturbative(Trunc::box_trunc(&[("x", 5)])),
+        );
+        assert!(check_div_operand(&approx_zero, Span::dummy()).is_ok());
+        assert!(
+            check_transcendental_arg(&units, "log", &approx_zero, &unspec, Span::dummy()).is_ok()
+        );
+        let vanishing_series = Typed::exact(Ty::Series {
+            base: crate::ty::ScalarTy::Real,
+            vars: crate::err::VarSet::new(vec!["x".into()]),
+            val: Valuation::of_var("x", 1),
+        });
+        assert_eq!(
+            check_div_operand(&vanishing_series, Span::dummy())
+                .unwrap_err()
+                .code,
+            DiagCode::E0530
+        );
+        assert_eq!(
+            check_transcendental_arg(&units, "log", &vanishing_series, &unspec, Span::dummy())
+                .unwrap_err()
+                .code,
+            DiagCode::E0530
+        );
+
+        // 6. Multivariate Est projects out only the extrapolated variable.
+        let multi = Trunc::total_trunc(&["x", "κ"], 11);
+        let projected = multi.extrapolate_var("x");
+        assert_eq!(projected, Trunc::box_trunc(&[("κ", 11)]));
     }
 }

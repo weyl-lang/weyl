@@ -318,3 +318,131 @@ define TC_dual ≔ dual of TC under EM(Λ)
     let res = run(&format!("{equal}claim TC_dual = TC\n"));
     assert!(res.diagnostics.is_empty(), "{:#?}", res.diagnostics);
 }
+
+#[test]
+fn dual_of_a_bond_algebra_operator_is_an_operator_without_a_phase() {
+    // `Dual-Op`: the boundary chain `R + x S` is an element of the bond algebra of KW(∂Λ),
+    // not a model; its dual is an operator and claims no fixed-point topological order.
+    let src = format!(
+        "{HEADER}define R ≔ boundary terms of bulk at ∂Λ condensing {{1, e}}
+define S ≔ boundary terms of bulk at ∂Λ condensing {{1, m}}
+define D ≔ dual of (R + x S) under KW(∂Λ)
+claim  D = S + x R
+define D₂ ≔ dual of D under KW(∂Λ)
+claim  D₂ = R + x S
+define D₃ ≔ dual of (2 D − R) under KW(∂Λ)
+claim  D₃ = 2 R + 2 x S − S
+"
+    );
+    let res = run(&src);
+    assert!(res.diagnostics.is_empty(), "{:#?}", res.diagnostics);
+    let hir = &res.module;
+    let expanded = hir.expanded_source.as_deref().unwrap();
+    assert!(
+        expanded.contains("define D ≔ Σ_i σˣ_{d_i} + x Σ_i P_i"),
+        "{expanded}"
+    );
+    for name in ["D", "D₂", "D₃"] {
+        // Not registered as a model: no `Model[…]` type, no topological order, no fixed point.
+        assert!(
+            hir.models.iter().all(|m| m.name != name),
+            "{name} typed as a model"
+        );
+        assert!(hir.types.named_types[name].err.is_exact());
+    }
+    assert!(hir.models.iter().all(|i| i.admissible));
+    assert!(matches!(query::theory_morphism(hir, "D₂"),
+        Some(TheoryMorphism::Dual { model, duality }) if model == "D" && duality == "KW(∂Λ)"));
+
+    // The self-dual claim is decided by ClaimEq on the operator.
+    let wrong = src.replace("claim  D = S + x R", "claim  D = R + x S");
+    let res = run(&wrong);
+    assert_eq!(codes(&res), vec![DiagCode::E0340], "{:#?}", res.diagnostics);
+
+    // A bulk term is outside the boundary chain's bond algebra in either reading.
+    let res = run(&format!(
+        "{HEADER}define R ≔ boundary terms of bulk at ∂Λ condensing {{1, e}}
+define K ≔ dual of (R + bulk) under KW(∂Λ)
+"
+    ));
+    assert!(
+        res.diagnostics
+            .iter()
+            .any(|d| d.message.contains("outside the bond algebra")),
+        "{:#?}",
+        res.diagnostics
+    );
+}
+
+const CHAIN: &str = "\
+given  Λ  : square lattice on a cylinder (circumference L, height W)
+given  ∂Λ : boundary of Λ at y = 0 with dangling edges d_i
+given  σ  : qubit on edges(Λ)
+given  x  : small parameter
+define P_i ≔ σᶻ_{d_i} σᶻ_{h_i} σᶻ_{d_{i+1}}      for i ∈ cells(∂Λ)
+";
+
+#[test]
+fn a_user_declared_duality_is_checked_to_be_a_bond_algebra_isomorphism() {
+    // `Duality(𝔅 → 𝔅′)`: the generators and their images are given; the expander checks
+    // that the map preserves the adjoint, commutation and the local relations, and the
+    // dual of an operator in the algebra is an operator (`Dual-Op`).
+    let src = format!(
+        "{CHAIN}define K ≔ duality P_i ↦ σˣ_{{d_{{i+1}}}}, σˣ_{{d_i}} ↦ P_i for i ∈ cells(∂Λ)
+define H ≔ Σ_i P_i + x Σ_i σˣ_{{d_i}}
+define Hd ≔ dual of H under K
+claim  Hd = Σ_i σˣ_{{d_i}} + x Σ_i P_i
+define Hdd ≔ dual of (2 Hd − Σ_i P_i) under K
+claim  Hdd = 2 Σ_i P_i + 2 x Σ_i σˣ_{{d_i}} − Σ_i σˣ_{{d_i}}
+"
+    );
+    let res = run(&src);
+    assert!(res.diagnostics.is_empty(), "{:#?}", res.diagnostics);
+    let hir = &res.module;
+    for name in ["Hd", "Hdd"] {
+        assert!(
+            hir.models.iter().all(|m| m.name != name),
+            "{name} typed as a model"
+        );
+    }
+    assert!(hir.models.iter().all(|i| i.admissible));
+
+    // A wrong claim about the image is refuted by normal form.
+    let wrong = src.replace(
+        "claim  Hd = Σ_i σˣ_{d_i} + x Σ_i P_i",
+        "claim  Hd = Σ_i P_i + x Σ_i σˣ_{d_i}",
+    );
+    assert_eq!(codes(&run(&wrong)), vec![DiagCode::E0340]);
+
+    let rejects = |decl: &str, needle: &str| {
+        let res = run(&format!("{CHAIN}{decl}\n"));
+        assert!(
+            res.diagnostics.iter().any(|d| d.message.contains(needle)),
+            "{decl}: {:#?}",
+            res.diagnostics
+        );
+    };
+    // `P_i` and `σˣ_{d_{i-1}}` commute, their images `σˣ_{d_{i-1}}` and `P_i` do not.
+    rejects(
+        "define B ≔ duality P_i ↦ σˣ_{d_i}, σˣ_{d_i} ↦ P_i for i ∈ cells(∂Λ)",
+        "does not preserve multiplication",
+    );
+    // `σˣ σᶻ` is anti-Hermitian.
+    rejects(
+        "define B ≔ duality P_i ↦ σˣ_{d_{i+1}} σᶻ_{d_{i+1}}, σˣ_{d_i} ↦ P_i for i ∈ cells(∂Λ)",
+        "does not preserve the adjoint",
+    );
+    rejects(
+        "define B ≔ duality P_i ↦ σˣ_{d_{i+1}} + σᶻ_{d_i}, σˣ_{d_i} ↦ P_i for i ∈ cells(∂Λ)",
+        "single Pauli string",
+    );
+    rejects(
+        "define B ≔ duality P_i ↦ σˣ_{d_{i+1}}, σˣ_{d_i} ↦ P_i",
+        "index domain",
+    );
+    rejects(
+        "define B ≔ duality P_i ↦ σˣ_{d_{i+1}}, σˣ_{d_i} ↦ P_i for i ∈ cells(∂Λ)
+define Hd ≔ dual of (Σ_i P_i + x Σ_i σᶻ_{h_i}) under B",
+        "outside the bond algebra",
+    );
+}

@@ -40,7 +40,9 @@ impl CellOffset {
     }
 
     pub fn manhattan_dist(self, other: Self) -> i32 {
-        (self.0[0] - other.0[0]).abs() + (self.0[1] - other.0[1]).abs()
+        let dx = (i64::from(self.0[0]) - i64::from(other.0[0])).abs();
+        let dy = (i64::from(self.0[1]) - i64::from(other.0[1])).abs();
+        i32::try_from(dx + dy).unwrap_or(i32::MAX)
     }
 }
 
@@ -148,12 +150,17 @@ impl VectorKind {
     }
 }
 
-/// Discrete $\mathbb{Z}_2$ parity ($\mathcal{T}$ or $\mathcal{P}$).
+/// Discrete $\mathbb{Z}_2$ parity ($\mathcal{T}$ or $\mathcal{P}$), plus `Mixed` when an
+/// operation (such as scaling by a general complex number under antiunitary $\mathcal{T}$)
+/// breaks definite parity.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum Parity {
     #[default]
     Even,
     Odd,
+    /// Neither even nor odd (broken/mixed parity); rejected by strict addition and
+    /// symmetry-invariance checks.
+    Mixed,
 }
 
 impl Parity {
@@ -161,11 +168,13 @@ impl Parity {
         match self {
             Self::Even => Self::Odd,
             Self::Odd => Self::Even,
+            Self::Mixed => Self::Mixed,
         }
     }
 
     pub const fn combine(self, other: Self) -> Self {
         match (self, other) {
+            (Self::Mixed, _) | (_, Self::Mixed) => Self::Mixed,
             (Self::Even, Self::Even) | (Self::Odd, Self::Odd) => Self::Even,
             (Self::Even, Self::Odd) | (Self::Odd, Self::Even) => Self::Odd,
         }
@@ -177,6 +186,7 @@ impl fmt::Display for Parity {
         match self {
             Self::Even => write!(f, "even"),
             Self::Odd => write!(f, "odd"),
+            Self::Mixed => write!(f, "mixed"),
         }
     }
 }
@@ -204,9 +214,25 @@ impl RatExp {
             return Self::ZERO;
         }
         let g = gcd_u32(num.unsigned_abs(), den);
+        let red_num = i64::from(num) / i64::from(g);
+        let red_den = den / g;
         Self {
-            num: num / (g as i32),
-            den: den / g,
+            num: i32::try_from(red_num).expect("RatExp numerator overflow"),
+            den: red_den,
+        }
+    }
+
+    fn from_i128(num: i128, den: u128) -> Self {
+        assert!(den != 0, "RatExp denominator must be non-zero");
+        if num == 0 {
+            return Self::ZERO;
+        }
+        let g = gcd_u128(num.unsigned_abs(), den);
+        let red_num = num / (g as i128);
+        let red_den = den / g;
+        Self {
+            num: i32::try_from(red_num).expect("RatExp numerator overflow"),
+            den: u32::try_from(red_den).expect("RatExp denominator overflow"),
         }
     }
 
@@ -214,8 +240,23 @@ impl RatExp {
         self.num == 0
     }
 
+    pub fn try_scale(self, k: i32) -> Option<Self> {
+        let num = i128::from(self.num) * i128::from(k);
+        let den = u128::from(self.den);
+        if num == 0 {
+            return Some(Self::ZERO);
+        }
+        let g = gcd_u128(num.unsigned_abs(), den);
+        let red_num = i32::try_from(num / (g as i128)).ok()?;
+        let red_den = u32::try_from(den / g).ok()?;
+        Some(Self {
+            num: red_num,
+            den: red_den,
+        })
+    }
+
     pub fn scale(self, k: i32) -> Self {
-        Self::new(self.num.saturating_mul(k), self.den)
+        Self::from_i128(i128::from(self.num) * i128::from(k), u128::from(self.den))
     }
 }
 
@@ -224,13 +265,9 @@ impl std::ops::Add for RatExp {
 
     fn add(self, rhs: Self) -> Self {
         let num =
-            i64::from(self.num) * i64::from(rhs.den) + i64::from(rhs.num) * i64::from(self.den);
-        let den = u64::from(self.den) * u64::from(rhs.den);
-        let g = gcd_u64(num.unsigned_abs(), den);
-        Self {
-            num: (num / (g as i64)) as i32,
-            den: (den / g) as u32,
-        }
+            i128::from(self.num) * i128::from(rhs.den) + i128::from(rhs.num) * i128::from(self.den);
+        let den = u128::from(self.den) * u128::from(rhs.den);
+        Self::from_i128(num, den)
     }
 }
 
@@ -238,7 +275,10 @@ impl std::ops::Sub for RatExp {
     type Output = Self;
 
     fn sub(self, rhs: Self) -> Self {
-        self + (-rhs)
+        let num =
+            i128::from(self.num) * i128::from(rhs.den) - i128::from(rhs.num) * i128::from(self.den);
+        let den = u128::from(self.den) * u128::from(rhs.den);
+        Self::from_i128(num, den)
     }
 }
 
@@ -246,10 +286,7 @@ impl std::ops::Neg for RatExp {
     type Output = Self;
 
     fn neg(self) -> Self {
-        Self {
-            num: -self.num,
-            den: self.den,
-        }
+        Self::from_i128(-i128::from(self.num), u128::from(self.den))
     }
 }
 
@@ -272,7 +309,7 @@ fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
     a.max(1)
 }
 
-fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
     while b != 0 {
         let r = a % b;
         a = b;
@@ -374,36 +411,78 @@ impl DimVec {
         self.exps.iter().map(|&e| i64::from(e)).collect()
     }
 
-    pub fn add(&self, rhs: &Self) -> Self {
+    pub fn try_add(&self, rhs: &Self) -> Option<Self> {
         let n = self.exps.len().max(rhs.exps.len());
         let mut exps = SmallVec::with_capacity(n);
         for i in 0..n {
-            exps.push(self.get(i).saturating_add(rhs.get(i)));
+            exps.push(self.get(i).checked_add(rhs.get(i))?);
         }
-        Self {
-            exps,
-            eps: self.eps + rhs.eps,
+        let num = i128::from(self.eps.num) * i128::from(rhs.eps.den)
+            + i128::from(rhs.eps.num) * i128::from(self.eps.den);
+        let den = u128::from(self.eps.den) * u128::from(rhs.eps.den);
+        let eps = if num == 0 {
+            RatExp::ZERO
+        } else {
+            let g = gcd_u128(num.unsigned_abs(), den);
+            RatExp {
+                num: i32::try_from(num / (g as i128)).ok()?,
+                den: u32::try_from(den / g).ok()?,
+            }
+        };
+        Some(Self { exps, eps })
+    }
+
+    pub fn try_sub(&self, rhs: &Self) -> Option<Self> {
+        let n = self.exps.len().max(rhs.exps.len());
+        let mut exps = SmallVec::with_capacity(n);
+        for i in 0..n {
+            let diff = i64::from(self.get(i)) - i64::from(rhs.get(i));
+            exps.push(i16::try_from(diff).ok()?);
         }
+        let num = i128::from(self.eps.num) * i128::from(rhs.eps.den)
+            - i128::from(rhs.eps.num) * i128::from(self.eps.den);
+        let den = u128::from(self.eps.den) * u128::from(rhs.eps.den);
+        let eps = if num == 0 {
+            RatExp::ZERO
+        } else {
+            let g = gcd_u128(num.unsigned_abs(), den);
+            RatExp {
+                num: i32::try_from(num / (g as i128)).ok()?,
+                den: u32::try_from(den / g).ok()?,
+            }
+        };
+        Some(Self { exps, eps })
+    }
+
+    pub fn add(&self, rhs: &Self) -> Self {
+        self.try_add(rhs).expect("dimension exponent overflow")
     }
 
     pub fn neg(&self) -> Self {
         Self {
-            exps: self.exps.iter().map(|&e| e.saturating_neg()).collect(),
+            exps: self
+                .exps
+                .iter()
+                .map(|&e| e.checked_neg().expect("dimension exponent overflow"))
+                .collect(),
             eps: -self.eps,
         }
     }
 
+    pub fn try_scale(&self, exp: i32) -> Option<Self> {
+        let exps: Option<SmallVec<[i16; 6]>> = self
+            .exps
+            .iter()
+            .map(|&e| i16::try_from(i64::from(e) * i64::from(exp)).ok())
+            .collect();
+        Some(Self {
+            exps: exps?,
+            eps: self.eps.try_scale(exp)?,
+        })
+    }
+
     pub fn scale(&self, exp: i32) -> Self {
-        Self {
-            exps: self
-                .exps
-                .iter()
-                .map(|&e| {
-                    (i32::from(e) * exp).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
-                })
-                .collect(),
-            eps: self.eps.scale(exp),
-        }
+        self.try_scale(exp).expect("dimension exponent overflow")
     }
 }
 
@@ -449,7 +528,7 @@ impl std::fmt::Display for IndexMismatch {
 impl IndexVal {
     pub fn mul(&self, rhs: &Self) -> Option<Self> {
         match (self, rhs) {
-            (Self::Additive(a), Self::Additive(b)) => Some(Self::Additive(a.saturating_add(*b))),
+            (Self::Additive(a), Self::Additive(b)) => a.checked_add(*b).map(Self::Additive),
             (
                 Self::Mod {
                     value: a,
@@ -460,7 +539,7 @@ impl IndexVal {
                     modulus: mb,
                 },
             ) if ma == mb && *ma > 0 => Some(Self::Mod {
-                value: (a + b) % ma,
+                value: ((u64::from(*a) + u64::from(*b)) % u64::from(*ma)) as u32,
                 modulus: *ma,
             }),
             (Self::Tag(a), Self::Tag(b)) if a == b => Some(Self::Tag(a.clone())),
@@ -474,7 +553,10 @@ impl IndexVal {
 
     pub fn inv(&self) -> Self {
         match self {
-            Self::Additive(a) => Self::Additive(a.saturating_neg()),
+            Self::Additive(a) => match a.checked_neg() {
+                Some(neg) => Self::Additive(neg),
+                None => Self::Conflict(Box::new(self.clone()), Box::new(Self::Additive(-1))),
+            },
             Self::Mod { value, modulus } if *modulus > 0 => Self::Mod {
                 value: (*modulus - (*value % *modulus)) % *modulus,
                 modulus: *modulus,
@@ -485,7 +567,10 @@ impl IndexVal {
 
     pub fn pow(&self, exp: i32) -> Self {
         match self {
-            Self::Additive(a) => Self::Additive(a.saturating_mul(exp)),
+            Self::Additive(a) => match a.checked_mul(exp) {
+                Some(prod) => Self::Additive(prod),
+                None => Self::Conflict(Box::new(self.clone()), Box::new(Self::Additive(exp))),
+            },
             Self::Mod { value, modulus } if *modulus > 0 => {
                 let m = i64::from(*modulus);
                 let v = (i64::from(*value) * i64::from(exp)).rem_euclid(m) as u32;
@@ -496,6 +581,13 @@ impl IndexVal {
             }
             other => other.clone(),
         }
+    }
+
+    /// True iff this value is the neutral/identity element of its index monoid
+    /// (`0` for additive or modular indices). Missing open-index keys are treated as
+    /// neutral in addition, while non-neutral values must be present on both sides.
+    pub fn is_identity(&self) -> bool {
+        matches!(self, Self::Additive(0) | Self::Mod { value: 0, .. })
     }
 }
 
@@ -641,6 +733,7 @@ impl StrictIndices {
     /// report them at the product.
     pub fn mul(&self, rhs: &Self) -> Self {
         let combine_p = |a: Option<Parity>, b: Option<Parity>| match (a, b) {
+            (Some(Parity::Mixed), _) | (_, Some(Parity::Mixed)) => Some(Parity::Mixed),
             (Some(x), Some(y)) => Some(x.combine(y)),
             _ => None,
         };
@@ -688,8 +781,16 @@ impl StrictIndices {
             } else {
                 self.vector_kind
             },
-            t_parity: self.t_parity.map(|p| if even { Parity::Even } else { p }),
-            p_parity: self.p_parity.map(|p| if even { Parity::Even } else { p }),
+            t_parity: self.t_parity.map(|p| match p {
+                Parity::Mixed if exp != 0 => Parity::Mixed,
+                _ if even => Parity::Even,
+                p => p,
+            }),
+            p_parity: self.p_parity.map(|p| match p {
+                Parity::Mixed if exp != 0 => Parity::Mixed,
+                _ if even => Parity::Even,
+                p => p,
+            }),
             extra: self
                 .extra
                 .iter()
@@ -1200,6 +1301,41 @@ pub enum TheoryTy {
     Conformal,
 }
 
+/// What a symmetry-forbidden or algebraically vanishing `Zero` quantity is a zero *of*.
+///
+/// Carrying strict indices (and the operator algebra for operator zeros) prevents `Zero`
+/// from acting as an untyped universal subtype that bypasses dimensional/polar-axial checks
+/// or conflates scalar zero with operator zero.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ZeroOf {
+    /// A vanishing scalar quantity (e.g. from `T-Select`), retaining its strict indices.
+    Scalar(Box<StrictIndices>),
+    /// A vanishing operator (e.g. from `[A, B] = 0`), retaining its algebra and strict indices.
+    Op {
+        alg: AlgId,
+        spacetime: Box<StrictIndices>,
+    },
+}
+
+impl ZeroOf {
+    pub fn strict(&self) -> &StrictIndices {
+        match self {
+            Self::Scalar(s) | Self::Op { spacetime: s, .. } => s,
+        }
+    }
+
+    pub fn is_op(&self) -> bool {
+        matches!(self, Self::Op { .. })
+    }
+
+    pub fn alg(&self) -> Option<AlgId> {
+        match self {
+            Self::Op { alg, .. } => Some(*alg),
+            Self::Scalar(_) => None,
+        }
+    }
+}
+
 /// Core Weyl value type.
 ///
 /// Cross-context top-level types (`Scalar`, `Series`, `Zero`) live alongside
@@ -1212,7 +1348,7 @@ pub enum Ty {
         vars: VarSet,
         val: Valuation,
     },
-    Zero,
+    Zero(ZeroOf),
     /// Hamiltonian formalism context (`Op`, `Model`).
     Ham(HamTy),
     Cov(CovTy),
@@ -1226,6 +1362,36 @@ pub enum Ty {
 }
 
 impl Ty {
+    pub fn scalar_zero(strict: StrictIndices) -> Self {
+        Self::Zero(ZeroOf::Scalar(Box::new(strict)))
+    }
+
+    pub fn op_zero(alg: AlgId, strict: StrictIndices) -> Self {
+        Self::Zero(ZeroOf::Op {
+            alg,
+            spacetime: Box::new(strict),
+        })
+    }
+
+    pub fn is_zero(&self) -> bool {
+        matches!(self, Self::Zero(_))
+    }
+
+    pub fn is_scalar_zero(&self) -> bool {
+        matches!(self, Self::Zero(ZeroOf::Scalar(_)))
+    }
+
+    pub fn is_op_zero(&self) -> bool {
+        matches!(self, Self::Zero(ZeroOf::Op { .. }))
+    }
+
+    pub fn zero_strict(&self) -> Option<&StrictIndices> {
+        match self {
+            Self::Zero(z) => Some(z.strict()),
+            _ => None,
+        }
+    }
+
     pub fn op(id: OpTyId) -> Self {
         Self::Ham(HamTy::Op(id))
     }
@@ -1356,7 +1522,20 @@ impl Typed {
             }
             Ty::Theory(TheoryTy::Lattice) => format!("lattice model, {}", self.err),
             Ty::Theory(TheoryTy::Conformal) => format!("continuum CFT data, {}", self.err),
-            Ty::Zero => "Zero (symmetry-forbidden), exact".to_string(),
+            Ty::Zero(ZeroOf::Scalar(_)) => {
+                if self.err.is_exact() {
+                    "Zero (symmetry-forbidden), exact".to_string()
+                } else {
+                    format!("Zero (symmetry-forbidden) + {}", self.err)
+                }
+            }
+            Ty::Zero(ZeroOf::Op { .. }) => {
+                if self.err.is_exact() {
+                    "Zero operator, exact".to_string()
+                } else {
+                    format!("Zero operator + {}", self.err)
+                }
+            }
             Ty::Ham(HamTy::Model(m)) => {
                 let topo = m
                     .topo
