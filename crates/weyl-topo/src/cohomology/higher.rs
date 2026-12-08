@@ -184,53 +184,87 @@ fn smith(mut a: Matrix, cols: usize, mut rhs: Vec<BigInt>) -> Smith {
     let mut inverse = v.clone();
     let mut diagonal = Vec::new();
     for t in 0..a.len().min(cols) {
-        let best = (t..a.len())
-            .flat_map(|r| (t..cols).map(move |c| (r, c)))
-            .filter(|&(r, c)| !a[r][c].is_zero())
-            .min_by_key(|&(r, c)| a[r][c].abs());
+        let mut best: Option<(usize, usize)> = None;
+        'search: for r in t..a.len() {
+            for c in t..cols {
+                let entry = &a[r][c];
+                if entry.is_zero() {
+                    continue;
+                }
+                let mag = entry.magnitude();
+                if mag.is_one() {
+                    best = Some((r, c));
+                    break 'search;
+                }
+                if best.is_none_or(|(br, bc)| mag < a[br][bc].magnitude()) {
+                    best = Some((r, c));
+                }
+            }
+        }
         let Some((mut pr, mut pc)) = best else { break };
         loop {
-            a.swap(t, pr);
-            if !rhs.is_empty() {
-                rhs.swap(t, pr);
+            if pr != t {
+                a.swap(t, pr);
+                if !rhs.is_empty() {
+                    rhs.swap(t, pr);
+                }
             }
-            for row in &mut a {
-                row.swap(t, pc);
+            if pc != t {
+                for row in &mut a[t..] {
+                    row.swap(t, pc);
+                }
+                for row in &mut v {
+                    row.swap(t, pc);
+                }
+                inverse.swap(t, pc);
             }
-            for row in &mut v {
-                row.swap(t, pc);
-            }
-            inverse.swap(t, pc);
             let pivot = a[t][t].clone();
-            let source = a[t].clone();
-            for r in t + 1..a.len() {
-                let q = &a[r][t] / &pivot;
-                if !q.is_zero() {
-                    for c in t..cols {
-                        a[r][c] -= &q * &source[c];
+            {
+                let (top, rest) = a.split_at_mut(t + 1);
+                let source = &top[t];
+                for (offset, row) in rest.iter_mut().enumerate() {
+                    if row[t].is_zero() {
+                        continue;
                     }
-                    if !rhs.is_empty() {
-                        let x = &q * &rhs[t];
-                        rhs[r] -= x;
+                    let q = &row[t] / &pivot;
+                    if !q.is_zero() {
+                        for c in t..cols {
+                            if !source[c].is_zero() {
+                                row[c] -= &q * &source[c];
+                            }
+                        }
+                        if !rhs.is_empty() && !rhs[t].is_zero() {
+                            let x = &q * &rhs[t];
+                            rhs[t + 1 + offset] -= x;
+                        }
                     }
                 }
             }
             for c in t + 1..cols {
+                if a[t][c].is_zero() {
+                    continue;
+                }
                 let q = &a[t][c] / &pivot;
                 if q.is_zero() {
                     continue;
                 }
-                for row in &mut a {
-                    let x = &q * &row[t];
-                    row[c] -= x;
+                for row in &mut a[t..] {
+                    if !row[t].is_zero() {
+                        let x = &q * &row[t];
+                        row[c] -= x;
+                    }
                 }
                 for row in &mut v {
-                    let x = &q * &row[t];
-                    row[c] -= x;
+                    if !row[t].is_zero() {
+                        let x = &q * &row[t];
+                        row[c] -= x;
+                    }
                 }
-                let source = inverse[c].clone();
-                for (x, s) in inverse[t].iter_mut().zip(source) {
-                    *x += &q * s;
+                let (inv_lo, inv_hi) = inverse.split_at_mut(c);
+                for (x, s) in inv_lo[t].iter_mut().zip(&inv_hi[0]) {
+                    if !s.is_zero() {
+                        *x += &q * s;
+                    }
                 }
             }
             if let Some(r) = (t + 1..a.len()).find(|&r| !a[r][t].is_zero()) {
@@ -244,15 +278,18 @@ fn smith(mut a: Matrix, cols: usize, mut rhs: Vec<BigInt>) -> Smith {
                 continue;
             }
             // Make the pivot divide the entire remaining block (Smith, not just diagonal form).
-            if let Some((r, _)) = (t + 1..a.len())
-                .flat_map(|r| (t + 1..cols).map(move |c| (r, c)))
-                .find(|&(r, c)| !(&a[r][c] % &pivot).is_zero())
+            if !pivot.magnitude().is_one()
+                && let Some((r, _)) = (t + 1..a.len())
+                    .flat_map(|r| (t + 1..cols).map(move |c| (r, c)))
+                    .find(|&(r, c)| !a[r][c].is_zero() && !(&a[r][c] % &pivot).is_zero())
             {
-                let source = a[r].clone();
-                for (x, s) in a[t].iter_mut().zip(source) {
-                    *x += s;
+                let (lo, hi) = a.split_at_mut(r);
+                for (x, s) in lo[t][t..cols].iter_mut().zip(&hi[0][t..cols]) {
+                    if !s.is_zero() {
+                        *x += s;
+                    }
                 }
-                if !rhs.is_empty() {
+                if !rhs.is_empty() && !rhs[r].is_zero() {
                     let x = rhs[r].clone();
                     rhs[t] += x;
                 }
@@ -263,8 +300,10 @@ fn smith(mut a: Matrix, cols: usize, mut rhs: Vec<BigInt>) -> Smith {
             break;
         }
         if a[t][t].is_negative() {
-            for x in &mut a[t] {
-                *x = -x.clone();
+            for x in &mut a[t][t..cols] {
+                if !x.is_zero() {
+                    *x = -x.clone();
+                }
             }
             if !rhs.is_empty() {
                 rhs[t] = -rhs[t].clone();

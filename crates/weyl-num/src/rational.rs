@@ -116,12 +116,34 @@ impl Rational {
         Self::new(BigInt::from(num), BigInt::from(den))
     }
 
+    /// Construct from an already-reduced `(num, den)` with `den > 0` and `gcd(|num|, den) == 1`.
+    #[inline]
+    pub fn from_reduced_i64_u64(num: i64, den: u64) -> Self {
+        debug_assert!(den > 0);
+        if num == 0 {
+            return Self::zero();
+        }
+        Self {
+            num: BigInt::from(num),
+            den: BigUint::from(den),
+        }
+    }
+
     fn from_parts_normalized(num: BigInt, den: BigUint) -> Self {
         if num.is_zero() {
             return Self::zero();
         }
+        if den.is_one() {
+            return Self { num, den };
+        }
         let (sign, num_mag) = num.into_parts();
         let g = num_mag.gcd(&den);
+        if g.is_one() {
+            return Self {
+                num: BigInt::from_biguint(sign, num_mag),
+                den,
+            };
+        }
         let red_num = BigInt::from_biguint(sign, num_mag / &g);
         let red_den = den / g;
         Self {
@@ -157,7 +179,10 @@ impl Rational {
         if self.is_zero() {
             return Err(NumError::DivisionByZero);
         }
-        Self::new(BigInt::from(self.den.clone()), self.num.clone())
+        // `self` is already in lowest terms with `den > 0`, so `gcd(|num|, den) == 1`.
+        let num = BigInt::from_biguint(self.num.sign(), self.den.clone());
+        let den = self.num.magnitude().clone();
+        Ok(Self { num, den })
     }
 
     /// Exact rational representation of any finite IEEE-754 `f64` (`None` for NaN/infinity).
@@ -335,6 +360,13 @@ impl PartialOrd for Rational {
 
 impl Ord for Rational {
     fn cmp(&self, other: &Self) -> Ordering {
+        let s_cmp = self.num.sign().cmp(&other.num.sign());
+        if s_cmp != Ordering::Equal {
+            return s_cmp;
+        }
+        if self.den == other.den {
+            return self.num.cmp(&other.num);
+        }
         let lhs = &self.num * BigInt::from(other.den.clone());
         let rhs = &other.num * BigInt::from(self.den.clone());
         lhs.cmp(&rhs)
@@ -345,6 +377,15 @@ impl Add for Rational {
     type Output = Self;
 
     fn add(self, rhs: Self) -> Self::Output {
+        if self.is_zero() {
+            return rhs;
+        }
+        if rhs.is_zero() {
+            return self;
+        }
+        if self.den == rhs.den {
+            return Self::from_parts_normalized(self.num + rhs.num, self.den);
+        }
         let num =
             self.num * BigInt::from(rhs.den.clone()) + rhs.num * BigInt::from(self.den.clone());
         let den = self.den * rhs.den;
@@ -356,7 +397,19 @@ impl Add for &Rational {
     type Output = Rational;
 
     fn add(self, rhs: Self) -> Self::Output {
-        self.clone() + rhs.clone()
+        if self.is_zero() {
+            return rhs.clone();
+        }
+        if rhs.is_zero() {
+            return self.clone();
+        }
+        if self.den == rhs.den {
+            return Rational::from_parts_normalized(&self.num + &rhs.num, self.den.clone());
+        }
+        let num =
+            &self.num * BigInt::from(rhs.den.clone()) + &rhs.num * BigInt::from(self.den.clone());
+        let den = &self.den * &rhs.den;
+        Rational::from_parts_normalized(num, den)
     }
 }
 
@@ -364,6 +417,15 @@ impl Sub for Rational {
     type Output = Self;
 
     fn sub(self, rhs: Self) -> Self::Output {
+        if rhs.is_zero() {
+            return self;
+        }
+        if self.is_zero() {
+            return -rhs;
+        }
+        if self.den == rhs.den {
+            return Self::from_parts_normalized(self.num - rhs.num, self.den);
+        }
         let num =
             self.num * BigInt::from(rhs.den.clone()) - rhs.num * BigInt::from(self.den.clone());
         let den = self.den * rhs.den;
@@ -375,6 +437,9 @@ impl Mul for Rational {
     type Output = Self;
 
     fn mul(self, rhs: Self) -> Self::Output {
+        if self.is_zero() || rhs.is_zero() {
+            return Self::zero();
+        }
         let num = self.num * rhs.num;
         let den = self.den * rhs.den;
         Self::from_parts_normalized(num, den)
@@ -385,7 +450,12 @@ impl Mul for &Rational {
     type Output = Rational;
 
     fn mul(self, rhs: Self) -> Self::Output {
-        self.clone() * rhs.clone()
+        if self.is_zero() || rhs.is_zero() {
+            return Rational::zero();
+        }
+        let num = &self.num * &rhs.num;
+        let den = &self.den * &rhs.den;
+        Rational::from_parts_normalized(num, den)
     }
 }
 
@@ -394,8 +464,12 @@ impl Div for Rational {
 
     fn div(self, rhs: Self) -> Self::Output {
         assert!(!rhs.is_zero(), "Rational division by zero");
-        let inv = rhs.inv().unwrap();
-        self * inv
+        if self.is_zero() {
+            return Self::zero();
+        }
+        let (rhs_sign, rhs_mag) = rhs.num.into_parts();
+        let inv_num = BigInt::from_biguint(rhs_sign, rhs.den);
+        Self::from_parts_normalized(self.num * inv_num, self.den * rhs_mag)
     }
 }
 
@@ -403,7 +477,12 @@ impl Div for &Rational {
     type Output = Rational;
 
     fn div(self, rhs: Self) -> Self::Output {
-        self.clone() / rhs.clone()
+        assert!(!rhs.is_zero(), "Rational division by zero");
+        if self.is_zero() {
+            return Rational::zero();
+        }
+        let inv_num = BigInt::from_biguint(rhs.num.sign(), rhs.den.clone());
+        Rational::from_parts_normalized(&self.num * inv_num, &self.den * rhs.num.magnitude())
     }
 }
 
@@ -411,7 +490,19 @@ impl Sub for &Rational {
     type Output = Rational;
 
     fn sub(self, rhs: Self) -> Self::Output {
-        self.clone() - rhs.clone()
+        if rhs.is_zero() {
+            return self.clone();
+        }
+        if self.is_zero() {
+            return -rhs.clone();
+        }
+        if self.den == rhs.den {
+            return Rational::from_parts_normalized(&self.num - &rhs.num, self.den.clone());
+        }
+        let num =
+            &self.num * BigInt::from(rhs.den.clone()) - &rhs.num * BigInt::from(self.den.clone());
+        let den = &self.den * &rhs.den;
+        Rational::from_parts_normalized(num, den)
     }
 }
 
@@ -453,35 +544,6 @@ impl Neg for Rational {
     }
 }
 
-/// Extended Euclidean algorithm for `BigInt`, returning `(g, x, y)` with `a*x + b*y = g >= 0`.
-fn extended_gcd_bigint(a: &BigInt, b: &BigInt) -> (BigInt, BigInt, BigInt) {
-    let mut old_r = a.clone();
-    let mut r = b.clone();
-    let mut old_s = BigInt::one();
-    let mut s = BigInt::zero();
-    let mut old_t = BigInt::zero();
-    let mut t = BigInt::one();
-
-    while !r.is_zero() {
-        let q = &old_r / &r;
-        let next_r = &old_r - &q * &r;
-        old_r = r;
-        r = next_r;
-        let next_s = &old_s - &q * &s;
-        old_s = s;
-        s = next_s;
-        let next_t = &old_t - &q * &t;
-        old_t = t;
-        t = next_t;
-    }
-
-    if old_r.is_negative() {
-        (-old_r, -old_s, -old_t)
-    } else {
-        (old_r, old_s, old_t)
-    }
-}
-
 /// Combine residues `[(r_i, p_i)]` via the Chinese Remainder Theorem,
 /// returning `(a_mod_m, M)` where `0 <= a_mod_m < M` and `M = prod p_i`.
 pub fn crt_merge_unsigned(residues: &[(u64, u64)]) -> Result<(BigUint, BigUint), NumError> {
@@ -491,31 +553,32 @@ pub fn crt_merge_unsigned(residues: &[(u64, u64)]) -> Result<(BigUint, BigUint),
     if residues.iter().any(|&(_, p)| p == 0) {
         return Err(NumError::DivisionByZero);
     }
-    let mut acc = BigInt::from(residues[0].0 % residues[0].1);
-    let mut modulus = BigInt::from(residues[0].1);
+    let mut acc = BigUint::from(residues[0].0 % residues[0].1);
+    let mut modulus = BigUint::from(residues[0].1);
 
     for &(r_i, p_i) in &residues[1..] {
-        let m_i = BigInt::from(p_i);
-        let (g, inv_m, _) = extended_gcd_bigint(&modulus, &m_i);
-        if !g.is_one() {
+        if p_i == 1 {
+            continue;
+        }
+        let m_mod = (&modulus % p_i).to_u64().unwrap();
+        let Some(inv_m) = crate::fp::mod_inv_u64(m_mod, p_i) else {
             return Err(NumError::NonCoprimeModuli);
+        };
+        let acc_mod = (&acc % p_i).to_u64().unwrap();
+        let target = r_i % p_i;
+        let diff = if target >= acc_mod {
+            target - acc_mod
+        } else {
+            p_i - (acc_mod - target)
+        };
+        let k = ((diff as u128 * inv_m as u128) % (p_i as u128)) as u64;
+        if k != 0 {
+            acc += &modulus * k;
         }
-        let target = BigInt::from(r_i % p_i);
-        let mut diff = (target - &acc) % &m_i;
-        if diff.is_negative() {
-            diff += &m_i;
-        }
-        let mut k = (diff * inv_m) % &m_i;
-        if k.is_negative() {
-            k += &m_i;
-        }
-        acc += &modulus * k;
-        modulus *= &m_i;
+        modulus *= p_i;
     }
 
-    let (_, acc_u) = acc.into_parts();
-    let (_, mod_u) = modulus.into_parts();
-    Ok((acc_u, mod_u))
+    Ok((acc, modulus))
 }
 
 /// Multi-prime CRT merging returning the **centered** integer representative
@@ -556,8 +619,7 @@ pub fn rational_reconstruct(a: &BigUint, m: &BigUint) -> Option<Rational> {
     let mut t1 = BigInt::one();
 
     while r1 > bound_i {
-        let q = &r0 / &r1;
-        let r2 = &r0 - &q * &r1;
+        let (q, r2) = r0.div_rem(&r1);
         let t2 = &t0 - &q * &t1;
         r0 = r1;
         r1 = r2;

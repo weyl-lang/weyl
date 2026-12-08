@@ -212,10 +212,22 @@ const MAX_WEIGHTED_BLOCK: usize = 128;
 const MAX_ELEMENTS: usize = 64;
 const MAX_POWER: u32 = 4;
 
+#[inline(always)]
 fn mul(a: u64, b: u64, p: u64) -> u64 {
-    (u128::from(a) * u128::from(b) % u128::from(p)) as u64
+    let x = u128::from(a) * u128::from(b);
+    const TWO_63: u64 = 1u64 << 63;
+    const MASK_63: u128 = (1u128 << 63) - 1;
+    // Fast pseudo-Mersenne reduction for 63-bit primes p = 2^63 - c with c < 2^16.
+    if p < TWO_63 && (TWO_63 - p) < (1u64 << 16) {
+        let c = TWO_63 - p;
+        let y = (x >> 63) * u128::from(c) + (x & MASK_63);
+        let z = ((y >> 63) as u64) * c + ((y & MASK_63) as u64);
+        return if z >= p { z - p } else { z };
+    }
+    (x % u128::from(p)) as u64
 }
 
+#[inline(always)]
 fn add(a: u64, b: u64, p: u64) -> u64 {
     let s = a + b;
     if s >= p { s - p } else { s }

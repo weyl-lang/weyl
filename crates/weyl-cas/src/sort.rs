@@ -39,11 +39,22 @@ pub trait WireCoeff: Field + Send + Sync {
     fn join_ctx(a: Self::Ctx, b: Self::Ctx) -> Option<Self::Ctx>;
     fn to_word(self) -> u64;
     fn from_word(word: u64, ctx: Self::Ctx) -> Self;
+    /// Reconstruct from a wire word already guaranteed to be in canonical form.
+    #[inline(always)]
+    fn from_canonical_word(word: u64, ctx: Self::Ctx) -> Self {
+        Self::from_word(word, ctx)
+    }
+    /// Fast zero test on a canonical wire word.
+    #[inline(always)]
+    fn is_zero_word(word: u64, ctx: Self::Ctx) -> bool {
+        Self::from_canonical_word(word, ctx).is_zero()
+    }
 }
 
 impl WireCoeff for Fp {
     type Ctx = PrimeId;
 
+    #[inline(always)]
     fn four_moduli(ctx: &[PrimeId]) -> Option<[u64; 4]> {
         let ids: [PrimeId; 4] = ctx.try_into().ok()?;
         if ids.contains(&PrimeId::UNIVERSAL) {
@@ -52,26 +63,42 @@ impl WireCoeff for Fp {
         Some(ids.map(PrimeId::modulus))
     }
 
+    #[inline(always)]
     fn ctx(self) -> PrimeId {
         self.p
     }
 
+    #[inline(always)]
     fn join_ctx(a: PrimeId, b: PrimeId) -> Option<PrimeId> {
-        if a == PrimeId::UNIVERSAL {
+        if a == b {
+            Some(a)
+        } else if a == PrimeId::UNIVERSAL {
             Some(b)
-        } else if b == PrimeId::UNIVERSAL || a == b {
+        } else if b == PrimeId::UNIVERSAL {
             Some(a)
         } else {
             None
         }
     }
 
+    #[inline(always)]
     fn to_word(self) -> u64 {
         self.v
     }
 
+    #[inline(always)]
     fn from_word(word: u64, ctx: PrimeId) -> Self {
         Fp::new(word, ctx)
+    }
+
+    #[inline(always)]
+    fn from_canonical_word(word: u64, ctx: PrimeId) -> Self {
+        Fp::from_canonical(word, ctx)
+    }
+
+    #[inline(always)]
+    fn is_zero_word(word: u64, _ctx: PrimeId) -> bool {
+        word == 0
     }
 }
 
@@ -83,8 +110,6 @@ const MIN_BUFFER_BYTES: usize = 1 << 10;
 const FAN_IN: usize = 256;
 /// Buckets up to this size are finished by a comparison sort.
 const SMALL_BUCKET: usize = 48;
-/// Deepest radix level; keys that agree this far are finished by a comparison sort.
-const MAX_RADIX_DEPTH: usize = 64;
 /// Buffers with fewer terms are sorted on one thread.
 const PARALLEL_MIN_TERMS: usize = 1 << 12;
 const HEADER_BYTES: usize = 8;
@@ -120,52 +145,114 @@ fn rec_key(buf: &[u8], off: usize, k: usize) -> (&[u8], u16) {
     (rec_mono(buf, off, k), rec_flag(buf, off))
 }
 
+#[inline(always)]
+fn mono_prefix(mono: &[u8]) -> u64 {
+    if mono.len() >= 8 {
+        u64::from_be_bytes(mono[..8].try_into().unwrap())
+    } else {
+        let mut bytes = [0u8; 8];
+        bytes[..mono.len()].copy_from_slice(mono);
+        u64::from_be_bytes(bytes)
+    }
+}
+
+/// Offset into `buf` paired with the zero-padded first 8 bytes of its monomial in big-endian
+/// order. Because `a < b => prefix(a) <= prefix(b)`, radix sorting on `prefix` never touches
+/// the 16+ MiB term buffer until tie-breaking equal prefixes.
+#[derive(Copy, Clone, Debug, Default)]
+struct SortEntry {
+    prefix: u64,
+    off: u32,
+}
+
+#[inline(always)]
 fn write_record(out: &mut Vec<u8>, flag: u16, coeff: &[u64], mono: &[u8]) {
     let len = record_len(coeff.len(), mono.len());
     let start = out.len();
-    out.extend_from_slice(&(len as u32).to_le_bytes());
-    out.extend_from_slice(&(mono.len() as u16).to_le_bytes());
-    out.extend_from_slice(&flag.to_le_bytes());
-    for c in coeff {
-        out.extend_from_slice(&c.to_le_bytes());
-    }
-    out.extend_from_slice(mono);
     out.resize(start + len, 0);
+    let dst = &mut out[start..start + len];
+    dst[0..4].copy_from_slice(&(len as u32).to_le_bytes());
+    dst[4..6].copy_from_slice(&(mono.len() as u16).to_le_bytes());
+    dst[6..8].copy_from_slice(&flag.to_le_bytes());
+    for (i, &c) in coeff.iter().enumerate() {
+        let off = HEADER_BYTES + i * 8;
+        dst[off..off + 8].copy_from_slice(&c.to_le_bytes());
+    }
+    let m_start = HEADER_BYTES + coeff.len() * 8;
+    dst[m_start..m_start + mono.len()].copy_from_slice(mono);
 }
 
-/// MSD radix sort of record offsets by key, bucket `0` holding the keys that end here.
-fn radix_sort(buf: &[u8], k: usize, offs: &mut [u32], scratch: &mut [u32], depth: usize) {
-    if offs.len() <= SMALL_BUCKET || depth >= MAX_RADIX_DEPTH {
-        offs.sort_unstable_by(|&a, &b| {
-            rec_key(buf, a as usize, k).cmp(&rec_key(buf, b as usize, k))
-        });
+#[inline(always)]
+fn cmp_entries(buf: &[u8], k: usize, a: SortEntry, b: SortEntry) -> std::cmp::Ordering {
+    a.prefix
+        .cmp(&b.prefix)
+        .then_with(|| rec_key(buf, a.off as usize, k).cmp(&rec_key(buf, b.off as usize, k)))
+}
+
+/// Ping-pong MSD radix sort on the inline 8-byte `prefix` (0 accesses to `buf` during radix
+/// passes). When `src_in_a` is true, input is in `a` and final sorted output is always written
+/// into `a`.
+fn radix_sort_entries(
+    buf: &[u8],
+    k: usize,
+    a: &mut [SortEntry],
+    b: &mut [SortEntry],
+    byte_idx: usize,
+    src_in_a: bool,
+) {
+    let n = a.len();
+    if n <= SMALL_BUCKET || byte_idx >= 8 {
+        if !src_in_a {
+            a.copy_from_slice(b);
+        }
+        if n > 1 {
+            a.sort_unstable_by(|&x, &y| cmp_entries(buf, k, x, y));
+        }
         return;
     }
-    let bucket = |o: u32| {
-        let mono = rec_mono(buf, o as usize, k);
-        mono.get(depth).map_or(0, |&b| b as usize + 1)
-    };
-    let mut starts = [0usize; 258];
-    for &o in offs.iter() {
-        starts[bucket(o) + 1] += 1;
-    }
-    for b in 0..257 {
-        starts[b + 1] += starts[b];
-    }
-    let mut next = starts;
-    for &o in offs.iter() {
-        let b = bucket(o);
-        scratch[next[b]] = o;
-        next[b] += 1;
-    }
-    offs.copy_from_slice(scratch);
-    // Keys that end here share their monomial: real before imaginary.
-    offs[..starts[1]].sort_unstable_by_key(|&o| rec_flag(buf, o as usize));
-    for b in 1..257 {
-        let (s, e) = (starts[b], starts[b + 1]);
-        if e - s > 1 {
-            radix_sort(buf, k, &mut offs[s..e], &mut scratch[s..e], depth + 1);
+    let shift = (7 - byte_idx) * 8;
+    let mut starts = [0usize; 257];
+    if src_in_a {
+        for &e in a.iter() {
+            starts[((e.prefix >> shift) as u8 as usize) + 1] += 1;
         }
+        for i in 0..256 {
+            starts[i + 1] += starts[i];
+        }
+        let mut next = starts;
+        for &e in a.iter() {
+            let bucket = (e.prefix >> shift) as u8 as usize;
+            b[next[bucket]] = e;
+            next[bucket] += 1;
+        }
+    } else {
+        for &e in b.iter() {
+            starts[((e.prefix >> shift) as u8 as usize) + 1] += 1;
+        }
+        for i in 0..256 {
+            starts[i + 1] += starts[i];
+        }
+        let mut next = starts;
+        for &e in b.iter() {
+            let bucket = (e.prefix >> shift) as u8 as usize;
+            a[next[bucket]] = e;
+            next[bucket] += 1;
+        }
+    }
+    let next_in_a = !src_in_a;
+    for bucket in 0..256 {
+        let (s, e) = (starts[bucket], starts[bucket + 1]);
+        let len = e - s;
+        if len == 0 {
+            continue;
+        }
+        if len == 1 {
+            if !next_in_a {
+                a[s] = b[s];
+            }
+            continue;
+        }
+        radix_sort_entries(buf, k, &mut a[s..e], &mut b[s..e], byte_idx + 1, next_in_a);
     }
 }
 
@@ -198,34 +285,39 @@ fn accumulate<F: WireCoeff>(
     }
 }
 
+#[inline(always)]
 fn is_zero_word<F: WireCoeff>(w: u64, ctx: F::Ctx) -> bool {
-    F::from_word(w, ctx).is_zero()
+    F::is_zero_word(w, ctx)
 }
 
-/// Sort the records at `offs` and append them to `out` with like terms merged and
+/// Sort the records at `entries` and append them to `out` with like terms merged and
 /// all-zero terms dropped.
 fn sort_and_merge<F: WireCoeff>(
     buf: &[u8],
     ctx: &mut [F::Ctx],
-    offs: &mut [u32],
+    entries: &mut [SortEntry],
+    scratch: &mut Vec<SortEntry>,
     out: &mut Vec<u8>,
 ) {
     let k = ctx.len();
-    let mut scratch = vec![0u32; offs.len()];
-    radix_sort(buf, k, offs, &mut scratch, 0);
-    drop(scratch);
+    scratch.resize(entries.len(), SortEntry::default());
+    radix_sort_entries(buf, k, entries, &mut scratch[..entries.len()], 0, true);
     let moduli = F::four_moduli(ctx);
     let mut acc = vec![0u64; k];
     let mut i = 0;
-    while i < offs.len() {
-        let o = offs[i] as usize;
+    while i < entries.len() {
+        let entry = entries[i];
+        let o = entry.off as usize;
         let key = rec_key(buf, o, k);
         for (slot, a) in acc.iter_mut().enumerate() {
             *a = rec_coeff(buf, o, slot);
         }
         let mut j = i + 1;
-        while j < offs.len() && rec_key(buf, offs[j] as usize, k) == key {
-            accumulate::<F>(&mut acc, &buf[offs[j] as usize..], ctx, moduli.as_ref());
+        while j < entries.len()
+            && entries[j].prefix == entry.prefix
+            && rec_key(buf, entries[j].off as usize, k) == key
+        {
+            accumulate::<F>(&mut acc, &buf[entries[j].off as usize..], ctx, moduli.as_ref());
             j += 1;
         }
         if acc
@@ -278,6 +370,9 @@ struct Cursor<D> {
     end: usize,
     k: usize,
     live: bool,
+    prefix: u64,
+    mono_len: u16,
+    flag: u16,
 }
 
 enum Src<D> {
@@ -297,7 +392,25 @@ impl<D: AsRef<[u8]>> Cursor<D> {
             start: 0,
             end: 0,
             live: false,
+            prefix: 0,
+            mono_len: 0,
+            flag: 0,
         }
+    }
+
+    #[inline(always)]
+    fn cache_head(&mut self) {
+        let (mlen, flag, prefix) = {
+            let rec = self.record();
+            let mlen = rec_mono_len(rec, 0);
+            let flag = rec_flag(rec, 0);
+            let m_start = HEADER_BYTES + 8 * self.k;
+            let prefix = mono_prefix(&rec[m_start..m_start + mlen]);
+            (mlen as u16, flag, prefix)
+        };
+        self.mono_len = mlen;
+        self.flag = flag;
+        self.prefix = prefix;
     }
 
     fn advance(&mut self) -> io::Result<()> {
@@ -316,6 +429,7 @@ impl<D: AsRef<[u8]>> Cursor<D> {
                     }
                     record.resize(len, 0);
                     reader.read_exact(&mut record[HEADER_BYTES..])?;
+                    self.cache_head();
                 }
                 return Ok(());
             }
@@ -330,10 +444,12 @@ impl<D: AsRef<[u8]>> Cursor<D> {
                 return Err(truncated());
             }
             self.end += len;
+            self.cache_head();
         }
         Ok(())
     }
 
+    #[inline(always)]
     fn record(&self) -> &[u8] {
         match &self.src {
             Src::Mem(data) => &data.as_ref()[self.start..self.end],
@@ -342,8 +458,16 @@ impl<D: AsRef<[u8]>> Cursor<D> {
         }
     }
 
+    #[inline(always)]
+    fn mono(&self) -> &[u8] {
+        let rec = self.record();
+        let m_start = HEADER_BYTES + 8 * self.k;
+        &rec[m_start..m_start + self.mono_len as usize]
+    }
+
+    #[inline(always)]
     fn key(&self) -> (&[u8], u16) {
-        rec_key(self.record(), 0, self.k)
+        (self.mono(), self.flag)
     }
 }
 
@@ -391,7 +515,15 @@ impl LoserTree {
             (true, false) => true,
             (false, true) => false,
             (false, false) => a < b,
-            (true, true) => (cursors[a].key(), a) < (cursors[b].key(), b),
+            (true, true) => {
+                let ca = &cursors[a];
+                let cb = &cursors[b];
+                match ca.prefix.cmp(&cb.prefix) {
+                    std::cmp::Ordering::Less => true,
+                    std::cmp::Ordering::Greater => false,
+                    std::cmp::Ordering::Equal => (ca.key(), a) < (cb.key(), b),
+                }
+            }
         }
     }
 
@@ -439,6 +571,7 @@ fn merge_runs<F: WireCoeff>(
     let mut tree = LoserTree::new(&cursors);
     let mut pending = false;
     let mut flag = 0u16;
+    let mut cur_prefix = 0u64;
     let moduli = F::four_moduli(ctx);
     let mut acc = vec![0u64; k];
     let mut mono: Vec<u8> = Vec::new();
@@ -448,7 +581,11 @@ fn merge_runs<F: WireCoeff>(
             break;
         }
         let head = &cursors[w];
-        if pending && head.key() == (mono.as_slice(), flag) {
+        if pending
+            && head.prefix == cur_prefix
+            && head.flag == flag
+            && head.mono() == mono.as_slice()
+        {
             accumulate::<F>(&mut acc, head.record(), ctx, moduli.as_ref());
         } else {
             if pending
@@ -460,12 +597,14 @@ fn merge_runs<F: WireCoeff>(
                 emit(flag, &acc, &mono, ctx)?;
             }
             pending = true;
-            flag = head.key().1;
+            cur_prefix = head.prefix;
+            flag = head.flag;
+            let rec = head.record();
             for (slot, a) in acc.iter_mut().enumerate() {
-                *a = rec_coeff(head.record(), 0, slot);
+                *a = rec_coeff(rec, 0, slot);
             }
             mono.clear();
-            mono.extend_from_slice(head.key().0);
+            mono.extend_from_slice(head.mono());
         }
         cursors[w].advance()?;
         tree.replay(&cursors, w);
@@ -499,6 +638,149 @@ pub struct SortStats {
 
 static SINK_ID: AtomicU64 = AtomicU64::new(0);
 
+#[inline(always)]
+fn mono_eq_fast(a: &[u8], b: &[u8]) -> bool {
+    let n = a.len();
+    if n != b.len() {
+        return false;
+    }
+    match n {
+        12 => {
+            u64::from_ne_bytes(a[..8].try_into().unwrap())
+                == u64::from_ne_bytes(b[..8].try_into().unwrap())
+                && u32::from_ne_bytes(a[8..12].try_into().unwrap())
+                    == u32::from_ne_bytes(b[8..12].try_into().unwrap())
+        }
+        8 => {
+            u64::from_ne_bytes(a[..8].try_into().unwrap())
+                == u64::from_ne_bytes(b[..8].try_into().unwrap())
+        }
+        4 => {
+            u32::from_ne_bytes(a[..4].try_into().unwrap())
+                == u32::from_ne_bytes(b[..4].try_into().unwrap())
+        }
+        16 => {
+            u128::from_ne_bytes(a[..16].try_into().unwrap())
+                == u128::from_ne_bytes(b[..16].try_into().unwrap())
+        }
+        _ => a == b,
+    }
+}
+
+#[derive(Default)]
+struct CachedSinkBuffers {
+    buf: Vec<u8>,
+    entries: Vec<SortEntry>,
+    scratch: Vec<SortEntry>,
+    ht: Vec<HtSlot>,
+}
+
+thread_local! {
+    static SINK_BUFFER_CACHE: std::cell::RefCell<CachedSinkBuffers> =
+        std::cell::RefCell::new(CachedSinkBuffers::default());
+}
+
+/// Minimum buffer size to enable in-buffer open-addressing hash aggregation.
+const HASH_AGG_MIN_BUFFER: usize = 1 << 20;
+
+#[derive(Copy, Clone, Debug)]
+struct HtSlot {
+    hash: u32,
+    off: u32,
+}
+
+impl HtSlot {
+    const EMPTY: Self = Self {
+        hash: 0,
+        off: u32::MAX,
+    };
+}
+
+#[inline(always)]
+fn hash_key(prefix: u64, mono: &[u8], flag: u16) -> u64 {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mut h = (prefix ^ ((flag as u64) << 48) ^ (mono.len() as u64)).wrapping_mul(K);
+    if mono.len() > 8 {
+        let tail = &mono[8..];
+        let mut i = 0;
+        while i + 8 <= tail.len() {
+            let w = u64::from_le_bytes(tail[i..i + 8].try_into().unwrap());
+            h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+            i += 8;
+        }
+        if i < tail.len() {
+            let mut rem = 0u64;
+            for (shift, &b) in tail[i..].iter().enumerate() {
+                rem |= (b as u64) << (shift * 8);
+            }
+            h = (h.rotate_left(5) ^ rem).wrapping_mul(K);
+        }
+    }
+    h ^ (h >> 33)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn add_four_residues_in_place_avx2(dst: *mut u8, rhs: [u64; 4], p: &[u64; 4]) {
+    use std::arch::x86_64::*;
+    // SAFETY: caller guarantees `dst` points to 32 valid writable bytes and AVX2 is supported.
+    unsafe {
+        let a = _mm256_loadu_si256(dst.cast::<__m256i>());
+        let b = _mm256_loadu_si256(rhs.as_ptr().cast::<__m256i>());
+        let pv = _mm256_loadu_si256(p.as_ptr().cast::<__m256i>());
+        let sum = _mm256_add_epi64(a, b);
+        let diff = _mm256_sub_epi64(sum, pv);
+        // Each prime < 2^63, so `diff` is negative (as signed i64) iff `sum < p`.
+        let mask = _mm256_cmpgt_epi64(_mm256_setzero_si256(), diff);
+        let res = _mm256_add_epi64(diff, _mm256_and_si256(mask, pv));
+        _mm256_storeu_si256(dst.cast::<__m256i>(), res);
+    }
+}
+
+#[inline(always)]
+fn accumulate_words_in_place<F: WireCoeff>(
+    buf: &mut [u8],
+    off: usize,
+    coeff: &[F],
+    ctx: &mut [F::Ctx],
+    moduli: Option<&[u64; 4]>,
+) {
+    if let Some(p) = moduli {
+        let base = off + HEADER_BYTES;
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            let rhs = [
+                coeff[0].to_word(),
+                coeff[1].to_word(),
+                coeff[2].to_word(),
+                coeff[3].to_word(),
+            ];
+            debug_assert!(base + 32 <= buf.len());
+            // SAFETY: `base + 32 <= buf.len()` for a 4-prime record and AVX2 is detected.
+            unsafe { add_four_residues_in_place_avx2(buf.as_mut_ptr().add(base), rhs, p) };
+            return;
+        }
+        for i in 0..4 {
+            let s = base + i * 8;
+            let cur = u64::from_le_bytes(buf[s..s + 8].try_into().unwrap());
+            let rhs = coeff[i].to_word();
+            let diff = (cur + rhs).wrapping_sub(p[i]);
+            let mask = 0u64.wrapping_sub(diff >> 63);
+            let sum = diff.wrapping_add(mask & p[i]);
+            buf[s..s + 8].copy_from_slice(&sum.to_le_bytes());
+        }
+    } else {
+        let base = off + HEADER_BYTES;
+        for (i, &rhs) in coeff.iter().enumerate() {
+            let s = base + i * 8;
+            let cur = u64::from_le_bytes(buf[s..s + 8].try_into().unwrap());
+            let sum = F::from_canonical_word(cur, ctx[i]) + rhs;
+            ctx[i] = sum.ctx();
+            buf[s..s + 8].copy_from_slice(&sum.to_word().to_le_bytes());
+        }
+    }
+}
+
 /// A [`TermSink`] that normalizes what it is given in bounded memory.
 #[derive(Debug)]
 pub struct SortingSink<F: WireCoeff> {
@@ -506,8 +788,15 @@ pub struct SortingSink<F: WireCoeff> {
     n_primes: usize,
     width_locked: bool,
     ctx: Vec<F::Ctx>,
+    four_moduli: Option<[u64; 4]>,
     buf: Vec<u8>,
-    offsets: Vec<u32>,
+    entries: Vec<SortEntry>,
+    scratch: Vec<SortEntry>,
+    /// Optional in-buffer open-addressing hash table for on-the-fly aggregation.
+    ht: Vec<HtSlot>,
+    ht_mask: usize,
+    ht_max_load: usize,
+    buf_limit: usize,
     buffer_bytes: usize,
     /// Bytes of sorted runs that may stay in memory.
     run_budget: usize,
@@ -533,12 +822,48 @@ impl<F: WireCoeff> SortingSink<F> {
             MIN_BUFFER_BYTES,
             DEFAULT_BUFFER_BYTES.min(u32::MAX as usize),
         );
+        let (ht_cap, buf_limit) = if buffer_bytes >= HASH_AGG_MIN_BUFFER {
+            let cap = (buffer_bytes / 32)
+                .next_power_of_two()
+                .clamp(1024, 1 << 19);
+            let ht_bytes = cap * std::mem::size_of::<HtSlot>();
+            (cap, buffer_bytes.saturating_sub(ht_bytes).max(MIN_BUFFER_BYTES))
+        } else {
+            (0, buffer_bytes)
+        };
+        let (buf, entries, scratch, ht) = SINK_BUFFER_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            let mut buf = std::mem::take(&mut cache.buf);
+            buf.clear();
+            let mut entries = std::mem::take(&mut cache.entries);
+            entries.clear();
+            let mut scratch = std::mem::take(&mut cache.scratch);
+            scratch.clear();
+            let mut ht = std::mem::take(&mut cache.ht);
+            if ht_cap > 0 {
+                if ht.len() == ht_cap {
+                    ht.fill(HtSlot::EMPTY);
+                } else {
+                    ht.clear();
+                    ht.resize(ht_cap, HtSlot::EMPTY);
+                }
+            } else {
+                ht.clear();
+            }
+            (buf, entries, scratch, ht)
+        });
         Self {
             n_primes,
             width_locked: n_primes > 0,
             ctx: Vec::new(),
-            buf: Vec::new(),
-            offsets: Vec::new(),
+            four_moduli: None,
+            buf,
+            entries,
+            scratch,
+            ht,
+            ht_mask: ht_cap.saturating_sub(1),
+            ht_max_load: (ht_cap * 7) / 10,
+            buf_limit,
             buffer_bytes,
             run_budget: budget.max_bytes.saturating_sub(buffer_bytes),
             threads: std::thread::available_parallelism().map_or(1, |n| n.get()),
@@ -578,32 +903,225 @@ impl<F: WireCoeff> SortingSink<F> {
         }
         if self.ctx.is_empty() {
             self.ctx = coeff.iter().map(|c| c.ctx()).collect();
+            self.four_moduli = F::four_moduli(&self.ctx);
+        } else if self.four_moduli.is_some()
+            && coeff[0].ctx() == self.ctx[0]
+            && coeff[1].ctx() == self.ctx[1]
+            && coeff[2].ctx() == self.ctx[2]
+            && coeff[3].ctx() == self.ctx[3]
+        {
+            // Fast path: all 4 coefficient slots match the established prime contexts.
         } else {
             for (slot, c) in coeff.iter().enumerate() {
-                self.ctx[slot] = F::join_ctx(self.ctx[slot], c.ctx())
+                let prev = self.ctx[slot];
+                let joined = F::join_ctx(prev, c.ctx())
                     .ok_or(CasError::CoefficientContext { slot })?;
+                if joined != prev {
+                    self.ctx[slot] = joined;
+                    self.four_moduli = F::four_moduli(&self.ctx);
+                }
             }
         }
         if mono.len() > u16::MAX as usize {
             return Err(CasError::MonomialTooLong { len: mono.len() });
         }
         let len = record_len(self.n_primes, mono.len());
-        if !self.offsets.is_empty() && self.buf.len() + len > self.buffer_bytes {
+        let flag = if imaginary { FLAG_IMAGINARY } else { 0 };
+        let prefix = mono_prefix(mono);
+
+        if !self.ht.is_empty() {
+            let h64 = hash_key(prefix, mono, flag);
+            let tag = (h64 >> 32) as u32;
+            let k = self.n_primes;
+            let mut idx = (h64 as usize) & self.ht_mask;
+            loop {
+                let slot = self.ht[idx];
+                if slot.off == u32::MAX {
+                    break;
+                }
+                if slot.hash == tag {
+                    let off = slot.off as usize;
+                    if rec_flag(&self.buf, off) == flag
+                        && mono_eq_fast(rec_mono(&self.buf, off, k), mono)
+                    {
+                        accumulate_words_in_place::<F>(
+                            &mut self.buf,
+                            off,
+                            coeff,
+                            &mut self.ctx,
+                            self.four_moduli.as_ref(),
+                        );
+                        self.stats.terms_in += 1;
+                        return Ok(());
+                    }
+                }
+                idx = (idx + 1) & self.ht_mask;
+            }
+            if !self.entries.is_empty()
+                && (self.buf.len() + len > self.buf_limit || self.entries.len() >= self.ht_max_load)
+            {
+                self.flush()?;
+                // Re-probe in the cleared table.
+                idx = (h64 as usize) & self.ht_mask;
+                while self.ht[idx].off != u32::MAX {
+                    idx = (idx + 1) & self.ht_mask;
+                }
+            }
+            let start = self.buf.len();
+            self.ht[idx] = HtSlot {
+                hash: tag,
+                off: start as u32,
+            };
+            self.entries.push(SortEntry {
+                prefix,
+                off: start as u32,
+            });
+            self.buf.resize(start + len, 0);
+            let dst = &mut self.buf[start..start + len];
+            dst[0..4].copy_from_slice(&(len as u32).to_le_bytes());
+            dst[4..6].copy_from_slice(&(mono.len() as u16).to_le_bytes());
+            dst[6..8].copy_from_slice(&flag.to_le_bytes());
+            for (i, c) in coeff.iter().enumerate() {
+                let off = HEADER_BYTES + i * 8;
+                dst[off..off + 8].copy_from_slice(&c.to_word().to_le_bytes());
+            }
+            let m_start = HEADER_BYTES + coeff.len() * 8;
+            dst[m_start..m_start + mono.len()].copy_from_slice(mono);
+            self.stats.terms_in += 1;
+            return Ok(());
+        }
+
+        if !self.entries.is_empty() && self.buf.len() + len > self.buffer_bytes {
             self.flush()?;
         }
-        self.offsets.push(self.buf.len() as u32);
         let start = self.buf.len();
-        self.buf.extend_from_slice(&(len as u32).to_le_bytes());
-        self.buf
-            .extend_from_slice(&(mono.len() as u16).to_le_bytes());
-        let flag = if imaginary { FLAG_IMAGINARY } else { 0 };
-        self.buf.extend_from_slice(&flag.to_le_bytes());
-        for c in coeff {
-            self.buf.extend_from_slice(&c.to_word().to_le_bytes());
-        }
-        self.buf.extend_from_slice(mono);
+        self.entries.push(SortEntry {
+            prefix,
+            off: start as u32,
+        });
         self.buf.resize(start + len, 0);
+        let dst = &mut self.buf[start..start + len];
+        dst[0..4].copy_from_slice(&(len as u32).to_le_bytes());
+        dst[4..6].copy_from_slice(&(mono.len() as u16).to_le_bytes());
+        dst[6..8].copy_from_slice(&flag.to_le_bytes());
+        for (i, c) in coeff.iter().enumerate() {
+            let off = HEADER_BYTES + i * 8;
+            dst[off..off + 8].copy_from_slice(&c.to_word().to_le_bytes());
+        }
+        let m_start = HEADER_BYTES + coeff.len() * 8;
+        dst[m_start..m_start + mono.len()].copy_from_slice(mono);
         self.stats.terms_in += 1;
+        Ok(())
+    }
+
+    fn push_stream(&mut self, s: &Stream<F>) -> Result<(), CasError> {
+        let total = s.len();
+        if total == 0 {
+            return Ok(());
+        }
+        if self.ht.is_empty() {
+            for i in 0..total {
+                let rec = s.get(i);
+                self.try_push(rec.coeff, rec.mono, rec.is_imaginary())?;
+            }
+            return Ok(());
+        }
+
+        // Pre-reserve buffer and entries to avoid repeated realloc+memcpy during ingest.
+        let est_unique = total.min(self.ht_max_load);
+        let first = s.get(0);
+        let est_rec = record_len(first.coeff.len(), first.mono.len());
+        let want_buf = est_unique.saturating_mul(est_rec).min(self.buf_limit);
+        if self.buf.capacity() < want_buf {
+            self.buf.reserve(want_buf - self.buf.len());
+        }
+        if self.entries.capacity() < est_unique {
+            self.entries.reserve(est_unique - self.entries.len());
+        }
+
+        // Prime the sink with the first term so `ctx` and `four_moduli` are initialized.
+        self.try_push(first.coeff, first.mono, first.is_imaginary())?;
+
+        // 2-stage software-pipelined batching (MLP=16):
+        // Stage 1: hash 16 keys and prefetch `ht[idx]`.
+        // Stage 2: read `ht[idx]` (L1 hit) and prefetch `buf[off]`.
+        // Stage 3: accumulate in-place (L1 hit) or fall back to `try_push` on miss/collision.
+        const BATCH: usize = 16;
+        let ht_mask = self.ht_mask;
+        let k = self.n_primes;
+        let mut i = 1usize;
+        let mut hashes = [0u64; BATCH];
+        let mut offs = [u32::MAX; BATCH];
+
+        while i < total {
+            let count = (total - i).min(BATCH);
+            // Stage 1: hash + prefetch `ht`.
+            for b in 0..count {
+                let rec = s.get(i + b);
+                let h = hash_key(
+                    mono_prefix(rec.mono),
+                    rec.mono,
+                    rec.flags & FLAG_IMAGINARY,
+                );
+                hashes[b] = h;
+                #[cfg(target_arch = "x86_64")]
+                unsafe {
+                    std::arch::x86_64::_mm_prefetch(
+                        self.ht.as_ptr().add((h as usize) & ht_mask).cast::<i8>(),
+                        std::arch::x86_64::_MM_HINT_T0,
+                    );
+                }
+            }
+            // Stage 2: probe first `ht` slot + prefetch `buf[off]`.
+            for b in 0..count {
+                let h = hashes[b];
+                let slot = self.ht[(h as usize) & ht_mask];
+                if slot.off != u32::MAX && slot.hash == (h >> 32) as u32 {
+                    offs[b] = slot.off;
+                    #[cfg(target_arch = "x86_64")]
+                    unsafe {
+                        std::arch::x86_64::_mm_prefetch(
+                            self.buf.as_ptr().add(slot.off as usize).cast::<i8>(),
+                            std::arch::x86_64::_MM_HINT_T0,
+                        );
+                    }
+                } else {
+                    offs[b] = u32::MAX;
+                }
+            }
+            // Stage 3: fast-path in-place accumulation or fallback to `try_push`.
+            for b in 0..count {
+                let rec = s.get(i + b);
+                let off = offs[b];
+                if off != u32::MAX
+                    && self.four_moduli.is_some()
+                    && rec.coeff.len() == 4
+                    && rec.coeff[0].ctx() == self.ctx[0]
+                    && rec.coeff[1].ctx() == self.ctx[1]
+                    && rec.coeff[2].ctx() == self.ctx[2]
+                    && rec.coeff[3].ctx() == self.ctx[3]
+                {
+                    let off_u = off as usize;
+                    let flag = rec.flags & FLAG_IMAGINARY;
+                    if off_u < self.buf.len()
+                        && rec_flag(&self.buf, off_u) == flag
+                        && mono_eq_fast(rec_mono(&self.buf, off_u, k), rec.mono)
+                    {
+                        accumulate_words_in_place::<F>(
+                            &mut self.buf,
+                            off_u,
+                            rec.coeff,
+                            &mut self.ctx,
+                            self.four_moduli.as_ref(),
+                        );
+                        self.stats.terms_in += 1;
+                        continue;
+                    }
+                }
+                self.try_push(rec.coeff, rec.mono, rec.is_imaginary())?;
+            }
+            i += count;
+        }
         Ok(())
     }
 
@@ -611,26 +1129,29 @@ impl<F: WireCoeff> SortingSink<F> {
     fn sorted_run(&mut self) -> Vec<u8> {
         let buf = &self.buf;
         let k = self.ctx.len();
-        let n = self.offsets.len();
-        let mut out = Vec::new();
+        let n = self.entries.len();
+        let mut out = Vec::with_capacity(buf.len() / 2);
         if self.threads == 1 || n < PARALLEL_MIN_TERMS {
-            sort_and_merge::<F>(buf, &mut self.ctx, &mut self.offsets, &mut out);
+            sort_and_merge::<F>(
+                buf,
+                &mut self.ctx,
+                &mut self.entries,
+                &mut self.scratch,
+                &mut out,
+            );
             return out;
         }
         // Sample splitters, then one key range per thread; like terms share a range, so
         // the concatenation of the ranges is the sorted, merged run.
         let threads = self.threads;
         let m = (threads * 32).min(n);
-        let mut sample: Vec<u32> = (0..m).map(|i| self.offsets[i * n / m]).collect();
-        sample.sort_unstable_by(|&a, &b| {
-            rec_key(buf, a as usize, k).cmp(&rec_key(buf, b as usize, k))
-        });
-        let splitters: Vec<u32> = (1..threads).map(|t| sample[t * m / threads]).collect();
-        let mut ranges: Vec<Vec<u32>> = vec![Vec::new(); threads];
-        for &o in &self.offsets {
-            let key = rec_key(buf, o as usize, k);
-            let r = splitters.partition_point(|&s| rec_key(buf, s as usize, k) <= key);
-            ranges[r].push(o);
+        let mut sample: Vec<SortEntry> = (0..m).map(|i| self.entries[i * n / m]).collect();
+        sample.sort_unstable_by(|&a, &b| cmp_entries(buf, k, a, b));
+        let splitters: Vec<SortEntry> = (1..threads).map(|t| sample[t * m / threads]).collect();
+        let mut ranges: Vec<Vec<SortEntry>> = vec![Vec::new(); threads];
+        for &e in &self.entries {
+            let r = splitters.partition_point(|&s| cmp_entries(buf, k, s, e) != std::cmp::Ordering::Greater);
+            ranges[r].push(e);
         }
         let base_ctx = &self.ctx;
         let parts: Vec<(Vec<u8>, Vec<F::Ctx>)> = std::thread::scope(|scope| {
@@ -640,7 +1161,8 @@ impl<F: WireCoeff> SortingSink<F> {
                     scope.spawn(move || {
                         let mut part = Vec::new();
                         let mut local_ctx = base_ctx.clone();
-                        sort_and_merge::<F>(buf, &mut local_ctx, range, &mut part);
+                        let mut local_scratch = Vec::new();
+                        sort_and_merge::<F>(buf, &mut local_ctx, range, &mut local_scratch, &mut part);
                         (part, local_ctx)
                     })
                 })
@@ -684,12 +1206,15 @@ impl<F: WireCoeff> SortingSink<F> {
     }
 
     fn flush(&mut self) -> Result<(), CasError> {
-        if self.offsets.is_empty() {
+        if self.entries.is_empty() {
             return Ok(());
         }
         let run = self.sorted_run();
         self.buf.clear();
-        self.offsets.clear();
+        self.entries.clear();
+        if !self.ht.is_empty() {
+            self.ht.fill(HtSlot::EMPTY);
+        }
         self.stats.runs += 1;
         if run.is_empty() {
             return Ok(());
@@ -756,9 +1281,77 @@ impl<F: WireCoeff> SortingSink<F> {
         if let Some(e) = self.error.take() {
             return Err(e);
         }
+        // Fast path: everything fit in the single hash-aggregated buffer (no prior runs).
+        if self.runs.is_empty() && !self.ht.is_empty() {
+            if self.entries.is_empty() {
+                return Ok((Stream::empty(self.n_primes), self.stats));
+            }
+            let k = self.ctx.len();
+            let n = self.entries.len();
+            self.scratch.resize(n, SortEntry::default());
+            radix_sort_entries(
+                &self.buf,
+                k,
+                &mut self.entries,
+                &mut self.scratch[..n],
+                0,
+                true,
+            );
+            let mut coeffs: Vec<F> = Vec::with_capacity(n * k);
+            let mut monos: Vec<u8> = Vec::with_capacity(self.buf.len() / 4);
+            let mut mono_offsets: Vec<u32> = Vec::with_capacity(n + 1);
+            mono_offsets.push(0);
+            let mut flags: Vec<u8> = Vec::with_capacity(n);
+            for &entry in &self.entries {
+                let off = entry.off as usize;
+                let mut non_zero = false;
+                for (slot, &c) in self.ctx.iter().enumerate() {
+                    if !is_zero_word::<F>(rec_coeff(&self.buf, off, slot), c) {
+                        non_zero = true;
+                        break;
+                    }
+                }
+                if non_zero {
+                    for (slot, &c) in self.ctx.iter().enumerate() {
+                        coeffs.push(F::from_canonical_word(rec_coeff(&self.buf, off, slot), c));
+                    }
+                    monos.extend_from_slice(rec_mono(&self.buf, off, k));
+                    mono_offsets.push(monos.len() as u32);
+                    flags.push(rec_flag(&self.buf, off) as u8);
+                }
+            }
+            self.stats.runs += 1;
+            self.stats.terms_out = flags.len() as u64;
+            // Return large reusable buffers to thread-local cache to avoid mmap/munmap churn.
+            let buf = std::mem::take(&mut self.buf);
+            let entries = std::mem::take(&mut self.entries);
+            let scratch = std::mem::take(&mut self.scratch);
+            let ht = std::mem::take(&mut self.ht);
+            SINK_BUFFER_CACHE.with(|cell| {
+                let mut cache = cell.borrow_mut();
+                if buf.capacity() > cache.buf.capacity() {
+                    cache.buf = buf;
+                }
+                if entries.capacity() > cache.entries.capacity() {
+                    cache.entries = entries;
+                }
+                if scratch.capacity() > cache.scratch.capacity() {
+                    cache.scratch = scratch;
+                }
+                if ht.capacity() > cache.ht.capacity() {
+                    cache.ht = ht;
+                }
+            });
+            return Ok((
+                Stream::from_sorted_parts(coeffs, monos, mono_offsets, flags, self.n_primes),
+                self.stats,
+            ));
+        }
         self.flush()?;
         self.buf = Vec::new();
-        self.offsets = Vec::new();
+        self.entries = Vec::new();
+        self.scratch = Vec::new();
+        self.ht = Vec::new();
         while self.runs.len() > FAN_IN {
             let group: Vec<Run> = self.runs.drain(..FAN_IN).collect();
             let merged = self.merge_to_run(&group)?;
@@ -767,26 +1360,36 @@ impl<F: WireCoeff> SortingSink<F> {
             self.stats.merge_passes += 1;
         }
         let mut ctx = self.ctx.clone();
-        let mut raw_records: Vec<(u16, Vec<u64>, Vec<u8>)> = Vec::new();
-        merge_runs::<F>(&self.runs, &mut ctx, &mut |flag, coeff, mono, _| {
-            raw_records.push((flag, coeff.to_vec(), mono.to_vec()));
+        let est_records = self
+            .runs
+            .iter()
+            .filter_map(|r| match r {
+                Run::Mem(b) if b.len() >= HEADER_BYTES => Some(b.len() / rec_len(b, 0).max(1)),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let mut coeffs: Vec<F> = Vec::with_capacity(est_records * self.n_primes);
+        let mut monos: Vec<u8> = Vec::new();
+        let mut mono_offsets: Vec<u32> = Vec::with_capacity(est_records + 1);
+        mono_offsets.push(0);
+        let mut flags: Vec<u8> = Vec::with_capacity(est_records);
+        merge_runs::<F>(&self.runs, &mut ctx, &mut |flag, coeff, mono, cur_ctx| {
+            for (&w, &c) in coeff.iter().zip(cur_ctx) {
+                coeffs.push(F::from_canonical_word(w, c));
+            }
+            monos.extend_from_slice(mono);
+            mono_offsets.push(monos.len() as u32);
+            flags.push(flag as u8);
             Ok(())
         })?;
-        self.ctx = ctx.clone();
-        let records: Vec<TermRecord<F>> = raw_records
-            .into_iter()
-            .map(|(flag, coeff, mono)| {
-                let coeff = coeff
-                    .iter()
-                    .zip(&ctx)
-                    .map(|(&w, &c)| F::from_word(w, c))
-                    .collect();
-                TermRecord::new(coeff, mono, flag != 0)
-            })
-            .collect();
+        self.ctx = ctx;
         self.runs.clear();
-        self.stats.terms_out = records.len() as u64;
-        Ok((Stream::from_sorted(records, self.n_primes), self.stats))
+        self.stats.terms_out = flags.len() as u64;
+        Ok((
+            Stream::from_sorted_parts(coeffs, monos, mono_offsets, flags, self.n_primes),
+            self.stats,
+        ))
     }
 
     /// Merge all runs and stream normalized [`TermRecord`]s directly to `emit` without
@@ -800,7 +1403,8 @@ impl<F: WireCoeff> SortingSink<F> {
         }
         self.flush()?;
         self.buf = Vec::new();
-        self.offsets = Vec::new();
+        self.entries = Vec::new();
+        self.scratch = Vec::new();
         while self.runs.len() > FAN_IN {
             let group: Vec<Run> = self.runs.drain(..FAN_IN).collect();
             let merged = self.merge_to_run(&group)?;
@@ -814,7 +1418,7 @@ impl<F: WireCoeff> SortingSink<F> {
             let coeff = coeff
                 .iter()
                 .zip(cur_ctx)
-                .map(|(&w, &c)| F::from_word(w, c))
+                .map(|(&w, &c)| F::from_canonical_word(w, c))
                 .collect();
             count += 1;
             emit(TermRecord::new(coeff, mono.to_vec(), flag != 0))
@@ -834,7 +1438,8 @@ impl<F: WireCoeff> SortingSink<F> {
         }
         self.flush()?;
         self.buf = Vec::new();
-        self.offsets = Vec::new();
+        self.entries = Vec::new();
+        self.scratch = Vec::new();
         while self.runs.len() > FAN_IN {
             let group: Vec<Run> = self.runs.drain(..FAN_IN).collect();
             let merged = self.merge_to_run(&group)?;
@@ -945,11 +1550,24 @@ impl<F: WireCoeff> SortedStream<F> {
     /// Materialize the remaining records into an in-memory [`Stream`].
     pub fn collect_stream(self) -> Result<Stream<F>, CasError> {
         let n_primes = self.n_primes;
-        let mut records = Vec::new();
+        let mut coeffs = Vec::new();
+        let mut monos = Vec::new();
+        let mut mono_offsets = vec![0u32];
+        let mut flags = Vec::new();
         for item in self {
-            records.push(item?);
+            let rec = item?;
+            coeffs.extend_from_slice(&rec.coeff);
+            monos.extend_from_slice(&rec.mono);
+            mono_offsets.push(monos.len() as u32);
+            flags.push(rec.header.flags as u8);
         }
-        Ok(Stream::from_sorted(records, n_primes))
+        Ok(Stream::from_sorted_parts(
+            coeffs,
+            monos,
+            mono_offsets,
+            flags,
+            n_primes,
+        ))
     }
 }
 
@@ -1014,10 +1632,7 @@ pub fn normalize_with<F: WireCoeff>(
     threads: usize,
 ) -> Result<(Stream<F>, SortStats), CasError> {
     let mut sink = SortingSink::<F>::new(s.n_primes, budget, spill).with_threads(threads);
-    for rec in s.records {
-        let imaginary = rec.is_imaginary();
-        sink.push_flagged(&rec.coeff, &rec.mono, imaginary);
-    }
+    sink.push_stream(&s)?;
     sink.finish_with_stats()
 }
 

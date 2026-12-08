@@ -11,8 +11,8 @@ pub use ladder::{LadderOp, LadderWord};
 pub use sort::{SortStats, SortedStream, SortingSink, WireCoeff, normalize_with, wire_bytes};
 pub use stream::{
     CasError, FLAG_IMAGINARY, KirOp, MemBudget, Sector, SourceRef, SpillDir, Stream, StreamId,
-    TermHeader, TermRecord, TermSink, VecTermSink, encode_pauli_mono, normalize, normalize_naive,
-    source_ref_from_sir,
+    TermHeader, TermRecord, TermRef, TermSink, VecTermSink, encode_pauli_mono, normalize,
+    normalize_naive, source_ref_from_sir,
 };
 
 #[cfg(test)]
@@ -58,25 +58,25 @@ mod tests {
         let out = normalize(sink.finish(), &MemBudget::default(), &SpillDir::default());
         assert!(out.sorted);
         assert_eq!(out.n_terms, 3);
-        assert_eq!(out.records[0].mono, w_c.as_ref());
-        assert!(!out.records[0].is_imaginary());
+        assert_eq!(out.get(0).mono, w_c.as_ref());
+        assert!(!out.get(0).is_imaginary());
         assert_eq!(
-            out.records[0].coeff,
-            vec![Fp::from_i64(-1, p0), Fp::from_i64(-1, p1)]
+            out.get(0).coeff,
+            &[Fp::from_i64(-1, p0), Fp::from_i64(-1, p1)]
         );
 
-        assert_eq!(out.records[1].mono, w_a.as_ref());
-        assert!(!out.records[1].is_imaginary());
+        assert_eq!(out.get(1).mono, w_a.as_ref());
+        assert!(!out.get(1).is_imaginary());
         assert_eq!(
-            out.records[1].coeff,
-            vec![Fp::from_i64(5, p0), Fp::from_i64(5, p1)]
+            out.get(1).coeff,
+            &[Fp::from_i64(5, p0), Fp::from_i64(5, p1)]
         );
 
-        assert_eq!(out.records[2].mono, w_a.as_ref());
-        assert!(out.records[2].is_imaginary());
+        assert_eq!(out.get(2).mono, w_a.as_ref());
+        assert!(out.get(2).is_imaginary());
         assert_eq!(
-            out.records[2].coeff,
-            vec![Fp::from_i64(7, p0), Fp::from_i64(7, p1)]
+            out.get(2).coeff,
+            &[Fp::from_i64(7, p0), Fp::from_i64(7, p1)]
         );
     }
 
@@ -108,7 +108,7 @@ mod tests {
 
         let (vec_stream, vec_stats) = sink_vec.finish_with_stats().unwrap();
         assert_eq!(stream_stats.terms_out, vec_stats.terms_out);
-        assert_eq!(streamed_records, vec_stream.records);
+        assert_eq!(streamed_records, vec_stream.to_records());
 
         let mut cb_records = Vec::new();
         let cb_stats = sink_cb
@@ -118,7 +118,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(cb_stats.terms_out, vec_stats.terms_out);
-        assert_eq!(cb_records, vec_stream.records);
+        assert_eq!(cb_records, vec_stream.to_records());
 
         // Spill file was cleaned up when `sorted_stream` was dropped.
         let remaining = std::fs::read_dir(&dir).map(|it| it.count()).unwrap_or(0);

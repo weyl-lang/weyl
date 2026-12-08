@@ -88,14 +88,21 @@ impl ExactTensor {
         Ok(out)
     }
     fn accumulate(&mut self, key: Vec<usize>, value: Cyclotomic) {
-        let sum = self
-            .entries
-            .get(&key)
-            .map_or(value.clone(), |old| old + &value);
-        if sum.is_zero() {
-            self.entries.remove(&key);
-        } else {
-            self.entries.insert(key, sum);
+        if value.is_zero() {
+            return;
+        }
+        match self.entries.entry(key) {
+            std::collections::btree_map::Entry::Occupied(mut occ) => {
+                let sum = occ.get() + &value;
+                if sum.is_zero() {
+                    occ.remove();
+                } else {
+                    *occ.get_mut() = sum;
+                }
+            }
+            std::collections::btree_map::Entry::Vacant(vac) => {
+                vac.insert(value);
+            }
         }
     }
     pub fn identity_matrix(n: u32, dim: usize) -> Self {
@@ -133,12 +140,13 @@ impl ExactTensor {
     }
     pub fn conj(&self) -> Self {
         Self {
+            n: self.n,
+            legs: self.legs.clone(),
             entries: self
                 .entries
                 .iter()
                 .map(|(k, v)| (k.clone(), v.conj()))
                 .collect(),
-            ..self.clone()
         }
     }
     pub fn transpose(&self, permutation: &[usize]) -> Result<Self, String> {

@@ -83,7 +83,7 @@ fn state(m: &mut KirMachine<'_>, terms: &[(i64, [u8; 2], u8, bool)]) -> StreamId
 /// `(coefficient, monomial, imaginary)` of every term.
 fn terms(s: &Stream<Fp>) -> Vec<(Vec<Fp>, Vec<u8>, bool)> {
     s.iter()
-        .map(|r| (r.coeff.clone(), r.mono.clone(), r.is_imaginary()))
+        .map(|r| (r.coeff.to_vec(), r.mono.to_vec(), r.is_imaginary()))
         .collect()
 }
 

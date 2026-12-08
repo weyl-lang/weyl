@@ -22,20 +22,20 @@ pub struct Dd {
     pub lo: f64,
 }
 
-#[inline]
+#[inline(always)]
 fn two_sum(a: f64, b: f64) -> (f64, f64) {
     let s = a + b;
     let bb = s - a;
     (s, (a - (s - bb)) + (b - bb))
 }
 
-#[inline]
+#[inline(always)]
 fn quick_two_sum(a: f64, b: f64) -> (f64, f64) {
     let s = a + b;
     (s, b - (s - a))
 }
 
-#[inline]
+#[inline(always)]
 fn two_prod(a: f64, b: f64) -> (f64, f64) {
     let p = a * b;
     (p, a.mul_add(b, -p))
@@ -47,21 +47,38 @@ impl Dd {
     /// Unit roundoff of the format, `2⁻¹⁰⁵` up to a small factor.
     pub const EPSILON: f64 = 4.93038065763132e-32;
 
-    #[inline]
+    #[inline(always)]
     pub fn from_f64(x: f64) -> Self {
         Self { hi: x, lo: 0.0 }
     }
 
+    #[inline(always)]
     pub fn to_f64(self) -> f64 {
         self.hi + self.lo
     }
 
+    #[inline(always)]
     pub fn abs(self) -> Self {
         if self.hi < 0.0 || (self.hi == 0.0 && self.lo < 0.0) {
             -self
         } else {
             self
         }
+    }
+
+    #[inline(always)]
+    pub fn mul_f64(self, b: f64) -> Self {
+        let (p1, p2) = two_prod(self.hi, b);
+        let p2 = p2 + self.lo * b;
+        let (hi, lo) = quick_two_sum(p1, p2);
+        Self { hi, lo }
+    }
+
+    #[inline(always)]
+    pub fn add_f64(self, b: f64) -> Self {
+        let (s1, s2) = two_sum(self.hi, b);
+        let (hi, lo) = quick_two_sum(s1, s2 + self.lo);
+        Self { hi, lo }
     }
 
     pub fn sqrt(self) -> Self {
@@ -101,7 +118,8 @@ impl Dd {
         // One Newton step on the double-precision root, carried out in double-double.
         let x = 1.0 / scaled.hi.sqrt();
         let ax = scaled.hi * x;
-        let diff = (scaled - Self::from_f64(ax) * Self::from_f64(ax)).hi;
+        let (sq_hi, sq_lo) = two_prod(ax, ax);
+        let diff = (scaled - Self { hi: sq_hi, lo: sq_lo }).hi;
         let (hi, lo) = quick_two_sum(ax, diff * x * 0.5);
         Self {
             hi: hi * rescale,
@@ -128,7 +146,7 @@ impl Dd {
 
 impl Neg for Dd {
     type Output = Self;
-    #[inline]
+    #[inline(always)]
     fn neg(self) -> Self {
         Self {
             hi: -self.hi,
@@ -139,7 +157,7 @@ impl Neg for Dd {
 
 impl Add for Dd {
     type Output = Self;
-    #[inline]
+    #[inline(always)]
     fn add(self, o: Self) -> Self {
         let (s1, s2) = two_sum(self.hi, o.hi);
         let (t1, t2) = two_sum(self.lo, o.lo);
@@ -151,7 +169,7 @@ impl Add for Dd {
 
 impl Sub for Dd {
     type Output = Self;
-    #[inline]
+    #[inline(always)]
     fn sub(self, o: Self) -> Self {
         self + (-o)
     }
@@ -159,7 +177,7 @@ impl Sub for Dd {
 
 impl Mul for Dd {
     type Output = Self;
-    #[inline]
+    #[inline(always)]
     fn mul(self, o: Self) -> Self {
         let (p1, p2) = two_prod(self.hi, o.hi);
         let p2 = p2 + (self.hi * o.lo + self.lo * o.hi);
@@ -170,15 +188,16 @@ impl Mul for Dd {
 
 impl Div for Dd {
     type Output = Self;
+    #[inline]
     fn div(self, o: Self) -> Self {
         // Long division: three quotient digits, each corrected by an exact remainder.
         let q1 = self.hi / o.hi;
-        let r = self - o * Self::from_f64(q1);
+        let r = self - o.mul_f64(q1);
         let q2 = r.hi / o.hi;
-        let r = r - o * Self::from_f64(q2);
+        let r = r - o.mul_f64(q2);
         let q3 = r.hi / o.hi;
         let (hi, lo) = quick_two_sum(q1, q2);
-        Self { hi, lo } + Self::from_f64(q3)
+        Self { hi, lo }.add_f64(q3)
     }
 }
 
