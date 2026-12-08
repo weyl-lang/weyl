@@ -155,6 +155,14 @@ pub struct EdReport {
     /// The `H₀` template of the one-particle sector, when a gap was compared.
     pub band: Option<String>,
     pub wall_ms: u64,
+    /// Who computed the eigenvalues: the oracle's own Lanczos, or the external solver
+    /// as it names itself.
+    #[serde(default)]
+    pub solver: String,
+    /// The eigenvalues the protocol judged, one document per ray in the schema an
+    /// external solver returns ([`ENERGIES_SCHEMA`]), rounded to f64.
+    #[serde(default)]
+    pub energies: Vec<ExternalEnergies>,
 }
 
 /// Least-squares slope of `ln y` against `ln x`.
@@ -336,7 +344,11 @@ fn judge(
 }
 
 /// The parameter values at `t` on a ray.
-fn point(claim: &EdClaim, ray: &[Rational], t: &Rational) -> BTreeMap<SmolStr, Rational> {
+pub(crate) fn point(
+    claim: &EdClaim,
+    ray: &[Rational],
+    t: &Rational,
+) -> BTreeMap<SmolStr, Rational> {
     let mut at = claim.fixed.clone();
     for (v, d) in claim.vars.iter().zip(ray) {
         at.insert(v.clone(), t * d);
@@ -403,15 +415,518 @@ fn inconclusive(reason: impl Into<String>) -> (Verdict, Option<EdReport>) {
     )
 }
 
+/// What one ray needs before any eigenvalue: a generic point of the ray, the stabilizer
+/// reduction there, the particle of the gap observables, and the sectors to diagonalize.
+pub(crate) struct RaySetup {
+    pub(crate) red: Reduced,
+    pub(crate) band: Option<SmolStr>,
+    /// `(reference, momentum, sector)`, the vacuum at momentum 0 first.
+    pub(crate) wanted: Vec<(Reference, Momentum, Sector)>,
+}
+
+pub(crate) fn ray_setup(
+    claim: &EdClaim,
+    model: &MicroModel,
+    ray: &[Rational],
+) -> Result<RaySetup, String> {
+    let wants_gap = |m: Momentum| {
+        claim
+            .observables
+            .iter()
+            .any(|o| o.quantity == EdQuantity::Gap { momentum: m })
+    };
+    // Choose a generic point on the ray where every term active at any sampled t is
+    // nonzero, so Reduced::new never permanently drops a term that only vanishes at t = 1.
+    let mut ever_active = vec![false; model.terms.len()];
+    for t in &claim.t_values {
+        let at = point(claim, ray, t);
+        for (idx, term) in model.terms.iter().enumerate() {
+            if !ever_active[idx] {
+                match eval_poly(&term.coeff, &at) {
+                    Ok(v) if !v.is_zero() => ever_active[idx] = true,
+                    Ok(_) => {}
+                    Err(e) => return Err(format!("parameter evaluation: {e}")),
+                }
+            }
+        }
+    }
+    let mut generic = point(claim, ray, &Rational::one());
+    let covers_all = |at: &BTreeMap<SmolStr, Rational>| -> Result<bool, String> {
+        for (idx, term) in model.terms.iter().enumerate() {
+            if ever_active[idx] && eval_poly(&term.coeff, at)?.is_zero() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    let mut covered = match covers_all(&generic) {
+        Ok(c) => c,
+        Err(e) => return Err(format!("parameter evaluation: {e}")),
+    };
+    if !covered {
+        let mut candidates: Vec<Rational> = claim.t_values.clone();
+        for k in 2i64..=64 {
+            candidates.push(Rational::from_i64(k));
+            candidates.push(Rational::new_i64(1, k + 1).expect("nonzero denominator"));
+        }
+        for cand in &candidates {
+            let at = point(claim, ray, cand);
+            match covers_all(&at) {
+                Ok(true) => {
+                    generic = at;
+                    covered = true;
+                    break;
+                }
+                Ok(false) => {}
+                Err(e) => return Err(format!("parameter evaluation: {e}")),
+            }
+        }
+        if !covered {
+            return Err(
+                "could not find a generic point on the ray where all active terms are simultaneously nonzero"
+                    .to_string(),
+            );
+        }
+    }
+    // The eigenproblem solved is H at the sampled t: a term that vanishes at all of them is
+    // not part of it, and must not cost the reduction a symmetry the samples have.
+    let sampled = MicroModel {
+        terms: model
+            .terms
+            .iter()
+            .zip(&ever_active)
+            .filter(|&(_, &active)| active)
+            .map(|(t, _)| t.clone())
+            .collect(),
+        ..model.clone()
+    };
+    let red = Reduced::new(&sampled, &generic).map_err(|e| format!("stabilizer reduction: {e}"))?;
+
+    // The sectors this ray needs: (reference, momentum).
+    let mut wanted: Vec<(Reference, Momentum)> = vec![(Reference::Vacuum, Momentum::Zero)];
+    let mut band = None;
+    if wants_gap(Momentum::Zero) || wants_gap(Momentum::Pi) {
+        let template = match &claim.band {
+            Some(b) => b.clone(),
+            None => isolated_particle(&red, &generic)?,
+        };
+        band = Some(template.clone());
+        for m in [Momentum::Zero, Momentum::Pi] {
+            if wants_gap(m) {
+                wanted.push((
+                    Reference::Particle {
+                        template: template.clone(),
+                    },
+                    m,
+                ));
+            }
+        }
+    }
+    let wanted = wanted
+        .into_iter()
+        .map(|(reference, momentum)| {
+            let sector = Sector::of(&red, &reference, &generic)
+                .map_err(|e| format!("sector of {reference:?}: {e}"))?;
+            Ok((reference, momentum, sector))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(RaySetup { red, band, wanted })
+}
+
 /// Run the protocol at the claim's precision.
 pub fn check_ed(claim: &EdClaim, budget: &Budget) -> (Verdict, Option<EdReport>) {
     match claim.precision {
-        Precision::F64 => run::<f64>(claim, budget),
-        Precision::DoubleDouble => run::<Dd>(claim, budget),
+        Precision::F64 => run::<f64>(claim, budget, None),
+        Precision::DoubleDouble => run::<Dd>(claim, budget, None),
     }
 }
 
-fn run<R: Real>(claim: &EdClaim, budget: &Budget) -> (Verdict, Option<EdReport>) {
+/// Run the protocol on eigenvalues an external solver computed from the models of
+/// [`crate::export::export_claim`], one [`ExternalEnergies`] per ray. The sectors, the
+/// series and the judgement are the oracle's own; only the eigenvalues come from outside,
+/// and every block must be the sector the oracle would have diagonalized: same reference,
+/// momentum, symmetry eigenvalues, loop eigenvalues and dimension, at the claim's `t`.
+///
+/// The eigenvalues and their stated errors are taken on trust: what is checked is that they
+/// belong to the exported model and to the oracle's sectors, not that they are eigenvalues
+/// of it. The check is a cross-check of two solvers, not a certificate.
+pub fn check_ed_external(
+    claim: &EdClaim,
+    budget: &Budget,
+    external: &[ExternalEnergies],
+) -> (Verdict, Option<EdReport>) {
+    if let Err(e) = validate_external(claim, external) {
+        return inconclusive(format!("external solver: {e}"));
+    }
+    run::<f64>(claim, budget, Some(external))
+}
+
+/// The keys of an exported model that fix its Hamiltonian; an [`ExternalEnergies`] echoes
+/// them so its eigenvalues are bound to the model they were computed from.
+pub const MODEL_KEYS: [&str; 5] = ["n_eff", "z_terms", "x_terms", "translation", "points"];
+
+/// What every set of external eigenvalues must satisfy before any of it is used: a known
+/// schema, one document per ray of the claim, the very model exported for that ray, one
+/// block per sector and momentum, and a reference overlap in `[0, 1]` for every eigenvalue.
+fn validate_external(claim: &EdClaim, external: &[ExternalEnergies]) -> Result<(), String> {
+    let exported = crate::export::export_claim(claim)?;
+    let mut seen: Vec<Vec<Rational>> = Vec::new();
+    for e in external {
+        if e.schema != ENERGIES_SCHEMA {
+            return Err(format!("unsupported schema `{}`", e.schema));
+        }
+        let ray = e
+            .ray
+            .iter()
+            .map(|s| {
+                s.parse::<Rational>()
+                    .map_err(|err| format!("`{s}` is not an exact rational: {err}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let ray_text = e.ray.join(", ");
+        if seen.contains(&ray) {
+            return Err(format!("two sets of eigenvalues for ray ({ray_text})"));
+        }
+        let Some(index) = claim.rays.iter().position(|r| *r == ray) else {
+            return Err(format!(
+                "eigenvalues for ray ({ray_text}), which the claim does not have"
+            ));
+        };
+        seen.push(ray);
+        for key in MODEL_KEYS {
+            if e.model.get(key) != exported[index].get(key) {
+                return Err(format!(
+                    "the eigenvalues for ray ({ray_text}) belong to a model whose `{key}` is not \
+                     the exported one"
+                ));
+            }
+        }
+        for (i, block) in e.blocks.iter().enumerate() {
+            let what = format!(
+                "{} sector at k = {} on ray ({ray_text})",
+                block.sector, block.momentum
+            );
+            if e.blocks[..i].iter().any(|b| {
+                b.sector == block.sector && b.band == block.band && b.momentum == block.momentum
+            }) {
+                return Err(format!("{} returned the {what} twice", e.solver));
+            }
+            for energy in &block.energies {
+                match energy.reference_overlap {
+                    None => {
+                        return Err(format!(
+                            "the {what} at t = {} states no reference overlap",
+                            energy.t
+                        ));
+                    }
+                    Some(o) if !(0.0..=1.0 + 1e-9).contains(&o) => {
+                        return Err(format!(
+                            "the {what} at t = {} has reference overlap {o}, outside [0, 1]",
+                            energy.t
+                        ));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Least weight the reference state must have in the lowest level an external solver
+/// reports, at every `t`.
+pub const MIN_REFERENCE_OVERLAP: f64 = 0.5;
+
+/// Schema of the eigenvalues an external solver returns.
+pub const ENERGIES_SCHEMA: &str = "weyl.ed-energies";
+
+/// The lowest eigenvalue of every block of one exported ray, as an external solver found it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExternalEnergies {
+    pub schema: String,
+    /// The solver and its version, as it reports itself.
+    pub solver: String,
+    /// The ray direction, one exact rational per expansion variable.
+    pub ray: Vec<String>,
+    /// The exported model the eigenvalues belong to, restricted to [`MODEL_KEYS`]
+    /// (`null` in the oracle's own record of its eigenvalues).
+    #[serde(default)]
+    pub model: serde_json::Value,
+    pub blocks: Vec<ExternalBlock>,
+}
+
+/// One sector at one momentum.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExternalBlock {
+    /// `vacuum` or `one-particle`.
+    pub sector: String,
+    /// The particle's `H₀` template.
+    pub band: Option<String>,
+    /// `0` or `pi`.
+    pub momentum: String,
+    /// The symmetry generators the solver imposed, as hexadecimal `Z̃` masks.
+    pub symmetry_generators: Vec<String>,
+    /// The eigenvalue it imposed for each of them.
+    pub symmetry_values: Vec<i8>,
+    /// The eigenvalue of each named loop in the block (`None` if it is not conserved).
+    pub wilson: BTreeMap<String, Option<i8>>,
+    /// Dimension of the momentum block the solver diagonalized.
+    pub dimension: usize,
+    pub energies: Vec<ExternalEnergy>,
+}
+
+/// The lowest eigenvalue at one point of the ray.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExternalEnergy {
+    pub t: String,
+    pub value: f64,
+    /// Bound on the eigenvalue error the solver states (its eigen-residual norm).
+    pub error: f64,
+    /// Weight of the reference state in the solver's lowest level; required of an
+    /// external solver, `None` in the oracle's own record.
+    #[serde(default)]
+    pub reference_overlap: Option<f64>,
+}
+
+/// `(value, error)` of each block at each `t`, as `[block][t]`.
+type EnergyTable = Vec<Vec<(f64, f64)>>;
+
+/// The external eigenvalues of one ray as `[block][t]`, after checking that every block is
+/// the sector the oracle prepared.
+fn external_energies(
+    external: &[ExternalEnergies],
+    claim: &EdClaim,
+    ray: &[Rational],
+    blocks: &[(&Sector, &SectorReport)],
+) -> Result<(String, EnergyTable), String> {
+    let rational = |s: &str| {
+        s.parse::<Rational>()
+            .map_err(|e| format!("`{s}` is not an exact rational: {e}"))
+    };
+    let ray_text = ray
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut doc = None;
+    for e in external {
+        if e.schema != ENERGIES_SCHEMA {
+            return Err(format!("unsupported schema `{}`", e.schema));
+        }
+        let dir = e
+            .ray
+            .iter()
+            .map(|s| rational(s))
+            .collect::<Result<Vec<_>, _>>()?;
+        if dir == ray && doc.replace(e).is_some() {
+            return Err(format!("two sets of eigenvalues for ray ({ray_text})"));
+        }
+    }
+    let doc = doc.ok_or_else(|| format!("no eigenvalues for ray ({ray_text})"))?;
+    let label = |m: Momentum| match m {
+        Momentum::Zero => "0",
+        Momentum::Pi => "pi",
+    };
+    let mut table = Vec::new();
+    let mut used = vec![false; doc.blocks.len()];
+    for &(sector, labels) in blocks {
+        let (reference, momentum, dimension) =
+            (&labels.reference, labels.momentum, labels.dimension);
+        let (name, band) = match reference {
+            Reference::Vacuum => ("vacuum", None),
+            Reference::Particle { template } => ("one-particle", Some(template.as_str())),
+        };
+        let what = format!(
+            "{name} sector at k = {} on ray ({ray_text})",
+            label(momentum)
+        );
+        let mut candidates = doc
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.sector == name && b.momentum == label(momentum));
+        let (index, block) = candidates
+            .next()
+            .ok_or_else(|| format!("{} returned no {what}", doc.solver))?;
+        if candidates.next().is_some() {
+            return Err(format!("{} returned the {what} twice", doc.solver));
+        }
+        used[index] = true;
+        let generators = block
+            .symmetry_generators
+            .iter()
+            .map(|g| {
+                u64::from_str_radix(g.trim_start_matches("0x"), 16)
+                    .map_err(|e| format!("the {what} has symmetry generator `{g}`: {e}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if generators != sector.symmetries() {
+            return Err(format!(
+                "the {what} imposes symmetry generators {:?}, not the oracle's {:?}",
+                block.symmetry_generators,
+                sector
+                    .symmetries()
+                    .iter()
+                    .map(|m| format!("{m:#x}"))
+                    .collect::<Vec<_>>()
+            ));
+        }
+        if block.band.as_deref() != band {
+            return Err(format!(
+                "the {what} has particle {:?}, not {band:?}",
+                block.band
+            ));
+        }
+        if block.symmetry_values != sector.symmetry_values {
+            return Err(format!(
+                "the {what} has symmetry eigenvalues {:?}; the reference state's are {:?}",
+                block.symmetry_values, sector.symmetry_values
+            ));
+        }
+        if block.dimension != dimension {
+            return Err(format!(
+                "the {what} has dimension {}, not {dimension}",
+                block.dimension
+            ));
+        }
+        if block.wilson.len() != labels.loops.len() {
+            return Err(format!(
+                "the {what} names loops {:?}, not the oracle's {:?}",
+                block.wilson.keys().collect::<Vec<_>>(),
+                labels.loops.iter().map(|(n, _)| n).collect::<Vec<_>>()
+            ));
+        }
+        for (loop_name, value) in &labels.loops {
+            let Some(&theirs) = block.wilson.get(loop_name) else {
+                return Err(format!("the {what} does not give {loop_name}"));
+            };
+            if theirs != *value {
+                return Err(format!(
+                    "the {what} has {loop_name} = {theirs:?}, not {value:?}"
+                ));
+            }
+        }
+        if block.energies.len() != claim.t_values.len() {
+            return Err(format!(
+                "the {what} has {} eigenvalues for {} values of t",
+                block.energies.len(),
+                claim.t_values.len()
+            ));
+        }
+        let mut column = Vec::new();
+        for (e, t) in block.energies.iter().zip(&claim.t_values) {
+            if rational(&e.t)? != *t {
+                return Err(format!("the {what} lists t = {} where {t} is due", e.t));
+            }
+            if !e.value.is_finite() || !e.error.is_finite() || e.error < 0.0 {
+                return Err(format!(
+                    "the {what} at t = {t} has eigenvalue {} with error {}",
+                    e.value, e.error
+                ));
+            }
+            // The value is an f64: its own rounding is part of its error.
+            column.push((e.value, e.error + 0.5 * f64::EPSILON * e.value.abs()));
+        }
+        // At every t the level must be the one issuing from the reference state: at the
+        // smallest it names the sector's level, at the others a crossing would hand the
+        // series another branch.
+        for (e, t) in block.energies.iter().zip(&claim.t_values) {
+            if let Some(overlap) = e.reference_overlap
+                && (overlap.is_nan() || overlap < MIN_REFERENCE_OVERLAP)
+            {
+                return Err(format!(
+                    "the {what} at t = {t} has reference-state weight {overlap} in its lowest \
+                     level, less than {MIN_REFERENCE_OVERLAP}: it is not the level of the \
+                     sector's reference"
+                ));
+            }
+        }
+        table.push(column);
+    }
+    if let Some(extra) = used.iter().position(|&u| !u) {
+        let b = &doc.blocks[extra];
+        return Err(format!(
+            "{} returned a {} block at k = {} on ray ({ray_text}) that the oracle does not \
+             diagonalize",
+            doc.solver, b.sector, b.momentum
+        ));
+    }
+    Ok((doc.solver.clone(), table))
+}
+
+/// The eigenvalues of one ray, `[block][t]` in the order of `setup.wanted`, as an
+/// [`ExternalEnergies`] document.
+fn energies_document<R: Real>(
+    solver: &str,
+    claim: &EdClaim,
+    ray: &[Rational],
+    setup: &RaySetup,
+    sectors: &[SectorReport],
+    energies: &[Vec<(R, f64)>],
+) -> ExternalEnergies {
+    // `sectors` holds this ray's labels, one per block of `setup.wanted`.
+    let blocks = setup
+        .wanted
+        .iter()
+        .zip(sectors)
+        .zip(energies)
+        .map(|(((reference, momentum, sector), labels), column)| {
+            let (name, band) = match reference {
+                Reference::Vacuum => ("vacuum", None),
+                Reference::Particle { template } => ("one-particle", Some(template.to_string())),
+            };
+            ExternalBlock {
+                sector: name.to_string(),
+                band,
+                momentum: match momentum {
+                    Momentum::Zero => "0",
+                    Momentum::Pi => "pi",
+                }
+                .to_string(),
+                symmetry_generators: sector
+                    .symmetries()
+                    .iter()
+                    .map(|m| format!("{m:#x}"))
+                    .collect(),
+                symmetry_values: sector.symmetry_values.clone(),
+                wilson: labels.loops.iter().cloned().collect(),
+                dimension: labels.dimension,
+                energies: column
+                    .iter()
+                    .zip(&claim.t_values)
+                    .map(|(&(value, error), t)| {
+                        let value = value.to_f64();
+                        // Rounding a double-double to f64 costs up to half an ulp.
+                        let rounding = if R::BYTES > 8 {
+                            0.5 * f64::EPSILON * value.abs()
+                        } else {
+                            0.0
+                        };
+                        ExternalEnergy {
+                            t: t.to_string(),
+                            value,
+                            error: error + rounding,
+                            reference_overlap: None,
+                        }
+                    })
+                    .collect(),
+            }
+        })
+        .collect();
+    ExternalEnergies {
+        schema: ENERGIES_SCHEMA.to_string(),
+        solver: solver.to_string(),
+        ray: ray.iter().map(ToString::to_string).collect(),
+        model: serde_json::Value::Null,
+        blocks,
+    }
+}
+
+fn run<R: Real>(
+    claim: &EdClaim,
+    budget: &Budget,
+    external: Option<&[ExternalEnergies]>,
+) -> (Verdict, Option<EdReport>) {
     let t0 = Instant::now();
     let over_budget = || t0.elapsed().as_millis() as u64 > budget.max_wall_ms;
     if claim.observables.is_empty() {
@@ -439,24 +954,24 @@ fn run<R: Real>(claim: &EdClaim, budget: &Budget) -> (Verdict, Option<EdReport>)
         Ok(m) => m,
         Err(e) => return inconclusive(format!("microscopic model: {e}")),
     };
-    let wants_gap = |m: Momentum| {
-        claim
-            .observables
-            .iter()
-            .any(|o| o.quantity == EdQuantity::Gap { momentum: m })
-    };
-
     let mut report = EdReport {
         outcomes: Vec::new(),
         size_l: claim.size_l,
         height_w: claim.height_w,
-        precision: claim.precision,
+        // External solvers work in f64.
+        precision: if external.is_some() {
+            Precision::F64
+        } else {
+            claim.precision
+        },
         effective_qubits: 0,
         conserved: (0, 0),
         sectors: Vec::new(),
         lanczos_iterations_max: 0,
         band: None,
         wall_ms: 0,
+        solver: "weyl-oracle Lanczos".to_string(),
+        energies: Vec::new(),
     };
     // Smallest perturbation order at which a connected cluster can wrap the ring of length L.
     let horizontal_span = |unperturbed: bool| -> u64 {
@@ -491,98 +1006,24 @@ fn run<R: Real>(claim: &EdClaim, budget: &Budget) -> (Verdict, Option<EdReport>)
         .min(u64::from(u32::MAX)) as u32;
 
     for ray in &claim.rays {
-        // Choose a generic point on the ray where every term active at any sampled t is
-        // nonzero, so Reduced::new never permanently drops a term that only vanishes at t = 1.
-        let mut ever_active = vec![false; model.terms.len()];
-        for t in &claim.t_values {
-            let at = point(claim, ray, t);
-            for (idx, term) in model.terms.iter().enumerate() {
-                if !ever_active[idx] {
-                    match eval_poly(&term.coeff, &at) {
-                        Ok(v) if !v.is_zero() => ever_active[idx] = true,
-                        Ok(_) => {}
-                        Err(e) => return inconclusive(format!("parameter evaluation: {e}")),
-                    }
-                }
-            }
-        }
-        let mut generic = point(claim, ray, &Rational::one());
-        let covers_all = |at: &BTreeMap<SmolStr, Rational>| -> Result<bool, String> {
-            for (idx, term) in model.terms.iter().enumerate() {
-                if ever_active[idx] && eval_poly(&term.coeff, at)?.is_zero() {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
+        let setup = match ray_setup(claim, &model, ray) {
+            Ok(s) => s,
+            Err(e) => return inconclusive(e),
         };
-        let mut covered = match covers_all(&generic) {
-            Ok(c) => c,
-            Err(e) => return inconclusive(format!("parameter evaluation: {e}")),
-        };
-        if !covered {
-            let mut candidates: Vec<Rational> = claim.t_values.clone();
-            for k in 2i64..=64 {
-                candidates.push(Rational::from_i64(k));
-                candidates.push(Rational::new_i64(1, k + 1).expect("nonzero denominator"));
-            }
-            for cand in &candidates {
-                let at = point(claim, ray, cand);
-                match covers_all(&at) {
-                    Ok(true) => {
-                        generic = at;
-                        covered = true;
-                        break;
-                    }
-                    Ok(false) => {}
-                    Err(e) => return inconclusive(format!("parameter evaluation: {e}")),
-                }
-            }
-            if !covered {
-                return inconclusive(
-                    "could not find a generic point on the ray where all active terms are simultaneously nonzero",
-                );
-            }
-        }
-        let red = match Reduced::new(&model, &generic) {
-            Ok(r) => r,
-            Err(e) => return inconclusive(format!("stabilizer reduction: {e}")),
-        };
+        let red = &setup.red;
         report.effective_qubits = red.n_eff;
         report.conserved = (red.rank_x, red.rank_z);
-
-        // The sectors this ray needs: (reference, momentum).
-        let mut wanted: Vec<(Reference, Momentum)> = vec![(Reference::Vacuum, Momentum::Zero)];
-        if wants_gap(Momentum::Zero) || wants_gap(Momentum::Pi) {
-            let band = match &claim.band {
-                Some(b) => b.clone(),
-                None => match isolated_particle(&red, &generic) {
-                    Ok(b) => b,
-                    Err(e) => return inconclusive(e),
-                },
-            };
+        if let Some(band) = &setup.band {
             report.band = Some(band.to_string());
-            for m in [Momentum::Zero, Momentum::Pi] {
-                if wants_gap(m) {
-                    wanted.push((
-                        Reference::Particle {
-                            template: band.clone(),
-                        },
-                        m,
-                    ));
-                }
-            }
         }
-        struct Prepared<R> {
-            sector: Sector,
+        struct Prepared<'s, R> {
+            sector: &'s Sector,
             basis: MomentumBasis,
             start: Vec<R>,
         }
         let mut prepared: Vec<Prepared<R>> = Vec::new();
-        for (reference, momentum) in &wanted {
-            let sector = match Sector::of(&red, reference, &generic) {
-                Ok(s) => s,
-                Err(e) => return inconclusive(format!("sector of {reference:?}: {e}")),
-            };
+        let mut ray_sectors: Vec<SectorReport> = Vec::new();
+        for (reference, momentum, sector) in &setup.wanted {
             // Building the momentum basis needs one vector of the whole sector and the
             // orbit tables (6 bytes per state).
             let bytes = (sector.dim() as u64).saturating_mul(R::BYTES + 10);
@@ -608,34 +1049,33 @@ fn run<R: Real>(claim: &EdClaim, budget: &Budget) -> (Verdict, Option<EdReport>)
                 Err(e) => return inconclusive(e),
             };
             drop(perm);
-            let start = match sector.reference_state::<R>(&red) {
+            let start = match sector.reference_state::<R>(red) {
                 Ok(v) => basis.project(&v),
                 Err(e) => return inconclusive(format!("reference state of {reference:?}: {e}")),
             };
-            if !report
-                .sectors
+            // The reduction, and so the sector's labels, depend on the ray.
+            let loops = claim
+                .z_loops
                 .iter()
-                .any(|s| s.reference == *reference && s.momentum == *momentum)
-            {
-                let loops = claim
-                    .z_loops
-                    .iter()
-                    .map(|lp| {
-                        let value = model
-                            .z_loop_word(lp)
-                            .and_then(|word| red.reduce_z_word(word))
-                            .and_then(|(sign, mask)| sector.z_value(mask).map(|v| v * sign));
-                        (lp.name.clone(), value)
-                    })
-                    .collect();
-                report.sectors.push(SectorReport {
-                    reference: reference.clone(),
-                    momentum: *momentum,
-                    symmetry_values: sector.symmetry_values.clone(),
-                    dimension: basis.dim(),
-                    loops,
-                });
+                .map(|lp| {
+                    let value = model
+                        .z_loop_word(lp)
+                        .and_then(|word| red.reduce_z_word(word))
+                        .and_then(|(sign, mask)| sector.z_value(mask).map(|v| v * sign));
+                    (lp.name.clone(), value)
+                })
+                .collect();
+            let sector_report = SectorReport {
+                reference: reference.clone(),
+                momentum: *momentum,
+                symmetry_values: sector.symmetry_values.clone(),
+                dimension: basis.dim(),
+                loops,
+            };
+            if !report.sectors.contains(&sector_report) {
+                report.sectors.push(sector_report.clone());
             }
+            ray_sectors.push(sector_report);
             prepared.push(Prepared {
                 sector,
                 basis,
@@ -645,52 +1085,82 @@ fn run<R: Real>(claim: &EdClaim, budget: &Budget) -> (Verdict, Option<EdReport>)
 
         // Energies `[sector][t]` with their error estimates.
         let mut energies: Vec<Vec<(R, f64)>> = vec![Vec::new(); prepared.len()];
-        for t in &claim.t_values {
-            let at = point(claim, ray, t);
-            for (i, p) in prepared.iter().enumerate() {
-                if over_budget() {
-                    return inconclusive(format!(
-                        "wall-clock budget of {} s exhausted after {} of {} eigenvalue problems on ray {:?} (L = {}, sector dimension 2^{})",
-                        budget.max_wall_ms / 1000,
-                        energies.iter().map(Vec::len).sum::<usize>(),
-                        prepared.len() * claim.t_values.len(),
-                        ray.iter().map(ToString::to_string).collect::<Vec<_>>(),
-                        claim.size_l,
-                        p.sector.nf
-                    ));
+        if let Some(external) = external {
+            let blocks: Vec<_> = setup
+                .wanted
+                .iter()
+                .zip(&ray_sectors)
+                .map(|((_, _, sector), labels)| (sector, labels))
+                .collect();
+            match external_energies(external, claim, ray, &blocks) {
+                Ok((solver, table)) => {
+                    report.solver = solver;
+                    for (slot, column) in energies.iter_mut().zip(table) {
+                        *slot = column
+                            .into_iter()
+                            .map(|(value, error)| (R::from_f64(value), error))
+                            .collect();
+                    }
                 }
-                let h = match BlockHamiltonian::<R>::new(&red, &p.sector, &p.basis, &at) {
-                    Ok(h) => h,
-                    Err(e) => return inconclusive(format!("sector Hamiltonian: {e}")),
-                };
-                // Reorthogonalized Lanczos keeps its vectors: as many as fit.
-                let denom = (h.dim().max(1) as u64).saturating_mul(R::BYTES);
-                let max_vectors = ((budget.max_mem_bytes / 2 / denom) as usize).min(200);
-                if max_vectors < 16 {
-                    return inconclusive(format!(
-                        "a momentum block of dimension {} leaves room for only {max_vectors} Lanczos vectors in the memory budget of {} MiB",
-                        h.dim(),
-                        budget.max_mem_bytes >> 20
-                    ));
+                Err(e) => return inconclusive(format!("external solver: {e}")),
+            }
+        } else {
+            for t in &claim.t_values {
+                let at = point(claim, ray, t);
+                for (i, p) in prepared.iter().enumerate() {
+                    if over_budget() {
+                        return inconclusive(format!(
+                            "wall-clock budget of {} s exhausted after {} of {} eigenvalue problems on ray {:?} (L = {}, sector dimension 2^{})",
+                            budget.max_wall_ms / 1000,
+                            energies.iter().map(Vec::len).sum::<usize>(),
+                            prepared.len() * claim.t_values.len(),
+                            ray.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                            claim.size_l,
+                            p.sector.nf
+                        ));
+                    }
+                    let h = match BlockHamiltonian::<R>::new(red, p.sector, &p.basis, &at) {
+                        Ok(h) => h,
+                        Err(e) => return inconclusive(format!("sector Hamiltonian: {e}")),
+                    };
+                    // Reorthogonalized Lanczos keeps its vectors: as many as fit.
+                    let denom = (h.dim().max(1) as u64).saturating_mul(R::BYTES);
+                    let max_vectors = ((budget.max_mem_bytes / 2 / denom) as usize).min(200);
+                    if max_vectors < 16 {
+                        return inconclusive(format!(
+                            "a momentum block of dimension {} leaves room for only {max_vectors} Lanczos vectors in the memory budget of {} MiB",
+                            h.dim(),
+                            budget.max_mem_bytes >> 20
+                        ));
+                    }
+                    let opts = LanczosOpts {
+                        max_vectors,
+                        ..LanczosOpts::default()
+                    };
+                    let e = match lowest_eigenvalue(&h, p.start.clone(), None, &opts) {
+                        Ok(e) => e,
+                        Err(e) => return inconclusive(format!("Lanczos: {e}")),
+                    };
+                    if !e.converged {
+                        return inconclusive(format!(
+                            "Lanczos did not converge in {} steps at t = {t} (residual {:.1e}, gap {:.1e})",
+                            e.iterations, e.residual, e.gap
+                        ));
+                    }
+                    report.lanczos_iterations_max = report.lanczos_iterations_max.max(e.iterations);
+                    energies[i].push((e.value, e.error));
                 }
-                let opts = LanczosOpts {
-                    max_vectors,
-                    ..LanczosOpts::default()
-                };
-                let e = match lowest_eigenvalue(&h, p.start.clone(), None, &opts) {
-                    Ok(e) => e,
-                    Err(e) => return inconclusive(format!("Lanczos: {e}")),
-                };
-                if !e.converged {
-                    return inconclusive(format!(
-                        "Lanczos did not converge in {} steps at t = {t} (residual {:.1e}, gap {:.1e})",
-                        e.iterations, e.residual, e.gap
-                    ));
-                }
-                report.lanczos_iterations_max = report.lanczos_iterations_max.max(e.iterations);
-                energies[i].push((e.value, e.error));
             }
         }
+
+        report.energies.push(energies_document(
+            &report.solver,
+            claim,
+            ray,
+            &setup,
+            &ray_sectors,
+            &energies,
+        ));
 
         for obs in &claim.observables {
             // Reorder the ray direction by variable name to match `obs.series`'s own variable
@@ -731,9 +1201,10 @@ fn run<R: Real>(claim: &EdClaim, budget: &Budget) -> (Verdict, Option<EdReport>)
                 ));
             };
             let sector_of = |reference_is_vacuum: bool, momentum: Momentum| {
-                wanted
+                setup
+                    .wanted
                     .iter()
-                    .position(|(r, m)| {
+                    .position(|(r, m, _)| {
                         matches!(r, Reference::Vacuum) == reference_is_vacuum && *m == momentum
                     })
                     .expect("sector prepared")
@@ -795,10 +1266,10 @@ fn run<R: Real>(claim: &EdClaim, budget: &Budget) -> (Verdict, Option<EdReport>)
             residual_slope: bad.fitted_slope,
             expected_slope: Some(bad.expected_slope),
             first_bad_order: bad.first_bad_order,
-            precision: claim.precision,
+            precision: report.precision,
             hints: vec![format!(
-                "L = {}, W = {}, {} effective qubits, fit window {:?}",
-                claim.size_l, claim.height_w, report.effective_qubits, bad.window
+                "L = {}, W = {}, {} effective qubits, fit window {:?}, eigenvalues from {}",
+                claim.size_l, claim.height_w, report.effective_qubits, bad.window, report.solver
             )],
             counterexample: Some(Box::new(OracleCounterexample::RayResidual {
                 observable: bad.observable.clone(),

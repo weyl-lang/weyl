@@ -1341,7 +1341,7 @@ fn stated_symmetries(raw: &str) -> Vec<StatedSymmetry> {
 
 /// The loop a symmetry name denotes: `W_e^top` and `W_e^bottom` are the `σᶻ` Wilson loops
 /// along the horizontal edges of the top and bottom rows.
-fn named_loop(name: &str) -> Option<weyl_oracle::micro::ZLoop> {
+pub fn named_loop(name: &str) -> Option<weyl_oracle::micro::ZLoop> {
     use weyl_oracle::micro::{LoopRow, ZLoop};
     let row = match name {
         "W_e^top" => LoopRow::Top,

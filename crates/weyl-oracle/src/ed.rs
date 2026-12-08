@@ -332,6 +332,23 @@ impl Sector {
         &self.symmetries
     }
 
+    /// The unperturbed reference state as conditions: `(is_x_type, mask, eigenvalue)` for
+    /// the effective word of every unperturbed term (`X̃^{mask}` or `Z̃^{mask}`), whose joint
+    /// eigenstate with these eigenvalues is [`Sector::reference_state`].
+    pub fn reference_conditions(&self, red: &Reduced) -> Vec<(bool, u64, i8)> {
+        self.reference
+            .iter()
+            .map(|&(is_x, i, e)| {
+                let mask = if is_x {
+                    red.x_terms[i].mask
+                } else {
+                    red.z_terms[i].mask
+                };
+                (is_x, mask, e)
+            })
+            .collect()
+    }
+
     /// The eigenvalue in this sector of the effective word `Z̃^{mask}`, if it is a product
     /// of the symmetry generators (otherwise it is not conserved and has none).
     pub fn z_value(&self, mask: u64) -> Option<i8> {

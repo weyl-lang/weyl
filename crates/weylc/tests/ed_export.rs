@@ -4,7 +4,8 @@
 //! term, its translation is a permutation of each sector, and an eigensolver that shares
 //! no code with the oracle finds the oracle's energies in it. The last check runs
 //! `solve_ed.py` when a Python with numpy and scipy is available (`WEYL_PYTHON`, else
-//! `python3`), and says so when it is not.
+//! `python3`), and `solve_ed_quspin.py` when that Python also has QuSpin, and says so
+//! when they are not.
 
 use std::collections::BTreeMap;
 use std::process::Command;
@@ -12,7 +13,7 @@ use std::process::Command;
 use serde_json::Value;
 use smol_str::SmolStr;
 use weyl_num::Rational;
-use weyl_oracle::export::{MODEL_SCHEMA, SOLVER_SCRIPT, export_model};
+use weyl_oracle::export::{MODEL_SCHEMA, QUSPIN_SCRIPT, SOLVER_SCRIPT, export_model};
 use weylc::CompileSession;
 
 const TORIC: &str = include_str!("../../../examples/toric_boundary.weyl");
@@ -26,7 +27,11 @@ fn export(l: u32, at: &[(&str, i64, i64)]) -> Value {
         .iter()
         .map(|(n, p, q)| (SmolStr::new(n), Rational::new_i64(*p, *q).unwrap()))
         .collect();
-    export_model(&sir, &hir.lattice, l, 2, &at, None).unwrap()
+    let loops: Vec<_> = ["W_e^top", "W_e^bottom"]
+        .iter()
+        .filter_map(|n| weylc::pass::named_loop(n))
+        .collect();
+    export_model(&sir, &hir.lattice, l, 2, &at, None, &loops).unwrap()
 }
 
 fn mask(v: &Value) -> u64 {
@@ -169,5 +174,60 @@ fn an_independent_solver_finds_the_oracles_energies() {
         "{}",
         String::from_utf8_lossy(&out.stdout)
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn quspin_finds_the_oracles_energies_in_every_sector() {
+    let Some(python) = std::env::var("WEYL_PYTHON")
+        .into_iter()
+        .chain(["python3".to_string()])
+        .find(|py| {
+            Command::new(py)
+                .args(["-c", "import quspin, numba"])
+                .output()
+                .is_ok_and(|o| o.status.success())
+        })
+    else {
+        eprintln!("skipped: no Python with QuSpin (set WEYL_PYTHON to one)");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("weyl-ed-export-quspin-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("solve_ed_quspin.py");
+    std::fs::write(&script, QUSPIN_SCRIPT).unwrap();
+    for (l, at) in [
+        (4, [("J", 1, 1), ("x", 1, 4), ("κ₁", -3, 10), ("κ₂", 1, 7)]),
+        (5, [("J", 1, 1), ("x", 1, 3), ("κ₁", 1, 9), ("κ₂", -1, 4)]),
+        (8, [("J", 2, 1), ("x", 3, 10), ("κ₁", 1, 5), ("κ₂", 1, 10)]),
+    ] {
+        let model = export(l, &at);
+        // The sectors carry what identifies them: loops, reference state and momenta.
+        for sector in model["sectors"].as_array().unwrap() {
+            assert!(sector["wilson"]["W_e^top"].is_i64(), "{sector}");
+            assert!(
+                !sector["reference"]["conditions"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        let path = dir.join(format!("ed_model_{l}.json"));
+        std::fs::write(&path, model.to_string()).unwrap();
+        let out = Command::new(&python)
+            .arg(&script)
+            .arg(&path)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        eprintln!("L = {l}:\n{stdout}");
+        assert!(
+            out.status.success(),
+            "L = {l}: {stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let expected = if l.is_multiple_of(2) { 3 } else { 2 };
+        assert_eq!(stdout.matches("oracle").count(), expected + 1, "{stdout}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
