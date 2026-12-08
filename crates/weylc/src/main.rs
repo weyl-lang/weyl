@@ -889,6 +889,10 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
                 height_w,
                 &point,
                 None,
+                &["W_e^top", "W_e^bottom"]
+                    .iter()
+                    .filter_map(|n| weylc::pass::named_loop(n))
+                    .collect::<Vec<_>>(),
             )
             .map_err(|e| anyhow::anyhow!(e))?;
             std::fs::create_dir_all(&out)?;
@@ -896,16 +900,24 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
             std::fs::write(&model_path, serde_json::to_string_pretty(&model)? + "\n")?;
             let script_path = out.join("solve_ed.py");
             std::fs::write(&script_path, weyl_oracle::export::SOLVER_SCRIPT)?;
+            let quspin_path = out.join("solve_ed_quspin.py");
+            std::fs::write(&quspin_path, weyl_oracle::export::QUSPIN_SCRIPT)?;
             println!(
-                "{} effective qubits ({} microscopic); wrote {} and {}",
+                "{} effective qubits ({} microscopic); wrote {}, {} and {}",
                 model["n_eff"],
                 model["qubits"],
                 model_path.display(),
-                script_path.display()
+                script_path.display(),
+                quspin_path.display()
             );
             println!(
                 "solve with: python3 {} {}",
                 script_path.display(),
+                model_path.display()
+            );
+            println!(
+                "or with QuSpin: python3 {} {}",
+                quspin_path.display(),
                 model_path.display()
             );
             Ok(ExitCode::SUCCESS)

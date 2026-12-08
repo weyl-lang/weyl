@@ -412,25 +412,16 @@ impl EdOracle {
         })
     }
 
-    /// Run the protocol and return the full report next to the verdict.
-    pub fn check_with_report(
-        &self,
-        claim: &Claim,
-        budget: &Budget,
-    ) -> (Verdict, Option<protocol::EdReport>) {
+    /// The protocol's own form of an ED claim, or why it is not one.
+    fn ed_claim(claim: &Claim) -> Result<protocol::EdClaim, String> {
         let Claim::ExactDiagonalization(req) = claim else {
-            return (
-                Verdict::Inconclusive {
-                    reason: "claim is not an ED comparison".to_string(),
-                },
-                None,
-            );
+            return Err("claim is not an ED comparison".to_string());
         };
         let sir = match req.expand_name.as_deref() {
             Some(name) => weyl_hir::lower_sir_for_expand(&req.hir, name),
             None => weyl_hir::lower_to_sir(&req.hir).0,
         };
-        let ed_claim = protocol::EdClaim {
+        Ok(protocol::EdClaim {
             sir,
             lattice: req.hir.lattice.clone(),
             size_l: req.size_l,
@@ -443,8 +434,39 @@ impl EdOracle {
             t_values: req.t_values.clone(),
             precision: req.precision,
             z_loops: req.z_loops.clone(),
-        };
-        protocol::check_ed(&ed_claim, budget)
+        })
+    }
+
+    /// Run the protocol and return the full report next to the verdict.
+    pub fn check_with_report(
+        &self,
+        claim: &Claim,
+        budget: &Budget,
+    ) -> (Verdict, Option<protocol::EdReport>) {
+        match Self::ed_claim(claim) {
+            Ok(ed_claim) => protocol::check_ed(&ed_claim, budget),
+            Err(reason) => (Verdict::Inconclusive { reason }, None),
+        }
+    }
+
+    /// The reduced models of an ED claim for an external solver, one document per ray
+    /// (schema [`export::MODEL_SCHEMA`]); see [`export::export_claim`].
+    pub fn export_external(&self, claim: &Claim) -> Result<Vec<serde_json::Value>, String> {
+        export::export_claim(&Self::ed_claim(claim)?)
+    }
+
+    /// Run the protocol on the eigenvalues an external solver found in the documents of
+    /// [`Self::export_external`], one [`protocol::ExternalEnergies`] per ray, in order.
+    pub fn check_external(
+        &self,
+        claim: &Claim,
+        external: &[protocol::ExternalEnergies],
+        budget: &Budget,
+    ) -> (Verdict, Option<protocol::EdReport>) {
+        match Self::ed_claim(claim) {
+            Ok(ed_claim) => protocol::check_ed_external(&ed_claim, budget, external),
+            Err(reason) => (Verdict::Inconclusive { reason }, None),
+        }
     }
 }
 
