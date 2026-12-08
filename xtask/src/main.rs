@@ -378,11 +378,154 @@ enum BenchReference {
     GitRef(String),
 }
 
+/// Compare one benchmark pair, printing every measurement and returning regressions by id.
+fn compare_benches(
+    baseline: &std::collections::BTreeMap<String, BenchEstimate>,
+    measured: &std::collections::BTreeMap<String, BenchEstimate>,
+    strict: bool,
+) -> std::collections::BTreeMap<String, String> {
+    let mut failures = std::collections::BTreeMap::new();
+    for (id, &base) in baseline {
+        match measured.get(id) {
+            None if strict => {
+                failures.insert(
+                    id.clone(),
+                    format!("`{id}` is in the baseline but was not measured"),
+                );
+            }
+            None => println!("{id}: removed since the reference"),
+            Some(&now) => {
+                let change = now.median / base.median - 1.0;
+                let certain = certain_slowdown(base, now);
+                println!(
+                    "{id}: {:.3} ms, reference {:.3} ms ({:+.1} %, certain {:+.1} %)",
+                    now.median / 1e6,
+                    base.median / 1e6,
+                    change * 100.0,
+                    certain * 100.0
+                );
+                if certain > BENCH_TOLERANCE {
+                    failures.insert(
+                        id.clone(),
+                        format!(
+                            "`{id}` is at least {:.1} % slower than its reference",
+                            certain * 100.0
+                        ),
+                    );
+                }
+            }
+        }
+    }
+    for id in measured.keys().filter(|id| !baseline.contains_key(*id)) {
+        if strict {
+            failures.insert(
+                id.clone(),
+                format!("`{id}` has no baseline entry (rerun with --update)"),
+            );
+        } else {
+            println!("{id}: new, not gated");
+        }
+    }
+    failures
+}
+
+/// A failure that survives both measurement orders is a regression rather than drift between
+/// the two sequential benchmark runs. Different failures in the two rounds are both transient.
+fn persistent_failures(
+    first: &std::collections::BTreeMap<String, String>,
+    reverse: &std::collections::BTreeMap<String, String>,
+) -> Vec<String> {
+    first
+        .iter()
+        .filter_map(|(id, first)| {
+            reverse
+                .get(id)
+                .map(|reverse| format!("{first}\n    reverse-order confirmation: {reverse}"))
+        })
+        .collect()
+}
+
+fn print_bench_pass(count: usize) {
+    println!(
+        "Bench gate PASSED: {count} benchmarks within {:.0} % of the reference.",
+        BENCH_TOLERANCE * 100.0
+    );
+}
+
+/// Measure a git reference and the current tree. A suspected regression is measured once
+/// more in reverse order, reusing both build directories. This adds work only on a failing
+/// first round and prevents sequential-run drift from painting identical code red.
+fn bench_gate_git_ref(
+    root: &std::path::Path,
+    target: &std::path::Path,
+    git_ref: &str,
+) -> Result<()> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tag = format!("bench-base-{}-{stamp}", std::process::id());
+    let tree = target.join(format!("{tag}-tree"));
+    let base_target = target.join(format!("{tag}-target"));
+    let cur_target = target.join(format!("bench-cur-{}-{stamp}", std::process::id()));
+    let git = |args: &[&str]| -> Result<()> {
+        let status = std::process::Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .status()
+            .context("running git")?;
+        if !status.success() {
+            bail!("git {} failed", args.join(" "));
+        }
+        Ok(())
+    };
+    git(&[
+        "worktree",
+        "add",
+        "--detach",
+        &tree.to_string_lossy(),
+        git_ref,
+    ])?;
+    let result = (|| -> Result<()> {
+        println!("Benchmarking reference {git_ref} ...");
+        let baseline = run_benches(&tree, &base_target)?;
+        println!("Benchmarking the current tree ...");
+        let measured = run_benches(root, &cur_target)?;
+        let first = compare_benches(&baseline, &measured, false);
+        if first.is_empty() {
+            print_bench_pass(baseline.len());
+            return Ok(());
+        }
+
+        println!(
+            "Regression candidates were found; repeating in reverse order (current, then reference) ..."
+        );
+        let reverse_measured = run_benches(root, &cur_target)?;
+        let reverse_baseline = run_benches(&tree, &base_target)?;
+        let reverse = compare_benches(&reverse_baseline, &reverse_measured, false);
+        let persistent = persistent_failures(&first, &reverse);
+        if persistent.is_empty() {
+            println!(
+                "Bench gate PASSED: no candidate regression reproduced in both measurement orders."
+            );
+            return Ok(());
+        }
+        bail!(
+            "Bench gate FAILED in both measurement orders:\n  {}",
+            persistent.join("\n  ")
+        )
+    })();
+    let _ = git(&["worktree", "remove", "--force", &tree.to_string_lossy()]);
+    let _ = std::fs::remove_dir_all(&base_target);
+    let _ = std::fs::remove_dir_all(&cur_target);
+    result
+}
+
 /// Run the tracked benchmarks and compare them with a reference; `--update` writes the
 /// baseline file instead. A benchmark whose certain slowdown (see [`certain_slowdown`])
 /// exceeds 10 % fails the gate. Against the baseline file, a baseline entry no benchmark
 /// produced fails too; against a git ref, benchmarks the ref does not have are reported
-/// as new and not gated.
+/// as new and not gated. Git-ref regressions must reproduce in both measurement orders.
 fn bench_gate(update: bool, reference: BenchReference) -> Result<()> {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -391,40 +534,11 @@ fn bench_gate(update: bool, reference: BenchReference) -> Result<()> {
     let target = root.join("target");
     let baseline_path = root.join(BENCH_BASELINE);
 
-    let (baseline, strict) = match &reference {
+    let (baseline, strict) = match reference {
         BenchReference::File if update => (Default::default(), true),
         BenchReference::File => (read_baseline_file(&baseline_path)?, true),
         BenchReference::GitRef(git_ref) => {
-            let stamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let tag = format!("bench-base-{}-{stamp}", std::process::id());
-            let tree = target.join(format!("{tag}-tree"));
-            let base_target = target.join(format!("{tag}-target"));
-            let git = |args: &[&str]| -> Result<()> {
-                let status = std::process::Command::new("git")
-                    .current_dir(&root)
-                    .args(args)
-                    .status()
-                    .context("running git")?;
-                if !status.success() {
-                    bail!("git {} failed", args.join(" "));
-                }
-                Ok(())
-            };
-            git(&[
-                "worktree",
-                "add",
-                "--detach",
-                &tree.to_string_lossy(),
-                git_ref,
-            ])?;
-            println!("Benchmarking reference {git_ref} ...");
-            let measured = run_benches(&tree, &base_target);
-            let _ = git(&["worktree", "remove", "--force", &tree.to_string_lossy()]);
-            let _ = std::fs::remove_dir_all(&base_target);
-            (measured?, false)
+            return bench_gate_git_ref(&root, &target, &git_ref);
         }
     };
 
@@ -453,49 +567,14 @@ fn bench_gate(update: bool, reference: BenchReference) -> Result<()> {
         return Ok(());
     }
 
-    let mut failures = Vec::new();
-    for (id, &base) in &baseline {
-        match measured.get(id) {
-            None if strict => {
-                failures.push(format!("`{id}` is in the baseline but was not measured"))
-            }
-            None => println!("{id}: removed since the reference"),
-            Some(&now) => {
-                let change = now.median / base.median - 1.0;
-                let certain = certain_slowdown(base, now);
-                println!(
-                    "{id}: {:.3} ms, reference {:.3} ms ({:+.1} %, certain {:+.1} %)",
-                    now.median / 1e6,
-                    base.median / 1e6,
-                    change * 100.0,
-                    certain * 100.0
-                );
-                if certain > BENCH_TOLERANCE {
-                    failures.push(format!(
-                        "`{id}` is at least {:.1} % slower than its reference",
-                        certain * 100.0
-                    ));
-                }
-            }
-        }
-    }
-    for id in measured.keys().filter(|id| !baseline.contains_key(*id)) {
-        if strict {
-            failures.push(format!(
-                "`{id}` has no baseline entry (rerun with --update)"
-            ));
-        } else {
-            println!("{id}: new, not gated");
-        }
-    }
+    let failures = compare_benches(&baseline, &measured, strict);
     if !failures.is_empty() {
-        bail!("Bench gate FAILED:\n  {}", failures.join("\n  "));
+        bail!(
+            "Bench gate FAILED:\n  {}",
+            failures.into_values().collect::<Vec<_>>().join("\n  ")
+        );
     }
-    println!(
-        "Bench gate PASSED: {} benchmarks within {:.0} % of the reference.",
-        baseline.len(),
-        BENCH_TOLERANCE * 100.0
-    );
+    print_bench_pass(baseline.len());
     Ok(())
 }
 
@@ -545,5 +624,24 @@ mod tests {
             upper: 134.0,
         };
         assert!(certain_slowdown(base, slow) > BENCH_TOLERANCE);
+    }
+
+    #[test]
+    fn only_regressions_reproduced_in_reverse_order_remain_failures() {
+        let first = std::collections::BTreeMap::from([
+            ("merge".to_string(), "first merge failure".to_string()),
+            ("pcut".to_string(), "first pcut failure".to_string()),
+        ]);
+        let reverse = std::collections::BTreeMap::from([
+            ("merge".to_string(), "reverse merge failure".to_string()),
+            ("lanczos".to_string(), "reverse lanczos failure".to_string()),
+        ]);
+        assert_eq!(
+            persistent_failures(&first, &reverse),
+            vec![
+                "first merge failure\n    reverse-order confirmation: reverse merge failure"
+                    .to_string()
+            ]
+        );
     }
 }

@@ -80,18 +80,20 @@ Version 0.1.0 is a preview. These workflows run end to end and are covered by te
   the expansion by character; orders whose character does not occur on `P₀` are reported
   as vanishing there (`examples/staggered_dimer_sw.weyl`). The spectrum oracle compares
   `H` and `H_eff` irrep by irrep and multiplet by multiplet.
-- **Symmetry claims.** Point-group irreps of Brillouin-zone functions, nodal lines, and
-  spin-group selection rules for expectation values and response tensors; the irrep of a
-  function near a time-reversal-invariant momentum under its little group
+- **Symmetry claims.** One-particle dispersions and exact band splittings are derived from
+  quadratic momentum-space fermion Hamiltonians, using declared conservation laws to form
+  the blocks. Point-group irreps of Brillouin-zone functions, nodal lines, and spin-group
+  selection rules for expectation values and response tensors are then checked from the
+  derived quantities; little-group labels are supported at time-reversal-invariant momenta
   (`claim Δ : B₁g at M of 4/mmm`) (`examples/altermagnet_selection.weyl`).
 - **Theorems.** Universally quantified statements are translated to Lean 4 and decided
   by Lean's kernel (`examples/ribbon_boundary.weyl`, `weylc theorem`, `weylc diagram`).
 
-Known limits of this version: lattices are square lattices and finite chains;
-Schrieffer–Wolff clusters are one-dimensional with at most 16 fermion modes; point groups
-are the subgroups of m-3m; symmetry claims are checked as stated and are not yet derived
-from a momentum-space Hamiltonian. The documentation marks every feature that is designed
-but not implemented with a *Draft* badge.
+Known limits of this version: symbolic Hamiltonian lattices are square lattices and finite
+chains; Schrieffer–Wolff clusters are one-dimensional with at most 16 fermion modes;
+momentum-space band derivation covers quadratic fermion Hamiltonians; point groups are the
+subgroups of m-3m. The documentation marks every feature that is designed but not
+implemented with a *Draft* badge.
 
 ## Install
 
@@ -154,7 +156,8 @@ ownership and errors; the JSON records dimensions, variable order, source
 coefficients, and available error tags. Use `--object` for a relocatable object,
 `--kernel 0,2` to select kernels, `-O 0` through `-O 3` for optimization, and
 `--toolchain DIR` to select the directory containing the three compiler tools.
-Real-valued AOT currently rejects imaginary matrix terms and double-double kernels.
+AOT supports real and complex f64 MatVec kernels and real double-double MatVec kernels;
+complex double-double MatVec kernels remain unsupported.
 To compile an existing exported kernel array directly, use
 `weylc compile --tir-json kernels.json -o kernels.so`.
 
