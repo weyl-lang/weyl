@@ -143,8 +143,9 @@ jobs:
       - name: Enable compiler caching
         uses: mozilla-actions/sccache-action@v0.0.11
       # Absolute timings from another machine say nothing on a shared runner, so the
-      # reference is the base commit, built and benchmarked here just before the change,
-      # and a regression must clear 10 % beyond criterion's confidence intervals.
+      # reference is the base commit, built and benchmarked here. A candidate regression
+      # is repeated in reverse order and must clear 10 % beyond criterion's confidence
+      # intervals in both directions, excluding drift between sequential benchmark runs.
       - name: Run 10% benchmark regression gate against the base commit
         env:
           RUSTC_WRAPPER: sccache
