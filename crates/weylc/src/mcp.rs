@@ -228,37 +228,68 @@ fn numerical_kernels(kernels: &[weyl_tir::TirKernel]) -> Vec<Value> {
 /// The canonical result of a pipeline run.
 fn result_document(run_id: &str, outcome: &Result<PipelineReport, Vec<Diagnostic>>) -> Value {
     match outcome {
-        Ok(report) => json!({
-            "run_id": run_id,
-            "status": "completed",
-            "nodes": nodes_json(&report.graph),
-            "kernels": numerical_kernels(&report.tir_kernels),
-            "series": report.series.iter().map(|s| json!({
-                "name": s.name,
-                "source": s.source,
-                "at": s.fixed,
-                "series": s.kernel.format_series(),
-            })).collect::<Vec<_>>(),
-            "estimates": report.estimates.iter().map(|e| json!({
-                "name": e.name,
-                "agreed_rational": e.agreed_rational.as_ref().map(ToString::to_string),
-                "certified_bound": e.certified_bound.as_ref().map(|b| json!({ "bound": b.bound, "source": b.source })),
-                "value": e.value,
-                "spread": e.spread,
-                "family_size": e.family_size,
-                "method": e.method,
-                "err": e.err.to_string(),
-            })).collect::<Vec<_>>(),
-            "verdicts": report.verdicts.iter().map(|(oracle, v)| {
-                let mut doc = verdict_json(v);
-                doc["oracle"] = json!(oracle);
+        Ok(report) => {
+            let mut doc = json!({
+                "run_id": run_id,
+                "status": "completed",
+                "nodes": nodes_json(&report.graph),
+                "kernels": numerical_kernels(&report.tir_kernels),
+                "series": report.series.iter().map(|s| json!({
+                    "name": s.name,
+                    "source": s.source,
+                    "at": s.fixed,
+                    "series": s.kernel.format_series(),
+                })).collect::<Vec<_>>(),
+                "estimates": report.estimates.iter().map(|e| json!({
+                    "name": e.name,
+                    "agreed_rational": e.agreed_rational.as_ref().map(ToString::to_string),
+                    "certified_bound": e.certified_bound.as_ref().map(|b| json!({ "bound": b.bound, "source": b.source })),
+                    "value": e.value,
+                    "spread": e.spread,
+                    "family_size": e.family_size,
+                    "method": e.method,
+                    "err": e.err.to_string(),
+                })).collect::<Vec<_>>(),
+                "verdicts": report.verdicts.iter().map(|(oracle, v)| {
+                    let mut doc = verdict_json(v);
+                    doc["oracle"] = json!(oracle);
+                    doc
+                }).collect::<Vec<_>>(),
+                "pending": report.telemetry.iter()
+                    .filter(|r| r.status == "needs_more")
+                    .map(|r| json!({ "node": r.node, "hints": r.hints }))
+                    .collect::<Vec<_>>(),
+            });
+            // Absent rather than empty, so that sessions recorded before fixed-point
+            // estimates existed replay byte for byte.
+            if !report.critical.is_empty() {
+                doc["critical_slices"] = json!(report.critical.iter().map(|c| {
+                let mut doc = json!({
+                    "point": c.point,
+                    "source": c.source,
+                    "var": c.var,
+                    "at": c.at.iter().map(|(n, v)| json!([n, v.to_string()])).collect::<Vec<_>>(),
+                    "coefficients": c.coeffs.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                    "slice_err": c.err.to_string(),
+                    "estimate_err": c.estimate_err.to_string(),
+                    "stage_a_orders": c.stage_a_orders,
+                });
+                match &c.outcome {
+                    Ok(est) => {
+                        doc["x_c"] = json!(est.x_c);
+                        doc["x_c_spread"] = json!(est.x_c_spread);
+                        doc["z_nu"] = json!(est.z_nu);
+                        doc["z_nu_spread"] = json!(est.z_nu_spread);
+                        doc["family"] = json!(est.family);
+                        doc["rejected"] = json!(est.rejected);
+                    }
+                    Err(why) => doc["error"] = json!(why),
+                }
                 doc
-            }).collect::<Vec<_>>(),
-            "pending": report.telemetry.iter()
-                .filter(|r| r.status == "needs_more")
-                .map(|r| json!({ "node": r.node, "hints": r.hints }))
-                .collect::<Vec<_>>(),
-        }),
+            }).collect::<Vec<_>>());
+            }
+            doc
+        }
         Err(diags) => json!({
             "run_id": run_id,
             "status": "failed",

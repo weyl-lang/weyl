@@ -14,7 +14,7 @@ use weyl_oracle::Verdict;
 use weyl_syntax::{Diagnostic, FileId, Parse, SourceMap, format_cst, parse};
 use weyl_tir::TirKernel;
 
-use crate::pass::{Estimate, HeuristicScheduler, NamedSeries, PassCx};
+use crate::pass::{CriticalSlice, Estimate, HeuristicScheduler, NamedSeries, PassCx};
 
 /// Lean source checking `theorem` against the convergence proposition of the lattice
 /// family `model`. Both are names relative to `WeylLib`: a family `P.F` is the declaration
@@ -101,6 +101,8 @@ pub struct PipelineReport {
     pub series: Vec<NamedSeries>,
     /// Extrapolated numbers with their measured spread.
     pub estimates: Vec<Estimate>,
+    /// Stage B critical analyses at fixed `J` and small parameters, failed ones included.
+    pub critical: Vec<CriticalSlice>,
     pub verdicts: Vec<(String, Verdict)>,
     pub telemetry: Vec<TelemetryRecord>,
     /// Effective Hamiltonians of the program's Schrieffer–Wolff expansions.
@@ -345,6 +347,7 @@ impl CompileSession {
             tir_kernels: cx.tir_kernels,
             series: cx.series,
             estimates: cx.estimates,
+            critical: cx.critical,
             verdicts: cx.verdicts,
             telemetry: cx.telemetry,
             effective: cx.effective,

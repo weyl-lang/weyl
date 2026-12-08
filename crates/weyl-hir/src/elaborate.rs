@@ -6,6 +6,7 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 use weyl_canonical::PauliAxis;
+use weyl_num::Rational;
 use weyl_syntax::{
     DiagCode, Diagnostic, FileId, Span, SyntaxElement, SyntaxKind, SyntaxNode, TokenKind,
     decode_subscript, decode_superscript,
@@ -508,17 +509,17 @@ impl Elaborator {
                     self.stmt_item_ids.push((stmt.clone(), Some(id)));
                 }
                 SyntaxKind::EstimateStmt => {
-                    let targets = extract_estimate_targets(stmt);
+                    let decl = EstimateDecl {
+                        targets: extract_estimate_targets(stmt),
+                        source: SmolStr::new(""),
+                        method: String::new(),
+                        var: SmolStr::new("x"),
+                        // A malformed clause is reported in pass 2; the names stay bare.
+                        at: parse_estimate_at(&stmt.trimmed_text()).unwrap_or_default(),
+                    };
+                    let targets = decl.qualified_targets();
                     let span = stmt.span(self.file);
-                    let id = self.alloc_item(
-                        Item::Estimate(EstimateDecl {
-                            targets: targets.clone(),
-                            source: SmolStr::new(""),
-                            method: String::new(),
-                            var: SmolStr::new("x"),
-                        }),
-                        span,
-                    );
+                    let id = self.alloc_item(Item::Estimate(decl), span);
                     for t in targets {
                         self.module.symbols.insert(SymbolInfo {
                             name: t,
@@ -3652,36 +3653,162 @@ impl Elaborator {
             );
             return;
         }
+        let at = match parse_estimate_at(&text) {
+            Ok(at) => at,
+            Err(why) => {
+                self.diagnostics.push(
+                    Diagnostic::error(DiagCode::E0101, format!("malformed `at` clause: {why}"))
+                        .with_primary_label(stmt.span(self.file), "invalid estimate point"),
+                );
+                return;
+            }
+        };
         let pade_epi = EpiKind::from_source(
             EpiSource::PadeSpread {
                 family: method.clone(),
             },
             EpiMethod::JointEnsemble,
         );
-        // Project out only the extrapolated variable `var`, preserving any truncation in
-        // remaining variables of a multivariate series and retaining existing epistemic sources.
-        let out_err = if let Some(src_typed) = self.module.types.named_types.get(&source) {
-            Err {
-                trunc: src_typed.err.trunc.extrapolate_var(&var),
-                epi: src_typed.err.epi.join(&pade_epi),
+        let out_err = if at.is_empty() {
+            // Project out only the extrapolated variable `var`, preserving any truncation in
+            // remaining variables of a multivariate series and retaining existing epistemic
+            // sources.
+            if let Some(src_typed) = self.module.types.named_types.get(&source) {
+                Err {
+                    trunc: src_typed.err.trunc.extrapolate_var(&var),
+                    epi: src_typed.err.epi.join(&pade_epi),
+                }
+            } else {
+                Err::epistemic(pade_epi)
             }
         } else {
-            Err::epistemic(pade_epi)
+            match self.estimate_point_err(&source, &var, &at) {
+                Ok(slice) => Err {
+                    trunc: slice.trunc.extrapolate_var(&var),
+                    epi: slice.epi.join(&pade_epi),
+                },
+                Err(why) => {
+                    self.diagnostics.push(
+                        Diagnostic::error(DiagCode::E0101, why)
+                            .with_primary_label(stmt.span(self.file), "invalid estimate point"),
+                    );
+                    return;
+                }
+            }
         };
-        for t in &targets {
-            self.module.types.set_item(
-                item_id,
-                t.clone(),
-                Typed::new(Ty::Scalar(ScalarTy::Real), out_err.clone()),
-            );
-        }
-
-        self.module.items[item_id] = Item::Estimate(EstimateDecl {
+        let decl = EstimateDecl {
             targets,
             source,
             method,
             var,
+            at,
+        };
+        for t in decl.qualified_targets() {
+            self.module.types.set_item(
+                item_id,
+                t,
+                Typed::new(Ty::Scalar(ScalarTy::Real), out_err.clone()),
+            );
+        }
+        self.module.items[item_id] = Item::Estimate(decl);
+    }
+
+    /// The label of the one-variable slice of `source`'s multivariate table at `at`: the
+    /// table's total-order truncation with every small parameter fixed at zero substituted
+    /// formally, and a truncation source for each one fixed at a nonzero value, whose
+    /// missing orders the slice cannot see. Checks that every name is an integer parameter
+    /// at a positive integer or a small parameter of the table other than `var`.
+    fn estimate_point_err(
+        &self,
+        source: &str,
+        var: &str,
+        at: &[(SmolStr, Rational)],
+    ) -> Result<Err, String> {
+        // The expansion of `source` itself, else the one multivariate expansion of the
+        // program that derived observables such as `Δ ≔ ω(0)` of `H_eff` come from.
+        let own = self.module.items.iter().find_map(|(_, item)| match item {
+            Item::Expand(e) if e.name == source => Some(e.alt_trunc.clone()),
+            _ => None,
         });
+        let multi = own.unwrap_or_else(|| {
+            let mut all = self.module.items.iter().filter_map(|(_, item)| match item {
+                Item::Expand(e) => e.alt_trunc.clone(),
+                _ => None,
+            });
+            match (all.next(), all.next()) {
+                (Some(only), None) => Some(only),
+                _ => None,
+            }
+        });
+        let Some(multi) = multi else {
+            return Err(format!(
+                "`{source}` has no multivariate expansion to take a slice of; \
+                 an `at` clause needs one expansion with a total-order truncation in several variables"
+            ));
+        };
+        let order = multi
+            .generators
+            .iter()
+            .map(|g| g.total_degree())
+            .min()
+            .unwrap_or(0);
+        let mut slice = Err {
+            trunc: multi.clone(),
+            epi: self
+                .module
+                .types
+                .named_types
+                .get(source)
+                .map(|t| t.err.epi.clone())
+                .unwrap_or_default(),
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        for (name, value) in at {
+            if !seen.insert(name.clone()) {
+                return Err(format!("`{name}` is fixed twice"));
+            }
+            if name == var {
+                return Err(format!(
+                    "`{name}` is the extrapolation variable; it cannot be fixed"
+                ));
+            }
+            let sym = self.module.symbols.get(name);
+            if sym.is_some_and(|s| s.is_integer_param) {
+                if !value.is_integer() || *value <= Rational::zero() {
+                    return Err(format!(
+                        "`{name}` is a positive integer parameter, got {value}"
+                    ));
+                }
+            } else if sym.is_some_and(|s| s.is_small_param) {
+                if multi.vars.index_of(name).is_none() {
+                    return Err(format!(
+                        "`{name}` is not a variable of the multivariate expansion of `{source}`"
+                    ));
+                }
+                if value.is_zero() {
+                    slice.trunc = slice.trunc.substitute_zero(name);
+                } else {
+                    slice.epi = slice.epi.join(&EpiKind::from_source(
+                        EpiSource::TruncationAt {
+                            var: name.clone(),
+                            order,
+                        },
+                        EpiMethod::ConservativeBound,
+                    ));
+                }
+            } else {
+                return Err(format!(
+                    "`{name}` is neither a positive integer parameter nor a small parameter"
+                ));
+            }
+        }
+        // Small parameters not written are zero: the formal substitution.
+        for v in multi.vars.vars.iter() {
+            if v != var && !seen.contains(v) {
+                slice.trunc = slice.trunc.substitute_zero(v);
+            }
+        }
+        Ok(slice)
     }
 
     fn elaborate_compare(&mut self, stmt: &SyntaxNode, item_id: ItemId) {
@@ -3905,6 +4032,58 @@ fn extract_estimate_targets(stmt: &SyntaxNode) -> Vec<SmolStr> {
         }
     }
     targets
+}
+
+/// The `at J = 1, κ₁ = 1/100` clause of an `estimate`, between `at` and `by`/`in`: names
+/// with exact values as written. Empty without the clause.
+pub(crate) fn parse_estimate_at(text: &str) -> Result<Vec<(SmolStr, Rational)>, String> {
+    let tokens = weyl_syntax::lex(text);
+    let Some(from) = tokens.iter().position(|t| t.kind == TokenKind::KwFrom) else {
+        return Ok(Vec::new());
+    };
+    let Some(at) = tokens[from..]
+        .iter()
+        .position(|t| t.kind == TokenKind::KwAt)
+    else {
+        return Ok(Vec::new());
+    };
+    let start = tokens[from + at].end();
+    let end = tokens[from + at..]
+        .iter()
+        .find(|t| matches!(t.kind, TokenKind::KwBy | TokenKind::KwIn))
+        .map_or(text.len(), |t| t.start);
+    parse_point_clause(&text[start..end])
+}
+
+/// `J = 1, κ₁ = 1/100`: names with exact values.
+pub(crate) fn parse_point_clause(clause: &str) -> Result<Vec<(SmolStr, Rational)>, String> {
+    let mut at = Vec::new();
+    for part in clause.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (name, value) = part
+            .split_once('=')
+            .ok_or_else(|| format!("expected `name = value`, got `{part}`"))?;
+        let (name, value) = (name.trim(), value.trim());
+        if name.is_empty() {
+            return Err(format!("expected `name = value`, got `{part}`"));
+        }
+        // `−` is the canonical minus; the number parser reads the ASCII one.
+        let value = value
+            .replace('\u{2212}', "-")
+            .parse::<Rational>()
+            .map_err(|_| format!("`{value}` is not an exact number"))?;
+        at.push((SmolStr::new(name), value));
+    }
+    if at.is_empty() {
+        return Err("`at` names no parameter".to_string());
+    }
+    // One spelling per point, whatever order the assignments are written in, so that an
+    // estimate and a gate naming the same point agree.
+    at.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(at)
 }
 
 fn extract_word_after(text: &str, keyword: &str) -> Option<SmolStr> {

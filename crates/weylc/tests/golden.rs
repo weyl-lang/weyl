@@ -4,10 +4,10 @@
 //!
 //! `tests/golden/<name>.jsonl` is a replay log (`weylc mcp --log` format),
 //! `<name>.results.txt` the canonical result document of each of its actions, one per
-//! line, and `<name>.sha256` the hash of that text. Logs under `tests/golden/nightly/` are
-//! replayed by the ignored test. `WEYL_UPDATE_GOLDEN=1 cargo test -p weylc --test golden`
-//! records the routine session again (add `-- --ignored` for the nightly one); do that
-//! only for a change that is meant to alter results, and review the diff of the text.
+//! line, and `<name>.sha256` the hash of that text. `WEYL_UPDATE_GOLDEN=1 cargo test -p
+//! weylc --test golden` records the session again; do that only for a change that is meant
+//! to alter results, and review the diff of the text. The full benchmark is not stored: the
+//! nightly workflow records a session and replays it in the same run.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -174,35 +174,4 @@ fn a_golden_text_edited_by_hand_is_detected() {
         "the golden text has the Stage A coefficient −1/64"
     );
     assert_ne!(sha256_hex(tampered.as_bytes()), hash.trim());
-}
-
-/// Every nightly log: the benchmark as written (Stage A to O(x¹⁵), Stage B to total order
-/// 10, ED on L = 12), replayed and compared.
-#[test]
-#[ignore = "nightly: replays the full benchmark, about 25 minutes"]
-fn nightly_logs_replay_byte_for_byte() {
-    let dir = golden_dir().join("nightly");
-    if updating() {
-        let budget = SessionBudget {
-            wall_minutes: 120,
-            cpu_hours: 32.0,
-            ..SessionBudget::default()
-        };
-        // A plan that overrides nothing: every node runs as the program states it.
-        let as_written = json!([{ "node": "cluster.eval", "params": {} }]);
-        record(&dir.join("toric_boundary.full"), budget, &[as_written]);
-    }
-    let mut logs: Vec<PathBuf> = std::fs::read_dir(&dir)
-        .unwrap()
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
-        .collect();
-    logs.sort();
-    assert!(!logs.is_empty(), "no nightly logs in {}", dir.display());
-    for log in logs {
-        let results = check(&log.with_extension(""));
-        for r in &results {
-            assert_eq!(r["status"], "completed", "{}", log.display());
-        }
-    }
 }

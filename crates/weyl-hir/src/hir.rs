@@ -684,6 +684,39 @@ pub struct EstimateDecl {
     pub source: SmolStr,
     pub method: String,
     pub var: SmolStr,
+    /// `at J = 1, κ₁ = 1/100`: the integer parameters selecting a computed table and the
+    /// exact values of the small parameters fixed in it, as written. Empty for an estimate
+    /// from the Stage A series itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub at: Vec<(SmolStr, weyl_num::Rational)>,
+}
+
+impl EstimateDecl {
+    /// `J = 1, κ₁ = 1/100`, or `None` without an `at` clause.
+    pub fn point_label(&self) -> Option<String> {
+        (!self.at.is_empty()).then(|| estimate_point_label(&self.at))
+    }
+
+    /// The names the estimate binds: `x_c`, or `x_c @ J = 1, κ₁ = 1/100` at a point.
+    pub fn qualified_targets(&self) -> Vec<SmolStr> {
+        match self.point_label() {
+            None => self.targets.clone(),
+            Some(label) => self
+                .targets
+                .iter()
+                .map(|t| SmolStr::new(format!("{t} @ {label}")))
+                .collect(),
+        }
+    }
+}
+
+/// `J = 1, κ₁ = 1/100`: the written `at` clause with canonical exact values. Estimates
+/// taken at a point are named `x_c @ J = 1, κ₁ = 1/100`.
+pub fn estimate_point_label(at: &[(SmolStr, weyl_num::Rational)]) -> String {
+    at.iter()
+        .map(|(n, v)| format!("{n} = {v}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -871,13 +904,16 @@ fn format_item(item: &Item, hir: &HirModule) -> String {
         ),
         Item::Solve(s) => format!("solve {}", s.raw),
         Item::Estimate(e) => format!(
-            "estimate ({}) from {} by {} in {}",
+            "estimate ({}) from {}{} by {} in {}",
             e.targets
                 .iter()
                 .map(SmolStr::as_str)
                 .collect::<Vec<_>>()
                 .join(", "),
             e.source,
+            e.point_label()
+                .map(|l| format!(" at {l}"))
+                .unwrap_or_default(),
             e.method,
             e.var
         ),

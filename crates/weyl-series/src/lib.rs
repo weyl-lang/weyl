@@ -24,6 +24,7 @@ pub mod flow;
 pub mod kir;
 pub mod pade;
 pub mod pcut;
+pub mod slice;
 pub mod sw;
 
 use std::path::Path;

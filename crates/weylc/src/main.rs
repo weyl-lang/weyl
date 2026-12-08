@@ -700,6 +700,31 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
                                 ),
                             }
                         }
+                        for c in &report.critical {
+                            let family = match &c.outcome {
+                                Ok(est) => format!(
+                                    "{} approximant(s), {} rejected",
+                                    est.family.len(),
+                                    est.rejected.len()
+                                ),
+                                Err(why) => format!("no estimate: {why}"),
+                            };
+                            let check = c.stage_a_orders.map_or_else(String::new, |n| {
+                                format!(
+                                    "; equals the Stage A series exactly through {}^{}",
+                                    c.var,
+                                    n.saturating_sub(1)
+                                )
+                            });
+                            println!(
+                                "slice of {} at {}: {} coefficient(s) in {}, {family}; slice tag {}{check}",
+                                c.source,
+                                c.point_label(),
+                                c.coeffs.len(),
+                                c.var,
+                                c.err
+                            );
+                        }
                         for (oracle, verdict) in &report.verdicts {
                             println!("verdict [{oracle}]: {verdict:?}");
                         }
