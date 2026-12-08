@@ -862,7 +862,27 @@ impl Elaborator {
                 None => (rest, None),
             };
             let (target, threshold) = cond.split_once('<').unwrap_or((cond, ""));
-            let target = SmolStr::new(target.split_whitespace().collect::<String>());
+            // `x_c at J = 1, κ₁ = 1/100`: the estimate at that point, `x_c @ J = 1, κ₁ = 1/100`.
+            let target = match target.split_once(" at ") {
+                Some((name, clause)) => match super::parse_point_clause(clause) {
+                    Ok(at) => SmolStr::new(format!(
+                        "{} @ {}",
+                        name.split_whitespace().collect::<String>(),
+                        crate::hir::estimate_point_label(&at)
+                    )),
+                    Err(why) => {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                DiagCode::E0101,
+                                format!("malformed `at` clause: {why}"),
+                            )
+                            .with_primary_label(span, "invalid point"),
+                        );
+                        return;
+                    }
+                },
+                None => SmolStr::new(target.split_whitespace().collect::<String>()),
+            };
             // A Cartesian component `F_x` carries the grade of its vector `F`.
             let component_of = target
                 .rsplit_once('_')

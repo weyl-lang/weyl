@@ -6,7 +6,7 @@ use std::time::Instant;
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use weyl_egraph::SirRewriter;
 
 use smol_str::SmolStr;
@@ -22,11 +22,12 @@ use weyl_series::cluster::{
     ClusterError, EvalOpts, ParamRoles, delta_q_values, one_particle_series_with,
     vacuum_energy_series_with,
 };
-use weyl_series::pade::{PadeError, dlog_pade};
+use weyl_series::pade::{DlogPade, PadeError, dlog_pade};
+use weyl_series::slice::total_order_slice;
 use weyl_series::{ExpandOpts, Expansion, PcutExpansion};
 use weyl_syntax::{DiagCode, Diagnostic};
 use weyl_tir::{Precision, TirKernel};
-use weyl_types::{Err, Trunc};
+use weyl_types::{EpiKind, EpiMethod, EpiSource, Err, Trunc};
 
 /// Outcome returned by a [`Pass::run`] invocation.
 #[derive(Debug, Clone)]
@@ -86,6 +87,49 @@ pub struct Estimate {
     pub certified_bound: Option<CertifiedBound>,
 }
 
+/// One fixed-parameter critical analysis of Stage B: the series in the extrapolation
+/// variable taken from a multi-parameter table at fixed integer parameters (`J`) and fixed
+/// small parameters (`κ₁`, `κ₂`), and its dlog-Padé estimate or why there is none.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CriticalSlice {
+    /// The point as written in the `at` clause (`J = 1, κ₁ = 1/100`); the estimates from
+    /// the slice are named `x_c @ <point>`.
+    pub point: String,
+    /// The multi-parameter series it is taken from (`Δ @ J = 1`).
+    pub source: String,
+    /// The integer parameters that series is fixed at.
+    pub fixed: BTreeMap<String, i64>,
+    /// The variable kept and extrapolated in.
+    pub var: String,
+    /// The values every other variable of the series is fixed at, in its variable order
+    /// (zero where the `at` clause does not name it).
+    pub at: Vec<(String, Rational)>,
+    /// The coefficients of `var⁰ … var^{N−1}`.
+    pub coeffs: Vec<Rational>,
+    /// The error tag of the slice. Its truncation is the table's total-order ideal with
+    /// every variable fixed at zero formally substituted away: `Box{var: N}` at the origin
+    /// (the formal substitution, exact through `var^{N−1}`), but a total-order ideal still
+    /// containing each variable fixed at a nonzero value, whose missing monomials of total
+    /// order `≥ N` the coefficients lack. Each such variable also contributes a
+    /// `TruncationAt` source at `N`.
+    pub err: Err,
+    /// The tag every estimate from the slice carries: the slice's with `var` projected out
+    /// by the extrapolation, joined with the extrapolation source.
+    pub estimate_err: Err,
+    /// At the origin of the small parameters, the number of orders on which the slice was
+    /// checked to coincide exactly with the Stage A series; `None` elsewhere or without one.
+    pub stage_a_orders: Option<usize>,
+    /// The estimate with its approximant family and rejections, or why there is none.
+    pub outcome: Result<DlogPade, String>,
+}
+
+impl CriticalSlice {
+    /// `J = 1, κ₁ = 1/100`: where the slice was taken, as written.
+    pub fn point_label(&self) -> &str {
+        &self.point
+    }
+}
+
 /// A bound on `|estimate − true value|` with what justifies it: a rigorous remainder
 /// estimate, an independent exact or numerical solution with its own error control, and
 /// the like. Agreement among approximants built from the same finite series does not
@@ -105,6 +149,8 @@ pub struct PassCx {
     pub tir_kernels: Vec<TirKernel>,
     pub series: Vec<NamedSeries>,
     pub estimates: Vec<Estimate>,
+    /// Stage B critical analyses at fixed parameters, failed ones included.
+    pub critical: Vec<CriticalSlice>,
     pub verdicts: Vec<(String, Verdict)>,
     pub telemetry: Vec<TelemetryRecord>,
     pub budget: SessionBudget,
@@ -123,6 +169,7 @@ impl PassCx {
             tir_kernels: Vec::new(),
             series: Vec::new(),
             estimates: Vec::new(),
+            critical: Vec::new(),
             verdicts: Vec::new(),
             telemetry: Vec::new(),
             budget,
@@ -1421,14 +1468,6 @@ fn number_after(text: &str, key: &str) -> Option<u32> {
     None
 }
 
-fn parse_rational(text: &str) -> Option<Rational> {
-    let (n, d) = match text.trim().split_once('/') {
-        Some((n, d)) => (n.trim().parse().ok()?, d.trim().parse().ok()?),
-        None => (text.trim().parse().ok()?, 1i64),
-    };
-    Rational::new_i64(n, d).ok()
-}
-
 /// The default rays for `n` expansion variables: the diagonal, and a second direction
 /// with unequal weights and one sign flipped, so that terms odd in a variable and terms
 /// of different composition cannot cancel on both.
@@ -1631,7 +1670,7 @@ impl Pass for EdOraclePass {
                     Some(rays) => {
                         let parsed: Option<Vec<Vec<Rational>>> = rays
                             .iter()
-                            .map(|r| r.iter().map(|x| parse_rational(x)).collect())
+                            .map(|r| r.iter().map(|x| x.parse::<Rational>().ok()).collect())
                             .collect();
                         match parsed {
                             Some(r) => r,
@@ -1885,6 +1924,19 @@ pub struct DlogPadeParams {
     pub source: String,
     #[serde(default)]
     pub var: String,
+    /// `estimate (x_c, zν) from Δ at J = 1, κ₁ = 1/100 by dlog-Padé in x`: the bare
+    /// targets, the point as written, and its `(name, exact value)` pairs. The integer
+    /// names select the Stage B table computed at those values; the others fix its small
+    /// parameters, unnamed ones at zero. Without them the estimate is from the Stage A
+    /// series `source` itself.
+    #[serde(default)]
+    pub method: String,
+    #[serde(default)]
+    pub targets: Vec<String>,
+    #[serde(default)]
+    pub point: Option<String>,
+    #[serde(default)]
+    pub at: Vec<(String, String)>,
 }
 
 pub struct DlogPadePass;
@@ -1906,111 +1958,362 @@ impl Pass for DlogPadePass {
                 hint: format!("dlog-Padé estimate from `{source}` not produced: {why}"),
             }
         };
-        let Some(input) = cx.series.iter().find(|s| s.name == source).cloned() else {
-            return pending(
-                node,
-                "no series of that name was computed (it must be a dispersion at a fixed momentum, such as ω(0))".to_string(),
+        let stage_a = cx.series.iter().find(|s| s.name == source).cloned();
+        // The extrapolation source is always kept, spread or no spread.
+        let epi = node.out_err.epi.clone();
+        let finish = |node: &mut PassNode, cx: &PassCx, hints: Vec<String>| {
+            let out_err = node.out_err.clone();
+            node.state = NodeState::Done;
+            let mut rec = TelemetryRecord::done(
+                &cx.run_id,
+                Self::NAME,
+                &out_err,
+                t0.elapsed().as_millis() as u64,
             );
+            rec.ir.layer = "TIR".to_string();
+            rec.hints = hints;
+            PassOutcome::Done { telemetry: rec }
         };
-        let TirKernel::SeriesTable { var, coeffs, err } = &input.kernel else {
-            return pending(node, "the source is not a series".to_string());
+
+        let Some(point) = p.point.clone().filter(|_| !p.at.is_empty()) else {
+            // Stage A: the series in `var` itself.
+            let Some(input) = &stage_a else {
+                return pending(
+                    node,
+                    "no series of that name was computed (it must be a dispersion at a fixed momentum, such as ω(0))".to_string(),
+                );
+            };
+            let TirKernel::SeriesTable { var, coeffs, err } = &input.kernel else {
+                return pending(node, "the source is not a series".to_string());
+            };
+            if !p.var.is_empty() && p.var != *var {
+                return pending(
+                    node,
+                    format!("the series is in `{var}`, not in `{}`", p.var),
+                );
+            }
+            let est = match dlog_pade(coeffs) {
+                Ok(est) => est,
+                Err(e @ PadeError::TooShort { .. }) => return pending(node, e.to_string()),
+                Err(e) => {
+                    node.state = NodeState::Failed;
+                    return PassOutcome::Failed(Diagnostic::error(
+                        DiagCode::E0330,
+                        format!("dlog-Padé estimate from `{source}` failed: {e}"),
+                    ));
+                }
+            };
+            // As in the static type: the extrapolated variable is projected out of the input
+            // truncation (its remainder is now the extrapolation's, carried by the spread),
+            // and the truncation in any other variable stays.
+            let out_err = Err {
+                trunc: err.trunc.extrapolate_var(var),
+                epi,
+            };
+            let names: Vec<String> = node
+                .label
+                .split(',')
+                .map(|n| n.trim().to_string())
+                .collect();
+            push_estimates(cx, &names, &est, &out_err);
+            let hints = est
+                .rejected
+                .iter()
+                .take(4)
+                .map(|r| format!("[{}/{}] rejected: {}", r.l, r.m, r.reason))
+                .collect();
+            if let Some(obj) = node.params.as_object_mut() {
+                obj.extend(family_summary(&est));
+            }
+            node.out_err = out_err;
+            return finish(node, cx, hints);
         };
-        if !p.var.is_empty() && p.var != *var {
+
+        // Stage B at a point: the table at the written integer values, sliced at the
+        // written small-parameter values.
+        let mut values = Vec::new();
+        for (name, text) in &p.at {
+            let Ok(value) = text.parse::<Rational>() else {
+                return slice_failure(
+                    node,
+                    format!("`{name} = {text}` is not an exact rational value"),
+                );
+            };
+            values.push((name.clone(), value));
+        }
+        let prefix = format!("{source} @ ");
+        let tables: Vec<&NamedSeries> = cx
+            .series
+            .iter()
+            .filter(|s| {
+                s.name.starts_with(&prefix)
+                    && matches!(s.kernel, TirKernel::MultiSeriesTable { .. })
+            })
+            .collect();
+        if tables.is_empty() {
             return pending(
                 node,
-                format!("the series is in `{var}`, not in `{}`", p.var),
+                format!(
+                    "no multi-parameter table of `{source}` was computed (Stage B needs `cluster.eval` with a nonzero `alt_order`)"
+                ),
             );
         }
-        let est = match dlog_pade(coeffs) {
-            Ok(est) => est,
-            Err(e @ PadeError::TooShort { .. }) => return pending(node, e.to_string()),
-            Err(e) => {
+        // The integer parameters are those the tables are fixed at; every one must be named.
+        let integer_names: BTreeSet<&String> = tables.iter().flat_map(|s| s.fixed.keys()).collect();
+        if let Some(missing) = integer_names
+            .iter()
+            .find(|n| !values.iter().any(|(m, _)| m == **n))
+        {
+            return slice_failure(
+                node,
+                format!(
+                    "`{missing}` must be fixed: the tables of `{source}` are computed at fixed {missing}"
+                ),
+            );
+        }
+        let selected = tables.iter().find(|s| {
+            s.fixed.iter().all(|(k, v)| {
+                values
+                    .iter()
+                    .any(|(m, x)| m == k && *x == Rational::from_i64(*v))
+            })
+        });
+        let Some(input) = selected.map(|s| (*s).clone()) else {
+            let computed: Vec<&str> = tables.iter().map(|s| s.name.as_str()).collect();
+            return pending(
+                node,
+                format!(
+                    "no table at {point} was computed (have {}); add the value to `cluster.eval` `integer_values`",
+                    computed.join(", ")
+                ),
+            );
+        };
+        let TirKernel::MultiSeriesTable { vars, terms, err } = &input.kernel else {
+            unreachable!("filtered on the kernel");
+        };
+        let var = if p.var.is_empty() {
+            "x".to_string()
+        } else {
+            p.var.clone()
+        };
+        let small: Vec<&(String, Rational)> = values
+            .iter()
+            .filter(|(n, _)| !integer_names.contains(n))
+            .collect();
+        if let Some((n, _)) = small.iter().find(|(n, _)| *n == var || !vars.contains(n)) {
+            return slice_failure(
+                node,
+                format!(
+                    "`{n}` is not a variable of `{}` other than `{var}`",
+                    input.name
+                ),
+            );
+        }
+        let Some(first_unknown) = total_order(&err.trunc)
+            .filter(|(tv, _)| {
+                tv.iter()
+                    .map(SmolStr::as_str)
+                    .eq(vars.iter().map(String::as_str))
+            })
+            .map(|(_, reached)| reached + 1)
+        else {
+            return slice_failure(
+                node,
+                format!(
+                    "`{}` is not truncated at a total order in ({}): its tag is {}",
+                    input.name,
+                    vars.join(", "),
+                    err.trunc
+                ),
+            );
+        };
+        // Every other variable in the series' order, unnamed ones at zero.
+        let at: Vec<(String, Rational)> = vars
+            .iter()
+            .filter(|v| **v != var)
+            .map(|o| {
+                let value = small
+                    .iter()
+                    .find(|(n, _)| n == o)
+                    .map_or_else(Rational::zero, |(_, v)| v.clone());
+                (o.clone(), value)
+            })
+            .collect();
+        let coeffs = match total_order_slice(vars, terms, &var, &at, first_unknown) {
+            Ok(c) => c,
+            Err(e) => return slice_failure(node, format!("slice of `{}`: {e}", input.name)),
+        };
+        // A variable fixed at zero is the formal substitution and leaves the truncation;
+        // one fixed at a nonzero value keeps its part of the total-order remainder, which
+        // the slice's coefficients lack, and is named as a truncation source.
+        let mut slice_err = err.clone();
+        for (n, v) in &at {
+            if v.is_zero() {
+                slice_err.trunc = slice_err.trunc.substitute_zero(n);
+            } else {
+                slice_err.epi = slice_err.epi.join(&EpiKind::from_source(
+                    EpiSource::TruncationAt {
+                        var: SmolStr::new(n),
+                        order: first_unknown,
+                    },
+                    EpiMethod::ConservativeBound,
+                ));
+            }
+        }
+        // Built from the table actually computed: the static tag of the node assumed the
+        // order declared in the program, which a schedule may lower.
+        let estimate_err = Err {
+            trunc: slice_err.trunc.extrapolate_var(&var),
+            epi: slice_err.epi.join(&EpiKind::from_source(
+                EpiSource::PadeSpread {
+                    family: if p.method.is_empty() {
+                        "dlog-Padé".to_string()
+                    } else {
+                        p.method.clone()
+                    },
+                },
+                EpiMethod::JointEnsemble,
+            )),
+        };
+        // At the origin the slice is the formal substitution κ = 0 and must be the Stage A
+        // series, order by order and exactly: the boundary decouples from the bulk there
+        // whatever J is.
+        let mut stage_a_orders = None;
+        if at.iter().all(|(_, v)| v.is_zero())
+            && let Some(TirKernel::SeriesTable { coeffs: a, .. }) =
+                stage_a.as_ref().map(|s| &s.kernel)
+        {
+            let n = a.len().min(coeffs.len());
+            if let Some(k) = (0..n).find(|&k| a[k] != coeffs[k]) {
                 node.state = NodeState::Failed;
                 return PassOutcome::Failed(Diagnostic::error(
                     DiagCode::E0330,
-                    format!("dlog-Padé estimate from `{source}` failed: {e}"),
+                    format!(
+                        "`{}` at {point} differs from the Stage A series `{source}` at {var}^{k}: {} ≠ {}",
+                        input.name, coeffs[k], a[k]
+                    ),
+                ));
+            }
+            stage_a_orders = Some(n);
+        }
+        let outcome = dlog_pade(&coeffs);
+        let mut slice = CriticalSlice {
+            point: point.clone(),
+            source: input.name.clone(),
+            fixed: input.fixed.clone(),
+            var: var.clone(),
+            at,
+            coeffs,
+            err: slice_err,
+            estimate_err: estimate_err.clone(),
+            stage_a_orders,
+            outcome: Err(String::new()),
+        };
+        let est = match outcome {
+            Ok(est) => est,
+            Err(e @ PadeError::TooShort { .. }) => {
+                return pending(node, format!("at {point}: {e}"));
+            }
+            Err(e) => {
+                slice.outcome = Err(e.to_string());
+                cx.critical.push(slice);
+                node.state = NodeState::Failed;
+                return PassOutcome::Failed(Diagnostic::error(
+                    DiagCode::E0330,
+                    format!(
+                        "dlog-Padé estimate from `{}` at {point} failed: {e}",
+                        input.name
+                    ),
                 ));
             }
         };
-
-        // The targets are `(x_c, zν)` in that order. The estimate inherits the truncation of
-        // its input and always keeps the extrapolation source, spread or no spread.
-        let out_err = Err {
-            trunc: err.trunc.clone(),
-            epi: node.out_err.epi.clone(),
-        };
-        let names: Vec<&str> = node.label.split(',').collect();
-        let values = [
-            (
-                est.x_c,
-                est.x_c_spread,
-                est.agreed_rational.as_ref().map(|e| e.0.to_string()),
-            ),
-            (
-                est.z_nu,
-                est.z_nu_spread,
-                est.agreed_rational.as_ref().map(|e| e.1.to_string()),
-            ),
-        ];
-        for (name, (value, spread, agreed_rational)) in names.iter().zip(values) {
-            cx.estimates.push(Estimate {
-                name: name.trim().to_string(),
-                value,
-                spread,
-                agreed_rational,
-                family_size: est.family.len(),
-                method: "dlog-Padé".to_string(),
-                err: out_err.clone(),
-                // The spread of approximants from one finite series bounds nothing.
-                certified_bound: None,
-            });
-        }
+        let names: Vec<String> = p.targets.iter().map(|t| format!("{t} @ {point}")).collect();
+        push_estimates(cx, &names, &est, &estimate_err);
+        let hints = est
+            .rejected
+            .iter()
+            .take(4)
+            .map(|r| format!("[{}/{}] rejected at {point}: {}", r.l, r.m, r.reason))
+            .collect();
         if let Some(obj) = node.params.as_object_mut() {
+            obj.extend(family_summary(&est));
+            obj.insert("slice_source".to_string(), serde_json::json!(input.name));
             obj.insert(
-                "known_order".to_string(),
-                serde_json::json!(est.known_order),
-            );
-            obj.insert("x_c".to_string(), serde_json::json!(est.x_c));
-            obj.insert("z_nu".to_string(), serde_json::json!(est.z_nu));
-            obj.insert("x_c_spread".to_string(), serde_json::json!(est.x_c_spread));
-            obj.insert(
-                "z_nu_spread".to_string(),
-                serde_json::json!(est.z_nu_spread),
+                "slice_err".to_string(),
+                serde_json::json!(slice.err.to_string()),
             );
             obj.insert(
-                "family".to_string(),
-                serde_json::json!(
-                    est.family
-                        .iter()
-                        .map(|a| serde_json::json!({
-                            "requested": a.requested.len(),
-                            "degrees": [a.numerator.len().saturating_sub(1), a.denominator.len() - 1],
-                            "pole": a.pole,
-                            "residue": a.residue,
-                        }))
-                        .collect::<Vec<_>>()
-                ),
-            );
-            obj.insert(
-                "rejected".to_string(),
-                serde_json::json!(est.rejected.len()),
+                "stage_a_orders".to_string(),
+                serde_json::json!(stage_a_orders),
             );
         }
-        node.out_err = out_err.clone();
-        node.state = NodeState::Done;
-        let mut rec = TelemetryRecord::done(
-            &cx.run_id,
-            Self::NAME,
-            &out_err,
-            t0.elapsed().as_millis() as u64,
-        );
-        rec.ir.layer = "TIR".to_string();
-        for r in est.rejected.iter().take(4) {
-            rec.hints
-                .push(format!("[{}/{}] rejected: {}", r.l, r.m, r.reason));
-        }
-        PassOutcome::Done { telemetry: rec }
+        slice.outcome = Ok(est);
+        cx.critical.push(slice);
+        node.out_err = estimate_err;
+        finish(node, cx, hints)
     }
+}
+
+fn slice_failure(node: &mut PassNode, why: String) -> PassOutcome {
+    node.state = NodeState::Failed;
+    PassOutcome::Failed(Diagnostic::error(
+        DiagCode::E0330,
+        format!("fixed-parameter dlog-Padé analysis not possible: {why}"),
+    ))
+}
+
+/// Push `(x_c, zν)` (the targets, in that order) from `est`.
+fn push_estimates(cx: &mut PassCx, names: &[String], est: &DlogPade, err: &Err) {
+    let values = [
+        (
+            est.x_c,
+            est.x_c_spread,
+            est.agreed_rational.as_ref().map(|e| e.0.to_string()),
+        ),
+        (
+            est.z_nu,
+            est.z_nu_spread,
+            est.agreed_rational.as_ref().map(|e| e.1.to_string()),
+        ),
+    ];
+    for (name, (value, spread, agreed_rational)) in names.iter().zip(values) {
+        cx.estimates.push(Estimate {
+            name: name.clone(),
+            value,
+            spread,
+            agreed_rational,
+            family_size: est.family.len(),
+            method: "dlog-Padé".to_string(),
+            err: err.clone(),
+            // The spread of approximants from one finite series bounds nothing.
+            certified_bound: None,
+        });
+    }
+}
+
+/// The family diagnostics of an estimate, for the node parameters.
+fn family_summary(est: &DlogPade) -> serde_json::Map<String, serde_json::Value> {
+    let serde_json::Value::Object(map) = serde_json::json!({
+        "known_order": est.known_order,
+        "x_c": est.x_c,
+        "z_nu": est.z_nu,
+        "x_c_spread": est.x_c_spread,
+        "z_nu_spread": est.z_nu_spread,
+        "family": est
+            .family
+            .iter()
+            .map(|a| serde_json::json!({
+                "requested": a.requested.len(),
+                "degrees": [a.numerator.len().saturating_sub(1), a.denominator.len() - 1],
+                "pole": a.pole,
+                "residue": a.residue,
+            }))
+            .collect::<Vec<_>>(),
+        "rejected": est.rejected.len(),
+    }) else {
+        unreachable!()
+    };
+    map
 }
 
 /// Parameters of a runtime threshold gate `require uncertainty of T < ε`.
@@ -2714,8 +3017,16 @@ impl HeuristicScheduler {
                 continue;
             };
             let next = current as u32 + fp.step.max(1);
+            // The Stage B tables are extended with the Stage A series: a fixed-point
+            // estimate would otherwise be rederived from the same slice.
+            let alt_next = node.params["alt_order"]
+                .as_u64()
+                .map(|alt| alt as u32 + fp.step.max(1));
             if let Some(obj) = node.params.as_object_mut() {
                 obj.insert("order".to_string(), serde_json::json!(next));
+                if let Some(alt) = alt_next {
+                    obj.insert("alt_order".to_string(), serde_json::json!(alt));
+                }
             }
             raised.push(next);
         }
@@ -2730,6 +3041,7 @@ impl HeuristicScheduler {
         cx.series.clear();
         cx.tir_kernels.clear();
         cx.estimates.clear();
+        cx.critical.clear();
         cx.verdicts.clear();
         for &id in &before_gate {
             let pass = graph.nodes[id].pass.clone();

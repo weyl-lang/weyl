@@ -15,6 +15,8 @@ use thiserror::Error;
 pub enum NumError {
     #[error("division by zero")]
     DivisionByZero,
+    #[error("not an exact rational: expected an integer, `p/q` or a finite decimal")]
+    Unparsable,
     #[error("moduli in CRT are not pairwise coprime")]
     NonCoprimeModuli,
     #[error("empty CRT residue list")]
@@ -263,6 +265,50 @@ impl Rational {
         };
         f64::from_bits(bits)
     }
+}
+
+impl std::str::FromStr for Rational {
+    type Err = NumError;
+
+    /// An exact rational written as an integer, `p/q` or a finite decimal (`0.05`, `-1e-3`).
+    fn from_str(text: &str) -> Result<Self, NumError> {
+        parse_exact(text).ok_or(NumError::Unparsable)
+    }
+}
+
+fn parse_exact(text: &str) -> Option<Rational> {
+    let s = text.trim();
+    if let Some((p, q)) = s.split_once('/') {
+        let p: BigInt = p.trim().parse().ok()?;
+        let q: BigInt = q.trim().parse().ok()?;
+        return Rational::new(p, q).ok();
+    }
+    let (mantissa, exp10) = match s.split_once(['e', 'E']) {
+        Some((m, e)) => (m, e.parse::<i32>().ok()?),
+        None => (s, 0),
+    };
+    let (neg, digits) = match mantissa.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, mantissa.strip_prefix('+').unwrap_or(mantissa)),
+    };
+    let (int, frac) = digits.split_once('.').unwrap_or((digits, ""));
+    if int.is_empty() && frac.is_empty()
+        || !int.chars().chain(frac.chars()).all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    let mut num: BigInt = format!("{int}{frac}").parse().ok()?;
+    if neg {
+        num = -num;
+    }
+    let shift = exp10 - frac.len() as i32;
+    let ten = |n: u32| BigInt::from(10u32).pow(n);
+    if shift >= 0 {
+        Rational::new(num * ten(shift as u32), BigInt::from(1))
+    } else {
+        Rational::new(num, ten(shift.unsigned_abs()))
+    }
+    .ok()
 }
 
 impl Default for Rational {
@@ -546,4 +592,31 @@ pub fn rational_reconstruct(a: &BigUint, m: &BigUint) -> Option<Rational> {
     }
 
     Some(Rational { num, den: den_mag })
+}
+
+#[cfg(test)]
+mod parse_tests {
+    use super::*;
+
+    fn q(n: i64, d: i64) -> Rational {
+        Rational::new_i64(n, d).unwrap()
+    }
+
+    fn parse_rational(s: &str) -> Option<Rational> {
+        s.parse().ok()
+    }
+
+    #[test]
+    fn parses_exact_rationals() {
+        assert_eq!(parse_rational("1/20"), Some(q(1, 20)));
+        assert_eq!(parse_rational(" 1 / 20 "), Some(q(1, 20)));
+        assert_eq!(parse_rational("0.05"), Some(q(1, 20)));
+        assert_eq!(parse_rational("-1e-3"), Some(q(-1, 1000)));
+        assert_eq!(parse_rational("2.5E1"), Some(q(25, 1)));
+        assert_eq!(parse_rational("0"), Some(q(0, 1)));
+        assert_eq!(parse_rational("1/0"), None);
+        assert_eq!(parse_rational("."), None);
+        assert_eq!(parse_rational("abc"), None);
+        assert_eq!(parse_rational("1.0.0"), None);
+    }
 }

@@ -197,26 +197,34 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
                 }
             }
             Item::Estimate(est) => {
-                let out_err = est
-                    .targets
+                let names = est.qualified_targets();
+                let out_err = names
                     .first()
                     .and_then(|t| hir.types.named_types.get(t))
                     .map(|t| t.err.clone())
                     .unwrap_or_else(Err::exact);
+                let mut params = json!({
+                    "source": est.source,
+                    "method": est.method,
+                    "var": est.var,
+                });
+                if let Some(point) = est.point_label() {
+                    params["targets"] = json!(est.targets);
+                    params["point"] = json!(point);
+                    params["at"] = json!(
+                        est.at
+                            .iter()
+                            .map(|(n, v)| json!([n, v.to_string()]))
+                            .collect::<Vec<_>>()
+                    );
+                }
                 let est_node = graph.add_node(PassNode {
                     pass: SmolStr::new("series.dlog_pade"),
-                    label: SmolStr::new(
-                        est.targets
-                            .iter()
-                            .map(SmolStr::as_str)
-                            .collect::<Vec<_>>()
-                            .join(","),
-                    ),
-                    params: json!({
-                        "source": est.source,
-                        "method": est.method,
-                        "var": est.var,
+                    label: SmolStr::new(match est.point_label() {
+                        Some(point) => format!("{} @ {point}", est.targets.join(",")),
+                        None => est.targets.join(","),
                     }),
+                    params,
                     out_err,
                     state: NodeState::Pending,
                 });
@@ -226,8 +234,8 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
                     .copied()
                     .unwrap_or(model_node);
                 graph.add_edge(src_node, est_node, ValueKind::Series);
-                for t in &est.targets {
-                    produced_by.insert(t.clone(), est_node);
+                for t in names {
+                    produced_by.insert(t, est_node);
                 }
             }
             Item::Require(req) => match &req.kind {

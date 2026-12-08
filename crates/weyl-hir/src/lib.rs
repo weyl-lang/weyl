@@ -591,6 +591,76 @@ define r ≔ 1 / M");
     }
 
     #[test]
+    fn a_point_is_spelled_one_way_whatever_the_order_of_its_assignments() {
+        let q = |n, d| weyl_num::Rational::new_i64(n, d).unwrap();
+        let at = crate::elaborate::parse_point_clause("κ₁ = −1/100, J = 1").unwrap();
+        assert_eq!(at, vec![("J".into(), q(1, 1)), ("κ₁".into(), q(-1, 100))]);
+        assert_eq!(crate::hir::estimate_point_label(&at), "J = 1, κ₁ = -1/100");
+        // A gate naming the point in the other order finds the estimate.
+        let src = format!(
+            "{TORIC_BENCHMARK}\nestimate (x_c, zν) from Δ at κ₁ = 1/100, J = 1 by dlog-Padé in x\n\
+             require uncertainty of x_c at J = 1, κ₁ = 1/100 < 10⁻³\n"
+        );
+        assert!(!messages(&src).contains("not defined"), "{}", messages(&src));
+    }
+
+    #[test]
+    fn an_estimate_at_a_point_binds_qualified_names_with_the_slice_label() {
+        let src = format!(
+            "{TORIC_BENCHMARK}\nestimate (x_c, zν) from Δ at J = 1, κ₁ = 1/100\n         by dlog-Padé in x\n\
+             estimate (x_c, zν) from Δ at J = 2 by dlog-Padé in x\n\
+             require uncertainty of x_c at J = 1, κ₁ = 1/100 < 10⁻³\n"
+        );
+        let parsed = parse(&src, FileId(0));
+        let elab = elaborate(&parsed.syntax(), FileId(0));
+        assert!(elab.diagnostics.is_empty(), "{:?}", elab.diagnostics);
+        let estimates: Vec<&EstimateDecl> = elab
+            .module
+            .items
+            .iter()
+            .filter_map(|(_, i)| match i {
+                Item::Estimate(e) => Some(e),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(estimates.len(), 3);
+        let at = estimates[1];
+        assert_eq!(at.source, "Δ");
+        assert_eq!(at.var, "x");
+        assert_eq!(at.point_label().as_deref(), Some("J = 1, κ₁ = 1/100"));
+        assert_eq!(
+            at.qualified_targets(),
+            ["x_c @ J = 1, κ₁ = 1/100", "zν @ J = 1, κ₁ = 1/100"]
+        );
+        // The stage A names stay unqualified and keep their own type.
+        assert_eq!(estimates[0].qualified_targets(), ["x_c", "zν"]);
+        let ty = |n: &str| elab.module.types.named_types.get(n).unwrap().err.clone();
+        // κ₁ ≠ 0 keeps its share of the total-order remainder; κ₂ = 0 is substituted.
+        let kappa = ty("x_c @ J = 1, κ₁ = 1/100");
+        assert_eq!(kappa.trunc.vars.vars, ["κ₁"], "{kappa}");
+        assert!(kappa.to_string().contains("TruncationAt(κ₁"), "{kappa}");
+        assert!(kappa.to_string().contains("PadeSpread"), "{kappa}");
+        // At the origin the slice is the formal substitution: nothing truncated is left.
+        let origin = ty("x_c @ J = 2");
+        assert!(origin.trunc.is_exact(), "{origin}");
+        assert!(!origin.to_string().contains("TruncationAt"), "{origin}");
+
+        let (_, graph) = lower_to_sir(&elab.module);
+        let node = graph
+            .nodes
+            .iter()
+            .map(|(_, n)| n)
+            .find(|n| n.pass == "series.dlog_pade" && n.params.get("point").is_some())
+            .unwrap();
+        assert_eq!(node.params["point"], "J = 1, κ₁ = 1/100");
+        assert_eq!(
+            node.params["at"],
+            serde_json::json!([["J", "1"], ["κ₁", "1/100"]])
+        );
+        assert_eq!(node.params["targets"], serde_json::json!(["x_c", "zν"]));
+    }
+
+    #[test]
     fn lowering_derives_delta_q_rules_and_per_region_templates() {
         let parsed = parse(TORIC_BENCHMARK, FileId(0));
         let elab = elaborate(&parsed.syntax(), FileId(0));
