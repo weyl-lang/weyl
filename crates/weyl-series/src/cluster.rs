@@ -631,8 +631,6 @@ struct Gauss {
 }
 
 impl Gauss {
-    const ZERO: Self = Self { re: 0, im: 0 };
-
     /// `self · i^q · n`, or `None` on overflow.
     fn times(self, q: u8, n: i128) -> Option<Self> {
         let (re, im) = match q & 3 {
@@ -669,12 +667,13 @@ fn pack(bits: &[bool], words: usize, offset: usize, out: &mut [u64]) {
     }
 }
 
+#[inline(always)]
 fn parity_and(a: &[u64], b: &[u64]) -> u32 {
-    a.iter()
-        .zip(b)
-        .map(|(x, y)| (x & y).count_ones())
-        .sum::<u32>()
-        & 1
+    let mut acc = 0u64;
+    for (&x, &y) in a.iter().zip(b) {
+        acc ^= x & y;
+    }
+    acc.count_ones() & 1
 }
 
 /// One perturbation operator in the tableau basis, bit-packed over `[syndrome | logical]`.
@@ -970,30 +969,33 @@ impl Dynamics {
             || x.affected.iter().any(|t| y.affected.contains(t))
     }
 
-    /// Apply operator `o` to `|s⟩`: `(next, quarter turns, ΔQ)`.
-    fn apply(&self, o: usize, s: &[u64]) -> (Key, u8, i64) {
-        let op = &self.ops[o];
-        let dq = self.delta_q(o, s);
-        let signs = parity_and(&op.sign, s) as u8;
-        let mut next: Key = s.iter().zip(op.flip.iter()).map(|(a, b)| a ^ b).collect();
-        if op.marks {
-            next[self.words - 1] |= USED_CELL_ZERO;
+    /// Syndrome and logical flips, followed by the root/monomial tag update, written into `out`.
+    #[inline]
+    fn next_state_into(&self, op: &PackedOp, s: &[u64], out: &mut Key) {
+        let bare = self.words - 1;
+        let mark = if op.marks { USED_CELL_ZERO } else { 0 };
+        let tag = (s[bare] | mark) + op.exponent;
+        out.resize(self.words, 0);
+        for i in 0..bare {
+            out[i] = s[i] ^ op.flip[i];
         }
-        next[self.words - 1] += op.exponent;
-        (next, (op.phase + 2 * signs) & 3, dq)
+        out[bare] = tag;
     }
 
     fn is_vacuum_syndrome(&self, s: &[u64]) -> bool {
-        (0..self.rank).all(|j| s[j / 64] & (1u64 << (j % 64)) == 0)
+        let full = self.rank / 64;
+        let mask = (1u64 << (self.rank % 64)) - 1;
+        s[..full].iter().all(|&w| w == 0) && s[full] & mask == 0
     }
 
-    /// `s` with its logical bits cleared.
+    /// Only syndrome bits affect distance to a seed in the projected search.
     fn syndrome_part(&self, s: &[u64]) -> Key {
-        let mut out = Key::from_slice(s);
-        for j in self.rank..self.rank + self.n_logical {
-            out[j / 64] &= !(1u64 << (j % 64));
+        let mut key = Key::from_slice(&s[..self.rank.div_ceil(64)]);
+        let tail = self.rank % 64;
+        if tail != 0 {
+            *key.last_mut().unwrap() &= (1u64 << tail) - 1;
         }
-        out
+        key
     }
 
     /// The basis state (logical bits zero) in which exactly the `H₀` term `t` is excited,
@@ -1077,48 +1079,45 @@ impl Projection {
 struct Ball {
     dist: FxHashMap<Key, u32>,
     radius: u32,
-    mask_logical: bool,
 }
 
 impl Ball {
     fn build(dyn_: &Dynamics, seeds: &[Key], want: u32, cap: usize) -> Self {
-        let mask_logical = dyn_.n_logical > 0;
-        let bare = dyn_.words - 1;
-        // Distances are keyed by the state bits alone: no tag word, no logical bits.
-        let project = |s: &[u64]| -> Key {
-            if mask_logical {
-                Key::from_slice(&dyn_.syndrome_part(s)[..bare])
-            } else {
-                Key::from_slice(&s[..bare])
-            }
-        };
+        // XOR commutes with projection onto the syndrome bits. Operators with
+        // identical projected flips therefore give the same distance-graph edge.
+        let mut flips: Vec<_> = dyn_
+            .ops
+            .iter()
+            .map(|op| dyn_.syndrome_part(&op.flip))
+            .collect();
+        flips.sort_unstable();
+        flips.dedup();
         let mut dist: FxHashMap<Key, u32> = FxHashMap::default();
         let mut frontier: Vec<Key> = Vec::new();
         for s in seeds {
-            if dist.insert(project(s), 0).is_none() {
-                frontier.push(dyn_.tagged(s, 0));
+            let seed = dyn_.syndrome_part(s);
+            if dist.insert(seed.clone(), 0).is_none() {
+                frontier.push(seed);
             }
         }
         let mut radius = 0;
         while radius < want {
             let mut next = Vec::new();
             for s in &frontier {
-                for o in 0..dyn_.ops.len() {
-                    let t = dyn_.apply(o, s).0;
-                    let key = project(&t);
+                for flip in &flips {
+                    let mut key = s.clone();
+                    for (word, flip) in key.iter_mut().zip(flip) {
+                        *word ^= flip;
+                    }
                     if let std::collections::hash_map::Entry::Vacant(slot) = dist.entry(key) {
+                        next.push(slot.key().clone());
                         slot.insert(radius + 1);
-                        next.push(t);
                     }
                 }
                 if dist.len() > cap {
                     // Level `radius + 1` is incomplete; keep only what is exact.
                     dist.retain(|_, d| *d <= radius);
-                    return Self {
-                        dist,
-                        radius,
-                        mask_logical,
-                    };
+                    return Self { dist, radius };
                 }
             }
             radius += 1;
@@ -1127,25 +1126,22 @@ impl Ball {
                 radius = want;
             }
         }
-        Self {
-            dist,
-            radius,
-            mask_logical,
-        }
+        Self { dist, radius }
     }
 
     /// Whether `s` provably needs more than `remaining` operators to reach a seed.
     fn too_far(&self, dyn_: &Dynamics, s: &[u64], remaining: u32) -> bool {
-        let bare = dyn_.words - 1;
-        let found = if self.mask_logical {
-            self.dist.get(&dyn_.syndrome_part(s)[..bare])
-        } else {
-            self.dist.get(&s[..bare])
-        };
-        match found {
-            Some(&d) => d > remaining,
-            None => remaining <= self.radius,
+        // All stored distances are at most radius. A larger allowance cannot prune.
+        if remaining > self.radius {
+            return false;
         }
+        let words = dyn_.rank.div_ceil(64);
+        let found = if dyn_.n_logical == 0 || dyn_.rank.is_multiple_of(64) {
+            self.dist.get(&s[..words])
+        } else {
+            self.dist.get(&dyn_.syndrome_part(s))
+        };
+        found.is_none_or(|&distance| distance > remaining)
     }
 }
 
@@ -1400,16 +1396,6 @@ impl Search<'_> {
         if self.timed_out.load(Ordering::Relaxed) {
             return Ok(());
         }
-        if depth == self.split_depth
-            && let Some(q) = queue.as_deref_mut()
-        {
-            q.push(Task {
-                node,
-                depth,
-                states: states.clone(),
-            });
-            return Ok(());
-        }
         acc.stats.trie_nodes += 1;
         if acc.stats.trie_nodes.is_multiple_of(256)
             && self.deadline.is_some_and(|d| Instant::now() > d)
@@ -1464,6 +1450,7 @@ impl Search<'_> {
         let remaining = self.order.saturating_sub(depth + 1);
         // Each transition is computed once and routed to the child whose `T_n` keeps it.
         let mut next: Vec<FxHashMap<Key, Gauss>> = vec![FxHashMap::default(); children.len()];
+        let mut scratch = Key::with_capacity(self.dyn_.words);
         for (s, amp) in states {
             for (o, op) in self.dyn_.ops.iter().enumerate() {
                 if self.mode == Mode::Vacuum && depth == 0 && op.cell != 0 {
@@ -1472,19 +1459,19 @@ impl Search<'_> {
                 acc.stats.transitions += 1;
                 // Route on ΔQ first: most transitions have no child and need no new state.
                 let dq = self.dyn_.delta_q(o, s);
-                if !self.allowed.iter().any(|&a| i64::from(a) == dq) {
-                    return Err(ClusterError::SelectionRule {
-                        delta_q: dq,
-                        allowed: self.allowed.to_vec(),
-                    });
-                }
                 let Some(slot) = children.iter().position(|&(n, _)| i64::from(n) == dq) else {
+                    if !self.allowed.iter().any(|&a| i64::from(a) == dq) {
+                        return Err(ClusterError::SelectionRule {
+                            delta_q: dq,
+                            allowed: self.allowed.to_vec(),
+                        });
+                    }
                     continue;
                 };
-                let (t, q, _) = self.dyn_.apply(o, s);
+                self.dyn_.next_state_into(op, s, &mut scratch);
                 if self.mode != Mode::OneParticle
-                    && self.dyn_.is_vacuum_syndrome(&t)
-                    && t[..self.dyn_.words - 1].iter().any(|&w| w != 0)
+                    && self.dyn_.is_vacuum_syndrome(&scratch)
+                    && scratch[..self.dyn_.words - 1].iter().any(|&w| w != 0)
                 {
                     return Err(ClusterError::Degenerate(
                         "an operator sequence connects the vacuum to another ground state of the strip".to_string(),
@@ -1492,16 +1479,20 @@ impl Search<'_> {
                 }
                 // After the last operator `Q` is back at its initial value, so every state
                 // that arrives is a final state of the block or a stray: nothing to prune.
-                if remaining > 0 && self.ball.too_far(self.dyn_, &t, remaining) {
+                if remaining > 0 && self.ball.too_far(self.dyn_, &scratch, remaining) {
                     continue;
                 }
+                let q = (op.phase + 2 * parity_and(&op.sign, s) as u8) & 3;
                 let contrib = amp
                     .times(q, op.num)
                     .ok_or_else(|| ClusterError::Overflow("amplitude".to_string()))?;
-                let entry = next[slot].entry(t).or_insert(Gauss::ZERO);
-                *entry = entry
-                    .add(contrib)
-                    .ok_or_else(|| ClusterError::Overflow("amplitude".to_string()))?;
+                if let Some(entry) = next[slot].get_mut(&scratch) {
+                    *entry = entry
+                        .add(contrib)
+                        .ok_or_else(|| ClusterError::Overflow("amplitude".to_string()))?;
+                } else {
+                    next[slot].insert(scratch.clone(), contrib);
+                }
             }
         }
         // The maps of this level stay allocated while its subtrees are searched.
@@ -1521,6 +1512,16 @@ impl Search<'_> {
                 continue;
             }
             acc.stats.states_peak = acc.stats.states_peak.max(states.len() as u64);
+            if depth + 1 == self.split_depth
+                && let Some(tasks) = queue.as_deref_mut()
+            {
+                tasks.push(Task {
+                    node: children[slot].1,
+                    depth: depth + 1,
+                    states,
+                });
+                continue;
+            }
             self.run(
                 acc,
                 children[slot].1,
@@ -1547,6 +1548,11 @@ impl Search<'_> {
         if !tasks.is_empty() {
             let workers = self.workers.min(tasks.len());
             let cursor = AtomicUsize::new(0);
+            // Start the largest frontiers first. Keep the trie order as the
+            // error priority so scheduling cannot change the reported failure.
+            let mut order: Vec<_> = (0..tasks.len()).collect();
+            order.sort_by_key(|&i| std::cmp::Reverse(tasks[i].states.len()));
+            let order = &order;
             let tasks = &tasks;
             let cursor = &cursor;
             let parts: Vec<(Acc, Option<(usize, ClusterError)>)> = std::thread::scope(|scope| {
@@ -1556,8 +1562,9 @@ impl Search<'_> {
                             let mut part = Acc::new(len);
                             let mut first_err: Option<(usize, ClusterError)> = None;
                             loop {
-                                let i = cursor.fetch_add(1, Ordering::Relaxed);
-                                let Some(task) = tasks.get(i) else { break };
+                                let next = cursor.fetch_add(1, Ordering::Relaxed);
+                                let Some(&i) = order.get(next) else { break };
+                                let task = &tasks[i];
                                 let live = task.states.len() as u64 * self.state_bytes();
                                 if let Err(e) = self.run(
                                     &mut part,

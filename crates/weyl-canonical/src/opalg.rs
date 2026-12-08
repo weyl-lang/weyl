@@ -181,10 +181,20 @@ impl<W: Monomial> Poly<W> {
         out
     }
 
-    pub fn pow(&self, exp: u32) -> Self {
+    pub fn pow(&self, mut exp: u32) -> Self {
         let mut out = Self::identity();
-        for _ in 0..exp {
-            out = OperatorAlgebra::mul(&out, self);
+        if exp == 0 {
+            return out;
+        }
+        let mut base = self.clone();
+        while exp > 0 {
+            if exp & 1 == 1 {
+                out = OperatorAlgebra::mul(&out, &base);
+            }
+            exp >>= 1;
+            if exp > 0 {
+                base = OperatorAlgebra::mul(&base, &base);
+            }
         }
         out
     }

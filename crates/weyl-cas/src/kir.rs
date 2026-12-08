@@ -26,7 +26,7 @@ use weyl_types::{ExponentVector, Trunc};
 
 use crate::sort::{SortStats, SortingSink};
 use crate::stream::{
-    CasError, KirOp, MemBudget, Sector, SourceRef, SpillDir, Stream, StreamId, TermRecord, TermSink,
+    CasError, KirOp, MemBudget, Sector, SourceRef, SpillDir, Stream, StreamId, TermRef, TermSink,
 };
 
 /// Where the parameter exponents and the state bits sit in a monomial.
@@ -175,9 +175,8 @@ impl<'a> KirMachine<'a> {
     /// Hand a stream to the machine (it is normalized first).
     pub fn insert(&mut self, stream: Stream<Fp>) -> Result<StreamId, CasError> {
         let mut sink = self.sink();
-        for rec in stream.records {
-            let imaginary = rec.is_imaginary();
-            sink.push_flagged(&rec.coeff, &rec.mono, imaginary);
+        for rec in stream.iter() {
+            sink.push_flagged(rec.coeff, rec.mono, rec.is_imaginary());
         }
         self.finish(sink)
     }
@@ -228,7 +227,7 @@ impl<'a> KirMachine<'a> {
 
     fn check_len(
         &self,
-        rec: &TermRecord<Fp>,
+        rec: TermRef<'_, Fp>,
         expected: usize,
         what: &'static str,
     ) -> Result<(), CasError> {
@@ -246,8 +245,8 @@ impl<'a> KirMachine<'a> {
     /// The product of two coefficient vectors, times `i^quarter_turns` and the phases of
     /// the two factors: `(coefficients, imaginary)`.
     fn phase_product(
-        a: &TermRecord<Fp>,
-        b: &TermRecord<Fp>,
+        a: TermRef<'_, Fp>,
+        b: TermRef<'_, Fp>,
         negate: bool,
     ) -> Result<(Vec<Fp>, bool), CasError> {
         if a.coeff.len() != b.coeff.len() {
@@ -258,7 +257,7 @@ impl<'a> KirMachine<'a> {
         // i^{fa} · i^{fb}: both imaginary gives i² = −1.
         let both = a.is_imaginary() && b.is_imaginary();
         let mut coeff = Vec::with_capacity(a.coeff.len());
-        for (slot, (x, y)) in a.coeff.iter().zip(&b.coeff).enumerate() {
+        for (slot, (x, y)) in a.coeff.iter().zip(b.coeff).enumerate() {
             if x.p != y.p
                 && x.p != weyl_num::PrimeId::UNIVERSAL
                 && y.p != weyl_num::PrimeId::UNIVERSAL
@@ -381,7 +380,7 @@ impl<'a> KirMachine<'a> {
                     let value = reconstruct_with_denominator(&residues, &self.denominator)
                         .map_err(|e| CasError::Reconstruct(e.to_string()))?;
                     table.push(RationalTerm {
-                        mono: rec.mono.clone(),
+                        mono: rec.mono.to_vec(),
                         imaginary: rec.is_imaginary(),
                         value,
                     });
@@ -415,11 +414,8 @@ impl<'a> KirMachine<'a> {
         let zero: Vec<Fp> = primes.iter().map(|&p| Fp::zero_in(p)).collect();
         let find = |imaginary: bool| {
             stream
-                .records
-                .binary_search_by(|r| {
-                    (r.mono.as_slice(), r.is_imaginary()).cmp(&(&mono, imaginary))
-                })
-                .map_or_else(|_| zero.clone(), |i| stream.records[i].coeff.clone())
+                .binary_search_key(&mono, imaginary)
+                .map_or_else(|_| zero.clone(), |i| stream.get(i).coeff.to_vec())
         };
         Ok((find(false), find(true)))
     }

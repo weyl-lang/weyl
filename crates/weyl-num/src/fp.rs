@@ -30,6 +30,23 @@ pub const PRIMES_63: &[u64] = &[
     9_223_372_036_854_775_139, // 2^63 - 669
 ];
 
+/// `c_i = 2^63 - PRIMES_63[i]` for fast pseudo-Mersenne modular reduction.
+const DELTAS_63: &[u64] = &[
+    25, 165, 259, 301, 375, 387, 391, 409, 457, 471, 517, 529, 549, 627, 649, 669,
+];
+
+const MASK_63: u128 = (1u128 << 63) - 1;
+
+/// Exact reduction of a product `x < p^2` modulo `p = 2^63 - c` (`c <= 669`) without division.
+#[inline(always)]
+fn reduce_pseudo_mersenne(x: u128, p: u64, c: u64) -> u64 {
+    // 2^63 ≡ c (mod p). First fold: y < 670 * 2^63 < 2^73.
+    let y = (x >> 63) * (c as u128) + (x & MASK_63);
+    // Second fold: z < 669 * 669 + 2^63 < 2 * p (fits in u64).
+    let z = ((y >> 63) as u64) * c + ((y & MASK_63) as u64);
+    if z >= p { z - p } else { z }
+}
+
 /// Index into [`PrimeTable`].
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct PrimeId(pub u16);
@@ -39,11 +56,21 @@ impl PrimeId {
     /// from the paired operand.
     pub const UNIVERSAL: Self = Self(u16::MAX);
 
+    #[inline(always)]
     pub fn modulus(self) -> u64 {
         if self == Self::UNIVERSAL {
             PRIMES_63[0]
         } else {
             PRIMES_63[self.0 as usize]
+        }
+    }
+
+    #[inline(always)]
+    fn delta(self) -> u64 {
+        if self == Self::UNIVERSAL {
+            DELTAS_63[0]
+        } else {
+            DELTAS_63[self.0 as usize]
         }
     }
 }
@@ -89,56 +116,88 @@ pub struct Fp {
 }
 
 impl Fp {
+    #[inline(always)]
     pub fn new(val: u64, p: PrimeId) -> Self {
         let m = p.modulus();
-        Self { v: val % m, p }
+        // Every prime in PRIMES_63 satisfies m > 2^62, so val < 3 * m.
+        let mut v = val;
+        if v >= m {
+            v -= m;
+            if v >= m {
+                v -= m;
+            }
+        }
+        Self { v, p }
     }
 
+    /// Construct from a word already guaranteed to be in `[0, p.modulus())`.
+    #[inline(always)]
+    pub fn from_canonical(v: u64, p: PrimeId) -> Self {
+        debug_assert!(v < p.modulus());
+        Self { v, p }
+    }
+
+    #[inline(always)]
     pub fn from_i64(val: i64, p: PrimeId) -> Self {
-        let m = p.modulus() as i128;
-        let rem = ((val as i128 % m) + m) % m;
-        Self { v: rem as u64, p }
+        let m = p.modulus();
+        let v = if val >= 0 {
+            let u = val as u64;
+            if u >= m { u - m } else { u }
+        } else {
+            let u = val.unsigned_abs();
+            let r = if u >= m { u - m } else { u };
+            if r == 0 { 0 } else { m - r }
+        };
+        Self { v, p }
     }
 
+    #[inline(always)]
     pub fn zero_in(p: PrimeId) -> Self {
         Self { v: 0, p }
     }
 
+    #[inline(always)]
     pub fn one_in(p: PrimeId) -> Self {
         Self { v: 1, p }
     }
 
+    #[inline(always)]
     pub fn value(self) -> u64 {
         self.v
     }
 
+    #[inline(always)]
     pub fn modulus(self) -> u64 {
         self.p.modulus()
     }
 
+    #[inline]
     pub fn pow(self, mut exp: u64) -> Self {
         let p = self.p;
-        let m = p.modulus() as u128;
-        let mut base = self.v as u128;
-        let mut acc = 1u128;
+        let m = p.modulus();
+        let c = p.delta();
+        let mut base = self.v;
+        let mut acc = 1u64;
         while exp > 0 {
             if exp & 1 == 1 {
-                acc = (acc * base) % m;
+                acc = reduce_pseudo_mersenne(acc as u128 * base as u128, m, c);
             }
-            base = (base * base) % m;
+            base = reduce_pseudo_mersenne(base as u128 * base as u128, m, c);
             exp >>= 1;
         }
-        Self { v: acc as u64, p }
+        Self { v: acc, p }
     }
 
+    #[inline(always)]
     fn resolve_prime(a: PrimeId, b: PrimeId) -> PrimeId {
-        if a == PrimeId::UNIVERSAL {
+        if a == b {
+            a
+        } else if a == PrimeId::UNIVERSAL {
             b
         } else if b == PrimeId::UNIVERSAL {
             a
         } else {
-            assert_eq!(a, b, "Fp operands must belong to the same prime field");
-            a
+            panic!("Fp operands must belong to the same prime field: {a:?} != {b:?}");
         }
     }
 }
@@ -152,15 +211,13 @@ impl fmt::Display for Fp {
 impl Add for Fp {
     type Output = Self;
 
+    #[inline(always)]
     fn add(self, rhs: Self) -> Self::Output {
         let p = Self::resolve_prime(self.p, rhs.p);
         let m = p.modulus();
-        let sum = self.v as u128 + rhs.v as u128;
-        let v = if sum >= m as u128 {
-            (sum - m as u128) as u64
-        } else {
-            sum as u64
-        };
+        // Both operands are < m < 2^63, so self.v + rhs.v never overflows u64.
+        let sum = self.v + rhs.v;
+        let v = if sum >= m { sum - m } else { sum };
         Self { v, p }
     }
 }
@@ -168,6 +225,7 @@ impl Add for Fp {
 impl Sub for Fp {
     type Output = Self;
 
+    #[inline(always)]
     fn sub(self, rhs: Self) -> Self::Output {
         let p = Self::resolve_prime(self.p, rhs.p);
         let m = p.modulus();
@@ -183,17 +241,18 @@ impl Sub for Fp {
 impl Mul for Fp {
     type Output = Self;
 
+    #[inline(always)]
     fn mul(self, rhs: Self) -> Self::Output {
         let p = Self::resolve_prime(self.p, rhs.p);
-        let m = p.modulus() as u128;
-        let prod = (self.v as u128 * rhs.v as u128) % m;
-        Self { v: prod as u64, p }
+        let v = reduce_pseudo_mersenne(self.v as u128 * rhs.v as u128, p.modulus(), p.delta());
+        Self { v, p }
     }
 }
 
 impl Neg for Fp {
     type Output = Self;
 
+    #[inline(always)]
     fn neg(self) -> Self::Output {
         if self.v == 0 {
             self
@@ -207,6 +266,7 @@ impl Neg for Fp {
 }
 
 impl Field for Fp {
+    #[inline(always)]
     fn zero() -> Self {
         Self {
             v: 0,
@@ -214,6 +274,7 @@ impl Field for Fp {
         }
     }
 
+    #[inline(always)]
     fn one() -> Self {
         Self {
             v: 1,
@@ -221,6 +282,7 @@ impl Field for Fp {
         }
     }
 
+    #[inline]
     fn inv(self) -> Option<Self> {
         if self.v == 0 {
             return None;
@@ -232,38 +294,40 @@ impl Field for Fp {
         })
     }
 
+    #[inline(always)]
     fn is_zero(self) -> bool {
         self.v == 0
     }
 }
 
 /// Extended Euclidean modular inverse of `a (mod m)`.
+#[inline]
 pub fn mod_inv_u64(a: u64, m: u64) -> Option<u64> {
     if m <= 1 {
         return None;
     }
-    let mut t: i128 = 0;
-    let mut new_t: i128 = 1;
-    let mut r: i128 = m as i128;
-    let mut new_r: i128 = (a % m) as i128;
+    // Unsigned alternating-sign Bézout coefficients: `t_k <= m` always fits in `u64`.
+    let mut r0 = m;
+    let mut r1 = if a >= m { a % m } else { a };
+    let mut t0 = 0u64;
+    let mut t1 = 1u64;
+    let mut r0_neg = true;
 
-    while new_r != 0 {
-        let q = r / new_r;
-        let next_t = t - q * new_t;
-        t = new_t;
-        new_t = next_t;
-        let next_r = r - q * new_r;
-        r = new_r;
-        new_r = next_r;
+    while r1 != 0 {
+        let q = r0 / r1;
+        let next_r = r0 - q * r1;
+        r0 = r1;
+        r1 = next_r;
+        let next_t = t0 + q * t1;
+        t0 = t1;
+        t1 = next_t;
+        r0_neg = !r0_neg;
     }
 
-    if r != 1 {
+    if r0 != 1 {
         return None;
     }
-    if t < 0 {
-        t += m as i128;
-    }
-    Some(t as u64)
+    Some(if r0_neg { m - t0 } else { t0 })
 }
 
 /// Deterministic Miller-Rabin primality test for all 64-bit unsigned integers.

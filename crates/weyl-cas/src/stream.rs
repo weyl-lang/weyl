@@ -145,10 +145,41 @@ pub struct Sector {
     pub quasiparticle_number: Option<u32>,
 }
 
-/// Stream of KIR terms over a coefficient field `F`.
+/// Zero-allocation borrowed view of one KIR term record inside a [`Stream<F>`].
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct TermRef<'a, F> {
+    pub coeff: &'a [F],
+    pub mono: &'a [u8],
+    pub flags: u16,
+}
+
+impl<'a, F> TermRef<'a, F> {
+    #[inline(always)]
+    pub fn is_imaginary(&self) -> bool {
+        (self.flags & FLAG_IMAGINARY) != 0
+    }
+
+    #[inline(always)]
+    pub fn header(&self) -> TermHeader {
+        TermHeader::new(self.coeff.len(), self.mono.len() as u16, self.is_imaginary())
+    }
+
+    pub fn to_owned_record(&self) -> TermRecord<F>
+    where
+        F: Clone,
+    {
+        TermRecord::new(self.coeff.to_vec(), self.mono.to_vec(), self.is_imaginary())
+    }
+}
+
+/// Stream of KIR terms over a coefficient field `F` stored in flat SoA buffers
+/// (zero per-term heap allocations).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stream<F> {
-    pub records: Vec<TermRecord<F>>,
+    pub(crate) coeffs: Vec<F>,
+    pub(crate) monos: Vec<u8>,
+    pub(crate) mono_offsets: Vec<u32>,
+    pub(crate) flags: Vec<u8>,
     pub sorted: bool,
     pub n_terms: u64,
     pub n_primes: usize,
@@ -157,20 +188,17 @@ pub struct Stream<F> {
 
 impl<F> Default for Stream<F> {
     fn default() -> Self {
-        Self {
-            records: Vec::new(),
-            sorted: true,
-            n_terms: 0,
-            n_primes: 0,
-            _f: PhantomData,
-        }
+        Self::empty(0)
     }
 }
 
 impl<F> Stream<F> {
     pub fn empty(n_primes: usize) -> Self {
         Self {
-            records: Vec::new(),
+            coeffs: Vec::new(),
+            monos: Vec::new(),
+            mono_offsets: vec![0],
+            flags: Vec::new(),
             sorted: true,
             n_terms: 0,
             n_primes,
@@ -178,11 +206,20 @@ impl<F> Stream<F> {
         }
     }
 
-    /// A stream of records already in normal form (sorted, merged, no zero terms).
-    pub(crate) fn from_sorted(records: Vec<TermRecord<F>>, n_primes: usize) -> Self {
-        let n_terms = records.len() as u64;
+    /// Construct a sorted stream directly from flat SoA parts.
+    pub(crate) fn from_sorted_parts(
+        coeffs: Vec<F>,
+        monos: Vec<u8>,
+        mono_offsets: Vec<u32>,
+        flags: Vec<u8>,
+        n_primes: usize,
+    ) -> Self {
+        let n_terms = flags.len() as u64;
         Self {
-            records,
+            coeffs,
+            monos,
+            mono_offsets,
+            flags,
             sorted: true,
             n_terms,
             n_primes,
@@ -190,16 +227,54 @@ impl<F> Stream<F> {
         }
     }
 
+    #[inline(always)]
     pub fn len(&self) -> usize {
-        self.records.len()
+        self.flags.len()
     }
 
+    #[inline(always)]
     pub fn is_empty(&self) -> bool {
-        self.records.is_empty()
+        self.flags.is_empty()
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &TermRecord<F>> {
-        self.records.iter()
+    #[inline(always)]
+    pub fn get(&self, index: usize) -> TermRef<'_, F> {
+        let k = self.n_primes;
+        let c_start = index * k;
+        let m_start = self.mono_offsets[index] as usize;
+        let m_end = self.mono_offsets[index + 1] as usize;
+        TermRef {
+            coeff: &self.coeffs[c_start..c_start + k],
+            mono: &self.monos[m_start..m_end],
+            flags: u16::from(self.flags[index]),
+        }
+    }
+
+    #[inline]
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = TermRef<'_, F>> {
+        (0..self.len()).map(|i| self.get(i))
+    }
+
+    pub fn to_records(&self) -> Vec<TermRecord<F>>
+    where
+        F: Clone,
+    {
+        self.iter().map(|r| r.to_owned_record()).collect()
+    }
+
+    pub fn binary_search_key(&self, mono: &[u8], imaginary: bool) -> Result<usize, usize> {
+        let mut lo = 0usize;
+        let mut hi = self.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let rec = self.get(mid);
+            match (rec.mono, rec.is_imaginary()).cmp(&(mono, imaginary)) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return Ok(mid),
+            }
+        }
+        Err(lo)
     }
 }
 
@@ -212,25 +287,34 @@ pub trait TermSink<F: Field> {
         Self: Sized;
 }
 
-/// In-memory [`TermSink`] collecting terms into a [`Stream<F>`].
+/// In-memory [`TermSink`] collecting terms into a flat SoA [`Stream<F>`].
 #[derive(Debug, Clone)]
 pub struct VecTermSink<F> {
-    records: Vec<TermRecord<F>>,
+    coeffs: Vec<F>,
+    monos: Vec<u8>,
+    mono_offsets: Vec<u32>,
+    flags: Vec<u8>,
     n_primes: usize,
 }
 
 impl<F> VecTermSink<F> {
     pub fn new(n_primes: usize) -> Self {
         Self {
-            records: Vec::new(),
+            coeffs: Vec::new(),
+            monos: Vec::new(),
+            mono_offsets: vec![0],
+            flags: Vec::new(),
             n_primes,
         }
     }
 
     pub fn into_stream(self) -> Stream<F> {
-        let n_terms = self.records.len() as u64;
+        let n_terms = self.flags.len() as u64;
         Stream {
-            records: self.records,
+            coeffs: self.coeffs,
+            monos: self.monos,
+            mono_offsets: self.mono_offsets,
+            flags: self.flags,
             sorted: false,
             n_terms,
             n_primes: self.n_primes,
@@ -240,10 +324,12 @@ impl<F> VecTermSink<F> {
 }
 
 impl<F: Field> TermSink<F> for VecTermSink<F> {
+    #[inline]
     fn push(&mut self, coeff: &[F], mono: &[u8]) {
         self.push_flagged(coeff, mono, false);
     }
 
+    #[inline]
     fn push_flagged(&mut self, coeff: &[F], mono: &[u8], imaginary: bool) {
         debug_assert!(
             self.n_primes == 0 || coeff.len() == self.n_primes,
@@ -252,8 +338,15 @@ impl<F: Field> TermSink<F> for VecTermSink<F> {
         if self.n_primes == 0 {
             self.n_primes = coeff.len();
         }
-        self.records
-            .push(TermRecord::new(coeff.to_vec(), mono.to_vec(), imaginary));
+        assert!(
+            mono.len() <= u16::MAX as usize,
+            "monomial length exceeds u16::MAX"
+        );
+        self.coeffs.extend_from_slice(coeff);
+        self.monos.extend_from_slice(mono);
+        self.mono_offsets.push(self.monos.len() as u32);
+        self.flags
+            .push(if imaginary { FLAG_IMAGINARY as u8 } else { 0 });
     }
 
     fn finish(self) -> Stream<F> {
@@ -309,9 +402,9 @@ pub fn normalize_naive<F: Field>(s: Stream<F>) -> Stream<F> {
     let n_primes = s.n_primes;
     let mut table: FxHashMap<(Vec<u8>, bool), Vec<F>> = FxHashMap::default();
 
-    for rec in s.records {
+    for rec in s.iter() {
         let is_imag = rec.is_imaginary();
-        let key = (rec.mono, is_imag);
+        let key = (rec.mono.to_vec(), is_imag);
         match table.get_mut(&key) {
             Some(acc) => {
                 for (dst, src) in acc.iter_mut().zip(rec.coeff.iter()) {
@@ -319,7 +412,7 @@ pub fn normalize_naive<F: Field>(s: Stream<F>) -> Stream<F> {
                 }
             }
             None => {
-                table.insert(key, rec.coeff);
+                table.insert(key, rec.coeff.to_vec());
             }
         }
     }
@@ -333,17 +426,16 @@ pub fn normalize_naive<F: Field>(s: Stream<F>) -> Stream<F> {
         }
     }
 
-    let records: Vec<TermRecord<F>> = ordered
-        .into_iter()
-        .map(|((mono, imag), coeff)| TermRecord::new(coeff, mono, imag))
-        .collect();
-    let n_terms = records.len() as u64;
-
-    Stream {
-        records,
-        sorted: true,
-        n_terms,
-        n_primes,
-        _f: PhantomData,
+    let mut coeffs = Vec::with_capacity(ordered.len() * n_primes);
+    let mut monos = Vec::new();
+    let mut mono_offsets = Vec::with_capacity(ordered.len() + 1);
+    mono_offsets.push(0u32);
+    let mut flags = Vec::with_capacity(ordered.len());
+    for ((mono, imag), coeff) in ordered {
+        coeffs.extend_from_slice(&coeff);
+        monos.extend_from_slice(&mono);
+        mono_offsets.push(monos.len() as u32);
+        flags.push(if imag { FLAG_IMAGINARY as u8 } else { 0 });
     }
+    Stream::from_sorted_parts(coeffs, monos, mono_offsets, flags, n_primes)
 }

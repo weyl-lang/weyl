@@ -41,18 +41,20 @@ pub(crate) fn invert(n: u32, m: &Matrix) -> Option<Matrix> {
         let pivot = (col..size).find(|r| !a[*r][col].is_zero())?;
         a.swap(col, pivot);
         let inv = a[col][col].inv()?;
-        for x in a[col].iter_mut() {
+        for x in &mut a[col][col..] {
             if !x.is_zero() {
                 *x = &*x * &inv;
             }
         }
-        for row in 0..size {
-            if row == col || a[row][col].is_zero() {
+        let (above, rest) = a.split_at_mut(col);
+        let (pivot_row, below) = rest.split_first_mut().unwrap();
+        let pivot_slice = &pivot_row[col..];
+        for row in above.iter_mut().chain(below.iter_mut()) {
+            if row[col].is_zero() {
                 continue;
             }
-            let factor = a[row][col].clone();
-            let source = a[col].clone();
-            for (x, s) in a[row].iter_mut().zip(&source) {
+            let factor = row[col].clone();
+            for (x, s) in row[col..].iter_mut().zip(pivot_slice) {
                 if !s.is_zero() {
                     *x = &*x - &(&factor * s);
                 }
@@ -66,19 +68,18 @@ pub(crate) fn multiply(n: u32, a: &Matrix, b: &Matrix) -> Matrix {
     let cols = b.first().map_or(0, Vec::len);
     a.iter()
         .map(|row| {
-            (0..cols)
-                .map(|j| {
-                    row.iter()
-                        .zip(b)
-                        .fold(Cyclotomic::zero(n), |acc, (x, b_row)| {
-                            if x.is_zero() || b_row[j].is_zero() {
-                                acc
-                            } else {
-                                &acc + &(x * &b_row[j])
-                            }
-                        })
-                })
-                .collect()
+            let mut out = vec![Cyclotomic::zero(n); cols];
+            for (x, b_row) in row.iter().zip(b) {
+                if x.is_zero() {
+                    continue;
+                }
+                for (dst, y) in out.iter_mut().zip(b_row) {
+                    if !y.is_zero() {
+                        *dst = &*dst + &(x * y);
+                    }
+                }
+            }
+            out
         })
         .collect()
 }

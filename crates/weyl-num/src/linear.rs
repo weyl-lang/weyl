@@ -95,14 +95,20 @@ pub fn reduce_controlled(
     control: &mut dyn FnMut() -> Result<(), String>,
 ) -> Result<Reduction, String> {
     control()?;
-    if column_order.len() != columns
-        || column_order.iter().copied().collect::<BTreeSet<_>>() != (0..columns).collect()
-    {
+    if column_order.len() != columns {
         return Err("pivot order must contain each column exactly once".into());
+    }
+    let mut seen_col = vec![false; columns];
+    for &c in column_order {
+        if c >= columns || seen_col[c] {
+            return Err("pivot order must contain each column exactly once".into());
+        }
+        seen_col[c] = true;
     }
     let mut stats = Statistics::default();
     let mut matrix = rows.to_vec();
-    for row in &mut matrix {
+    let mut col_rows: Vec<Vec<usize>> = vec![Vec::new(); columns];
+    for (row_idx, row) in matrix.iter_mut().enumerate() {
         control()?;
         if row.keys().any(|i| *i >= columns) {
             return Err("linear relation column is out of range".into());
@@ -114,28 +120,36 @@ pub fn reduce_controlled(
             charge(&mut stats, limits, 0, value)?;
         }
         row.retain(|_, value| !value.is_zero());
+        for &c in row.keys() {
+            col_rows[c].push(row_idx);
+        }
     }
     let mut nonzeros: usize = matrix.iter().map(SparseRow::len).sum();
     stats.peak_nonzeros = nonzeros;
     if nonzeros > limits.nonzeros {
         return Err("linear input exceeds the nonzero budget".into());
     }
-    let mut selected = BTreeSet::new();
+    let mut selected = vec![false; matrix.len()];
     let mut pivots = Vec::new();
     for &column in column_order {
-        let eligible: Vec<_> = matrix
+        // Deduplicate & keep only active rows currently containing `column`.
+        let mut col_list = std::mem::take(&mut col_rows[column]);
+        col_list.sort_unstable();
+        col_list.dedup();
+        col_list.retain(|&r| matrix[r].contains_key(&column));
+        let eligible: Vec<usize> = col_list
             .iter()
-            .enumerate()
-            .filter(|(row, values)| !selected.contains(row) && values.contains_key(&column))
-            .map(|(row, _)| row)
+            .copied()
+            .filter(|&r| !selected[r])
             .collect();
         let mut best = None;
         for row in eligible {
             let mut score = 0usize;
             if minimum_fill {
-                for (other, values) in matrix.iter().enumerate() {
+                for &other in &col_list {
                     control()?;
-                    if other != row && values.contains_key(&column) {
+                    if other != row {
+                        let values = &matrix[other];
                         score += matrix[row]
                             .keys()
                             .filter(|key| !values.contains_key(key))
@@ -151,47 +165,58 @@ pub fn reduce_controlled(
             }
         }
         let Some((_, row)) = best else {
+            col_rows[column] = col_list;
             continue;
         };
-        let divisor = matrix[row][&column].clone();
+        let inv_divisor = matrix[row][&column]
+            .inv()
+            .map_err(|e| e.to_string())?;
         for value in matrix[row].values_mut() {
             control()?;
-            *value = value.clone() / divisor.clone();
+            *value = &*value * &inv_divisor;
             charge(&mut stats, limits, 1, value)?;
         }
         let pivot = matrix[row].clone();
-        for (other, values) in matrix.iter_mut().enumerate() {
+        for &other in &col_list {
             if other == row {
                 continue;
             }
+            let values = &mut matrix[other];
             let Some(factor) = values.get(&column).cloned() else {
                 continue;
             };
             for (&index, coefficient) in &pivot {
                 control()?;
-                let old = values.get(&index);
-                let existed = old.is_some();
-                let value = old.cloned().unwrap_or_else(Rational::zero)
-                    - factor.clone() * coefficient.clone();
-                charge(&mut stats, limits, 2, &value)?;
-                if value.is_zero() {
-                    if values.remove(&index).is_some() {
-                        nonzeros -= 1;
-                    }
-                } else {
-                    if !existed {
-                        nonzeros += 1;
-                        stats.fill_created += 1;
-                        stats.peak_nonzeros = stats.peak_nonzeros.max(nonzeros);
-                        if nonzeros > limits.nonzeros {
-                            return Err("exact elimination exceeded its nonzero budget".into());
+                let prod = &factor * coefficient;
+                match values.entry(index) {
+                    std::collections::btree_map::Entry::Occupied(mut occ) => {
+                        let value = occ.get() - &prod;
+                        charge(&mut stats, limits, 2, &value)?;
+                        if value.is_zero() {
+                            occ.remove();
+                            nonzeros -= 1;
+                        } else {
+                            *occ.get_mut() = value;
                         }
                     }
-                    values.insert(index, value);
+                    std::collections::btree_map::Entry::Vacant(vac) => {
+                        let value = -prod;
+                        charge(&mut stats, limits, 2, &value)?;
+                        if !value.is_zero() {
+                            nonzeros += 1;
+                            stats.fill_created += 1;
+                            stats.peak_nonzeros = stats.peak_nonzeros.max(nonzeros);
+                            if nonzeros > limits.nonzeros {
+                                return Err("exact elimination exceeded its nonzero budget".into());
+                            }
+                            vac.insert(value);
+                            col_rows[index].push(other);
+                        }
+                    }
                 }
             }
         }
-        selected.insert(row);
+        selected[row] = true;
         pivots.push(column);
         stats.pivots.push((row, column));
     }

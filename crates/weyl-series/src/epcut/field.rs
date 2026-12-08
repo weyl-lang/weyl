@@ -296,8 +296,23 @@ impl RatFn {
                 den: vec![Rational::one()],
             };
         }
+        if den.len() == 1 {
+            let d0 = &den[0];
+            if *d0 == Rational::one() {
+                return Self { num, den };
+            }
+            let lead = d0.inv().expect("nonzero lead");
+            return Self {
+                num: poly_scale(&num, &lead),
+                den: vec![Rational::one()],
+            };
+        }
         let g = poly_gcd(&num, &den);
-        let (num, den) = (poly_divrem(&num, &g).0, poly_divrem(&den, &g).0);
+        let (num, den) = if g.len() <= 1 {
+            (num, den)
+        } else {
+            (poly_divrem(&num, &g).0, poly_divrem(&den, &g).0)
+        };
         let lead = den
             .last()
             .expect("nonzero denominator")
@@ -384,19 +399,39 @@ impl FlowField for RatFn {
     type Order = Chamber;
 
     fn zero() -> Self {
-        Self::polynomial(&[])
+        Self {
+            num: Vec::new(),
+            den: vec![Rational::one()],
+        }
     }
 
     fn one() -> Self {
-        Self::polynomial(&[Rational::one()])
+        Self {
+            num: vec![Rational::one()],
+            den: vec![Rational::one()],
+        }
     }
 
     fn from_i64(n: i64) -> Self {
-        Self::polynomial(&[Rational::from_i64(n)])
+        if n == 0 {
+            Self::zero()
+        } else {
+            Self {
+                num: vec![Rational::from_i64(n)],
+                den: vec![Rational::one()],
+            }
+        }
     }
 
     fn from_rational(r: &Rational) -> Self {
-        Self::polynomial(std::slice::from_ref(r))
+        if r.is_zero() {
+            Self::zero()
+        } else {
+            Self {
+                num: vec![r.clone()],
+                den: vec![Rational::one()],
+            }
+        }
     }
 
     fn is_zero(&self) -> bool {
@@ -404,7 +439,19 @@ impl FlowField for RatFn {
     }
 
     fn add(&self, rhs: &Self) -> Self {
+        if self.num.is_empty() {
+            return rhs.clone();
+        }
+        if rhs.num.is_empty() {
+            return self.clone();
+        }
         if self.den == rhs.den {
+            if self.den.len() == 1 {
+                return Self {
+                    num: trim(poly_add(&self.num, &rhs.num)),
+                    den: vec![Rational::one()],
+                };
+            }
             return Self::normalized(poly_add(&self.num, &rhs.num), self.den.clone());
         }
         Self::normalized(
@@ -421,6 +468,15 @@ impl FlowField for RatFn {
     }
 
     fn mul(&self, rhs: &Self) -> Self {
+        if self.num.is_empty() || rhs.num.is_empty() {
+            return Self::zero();
+        }
+        if self.den.len() == 1 && rhs.den.len() == 1 {
+            return Self {
+                num: poly_mul(&self.num, &rhs.num),
+                den: vec![Rational::one()],
+            };
+        }
         Self::normalized(poly_mul(&self.num, &rhs.num), poly_mul(&self.den, &rhs.den))
     }
 

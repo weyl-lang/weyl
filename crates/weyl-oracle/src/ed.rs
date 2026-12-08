@@ -12,28 +12,199 @@
 //! order of perturbation theory and a few dozen steps reach the roundoff floor. All of it
 //! is generic over [`Real`]: `f64`, or double-double for high-order residuals.
 
+use std::any::TypeId;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
 
 use smol_str::SmolStr;
 use weyl_num::Rational;
 
-use crate::dd::Real;
+use crate::dd::{Dd, Real};
 use crate::micro::{Affine, Reduced, ReducedTerm, eval_poly};
 
 /// Elements per unit of parallel work. Fixed, so that sums are grouped the same way for
 /// any number of threads and results are bit-identical.
 const CHUNK: usize = 1 << 14;
 
-/// Below this many elements a loop runs on the calling thread.
+/// Below this many elements a loop runs on the calling thread for cheap `f64` ops.
 const PAR_MIN: usize = 1 << 17;
+
+/// Below this many elements a `Dd` loop runs on the calling thread.
+const PAR_MIN_DD: usize = 4096;
+
+#[derive(Copy, Clone)]
+struct ErasedJob {
+    ptr: *const (),
+    call: unsafe fn(*const (), usize),
+    n_tasks: usize,
+}
+
+// SAFETY: `ErasedJob` is only executed while the caller of `WorkPool::parallel_for` is
+// blocked waiting for all workers to finish, and `F: Sync`.
+unsafe impl Send for ErasedJob {}
+unsafe impl Sync for ErasedJob {}
+
+struct PoolShared {
+    /// Lock-free job slot written by the caller before releasing `epoch` and read by workers
+    /// after acquiring `epoch`.
+    active_job: std::cell::UnsafeCell<Option<ErasedJob>>,
+    sleep_lock: Mutex<u64>,
+    wake: Condvar,
+    epoch: AtomicU64,
+    next_task: AtomicUsize,
+    done_workers: AtomicUsize,
+    done_lock: Mutex<()>,
+    done_cvar: Condvar,
+    num_bg: usize,
+}
+
+// SAFETY: `active_job` is written only under `WorkPool::run_lock` before `epoch.store(Release)`
+// and read only by workers after `epoch.load(Acquire)` and before `done_workers.fetch_add(AcqRel)`.
+unsafe impl Sync for PoolShared {}
+
+/// Persistent worker pool with lock-free atomic job handoff for sub-millisecond kernels.
+struct WorkPool {
+    run_lock: Mutex<()>,
+    shared: std::sync::Arc<PoolShared>,
+}
+
+impl WorkPool {
+    fn global() -> &'static Self {
+        static POOL: OnceLock<WorkPool> = OnceLock::new();
+        POOL.get_or_init(|| {
+            // Cap at 8 threads to avoid AVX-512 hyperthread port contention on 8-core CPUs.
+            let total = std::thread::available_parallelism()
+                .map_or(1, |w| w.get())
+                .min(8);
+            let num_bg = total.saturating_sub(1);
+            let shared = std::sync::Arc::new(PoolShared {
+                active_job: std::cell::UnsafeCell::new(None),
+                sleep_lock: Mutex::new(0),
+                wake: Condvar::new(),
+                epoch: AtomicU64::new(0),
+                next_task: AtomicUsize::new(0),
+                done_workers: AtomicUsize::new(0),
+                done_lock: Mutex::new(()),
+                done_cvar: Condvar::new(),
+                num_bg,
+            });
+            for _ in 0..num_bg {
+                let s = std::sync::Arc::clone(&shared);
+                std::thread::Builder::new()
+                    .name("weyl-ed-worker".into())
+                    .spawn(move || {
+                        let mut seen_gen = 0u64;
+                        loop {
+                            let mut spins = 0u32;
+                            let mut cur = s.epoch.load(Ordering::Acquire);
+                            while cur == seen_gen && spins < 8192 {
+                                std::hint::spin_loop();
+                                spins += 1;
+                                cur = s.epoch.load(Ordering::Acquire);
+                            }
+                            if cur == seen_gen {
+                                let mut guard = s.sleep_lock.lock().unwrap();
+                                while s.epoch.load(Ordering::Acquire) == seen_gen {
+                                    guard = s.wake.wait(guard).unwrap();
+                                }
+                                cur = s.epoch.load(Ordering::Acquire);
+                            }
+                            seen_gen = cur;
+                            // SAFETY: `epoch.load(Acquire)` synchronizes with caller's write.
+                            let job = unsafe { *s.active_job.get() };
+                            if let Some(job) = job {
+                                loop {
+                                    let idx = s.next_task.fetch_add(1, Ordering::Relaxed);
+                                    if idx >= job.n_tasks {
+                                        break;
+                                    }
+                                    // SAFETY: `job.ptr` is valid until `done_workers == num_bg`.
+                                    unsafe { (job.call)(job.ptr, idx) };
+                                }
+                            }
+                            let finished = s.done_workers.fetch_add(1, Ordering::AcqRel) + 1;
+                            if finished == s.num_bg {
+                                let _g = s.done_lock.lock().unwrap();
+                                s.done_cvar.notify_one();
+                            }
+                        }
+                    })
+                    .expect("spawn ED worker thread");
+            }
+            Self {
+                run_lock: Mutex::new(()),
+                shared,
+            }
+        })
+    }
+
+    fn num_threads(&self) -> usize {
+        self.shared.num_bg + 1
+    }
+
+    fn parallel_for<F: Fn(usize) + Sync>(&self, n_tasks: usize, f: &F) {
+        if n_tasks <= 1 || self.shared.num_bg == 0 {
+            for i in 0..n_tasks {
+                f(i);
+            }
+            return;
+        }
+        unsafe fn trampoline<F: Fn(usize) + Sync>(ptr: *const (), idx: usize) {
+            // SAFETY: `ptr` points to `f: &F` which stays alive for the duration of `parallel_for`.
+            unsafe { (&*(ptr as *const F))(idx) };
+        }
+        let _run_guard = self.run_lock.lock().unwrap();
+        let s = &self.shared;
+        s.next_task.store(0, Ordering::Relaxed);
+        s.done_workers.store(0, Ordering::Relaxed);
+        let next_gen = s.epoch.load(Ordering::Relaxed) + 1;
+        // SAFETY: no worker is running (previous `parallel_for` waited for `done_workers == num_bg`).
+        unsafe {
+            *s.active_job.get() = Some(ErasedJob {
+                ptr: (f as *const F).cast(),
+                call: trampoline::<F>,
+                n_tasks,
+            });
+        }
+        // Release `active_job` to spinning workers immediately without locking first.
+        s.epoch.store(next_gen, Ordering::Release);
+        {
+            let mut guard = s.sleep_lock.lock().unwrap();
+            *guard = next_gen;
+            s.wake.notify_all();
+        }
+        // Calling thread participates as worker 0.
+        loop {
+            let idx = s.next_task.fetch_add(1, Ordering::Relaxed);
+            if idx >= n_tasks {
+                break;
+            }
+            f(idx);
+        }
+        let mut spins = 0u32;
+        while s.done_workers.load(Ordering::Acquire) < s.num_bg {
+            if spins < 8192 {
+                std::hint::spin_loop();
+                spins += 1;
+            } else {
+                let mut g = s.done_lock.lock().unwrap();
+                while s.done_workers.load(Ordering::Acquire) < s.num_bg {
+                    g = s.done_cvar.wait(g).unwrap();
+                }
+            }
+        }
+        // SAFETY: all workers finished (`done_workers == num_bg`).
+        unsafe { *s.active_job.get() = None };
+    }
+}
 
 fn workers_for(len: usize) -> usize {
     if len < PAR_MIN {
         return 1;
     }
-    std::thread::available_parallelism()
-        .map_or(1, |w| w.get())
+    WorkPool::global()
+        .num_threads()
         .min(len.div_ceil(CHUNK))
         .max(1)
 }
@@ -101,23 +272,149 @@ fn par_fill<T: Send + Copy>(len: usize, zero: T, f: impl Fn(usize) -> T + Sync) 
     out
 }
 
+#[inline(always)]
+fn dot_slice_impl<R: Real>(a: &[R], b: &[R]) -> R {
+    a.iter()
+        .zip(b)
+        .fold(R::ZERO, |acc, (&x, &y)| acc + x * y)
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[target_feature(enable = "fma")]
+unsafe fn dot_slice_fma<R: Real>(a: &[R], b: &[R]) -> R {
+    dot_slice_impl(a, b)
+}
+
+#[inline]
+fn dot_slice<R: Real>(a: &[R], b: &[R]) -> R {
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    if std::is_x86_feature_detected!("fma") {
+        // SAFETY: runtime feature check verified FMA support.
+        return unsafe { dot_slice_fma(a, b) };
+    }
+    dot_slice_impl(a, b)
+}
+
 fn dot<R: Real>(a: &[R], b: &[R]) -> R {
     let chunks = a.len().div_ceil(CHUNK);
     par_map(chunks, a.len(), |c| {
         let start = c * CHUNK;
         let end = (start + CHUNK).min(a.len());
-        a[start..end]
-            .iter()
-            .zip(&b[start..end])
-            .fold(R::ZERO, |acc, (x, y)| acc + *x * *y)
+        dot_slice(&a[start..end], &b[start..end])
     })
     .into_iter()
     .fold(R::ZERO, |acc, x| acc + x)
 }
 
+#[inline(always)]
+fn axpy_sub_slice_impl<R: Real>(w: &mut [R], c: R, b: &[R]) {
+    for (x, &y) in w.iter_mut().zip(b) {
+        *x = *x - c * y;
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[target_feature(enable = "fma")]
+unsafe fn axpy_sub_slice_fma<R: Real>(w: &mut [R], c: R, b: &[R]) {
+    axpy_sub_slice_impl(w, c, b);
+}
+
+#[inline]
+fn axpy_sub_slice<R: Real>(w: &mut [R], c: R, b: &[R]) {
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    if std::is_x86_feature_detected!("fma") {
+        // SAFETY: runtime feature check verified FMA support.
+        return unsafe { axpy_sub_slice_fma(w, c, b) };
+    }
+    axpy_sub_slice_impl(w, c, b);
+}
+
 /// `w ← w − c · b`.
 fn axpy_sub<R: Real>(w: &mut [R], c: R, b: &[R]) {
-    par_update(w, |i, x| *x - c * b[i]);
+    let workers = workers_for(w.len());
+    if workers <= 1 {
+        axpy_sub_slice(w, c, b);
+        return;
+    }
+    let piece = w.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        for (k, part) in w.chunks_mut(piece).enumerate() {
+            let b_part = &b[k * piece..k * piece + part.len()];
+            scope.spawn(move || axpy_sub_slice(part, c, b_part));
+        }
+    });
+}
+
+#[inline(always)]
+fn scale_slice_impl<R: Real>(w: &mut [R], c: R) {
+    for x in w.iter_mut() {
+        *x = *x * c;
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[target_feature(enable = "fma")]
+unsafe fn scale_slice_fma<R: Real>(w: &mut [R], c: R) {
+    scale_slice_impl(w, c);
+}
+
+#[inline]
+fn scale_slice<R: Real>(w: &mut [R], c: R) {
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    if std::is_x86_feature_detected!("fma") {
+        // SAFETY: runtime feature check verified FMA support.
+        return unsafe { scale_slice_fma(w, c) };
+    }
+    scale_slice_impl(w, c);
+}
+
+fn group_flips<R: Real>(flips: &[(usize, R)]) -> Vec<(R, Vec<usize>)> {
+    let mut groups: Vec<(R, Vec<usize>)> = Vec::new();
+    for &(u, c) in flips {
+        let c_dd = c.to_dd();
+        if let Some((_, masks)) = groups.iter_mut().find(|(gc, _)| gc.to_dd() == c_dd) {
+            masks.push(u);
+        } else {
+            groups.push((c, vec![u]));
+        }
+    }
+    groups
+}
+
+// One reduction chunk needs no worker dispatch or temporary partial sums.
+#[inline(always)]
+fn reorthogonalize_one_chunk<R: Real>(w: &mut [R], basis: &[Vec<R>]) {
+    for _ in 0..2 {
+        for b in basis {
+            let c = w.iter().zip(b).fold(R::ZERO, |sum, (&x, &y)| sum + x * y);
+            for (x, &y) in w.iter_mut().zip(b) {
+                *x = *x - c * y;
+            }
+        }
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[target_feature(enable = "fma")]
+unsafe fn reorthogonalize_fma<R: Real>(w: &mut [R], basis: &[Vec<R>]) {
+    reorthogonalize_one_chunk(w, basis);
+}
+
+fn reorthogonalize<R: Real>(w: &mut [R], basis: &[Vec<R>]) {
+    if w.len() <= CHUNK {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        if std::is_x86_feature_detected!("fma") {
+            // SAFETY: the runtime check enables the FMA used by Dd's two-product.
+            return unsafe { reorthogonalize_fma(w, basis) };
+        }
+        return reorthogonalize_one_chunk(w, basis);
+    }
+    for _ in 0..2 {
+        for b in basis {
+            let c = dot(w, b);
+            axpy_sub(w, c, b);
+        }
+    }
 }
 
 fn parity64(m: u64) -> bool {
@@ -508,17 +805,27 @@ fn normalize<R: Real>(v: &mut [R]) -> Option<R> {
         return None;
     }
     let s = R::from_f64(max_abs);
-    par_update(v, |_, x| *x / s);
+    scale(v, R::ONE / s);
     let unit_norm = dot(v, v).sqrt();
     if unit_norm.to_f64() == 0.0 || !unit_norm.to_f64().is_finite() {
         return None;
     }
-    par_update(v, |_, x| *x / unit_norm);
+    scale(v, R::ONE / unit_norm);
     Some(unit_norm * s)
 }
 
 fn scale<R: Real>(v: &mut [R], c: R) {
-    par_update(v, |_, x| *x * c);
+    let workers = workers_for(v.len());
+    if workers <= 1 {
+        scale_slice(v, c);
+        return;
+    }
+    let piece = v.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        for part in v.chunks_mut(piece) {
+            scope.spawn(move || scale_slice(part, c));
+        }
+    });
 }
 
 /// A symmetric linear operator the Lanczos iteration can apply.
@@ -619,17 +926,77 @@ impl<R: Real> SectorHamiltonian<R> {
     }
 }
 
+#[inline(always)]
+fn sector_apply_slice_impl<R: Real>(
+    out: &mut [R],
+    start: usize,
+    diag: &[R],
+    flip_groups: &[(R, Vec<usize>)],
+    v: &[R],
+) {
+    for (local, slot) in out.iter_mut().enumerate() {
+        let f = start + local;
+        let mut acc = diag[f] * v[f];
+        for (c, masks) in flip_groups {
+            let mut sum = R::ZERO;
+            for &u in masks {
+                sum = sum + v[f ^ u];
+            }
+            acc = acc + *c * sum;
+        }
+        *slot = acc;
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[target_feature(enable = "fma")]
+unsafe fn sector_apply_slice_fma<R: Real>(
+    out: &mut [R],
+    start: usize,
+    diag: &[R],
+    flip_groups: &[(R, Vec<usize>)],
+    v: &[R],
+) {
+    sector_apply_slice_impl(out, start, diag, flip_groups, v);
+}
+
+fn sector_apply_slice<R: Real>(
+    out: &mut [R],
+    start: usize,
+    diag: &[R],
+    flip_groups: &[(R, Vec<usize>)],
+    v: &[R],
+) {
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    if std::is_x86_feature_detected!("fma") {
+        // SAFETY: runtime feature check verified FMA support.
+        return unsafe { sector_apply_slice_fma(out, start, diag, flip_groups, v) };
+    }
+    sector_apply_slice_impl(out, start, diag, flip_groups, v);
+}
+
 impl<R: Real> LinOp<R> for SectorHamiltonian<R> {
     fn dim(&self) -> usize {
         self.diag.len()
     }
 
     fn apply(&self, v: &[R]) -> Vec<R> {
-        par_fill(v.len(), R::ZERO, |f| {
-            self.flips
-                .iter()
-                .fold(self.diag[f] * v[f], |acc, &(u, c)| acc + c * v[f ^ u])
-        })
+        let groups = group_flips(&self.flips);
+        let mut out = vec![R::ZERO; v.len()];
+        let workers = workers_for(v.len());
+        if workers <= 1 {
+            sector_apply_slice(&mut out, 0, &self.diag, &groups, v);
+            return out;
+        }
+        let piece = v.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            for (k, part) in out.chunks_mut(piece).enumerate() {
+                let diag = &self.diag;
+                let groups = &groups;
+                scope.spawn(move || sector_apply_slice(part, k * piece, diag, groups, v));
+            }
+        });
+        out
     }
 }
 
@@ -728,14 +1095,15 @@ pub struct MomentumBasis {
     reps: Vec<u32>,
     /// Orbit length of each basis vector.
     lengths: Vec<u8>,
-    /// For every sector state: its basis vector, or `NONE` if its orbit has no weight.
+    /// For every sector state: its basis vector in bits `0..31` (with bit 31 set iff
+    /// `momentum == Momentum::Pi` and an odd number of translations takes the orbit's
+    /// representative to it), or `NONE` if its orbit has no weight.
     index: Vec<u32>,
-    /// For every sector state: whether an odd number of translations takes the orbit's
-    /// representative to it.
-    odd: Vec<bool>,
 }
 
 const NONE: u32 = u32::MAX;
+const ODD_BIT: u32 = 1u32 << 31;
+const INDEX_MASK: u32 = !ODD_BIT;
 
 impl MomentumBasis {
     /// `perm` is translation by one cell and `period` the number of cells.
@@ -763,7 +1131,6 @@ impl MomentumBasis {
             hit[t] = true;
         }
         let mut index = vec![NONE; dim];
-        let mut odd = vec![false; dim];
         let mut seen = vec![false; dim];
         let (mut reps, mut lengths) = (Vec::new(), Vec::new());
         // Ascending scan: the first unseen state of an orbit is its smallest.
@@ -795,8 +1162,12 @@ impl MomentumBasis {
             let id = reps.len() as u32;
             let mut g = f;
             for j in 0..length {
-                index[g] = id;
-                odd[g] = j % 2 == 1;
+                let sign_bit = if momentum == Momentum::Pi && j % 2 == 1 {
+                    ODD_BIT
+                } else {
+                    0
+                };
+                index[g] = id | sign_bit;
                 g = perm[g] as usize;
             }
             reps.push(f as u32);
@@ -807,7 +1178,6 @@ impl MomentumBasis {
             reps,
             lengths,
             index,
-            odd,
         })
     }
 
@@ -815,23 +1185,38 @@ impl MomentumBasis {
         self.reps.len()
     }
 
-    fn minus(&self, state: usize) -> bool {
-        self.momentum == Momentum::Pi && self.odd[state]
-    }
-
     /// The components `⟨r_k|v⟩` of a vector of the whole sector.
     pub fn project<R: Real>(&self, v: &[R]) -> Vec<R> {
         let mut out = vec![R::ZERO; self.dim()];
-        for (f, &x) in v.iter().enumerate() {
-            let id = self.index[f];
-            if id != NONE {
-                let slot = &mut out[id as usize];
-                *slot = if self.minus(f) { *slot - x } else { *slot + x };
+        if self.momentum == Momentum::Zero {
+            for (f, &x) in v.iter().enumerate() {
+                let id = self.index[f];
+                if id != NONE {
+                    let slot = &mut out[id as usize];
+                    *slot = *slot + x;
+                }
+            }
+        } else {
+            for (f, &x) in v.iter().enumerate() {
+                let entry = self.index[f];
+                if entry != NONE {
+                    let slot = &mut out[(entry & INDEX_MASK) as usize];
+                    *slot = if (entry & ODD_BIT) != 0 {
+                        *slot - x
+                    } else {
+                        *slot + x
+                    };
+                }
             }
         }
-        par_update(&mut out, |i, x| {
-            *x / R::from_f64(f64::from(self.lengths[i])).sqrt()
-        });
+        let mut inv_sqrt_lut = [R::ZERO; 256];
+        for &len in &self.lengths {
+            let idx = len as usize;
+            if inv_sqrt_lut[idx].to_f64() == 0.0 {
+                inv_sqrt_lut[idx] = R::ONE / R::from_f64(f64::from(len)).sqrt();
+            }
+        }
+        par_update(&mut out, |i, x| *x * inv_sqrt_lut[self.lengths[i] as usize]);
         out
     }
 }
@@ -840,10 +1225,13 @@ impl MomentumBasis {
 pub struct BlockHamiltonian<'a, R> {
     basis: &'a MomentumBasis,
     diag: Vec<R>,
-    flips: Vec<(usize, R)>,
-    /// `√N_r` and its inverse per basis vector.
-    root: Vec<R>,
-    inv_root: Vec<R>,
+    /// Off-diagonal flips grouped by equal coefficient `c`.
+    flip_groups: Vec<(R, Vec<usize>)>,
+    /// Maximum orbit length in this basis (for 99%+ of states, `lengths[i] == max_len`).
+    max_len: u8,
+    /// `√(N_r / max_len)` and `√(max_len / N_r)` indexed by orbit length `0..256`.
+    rel_root_lut: [R; 256],
+    rel_inv_root_lut: [R; 256],
 }
 
 impl<'a, R: Real> BlockHamiltonian<'a, R> {
@@ -857,18 +1245,625 @@ impl<'a, R: Real> BlockHamiltonian<'a, R> {
         let diag = par_fill(basis.dim(), R::ZERO, |i| {
             terms.diagonal(u64::from(basis.reps[i]))
         });
-        let root = par_fill(basis.dim(), R::ZERO, |i| {
-            R::from_f64(f64::from(basis.lengths[i])).sqrt()
-        });
-        let inv_root = par_fill(basis.dim(), R::ZERO, |i| R::ONE / root[i]);
+        let max_len = basis.lengths.iter().copied().max().unwrap_or(1);
+        let mut rel_root_lut = [R::ONE; 256];
+        let mut rel_inv_root_lut = [R::ONE; 256];
+        let max_f = R::from_f64(f64::from(max_len));
+        let mut seen_len = [false; 256];
+        seen_len[max_len as usize] = true;
+        for &len in &basis.lengths {
+            let idx = len as usize;
+            if !seen_len[idx] {
+                seen_len[idx] = true;
+                let r = (R::from_f64(f64::from(len)) / max_f).sqrt();
+                rel_root_lut[idx] = r;
+                rel_inv_root_lut[idx] = R::ONE / r;
+            }
+        }
+        let flip_groups = group_flips(&terms.flips);
         Ok(Self {
             basis,
             diag,
-            flips: terms.flips,
-            root,
-            inv_root,
+            flip_groups,
+            max_len,
+            rel_root_lut,
+            rel_inv_root_lut,
         })
     }
+}
+
+#[inline(always)]
+fn block_apply_zero_impl<R: Real>(
+    out: &mut [R],
+    start: usize,
+    b: &MomentumBasis,
+    diag: &[R],
+    flip_groups: &[(R, Vec<usize>)],
+    max_len: u8,
+    rel_root_lut: &[R; 256],
+    v: &[R],
+    v_scaled: &[R],
+) {
+    let reps = &b.reps;
+    let index = &b.index;
+    let lengths = &b.lengths;
+    for (local, slot) in out.iter_mut().enumerate() {
+        let i = start + local;
+        let s = reps[i] as usize;
+        let mut off = R::ZERO;
+        for (c, masks) in flip_groups {
+            let mut sum = R::ZERO;
+            for &u in masks {
+                let j = index[s ^ u];
+                if j != NONE {
+                    sum = sum + v_scaled[j as usize];
+                }
+            }
+            off = off + *c * sum;
+        }
+        let len_i = lengths[i];
+        if len_i != max_len {
+            off = off * rel_root_lut[len_i as usize];
+        }
+        *slot = diag[i] * v[i] + off;
+    }
+}
+
+#[inline(always)]
+fn block_apply_pi_impl<R: Real>(
+    out: &mut [R],
+    start: usize,
+    b: &MomentumBasis,
+    diag: &[R],
+    flip_groups: &[(R, Vec<usize>)],
+    max_len: u8,
+    rel_root_lut: &[R; 256],
+    v: &[R],
+    v_scaled: &[R],
+) {
+    let reps = &b.reps;
+    let index = &b.index;
+    let lengths = &b.lengths;
+    for (local, slot) in out.iter_mut().enumerate() {
+        let i = start + local;
+        let s = reps[i] as usize;
+        let mut off = R::ZERO;
+        for (c, masks) in flip_groups {
+            let mut sum = R::ZERO;
+            for &u in masks {
+                let entry = index[s ^ u];
+                if entry != NONE {
+                    let x = v_scaled[(entry & INDEX_MASK) as usize];
+                    sum = if (entry & ODD_BIT) != 0 {
+                        sum - x
+                    } else {
+                        sum + x
+                    };
+                }
+            }
+            off = off + *c * sum;
+        }
+        let len_i = lengths[i];
+        if len_i != max_len {
+            off = off * rel_root_lut[len_i as usize];
+        }
+        *slot = diag[i] * v[i] + off;
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[target_feature(enable = "fma")]
+unsafe fn block_apply_zero_fma<R: Real>(
+    out: &mut [R],
+    start: usize,
+    b: &MomentumBasis,
+    diag: &[R],
+    flip_groups: &[(R, Vec<usize>)],
+    max_len: u8,
+    rel_root_lut: &[R; 256],
+    v: &[R],
+    v_scaled: &[R],
+) {
+    block_apply_zero_impl(out, start, b, diag, flip_groups, max_len, rel_root_lut, v, v_scaled);
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[target_feature(enable = "fma")]
+unsafe fn block_apply_pi_fma<R: Real>(
+    out: &mut [R],
+    start: usize,
+    b: &MomentumBasis,
+    diag: &[R],
+    flip_groups: &[(R, Vec<usize>)],
+    max_len: u8,
+    rel_root_lut: &[R; 256],
+    v: &[R],
+    v_scaled: &[R],
+) {
+    block_apply_pi_impl(out, start, b, diag, flip_groups, max_len, rel_root_lut, v, v_scaled);
+}
+
+#[inline(always)]
+fn prescale_v_impl<R: Real>(
+    out: &mut [R],
+    v: &[R],
+    lengths: &[u8],
+    max_len: u8,
+    rel_inv_root_lut: &[R; 256],
+) {
+    for ((dst, &val), &len) in out.iter_mut().zip(v).zip(lengths) {
+        *dst = if len == max_len {
+            val
+        } else {
+            val * rel_inv_root_lut[len as usize]
+        };
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[target_feature(enable = "fma")]
+unsafe fn prescale_v_fma<R: Real>(
+    out: &mut [R],
+    v: &[R],
+    lengths: &[u8],
+    max_len: u8,
+    rel_inv_root_lut: &[R; 256],
+) {
+    prescale_v_impl(out, v, lengths, max_len, rel_inv_root_lut);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_op_in_unsafe_fn)]
+mod avx512_dd {
+    use std::arch::x86_64::*;
+    use super::{Dd, INDEX_MASK, MomentumBasis, NONE, ODD_BIT};
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512vl,fma")]
+    unsafe fn two_sum(a: __m512d, b: __m512d) -> (__m512d, __m512d) {
+        let s = _mm512_add_pd(a, b);
+        let bb = _mm512_sub_pd(s, a);
+        let e = _mm512_add_pd(
+            _mm512_sub_pd(a, _mm512_sub_pd(s, bb)),
+            _mm512_sub_pd(b, bb),
+        );
+        (s, e)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512vl,fma")]
+    unsafe fn quick_two_sum(a: __m512d, b: __m512d) -> (__m512d, __m512d) {
+        let s = _mm512_add_pd(a, b);
+        let e = _mm512_sub_pd(b, _mm512_sub_pd(s, a));
+        (s, e)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512vl,fma")]
+    unsafe fn dd_add(
+        a_hi: __m512d,
+        a_lo: __m512d,
+        b_hi: __m512d,
+        b_lo: __m512d,
+    ) -> (__m512d, __m512d) {
+        let (s1, s2) = two_sum(a_hi, b_hi);
+        let (t1, t2) = two_sum(a_lo, b_lo);
+        let (s1, s2) = quick_two_sum(s1, _mm512_add_pd(s2, t1));
+        quick_two_sum(s1, _mm512_add_pd(s2, t2))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512vl,fma")]
+    unsafe fn dd_mul(
+        a_hi: __m512d,
+        a_lo: __m512d,
+        b_hi: __m512d,
+        b_lo: __m512d,
+    ) -> (__m512d, __m512d) {
+        let p1 = _mm512_mul_pd(a_hi, b_hi);
+        let p2 = _mm512_fmsub_pd(a_hi, b_hi, p1);
+        let cross = _mm512_add_pd(_mm512_mul_pd(a_hi, b_lo), _mm512_mul_pd(a_lo, b_hi));
+        quick_two_sum(p1, _mm512_add_pd(p2, cross))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512vl,fma")]
+    unsafe fn load_8_dd(ptr: *const Dd) -> (__m512d, __m512d) {
+        let fptr = ptr as *const f64;
+        // 8 Dd = 16 f64 = two __m512d vectors: [hi0,lo0,hi1,lo1,hi2,lo2,hi3,lo3] and [hi4..lo7].
+        let v0 = _mm512_loadu_pd(fptr);
+        let v1 = _mm512_loadu_pd(fptr.add(8));
+        let idx_hi = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
+        let idx_lo = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
+        (
+            _mm512_permutex2var_pd(v0, idx_hi, v1),
+            _mm512_permutex2var_pd(v0, idx_lo, v1),
+        )
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512vl,fma")]
+    unsafe fn store_8_dd(ptr: *mut Dd, hi: __m512d, lo: __m512d) {
+        let fptr = ptr as *mut f64;
+        let idx0 = _mm512_setr_epi64(0, 8, 1, 9, 2, 10, 3, 11);
+        let idx1 = _mm512_setr_epi64(4, 12, 5, 13, 6, 14, 7, 15);
+        _mm512_storeu_pd(fptr, _mm512_permutex2var_pd(hi, idx0, lo));
+        _mm512_storeu_pd(fptr.add(8), _mm512_permutex2var_pd(hi, idx1, lo));
+    }
+
+    #[target_feature(enable = "avx512f,avx512vl,fma")]
+    pub(super) unsafe fn prescale_soa(
+        v: &[Dd],
+        lengths: &[u8],
+        max_len: u8,
+        rel_inv_root_lut: &[Dd; 256],
+        v_hi: *mut f64,
+        v_lo: *mut f64,
+    ) {
+        let n = v.len();
+        let full = n & !7;
+        let mut i = 0usize;
+        while i < full {
+            let (mut hi, mut lo) = load_8_dd(v.as_ptr().add(i));
+            if lengths[i..i + 8].iter().any(|&l| l != max_len) {
+                let r_hi = _mm512_setr_pd(
+                    rel_inv_root_lut[lengths[i] as usize].hi,
+                    rel_inv_root_lut[lengths[i + 1] as usize].hi,
+                    rel_inv_root_lut[lengths[i + 2] as usize].hi,
+                    rel_inv_root_lut[lengths[i + 3] as usize].hi,
+                    rel_inv_root_lut[lengths[i + 4] as usize].hi,
+                    rel_inv_root_lut[lengths[i + 5] as usize].hi,
+                    rel_inv_root_lut[lengths[i + 6] as usize].hi,
+                    rel_inv_root_lut[lengths[i + 7] as usize].hi,
+                );
+                let r_lo = _mm512_setr_pd(
+                    rel_inv_root_lut[lengths[i] as usize].lo,
+                    rel_inv_root_lut[lengths[i + 1] as usize].lo,
+                    rel_inv_root_lut[lengths[i + 2] as usize].lo,
+                    rel_inv_root_lut[lengths[i + 3] as usize].lo,
+                    rel_inv_root_lut[lengths[i + 4] as usize].lo,
+                    rel_inv_root_lut[lengths[i + 5] as usize].lo,
+                    rel_inv_root_lut[lengths[i + 6] as usize].lo,
+                    rel_inv_root_lut[lengths[i + 7] as usize].lo,
+                );
+                (hi, lo) = dd_mul(hi, lo, r_hi, r_lo);
+            }
+            _mm512_storeu_pd(v_hi.add(i), hi);
+            _mm512_storeu_pd(v_lo.add(i), lo);
+            i += 8;
+        }
+        while i < n {
+            let len = lengths[i];
+            let d = if len == max_len {
+                v[i]
+            } else {
+                v[i] * rel_inv_root_lut[len as usize]
+            };
+            *v_hi.add(i) = d.hi;
+            *v_lo.add(i) = d.lo;
+            i += 1;
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512vl,fma")]
+    pub(super) unsafe fn block_apply_zero(
+        out: &mut [Dd],
+        start: usize,
+        b: &MomentumBasis,
+        diag: &[Dd],
+        flip_groups: &[(Dd, Vec<usize>)],
+        max_len: u8,
+        rel_root_lut: &[Dd; 256],
+        v: &[Dd],
+        v_hi: &[f64],
+        v_lo: &[f64],
+    ) {
+        let reps = b.reps.as_ptr();
+        let index = b.index.as_ptr();
+        let lengths = &b.lengths;
+        let v_hi_ptr = v_hi.as_ptr();
+        let v_lo_ptr = v_lo.as_ptr();
+        let zero = _mm512_setzero_pd();
+        let none_v = _mm256_set1_epi32(NONE as i32);
+
+        let full = out.len() & !7;
+        let mut local = 0usize;
+        while local < full {
+            let i = start + local;
+            let s0 = *reps.add(i) as usize;
+            let s1 = *reps.add(i + 1) as usize;
+            let s2 = *reps.add(i + 2) as usize;
+            let s3 = *reps.add(i + 3) as usize;
+            let s4 = *reps.add(i + 4) as usize;
+            let s5 = *reps.add(i + 5) as usize;
+            let s6 = *reps.add(i + 6) as usize;
+            let s7 = *reps.add(i + 7) as usize;
+
+            let mut off_hi = zero;
+            let mut off_lo = zero;
+            if local + 8 < full {
+                let ni = i + 8;
+                let ns0 = *reps.add(ni) as usize;
+                let ns1 = *reps.add(ni + 1) as usize;
+                let ns2 = *reps.add(ni + 2) as usize;
+                let ns3 = *reps.add(ni + 3) as usize;
+                let ns4 = *reps.add(ni + 4) as usize;
+                let ns5 = *reps.add(ni + 5) as usize;
+                let ns6 = *reps.add(ni + 6) as usize;
+                let ns7 = *reps.add(ni + 7) as usize;
+                if let Some((_, first_masks)) = flip_groups.first() {
+                    if let Some(&u0) = first_masks.first() {
+                        _mm_prefetch(index.add(ns0 ^ u0).cast::<i8>(), _MM_HINT_T0);
+                        _mm_prefetch(index.add(ns1 ^ u0).cast::<i8>(), _MM_HINT_T0);
+                        _mm_prefetch(index.add(ns2 ^ u0).cast::<i8>(), _MM_HINT_T0);
+                        _mm_prefetch(index.add(ns3 ^ u0).cast::<i8>(), _MM_HINT_T0);
+                        _mm_prefetch(index.add(ns4 ^ u0).cast::<i8>(), _MM_HINT_T0);
+                        _mm_prefetch(index.add(ns5 ^ u0).cast::<i8>(), _MM_HINT_T0);
+                        _mm_prefetch(index.add(ns6 ^ u0).cast::<i8>(), _MM_HINT_T0);
+                        _mm_prefetch(index.add(ns7 ^ u0).cast::<i8>(), _MM_HINT_T0);
+                    }
+                }
+            }
+            for (c, masks) in flip_groups {
+                let mut sum_hi = zero;
+                let mut sum_lo = zero;
+                for &u in masks {
+                    let j0 = *index.add(s0 ^ u) as i32;
+                    let j1 = *index.add(s1 ^ u) as i32;
+                    let j2 = *index.add(s2 ^ u) as i32;
+                    let j3 = *index.add(s3 ^ u) as i32;
+                    let j4 = *index.add(s4 ^ u) as i32;
+                    let j5 = *index.add(s5 ^ u) as i32;
+                    let j6 = *index.add(s6 ^ u) as i32;
+                    let j7 = *index.add(s7 ^ u) as i32;
+                    let jv = _mm256_setr_epi32(j0, j1, j2, j3, j4, j5, j6, j7);
+                    let mask = _mm256_cmpneq_epi32_mask(jv, none_v);
+                    if mask == 0 {
+                        continue;
+                    }
+                    let x_hi = _mm512_mask_i32gather_pd::<8>(zero, mask, jv, v_hi_ptr.cast());
+                    let x_lo = _mm512_mask_i32gather_pd::<8>(zero, mask, jv, v_lo_ptr.cast());
+                    (sum_hi, sum_lo) = dd_add(sum_hi, sum_lo, x_hi, x_lo);
+                }
+                let c_hi = _mm512_set1_pd(c.hi);
+                let c_lo = _mm512_set1_pd(c.lo);
+                let (p_hi, p_lo) = dd_mul(sum_hi, sum_lo, c_hi, c_lo);
+                (off_hi, off_lo) = dd_add(off_hi, off_lo, p_hi, p_lo);
+            }
+
+            if lengths[i..i + 8].iter().any(|&l| l != max_len) {
+                let r_hi = _mm512_setr_pd(
+                    rel_root_lut[lengths[i] as usize].hi,
+                    rel_root_lut[lengths[i + 1] as usize].hi,
+                    rel_root_lut[lengths[i + 2] as usize].hi,
+                    rel_root_lut[lengths[i + 3] as usize].hi,
+                    rel_root_lut[lengths[i + 4] as usize].hi,
+                    rel_root_lut[lengths[i + 5] as usize].hi,
+                    rel_root_lut[lengths[i + 6] as usize].hi,
+                    rel_root_lut[lengths[i + 7] as usize].hi,
+                );
+                let r_lo = _mm512_setr_pd(
+                    rel_root_lut[lengths[i] as usize].lo,
+                    rel_root_lut[lengths[i + 1] as usize].lo,
+                    rel_root_lut[lengths[i + 2] as usize].lo,
+                    rel_root_lut[lengths[i + 3] as usize].lo,
+                    rel_root_lut[lengths[i + 4] as usize].lo,
+                    rel_root_lut[lengths[i + 5] as usize].lo,
+                    rel_root_lut[lengths[i + 6] as usize].lo,
+                    rel_root_lut[lengths[i + 7] as usize].lo,
+                );
+                (off_hi, off_lo) = dd_mul(off_hi, off_lo, r_hi, r_lo);
+            }
+
+            let (d_hi, d_lo) = load_8_dd(diag.as_ptr().add(i));
+            let (vi_hi, vi_lo) = load_8_dd(v.as_ptr().add(i));
+            let (dv_hi, dv_lo) = dd_mul(d_hi, d_lo, vi_hi, vi_lo);
+            let (res_hi, res_lo) = dd_add(dv_hi, dv_lo, off_hi, off_lo);
+            store_8_dd(out.as_mut_ptr().add(local), res_hi, res_lo);
+            local += 8;
+        }
+
+        // Scalar tail (< 8 elements).
+        for local in full..out.len() {
+            let i = start + local;
+            let s = b.reps[i] as usize;
+            let mut off = Dd::ZERO;
+            for (c, masks) in flip_groups {
+                let mut sum = Dd::ZERO;
+                for &u in masks {
+                    let j = b.index[s ^ u];
+                    if j != NONE {
+                        let ju = j as usize;
+                        sum = sum + Dd { hi: v_hi[ju], lo: v_lo[ju] };
+                    }
+                }
+                off = off + *c * sum;
+            }
+            let len_i = lengths[i];
+            if len_i != max_len {
+                off = off * rel_root_lut[len_i as usize];
+            }
+            out[local] = diag[i] * v[i] + off;
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512vl,fma")]
+    pub(super) unsafe fn block_apply_pi(
+        out: &mut [Dd],
+        start: usize,
+        b: &MomentumBasis,
+        diag: &[Dd],
+        flip_groups: &[(Dd, Vec<usize>)],
+        max_len: u8,
+        rel_root_lut: &[Dd; 256],
+        v: &[Dd],
+        v_hi: &[f64],
+        v_lo: &[f64],
+    ) {
+        let reps = b.reps.as_ptr();
+        let index = b.index.as_ptr();
+        let lengths = &b.lengths;
+        let v_hi_ptr = v_hi.as_ptr();
+        let v_lo_ptr = v_lo.as_ptr();
+        let zero = _mm512_setzero_pd();
+        let neg_zero = _mm512_set1_pd(-0.0);
+        let none_v = _mm256_set1_epi32(NONE as i32);
+        let odd_v = _mm256_set1_epi32(ODD_BIT as i32);
+        let idx_mask_v = _mm256_set1_epi32(INDEX_MASK as i32);
+
+        let full = out.len() & !7;
+        let mut local = 0usize;
+        while local < full {
+            let i = start + local;
+            let s0 = *reps.add(i) as usize;
+            let s1 = *reps.add(i + 1) as usize;
+            let s2 = *reps.add(i + 2) as usize;
+            let s3 = *reps.add(i + 3) as usize;
+            let s4 = *reps.add(i + 4) as usize;
+            let s5 = *reps.add(i + 5) as usize;
+            let s6 = *reps.add(i + 6) as usize;
+            let s7 = *reps.add(i + 7) as usize;
+
+            let mut off_hi = zero;
+            let mut off_lo = zero;
+            if local + 8 < full {
+                let ni = i + 8;
+                let ns0 = *reps.add(ni) as usize;
+                let ns1 = *reps.add(ni + 1) as usize;
+                let ns2 = *reps.add(ni + 2) as usize;
+                let ns3 = *reps.add(ni + 3) as usize;
+                let ns4 = *reps.add(ni + 4) as usize;
+                let ns5 = *reps.add(ni + 5) as usize;
+                let ns6 = *reps.add(ni + 6) as usize;
+                let ns7 = *reps.add(ni + 7) as usize;
+                if let Some((_, first_masks)) = flip_groups.first() {
+                    if let Some(&u0) = first_masks.first() {
+                        _mm_prefetch(index.add(ns0 ^ u0).cast::<i8>(), _MM_HINT_T0);
+                        _mm_prefetch(index.add(ns1 ^ u0).cast::<i8>(), _MM_HINT_T0);
+                        _mm_prefetch(index.add(ns2 ^ u0).cast::<i8>(), _MM_HINT_T0);
+                        _mm_prefetch(index.add(ns3 ^ u0).cast::<i8>(), _MM_HINT_T0);
+                        _mm_prefetch(index.add(ns4 ^ u0).cast::<i8>(), _MM_HINT_T0);
+                        _mm_prefetch(index.add(ns5 ^ u0).cast::<i8>(), _MM_HINT_T0);
+                        _mm_prefetch(index.add(ns6 ^ u0).cast::<i8>(), _MM_HINT_T0);
+                        _mm_prefetch(index.add(ns7 ^ u0).cast::<i8>(), _MM_HINT_T0);
+                    }
+                }
+            }
+            for (c, masks) in flip_groups {
+                let mut sum_hi = zero;
+                let mut sum_lo = zero;
+                for &u in masks {
+                    let j0 = *index.add(s0 ^ u) as i32;
+                    let j1 = *index.add(s1 ^ u) as i32;
+                    let j2 = *index.add(s2 ^ u) as i32;
+                    let j3 = *index.add(s3 ^ u) as i32;
+                    let j4 = *index.add(s4 ^ u) as i32;
+                    let j5 = *index.add(s5 ^ u) as i32;
+                    let j6 = *index.add(s6 ^ u) as i32;
+                    let j7 = *index.add(s7 ^ u) as i32;
+                    let jv = _mm256_setr_epi32(j0, j1, j2, j3, j4, j5, j6, j7);
+                    let mask = _mm256_cmpneq_epi32_mask(jv, none_v);
+                    if mask == 0 {
+                        continue;
+                    }
+                    let idx_v = _mm256_and_si256(jv, idx_mask_v);
+                    let sign_mask = _mm256_test_epi32_mask(jv, odd_v) & mask;
+                    let mut x_hi = _mm512_mask_i32gather_pd::<8>(zero, mask, idx_v, v_hi_ptr.cast());
+                    let mut x_lo = _mm512_mask_i32gather_pd::<8>(zero, mask, idx_v, v_lo_ptr.cast());
+                    if sign_mask != 0 {
+                        x_hi = _mm512_mask_xor_pd(x_hi, sign_mask, x_hi, neg_zero);
+                        x_lo = _mm512_mask_xor_pd(x_lo, sign_mask, x_lo, neg_zero);
+                    }
+                    (sum_hi, sum_lo) = dd_add(sum_hi, sum_lo, x_hi, x_lo);
+                }
+                let c_hi = _mm512_set1_pd(c.hi);
+                let c_lo = _mm512_set1_pd(c.lo);
+                let (p_hi, p_lo) = dd_mul(sum_hi, sum_lo, c_hi, c_lo);
+                (off_hi, off_lo) = dd_add(off_hi, off_lo, p_hi, p_lo);
+            }
+
+            if lengths[i..i + 8].iter().any(|&l| l != max_len) {
+                let r_hi = _mm512_setr_pd(
+                    rel_root_lut[lengths[i] as usize].hi,
+                    rel_root_lut[lengths[i + 1] as usize].hi,
+                    rel_root_lut[lengths[i + 2] as usize].hi,
+                    rel_root_lut[lengths[i + 3] as usize].hi,
+                    rel_root_lut[lengths[i + 4] as usize].hi,
+                    rel_root_lut[lengths[i + 5] as usize].hi,
+                    rel_root_lut[lengths[i + 6] as usize].hi,
+                    rel_root_lut[lengths[i + 7] as usize].hi,
+                );
+                let r_lo = _mm512_setr_pd(
+                    rel_root_lut[lengths[i] as usize].lo,
+                    rel_root_lut[lengths[i + 1] as usize].lo,
+                    rel_root_lut[lengths[i + 2] as usize].lo,
+                    rel_root_lut[lengths[i + 3] as usize].lo,
+                    rel_root_lut[lengths[i + 4] as usize].lo,
+                    rel_root_lut[lengths[i + 5] as usize].lo,
+                    rel_root_lut[lengths[i + 6] as usize].lo,
+                    rel_root_lut[lengths[i + 7] as usize].lo,
+                );
+                (off_hi, off_lo) = dd_mul(off_hi, off_lo, r_hi, r_lo);
+            }
+
+            let (d_hi, d_lo) = load_8_dd(diag.as_ptr().add(i));
+            let (vi_hi, vi_lo) = load_8_dd(v.as_ptr().add(i));
+            let (dv_hi, dv_lo) = dd_mul(d_hi, d_lo, vi_hi, vi_lo);
+            let (res_hi, res_lo) = dd_add(dv_hi, dv_lo, off_hi, off_lo);
+            store_8_dd(out.as_mut_ptr().add(local), res_hi, res_lo);
+            local += 8;
+        }
+
+        for local in full..out.len() {
+            let i = start + local;
+            let s = b.reps[i] as usize;
+            let mut off = Dd::ZERO;
+            for (c, masks) in flip_groups {
+                let mut sum = Dd::ZERO;
+                for &u in masks {
+                    let entry = b.index[s ^ u];
+                    if entry != NONE {
+                        let ju = (entry & INDEX_MASK) as usize;
+                        let x = Dd { hi: v_hi[ju], lo: v_lo[ju] };
+                        sum = if (entry & ODD_BIT) != 0 {
+                            sum - x
+                        } else {
+                            sum + x
+                        };
+                    }
+                }
+                off = off + *c * sum;
+            }
+            let len_i = lengths[i];
+            if len_i != max_len {
+                off = off * rel_root_lut[len_i as usize];
+            }
+            out[local] = diag[i] * v[i] + off;
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+struct SendMutPtr<T>(*mut T);
+unsafe impl<T: Send> Send for SendMutPtr<T> {}
+unsafe impl<T: Send> Sync for SendMutPtr<T> {}
+impl<T> SendMutPtr<T> {
+    #[inline(always)]
+    unsafe fn slice_mut(&self, start: usize, len: usize) -> &mut [T] {
+        // SAFETY: caller guarantees `[start..start+len)` is valid and disjoint across threads.
+        unsafe { std::slice::from_raw_parts_mut(self.0.add(start), len) }
+    }
+}
+
+#[derive(Default)]
+struct SoaScratch {
+    v_hi: Vec<f64>,
+    v_lo: Vec<f64>,
+}
+
+thread_local! {
+    static DD_SOA_SCRATCH: std::cell::RefCell<SoaScratch> =
+        std::cell::RefCell::new(SoaScratch::default());
 }
 
 impl<R: Real> LinOp<R> for BlockHamiltonian<'_, R> {
@@ -880,24 +1875,255 @@ impl<R: Real> LinOp<R> for BlockHamiltonian<'_, R> {
     /// (the matrix is symmetric, so the sum is gathered from the row of `s`).
     fn apply(&self, v: &[R]) -> Vec<R> {
         let b = self.basis;
-        par_fill(v.len(), R::ZERO, |i| {
-            let s = b.reps[i] as usize;
-            let mut acc = self.diag[i] * v[i];
-            for &(u, c) in &self.flips {
-                let target = s ^ u;
-                let j = b.index[target];
-                if j == NONE {
-                    continue;
+        let n = v.len();
+
+        #[cfg(target_arch = "x86_64")]
+        if TypeId::of::<R>() == TypeId::of::<Dd>()
+            && std::is_x86_feature_detected!("avx512f")
+            && std::is_x86_feature_detected!("avx512vl")
+            && std::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: TypeId check guarantees `R == Dd`, and runtime checks verified AVX-512 + FMA.
+            let v_dd: &[Dd] = unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), n) };
+            let diag_dd: &[Dd] =
+                unsafe { std::slice::from_raw_parts(self.diag.as_ptr().cast(), self.diag.len()) };
+            let rel_root_dd: &[Dd; 256] =
+                unsafe { &*(&self.rel_root_lut as *const [R; 256] as *const [Dd; 256]) };
+            let rel_inv_root_dd: &[Dd; 256] =
+                unsafe { &*(&self.rel_inv_root_lut as *const [R; 256] as *const [Dd; 256]) };
+            let flip_groups_dd: &[(Dd, Vec<usize>)] = unsafe {
+                std::slice::from_raw_parts(self.flip_groups.as_ptr().cast(), self.flip_groups.len())
+            };
+
+            let (mut v_hi, mut v_lo) = DD_SOA_SCRATCH.with(|cell| {
+                let mut sc = cell.borrow_mut();
+                let mut hi = std::mem::take(&mut sc.v_hi);
+                let mut lo = std::mem::take(&mut sc.v_lo);
+                hi.clear();
+                lo.clear();
+                if hi.capacity() < n {
+                    hi.reserve(n);
                 }
-                let j = j as usize;
-                let mut x = c * v[j];
-                if b.lengths[i] != b.lengths[j] {
-                    x = x * self.root[i] * self.inv_root[j];
+                if lo.capacity() < n {
+                    lo.reserve(n);
                 }
-                acc = if b.minus(target) { acc - x } else { acc + x };
+                (hi, lo)
+            });
+            unsafe {
+                avx512_dd::prescale_soa(
+                    v_dd,
+                    &b.lengths,
+                    self.max_len,
+                    rel_inv_root_dd,
+                    v_hi.as_mut_ptr(),
+                    v_lo.as_mut_ptr(),
+                );
+                v_hi.set_len(n);
+                v_lo.set_len(n);
             }
-            acc
-        })
+
+            let mut out_dd = Vec::<Dd>::with_capacity(n);
+            let max_len = self.max_len;
+            if n < PAR_MIN_DD {
+                unsafe {
+                    let out_slice = std::slice::from_raw_parts_mut(out_dd.as_mut_ptr(), n);
+                    if b.momentum == Momentum::Zero {
+                        avx512_dd::block_apply_zero(
+                            out_slice,
+                            0,
+                            b,
+                            diag_dd,
+                            flip_groups_dd,
+                            max_len,
+                            rel_root_dd,
+                            v_dd,
+                            &v_hi,
+                            &v_lo,
+                        );
+                    } else {
+                        avx512_dd::block_apply_pi(
+                            out_slice,
+                            0,
+                            b,
+                            diag_dd,
+                            flip_groups_dd,
+                            max_len,
+                            rel_root_dd,
+                            v_dd,
+                            &v_hi,
+                            &v_lo,
+                        );
+                    }
+                    out_dd.set_len(n);
+                }
+            } else {
+                const TILE: usize = 512;
+                let n_tiles = n.div_ceil(TILE);
+                let out_ptr = SendMutPtr(out_dd.as_mut_ptr());
+                let v_hi_ref = &v_hi;
+                let v_lo_ref = &v_lo;
+                WorkPool::global().parallel_for(n_tiles, &|t| {
+                    let start = t * TILE;
+                    let len = (n - start).min(TILE);
+                    // SAFETY: tiles `[start..start+len)` are pairwise disjoint across `t`.
+                    let part = unsafe { out_ptr.slice_mut(start, len) };
+                    unsafe {
+                        if b.momentum == Momentum::Zero {
+                            avx512_dd::block_apply_zero(
+                                part,
+                                start,
+                                b,
+                                diag_dd,
+                                flip_groups_dd,
+                                max_len,
+                                rel_root_dd,
+                                v_dd,
+                                v_hi_ref,
+                                v_lo_ref,
+                            );
+                        } else {
+                            avx512_dd::block_apply_pi(
+                                part,
+                                start,
+                                b,
+                                diag_dd,
+                                flip_groups_dd,
+                                max_len,
+                                rel_root_dd,
+                                v_dd,
+                                v_hi_ref,
+                                v_lo_ref,
+                            );
+                        }
+                    }
+                });
+                // SAFETY: every tile `0..n_tiles` initialized its disjoint slice covering `0..n`.
+                unsafe { out_dd.set_len(n) };
+            }
+            DD_SOA_SCRATCH.with(|cell| {
+                let mut sc = cell.borrow_mut();
+                sc.v_hi = v_hi;
+                sc.v_lo = v_lo;
+            });
+            // SAFETY: `R == Dd`, so `Vec<Dd>` and `Vec<R>` have identical layout.
+            let mut md = std::mem::ManuallyDrop::new(out_dd);
+            return unsafe { Vec::from_raw_parts(md.as_mut_ptr().cast(), md.len(), md.capacity()) };
+        }
+
+        let mut v_scaled = vec![R::ZERO; n];
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        let use_fma = std::is_x86_feature_detected!("fma");
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+        let use_fma = false;
+
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        if use_fma {
+            // SAFETY: runtime feature check verified FMA support.
+            unsafe {
+                prescale_v_fma(
+                    &mut v_scaled,
+                    v,
+                    &b.lengths,
+                    self.max_len,
+                    &self.rel_inv_root_lut,
+                );
+            }
+        } else {
+            prescale_v_impl(
+                &mut v_scaled,
+                v,
+                &b.lengths,
+                self.max_len,
+                &self.rel_inv_root_lut,
+            );
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+        prescale_v_impl(
+            &mut v_scaled,
+            v,
+            &b.lengths,
+            self.max_len,
+            &self.rel_inv_root_lut,
+        );
+
+        let mut out = vec![R::ZERO; n];
+        let workers = workers_for(n);
+        let run_part = |part: &mut [R], start: usize| {
+            if b.momentum == Momentum::Zero {
+                #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+                if use_fma {
+                    // SAFETY: runtime feature check verified FMA support.
+                    unsafe {
+                        block_apply_zero_fma(
+                            part,
+                            start,
+                            b,
+                            &self.diag,
+                            &self.flip_groups,
+                            self.max_len,
+                            &self.rel_root_lut,
+                            v,
+                            &v_scaled,
+                        );
+                    }
+                    return;
+                }
+                block_apply_zero_impl(
+                    part,
+                    start,
+                    b,
+                    &self.diag,
+                    &self.flip_groups,
+                    self.max_len,
+                    &self.rel_root_lut,
+                    v,
+                    &v_scaled,
+                );
+            } else {
+                #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+                if use_fma {
+                    // SAFETY: runtime feature check verified FMA support.
+                    unsafe {
+                        block_apply_pi_fma(
+                            part,
+                            start,
+                            b,
+                            &self.diag,
+                            &self.flip_groups,
+                            self.max_len,
+                            &self.rel_root_lut,
+                            v,
+                            &v_scaled,
+                        );
+                    }
+                    return;
+                }
+                block_apply_pi_impl(
+                    part,
+                    start,
+                    b,
+                    &self.diag,
+                    &self.flip_groups,
+                    self.max_len,
+                    &self.rel_root_lut,
+                    v,
+                    &v_scaled,
+                );
+            }
+        };
+
+        if workers <= 1 {
+            run_part(&mut out, 0);
+            return out;
+        }
+        let piece = n.div_ceil(workers);
+        std::thread::scope(|scope| {
+            let run_part = &run_part;
+            for (k, part) in out.chunks_mut(piece).enumerate() {
+                scope.spawn(move || run_part(part, k * piece));
+            }
+        });
+        out
     }
 }
 
@@ -994,6 +2220,106 @@ pub(crate) fn jacobi<R: Real>(mut a: Vec<Vec<R>>) -> (Vec<R>, Vec<Vec<R>>) {
     (values, vectors)
 }
 
+/// Implicit shifted QL on the symmetric tridiagonal Ritz matrix. Accumulate only
+/// the last row of the eigenvector matrix, which determines the Lanczos residual.
+fn tridiagonal_ritz<R: Real>(alpha: &[R], beta: &[R]) -> Result<(Vec<R>, Vec<R>), String> {
+    let n = alpha.len();
+    let mut last = vec![R::ZERO; n];
+    last[n - 1] = R::ONE;
+    let scale = alpha
+        .iter()
+        .chain(beta)
+        .map(|x| x.to_f64().abs())
+        .fold(0.0, f64::max);
+    if scale == 0.0 || n == 1 {
+        return Ok((alpha.to_vec(), last));
+    }
+    let scale = R::from_f64(scale);
+    let mut d: Vec<_> = alpha.iter().map(|&x| x / scale).collect();
+    let mut e: Vec<_> = beta.iter().map(|&x| x / scale).collect();
+    e.push(R::ZERO);
+    let two = R::from_f64(2.0);
+    for l in 0..n {
+        let mut iterations = 0;
+        'sweep: loop {
+            let m = (l..n - 1)
+                .find(|&i| {
+                    e[i].abs().to_f64() <= R::EPSILON * (d[i].abs() + d[i + 1].abs()).to_f64()
+                })
+                .unwrap_or(n - 1);
+            if m == l {
+                break;
+            }
+            iterations += 1;
+            if iterations > 64 {
+                return Err("Ritz tridiagonal QL iteration did not converge".into());
+            }
+            // Wilkinson shift in a form that avoids dividing by a small off-diagonal.
+            let delta = (d[l + 1] - d[l]) / two;
+            let norm = real_hypot(delta, e[l]);
+            let denom = if delta < R::ZERO {
+                delta - norm
+            } else {
+                delta + norm
+            };
+            let mut g = d[m] - d[l] + e[l] * (e[l] / denom);
+            let (mut sin, mut cos, mut shift) = (R::ONE, R::ONE, R::ZERO);
+            for i in (l..m).rev() {
+                let f = sin * e[i];
+                let b = cos * e[i];
+                let r = real_hypot(f, g);
+                e[i + 1] = r;
+                if r == R::ZERO {
+                    d[i + 1] = d[i + 1] - shift;
+                    e[m] = R::ZERO;
+                    continue 'sweep;
+                }
+                // Both components share a denominator. For tiny rotations divide
+                // directly so forming the reciprocal cannot overflow.
+                if r.to_f64() >= f64::MIN_POSITIVE {
+                    let inv = R::ONE / r;
+                    sin = f * inv;
+                    cos = g * inv;
+                } else {
+                    sin = f / r;
+                    cos = g / r;
+                }
+                g = d[i + 1] - shift;
+                let correction = (d[i] - g) * sin + two * cos * b;
+                shift = sin * correction;
+                d[i + 1] = g + shift;
+                g = cos * correction - b;
+                let upper = last[i + 1];
+                last[i + 1] = sin * last[i] + cos * upper;
+                last[i] = cos * last[i] - sin * upper;
+            }
+            d[l] = d[l] - shift;
+            e[l] = g;
+            e[m] = R::ZERO;
+        }
+    }
+    for value in &mut d {
+        *value = *value * scale;
+    }
+    Ok((d, last))
+}
+
+fn real_hypot<R: Real>(a: R, b: R) -> R {
+    // The Ritz matrix has already been scaled. In the ordinary exponent
+    // range both squares and their sum are representable at working precision.
+    let largest = a.to_f64().abs().max(b.to_f64().abs());
+    if (1e-130..=1e130).contains(&largest) {
+        return (a * a + b * b).sqrt();
+    }
+    let (a, b) = (a.abs(), b.abs());
+    let (hi, lo) = if a < b { (b, a) } else { (a, b) };
+    if hi == R::ZERO {
+        return R::ZERO;
+    }
+    let ratio = lo / hi;
+    hi * (R::ONE + ratio * ratio).sqrt()
+}
+
 /// Limits of one Lanczos run.
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub struct LanczosOpts {
@@ -1067,12 +2393,7 @@ pub fn lowest_eigenvalue<R: Real>(
         alpha.push(a);
         basis.push(v);
         // Full reorthogonalization, twice (classical Gram–Schmidt needs the second pass).
-        for _ in 0..2 {
-            for b in &basis {
-                let c = dot(&w, b);
-                axpy_sub(&mut w, c, b);
-            }
-        }
+        reorthogonalize(&mut w, &basis);
         if let Some(p) = projector
             && m % opts.reproject_every.max(1) == 0
         {
@@ -1088,38 +2409,52 @@ pub fn lowest_eigenvalue<R: Real>(
             R::ZERO
         } else {
             let s = R::from_f64(w_max);
-            let mut sum_sq = R::ZERO;
-            for &x in &w {
-                let y = x / s;
-                sum_sq = sum_sq + y * y;
-            }
+            let inv_s = R::ONE / s;
+            let chunks = w.len().div_ceil(CHUNK);
+            let sum_sq = par_map(chunks, w.len(), |c| {
+                let start = c * CHUNK;
+                let end = (start + CHUNK).min(w.len());
+                #[inline(always)]
+                fn scaled_norm_sq<R: Real>(slice: &[R], inv_s: R) -> R {
+                    slice.iter().fold(R::ZERO, |acc, &x| {
+                        let y = x * inv_s;
+                        acc + y * y
+                    })
+                }
+                #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+                if std::is_x86_feature_detected!("fma") {
+                    #[target_feature(enable = "fma")]
+                    unsafe fn scaled_norm_sq_fma<R: Real>(slice: &[R], inv_s: R) -> R {
+                        scaled_norm_sq(slice, inv_s)
+                    }
+                    // SAFETY: runtime feature check verified FMA support.
+                    return unsafe { scaled_norm_sq_fma(&w[start..end], inv_s) };
+                }
+                scaled_norm_sq(&w[start..end], inv_s)
+            })
+            .into_iter()
+            .fold(R::ZERO, |acc, x| acc + x);
             sum_sq.sqrt() * s
         };
         if !b.to_f64().is_finite() {
             return Err("non-finite Lanczos subdiagonal norm".into());
         }
 
-        // Ritz problem of the m × m tridiagonal matrix.
-        let mut t = vec![vec![R::ZERO; m]; m];
-        for i in 0..m {
-            t[i][i] = alpha[i];
-            if i + 1 < m {
-                t[i][i + 1] = beta[i];
-                t[i + 1][i] = beta[i];
-            }
-        }
-        if t.iter().flatten().any(|x| !x.to_f64().is_finite()) {
+        if !a.to_f64().is_finite() {
             return Err("non-finite Lanczos tridiagonal matrix".into());
         }
-        let (values, vectors) = jacobi(t);
+        let (values, last_row) = tridiagonal_ritz(&alpha, &beta)?;
         if values.iter().any(|x| !x.to_f64().is_finite()) {
             return Err("non-finite Lanczos Ritz value".into());
         }
-        let theta = values[0];
-        let last = vectors[m - 1][0];
-        let residual = (b * last).to_f64().abs();
+        let mut order: Vec<_> = (0..m).collect();
+        order.select_nth_unstable_by(1.min(m - 1), |&i, &j| {
+            values[i].partial_cmp(&values[j]).unwrap()
+        });
+        let theta = values[order[0]];
+        let residual = (b * last_row[order[0]]).to_f64().abs();
         let gap = if m >= 2 {
-            (values[1] - values[0]).to_f64()
+            (values[order[1]] - theta).to_f64()
         } else {
             f64::INFINITY
         };
@@ -1150,9 +2485,7 @@ pub fn lowest_eigenvalue<R: Real>(
             break;
         }
         beta.push(b);
-        for x in w.iter_mut() {
-            *x = *x / b;
-        }
+        scale(&mut w, R::ONE / b);
         v = w;
     }
     best.ok_or_else(|| "no Lanczos step was taken".to_string())
@@ -1174,6 +2507,27 @@ mod tests {
         let (values, _) = jacobi(vec![vec![d(2.0), d(1.0)], vec![d(1.0), d(2.0)]]);
         assert!((values[0] - d(1.0)).to_f64().abs() < 1e-30);
         assert!((values[1] - d(3.0)).to_f64().abs() < 1e-30);
+    }
+
+    #[test]
+    fn ritz_values_and_residual_weights_of_a_three_site_chain() {
+        let (values, last) = tridiagonal_ritz(&[Dd::ZERO; 3], &[Dd::ONE; 2]).unwrap();
+        let mut pairs: Vec<_> = values.into_iter().zip(last).collect();
+        pairs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        let root_two = Dd::from_f64(2.0).sqrt();
+        for ((value, component), (expected, weight)) in
+            pairs
+                .into_iter()
+                .zip([(-root_two, 0.25), (Dd::ZERO, 0.5), (root_two, 0.25)])
+        {
+            assert!((value - expected).to_f64().abs() < 1e-29);
+            assert!(
+                (component * component - Dd::from_f64(weight))
+                    .to_f64()
+                    .abs()
+                    < 1e-29
+            );
+        }
     }
 
     #[test]

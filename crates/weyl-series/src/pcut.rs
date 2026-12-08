@@ -284,9 +284,15 @@ impl FastRat {
         }
         let sign = num < 0;
         let num_mag = num.unsigned_abs();
-        let g = gcd_u128(num_mag, den);
-        let rn_mag = num_mag / g;
-        let rd = den / g;
+        let (rn_mag, rd) = if num_mag <= u64::MAX as u128 && den <= u64::MAX as u128 {
+            let n64 = num_mag as u64;
+            let d64 = den as u64;
+            let g = gcd_u64(n64, d64);
+            ((n64 / g) as u128, (d64 / g) as u128)
+        } else {
+            let g = gcd_u128(num_mag, den);
+            (num_mag / g, den / g)
+        };
         if rd > u64::MAX as u128 {
             return None;
         }
@@ -360,6 +366,38 @@ impl FastRat {
                     Self::Big(Box::new(sum))
                 }
             }
+        }
+    }
+
+    #[inline]
+    fn mul_scaled(&self, rhs: &Self, scale: i64) -> Self {
+        if scale == 0 {
+            return Self::zero();
+        }
+        let prod = self.mul(rhs);
+        match scale {
+            1 => prod,
+            -1 => prod.neg(),
+            2 | -2 => match prod {
+                Self::Small(0, _) => prod,
+                Self::Small(n, d) => {
+                    if d & 1 == 0 {
+                        let d2 = d >> 1;
+                        if scale < 0 {
+                            if let Some(neg_n) = n.checked_neg() {
+                                return Self::Small(neg_n, d2);
+                            }
+                        } else {
+                            return Self::Small(n, d2);
+                        }
+                    } else if let Some(n2) = n.checked_mul(scale) {
+                        return Self::Small(n2, d);
+                    }
+                    prod.mul_i64(scale)
+                }
+                Self::Big(_) => prod.mul_i64(scale),
+            },
+            _ => prod.mul_i64(scale),
         }
     }
 
@@ -508,63 +546,69 @@ impl FastFlow {
         }
     }
 
-    fn from_raw_scratch(raw: &mut Vec<FastTerm>) -> Self {
-        if raw.is_empty() {
-            return Self::zero();
-        }
-        raw.sort_unstable_by_key(|a| (a.q, a.p));
-        let mut merged: Vec<FastTerm> = Vec::with_capacity(raw.len());
-        for term in raw.drain(..) {
-            if term.coeff.is_zero() {
-                continue;
-            }
-            if let Some(last) = merged.last_mut()
-                && last.q == term.q
-                && last.p == term.p
-            {
-                last.coeff = last.coeff.add(&term.coeff);
-                if last.coeff.is_zero() {
-                    merged.pop();
-                }
-                continue;
-            }
-            merged.push(term);
-        }
-        Self { terms: merged }
-    }
-
-    fn limit_l_inf(&self) -> Rational {
-        let mut constant = FastRat::zero();
+    #[inline]
+    fn limit_l_inf_fast(&self) -> FastRat {
         for t in &self.terms {
-            if t.q > 0 {
-                break;
-            }
-            if !t.coeff.is_zero() {
-                assert_eq!(
-                    t.p,
-                    0,
-                    "pCUT flow diverged: secular term ({}) * l^{} with q = 0 (requires q == 0 => p == 0)",
-                    t.coeff.to_rational(),
-                    t.p
-                );
-                constant = t.coeff.clone();
+            if t.q == 0 {
+                if t.p > 0 {
+                    panic!(
+                        "pCUT flow diverged: secular term ({}) * l^{} with q = 0 (requires q == 0 => p == 0)",
+                        t.coeff.to_rational(),
+                        t.p
+                    );
+                }
+                return t.coeff.clone();
             }
         }
-        constant.to_rational()
+        FastRat::zero()
     }
 }
 
 #[derive(Clone, PartialEq, Eq)]
 enum SeqKey {
-    Inline { len: u8, buf: [i32; 16] },
+    Small { len: u8, buf: [i8; 15] },
     Heap(Vec<i32>),
 }
 
 impl SeqKey {
     #[inline]
-    fn as_slice(&self) -> &[i32] {
+    fn from_canon_iter(len: usize, mut get: impl FnMut(usize) -> i32) -> Self {
+        if len <= 15 {
+            let mut buf = [0i8; 15];
+            let mut fits_i8 = true;
+            for (i, slot) in buf[..len].iter_mut().enumerate() {
+                let v = get(i);
+                if let Ok(b) = i8::try_from(v) {
+                    *slot = b;
+                } else {
+                    fits_i8 = false;
+                    break;
+                }
+            }
+            if fits_i8 {
+                return Self::Small {
+                    len: len as u8,
+                    buf,
+                };
+            }
+        }
+        let mut v = Vec::with_capacity(len);
+        for i in 0..len {
+            v.push(get(i));
+        }
+        Self::Heap(v)
+    }
+
+    #[inline]
+    fn write_to_i32<'a>(&'a self, scratch: &'a mut [i32; 16]) -> &'a [i32] {
         match self {
-            Self::Inline { len, buf } => &buf[..(*len as usize)],
+            Self::Small { len, buf } => {
+                let n = *len as usize;
+                for i in 0..n {
+                    scratch[i] = i32::from(buf[i]);
+                }
+                &scratch[..n]
+            }
             Self::Heap(v) => v.as_slice(),
         }
     }
@@ -573,10 +617,21 @@ impl SeqKey {
 impl Hash for SeqKey {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
-        let slice = self.as_slice();
-        state.write_usize(slice.len());
-        for &x in slice {
-            state.write_i32(x);
+        match self {
+            Self::Small { len, buf } => {
+                let mut raw = [0u8; 16];
+                raw[0] = *len;
+                for i in 0..(*len as usize) {
+                    raw[i + 1] = buf[i] as u8;
+                }
+                state.write(&raw);
+            }
+            Self::Heap(v) => {
+                state.write_usize(v.len());
+                for &x in v {
+                    state.write_i32(x);
+                }
+            }
         }
     }
 }
@@ -696,35 +751,18 @@ fn canonicalize_seq(seq: &[i32]) -> (SeqKey, i8) {
 
     if identical_zero {
         return (
-            SeqKey::Inline {
+            SeqKey::Small {
                 len: 0,
-                buf: [0; 16],
+                buf: [0; 15],
             },
             0,
         );
     }
 
     let len = seq.len();
-    let key = if len <= 16 {
-        let mut buf = [0_i32; 16];
-        for (i, slot) in buf[..len].iter_mut().enumerate() {
-            *slot = i32::try_from(cand_elem(seq, i, best_kind))
-                .expect("canonicalized delta_q fits i32");
-        }
-        SeqKey::Inline {
-            len: len as u8,
-            buf,
-        }
-    } else {
-        let mut v = Vec::with_capacity(len);
-        for i in 0..len {
-            v.push(
-                i32::try_from(cand_elem(seq, i, best_kind))
-                    .expect("canonicalized delta_q fits i32"),
-            );
-        }
-        SeqKey::Heap(v)
-    };
+    let key = SeqKey::from_canon_iter(len, |i| {
+        i32::try_from(cand_elem(seq, i, best_kind)).expect("canonicalized delta_q fits i32")
+    });
     (key, best_sign)
 }
 
@@ -805,7 +843,7 @@ fn accumulate_splits_rhs(
         let scale = sgn_diff * (left_sym as i64) * (right_sym as i64);
         for ta in &f_left.terms {
             for tb in &f_right.terms {
-                let coeff = ta.coeff.mul(&tb.coeff).mul_i64(scale);
+                let coeff = ta.coeff.mul_scaled(&tb.coeff, scale);
                 if !coeff.is_zero() {
                     rhs_raw.push(FastTerm {
                         p: ta
@@ -830,12 +868,17 @@ fn integrate_fast_flow(mu: u32, rhs: &[FastTerm], out_raw: &mut Vec<FastTerm>) -
         return FastFlow::zero();
     }
     out_raw.clear();
+    let mut mu_const = FastRat::zero();
+    let mut mu_insert_pos: Option<usize> = None;
     let mut i = 0;
     while i < rhs.len() {
         let q = rhs[i].q;
         let start = i;
         while i < rhs.len() && rhs[i].q == q {
             i += 1;
+        }
+        if mu_insert_pos.is_none() && q >= mu {
+            mu_insert_pos = Some(out_raw.len());
         }
         let group = &rhs[start..i];
         if q == mu {
@@ -855,6 +898,7 @@ fn integrate_fast_flow(mu: u32, rhs: &[FastTerm], out_raw: &mut Vec<FastTerm>) -
             let mut idx = group.len();
             let p_max = group[idx - 1].p;
             let mut c = FastRat::zero();
+            let group_out_start = out_raw.len();
             for r in (0..=p_max).rev() {
                 let mut b = FastRat::zero();
                 if idx > 0 && group[idx - 1].p == r {
@@ -875,19 +919,29 @@ fn integrate_fast_flow(mu: u32, rhs: &[FastTerm], out_raw: &mut Vec<FastTerm>) -
                     });
                 }
             }
+            out_raw[group_out_start..].reverse();
             if !c.is_zero() {
-                out_raw.push(FastTerm {
-                    p: 0,
-                    q: mu,
-                    coeff: c,
-                });
+                mu_const = mu_const.add(&c);
             }
         }
     }
-    FastFlow::from_raw_scratch(out_raw)
+    if !mu_const.is_zero() {
+        let pos = mu_insert_pos.unwrap_or(out_raw.len());
+        out_raw.insert(
+            pos,
+            FastTerm {
+                p: 0,
+                q: mu,
+                coeff: mu_const,
+            },
+        );
+    }
+    FastFlow {
+        terms: out_raw.clone(),
+    }
 }
 
-fn integrate_zero_mode_fast(rhs: &[FastTerm]) -> Option<Rational> {
+fn integrate_zero_mode_fast(rhs: &[FastTerm]) -> Option<FastRat> {
     if rhs.is_empty() {
         return None;
     }
@@ -932,7 +986,7 @@ fn integrate_zero_mode_fast(rhs: &[FastTerm]) -> Option<Rational> {
     if total.is_zero() {
         None
     } else {
-        Some(total.to_rational())
+        Some(total)
     }
 }
 
@@ -961,7 +1015,7 @@ fn dfs_intermediate_layer(
     cur_sum: i64,
     cur_seq: &mut [i32],
     memo: &mut [FxHashMap<SeqKey, FastFlow>],
-    limit_cache: &mut FxHashMap<SeqKey, Option<Rational>>,
+    limit_cache: &mut FxHashMap<SeqKey, Option<FastRat>>,
     entries: &mut Vec<(Vec<i32>, Rational)>,
     scratch: &mut SolverScratch,
 ) {
@@ -976,13 +1030,15 @@ fn dfs_intermediate_layer(
         if sym_sign == 0 {
             return;
         }
+        let mut newly_computed_limit: Option<Option<FastRat>> = None;
         if !memo[target_len].contains_key(&canon_key) {
+            let mut canon_buf = [0i32; 16];
+            let canon_slice = canon_key.write_to_i32(&mut canon_buf);
             let flow = if target_len == 1 {
-                FastFlow::from_single(canon_key.as_slice()[0])
-            } else if all_same_sgn(canon_key.as_slice()) {
+                FastFlow::from_single(canon_slice[0])
+            } else if all_same_sgn(canon_slice) {
                 FastFlow::zero()
             } else {
-                let canon_slice = canon_key.as_slice();
                 let mu = u32::try_from(
                     canon_slice
                         .iter()
@@ -994,18 +1050,30 @@ fn dfs_intermediate_layer(
                 accumulate_splits_rhs(canon_slice, memo, &mut scratch.rhs_raw);
                 integrate_fast_flow(mu, &scratch.rhs_raw, &mut scratch.out_raw)
             };
+            if cur_sum == 0 {
+                let val = if flow.is_zero() {
+                    None
+                } else {
+                    let v = flow.limit_l_inf_fast();
+                    if v.is_zero() { None } else { Some(v) }
+                };
+                newly_computed_limit = Some(val);
+            }
             memo[target_len].insert(canon_key.clone(), flow);
         }
 
         if cur_sum == 0 {
-            let c_opt = if let Some(cached) = limit_cache.get(&canon_key) {
+            let c_opt = if let Some(val) = newly_computed_limit {
+                limit_cache.insert(canon_key, val.clone());
+                val
+            } else if let Some(cached) = limit_cache.get(&canon_key) {
                 cached.clone()
             } else {
                 let flow = &memo[target_len][&canon_key];
                 let computed = if flow.is_zero() {
                     None
                 } else {
-                    let val = flow.limit_l_inf();
+                    let val = flow.limit_l_inf_fast();
                     if val.is_zero() { None } else { Some(val) }
                 };
                 limit_cache.insert(canon_key, computed.clone());
@@ -1013,7 +1081,11 @@ fn dfs_intermediate_layer(
             };
 
             if let Some(c_canon) = c_opt {
-                let c = if sym_sign < 0 { -c_canon } else { c_canon };
+                let c = if sym_sign < 0 {
+                    c_canon.neg().to_rational()
+                } else {
+                    c_canon.to_rational()
+                };
                 entries.push((seq.to_vec(), c));
             }
         }
@@ -1049,7 +1121,7 @@ fn dfs_top_layer(
     cur_sum: i64,
     cur_seq: &mut [i32],
     memo: &[FxHashMap<SeqKey, FastFlow>],
-    top_cache: &mut FxHashMap<SeqKey, Option<Rational>>,
+    top_cache: &mut FxHashMap<SeqKey, Option<FastRat>>,
     entries: &mut Vec<(Vec<i32>, Rational)>,
     scratch: &mut SolverScratch,
 ) {
@@ -1072,12 +1144,14 @@ fn dfs_top_layer(
             let c_opt = if let Some(cached) = top_cache.get(&canon_key) {
                 cached.clone()
             } else {
+                let mut canon_buf = [0i32; 16];
+                let canon_slice = canon_key.write_to_i32(&mut canon_buf);
                 let computed = if max_order == 1 {
-                    Some(Rational::one())
-                } else if all_same_sgn(canon_key.as_slice()) {
+                    Some(FastRat::one())
+                } else if all_same_sgn(canon_slice) {
                     None
                 } else {
-                    accumulate_splits_rhs(canon_key.as_slice(), memo, &mut scratch.rhs_raw);
+                    accumulate_splits_rhs(canon_slice, memo, &mut scratch.rhs_raw);
                     integrate_zero_mode_fast(&scratch.rhs_raw)
                 };
                 top_cache.insert(canon_key, computed.clone());
@@ -1085,7 +1159,11 @@ fn dfs_top_layer(
             };
 
             if let Some(c_canon) = c_opt {
-                let c = if sym_sign < 0 { -c_canon } else { c_canon };
+                let c = if sym_sign < 0 {
+                    c_canon.neg().to_rational()
+                } else {
+                    c_canon.to_rational()
+                };
                 entries.push((seq.to_vec(), c));
             }
         }
@@ -1110,6 +1188,1149 @@ fn dfs_top_layer(
     }
 }
 
+mod mod_pcut {
+    use std::cmp::Ordering;
+
+    use weyl_num::{PRIMES_63, Rational, mod_inv_u64};
+
+    use super::{CoeffTable, FxBuildHasher, FxHashMap, gcd_u64, sgn_i64};
+
+    const P0: u64 = PRIMES_63[0]; // 2^63 - 25
+    const C0: u64 = 25;
+    const P1: u64 = PRIMES_63[1]; // 2^63 - 165
+    const C1: u64 = 165;
+    const MASK63: u128 = (1u128 << 63) - 1;
+    // floor(sqrt((P0 - 1) / 2)) = 2_147_483_647
+    const WANG_BOUND: u64 = 2_147_483_647;
+
+    #[inline(always)]
+    fn reduce_pm(x: u128, p: u64, c: u64) -> u64 {
+        let y = (x >> 63) * (c as u128) + (x & MASK63);
+        let z = ((y >> 63) as u64) * c + ((y & MASK63) as u64);
+        if z >= p { z - p } else { z }
+    }
+
+    #[inline(always)]
+    fn add_m(a: u64, b: u64, p: u64) -> u64 {
+        let s = a + b;
+        if s >= p { s - p } else { s }
+    }
+
+    #[inline(always)]
+    fn neg_m(a: u64, p: u64) -> u64 {
+        if a == 0 { 0 } else { p - a }
+    }
+
+    trait ModScalar: Copy + Default {
+        const ZERO: Self;
+        const ONE: Self;
+        fn is_zero(self) -> bool;
+        fn neg(self) -> Self;
+        fn add(self, rhs: Self) -> Self;
+        fn mul(self, rhs: Self) -> Self;
+        fn mul_u64(self, k: u64) -> Self;
+        fn mul_scaled(self, rhs: Self, scale: i64) -> Self;
+        fn div_small(self, inv: &InvLut, d: i64) -> Self;
+        fn to_verified_rational(self) -> Option<Rational>;
+    }
+
+    /// Single 63-bit prime `P0 = 2^63 - 25` (Wang bound `2^31 - 1`), used when `max_ord <= 8`
+    /// and `max_abs <= 2` where all exact numerators/denominators are strictly `< 10^6 << 2^31`.
+    #[derive(Copy, Clone, Default)]
+    struct SingleMod(u64);
+
+    impl ModScalar for SingleMod {
+        const ZERO: Self = Self(0);
+        const ONE: Self = Self(1);
+
+        #[inline(always)]
+        fn is_zero(self) -> bool {
+            self.0 == 0
+        }
+
+        #[inline(always)]
+        fn neg(self) -> Self {
+            Self(neg_m(self.0, P0))
+        }
+
+        #[inline(always)]
+        fn add(self, rhs: Self) -> Self {
+            Self(add_m(self.0, rhs.0, P0))
+        }
+
+        #[inline(always)]
+        fn mul(self, rhs: Self) -> Self {
+            Self(reduce_pm(self.0 as u128 * rhs.0 as u128, P0, C0))
+        }
+
+        #[inline(always)]
+        fn mul_u64(self, k: u64) -> Self {
+            Self(reduce_pm(self.0 as u128 * k as u128, P0, C0))
+        }
+
+        #[inline(always)]
+        fn mul_scaled(self, rhs: Self, scale: i64) -> Self {
+            let prod = self.mul(rhs);
+            match scale {
+                1 => prod,
+                -1 => prod.neg(),
+                2 => prod.add(prod),
+                -2 => prod.add(prod).neg(),
+                _ => {
+                    let m = prod.mul_u64(scale.unsigned_abs());
+                    if scale < 0 { m.neg() } else { m }
+                }
+            }
+        }
+
+        #[inline(always)]
+        fn div_small(self, inv: &InvLut, d: i64) -> Self {
+            let m = Self(reduce_pm(
+                self.0 as u128 * inv.inv[d.unsigned_abs() as usize].a as u128,
+                P0,
+                C0,
+            ));
+            if d < 0 { m.neg() } else { m }
+        }
+
+        fn to_verified_rational(self) -> Option<Rational> {
+            if self.0 == 0 {
+                return Some(Rational::zero());
+            }
+            let (n, d) = reconstruct_i64_u64(self.0, P0)?;
+            Some(Rational::from_reduced_i64_u64(n, d))
+        }
+    }
+
+    #[derive(Copy, Clone, Default)]
+    struct ModRat {
+        a: u64,
+        b: u64,
+    }
+
+    impl ModScalar for ModRat {
+        const ZERO: Self = Self { a: 0, b: 0 };
+        const ONE: Self = Self { a: 1, b: 1 };
+
+        #[inline(always)]
+        fn is_zero(self) -> bool {
+            self.a == 0 && self.b == 0
+        }
+
+        #[inline(always)]
+        fn neg(self) -> Self {
+            Self {
+                a: neg_m(self.a, P0),
+                b: neg_m(self.b, P1),
+            }
+        }
+
+        #[inline(always)]
+        fn add(self, rhs: Self) -> Self {
+            Self {
+                a: add_m(self.a, rhs.a, P0),
+                b: add_m(self.b, rhs.b, P1),
+            }
+        }
+
+        #[inline(always)]
+        fn mul(self, rhs: Self) -> Self {
+            Self {
+                a: reduce_pm(self.a as u128 * rhs.a as u128, P0, C0),
+                b: reduce_pm(self.b as u128 * rhs.b as u128, P1, C1),
+            }
+        }
+
+        #[inline(always)]
+        fn mul_u64(self, k: u64) -> Self {
+            Self {
+                a: reduce_pm(self.a as u128 * k as u128, P0, C0),
+                b: reduce_pm(self.b as u128 * k as u128, P1, C1),
+            }
+        }
+
+        #[inline(always)]
+        fn mul_scaled(self, rhs: Self, scale: i64) -> Self {
+            let prod = self.mul(rhs);
+            match scale {
+                1 => prod,
+                -1 => prod.neg(),
+                2 => prod.add(prod),
+                -2 => prod.add(prod).neg(),
+                _ => {
+                    let m = prod.mul_u64(scale.unsigned_abs());
+                    if scale < 0 { m.neg() } else { m }
+                }
+            }
+        }
+
+        #[inline(always)]
+        fn div_small(self, inv: &InvLut, d: i64) -> Self {
+            inv.div_i64(self, d)
+        }
+
+        fn to_verified_rational(self) -> Option<Rational> {
+            if self.a == 0 && self.b == 0 {
+                return Some(Rational::zero());
+            }
+            if self.a == 0 || self.b == 0 {
+                return None;
+            }
+            let (n, d) = reconstruct_i64_u64(self.a, P0)?;
+            // Certify against second 63-bit prime P1.
+            let lhs = if n >= 0 {
+                n as u64
+            } else {
+                P1 - n.unsigned_abs()
+            };
+            let rhs = reduce_pm(self.b as u128 * d as u128, P1, C1);
+            if lhs != rhs {
+                return None;
+            }
+            Some(Rational::from_reduced_i64_u64(n, d))
+        }
+    }
+
+    #[inline]
+    fn reconstruct_i64_u64(a: u64, p: u64) -> Option<(i64, u64)> {
+        let mut r0 = p;
+        let mut r1 = a;
+        let mut t0 = 0u64;
+        let mut t1 = 1u64;
+        let mut r1_neg = false;
+        while r1 > WANG_BOUND {
+            let q = r0 / r1;
+            let r2 = r0 - q * r1;
+            let t2 = t0 + q * t1;
+            r0 = r1;
+            r1 = r2;
+            t0 = t1;
+            t1 = t2;
+            r1_neg = !r1_neg;
+        }
+        if t1 == 0 || t1 > WANG_BOUND || gcd_u64(r1, t1) != 1 {
+            return None;
+        }
+        let n = if r1_neg { -(r1 as i64) } else { r1 as i64 };
+        Some((n, t1))
+    }
+
+    #[derive(Copy, Clone)]
+    struct ModTerm<S: ModScalar> {
+        p: u16,
+        q: u16,
+        c: S,
+    }
+
+    #[derive(Copy, Clone)]
+    struct FlowSpan {
+        start: u32,
+        len: u32,
+    }
+
+    impl FlowSpan {
+        const UNCOMPUTED: Self = Self {
+            start: u32::MAX,
+            len: 0,
+        };
+        const ZERO: Self = Self { start: 0, len: 0 };
+
+        #[inline(always)]
+        fn is_computed(self) -> bool {
+            self.start != u32::MAX
+        }
+    }
+
+    struct InvLut {
+        inv: [ModRat; 256],
+    }
+
+    impl InvLut {
+        fn global() -> &'static Self {
+            static LUT: std::sync::OnceLock<InvLut> = std::sync::OnceLock::new();
+            LUT.get_or_init(|| {
+                let mut inv = [ModRat::ZERO; 256];
+                for k in 1..256u64 {
+                    inv[k as usize] = ModRat {
+                        a: mod_inv_u64(k, P0).unwrap(),
+                        b: mod_inv_u64(k, P1).unwrap(),
+                    };
+                }
+                Self { inv }
+            })
+        }
+
+        #[inline(always)]
+        fn div_i64(&self, x: ModRat, d: i64) -> ModRat {
+            let m = x.mul(self.inv[d.unsigned_abs() as usize]);
+            if d < 0 { m.neg() } else { m }
+        }
+    }
+
+    #[inline(always)]
+    fn cand_digit(digits: &[u8], idx: usize, kind: u8, max_d: u8) -> u8 {
+        let k = digits.len();
+        match kind {
+            0 => digits[idx],
+            1 => max_d - digits[idx],
+            2 => digits[k - 1 - idx],
+            _ => max_d - digits[k - 1 - idx],
+        }
+    }
+
+    /// Canonicalize symmetric digit sequence under 4-way Knetter–Uhrig symmetry.
+    /// Returns `(code, best_kind, sym_sign)` where `sym_sign == 0` means identically zero.
+    #[inline]
+    fn canonicalize_digits(digits: &[u8], base: u32) -> (u32, u8, i8) {
+        let len = digits.len();
+        let max_d = (base - 1) as u8;
+        let flip_sign: i8 = if (len & 1) == 1 { 1 } else { -1 };
+        let sign_of = [1i8, flip_sign, flip_sign, 1i8];
+        let mut best_kind = 0u8;
+        let mut best_sign = 1i8;
+        let mut identical_zero = false;
+
+        for kind in 1u8..4 {
+            let mut ord = Ordering::Equal;
+            for i in 0..len {
+                let va = cand_digit(digits, i, kind, max_d);
+                let vb = cand_digit(digits, i, best_kind, max_d);
+                if va != vb {
+                    ord = va.cmp(&vb);
+                    break;
+                }
+            }
+            match ord {
+                Ordering::Less => {
+                    best_kind = kind;
+                    best_sign = sign_of[kind as usize];
+                    identical_zero = false;
+                }
+                Ordering::Equal => {
+                    if sign_of[kind as usize] != best_sign {
+                        identical_zero = true;
+                    }
+                }
+                Ordering::Greater => {}
+            }
+        }
+        if identical_zero {
+            return (0, 0, 0);
+        }
+        let mut code = 0u32;
+        for i in 0..len {
+            code = code * base + u32::from(cand_digit(digits, i, best_kind, max_d));
+        }
+        (code, best_kind, best_sign)
+    }
+
+    #[inline]
+    fn write_canon_digits(digits: &[u8], kind: u8, max_d: u8, out: &mut [u8; 16]) {
+        for (i, slot) in out[..digits.len()].iter_mut().enumerate() {
+            *slot = cand_digit(digits, i, kind, max_d);
+        }
+    }
+
+    fn coalesce_rhs_in_place<S: ModScalar>(rhs_raw: &mut Vec<ModTerm<S>>) {
+        if rhs_raw.is_empty() {
+            return;
+        }
+        rhs_raw.sort_unstable_by_key(|a| (a.q, a.p));
+        let mut write = 0usize;
+        let mut i = 0usize;
+        while i < rhs_raw.len() {
+            let p = rhs_raw[i].p;
+            let q = rhs_raw[i].q;
+            let mut acc = rhs_raw[i].c;
+            i += 1;
+            while i < rhs_raw.len() && rhs_raw[i].q == q && rhs_raw[i].p == p {
+                acc = acc.add(rhs_raw[i].c);
+                i += 1;
+            }
+            if !acc.is_zero() {
+                rhs_raw[write] = ModTerm { p, q, c: acc };
+                write += 1;
+            }
+        }
+        rhs_raw.truncate(write);
+    }
+
+    struct RhsAccum<S: ModScalar> {
+        // Fast zero-sort 2D accumulator for q < 32 and p < 16.
+        grid: [S; 32 * 16],
+        used_p: [u16; 32],
+        used_q: u32,
+        rhs_raw: Vec<ModTerm<S>>,
+    }
+
+    impl<S: ModScalar> RhsAccum<S> {
+        fn new() -> Self {
+            Self {
+                grid: [S::ZERO; 32 * 16],
+                used_p: [0; 32],
+                used_q: 0,
+                rhs_raw: Vec::with_capacity(256),
+            }
+        }
+    }
+
+    #[derive(Copy, Clone)]
+    struct CanonEntry {
+        code: u32,
+        kind: u8,
+        sign: i8,
+    }
+
+    /// Precomputed 4-way canonicalization table for all lengths `1..max_ord` when `base == 3`
+    /// (or built on the fly for other bases). Eliminates `canonicalize_digits` in the inner loop.
+    fn build_canon_lut(base: u32, max_ord: usize) -> Vec<Vec<CanonEntry>> {
+        let mut lut = Vec::with_capacity(max_ord);
+        lut.push(Vec::new());
+        let mut digits = [0u8; 16];
+        let mut sz = 1usize;
+        for len in 1..max_ord {
+            sz *= base as usize;
+            let mut layer = vec![
+                CanonEntry {
+                    code: 0,
+                    kind: 0,
+                    sign: 0,
+                };
+                sz
+            ];
+            for code in 0..sz {
+                let mut x = code as u32;
+                for i in (0..len).rev() {
+                    digits[i] = (x % base) as u8;
+                    x /= base;
+                }
+                let (c_code, kind, sign) = canonicalize_digits(&digits[..len], base);
+                layer[code] = CanonEntry {
+                    code: c_code,
+                    kind,
+                    sign,
+                };
+            }
+            lut.push(layer);
+        }
+        lut
+    }
+
+    fn canon_lut_base3_ord8() -> &'static [Vec<CanonEntry>] {
+        static LUT: std::sync::OnceLock<Vec<Vec<CanonEntry>>> = std::sync::OnceLock::new();
+        LUT.get_or_init(|| build_canon_lut(3, 8)).as_slice()
+    }
+
+    fn accumulate_splits_rhs<S: ModScalar>(
+        canon: &[u8],
+        dq: &[i32],
+        base: u32,
+        pows: &[u32; 16],
+        canon_lut: &[Vec<CanonEntry>],
+        memo: &[Vec<FlowSpan>],
+        arena: &[ModTerm<S>],
+        acc: &mut RhsAccum<S>,
+        use_grid: bool,
+    ) {
+        if !use_grid {
+            acc.rhs_raw.clear();
+        }
+        let n = canon.len();
+        let mut total_sum = 0i64;
+        let mut right_code = 0u32;
+        for &d in canon {
+            total_sum += i64::from(dq[d as usize]);
+            right_code = right_code * base + u32::from(d);
+        }
+        let mut left_sum = 0i64;
+        let mut left_code = 0u32;
+        for split in 1..n {
+            let d = canon[split - 1];
+            left_sum += i64::from(dq[d as usize]);
+            left_code = left_code * base + u32::from(d);
+            right_code -= u32::from(d) * pows[n - split];
+            let right_sum = total_sum - left_sum;
+            let sgn_diff = sgn_i64(left_sum) - sgn_i64(right_sum);
+            if sgn_diff == 0 {
+                continue;
+            }
+            let lc = canon_lut[split][left_code as usize];
+            if lc.sign == 0 {
+                continue;
+            }
+            let left_span = memo[split][lc.code as usize];
+            if left_span.len == 0 {
+                continue;
+            }
+            let rc = canon_lut[n - split][right_code as usize];
+            if rc.sign == 0 {
+                continue;
+            }
+            let right_span = memo[n - split][rc.code as usize];
+            if right_span.len == 0 {
+                continue;
+            }
+            let f_left = &arena[left_span.start as usize..(left_span.start + left_span.len) as usize];
+            let f_right =
+                &arena[right_span.start as usize..(right_span.start + right_span.len) as usize];
+            let scale = sgn_diff * i64::from(lc.sign) * i64::from(rc.sign);
+            if use_grid {
+                for ta in f_left {
+                    for tb in f_right {
+                        let c = ta.c.mul_scaled(tb.c, scale);
+                        if !c.is_zero() {
+                            let q = (ta.q + tb.q) as usize;
+                            let p = (ta.p + tb.p) as usize;
+                            let slot = (q << 4) | p;
+                            let bit = 1u16 << p;
+                            if (acc.used_p[q] & bit) == 0 {
+                                acc.used_p[q] |= bit;
+                                acc.used_q |= 1u32 << q;
+                                acc.grid[slot] = c;
+                            } else {
+                                acc.grid[slot] = acc.grid[slot].add(c);
+                            }
+                        }
+                    }
+                }
+            } else {
+                for ta in f_left {
+                    for tb in f_right {
+                        let c = ta.c.mul_scaled(tb.c, scale);
+                        if !c.is_zero() {
+                            acc.rhs_raw.push(ModTerm {
+                                p: ta.p + tb.p,
+                                q: ta.q + tb.q,
+                                c,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if !use_grid {
+            coalesce_rhs_in_place(&mut acc.rhs_raw);
+        }
+    }
+
+    fn integrate_mod_flow_grid<S: ModScalar>(
+        mu: u16,
+        acc: &mut RhsAccum<S>,
+        inv: &InvLut,
+        arena: &mut Vec<ModTerm<S>>,
+    ) -> FlowSpan {
+        let mut uq = acc.used_q;
+        if uq == 0 {
+            return FlowSpan::ZERO;
+        }
+        acc.used_q = 0;
+        let start_all = arena.len();
+        let mut mu_const = S::ZERO;
+        let mut mu_insert_pos: Option<usize> = None;
+        while uq != 0 {
+            let q = uq.trailing_zeros() as usize;
+            uq &= uq - 1;
+            let mut up = acc.used_p[q];
+            acc.used_p[q] = 0;
+            let row_base = q << 4;
+            if mu_insert_pos.is_none() && (q as u16) >= mu {
+                mu_insert_pos = Some(arena.len());
+            }
+            if q as u16 == mu {
+                while up != 0 {
+                    let p = up.trailing_zeros() as usize;
+                    up &= up - 1;
+                    let val = acc.grid[row_base | p];
+                    if !val.is_zero() {
+                        let p_next = (p + 1) as u16;
+                        let c = val.div_small(inv, i64::from(p_next));
+                        if !c.is_zero() {
+                            arena.push(ModTerm { p: p_next, q: mu, c });
+                        }
+                    }
+                }
+            } else {
+                let p_max = 15 - up.leading_zeros() as usize;
+                let alpha = (q as i64) - i64::from(mu);
+                let mut c = S::ZERO;
+                let group_out_start = arena.len();
+                for r in (0..=p_max).rev() {
+                    let b = if (up & (1u16 << r)) != 0 {
+                        acc.grid[row_base | r]
+                    } else {
+                        S::ZERO
+                    };
+                    let numer = if c.is_zero() {
+                        b
+                    } else {
+                        b.add(c.mul_u64((r + 1) as u64))
+                    };
+                    c = numer.div_small(inv, alpha);
+                    if !c.is_zero() {
+                        arena.push(ModTerm {
+                            p: r as u16,
+                            q: q as u16,
+                            c: c.neg(),
+                        });
+                    }
+                }
+                arena[group_out_start..].reverse();
+                if !c.is_zero() {
+                    mu_const = mu_const.add(c);
+                }
+            }
+        }
+        if !mu_const.is_zero() {
+            let pos = mu_insert_pos.unwrap_or(arena.len());
+            arena.insert(
+                pos,
+                ModTerm {
+                    p: 0,
+                    q: mu,
+                    c: mu_const,
+                },
+            );
+        }
+        FlowSpan {
+            start: start_all as u32,
+            len: (arena.len() - start_all) as u32,
+        }
+    }
+
+    fn integrate_zero_mode_grid<S: ModScalar>(acc: &mut RhsAccum<S>, inv: &InvLut) -> Option<S> {
+        let mut uq = acc.used_q;
+        if uq == 0 {
+            return Some(S::ZERO);
+        }
+        acc.used_q = 0;
+        let mut total = S::ZERO;
+        while uq != 0 {
+            let q = uq.trailing_zeros() as usize;
+            uq &= uq - 1;
+            let up = acc.used_p[q];
+            acc.used_p[q] = 0;
+            let row_base = q << 4;
+            if q == 0 {
+                let mut tmp = up;
+                while tmp != 0 {
+                    let p = tmp.trailing_zeros() as usize;
+                    tmp &= tmp - 1;
+                    if !acc.grid[row_base | p].is_zero() {
+                        while uq != 0 {
+                            let rq = uq.trailing_zeros() as usize;
+                            uq &= uq - 1;
+                            acc.used_p[rq] = 0;
+                        }
+                        return None;
+                    }
+                }
+                continue;
+            }
+            let p_max = 15 - up.leading_zeros() as usize;
+            let q_i64 = q as i64;
+            let mut c = S::ZERO;
+            for r in (0..=p_max).rev() {
+                let b = if (up & (1u16 << r)) != 0 {
+                    acc.grid[row_base | r]
+                } else {
+                    S::ZERO
+                };
+                let numer = if c.is_zero() {
+                    b
+                } else {
+                    b.add(c.mul_u64((r + 1) as u64))
+                };
+                c = numer.div_small(inv, q_i64);
+            }
+            total = total.add(c);
+        }
+        Some(total)
+    }
+
+    fn integrate_mod_flow<S: ModScalar>(
+        mu: u16,
+        rhs: &[ModTerm<S>],
+        inv: &InvLut,
+        arena: &mut Vec<ModTerm<S>>,
+    ) -> FlowSpan {
+        if rhs.is_empty() {
+            return FlowSpan::ZERO;
+        }
+        let start_all = arena.len();
+        let mut mu_const = S::ZERO;
+        let mut mu_insert_pos: Option<usize> = None;
+        let mut i = 0usize;
+        while i < rhs.len() {
+            let q = rhs[i].q;
+            let start = i;
+            while i < rhs.len() && rhs[i].q == q {
+                i += 1;
+            }
+            if mu_insert_pos.is_none() && q >= mu {
+                mu_insert_pos = Some(arena.len());
+            }
+            let group = &rhs[start..i];
+            if q == mu {
+                for t in group {
+                    let p_next = t.p + 1;
+                    let c = t.c.div_small(inv, i64::from(p_next));
+                    if !c.is_zero() {
+                        arena.push(ModTerm { p: p_next, q: mu, c });
+                    }
+                }
+            } else {
+                let alpha = i64::from(q) - i64::from(mu);
+                let mut idx = group.len();
+                let p_max = group[idx - 1].p;
+                let mut c = S::ZERO;
+                let group_out_start = arena.len();
+                for r in (0..=p_max).rev() {
+                    let mut b = S::ZERO;
+                    if idx > 0 && group[idx - 1].p == r {
+                        idx -= 1;
+                        b = group[idx].c;
+                    }
+                    let numer = if c.is_zero() {
+                        b
+                    } else {
+                        b.add(c.mul_u64(u64::from(r) + 1))
+                    };
+                    c = numer.div_small(inv, alpha);
+                    if !c.is_zero() {
+                        arena.push(ModTerm {
+                            p: r,
+                            q,
+                            c: c.neg(),
+                        });
+                    }
+                }
+                arena[group_out_start..].reverse();
+                if !c.is_zero() {
+                    mu_const = mu_const.add(c);
+                }
+            }
+        }
+        if !mu_const.is_zero() {
+            let pos = mu_insert_pos.unwrap_or(arena.len());
+            arena.insert(
+                pos,
+                ModTerm {
+                    p: 0,
+                    q: mu,
+                    c: mu_const,
+                },
+            );
+        }
+        FlowSpan {
+            start: start_all as u32,
+            len: (arena.len() - start_all) as u32,
+        }
+    }
+
+    fn integrate_zero_mode_mod<S: ModScalar>(rhs: &[ModTerm<S>], inv: &InvLut) -> Option<S> {
+        if rhs.is_empty() {
+            return Some(S::ZERO);
+        }
+        let mut total = S::ZERO;
+        let mut i = 0usize;
+        while i < rhs.len() {
+            let q = rhs[i].q;
+            let start = i;
+            while i < rhs.len() && rhs[i].q == q {
+                i += 1;
+            }
+            let group = &rhs[start..i];
+            if q == 0 {
+                if group.iter().any(|t| !t.c.is_zero()) {
+                    return None;
+                }
+                continue;
+            }
+            let q_i64 = i64::from(q);
+            let mut idx = group.len();
+            let p_max = group[idx - 1].p;
+            let mut c = S::ZERO;
+            for r in (0..=p_max).rev() {
+                let mut b = S::ZERO;
+                if idx > 0 && group[idx - 1].p == r {
+                    idx -= 1;
+                    b = group[idx].c;
+                }
+                let numer = if c.is_zero() {
+                    b
+                } else {
+                    b.add(c.mul_u64(u64::from(r) + 1))
+                };
+                c = numer.div_small(inv, q_i64);
+            }
+            total = total.add(c);
+        }
+        Some(total)
+    }
+
+    fn all_same_sgn_digits(digits: &[u8], dq: &[i32]) -> bool {
+        let first = sgn_i64(i64::from(dq[digits[0] as usize]));
+        digits[1..]
+            .iter()
+            .all(|&d| sgn_i64(i64::from(dq[d as usize])) == first)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dfs_intermediate<S: ModScalar>(
+        dq: &[i32],
+        base: u32,
+        pows: &[u32; 16],
+        canon_lut: &[Vec<CanonEntry>],
+        min_n: i64,
+        max_n: i64,
+        target_len: usize,
+        max_order: usize,
+        depth: usize,
+        cur_sum: i64,
+        cur_code: u32,
+        cur_digits: &mut [u8],
+        memo: &mut [Vec<FlowSpan>],
+        arena: &mut Vec<ModTerm<S>>,
+        limit_cache: &mut [Option<Option<Rational>>],
+        entries: &mut Vec<(Vec<i32>, Rational)>,
+        acc: &mut RhsAccum<S>,
+        use_grid: bool,
+        inv: &InvLut,
+    ) -> Option<()> {
+        let rem = (max_order - depth) as i64;
+        if cur_sum + rem * min_n > 0 || cur_sum + rem * max_n < 0 {
+            return Some(());
+        }
+        if depth == target_len {
+            let digits = &cur_digits[..target_len];
+            let ce = canon_lut[target_len][cur_code as usize];
+            if ce.sign == 0 {
+                return Some(());
+            }
+            let code = ce.code;
+            let mut span = memo[target_len][code as usize];
+            if !span.is_computed() {
+                let mut canon_buf = [0u8; 16];
+                write_canon_digits(digits, ce.kind, (base - 1) as u8, &mut canon_buf);
+                let canon = &canon_buf[..target_len];
+                span = if target_len == 1 {
+                    let start = arena.len() as u32;
+                    let q = dq[canon[0] as usize].unsigned_abs() as u16;
+                    arena.push(ModTerm {
+                        p: 0,
+                        q,
+                        c: S::ONE,
+                    });
+                    FlowSpan { start, len: 1 }
+                } else if all_same_sgn_digits(canon, dq) {
+                    FlowSpan::ZERO
+                } else {
+                    let mu = canon
+                        .iter()
+                        .map(|&d| i64::from(dq[d as usize]))
+                        .sum::<i64>()
+                        .unsigned_abs() as u16;
+                    accumulate_splits_rhs(
+                        canon, dq, base, pows, canon_lut, memo, arena, acc, use_grid,
+                    );
+                    if use_grid {
+                        integrate_mod_flow_grid(mu, acc, inv, arena)
+                    } else {
+                        integrate_mod_flow(mu, &acc.rhs_raw, inv, arena)
+                    }
+                };
+                memo[target_len][code as usize] = span;
+            }
+            if cur_sum == 0 {
+                let c_opt = if let Some(cached) = &limit_cache[code as usize] {
+                    cached.clone()
+                } else {
+                    let slice = &arena[span.start as usize..(span.start + span.len) as usize];
+                    let mut val = S::ZERO;
+                    for t in slice {
+                        if t.q > 0 {
+                            break;
+                        }
+                        if !t.c.is_zero() {
+                            if t.p > 0 {
+                                return None;
+                            }
+                            val = t.c;
+                        }
+                    }
+                    let computed = if val.is_zero() {
+                        None
+                    } else {
+                        Some(val.to_verified_rational()?)
+                    };
+                    limit_cache[code as usize] = Some(computed.clone());
+                    computed
+                };
+                if let Some(c_canon) = c_opt {
+                    let c = if ce.sign < 0 { -c_canon } else { c_canon };
+                    let seq: Vec<i32> = digits.iter().map(|&d| dq[d as usize]).collect();
+                    entries.push((seq, c));
+                }
+            }
+            return Some(());
+        }
+        let next_base = cur_code * base;
+        for d in 0..(base as u8) {
+            cur_digits[depth] = d;
+            dfs_intermediate(
+                dq,
+                base,
+                pows,
+                canon_lut,
+                min_n,
+                max_n,
+                target_len,
+                max_order,
+                depth + 1,
+                cur_sum + i64::from(dq[d as usize]),
+                next_base + u32::from(d),
+                cur_digits,
+                memo,
+                arena,
+                limit_cache,
+                entries,
+                acc,
+                use_grid,
+                inv,
+            )?;
+        }
+        Some(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dfs_top<S: ModScalar>(
+        dq: &[i32],
+        base: u32,
+        pows: &[u32; 16],
+        canon_lut: &[Vec<CanonEntry>],
+        min_n: i64,
+        max_n: i64,
+        max_order: usize,
+        depth: usize,
+        cur_sum: i64,
+        cur_digits: &mut [u8],
+        memo: &[Vec<FlowSpan>],
+        arena: &[ModTerm<S>],
+        top_cache: &mut FxHashMap<u32, Option<Rational>>,
+        entries: &mut Vec<(Vec<i32>, Rational)>,
+        acc: &mut RhsAccum<S>,
+        use_grid: bool,
+        inv: &InvLut,
+    ) -> Option<()> {
+        let rem = (max_order - depth) as i64;
+        if cur_sum + rem * min_n > 0 || cur_sum + rem * max_n < 0 {
+            return Some(());
+        }
+        if depth + 1 == max_order {
+            let needed = -cur_sum;
+            if let Ok(needed_i32) = i32::try_from(needed)
+                && let Ok(d_idx) = dq.binary_search(&needed_i32)
+            {
+                cur_digits[depth] = d_idx as u8;
+                let digits = &cur_digits[..max_order];
+                let (code, kind, sym_sign) = canonicalize_digits(digits, base);
+                if sym_sign == 0 {
+                    return Some(());
+                }
+                let c_opt = if let Some(cached) = top_cache.get(&code) {
+                    cached.clone()
+                } else {
+                    let mut canon_buf = [0u8; 16];
+                    write_canon_digits(digits, kind, (base - 1) as u8, &mut canon_buf);
+                    let canon = &canon_buf[..max_order];
+                    let computed = if max_order == 1 {
+                        Some(Rational::one())
+                    } else if all_same_sgn_digits(canon, dq) {
+                        None
+                    } else {
+                        accumulate_splits_rhs(
+                            canon, dq, base, pows, canon_lut, memo, arena, acc, use_grid,
+                        );
+                        let val = if use_grid {
+                            integrate_zero_mode_grid(acc, inv)?
+                        } else {
+                            integrate_zero_mode_mod(&acc.rhs_raw, inv)?
+                        };
+                        if val.is_zero() {
+                            None
+                        } else {
+                            Some(val.to_verified_rational()?)
+                        }
+                    };
+                    top_cache.insert(code, computed.clone());
+                    computed
+                };
+                if let Some(c_canon) = c_opt {
+                    let c = if sym_sign < 0 { -c_canon } else { c_canon };
+                    let seq: Vec<i32> = digits.iter().map(|&d| dq[d as usize]).collect();
+                    entries.push((seq, c));
+                }
+            }
+            return Some(());
+        }
+        for d in 0..(base as u8) {
+            cur_digits[depth] = d;
+            dfs_top(
+                dq,
+                base,
+                pows,
+                canon_lut,
+                min_n,
+                max_n,
+                max_order,
+                depth + 1,
+                cur_sum + i64::from(dq[d as usize]),
+                cur_digits,
+                memo,
+                arena,
+                top_cache,
+                entries,
+                acc,
+                use_grid,
+                inv,
+            )?;
+        }
+        Some(())
+    }
+
+    fn run_with_scalar<S: ModScalar>(
+        dq: &[i32],
+        max_ord: usize,
+        pows: &[u32; 16],
+        canon_lut: &[Vec<CanonEntry>],
+        use_grid: bool,
+        inv: &InvLut,
+    ) -> Option<Vec<CoeffTable>> {
+        let base = dq.len();
+        let min_n = i64::from(dq[0]);
+        let max_n = i64::from(dq[base - 1]);
+        let mut tables = Vec::with_capacity(max_ord + 1);
+        tables.push(CoeffTable {
+            order: 0,
+            entries: vec![(Vec::new(), Rational::one())],
+        });
+
+        let mut memo: Vec<Vec<FlowSpan>> = Vec::with_capacity(max_ord);
+        memo.push(Vec::new());
+        let mut sz = 1usize;
+        for _ in 1..max_ord {
+            sz *= base;
+            memo.push(vec![FlowSpan::UNCOMPUTED; sz]);
+        }
+        let mut arena: Vec<ModTerm<S>> = Vec::with_capacity(8192);
+        let mut acc = RhsAccum::<S>::new();
+        let mut cur_digits = [0u8; 16];
+
+        for r in 1..max_ord {
+            let mut limit_cache: Vec<Option<Option<Rational>>> = vec![None; memo[r].len()];
+            let mut entries = Vec::new();
+            dfs_intermediate(
+                dq,
+                base as u32,
+                pows,
+                canon_lut,
+                min_n,
+                max_n,
+                r,
+                max_ord,
+                0,
+                0,
+                0,
+                &mut cur_digits,
+                &mut memo,
+                &mut arena,
+                &mut limit_cache,
+                &mut entries,
+                &mut acc,
+                use_grid,
+                inv,
+            )?;
+            debug_assert!(entries.windows(2).all(|w| w[0].0 < w[1].0));
+            tables.push(CoeffTable {
+                order: r as u32,
+                entries,
+            });
+        }
+
+        let mut top_cache: FxHashMap<u32, Option<Rational>> =
+            FxHashMap::with_hasher(FxBuildHasher);
+        let mut top_entries = Vec::new();
+        dfs_top(
+            dq,
+            base as u32,
+            pows,
+            canon_lut,
+            min_n,
+            max_n,
+            max_ord,
+            0,
+            0,
+            &mut cur_digits,
+            &memo,
+            &arena,
+            &mut top_cache,
+            &mut top_entries,
+            &mut acc,
+            use_grid,
+            inv,
+        )?;
+        debug_assert!(top_entries.windows(2).all(|w| w[0].0 < w[1].0));
+        tables.push(CoeffTable {
+            order: max_ord as u32,
+            entries: top_entries,
+        });
+        Some(tables)
+    }
+
+    pub(super) fn try_compute(dq: &[i32], max_ord: usize) -> Option<Vec<CoeffTable>> {
+        if max_ord == 0 || max_ord > 12 {
+            return None;
+        }
+        let base = dq.len();
+        if !(2..=15).contains(&base) {
+            return None;
+        }
+        // Require symmetric `dq` so `-dq[i] == dq[base - 1 - i]`.
+        for i in 0..base {
+            if dq[i].checked_neg() != Some(dq[base - 1 - i]) {
+                return None;
+            }
+        }
+        let max_abs = dq[base - 1].unsigned_abs() as usize;
+        if max_abs.saturating_mul(max_ord) > 250 {
+            return None;
+        }
+        let max_layer_size = base.checked_pow((max_ord - 1) as u32)?;
+        if max_layer_size > 200_000 {
+            return None;
+        }
+
+        let inv = InvLut::global();
+        let use_grid = max_abs.saturating_mul(max_ord) < 32 && max_ord < 16;
+        let mut pows = [1u32; 16];
+        for i in 1..16 {
+            pows[i] = pows[i - 1].saturating_mul(base as u32);
+        }
+        let owned_lut;
+        let canon_lut: &[Vec<CanonEntry>] = if base == 3 && max_ord <= 8 {
+            canon_lut_base3_ord8()
+        } else {
+            owned_lut = build_canon_lut(base as u32, max_ord);
+            &owned_lut
+        };
+        if max_ord <= 8 && max_abs <= 2 {
+            run_with_scalar::<SingleMod>(dq, max_ord, &pows, canon_lut, use_grid, inv)
+        } else {
+            run_with_scalar::<ModRat>(dq, max_ord, &pows, canon_lut, use_grid, inv)
+        }
+    }
+}
+
 /// Compute all dimensionless pCUT [`CoeffTable`]s for orders `0..=max_order` over `allowed_delta_q`.
 ///
 /// Entries in each table satisfy $M(m) = \sum m_i = 0$ and $C(m) \neq 0$, sorted
@@ -1117,6 +2338,9 @@ fn dfs_top_layer(
 pub fn compute_pcut_tables(allowed_delta_q: &[i32], max_order: u32) -> Vec<CoeffTable> {
     let dq = canonical_delta_q(allowed_delta_q);
     let max_ord = max_order as usize;
+    if let Some(tables) = mod_pcut::try_compute(&dq, max_ord) {
+        return tables;
+    }
     let mut tables = Vec::with_capacity(max_ord + 1);
     tables.push(CoeffTable {
         order: 0,
@@ -1146,7 +2370,7 @@ pub fn compute_pcut_tables(allowed_delta_q: &[i32], max_order: u32) -> Vec<Coeff
     let mut scratch = SolverScratch::new();
 
     for r in 1..max_ord {
-        let mut limit_cache: FxHashMap<SeqKey, Option<Rational>> =
+        let mut limit_cache: FxHashMap<SeqKey, Option<FastRat>> =
             FxHashMap::with_hasher(FxBuildHasher);
         let mut entries = Vec::new();
         dfs_intermediate_layer(
@@ -1170,7 +2394,7 @@ pub fn compute_pcut_tables(allowed_delta_q: &[i32], max_order: u32) -> Vec<Coeff
         });
     }
 
-    let mut top_cache: FxHashMap<SeqKey, Option<Rational>> = FxHashMap::with_hasher(FxBuildHasher);
+    let mut top_cache: FxHashMap<SeqKey, Option<FastRat>> = FxHashMap::with_hasher(FxBuildHasher);
     let mut top_entries = Vec::new();
     dfs_top_layer(
         &dq,

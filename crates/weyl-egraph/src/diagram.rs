@@ -677,56 +677,101 @@ pub fn apply(
             let rule = rules
                 .get(rule)
                 .ok_or_else(|| format!("there is no rule {rule}"))?;
-            let (source, target) = if reversed {
-                (&rule.rhs, &rule.lhs)
-            } else {
-                (&rule.lhs, &rule.rhs)
-            };
             let boundaries = signature.boundaries(diagram);
             let wires = boundaries
                 .get(at)
                 .ok_or_else(|| format!("there is no layer boundary {at}"))?;
-            let width = source.dom.len();
-            if left + width > wires.len() || wires[left..left + width] != source.dom[..] {
-                return Err(format!(
-                    "`{}` does not occur at layer {at} after {left} wires",
-                    rule.name
-                ));
-            }
-            let (context_left, context_right) =
-                (wires[..left].to_vec(), wires[left + width..].to_vec());
-            let placed = signature.whisker(&context_left, source, &context_right);
-            let count = source.layers.len();
-            if diagram.layers.len() < at + count
-                || diagram.layers[at..at + count] != placed.layers[..]
-            {
-                return Err(format!(
-                    "`{}` does not occur at layer {at} after {left} wires",
-                    rule.name
-                ));
-            }
-            let replacement = signature.whisker(&context_left, target, &context_right);
-            let mut layers = diagram.layers[..at].to_vec();
-            layers.extend(replacement.layers);
-            layers.extend_from_slice(&diagram.layers[at + count..]);
-            Ok((
-                Diagram {
-                    dom: diagram.dom.clone(),
-                    layers,
-                },
-                Focus {
-                    at,
-                    before: count,
-                    after: target.layers.len(),
-                    left: context_left,
-                    right: context_right,
-                },
-            ))
+            apply_rule_with_wires(signature, rule, reversed, diagram, at, left, wires)
         }
     }
 }
 
 /// A derivation: a start and the steps taken from it.
+
+/// Check whether `source` whiskered by `(context_left, context_right)` matches
+/// `diagram.layers[at..at + source.layers.len()]` without allocating a whiskered `Diagram`.
+fn matches_whiskered(
+    diagram: &Diagram,
+    at: usize,
+    context_left: &[Obj],
+    source: &Diagram,
+    context_right: &[Obj],
+) -> bool {
+    let count = source.layers.len();
+    if diagram.layers.len() < at + count {
+        return false;
+    }
+    let cl = context_left.len();
+    let cr = context_right.len();
+    for (dl, sl) in diagram.layers[at..at + count].iter().zip(&source.layers) {
+        if dl.node != sl.node
+            || dl.left.len() != cl + sl.left.len()
+            || dl.right.len() != sl.right.len() + cr
+        {
+            return false;
+        }
+        if dl.left[..cl] != *context_left
+            || dl.left[cl..] != sl.left[..]
+            || dl.right[..sl.right.len()] != sl.right[..]
+            || dl.right[sl.right.len()..] != *context_right
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn apply_rule_with_wires(
+    signature: &Signature,
+    rule: &Rule,
+    reversed: bool,
+    diagram: &Diagram,
+    at: usize,
+    left: usize,
+    wires: &[Obj],
+) -> Result<(Diagram, Focus), String> {
+    let (source, target) = if reversed {
+        (&rule.rhs, &rule.lhs)
+    } else {
+        (&rule.lhs, &rule.rhs)
+    };
+    let width = source.dom.len();
+    if left + width > wires.len() || wires[left..left + width] != source.dom[..] {
+        return Err(format!(
+            "`{}` does not occur at layer {at} after {left} wires",
+            rule.name
+        ));
+    }
+    let context_left = &wires[..left];
+    let context_right = &wires[left + width..];
+    if !matches_whiskered(diagram, at, context_left, source, context_right) {
+        return Err(format!(
+            "`{}` does not occur at layer {at} after {left} wires",
+            rule.name
+        ));
+    }
+    let count = source.layers.len();
+    let context_left_vec = context_left.to_vec();
+    let context_right_vec = context_right.to_vec();
+    let replacement = signature.whisker(&context_left_vec, target, &context_right_vec);
+    let mut layers = Vec::with_capacity(diagram.layers.len() - count + replacement.layers.len());
+    layers.extend_from_slice(&diagram.layers[..at]);
+    layers.extend(replacement.layers);
+    layers.extend_from_slice(&diagram.layers[at + count..]);
+    Ok((
+        Diagram {
+            dom: diagram.dom.clone(),
+            layers,
+        },
+        Focus {
+            at,
+            before: count,
+            after: target.layers.len(),
+            left: context_left_vec,
+            right: context_right_vec,
+        },
+    ))
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Proof {
     pub start: Diagram,
@@ -859,7 +904,15 @@ fn neighbours(
                         at,
                         left,
                     };
-                    if let Ok((next, _)) = apply(signature, rules, diagram, step) {
+                    if let Ok((next, _)) = apply_rule_with_wires(
+                        signature,
+                        &rules[rule],
+                        reversed,
+                        diagram,
+                        at,
+                        left,
+                        wires,
+                    ) {
                         out.push((step, next));
                     }
                 }

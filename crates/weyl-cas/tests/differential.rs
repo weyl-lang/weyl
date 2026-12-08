@@ -61,7 +61,7 @@ fn sort_merge_agrees_with_the_hash_table_reference() {
         // Strictly increasing keys: sorted, and no like terms left.
         let keys: Vec<_> = sorted
             .iter()
-            .map(|r| (r.mono.clone(), r.is_imaginary()))
+            .map(|r| (r.mono.to_vec(), r.is_imaginary()))
             .collect();
         assert!(keys.windows(2).all(|w| w[0] < w[1]));
         assert!(
