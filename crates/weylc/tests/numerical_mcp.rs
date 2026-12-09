@@ -51,8 +51,8 @@ fn numerical_workloads_keep_their_structure_through_native_scheduling() {
     assert_eq!(graph["kernels"][0]["sdp"]["blocks"][0]["dimension"], 2);
     assert_eq!(graph["kernels"][1]["program"]["inputs"][0]["name"], "left");
     let passes = call("weyl.passes.list", json!({}));
-    assert_eq!(passes.as_array().unwrap().len(), 1);
-    assert_eq!(passes[0]["name"], "aot.optimize");
+    assert_eq!(passes["passes"].as_array().unwrap().len(), 1);
+    assert_eq!(passes["passes"][0]["name"], "aot.optimize");
     let result=call("weyl.schedule.submit",json!({"schema":"weyl.action","kind":"schedule.submit","graph":graph["graph"],"budget":{"wall_minutes":1},"plan":[{"node":"aot.optimize","params":{"kernels":[0,1],"search":{"candidates":[{"optimization":"O0"},{"optimization":"O2"}],"workloads":[{"kernel":0,"input":[2.]},{"kernel":1,"input":[1.,1.,2.,2.,-1.,1.,0.25,-0.5]}],"objective":"execution_time","repetitions":10,"wall_seconds":30}}}]}))["result"].clone();
     assert_eq!(result["status"], "completed", "{result}");
     let telemetry = call("weyl.run.telemetry", json!({"run_id":result["run_id"]}));

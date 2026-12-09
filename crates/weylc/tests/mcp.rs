@@ -45,8 +45,8 @@ fn neural_session_keeps_policy_fixed_and_replays_evaluator_provenance() {
     let graph = session.call_tool("weyl.graph.inspect", &json!({})).unwrap();
     assert_eq!(graph["neural"]["model"], "radial-demo");
     let passes = session.call_tool("weyl.passes.list", &json!({})).unwrap();
-    assert_eq!(passes.as_array().unwrap().len(), 1);
-    assert_eq!(passes[0]["name"], "neural.evaluate");
+    assert_eq!(passes["passes"].as_array().unwrap().len(), 1);
+    assert_eq!(passes["passes"][0]["name"], "neural.evaluate");
     let mut action = json!({ "schema": "weyl.action", "kind": "schedule.submit", "graph": session.graph_id(),
         "budget": { "wall_minutes": 1 }, "plan": [{ "node": "neural.evaluate", "params": { "indices": [1,0], "gate": {} } }] });
     assert!(
@@ -98,7 +98,7 @@ fn ibp_session_selects_a_pivot_plan_and_replays_the_fixed_input() {
     assert_eq!(graph["ibp"]["integrals"], json!(["I1", "I2", "I3", "I4"]));
     let passes = session.call_tool("weyl.passes.list", &json!({})).unwrap();
     assert!(
-        passes
+        passes["passes"]
             .as_array()
             .unwrap()
             .iter()
@@ -248,7 +248,7 @@ async fn stdio_transport_speaks_json_rpc() {
     )
     .await;
     let called = recv(&mut reader).await;
-    let passes = &called["result"]["structuredContent"];
+    let passes = &called["result"]["structuredContent"]["passes"];
     let names: Vec<&str> = passes
         .as_array()
         .unwrap()

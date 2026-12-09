@@ -971,7 +971,8 @@ impl McpSession {
                     })),
                 }))
             }
-            "weyl.passes.list" => Ok(json!(
+            // MCP `structuredContent` must be a JSON object, so the list is wrapped.
+            "weyl.passes.list" => Ok(json!({ "passes":
                 HeuristicScheduler::new()
                     .available_passes()
                     .into_iter()
@@ -986,7 +987,7 @@ impl McpSession {
                     })
                     .map(|d| json!({ "name": d.name, "params_schema": d.params_schema }))
                     .collect::<Vec<_>>()
-            )),
+            })),
             "weyl.schedule.submit" => {
                 let action: ActionEnvelope = serde_json::from_value(args.clone())
                     .map_err(|e| format!("not a {ACTION_SCHEMA} action: {e}"))?;
