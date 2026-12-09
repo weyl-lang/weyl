@@ -403,7 +403,6 @@ pub fn effective_hamiltonian<F: FlowField>(
 }
 
 #[cfg(test)]
-#[allow(clippy::needless_range_loop)]
 mod tests {
     use weyl_num::Rational;
 
@@ -488,8 +487,8 @@ mod tests {
             // |ψ_n⟩ = R (V|ψ_{n−1}⟩ − Σ_{k=1}^{n} E_k |ψ_{n−k}⟩), R = Q / (E₀ − H₀)
             let mut next = v_psi;
             for k in 1..=order {
-                for i in 0..n {
-                    next[i] = next[i].sub(&energies[k - 1].mul(&psi[order - k][i]));
+                for (i, x) in next.iter_mut().enumerate() {
+                    *x = x.sub(&energies[k - 1].mul(&psi[order - k][i]));
                 }
             }
             for (i, x) in next.iter_mut().enumerate() {
@@ -526,8 +525,9 @@ mod tests {
         let h_eff = effective_hamiltonian(&levels, &v, 5, &chamber).unwrap();
         for state in 0..4 {
             let expected = rayleigh_schroedinger(&levels, &v, state, 5);
-            for (k, e) in expected.iter().enumerate() {
-                assert_eq!(&h_eff[k][state][state], e, "state {state}, order {}", k + 1);
+            assert_eq!(expected.len(), h_eff.len(), "state {state}: order count");
+            for (k, (matrix, e)) in h_eff.iter().zip(&expected).enumerate() {
+                assert_eq!(&matrix[state][state], e, "state {state}, order {}", k + 1);
             }
         }
         // The spectrum is nondegenerate, so the effective Hamiltonian is diagonal.
@@ -549,9 +549,9 @@ mod tests {
             .map(|row| row.iter().map(|x| q(*x, 1)).collect())
             .collect();
         let h_q = effective_hamiltonian(&levels_q, &v_q, 5, &()).unwrap();
-        for k in 0..5 {
-            for i in 0..4 {
-                assert_eq!(h_eff[k][i][i].eval(&at).unwrap(), h_q[k][i][i]);
+        for (h_eff_order, h_q_order) in h_eff.iter().zip(&h_q) {
+            for (i, (h_eff_row, h_q_row)) in h_eff_order.iter().zip(h_q_order).enumerate() {
+                assert_eq!(h_eff_row[i].eval(&at).unwrap(), h_q_row[i]);
             }
         }
     }
@@ -580,8 +580,8 @@ mod tests {
             .unwrap();
         for side in [&below, &above] {
             let expected = rayleigh_schroedinger(&levels, &v, 0, 3);
-            for k in 0..3 {
-                assert_eq!(side[k][0][0], expected[k]);
+            for (side_order, expected_order) in side.iter().zip(&expected) {
+                assert_eq!(side_order[0][0], *expected_order);
             }
         }
     }
@@ -600,41 +600,41 @@ mod tests {
         let chamber = Chamber::new(q(2, 1), q(3, 1)).unwrap();
         let h_eff = effective_hamiltonian(&levels, &v, 4, &chamber).unwrap();
         for matrix in &h_eff {
-            for i in 0..4 {
-                for k in 0..4 {
-                    assert_eq!(matrix[i][k], matrix[k][i], "symmetric");
+            for (i, row) in matrix.iter().enumerate() {
+                for (k, x) in row.iter().enumerate() {
+                    assert_eq!(x, &matrix[k][i], "symmetric");
                     if levels[i] != levels[k] {
-                        assert!(matrix[i][k].is_zero(), "block diagonal");
+                        assert!(x.is_zero(), "block diagonal");
                     }
                 }
             }
         }
         // (H₂)_{ab} = −Σ_n V_{an} V_{nb} / E_n on the doublet.
-        for a in 0..2 {
-            for b in 0..2 {
+        for (a, row) in h_eff[1].iter().enumerate().take(2) {
+            for (b, actual) in row.iter().enumerate().take(2) {
                 let mut expected = c(0, 1);
-                for n in 2..4 {
-                    expected = expected.sub(&v[a][n].mul(&v[n][b]).mul(&levels[n].inv().unwrap()));
+                for (n, level_n) in levels.iter().enumerate().skip(2) {
+                    expected = expected.sub(&v[a][n].mul(&v[n][b]).mul(&level_n.inv().unwrap()));
                 }
-                assert_eq!(h_eff[1][a][b], expected);
+                assert_eq!(actual, &expected);
             }
         }
         // Third order on the doublet, by the standard formula with the level shift
         // absent (the doublet has no first-order splitting here):
         // (H₃)_{ab} = Σ_{n,m} V_{an} V_{nm} V_{mb} / (E_n E_m).
-        for a in 0..2 {
-            for b in 0..2 {
+        for (a, row) in h_eff[2].iter().enumerate().take(2) {
+            for (b, actual) in row.iter().enumerate().take(2) {
                 let mut expected = c(0, 1);
-                for n in 2..4 {
-                    for m in 2..4 {
+                for (n, level_n) in levels.iter().enumerate().skip(2) {
+                    for (m, level_m) in levels.iter().enumerate().skip(2) {
                         let term = v[a][n]
                             .mul(&v[n][m])
                             .mul(&v[m][b])
-                            .mul(&levels[n].mul(&levels[m]).inv().unwrap());
+                            .mul(&level_n.mul(level_m).inv().unwrap());
                         expected = expected.add(&term);
                     }
                 }
-                assert_eq!(h_eff[2][a][b], expected);
+                assert_eq!(actual, &expected);
             }
         }
     }

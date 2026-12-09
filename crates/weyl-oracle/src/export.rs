@@ -106,15 +106,26 @@ fn at_json(at: &BTreeMap<SmolStr, Rational>) -> Value {
     )
 }
 
-/// The document shared by both exports; `extra` adds fields at the top level.
-#[allow(clippy::too_many_arguments)]
-fn document(
-    model: &MicroModel,
-    model_name: &str,
+/// Shared model and reduction inputs for an export document.
+struct DocumentContext<'a> {
+    model: &'a MicroModel,
+    model_name: &'a str,
     l: u32,
     w: u32,
-    red: &Reduced,
-    z_loops: &[ZLoop],
+    red: &'a Reduced,
+    z_loops: &'a [ZLoop],
+}
+
+/// The document shared by both exports; `extra` adds fields at the top level.
+fn document(
+    DocumentContext {
+        model,
+        model_name,
+        l,
+        w,
+        red,
+        z_loops,
+    }: DocumentContext<'_>,
     blocks: &[Block<'_>],
     points: &[Point],
     extra: Map<String, Value>,
@@ -345,12 +356,14 @@ pub fn export_model(
         })
         .collect();
     document(
-        &model,
-        &sir.name,
-        l,
-        w,
-        &red,
-        z_loops,
+        DocumentContext {
+            model: &model,
+            model_name: &sir.name,
+            l,
+            w,
+            red: &red,
+            z_loops,
+        },
         &blocks,
         &[Point { t: None, at }],
         Map::new(),
@@ -406,12 +419,14 @@ pub fn export_claim(claim: &EdClaim) -> Result<Vec<Value>, String> {
             json!(ray.iter().map(ToString::to_string).collect::<Vec<_>>()),
         );
         docs.push(document(
-            &model,
-            &claim.sir.name,
-            claim.size_l,
-            claim.height_w,
-            &setup.red,
-            &claim.z_loops,
+            DocumentContext {
+                model: &model,
+                model_name: &claim.sir.name,
+                l: claim.size_l,
+                w: claim.height_w,
+                red: &setup.red,
+                z_loops: &claim.z_loops,
+            },
             &blocks,
             &points,
             extra,

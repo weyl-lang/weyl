@@ -161,7 +161,7 @@ fn the_expansion_trait_streams_a_cluster_in_any_field() {
     assert_eq!(stream.len(), amps.vacuum.len());
     let p = PrimeId(0);
     for record in stream.iter() {
-        let Some(SeriesKey::Vacuum(mono)) = SeriesKey::decode(&record.mono) else {
+        let Some(SeriesKey::Vacuum(mono)) = SeriesKey::decode(record.mono) else {
             panic!("not a vacuum term");
         };
         let value = &amps.vacuum[&mono];
@@ -188,7 +188,7 @@ fn the_expansion_trait_streams_a_cluster_in_any_field() {
     let hop = hop.finish();
     assert!(!hop.is_empty());
     assert!(hop.iter().all(|r| matches!(
-        SeriesKey::decode(&r.mono),
+        SeriesKey::decode(r.mono),
         Some(SeriesKey::Hopping { delta: 1, .. })
     )));
 }
@@ -320,6 +320,19 @@ fn a_memory_budget_too_small_for_the_search_is_an_error_not_a_wrong_series() {
         ..EvalOpts::default()
     };
     assert!(evaluate(&stage_b_roles(), 6, &opts).is_ok());
+}
+
+#[test]
+fn released_sibling_maps_do_not_consume_the_later_search_budget() {
+    // One worker makes the budget independent of host parallelism.
+    let opts = EvalOpts {
+        mem_bytes: Some(425_664),
+        threads: Some(1),
+        ..EvalOpts::default()
+    };
+    let (vs, hs) = evaluate(&stage_b_roles(), 6, &opts).unwrap();
+    assert_eq!(vs.reached, 6);
+    assert_eq!(hs.reached, 6);
 }
 
 // ---------------------------------------------------------------------------------------

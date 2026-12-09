@@ -1,5 +1,5 @@
-//! Builds the optional foreign parts: the C++ bridge to Eigen (`eigen`) and the
-//! `bindgen` bindings to LAPACK's Fortran ABI (`lapack`).
+//! Builds the optional C++ bridge to Eigen (`eigen`) and configures LAPACK linking
+//! (`lapack`).
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -28,14 +28,6 @@ fn main() {
 
     #[cfg(feature = "lapack")]
     {
-        let out = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("set by cargo"));
-        bindgen::Builder::default()
-            .header("cabi/lapack_abi.h")
-            .allowlist_function("dsyev_")
-            .generate()
-            .expect("bindgen on cabi/lapack_abi.h")
-            .write_to_file(out.join("lapack_abi.rs"))
-            .expect("write the bindings");
         if let Ok(dirs) = std::env::var("WEYL_LAPACK_LIB_DIR") {
             // DT_RPATH rather than DT_RUNPATH: the loader searches a DT_RPATH for the
             // dependencies of everything this library loads, so liblapack finds its own
@@ -48,6 +40,5 @@ fn main() {
         }
         println!("cargo:rustc-link-lib=dylib=lapack");
         println!("cargo:rustc-link-lib=dylib=blas");
-        println!("cargo:rerun-if-changed=cabi/lapack_abi.h");
     }
 }

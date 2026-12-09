@@ -601,7 +601,11 @@ define r ≔ 1 / M");
             "{TORIC_BENCHMARK}\nestimate (x_c, zν) from Δ at κ₁ = 1/100, J = 1 by dlog-Padé in x\n\
              require uncertainty of x_c at J = 1, κ₁ = 1/100 < 10⁻³\n"
         );
-        assert!(!messages(&src).contains("not defined"), "{}", messages(&src));
+        assert!(
+            !messages(&src).contains("not defined"),
+            "{}",
+            messages(&src)
+        );
     }
 
     #[test]

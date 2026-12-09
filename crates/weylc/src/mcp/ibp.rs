@@ -134,14 +134,14 @@ impl McpSession {
                 }
                 telemetry.ir.terms_peak = reduction.statistics.peak_nonzeros as u64;
                 let kernels = vec![reduction.kernel.clone()];
-                #[allow(unused_mut)]
-                let mut result = json!({ "run_id": run_id, "status": "ok", "ibp": reduction,
+                let result = json!({ "run_id": run_id, "status": "ok", "ibp": reduction,
                     "selected_ibp_plan": selected, "kernels": numerical_kernels(&kernels) });
-                #[allow(unused_mut)]
-                let mut accepted = json!({ "ibp_plan": selected });
+                let accepted = json!({ "ibp_plan": selected });
                 self.ibp_reports.insert(run_id.clone(), report);
                 #[cfg(feature = "mlir")]
-                if let Some(mut params) = native {
+                let (result, accepted) = if let Some(mut params) = native {
+                    let mut result = result;
+                    let mut accepted = accepted;
                     let remaining = Duration::from_secs(budget.wall_minutes.saturating_mul(60))
                         .saturating_sub(started.0.elapsed());
                     let used = process_cpu_ms()
@@ -167,7 +167,10 @@ impl McpSession {
                     }
                     result["aot"] = native_result.clone();
                     accepted["aot"] = native_result;
-                }
+                    (result, accepted)
+                } else {
+                    (result, accepted)
+                };
                 self.record(
                     action,
                     Some(accepted),

@@ -1490,8 +1490,7 @@ impl Elaborator {
             .symmetric_states
             .iter()
             .find(|state| state.name == q.state)
-            .and_then(|state| self.spin_groups.iter().find(|g| g.name == state.group))
-            .cloned();
+            .and_then(|state| self.spin_groups.iter().find(|g| g.name == state.group));
         let Some(group) = group else {
             self.sym_error(
                 DiagCode::E0530,
@@ -1508,24 +1507,26 @@ impl Elaborator {
         };
         let forbidden = group.forbids(&q.quantity, &combination);
         let allowed_total = group.independent_components(&q.quantity);
+        let group_order = group.order();
+        let group_name = group.name.clone();
         match (wants_zero, forbidden) {
             (true, false) => self.sym_error(
                 DiagCode::E0530,
                 span,
-                format!("`{}` is not forced to vanish by `{}`", lhs.trim(), group.name),
+                format!("`{}` is not forced to vanish by `{}`", lhs.trim(), group_name),
                 "symmetry-allowed component",
                 "T-Select",
                 format!(
                     "the invariant subspace of {} under the {} elements of {} has dimension {allowed_total} and this component is not orthogonal to it",
                     q.description,
-                    group.order(),
-                    group.name
+                    group_order,
+                    group_name
                 ),
             ),
             (false, true) => self.sym_error(
                 DiagCode::E0530,
                 span,
-                format!("`{}` is claimed allowed, but `{}` forces it to vanish", lhs.trim(), group.name),
+                format!("`{}` is claimed allowed, but `{}` forces it to vanish", lhs.trim(), group_name),
                 "symmetry-forbidden component",
                 "T-Select",
                 format!(

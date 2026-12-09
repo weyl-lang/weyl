@@ -137,12 +137,16 @@ impl<W: Monomial> Poly<W> {
         if coeff.is_zero() {
             return;
         }
+        self.add_nonzero_term(word, coeff.clone());
+    }
+
+    fn add_nonzero_term(&mut self, word: W, coeff: CRational) {
         match self.terms.entry(word) {
             std::collections::btree_map::Entry::Vacant(slot) => {
-                slot.insert(coeff.clone());
+                slot.insert(coeff);
             }
             std::collections::btree_map::Entry::Occupied(mut slot) => {
-                let sum = slot.get() + coeff;
+                let sum = slot.get() + &coeff;
                 if sum.is_zero() {
                     slot.remove();
                 } else {
@@ -200,6 +204,24 @@ impl<W: Monomial> Poly<W> {
     }
 }
 
+impl<W: Monomial> std::ops::AddAssign<&Self> for Poly<W> {
+    fn add_assign(&mut self, rhs: &Self) {
+        for (w, c) in &rhs.terms {
+            self.add_term(w.clone(), c);
+        }
+    }
+}
+
+impl<W: Monomial> std::ops::AddAssign for Poly<W> {
+    fn add_assign(&mut self, rhs: Self) {
+        for (w, c) in rhs.terms {
+            if !c.is_zero() {
+                self.add_nonzero_term(w, c);
+            }
+        }
+    }
+}
+
 impl<W: Monomial> OperatorAlgebra for Poly<W> {
     type Scalar = CRational;
 
@@ -217,9 +239,7 @@ impl<W: Monomial> OperatorAlgebra for Poly<W> {
 
     fn add(&self, rhs: &Self) -> Self {
         let mut out = self.clone();
-        for (w, c) in &rhs.terms {
-            out.add_term(w.clone(), c);
-        }
+        out += rhs;
         out
     }
 

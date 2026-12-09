@@ -154,13 +154,11 @@ impl StabilizerTableau {
         // Commuting destabilizers {D_j} normalized to Phase::One (D_j^2 = +I).
         let mut destab_vecs: Vec<SymplecticVec> = Vec::with_capacity(r);
         let mut destabilizers: Vec<(Phase, PauliWord)> = Vec::with_capacity(r);
-        // The index addresses several parallel tables.
-        #[allow(clippy::needless_range_loop)]
-        for j in 0..r {
-            let mut d = dual_vecs[j].clone();
-            for i in 0..j {
-                if d.symplectic_inner(&destab_vecs[i]) == 1 {
-                    d = d.mul(&stab_vecs[i]);
+        for (j, dual) in dual_vecs.iter().take(r).enumerate() {
+            let mut d = dual.clone();
+            for (destab, stab) in destab_vecs.iter().zip(&stab_vecs).take(j) {
+                if d.symplectic_inner(destab) == 1 {
+                    d = d.mul(stab);
                 }
             }
             d = d.normalize_positive();
@@ -1234,19 +1232,15 @@ mod tests {
         let mut scratch = vec![(0, 0); dim];
         for col in 0..dim {
             let mut v = psi_00.clone();
-            // The index addresses several parallel tables.
-            #[allow(clippy::needless_range_loop)]
-            for j in 0..r {
+            for (j, destab) in destab_vecs.iter().enumerate() {
                 if ((col >> j) & 1) != 0 {
-                    apply_pauli_spin_basis(n, &destab_vecs[j], &v, &mut scratch);
+                    apply_pauli_spin_basis(n, destab, &v, &mut scratch);
                     std::mem::swap(&mut v, &mut scratch);
                 }
             }
-            // The index addresses several parallel tables.
-            #[allow(clippy::needless_range_loop)]
-            for m in 0..k {
+            for (m, logx) in logx_vecs.iter().enumerate() {
                 if ((col >> (r + m)) & 1) != 0 {
-                    apply_pauli_spin_basis(n, &logx_vecs[m], &v, &mut scratch);
+                    apply_pauli_spin_basis(n, logx, &v, &mut scratch);
                     std::mem::swap(&mut v, &mut scratch);
                 }
             }
@@ -1310,18 +1304,13 @@ mod tests {
                 }
             }
         }
-        // The index addresses several parallel tables.
-        #[allow(clippy::needless_range_loop)]
-        for i in 0..dim {
+        for (i, basis_i) in basis_cols.iter().enumerate() {
             let st_i = decode_col(i);
             let e_i = i128::from(rule.energy_h0(&st_i));
-            // The index addresses several parallel tables.
-            #[allow(clippy::needless_range_loop)]
-            for j in 0..dim {
+            for (j, h0_col) in h0_cols.iter().enumerate() {
                 let mut dot = (0i128, 0i128);
-                for row in 0..dim {
-                    let a = cconj(basis_cols[i][row]);
-                    let b = h0_cols[j][row];
+                for (&a, &b) in basis_i.iter().zip(h0_col) {
+                    let a = cconj(a);
                     dot.0 += i128::from(a.0) * i128::from(b.0) - i128::from(a.1) * i128::from(b.1);
                     dot.1 += i128::from(a.0) * i128::from(b.1) + i128::from(a.1) * i128::from(b.0);
                 }

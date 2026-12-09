@@ -224,7 +224,6 @@ pub fn err_value(err: &Err) -> serde_json::Value {
 /// without reversing crate layer direction.
 pub trait ActionHandler {
     fn inspect_graph(&self) -> &DeriveGraph;
-    #[allow(clippy::result_large_err)]
     fn submit_action(&mut self, action: ActionEnvelope)
     -> Result<Vec<TelemetryRecord>, Diagnostic>;
 }

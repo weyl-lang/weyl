@@ -492,7 +492,6 @@ pub struct StringAnnotation {
 
 /// `T-Braid`: verify mutual braiding $M(\alpha, \beta)^k$ matches the Pauli symplectic bicharacter
 /// $\varepsilon(g_a, g_b)$, emitting `E0340` on discrepancy.
-#[allow(clippy::result_large_err)]
 pub fn check_braid_consistency<T: AnyonTheory>(
     theory: &T,
     grade_a: &PauliGrade,
@@ -530,7 +529,6 @@ pub fn check_braid_consistency<T: AnyonTheory>(
 
 /// Automatic `T-Braid` cross-check between a stabilizer family (probing `dual_probe` around
 /// excitations of type `excitation`) and an operator `op_grade` placed at `op_region`.
-#[allow(clippy::result_large_err)]
 pub fn check_syndrome_braiding<T: AnyonTheory>(
     catalog: &StabilizerCatalog,
     theory: &T,
@@ -963,7 +961,6 @@ fn validate_patch_geometry(patch: &BoundaryPatchSpec, span: Span) -> Result<(), 
     if diags.is_empty() { Ok(()) } else { Err(diags) }
 }
 
-#[allow(clippy::result_large_err)]
 fn verify_lagrangian_generic<T: AnyonTheory>(
     theory: &T,
     candidate: &AnyonSubgroup,
@@ -996,7 +993,6 @@ fn format_subgroup<T: AnyonTheory>(theory: &T, sub: &AnyonSubgroup) -> String {
 /// `T-Ham` boundary net-charge absorption check:
 /// - In bulk (no condensed boundary registered for `op.supp.region`): net charge must be trivial (`1`).
 /// - On a boundary region with proven condensed subgroup `L`: net charge must belong to `L`.
-#[allow(clippy::result_large_err)]
 pub fn check_boundary_charge_absorption<T: AnyonTheory>(
     catalog: &StabilizerCatalog,
     theory: &T,
@@ -1195,9 +1191,8 @@ fn f2_nullspace(rows: &[BitVecRow], n_bits: usize) -> Vec<BitVecRow> {
 
     let mut basis = Vec::new();
     // The index addresses the pivot table and the bit columns.
-    #[allow(clippy::needless_range_loop)]
-    for free_col in 0..n_bits {
-        if is_pivot_col[free_col] {
+    for (free_col, &is_pivot) in is_pivot_col.iter().enumerate() {
+        if is_pivot {
             continue;
         }
         let mut v = BitVecRow::zeros(n_bits);

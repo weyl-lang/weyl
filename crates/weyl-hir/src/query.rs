@@ -1633,7 +1633,6 @@ impl<'a> TypeDb<'a> {
     }
 
     /// Inferred type and error grade of an expression.
-    #[allow(clippy::result_large_err)]
     pub fn type_of(&self, e: ExprId) -> Result<Typed, Diagnostic> {
         self.hir.types.get_expr(e).cloned().ok_or_else(|| {
             let span = self
@@ -2001,7 +2000,6 @@ impl IncrementalDb {
     }
 
     /// Incremental `type_of` query.
-    #[allow(clippy::result_large_err)]
     pub fn type_of(&self, file: weyl_syntax::FileId, e: ExprId) -> Result<Typed, Diagnostic> {
         let elab = self.elaborate_file(file);
         TypeDb::new(&elab.module, &elab.diagnostics).type_of(e)

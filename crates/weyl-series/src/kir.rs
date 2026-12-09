@@ -460,7 +460,7 @@ pub fn reconstruct(
                 "cannot reconstruct an imaginary term into a real series".to_string(),
             ));
         }
-        let key = SeriesKey::decode(&record.mono).ok_or_else(|| {
+        let key = SeriesKey::decode(record.mono).ok_or_else(|| {
             ClusterError::Overflow("a term of the stream is not a series term".to_string())
         })?;
         let d = plan.denominator(key.order()).ok_or_else(|| {

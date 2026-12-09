@@ -338,7 +338,6 @@ impl AbelianDouble {
 
     /// Check whether a candidate set of anyons forms a valid Lagrangian subgroup,
     /// returning `E0360` diagnostic on failure.
-    #[allow(clippy::result_large_err)]
     pub fn verify_lagrangian(
         &self,
         candidate: &AnyonSubgroup,

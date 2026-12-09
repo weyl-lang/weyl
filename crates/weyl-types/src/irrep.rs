@@ -156,7 +156,6 @@ pub fn expectation_forbidden(op: &RepTy) -> bool {
 
 /// `claim X : ρ of G` against the representation the type checker computed for `X`
 /// (`E0520` when they differ).
-#[allow(clippy::result_large_err)]
 pub fn check_irrep_claim(
     label: &str,
     computed: &RepTy,

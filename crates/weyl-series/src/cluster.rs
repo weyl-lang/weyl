@@ -1351,6 +1351,14 @@ struct Task {
     states: FxHashMap<Key, Gauss>,
 }
 
+/// One recursive position in the trie and the live state maps it owns.
+struct SearchState<'a> {
+    node: usize,
+    depth: u32,
+    states: &'a FxHashMap<Key, Gauss>,
+    live: u64,
+}
+
 struct Search<'a> {
     dyn_: &'a Dynamics,
     ball: &'a Ball,
@@ -1383,16 +1391,18 @@ impl Search<'_> {
         self.dyn_.words as u64 * 8 + 32 + 24
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn run(
         &self,
         acc: &mut Acc,
-        node: usize,
-        depth: u32,
-        states: &FxHashMap<Key, Gauss>,
+        state: SearchState<'_>,
         mut queue: Option<&mut Vec<Task>>,
-        live: u64,
     ) -> Result<(), ClusterError> {
+        let SearchState {
+            node,
+            depth,
+            states,
+            live,
+        } = state;
         if self.timed_out.load(Ordering::Relaxed) {
             return Ok(());
         }
@@ -1495,21 +1505,25 @@ impl Search<'_> {
                 }
             }
         }
-        // The maps of this level stay allocated while its subtrees are searched.
-        let held = live + next.iter().map(|m| m.len() as u64).sum::<u64>() * self.state_bytes();
-        if let Some(limit) = self.mem_limit {
-            let needed = held.saturating_mul(self.workers as u64);
-            if needed > limit {
-                return Err(ClusterError::Memory {
-                    needed_bytes: needed,
-                    limit_bytes: limit,
-                });
-            }
-        }
+        // All sibling maps coexist initially. Each recursive search releases its map on
+        // return, while maps handed to the queue stay alive and remain accounted for.
+        let state_bytes = self.state_bytes();
+        let mut held = live + next.iter().map(|m| m.len() as u64).sum::<u64>() * state_bytes;
         for (slot, mut states) in next.into_iter().enumerate() {
+            let before = states.len() as u64;
             states.retain(|_, a| !a.is_zero());
+            held -= (before - states.len() as u64) * state_bytes;
             if states.is_empty() {
                 continue;
+            }
+            if let Some(limit) = self.mem_limit {
+                let needed = held.saturating_mul(self.workers as u64);
+                if needed > limit {
+                    return Err(ClusterError::Memory {
+                        needed_bytes: needed,
+                        limit_bytes: limit,
+                    });
+                }
             }
             acc.stats.states_peak = acc.stats.states_peak.max(states.len() as u64);
             if depth + 1 == self.split_depth
@@ -1524,12 +1538,15 @@ impl Search<'_> {
             }
             self.run(
                 acc,
-                children[slot].1,
-                depth + 1,
-                &states,
+                SearchState {
+                    node: children[slot].1,
+                    depth: depth + 1,
+                    states: &states,
+                    live: held,
+                },
                 queue.as_deref_mut(),
-                held,
             )?;
+            held -= states.len() as u64 * state_bytes;
             if self.timed_out.load(Ordering::Relaxed) {
                 return Ok(());
             }
@@ -1544,7 +1561,16 @@ impl Search<'_> {
         let len = self.slots * self.monos.len() * self.moduli.len();
         let mut acc = Acc::new(len);
         let mut tasks = Vec::new();
-        self.run(&mut acc, 0, 0, roots, Some(&mut tasks), 0)?;
+        self.run(
+            &mut acc,
+            SearchState {
+                node: 0,
+                depth: 0,
+                states: roots,
+                live: 0,
+            },
+            Some(&mut tasks),
+        )?;
         if !tasks.is_empty() {
             let workers = self.workers.min(tasks.len());
             let cursor = AtomicUsize::new(0);
@@ -1568,11 +1594,13 @@ impl Search<'_> {
                                 let live = task.states.len() as u64 * self.state_bytes();
                                 if let Err(e) = self.run(
                                     &mut part,
-                                    task.node,
-                                    task.depth,
-                                    &task.states,
+                                    SearchState {
+                                        node: task.node,
+                                        depth: task.depth,
+                                        states: &task.states,
+                                        live,
+                                    },
                                     None,
-                                    live,
                                 ) && first_err.as_ref().is_none_or(|(j, _)| i < *j)
                                 {
                                     first_err = Some((i, e));
@@ -1757,6 +1785,18 @@ struct OrderPlan {
     mem_limit: Option<u64>,
 }
 
+/// Block-specific inputs to one order's evaluation.
+struct OrderInput<'a> {
+    dyn_: &'a Dynamics,
+    tables: &'a PcutExpansion,
+    ball: &'a Ball,
+    roots: &'a FxHashMap<Key, Gauss>,
+    targets: &'a FxHashMap<Key, usize>,
+    mode: Mode,
+    flagged: bool,
+    deadline: Option<Instant>,
+}
+
 impl OrderPlan {
     /// The bound counts paths over every operator of the strip, so it covers any cluster.
     fn new(
@@ -1809,45 +1849,27 @@ impl OrderPlan {
     /// Evaluate `Σ_m C(m) ε₀^{1−k} ⟨target|T(m)|roots⟩` for every target, with `T_n` built
     /// from the operators of `dyn_` (a [`Dynamics::compact`] view), and reconstruct each
     /// value exactly. `None` when the deadline passed.
-    #[allow(clippy::too_many_arguments)]
-    fn run(
+    fn run(&self, input: OrderInput<'_>) -> Result<Option<OrderOutput>, ClusterError> {
+        let slots = input.targets.len();
+        self.run_sparse(input, slots)
+    }
+
+    /// [`OrderPlan::run`] for target indices that need not be dense in `0..slots`.
+    fn run_sparse(
         &self,
-        dyn_: &Dynamics,
-        tables: &PcutExpansion,
-        ball: &Ball,
-        roots: &FxHashMap<Key, Gauss>,
-        targets: &FxHashMap<Key, usize>,
-        mode: Mode,
-        flagged: bool,
-        deadline: Option<Instant>,
+        input: OrderInput<'_>,
+        slots: usize,
     ) -> Result<Option<OrderOutput>, ClusterError> {
-        self.run_sparse(
+        let OrderInput {
             dyn_,
             tables,
             ball,
             roots,
             targets,
-            targets.len(),
             mode,
             flagged,
             deadline,
-        )
-    }
-
-    /// [`OrderPlan::run`] for target indices that need not be dense in `0..slots`.
-    #[allow(clippy::too_many_arguments)]
-    fn run_sparse(
-        &self,
-        dyn_: &Dynamics,
-        tables: &PcutExpansion,
-        ball: &Ball,
-        roots: &FxHashMap<Key, Gauss>,
-        targets: &FxHashMap<Key, usize>,
-        slots: usize,
-        mode: Mode,
-        flagged: bool,
-        deadline: Option<Instant>,
-    ) -> Result<Option<OrderOutput>, ClusterError> {
+        } = input;
         let k = self.k;
         let moduli = &self.moduli;
         let timed_out = AtomicBool::new(false);
@@ -2091,16 +2113,16 @@ pub fn vacuum_energy_series_with(
         }
         let t0 = Instant::now();
         let plan = OrderPlan::new(&prep, tables, k, opts)?;
-        let Some(out) = plan.run(
-            &kernel,
+        let Some(out) = plan.run(OrderInput {
+            dyn_: &kernel,
             tables,
-            &ball,
-            &roots,
-            &targets,
-            Mode::Vacuum,
-            false,
+            ball: &ball,
+            roots: &roots,
+            targets: &targets,
+            mode: Mode::Vacuum,
+            flagged: false,
             deadline,
-        )?
+        })?
         else {
             break;
         };
@@ -2262,14 +2284,16 @@ pub fn one_particle_series_with(
 ) -> Result<HoppingSeries, ClusterError> {
     let max_order = max_order.min(vacuum.reached);
     one_particle_impl(
-        sir,
-        lattice,
-        roles,
+        OneParticleContext {
+            sir,
+            lattice,
+            roles,
+            tables,
+            opts,
+        },
         max_order,
-        tables,
         Some(vacuum),
         None,
-        opts,
     )
     .map(|(series, _)| series)
 }
@@ -2307,14 +2331,16 @@ pub fn segment_amplitudes(
         ));
     }
     let (series, extra) = one_particle_impl(
-        sir,
-        lattice,
-        roles,
+        OneParticleContext {
+            sir,
+            lattice,
+            roles,
+            tables,
+            opts: &EvalOpts::default(),
+        },
         max_order,
-        tables,
         None,
         Some(cells as i32),
-        &EvalOpts::default(),
     )?;
     let mut hopping = series.terms;
     // Order 0 is H₀ itself (E_ref + ε₀ Q), not a cluster contribution.
@@ -2347,20 +2373,31 @@ struct SegmentExtra {
     bounds: Vec<PriorBound>,
 }
 
+/// Model and execution settings shared by linked and whole-segment evaluations.
+struct OneParticleContext<'a> {
+    sir: &'a SirModel,
+    lattice: &'a Lattice,
+    roles: &'a ParamRoles,
+    tables: &'a PcutExpansion,
+    opts: &'a EvalOpts,
+}
+
 /// The one-particle evaluation. With `whole = None` it is the linked-cluster series of
 /// [`one_particle_series`]; with `whole = Some(n)` every order is evaluated on the one
 /// segment of `n` cells, without the subtraction of the shorter segment.
-#[allow(clippy::too_many_arguments)]
 fn one_particle_impl(
-    sir: &SirModel,
-    lattice: &Lattice,
-    roles: &ParamRoles,
+    context: OneParticleContext<'_>,
     max_order: u32,
-    tables: &PcutExpansion,
     vacuum: Option<&VacuumSeries>,
     whole: Option<i32>,
-    opts: &EvalOpts,
 ) -> Result<(HoppingSeries, SegmentExtra), ClusterError> {
+    let OneParticleContext {
+        sir,
+        lattice,
+        roles,
+        tables,
+        opts,
+    } = context;
     let deadline = opts.deadline;
     let max_order = max_order.min(tables.max_order());
     let linked = whole.is_none();
@@ -2567,16 +2604,16 @@ fn one_particle_impl(
             let mut vac_targets = FxHashMap::default();
             let used = if flagged { USED_CELL_ZERO } else { 0 };
             vac_targets.insert(vac_kernel.tagged(&vac_zero, used), 0usize);
-            let Some(out) = plan.run(
-                &vac_kernel,
+            let Some(out) = plan.run(OrderInput {
+                dyn_: &vac_kernel,
                 tables,
-                &vac_ball,
-                &vac_roots,
-                &vac_targets,
-                Mode::VacuumCluster,
+                ball: &vac_ball,
+                roots: &vac_roots,
+                targets: &vac_targets,
+                mode: Mode::VacuumCluster,
                 flagged,
                 deadline,
-            )?
+            })?
             else {
                 return Ok(None);
             };
@@ -2636,15 +2673,17 @@ fn one_particle_impl(
             // Target indices are sparse in `pi · L_c + cell`; give every index a slot.
             let slots = starts.len() * n_cells;
             let Some(out) = plan.run_sparse(
-                &kernel,
-                tables,
-                &ball,
-                &roots,
-                &targets,
+                OrderInput {
+                    dyn_: &kernel,
+                    tables,
+                    ball: &ball,
+                    roots: &roots,
+                    targets: &targets,
+                    mode: Mode::OneParticle,
+                    flagged,
+                    deadline,
+                },
                 slots,
-                Mode::OneParticle,
-                flagged,
-                deadline,
             )?
             else {
                 return Ok(None);

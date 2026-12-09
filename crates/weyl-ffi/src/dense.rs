@@ -164,12 +164,13 @@ pub type Spectrum = (&'static str, Vec<f64>);
 
 /// Every solver compiled into this build, the built-in one first.
 pub fn backends() -> Vec<Box<dyn SymmetricEigen>> {
-    #[allow(unused_mut)]
-    let mut out: Vec<Box<dyn SymmetricEigen>> = vec![Box::new(Jacobi)];
-    #[cfg(feature = "eigen")]
-    out.push(Box::new(crate::eigen::Eigen));
-    #[cfg(feature = "lapack")]
-    out.push(Box::new(crate::lapack::Lapack));
+    let out: Vec<Box<dyn SymmetricEigen>> = vec![
+        Box::new(Jacobi),
+        #[cfg(feature = "eigen")]
+        Box::new(crate::eigen::Eigen),
+        #[cfg(feature = "lapack")]
+        Box::new(crate::lapack::Lapack),
+    ];
     out
 }
 

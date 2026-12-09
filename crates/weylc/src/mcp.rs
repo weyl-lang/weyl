@@ -684,12 +684,10 @@ impl McpSession {
         let outcome =
             self.compile
                 .run_pipeline_as(&run_id, &overrides, budget.clone(), Some(&self.sir));
-        #[allow(unused_mut)]
-        let mut result = result_document(&run_id, &outcome);
-        #[allow(unused_mut)]
-        let mut saved_native = None;
+        let result = result_document(&run_id, &outcome);
         #[cfg(feature = "mlir")]
-        if let (Some(mut params), Ok(report)) = (native, &outcome) {
+        let (result, saved_native) = if let (Some(mut params), Ok(report)) = (native, &outcome) {
+            let mut result = result;
             let remaining = Duration::from_secs(budget.wall_minutes.saturating_mul(60))
                 .saturating_sub(started.0.elapsed());
             let cpu_ms = match (started.1, process_cpu_ms()) {
@@ -719,8 +717,12 @@ impl McpSession {
                 result["status"] = json!("failed");
             }
             result["aot"] = native_result.clone();
-            saved_native = Some(native_result);
-        }
+            (result, Some(native_result))
+        } else {
+            (result, None)
+        };
+        #[cfg(not(feature = "mlir"))]
+        let saved_native = None;
         let (telemetry, graph) = match outcome {
             Ok(report) => (report.telemetry, Some(report.graph)),
             Err(_) => (Vec::new(), None),
@@ -995,7 +997,6 @@ impl McpSession {
                 let run = self
                     .find_run(args)?
                     .ok_or_else(|| "no run has been submitted yet".to_string())?;
-                #[allow(unused_mut)]
                 let mut value = json!({ "run_id": run.run_id, "records": run.telemetry });
                 if let Some(batch) = run.result.get("neural") {
                     value["neural"] = batch.clone();

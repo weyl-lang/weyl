@@ -306,7 +306,7 @@ impl<'a> KirMachine<'a> {
             KirOp::Load(src) => self.source.load(src, &mut sink)?,
             KirOp::Normalize(a) => {
                 for rec in self.stream(*a)?.iter() {
-                    sink.push_flagged(&rec.coeff, &rec.mono, rec.is_imaginary());
+                    sink.push_flagged(rec.coeff, rec.mono, rec.is_imaginary());
                 }
             }
             KirOp::Multiply(a, b) => {
@@ -354,7 +354,7 @@ impl<'a> KirMachine<'a> {
                     let keep = quasiparticle_number
                         .is_none_or(|q| self.q_of_i128(&rec.mono[nv..]) == i128::from(q));
                     if keep {
-                        sink.push_flagged(&rec.coeff, &rec.mono, rec.is_imaginary());
+                        sink.push_flagged(rec.coeff, rec.mono, rec.is_imaginary());
                     }
                 }
             }
@@ -368,7 +368,7 @@ impl<'a> KirMachine<'a> {
                         });
                     }
                     if !self.truncated(trunc, &rec.mono[..nv]) {
-                        sink.push_flagged(&rec.coeff, &rec.mono, rec.is_imaginary());
+                        sink.push_flagged(rec.coeff, rec.mono, rec.is_imaginary());
                     }
                 }
             }

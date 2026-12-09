@@ -22,11 +22,9 @@ pub const WEYL_E_INDEX: c_int = -5;
 pub const WEYL_E_PANIC: c_int = -6;
 
 /// The opaque handle of the C interface.
-#[allow(non_camel_case_types)]
-pub struct weyl_kernels(Kernels);
+pub struct WeylKernels(Kernels);
 
-#[allow(non_camel_case_types)]
-pub struct weyl_neural_runtime(weyl_neural_rt::Runtime);
+pub struct WeylNeuralRuntime(weyl_neural_rt::Runtime);
 
 fn neural_error(error: *mut *mut c_char, message: &str) {
     if !error.is_null() {
@@ -42,7 +40,7 @@ fn neural_error(error: *mut *mut c_char, message: &str) {
 pub unsafe extern "C" fn weyl_neural_from_json(
     json: *const c_char,
     error: *mut *mut c_char,
-) -> *mut weyl_neural_runtime {
+) -> *mut WeylNeuralRuntime {
     let result = catch_unwind(AssertUnwindSafe(|| -> Result<_, String> {
         if json.is_null() {
             return Err("null neural runtime JSON".into());
@@ -54,7 +52,7 @@ pub unsafe extern "C" fn weyl_neural_from_json(
         weyl_neural_rt::Runtime::from_json(text).map_err(|error| error.to_string())
     }));
     match result {
-        Ok(Ok(runtime)) => Box::into_raw(Box::new(weyl_neural_runtime(runtime))),
+        Ok(Ok(runtime)) => Box::into_raw(Box::new(WeylNeuralRuntime(runtime))),
         Ok(Err(message)) => {
             neural_error(error, &message);
             std::ptr::null_mut()
@@ -72,7 +70,7 @@ pub unsafe extern "C" fn weyl_neural_from_json(
 /// `error` null or valid for a pointer write. Free returned text with `weyl_string_free`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn weyl_neural_evaluate_json(
-    runtime: *const weyl_neural_runtime,
+    runtime: *const WeylNeuralRuntime,
     configuration: *const c_char,
     error: *mut *mut c_char,
 ) -> *mut c_char {
@@ -106,7 +104,7 @@ pub unsafe extern "C" fn weyl_neural_evaluate_json(
 /// # Safety
 /// `runtime` must be null or an owned handle returned by `weyl_neural_from_json`, freed once.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn weyl_neural_free(runtime: *mut weyl_neural_runtime) {
+pub unsafe extern "C" fn weyl_neural_free(runtime: *mut WeylNeuralRuntime) {
     if !runtime.is_null() {
         // SAFETY: caller transfers ownership of the handle.
         drop(unsafe { Box::from_raw(runtime) });
@@ -146,7 +144,7 @@ pub extern "C" fn weyl_abi_version() -> u32 {
 pub unsafe extern "C" fn weyl_kernels_from_json(
     json: *const c_char,
     error: *mut *mut c_char,
-) -> *mut weyl_kernels {
+) -> *mut WeylKernels {
     let report = |message: &str| {
         if !error.is_null() {
             // SAFETY: the caller promises that a non-null `error` can be written.
@@ -165,7 +163,7 @@ pub unsafe extern "C" fn weyl_kernels_from_json(
             .and_then(|t| Kernels::from_json(t).map_err(|e| e.to_string()))
     });
     match parsed {
-        Ok(Ok(kernels)) => Box::into_raw(Box::new(weyl_kernels(kernels))),
+        Ok(Ok(kernels)) => Box::into_raw(Box::new(WeylKernels(kernels))),
         Ok(Err(message)) => report(&message),
         Err(_) => report("an internal error was caught at the boundary"),
     }
@@ -174,7 +172,7 @@ pub unsafe extern "C" fn weyl_kernels_from_json(
 /// # Safety
 /// `kernels` must be null or a handle from [`weyl_kernels_from_json`] not yet freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn weyl_kernels_free(kernels: *mut weyl_kernels) {
+pub unsafe extern "C" fn weyl_kernels_free(kernels: *mut WeylKernels) {
     if !kernels.is_null() {
         // SAFETY: a live handle from `Box::into_raw`, by the caller's promise.
         drop(unsafe { Box::from_raw(kernels) });
@@ -193,7 +191,7 @@ pub unsafe extern "C" fn weyl_string_free(text: *mut c_char) {
 
 /// # Safety
 /// `kernels` must be null or a live handle.
-unsafe fn handle<'a>(kernels: *const weyl_kernels) -> Result<&'a Kernels, c_int> {
+unsafe fn handle<'a>(kernels: *const WeylKernels) -> Result<&'a Kernels, c_int> {
     // SAFETY: null or live, by the caller's promise.
     unsafe { kernels.as_ref() }.map(|k| &k.0).ok_or(WEYL_E_NULL)
 }
@@ -201,7 +199,7 @@ unsafe fn handle<'a>(kernels: *const weyl_kernels) -> Result<&'a Kernels, c_int>
 /// # Safety
 /// `kernels` must be null or a live handle.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn weyl_kernels_len(kernels: *const weyl_kernels) -> usize {
+pub unsafe extern "C" fn weyl_kernels_len(kernels: *const WeylKernels) -> usize {
     // SAFETY: forwarded promise.
     unsafe { handle(kernels) }.map_or(0, Kernels::len)
 }
@@ -209,7 +207,7 @@ pub unsafe extern "C" fn weyl_kernels_len(kernels: *const weyl_kernels) -> usize
 /// # Safety
 /// `kernels` must be null or a live handle.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn weyl_kernel_kind(kernels: *const weyl_kernels, index: usize) -> c_int {
+pub unsafe extern "C" fn weyl_kernel_kind(kernels: *const WeylKernels, index: usize) -> c_int {
     // SAFETY: forwarded promise.
     match unsafe { handle(kernels) }.and_then(|k| k.get(index).map_err(|e| code(&e))) {
         Ok(TirKernel::MatVec { .. }) => 0,
@@ -224,7 +222,7 @@ pub unsafe extern "C" fn weyl_kernel_kind(kernels: *const weyl_kernels, index: u
 /// # Safety
 /// `kernels` must be null or a live handle.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn weyl_kernel_size(kernels: *const weyl_kernels, index: usize) -> usize {
+pub unsafe extern "C" fn weyl_kernel_size(kernels: *const WeylKernels, index: usize) -> usize {
     // SAFETY: forwarded promise.
     unsafe { handle(kernels) }
         .ok()
@@ -236,7 +234,7 @@ pub unsafe extern "C" fn weyl_kernel_size(kernels: *const weyl_kernels, index: u
 /// `kernels` must be null or a live handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn weyl_kernel_describe(
-    kernels: *const weyl_kernels,
+    kernels: *const WeylKernels,
     index: usize,
 ) -> *mut c_char {
     // SAFETY: forwarded promise.
@@ -253,7 +251,7 @@ pub unsafe extern "C" fn weyl_kernel_describe(
 /// `kernels` must be null or a live handle; `value` null or valid for a write.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn weyl_kernel_eval(
-    kernels: *const weyl_kernels,
+    kernels: *const WeylKernels,
     index: usize,
     x: f64,
     value: *mut f64,
@@ -276,7 +274,7 @@ pub unsafe extern "C" fn weyl_kernel_eval(
 /// `value` null or valid for a write.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn weyl_kernel_eval_at(
-    kernels: *const weyl_kernels,
+    kernels: *const WeylKernels,
     index: usize,
     point: *const f64,
     len: usize,
@@ -306,7 +304,7 @@ pub unsafe extern "C" fn weyl_kernel_eval_at(
 /// `input_len` reads and `output_len` writes respectively, and not overlapping.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn weyl_kernel_apply(
-    kernels: *const weyl_kernels,
+    kernels: *const WeylKernels,
     index: usize,
     input: *const f64,
     input_len: usize,

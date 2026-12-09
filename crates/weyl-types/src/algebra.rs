@@ -286,7 +286,6 @@ pub fn commutator_vanishes(a: &LocalOp, b: &LocalOp, anti: bool) -> Option<bool>
 
 /// `T-Ham` by normal form: a Hamiltonian term must be Hermitian (`E0301`) and of even
 /// fermion parity (`E0305`).
-#[allow(clippy::result_large_err)]
 pub fn check_hermitian_normal_form(name: &str, nf: &LocalOp, span: Span) -> Result<(), Diagnostic> {
     let herm = nf.herm();
     if herm != Herm::Herm {
@@ -318,7 +317,6 @@ pub fn check_hermitian_normal_form(name: &str, nf: &LocalOp, span: Span) -> Resu
 
 /// `claim U : unitary` / `claim P : projector` / `claim S : anti-Hermitian` against the
 /// normal form (`E0301`; `E0302` for a generator that is not anti-Hermitian).
-#[allow(clippy::result_large_err)]
 pub fn check_refinement(
     name: &str,
     nf: &LocalOp,

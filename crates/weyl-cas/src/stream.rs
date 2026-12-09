@@ -161,7 +161,11 @@ impl<'a, F> TermRef<'a, F> {
 
     #[inline(always)]
     pub fn header(&self) -> TermHeader {
-        TermHeader::new(self.coeff.len(), self.mono.len() as u16, self.is_imaginary())
+        TermHeader::new(
+            self.coeff.len(),
+            self.mono.len() as u16,
+            self.is_imaginary(),
+        )
     }
 
     pub fn to_owned_record(&self) -> TermRecord<F>

@@ -135,7 +135,6 @@ pub enum Observable {
 
 /// Core perturbative expansion interface.
 pub trait Expansion {
-    #[allow(clippy::result_large_err)]
     fn prepare(&mut self, model: &SirModel, opts: &ExpandOpts)
     -> Result<ExpansionPlan, Diagnostic>;
     fn coefficients(&self, order: u32) -> &CoeffTable;

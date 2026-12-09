@@ -12,9 +12,9 @@ default = []
 # C++ in process, through `cxx`: Eigen's self-adjoint eigensolver. Needs a C++17 compiler
 # and Eigen's headers (`WEYL_EIGEN_INCLUDE`, default `/usr/include/eigen3`).
 eigen = ["dep:cxx", "dep:cxx-build"]
-# A Fortran library through the C ABI, bindings by `bindgen`: LAPACK's `dsyev`. Needs
-# libclang and liblapack (`WEYL_LAPACK_LIB_DIR`: extra link directories, `:`-separated).
-lapack = ["dep:bindgen"]
+# A Fortran library through the C ABI: LAPACK's `dsyev`. Needs liblapack
+# (`WEYL_LAPACK_LIB_DIR`: extra link directories, `:`-separated).
+lapack = []
 # The `weyl` Python module (PyO3). Needs the Python development files.
 python = ["dep:pyo3", "native"]
 native = ["dep:libloading"]
@@ -33,7 +33,6 @@ pyo3 = { version = "0.30", optional = true }
 
 [build-dependencies]
 cxx-build = { version = "1.0", optional = true }
-bindgen = { version = "0.73", optional = true }
 
 [dev-dependencies]
 weyl-canonical = { path = "../weyl-canonical" }
