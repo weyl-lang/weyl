@@ -137,11 +137,7 @@ pub fn reduce_controlled(
         col_list.sort_unstable();
         col_list.dedup();
         col_list.retain(|&r| matrix[r].contains_key(&column));
-        let eligible: Vec<usize> = col_list
-            .iter()
-            .copied()
-            .filter(|&r| !selected[r])
-            .collect();
+        let eligible: Vec<usize> = col_list.iter().copied().filter(|&r| !selected[r]).collect();
         let mut best = None;
         for row in eligible {
             let mut score = 0usize;
@@ -168,9 +164,7 @@ pub fn reduce_controlled(
             col_rows[column] = col_list;
             continue;
         };
-        let inv_divisor = matrix[row][&column]
-            .inv()
-            .map_err(|e| e.to_string())?;
+        let inv_divisor = matrix[row][&column].inv().map_err(|e| e.to_string())?;
         for value in matrix[row].values_mut() {
             control()?;
             *value = &*value * &inv_divisor;

@@ -374,14 +374,16 @@ fn lower_into(
                             let g = b.cast("arith.index_cast", g, Type::Index);
                             let mapped = emit_mapped_index(
                                 b,
-                                perm,
-                                flips,
-                                states,
-                                full_basis,
-                                lookup_cell,
-                                first,
-                                dim,
-                                dim_index,
+                                MappedIndexContext {
+                                    perm,
+                                    flips,
+                                    states,
+                                    full_basis,
+                                    lookup_cell,
+                                    first,
+                                    dim,
+                                    dim_index,
+                                },
                                 g,
                                 index,
                             );
@@ -462,14 +464,16 @@ fn lower_into(
                             let g = b.cast("arith.index_cast", g, Type::Index);
                             let mapped = emit_mapped_index(
                                 b,
-                                perm,
-                                flips,
-                                states,
-                                full_basis,
-                                lookup_cell,
-                                first,
-                                dim,
-                                dim_index,
+                                MappedIndexContext {
+                                    perm,
+                                    flips,
+                                    states,
+                                    full_basis,
+                                    lookup_cell,
+                                    first,
+                                    dim,
+                                    dim_index,
+                                },
                                 g,
                                 index,
                             );
@@ -545,14 +549,16 @@ fn lower_into(
                         let g = b.cast("arith.index_cast", g, Type::Index);
                         let mapped = emit_mapped_index(
                             b,
-                            perm,
-                            flips,
-                            states,
-                            full_basis,
-                            lookup_cell,
-                            first,
-                            dim,
-                            dim_index,
+                            MappedIndexContext {
+                                perm,
+                                flips,
+                                states,
+                                full_basis,
+                                lookup_cell,
+                                first,
+                                dim,
+                                dim_index,
+                            },
                             g,
                             index,
                         );
@@ -686,9 +692,7 @@ fn lower_into(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn emit_mapped_index(
-    b: &mut Builder,
+struct MappedIndexContext {
     perm: Option<ValueId>,
     flips: Option<ValueId>,
     states: ValueId,
@@ -697,32 +701,37 @@ fn emit_mapped_index(
     first: ValueId,
     dim: usize,
     dim_index: ValueId,
+}
+
+fn emit_mapped_index(
+    b: &mut Builder,
+    cx: MappedIndexContext,
     g: ValueId,
     index: ValueId,
 ) -> ValueId {
-    if let Some(perm) = perm {
-        let base = b.bin("arith.muli", g, dim_index);
+    if let Some(perm) = cx.perm {
+        let base = b.bin("arith.muli", g, cx.dim_index);
         let at = b.bin("arith.addi", base, index);
         b.load(perm, at)
     } else {
-        let flip = b.load(flips.expect("computed permutation"), g);
-        let state = b.load(states, index);
+        let flip = b.load(cx.flips.expect("computed permutation"), g);
+        let state = b.load(cx.states, index);
         let target = b.bin("arith.xori", state, flip);
-        if full_basis {
+        if cx.full_basis {
             target
         } else {
-            let cell = lookup_cell.expect("sector lookup cell");
+            let cell = cx.lookup_cell.expect("sector lookup cell");
             let missing = b.i64(-1);
-            b.store(missing, cell, first);
-            b.for_n(dim as u64, |b, candidate| {
-                let state = b.load(states, candidate);
+            b.store(missing, cell, cx.first);
+            b.for_n(cx.dim as u64, |b, candidate| {
+                let state = b.load(cx.states, candidate);
                 let same = b.cmpi(CmpI::Eq, state, target);
                 b.if_then(same, |b| {
                     let found = b.cast("arith.index_cast", candidate, Type::I64);
-                    b.store(found, cell, first);
+                    b.store(found, cell, cx.first);
                 });
             });
-            b.load(cell, first)
+            b.load(cell, cx.first)
         }
     }
 }

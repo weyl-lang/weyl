@@ -31,10 +31,8 @@ use weyl_types::{EpiKind, EpiMethod, EpiSource, Err, Trunc};
 
 /// Outcome returned by a [`Pass::run`] invocation.
 #[derive(Debug, Clone)]
-// One outcome exists per executed node, so the size of the telemetry record is no burden.
-#[allow(clippy::large_enum_variant)]
 pub enum PassOutcome {
-    Done { telemetry: TelemetryRecord },
+    Done { telemetry: Box<TelemetryRecord> },
     NeedsMore { hint: String },
     Failed(Diagnostic),
 }
@@ -312,7 +310,9 @@ impl Pass for PcutCoeffsPass {
                     spill_bytes: 0,
                     clusters: plan.n_clusters as u32,
                 };
-                PassOutcome::Done { telemetry: rec }
+                PassOutcome::Done {
+                    telemetry: Box::new(rec),
+                }
             }
             Err(diag) => {
                 node.state = NodeState::Failed;
@@ -1110,7 +1110,9 @@ impl Pass for ClusterEvalPass {
         }
         rec.hints.extend(alt_hints);
         rec.err = weyl_mcp::err_value(&node.out_err);
-        PassOutcome::Done { telemetry: rec }
+        PassOutcome::Done {
+            telemetry: Box::new(rec),
+        }
     }
 }
 
@@ -1250,7 +1252,9 @@ impl Pass for FreeFermionOraclePass {
                     }),
                     hints: Vec::new(),
                 };
-                PassOutcome::Done { telemetry: rec }
+                PassOutcome::Done {
+                    telemetry: Box::new(rec),
+                }
             }
             Verdict::Fail(diag) => {
                 node.state = NodeState::Failed;
@@ -1912,7 +1916,9 @@ impl Pass for EdOraclePass {
             }
             _ => {
                 node.state = NodeState::Done;
-                PassOutcome::Done { telemetry: rec }
+                PassOutcome::Done {
+                    telemetry: Box::new(rec),
+                }
             }
         }
     }
@@ -1972,7 +1978,9 @@ impl Pass for DlogPadePass {
             );
             rec.ir.layer = "TIR".to_string();
             rec.hints = hints;
-            PassOutcome::Done { telemetry: rec }
+            PassOutcome::Done {
+                telemetry: Box::new(rec),
+            }
         };
 
         let Some(point) = p.point.clone().filter(|_| !p.at.is_empty()) else {
@@ -2802,7 +2810,9 @@ impl HeuristicScheduler {
                     counterexample: None,
                 });
                 rec.hints.push(reason);
-                PassOutcome::Done { telemetry: rec }
+                PassOutcome::Done {
+                    telemetry: Box::new(rec),
+                }
             }
             other => {
                 // No executor is registered for this pass: never report it as done.
@@ -2826,7 +2836,7 @@ impl HeuristicScheduler {
         outcome: PassOutcome,
     ) -> Result<(), Vec<Diagnostic>> {
         match outcome {
-            PassOutcome::Done { telemetry } => cx.telemetry.push(telemetry),
+            PassOutcome::Done { telemetry } => cx.telemetry.push(*telemetry),
             PassOutcome::NeedsMore { hint } => {
                 let node = &graph.nodes[id];
                 let mut rec =

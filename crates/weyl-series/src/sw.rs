@@ -204,15 +204,16 @@ impl<W: Monomial> SwResult<W> {
                     weight = &weight * v;
                 }
             }
-            out = out.add(&op.scale(&CRational::real(weight)));
+            out += op.scale(&CRational::real(weight));
         }
         out
     }
 
     /// `H_eff − H₀` with the parameters set to `values`, through the kept order.
     pub fn h_eff_correction(&self, values: &[Rational]) -> Poly<W> {
-        (1..=self.order).fold(Poly::zero(), |acc, d| {
-            acc.add(&self.h_eff_at_degree(d, values))
+        (1..=self.order).fold(Poly::zero(), |mut acc, d| {
+            acc += self.h_eff_at_degree(d, values);
+            acc
         })
     }
 }
@@ -385,7 +386,10 @@ impl<W: Monomial, F: Fn(usize, &W) -> Poly<W>> Frame<W> for OrbitFrame<W, F> {
 }
 
 fn flatten<W: Monomial>(x: &Spectral<W>) -> Poly<W> {
-    x.values().fold(Poly::zero(), |acc, op| acc.add(op))
+    x.values().fold(Poly::zero(), |mut acc, op| {
+        acc += op;
+        acc
+    })
 }
 
 /// Split `v` into eigen-operators of `ad_{h0}`: `v = Σ_m T_m`, `[h0, T_m] = m T_m`.
@@ -485,7 +489,7 @@ fn decompose_in<W: Monomial, Fr: Frame<W>>(
         }
         let mut component = Poly::zero();
         for (c, vk) in numer.iter().zip(&krylov) {
-            component = component.add(&vk.scale(&CRational::real(c / &denom)));
+            component += vk.scale(&CRational::real(c / &denom));
         }
         if ad(&component)? != component.scale(&CRational::real(m.clone())) {
             return Err(SwError::Internal(format!(
@@ -922,13 +926,13 @@ pub fn schrieffer_wolff_in<W: Monomial, Fr: Frame<W>>(
                 if let Some(b) = exponent_sub(&e, a)
                     && let Some(v_b) = v.get(&b)
                 {
-                    c1 = c1.add(&s_a.commutator(v_b));
+                    c1 += s_a.commutator(v_b);
                 }
             }
             let c1 = frame.reduce(c1, &chi)?;
             let mut w = c1.clone();
             if let Some(v_e) = v.get(&e) {
-                w = w.add(v_e);
+                w += v_e;
             }
             let mut factorial = Rational::one();
             for k in 2..=n as usize {
@@ -938,12 +942,12 @@ pub fn schrieffer_wolff_in<W: Monomial, Fr: Frame<W>>(
                     if let Some(b) = exponent_sub(&e, a)
                         && let Some(prev) = c[k - 1].get(&b)
                     {
-                        ck = ck.add(&s_a.commutator(prev));
+                        ck += s_a.commutator(prev);
                     }
                 }
                 let ck = frame.reduce(ck, &chi)?;
                 let weight = CRational::real(factorial.inv().expect("k! is nonzero"));
-                w = w.add(&ck.scale(&weight));
+                w += ck.scale(&weight);
                 if let Some(err) = track(n, &ck) {
                     return Err(err);
                 }
@@ -984,8 +988,8 @@ pub fn schrieffer_wolff_in<W: Monomial, Fr: Frame<W>>(
                     h_eff.insert(e.clone(), op.clone());
                 } else {
                     let inv = CRational::real(m.inv().expect("a nonzero energy transfer"));
-                    s_e = s_e.add(&op.scale(&inv));
-                    off_diagonal = off_diagonal.add(op);
+                    s_e += op.scale(&inv);
+                    off_diagonal += op;
                 }
             }
             // [S_e, H₀] = −Σ_m m (S_e)_m = −od(W_e).
@@ -1125,13 +1129,13 @@ mod tests {
     ) {
         let order = result.order as usize;
         let h0 = sector_matrix(&problem.h0, states);
-        let v = problem
-            .perturbations
-            .iter()
-            .zip(values)
-            .fold(FermiPoly::zero(), |acc, ((_, op), x)| {
-                acc.add(&op.scale(&CRational::real(x.clone())))
-            });
+        let v = problem.perturbations.iter().zip(values).fold(
+            FermiPoly::zero(),
+            |mut acc, ((_, op), x)| {
+                acc += op.scale(&CRational::real(x.clone()));
+                acc
+            },
+        );
         let bare = vec![h0.clone(), sector_matrix(&v, states)];
         let mut eff = vec![h0];
         for d in 1..=result.order {
@@ -1157,9 +1161,10 @@ mod tests {
     fn hubbard_dimer() -> SwProblem<weyl_canonical::FermiWord> {
         let n = FermiPoly::number;
         let h0 = n(0).mul(&n(1)).add(&n(2).mul(&n(3)));
-        let hop = (0..2).fold(FermiPoly::zero(), |acc, spin| {
-            acc.add(&FermiPoly::hop(spin, 2 + spin))
-                .add(&FermiPoly::hop(2 + spin, spin))
+        let hop = (0..2).fold(FermiPoly::zero(), |mut acc, spin| {
+            acc += FermiPoly::hop(spin, 2 + spin);
+            acc += FermiPoly::hop(2 + spin, spin);
+            acc
         });
         SwProblem {
             h0,
@@ -1435,8 +1440,9 @@ mod tests {
         let problem = kanamori();
         let result = schrieffer_wolff(&problem, &SwOptions::default()).unwrap();
         // Total spin is conserved by every order of H_eff.
-        let s_plus = (0..4u32).fold(FermiPoly::zero(), |acc, k| {
-            acc.add(&FermiPoly::hop(2 * k, 2 * k + 1))
+        let s_plus = (0..4u32).fold(FermiPoly::zero(), |mut acc, k| {
+            acc += FermiPoly::hop(2 * k, 2 * k + 1);
+            acc
         });
         let s_z = |mode: u32| if mode.is_multiple_of(2) { 1 } else { -1 };
         for op in result.h_eff.values() {

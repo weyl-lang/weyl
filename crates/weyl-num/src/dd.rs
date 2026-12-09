@@ -119,7 +119,12 @@ impl Dd {
         let x = 1.0 / scaled.hi.sqrt();
         let ax = scaled.hi * x;
         let (sq_hi, sq_lo) = two_prod(ax, ax);
-        let diff = (scaled - Self { hi: sq_hi, lo: sq_lo }).hi;
+        let diff = (scaled
+            - Self {
+                hi: sq_hi,
+                lo: sq_lo,
+            })
+        .hi;
         let (hi, lo) = quick_two_sum(ax, diff * x * 0.5);
         Self {
             hi: hi * rescale,

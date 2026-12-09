@@ -532,7 +532,9 @@ impl Pass for SwExpandPass {
         rec.ir.layer = "SIR".to_string();
         rec.ir.terms_peak = terms_peak as u64;
         rec.ir.clusters = 1;
-        PassOutcome::Done { telemetry: rec }
+        PassOutcome::Done {
+            telemetry: Box::new(rec),
+        }
     }
 }
 
@@ -685,7 +687,9 @@ impl Pass for SwSpectrumOraclePass {
             return PassOutcome::Failed(diag.to_compiler_diagnostic());
         }
         node.state = NodeState::Done;
-        PassOutcome::Done { telemetry: rec }
+        PassOutcome::Done {
+            telemetry: Box::new(rec),
+        }
     }
 }
 

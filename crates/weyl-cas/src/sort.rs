@@ -317,7 +317,12 @@ fn sort_and_merge<F: WireCoeff>(
             && entries[j].prefix == entry.prefix
             && rec_key(buf, entries[j].off as usize, k) == key
         {
-            accumulate::<F>(&mut acc, &buf[entries[j].off as usize..], ctx, moduli.as_ref());
+            accumulate::<F>(
+                &mut acc,
+                &buf[entries[j].off as usize..],
+                ctx,
+                moduli.as_ref(),
+            );
             j += 1;
         }
         if acc
@@ -823,11 +828,12 @@ impl<F: WireCoeff> SortingSink<F> {
             DEFAULT_BUFFER_BYTES.min(u32::MAX as usize),
         );
         let (ht_cap, buf_limit) = if buffer_bytes >= HASH_AGG_MIN_BUFFER {
-            let cap = (buffer_bytes / 32)
-                .next_power_of_two()
-                .clamp(1024, 1 << 19);
+            let cap = (buffer_bytes / 32).next_power_of_two().clamp(1024, 1 << 19);
             let ht_bytes = cap * std::mem::size_of::<HtSlot>();
-            (cap, buffer_bytes.saturating_sub(ht_bytes).max(MIN_BUFFER_BYTES))
+            (
+                cap,
+                buffer_bytes.saturating_sub(ht_bytes).max(MIN_BUFFER_BYTES),
+            )
         } else {
             (0, buffer_bytes)
         };
@@ -914,8 +920,8 @@ impl<F: WireCoeff> SortingSink<F> {
         } else {
             for (slot, c) in coeff.iter().enumerate() {
                 let prev = self.ctx[slot];
-                let joined = F::join_ctx(prev, c.ctx())
-                    .ok_or(CasError::CoefficientContext { slot })?;
+                let joined =
+                    F::join_ctx(prev, c.ctx()).ok_or(CasError::CoefficientContext { slot })?;
                 if joined != prev {
                     self.ctx[slot] = joined;
                     self.four_moduli = F::four_moduli(&self.ctx);
@@ -1056,14 +1062,10 @@ impl<F: WireCoeff> SortingSink<F> {
         while i < total {
             let count = (total - i).min(BATCH);
             // Stage 1: hash + prefetch `ht`.
-            for b in 0..count {
+            for (b, hash) in hashes[..count].iter_mut().enumerate() {
                 let rec = s.get(i + b);
-                let h = hash_key(
-                    mono_prefix(rec.mono),
-                    rec.mono,
-                    rec.flags & FLAG_IMAGINARY,
-                );
-                hashes[b] = h;
+                let h = hash_key(mono_prefix(rec.mono), rec.mono, rec.flags & FLAG_IMAGINARY);
+                *hash = h;
                 #[cfg(target_arch = "x86_64")]
                 unsafe {
                     std::arch::x86_64::_mm_prefetch(
@@ -1090,9 +1092,8 @@ impl<F: WireCoeff> SortingSink<F> {
                 }
             }
             // Stage 3: fast-path in-place accumulation or fallback to `try_push`.
-            for b in 0..count {
+            for (b, &off) in offs[..count].iter().enumerate() {
                 let rec = s.get(i + b);
-                let off = offs[b];
                 if off != u32::MAX
                     && self.four_moduli.is_some()
                     && rec.coeff.len() == 4
@@ -1150,7 +1151,8 @@ impl<F: WireCoeff> SortingSink<F> {
         let splitters: Vec<SortEntry> = (1..threads).map(|t| sample[t * m / threads]).collect();
         let mut ranges: Vec<Vec<SortEntry>> = vec![Vec::new(); threads];
         for &e in &self.entries {
-            let r = splitters.partition_point(|&s| cmp_entries(buf, k, s, e) != std::cmp::Ordering::Greater);
+            let r = splitters
+                .partition_point(|&s| cmp_entries(buf, k, s, e) != std::cmp::Ordering::Greater);
             ranges[r].push(e);
         }
         let base_ctx = &self.ctx;
@@ -1162,7 +1164,13 @@ impl<F: WireCoeff> SortingSink<F> {
                         let mut part = Vec::new();
                         let mut local_ctx = base_ctx.clone();
                         let mut local_scratch = Vec::new();
-                        sort_and_merge::<F>(buf, &mut local_ctx, range, &mut local_scratch, &mut part);
+                        sort_and_merge::<F>(
+                            buf,
+                            &mut local_ctx,
+                            range,
+                            &mut local_scratch,
+                            &mut part,
+                        );
                         (part, local_ctx)
                     })
                 })
@@ -1649,7 +1657,7 @@ pub fn wire_bytes<F: WireCoeff>(s: &Stream<F>) -> Vec<u8> {
         } else {
             0
         };
-        write_record(&mut out, flag, &words, &rec.mono);
+        write_record(&mut out, flag, &words, rec.mono);
     }
     out
 }

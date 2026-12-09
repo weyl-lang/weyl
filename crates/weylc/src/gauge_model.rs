@@ -1637,8 +1637,8 @@ impl GaugeProgram {
         let smallest = GaugeLattice::cylinder(1, 1);
         let mut outcomes: Vec<(Vec<String>, Option<String>)> =
             vec![(Vec::new(), None); self.claims.len()];
-        for name in self.instances.clone() {
-            let Some(group) = library::instance(&name) else {
+        for name in &self.instances {
+            let Some(group) = library::instance(name) else {
                 continue;
             };
             let n = group.exponent();
@@ -1659,7 +1659,7 @@ impl GaugeProgram {
                 let mut result: Result<(), String> = Ok(());
                 let mut independent = false;
                 for assignment in &assignments {
-                    let label = Self::describe(&name, assignment);
+                    let label = Self::describe(name, assignment);
                     let inst = Instance {
                         program: self,
                         group: &group,

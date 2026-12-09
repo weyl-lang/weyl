@@ -54,6 +54,7 @@ struct PoolShared {
     epoch: AtomicU64,
     next_task: AtomicUsize,
     done_workers: AtomicUsize,
+    worker_panic: Mutex<Option<Box<dyn std::any::Any + Send>>>,
     done_lock: Mutex<()>,
     done_cvar: Condvar,
     num_bg: usize,
@@ -77,66 +78,83 @@ impl WorkPool {
             let total = std::thread::available_parallelism()
                 .map_or(1, |w| w.get())
                 .min(8);
-            let num_bg = total.saturating_sub(1);
-            let shared = std::sync::Arc::new(PoolShared {
-                active_job: std::cell::UnsafeCell::new(None),
-                sleep_lock: Mutex::new(0),
-                wake: Condvar::new(),
-                epoch: AtomicU64::new(0),
-                next_task: AtomicUsize::new(0),
-                done_workers: AtomicUsize::new(0),
-                done_lock: Mutex::new(()),
-                done_cvar: Condvar::new(),
-                num_bg,
-            });
-            for _ in 0..num_bg {
-                let s = std::sync::Arc::clone(&shared);
-                std::thread::Builder::new()
-                    .name("weyl-ed-worker".into())
-                    .spawn(move || {
-                        let mut seen_gen = 0u64;
-                        loop {
-                            let mut spins = 0u32;
-                            let mut cur = s.epoch.load(Ordering::Acquire);
-                            while cur == seen_gen && spins < 8192 {
-                                std::hint::spin_loop();
-                                spins += 1;
-                                cur = s.epoch.load(Ordering::Acquire);
+            Self::with_num_bg(total.saturating_sub(1))
+        })
+    }
+
+    fn with_num_bg(num_bg: usize) -> Self {
+        let shared = std::sync::Arc::new(PoolShared {
+            active_job: std::cell::UnsafeCell::new(None),
+            sleep_lock: Mutex::new(0),
+            wake: Condvar::new(),
+            epoch: AtomicU64::new(0),
+            next_task: AtomicUsize::new(0),
+            done_workers: AtomicUsize::new(0),
+            worker_panic: Mutex::new(None),
+            done_lock: Mutex::new(()),
+            done_cvar: Condvar::new(),
+            num_bg,
+        });
+        for _ in 0..num_bg {
+            let s = std::sync::Arc::clone(&shared);
+            std::thread::Builder::new()
+                .name("weyl-ed-worker".into())
+                .spawn(move || {
+                    let mut seen_gen = 0u64;
+                    loop {
+                        let mut spins = 0u32;
+                        let mut cur = s.epoch.load(Ordering::Acquire);
+                        while cur == seen_gen && spins < 8192 {
+                            std::hint::spin_loop();
+                            spins += 1;
+                            cur = s.epoch.load(Ordering::Acquire);
+                        }
+                        if cur == seen_gen {
+                            let mut guard = s.sleep_lock.lock().unwrap();
+                            while s.epoch.load(Ordering::Acquire) == seen_gen {
+                                guard = s.wake.wait(guard).unwrap();
                             }
-                            if cur == seen_gen {
-                                let mut guard = s.sleep_lock.lock().unwrap();
-                                while s.epoch.load(Ordering::Acquire) == seen_gen {
-                                    guard = s.wake.wait(guard).unwrap();
-                                }
-                                cur = s.epoch.load(Ordering::Acquire);
-                            }
-                            seen_gen = cur;
-                            // SAFETY: `epoch.load(Acquire)` synchronizes with caller's write.
-                            let job = unsafe { *s.active_job.get() };
-                            if let Some(job) = job {
-                                loop {
-                                    let idx = s.next_task.fetch_add(1, Ordering::Relaxed);
-                                    if idx >= job.n_tasks {
-                                        break;
+                            cur = s.epoch.load(Ordering::Acquire);
+                        }
+                        seen_gen = cur;
+                        // SAFETY: `epoch.load(Acquire)` synchronizes with caller's write.
+                        let job = unsafe { *s.active_job.get() };
+                        if let Some(job) = job {
+                            let outcome =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    loop {
+                                        let idx = s.next_task.fetch_add(1, Ordering::Relaxed);
+                                        if idx >= job.n_tasks {
+                                            break;
+                                        }
+                                        // SAFETY: `job.ptr` stays valid until every worker has
+                                        // finished, including when another worker panics.
+                                        unsafe { (job.call)(job.ptr, idx) };
                                     }
-                                    // SAFETY: `job.ptr` is valid until `done_workers == num_bg`.
-                                    unsafe { (job.call)(job.ptr, idx) };
+                                }));
+                            if let Err(payload) = outcome {
+                                // Do not issue new work after a panic. Workers already in
+                                // `job.call` are still joined before the caller returns.
+                                s.next_task.store(job.n_tasks, Ordering::Relaxed);
+                                let mut slot = s.worker_panic.lock().unwrap();
+                                if slot.is_none() {
+                                    *slot = Some(payload);
                                 }
-                            }
-                            let finished = s.done_workers.fetch_add(1, Ordering::AcqRel) + 1;
-                            if finished == s.num_bg {
-                                let _g = s.done_lock.lock().unwrap();
-                                s.done_cvar.notify_one();
                             }
                         }
-                    })
-                    .expect("spawn ED worker thread");
-            }
-            Self {
-                run_lock: Mutex::new(()),
-                shared,
-            }
-        })
+                        let finished = s.done_workers.fetch_add(1, Ordering::AcqRel) + 1;
+                        if finished == s.num_bg {
+                            let _g = s.done_lock.lock().unwrap();
+                            s.done_cvar.notify_one();
+                        }
+                    }
+                })
+                .expect("spawn ED worker thread");
+        }
+        Self {
+            run_lock: Mutex::new(()),
+            shared,
+        }
     }
 
     fn num_threads(&self) -> usize {
@@ -151,51 +169,67 @@ impl WorkPool {
             return;
         }
         unsafe fn trampoline<F: Fn(usize) + Sync>(ptr: *const (), idx: usize) {
-            // SAFETY: `ptr` points to `f: &F` which stays alive for the duration of `parallel_for`.
+            // SAFETY: `ptr` points to `f: &F` which stays alive until all workers finish.
             unsafe { (&*(ptr as *const F))(idx) };
         }
-        let _run_guard = self.run_lock.lock().unwrap();
-        let s = &self.shared;
-        s.next_task.store(0, Ordering::Relaxed);
-        s.done_workers.store(0, Ordering::Relaxed);
-        let next_gen = s.epoch.load(Ordering::Relaxed) + 1;
-        // SAFETY: no worker is running (previous `parallel_for` waited for `done_workers == num_bg`).
-        unsafe {
-            *s.active_job.get() = Some(ErasedJob {
-                ptr: (f as *const F).cast(),
-                call: trampoline::<F>,
-                n_tasks,
-            });
-        }
-        // Release `active_job` to spinning workers immediately without locking first.
-        s.epoch.store(next_gen, Ordering::Release);
-        {
-            let mut guard = s.sleep_lock.lock().unwrap();
-            *guard = next_gen;
-            s.wake.notify_all();
-        }
-        // Calling thread participates as worker 0.
-        loop {
-            let idx = s.next_task.fetch_add(1, Ordering::Relaxed);
-            if idx >= n_tasks {
-                break;
+        let panic_payload = {
+            let _run_guard = self.run_lock.lock().unwrap();
+            let s = &self.shared;
+            s.next_task.store(0, Ordering::Relaxed);
+            s.done_workers.store(0, Ordering::Relaxed);
+            let next_gen = s.epoch.load(Ordering::Relaxed) + 1;
+            // SAFETY: no worker is running (previous `parallel_for` waited for `done_workers == num_bg`).
+            unsafe {
+                *s.active_job.get() = Some(ErasedJob {
+                    ptr: (f as *const F).cast(),
+                    call: trampoline::<F>,
+                    n_tasks,
+                });
             }
-            f(idx);
-        }
-        let mut spins = 0u32;
-        while s.done_workers.load(Ordering::Acquire) < s.num_bg {
-            if spins < 8192 {
-                std::hint::spin_loop();
-                spins += 1;
-            } else {
-                let mut g = s.done_lock.lock().unwrap();
-                while s.done_workers.load(Ordering::Acquire) < s.num_bg {
-                    g = s.done_cvar.wait(g).unwrap();
+            // Release `active_job` to spinning workers immediately without locking first.
+            s.epoch.store(next_gen, Ordering::Release);
+            {
+                let mut guard = s.sleep_lock.lock().unwrap();
+                *guard = next_gen;
+                s.wake.notify_all();
+            }
+            // Calling thread participates as worker 0. A panic is caught so the raw
+            // closure and output pointers cannot outlive this stack frame while workers run.
+            let caller_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                loop {
+                    let idx = s.next_task.fetch_add(1, Ordering::Relaxed);
+                    if idx >= n_tasks {
+                        break;
+                    }
+                    f(idx);
+                }
+            }))
+            .err();
+            if caller_panic.is_some() {
+                s.next_task.store(n_tasks, Ordering::Relaxed);
+            }
+            let mut spins = 0u32;
+            while s.done_workers.load(Ordering::Acquire) < s.num_bg {
+                if spins < 8192 {
+                    std::hint::spin_loop();
+                    spins += 1;
+                } else {
+                    let mut g = s.done_lock.lock().unwrap();
+                    while s.done_workers.load(Ordering::Acquire) < s.num_bg {
+                        g = s.done_cvar.wait(g).unwrap();
+                    }
                 }
             }
+            // SAFETY: all workers finished (`done_workers == num_bg`), including after panics.
+            unsafe { *s.active_job.get() = None };
+            let worker_panic = s.worker_panic.lock().unwrap().take();
+            caller_panic.or(worker_panic)
+        };
+        // `_run_guard` has been released normally, so propagating the panic does not
+        // poison the pool against subsequent independent calls.
+        if let Some(payload) = panic_payload {
+            std::panic::resume_unwind(payload);
         }
-        // SAFETY: all workers finished (`done_workers == num_bg`).
-        unsafe { *s.active_job.get() = None };
     }
 }
 
@@ -274,9 +308,7 @@ fn par_fill<T: Send + Copy>(len: usize, zero: T, f: impl Fn(usize) -> T + Sync) 
 
 #[inline(always)]
 fn dot_slice_impl<R: Real>(a: &[R], b: &[R]) -> R {
-    a.iter()
-        .zip(b)
-        .fold(R::ZERO, |acc, (&x, &y)| acc + x * y)
+    a.iter().zip(b).fold(R::ZERO, |acc, (&x, &y)| acc + x * y)
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
@@ -980,7 +1012,12 @@ impl<R: Real> LinOp<R> for SectorHamiltonian<R> {
         self.diag.len()
     }
 
+    /// `H · v`.
+    ///
+    /// # Panics
+    /// If `v.len()` differs from `self.dim()`.
     fn apply(&self, v: &[R]) -> Vec<R> {
+        assert_eq!(v.len(), self.dim(), "input length");
         let groups = group_flips(&self.flips);
         let mut out = vec![R::ZERO; v.len()];
         let workers = workers_for(v.len());
@@ -1059,7 +1096,11 @@ impl MomentumProjector {
     }
 
     /// `(1/L) Σ_j e^{−ikj} T^j v`.
+    ///
+    /// # Panics
+    /// If `v.len()` differs from the sector dimension.
     pub fn apply<R: Real>(&self, v: &[R]) -> Vec<R> {
+        assert_eq!(v.len(), self.perm.len(), "input length");
         // inverse[g] = f with perm[f] = g, so (T w)[g] = w[inverse[g]].
         let mut inverse = vec![0u32; self.perm.len()];
         for (f, &g) in self.perm.iter().enumerate() {
@@ -1186,7 +1227,11 @@ impl MomentumBasis {
     }
 
     /// The components `⟨r_k|v⟩` of a vector of the whole sector.
+    ///
+    /// # Panics
+    /// If `v.len()` differs from the whole-sector dimension.
     pub fn project<R: Real>(&self, v: &[R]) -> Vec<R> {
+        assert_eq!(v.len(), self.index.len(), "input length");
         let mut out = vec![R::ZERO; self.dim()];
         if self.momentum == Momentum::Zero {
             for (f, &x) in v.iter().enumerate() {
@@ -1272,18 +1317,26 @@ impl<'a, R: Real> BlockHamiltonian<'a, R> {
     }
 }
 
-#[inline(always)]
-fn block_apply_zero_impl<R: Real>(
-    out: &mut [R],
-    start: usize,
-    b: &MomentumBasis,
-    diag: &[R],
-    flip_groups: &[(R, Vec<usize>)],
+#[derive(Copy, Clone)]
+struct BlockApply<'a, R, V> {
+    b: &'a MomentumBasis,
+    diag: &'a [R],
+    flip_groups: &'a [(R, Vec<usize>)],
     max_len: u8,
-    rel_root_lut: &[R; 256],
-    v: &[R],
-    v_scaled: &[R],
-) {
+    rel_root_lut: &'a [R; 256],
+    v: &'a [R],
+    v_scaled: V,
+}
+
+#[inline(always)]
+fn block_apply_zero_impl<R: Real>(out: &mut [R], start: usize, ctx: BlockApply<'_, R, &[R]>) {
+    let b = ctx.b;
+    let diag = ctx.diag;
+    let flip_groups = ctx.flip_groups;
+    let max_len = ctx.max_len;
+    let rel_root_lut = ctx.rel_root_lut;
+    let v = ctx.v;
+    let v_scaled = ctx.v_scaled;
     let reps = &b.reps;
     let index = &b.index;
     let lengths = &b.lengths;
@@ -1310,17 +1363,14 @@ fn block_apply_zero_impl<R: Real>(
 }
 
 #[inline(always)]
-fn block_apply_pi_impl<R: Real>(
-    out: &mut [R],
-    start: usize,
-    b: &MomentumBasis,
-    diag: &[R],
-    flip_groups: &[(R, Vec<usize>)],
-    max_len: u8,
-    rel_root_lut: &[R; 256],
-    v: &[R],
-    v_scaled: &[R],
-) {
+fn block_apply_pi_impl<R: Real>(out: &mut [R], start: usize, ctx: BlockApply<'_, R, &[R]>) {
+    let b = ctx.b;
+    let diag = ctx.diag;
+    let flip_groups = ctx.flip_groups;
+    let max_len = ctx.max_len;
+    let rel_root_lut = ctx.rel_root_lut;
+    let v = ctx.v;
+    let v_scaled = ctx.v_scaled;
     let reps = &b.reps;
     let index = &b.index;
     let lengths = &b.lengths;
@@ -1353,34 +1403,14 @@ fn block_apply_pi_impl<R: Real>(
 
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 #[target_feature(enable = "fma")]
-unsafe fn block_apply_zero_fma<R: Real>(
-    out: &mut [R],
-    start: usize,
-    b: &MomentumBasis,
-    diag: &[R],
-    flip_groups: &[(R, Vec<usize>)],
-    max_len: u8,
-    rel_root_lut: &[R; 256],
-    v: &[R],
-    v_scaled: &[R],
-) {
-    block_apply_zero_impl(out, start, b, diag, flip_groups, max_len, rel_root_lut, v, v_scaled);
+unsafe fn block_apply_zero_fma<R: Real>(out: &mut [R], start: usize, ctx: BlockApply<'_, R, &[R]>) {
+    block_apply_zero_impl(out, start, ctx);
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 #[target_feature(enable = "fma")]
-unsafe fn block_apply_pi_fma<R: Real>(
-    out: &mut [R],
-    start: usize,
-    b: &MomentumBasis,
-    diag: &[R],
-    flip_groups: &[(R, Vec<usize>)],
-    max_len: u8,
-    rel_root_lut: &[R; 256],
-    v: &[R],
-    v_scaled: &[R],
-) {
-    block_apply_pi_impl(out, start, b, diag, flip_groups, max_len, rel_root_lut, v, v_scaled);
+unsafe fn block_apply_pi_fma<R: Real>(out: &mut [R], start: usize, ctx: BlockApply<'_, R, &[R]>) {
+    block_apply_pi_impl(out, start, ctx);
 }
 
 #[inline(always)]
@@ -1413,20 +1443,16 @@ unsafe fn prescale_v_fma<R: Real>(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[allow(unsafe_op_in_unsafe_fn)]
 mod avx512_dd {
+    use super::{BlockApply, Dd, INDEX_MASK, NONE, ODD_BIT};
     use std::arch::x86_64::*;
-    use super::{Dd, INDEX_MASK, MomentumBasis, NONE, ODD_BIT};
 
     #[inline]
     #[target_feature(enable = "avx512f,avx512vl,fma")]
     unsafe fn two_sum(a: __m512d, b: __m512d) -> (__m512d, __m512d) {
         let s = _mm512_add_pd(a, b);
         let bb = _mm512_sub_pd(s, a);
-        let e = _mm512_add_pd(
-            _mm512_sub_pd(a, _mm512_sub_pd(s, bb)),
-            _mm512_sub_pd(b, bb),
-        );
+        let e = _mm512_add_pd(_mm512_sub_pd(a, _mm512_sub_pd(s, bb)), _mm512_sub_pd(b, bb));
         (s, e)
     }
 
@@ -1446,10 +1472,12 @@ mod avx512_dd {
         b_hi: __m512d,
         b_lo: __m512d,
     ) -> (__m512d, __m512d) {
-        let (s1, s2) = two_sum(a_hi, b_hi);
-        let (t1, t2) = two_sum(a_lo, b_lo);
-        let (s1, s2) = quick_two_sum(s1, _mm512_add_pd(s2, t1));
-        quick_two_sum(s1, _mm512_add_pd(s2, t2))
+        unsafe {
+            let (s1, s2) = two_sum(a_hi, b_hi);
+            let (t1, t2) = two_sum(a_lo, b_lo);
+            let (s1, s2) = quick_two_sum(s1, _mm512_add_pd(s2, t1));
+            quick_two_sum(s1, _mm512_add_pd(s2, t2))
+        }
     }
 
     #[inline]
@@ -1460,35 +1488,41 @@ mod avx512_dd {
         b_hi: __m512d,
         b_lo: __m512d,
     ) -> (__m512d, __m512d) {
-        let p1 = _mm512_mul_pd(a_hi, b_hi);
-        let p2 = _mm512_fmsub_pd(a_hi, b_hi, p1);
-        let cross = _mm512_add_pd(_mm512_mul_pd(a_hi, b_lo), _mm512_mul_pd(a_lo, b_hi));
-        quick_two_sum(p1, _mm512_add_pd(p2, cross))
+        unsafe {
+            let p1 = _mm512_mul_pd(a_hi, b_hi);
+            let p2 = _mm512_fmsub_pd(a_hi, b_hi, p1);
+            let cross = _mm512_add_pd(_mm512_mul_pd(a_hi, b_lo), _mm512_mul_pd(a_lo, b_hi));
+            quick_two_sum(p1, _mm512_add_pd(p2, cross))
+        }
     }
 
     #[inline]
     #[target_feature(enable = "avx512f,avx512vl,fma")]
     unsafe fn load_8_dd(ptr: *const Dd) -> (__m512d, __m512d) {
-        let fptr = ptr as *const f64;
-        // 8 Dd = 16 f64 = two __m512d vectors: [hi0,lo0,hi1,lo1,hi2,lo2,hi3,lo3] and [hi4..lo7].
-        let v0 = _mm512_loadu_pd(fptr);
-        let v1 = _mm512_loadu_pd(fptr.add(8));
-        let idx_hi = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
-        let idx_lo = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
-        (
-            _mm512_permutex2var_pd(v0, idx_hi, v1),
-            _mm512_permutex2var_pd(v0, idx_lo, v1),
-        )
+        unsafe {
+            let fptr = ptr as *const f64;
+            // 8 Dd = 16 f64 = two __m512d vectors: [hi0,lo0,hi1,lo1,hi2,lo2,hi3,lo3] and [hi4..lo7].
+            let v0 = _mm512_loadu_pd(fptr);
+            let v1 = _mm512_loadu_pd(fptr.add(8));
+            let idx_hi = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
+            let idx_lo = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
+            (
+                _mm512_permutex2var_pd(v0, idx_hi, v1),
+                _mm512_permutex2var_pd(v0, idx_lo, v1),
+            )
+        }
     }
 
     #[inline]
     #[target_feature(enable = "avx512f,avx512vl,fma")]
     unsafe fn store_8_dd(ptr: *mut Dd, hi: __m512d, lo: __m512d) {
-        let fptr = ptr as *mut f64;
-        let idx0 = _mm512_setr_epi64(0, 8, 1, 9, 2, 10, 3, 11);
-        let idx1 = _mm512_setr_epi64(4, 12, 5, 13, 6, 14, 7, 15);
-        _mm512_storeu_pd(fptr, _mm512_permutex2var_pd(hi, idx0, lo));
-        _mm512_storeu_pd(fptr.add(8), _mm512_permutex2var_pd(hi, idx1, lo));
+        unsafe {
+            let fptr = ptr as *mut f64;
+            let idx0 = _mm512_setr_epi64(0, 8, 1, 9, 2, 10, 3, 11);
+            let idx1 = _mm512_setr_epi64(4, 12, 5, 13, 6, 14, 7, 15);
+            _mm512_storeu_pd(fptr, _mm512_permutex2var_pd(hi, idx0, lo));
+            _mm512_storeu_pd(fptr.add(8), _mm512_permutex2var_pd(hi, idx1, lo));
+        }
     }
 
     #[target_feature(enable = "avx512f,avx512vl,fma")]
@@ -1500,48 +1534,50 @@ mod avx512_dd {
         v_hi: *mut f64,
         v_lo: *mut f64,
     ) {
-        let n = v.len();
-        let full = n & !7;
-        let mut i = 0usize;
-        while i < full {
-            let (mut hi, mut lo) = load_8_dd(v.as_ptr().add(i));
-            if lengths[i..i + 8].iter().any(|&l| l != max_len) {
-                let r_hi = _mm512_setr_pd(
-                    rel_inv_root_lut[lengths[i] as usize].hi,
-                    rel_inv_root_lut[lengths[i + 1] as usize].hi,
-                    rel_inv_root_lut[lengths[i + 2] as usize].hi,
-                    rel_inv_root_lut[lengths[i + 3] as usize].hi,
-                    rel_inv_root_lut[lengths[i + 4] as usize].hi,
-                    rel_inv_root_lut[lengths[i + 5] as usize].hi,
-                    rel_inv_root_lut[lengths[i + 6] as usize].hi,
-                    rel_inv_root_lut[lengths[i + 7] as usize].hi,
-                );
-                let r_lo = _mm512_setr_pd(
-                    rel_inv_root_lut[lengths[i] as usize].lo,
-                    rel_inv_root_lut[lengths[i + 1] as usize].lo,
-                    rel_inv_root_lut[lengths[i + 2] as usize].lo,
-                    rel_inv_root_lut[lengths[i + 3] as usize].lo,
-                    rel_inv_root_lut[lengths[i + 4] as usize].lo,
-                    rel_inv_root_lut[lengths[i + 5] as usize].lo,
-                    rel_inv_root_lut[lengths[i + 6] as usize].lo,
-                    rel_inv_root_lut[lengths[i + 7] as usize].lo,
-                );
-                (hi, lo) = dd_mul(hi, lo, r_hi, r_lo);
+        unsafe {
+            let n = v.len();
+            let full = n & !7;
+            let mut i = 0usize;
+            while i < full {
+                let (mut hi, mut lo) = load_8_dd(v.as_ptr().add(i));
+                if lengths[i..i + 8].iter().any(|&l| l != max_len) {
+                    let r_hi = _mm512_setr_pd(
+                        rel_inv_root_lut[lengths[i] as usize].hi,
+                        rel_inv_root_lut[lengths[i + 1] as usize].hi,
+                        rel_inv_root_lut[lengths[i + 2] as usize].hi,
+                        rel_inv_root_lut[lengths[i + 3] as usize].hi,
+                        rel_inv_root_lut[lengths[i + 4] as usize].hi,
+                        rel_inv_root_lut[lengths[i + 5] as usize].hi,
+                        rel_inv_root_lut[lengths[i + 6] as usize].hi,
+                        rel_inv_root_lut[lengths[i + 7] as usize].hi,
+                    );
+                    let r_lo = _mm512_setr_pd(
+                        rel_inv_root_lut[lengths[i] as usize].lo,
+                        rel_inv_root_lut[lengths[i + 1] as usize].lo,
+                        rel_inv_root_lut[lengths[i + 2] as usize].lo,
+                        rel_inv_root_lut[lengths[i + 3] as usize].lo,
+                        rel_inv_root_lut[lengths[i + 4] as usize].lo,
+                        rel_inv_root_lut[lengths[i + 5] as usize].lo,
+                        rel_inv_root_lut[lengths[i + 6] as usize].lo,
+                        rel_inv_root_lut[lengths[i + 7] as usize].lo,
+                    );
+                    (hi, lo) = dd_mul(hi, lo, r_hi, r_lo);
+                }
+                _mm512_storeu_pd(v_hi.add(i), hi);
+                _mm512_storeu_pd(v_lo.add(i), lo);
+                i += 8;
             }
-            _mm512_storeu_pd(v_hi.add(i), hi);
-            _mm512_storeu_pd(v_lo.add(i), lo);
-            i += 8;
-        }
-        while i < n {
-            let len = lengths[i];
-            let d = if len == max_len {
-                v[i]
-            } else {
-                v[i] * rel_inv_root_lut[len as usize]
-            };
-            *v_hi.add(i) = d.hi;
-            *v_lo.add(i) = d.lo;
-            i += 1;
+            while i < n {
+                let len = lengths[i];
+                let d = if len == max_len {
+                    v[i]
+                } else {
+                    v[i] * rel_inv_root_lut[len as usize]
+                };
+                *v_hi.add(i) = d.hi;
+                *v_lo.add(i) = d.lo;
+                i += 1;
+            }
         }
     }
 
@@ -1549,50 +1585,52 @@ mod avx512_dd {
     pub(super) unsafe fn block_apply_zero(
         out: &mut [Dd],
         start: usize,
-        b: &MomentumBasis,
-        diag: &[Dd],
-        flip_groups: &[(Dd, Vec<usize>)],
-        max_len: u8,
-        rel_root_lut: &[Dd; 256],
-        v: &[Dd],
-        v_hi: &[f64],
-        v_lo: &[f64],
+        ctx: BlockApply<'_, Dd, (&[f64], &[f64])>,
     ) {
-        let reps = b.reps.as_ptr();
-        let index = b.index.as_ptr();
-        let lengths = &b.lengths;
-        let v_hi_ptr = v_hi.as_ptr();
-        let v_lo_ptr = v_lo.as_ptr();
-        let zero = _mm512_setzero_pd();
-        let none_v = _mm256_set1_epi32(NONE as i32);
+        unsafe {
+            let b = ctx.b;
+            let diag = ctx.diag;
+            let flip_groups = ctx.flip_groups;
+            let max_len = ctx.max_len;
+            let rel_root_lut = ctx.rel_root_lut;
+            let v = ctx.v;
+            let (v_hi, v_lo) = ctx.v_scaled;
+            let reps = b.reps.as_ptr();
+            let index = b.index.as_ptr();
+            let lengths = &b.lengths;
+            let v_hi_ptr = v_hi.as_ptr();
+            let v_lo_ptr = v_lo.as_ptr();
+            let zero = _mm512_setzero_pd();
+            let none_v = _mm256_set1_epi32(NONE as i32);
 
-        let full = out.len() & !7;
-        let mut local = 0usize;
-        while local < full {
-            let i = start + local;
-            let s0 = *reps.add(i) as usize;
-            let s1 = *reps.add(i + 1) as usize;
-            let s2 = *reps.add(i + 2) as usize;
-            let s3 = *reps.add(i + 3) as usize;
-            let s4 = *reps.add(i + 4) as usize;
-            let s5 = *reps.add(i + 5) as usize;
-            let s6 = *reps.add(i + 6) as usize;
-            let s7 = *reps.add(i + 7) as usize;
+            let full = out.len() & !7;
+            let mut local = 0usize;
+            while local < full {
+                let i = start + local;
+                let s0 = *reps.add(i) as usize;
+                let s1 = *reps.add(i + 1) as usize;
+                let s2 = *reps.add(i + 2) as usize;
+                let s3 = *reps.add(i + 3) as usize;
+                let s4 = *reps.add(i + 4) as usize;
+                let s5 = *reps.add(i + 5) as usize;
+                let s6 = *reps.add(i + 6) as usize;
+                let s7 = *reps.add(i + 7) as usize;
 
-            let mut off_hi = zero;
-            let mut off_lo = zero;
-            if local + 8 < full {
-                let ni = i + 8;
-                let ns0 = *reps.add(ni) as usize;
-                let ns1 = *reps.add(ni + 1) as usize;
-                let ns2 = *reps.add(ni + 2) as usize;
-                let ns3 = *reps.add(ni + 3) as usize;
-                let ns4 = *reps.add(ni + 4) as usize;
-                let ns5 = *reps.add(ni + 5) as usize;
-                let ns6 = *reps.add(ni + 6) as usize;
-                let ns7 = *reps.add(ni + 7) as usize;
-                if let Some((_, first_masks)) = flip_groups.first() {
-                    if let Some(&u0) = first_masks.first() {
+                let mut off_hi = zero;
+                let mut off_lo = zero;
+                if local + 8 < full {
+                    let ni = i + 8;
+                    let ns0 = *reps.add(ni) as usize;
+                    let ns1 = *reps.add(ni + 1) as usize;
+                    let ns2 = *reps.add(ni + 2) as usize;
+                    let ns3 = *reps.add(ni + 3) as usize;
+                    let ns4 = *reps.add(ni + 4) as usize;
+                    let ns5 = *reps.add(ni + 5) as usize;
+                    let ns6 = *reps.add(ni + 6) as usize;
+                    let ns7 = *reps.add(ni + 7) as usize;
+                    if let Some((_, first_masks)) = flip_groups.first()
+                        && let Some(&u0) = first_masks.first()
+                    {
                         _mm_prefetch(index.add(ns0 ^ u0).cast::<i8>(), _MM_HINT_T0);
                         _mm_prefetch(index.add(ns1 ^ u0).cast::<i8>(), _MM_HINT_T0);
                         _mm_prefetch(index.add(ns2 ^ u0).cast::<i8>(), _MM_HINT_T0);
@@ -1603,87 +1641,91 @@ mod avx512_dd {
                         _mm_prefetch(index.add(ns7 ^ u0).cast::<i8>(), _MM_HINT_T0);
                     }
                 }
-            }
-            for (c, masks) in flip_groups {
-                let mut sum_hi = zero;
-                let mut sum_lo = zero;
-                for &u in masks {
-                    let j0 = *index.add(s0 ^ u) as i32;
-                    let j1 = *index.add(s1 ^ u) as i32;
-                    let j2 = *index.add(s2 ^ u) as i32;
-                    let j3 = *index.add(s3 ^ u) as i32;
-                    let j4 = *index.add(s4 ^ u) as i32;
-                    let j5 = *index.add(s5 ^ u) as i32;
-                    let j6 = *index.add(s6 ^ u) as i32;
-                    let j7 = *index.add(s7 ^ u) as i32;
-                    let jv = _mm256_setr_epi32(j0, j1, j2, j3, j4, j5, j6, j7);
-                    let mask = _mm256_cmpneq_epi32_mask(jv, none_v);
-                    if mask == 0 {
-                        continue;
+                for (c, masks) in flip_groups {
+                    let mut sum_hi = zero;
+                    let mut sum_lo = zero;
+                    for &u in masks {
+                        let j0 = *index.add(s0 ^ u) as i32;
+                        let j1 = *index.add(s1 ^ u) as i32;
+                        let j2 = *index.add(s2 ^ u) as i32;
+                        let j3 = *index.add(s3 ^ u) as i32;
+                        let j4 = *index.add(s4 ^ u) as i32;
+                        let j5 = *index.add(s5 ^ u) as i32;
+                        let j6 = *index.add(s6 ^ u) as i32;
+                        let j7 = *index.add(s7 ^ u) as i32;
+                        let jv = _mm256_setr_epi32(j0, j1, j2, j3, j4, j5, j6, j7);
+                        let mask = _mm256_cmpneq_epi32_mask(jv, none_v);
+                        if mask == 0 {
+                            continue;
+                        }
+                        let x_hi = _mm512_mask_i32gather_pd::<8>(zero, mask, jv, v_hi_ptr.cast());
+                        let x_lo = _mm512_mask_i32gather_pd::<8>(zero, mask, jv, v_lo_ptr.cast());
+                        (sum_hi, sum_lo) = dd_add(sum_hi, sum_lo, x_hi, x_lo);
                     }
-                    let x_hi = _mm512_mask_i32gather_pd::<8>(zero, mask, jv, v_hi_ptr.cast());
-                    let x_lo = _mm512_mask_i32gather_pd::<8>(zero, mask, jv, v_lo_ptr.cast());
-                    (sum_hi, sum_lo) = dd_add(sum_hi, sum_lo, x_hi, x_lo);
+                    let c_hi = _mm512_set1_pd(c.hi);
+                    let c_lo = _mm512_set1_pd(c.lo);
+                    let (p_hi, p_lo) = dd_mul(sum_hi, sum_lo, c_hi, c_lo);
+                    (off_hi, off_lo) = dd_add(off_hi, off_lo, p_hi, p_lo);
                 }
-                let c_hi = _mm512_set1_pd(c.hi);
-                let c_lo = _mm512_set1_pd(c.lo);
-                let (p_hi, p_lo) = dd_mul(sum_hi, sum_lo, c_hi, c_lo);
-                (off_hi, off_lo) = dd_add(off_hi, off_lo, p_hi, p_lo);
+
+                if lengths[i..i + 8].iter().any(|&l| l != max_len) {
+                    let r_hi = _mm512_setr_pd(
+                        rel_root_lut[lengths[i] as usize].hi,
+                        rel_root_lut[lengths[i + 1] as usize].hi,
+                        rel_root_lut[lengths[i + 2] as usize].hi,
+                        rel_root_lut[lengths[i + 3] as usize].hi,
+                        rel_root_lut[lengths[i + 4] as usize].hi,
+                        rel_root_lut[lengths[i + 5] as usize].hi,
+                        rel_root_lut[lengths[i + 6] as usize].hi,
+                        rel_root_lut[lengths[i + 7] as usize].hi,
+                    );
+                    let r_lo = _mm512_setr_pd(
+                        rel_root_lut[lengths[i] as usize].lo,
+                        rel_root_lut[lengths[i + 1] as usize].lo,
+                        rel_root_lut[lengths[i + 2] as usize].lo,
+                        rel_root_lut[lengths[i + 3] as usize].lo,
+                        rel_root_lut[lengths[i + 4] as usize].lo,
+                        rel_root_lut[lengths[i + 5] as usize].lo,
+                        rel_root_lut[lengths[i + 6] as usize].lo,
+                        rel_root_lut[lengths[i + 7] as usize].lo,
+                    );
+                    (off_hi, off_lo) = dd_mul(off_hi, off_lo, r_hi, r_lo);
+                }
+
+                let (d_hi, d_lo) = load_8_dd(diag.as_ptr().add(i));
+                let (vi_hi, vi_lo) = load_8_dd(v.as_ptr().add(i));
+                let (dv_hi, dv_lo) = dd_mul(d_hi, d_lo, vi_hi, vi_lo);
+                let (res_hi, res_lo) = dd_add(dv_hi, dv_lo, off_hi, off_lo);
+                store_8_dd(out.as_mut_ptr().add(local), res_hi, res_lo);
+                local += 8;
             }
 
-            if lengths[i..i + 8].iter().any(|&l| l != max_len) {
-                let r_hi = _mm512_setr_pd(
-                    rel_root_lut[lengths[i] as usize].hi,
-                    rel_root_lut[lengths[i + 1] as usize].hi,
-                    rel_root_lut[lengths[i + 2] as usize].hi,
-                    rel_root_lut[lengths[i + 3] as usize].hi,
-                    rel_root_lut[lengths[i + 4] as usize].hi,
-                    rel_root_lut[lengths[i + 5] as usize].hi,
-                    rel_root_lut[lengths[i + 6] as usize].hi,
-                    rel_root_lut[lengths[i + 7] as usize].hi,
-                );
-                let r_lo = _mm512_setr_pd(
-                    rel_root_lut[lengths[i] as usize].lo,
-                    rel_root_lut[lengths[i + 1] as usize].lo,
-                    rel_root_lut[lengths[i + 2] as usize].lo,
-                    rel_root_lut[lengths[i + 3] as usize].lo,
-                    rel_root_lut[lengths[i + 4] as usize].lo,
-                    rel_root_lut[lengths[i + 5] as usize].lo,
-                    rel_root_lut[lengths[i + 6] as usize].lo,
-                    rel_root_lut[lengths[i + 7] as usize].lo,
-                );
-                (off_hi, off_lo) = dd_mul(off_hi, off_lo, r_hi, r_lo);
-            }
-
-            let (d_hi, d_lo) = load_8_dd(diag.as_ptr().add(i));
-            let (vi_hi, vi_lo) = load_8_dd(v.as_ptr().add(i));
-            let (dv_hi, dv_lo) = dd_mul(d_hi, d_lo, vi_hi, vi_lo);
-            let (res_hi, res_lo) = dd_add(dv_hi, dv_lo, off_hi, off_lo);
-            store_8_dd(out.as_mut_ptr().add(local), res_hi, res_lo);
-            local += 8;
-        }
-
-        // Scalar tail (< 8 elements).
-        for local in full..out.len() {
-            let i = start + local;
-            let s = b.reps[i] as usize;
-            let mut off = Dd::ZERO;
-            for (c, masks) in flip_groups {
-                let mut sum = Dd::ZERO;
-                for &u in masks {
-                    let j = b.index[s ^ u];
-                    if j != NONE {
-                        let ju = j as usize;
-                        sum = sum + Dd { hi: v_hi[ju], lo: v_lo[ju] };
+            // Scalar tail (< 8 elements).
+            for (local, slot) in out.iter_mut().enumerate().skip(full) {
+                let i = start + local;
+                let s = b.reps[i] as usize;
+                let mut off = Dd::ZERO;
+                for (c, masks) in flip_groups {
+                    let mut sum = Dd::ZERO;
+                    for &u in masks {
+                        let j = b.index[s ^ u];
+                        if j != NONE {
+                            let ju = j as usize;
+                            sum = sum
+                                + Dd {
+                                    hi: v_hi[ju],
+                                    lo: v_lo[ju],
+                                };
+                        }
                     }
+                    off = off + *c * sum;
                 }
-                off = off + *c * sum;
+                let len_i = lengths[i];
+                if len_i != max_len {
+                    off = off * rel_root_lut[len_i as usize];
+                }
+                *slot = diag[i] * v[i] + off;
             }
-            let len_i = lengths[i];
-            if len_i != max_len {
-                off = off * rel_root_lut[len_i as usize];
-            }
-            out[local] = diag[i] * v[i] + off;
         }
     }
 
@@ -1691,53 +1733,55 @@ mod avx512_dd {
     pub(super) unsafe fn block_apply_pi(
         out: &mut [Dd],
         start: usize,
-        b: &MomentumBasis,
-        diag: &[Dd],
-        flip_groups: &[(Dd, Vec<usize>)],
-        max_len: u8,
-        rel_root_lut: &[Dd; 256],
-        v: &[Dd],
-        v_hi: &[f64],
-        v_lo: &[f64],
+        ctx: BlockApply<'_, Dd, (&[f64], &[f64])>,
     ) {
-        let reps = b.reps.as_ptr();
-        let index = b.index.as_ptr();
-        let lengths = &b.lengths;
-        let v_hi_ptr = v_hi.as_ptr();
-        let v_lo_ptr = v_lo.as_ptr();
-        let zero = _mm512_setzero_pd();
-        let neg_zero = _mm512_set1_pd(-0.0);
-        let none_v = _mm256_set1_epi32(NONE as i32);
-        let odd_v = _mm256_set1_epi32(ODD_BIT as i32);
-        let idx_mask_v = _mm256_set1_epi32(INDEX_MASK as i32);
+        unsafe {
+            let b = ctx.b;
+            let diag = ctx.diag;
+            let flip_groups = ctx.flip_groups;
+            let max_len = ctx.max_len;
+            let rel_root_lut = ctx.rel_root_lut;
+            let v = ctx.v;
+            let (v_hi, v_lo) = ctx.v_scaled;
+            let reps = b.reps.as_ptr();
+            let index = b.index.as_ptr();
+            let lengths = &b.lengths;
+            let v_hi_ptr = v_hi.as_ptr();
+            let v_lo_ptr = v_lo.as_ptr();
+            let zero = _mm512_setzero_pd();
+            let neg_zero = _mm512_set1_pd(-0.0);
+            let none_v = _mm256_set1_epi32(NONE as i32);
+            let odd_v = _mm256_set1_epi32(ODD_BIT as i32);
+            let idx_mask_v = _mm256_set1_epi32(INDEX_MASK as i32);
 
-        let full = out.len() & !7;
-        let mut local = 0usize;
-        while local < full {
-            let i = start + local;
-            let s0 = *reps.add(i) as usize;
-            let s1 = *reps.add(i + 1) as usize;
-            let s2 = *reps.add(i + 2) as usize;
-            let s3 = *reps.add(i + 3) as usize;
-            let s4 = *reps.add(i + 4) as usize;
-            let s5 = *reps.add(i + 5) as usize;
-            let s6 = *reps.add(i + 6) as usize;
-            let s7 = *reps.add(i + 7) as usize;
+            let full = out.len() & !7;
+            let mut local = 0usize;
+            while local < full {
+                let i = start + local;
+                let s0 = *reps.add(i) as usize;
+                let s1 = *reps.add(i + 1) as usize;
+                let s2 = *reps.add(i + 2) as usize;
+                let s3 = *reps.add(i + 3) as usize;
+                let s4 = *reps.add(i + 4) as usize;
+                let s5 = *reps.add(i + 5) as usize;
+                let s6 = *reps.add(i + 6) as usize;
+                let s7 = *reps.add(i + 7) as usize;
 
-            let mut off_hi = zero;
-            let mut off_lo = zero;
-            if local + 8 < full {
-                let ni = i + 8;
-                let ns0 = *reps.add(ni) as usize;
-                let ns1 = *reps.add(ni + 1) as usize;
-                let ns2 = *reps.add(ni + 2) as usize;
-                let ns3 = *reps.add(ni + 3) as usize;
-                let ns4 = *reps.add(ni + 4) as usize;
-                let ns5 = *reps.add(ni + 5) as usize;
-                let ns6 = *reps.add(ni + 6) as usize;
-                let ns7 = *reps.add(ni + 7) as usize;
-                if let Some((_, first_masks)) = flip_groups.first() {
-                    if let Some(&u0) = first_masks.first() {
+                let mut off_hi = zero;
+                let mut off_lo = zero;
+                if local + 8 < full {
+                    let ni = i + 8;
+                    let ns0 = *reps.add(ni) as usize;
+                    let ns1 = *reps.add(ni + 1) as usize;
+                    let ns2 = *reps.add(ni + 2) as usize;
+                    let ns3 = *reps.add(ni + 3) as usize;
+                    let ns4 = *reps.add(ni + 4) as usize;
+                    let ns5 = *reps.add(ni + 5) as usize;
+                    let ns6 = *reps.add(ni + 6) as usize;
+                    let ns7 = *reps.add(ni + 7) as usize;
+                    if let Some((_, first_masks)) = flip_groups.first()
+                        && let Some(&u0) = first_masks.first()
+                    {
                         _mm_prefetch(index.add(ns0 ^ u0).cast::<i8>(), _MM_HINT_T0);
                         _mm_prefetch(index.add(ns1 ^ u0).cast::<i8>(), _MM_HINT_T0);
                         _mm_prefetch(index.add(ns2 ^ u0).cast::<i8>(), _MM_HINT_T0);
@@ -1748,97 +1792,102 @@ mod avx512_dd {
                         _mm_prefetch(index.add(ns7 ^ u0).cast::<i8>(), _MM_HINT_T0);
                     }
                 }
-            }
-            for (c, masks) in flip_groups {
-                let mut sum_hi = zero;
-                let mut sum_lo = zero;
-                for &u in masks {
-                    let j0 = *index.add(s0 ^ u) as i32;
-                    let j1 = *index.add(s1 ^ u) as i32;
-                    let j2 = *index.add(s2 ^ u) as i32;
-                    let j3 = *index.add(s3 ^ u) as i32;
-                    let j4 = *index.add(s4 ^ u) as i32;
-                    let j5 = *index.add(s5 ^ u) as i32;
-                    let j6 = *index.add(s6 ^ u) as i32;
-                    let j7 = *index.add(s7 ^ u) as i32;
-                    let jv = _mm256_setr_epi32(j0, j1, j2, j3, j4, j5, j6, j7);
-                    let mask = _mm256_cmpneq_epi32_mask(jv, none_v);
-                    if mask == 0 {
-                        continue;
+                for (c, masks) in flip_groups {
+                    let mut sum_hi = zero;
+                    let mut sum_lo = zero;
+                    for &u in masks {
+                        let j0 = *index.add(s0 ^ u) as i32;
+                        let j1 = *index.add(s1 ^ u) as i32;
+                        let j2 = *index.add(s2 ^ u) as i32;
+                        let j3 = *index.add(s3 ^ u) as i32;
+                        let j4 = *index.add(s4 ^ u) as i32;
+                        let j5 = *index.add(s5 ^ u) as i32;
+                        let j6 = *index.add(s6 ^ u) as i32;
+                        let j7 = *index.add(s7 ^ u) as i32;
+                        let jv = _mm256_setr_epi32(j0, j1, j2, j3, j4, j5, j6, j7);
+                        let mask = _mm256_cmpneq_epi32_mask(jv, none_v);
+                        if mask == 0 {
+                            continue;
+                        }
+                        let idx_v = _mm256_and_si256(jv, idx_mask_v);
+                        let sign_mask = _mm256_test_epi32_mask(jv, odd_v) & mask;
+                        let mut x_hi =
+                            _mm512_mask_i32gather_pd::<8>(zero, mask, idx_v, v_hi_ptr.cast());
+                        let mut x_lo =
+                            _mm512_mask_i32gather_pd::<8>(zero, mask, idx_v, v_lo_ptr.cast());
+                        if sign_mask != 0 {
+                            x_hi = _mm512_mask_xor_pd(x_hi, sign_mask, x_hi, neg_zero);
+                            x_lo = _mm512_mask_xor_pd(x_lo, sign_mask, x_lo, neg_zero);
+                        }
+                        (sum_hi, sum_lo) = dd_add(sum_hi, sum_lo, x_hi, x_lo);
                     }
-                    let idx_v = _mm256_and_si256(jv, idx_mask_v);
-                    let sign_mask = _mm256_test_epi32_mask(jv, odd_v) & mask;
-                    let mut x_hi = _mm512_mask_i32gather_pd::<8>(zero, mask, idx_v, v_hi_ptr.cast());
-                    let mut x_lo = _mm512_mask_i32gather_pd::<8>(zero, mask, idx_v, v_lo_ptr.cast());
-                    if sign_mask != 0 {
-                        x_hi = _mm512_mask_xor_pd(x_hi, sign_mask, x_hi, neg_zero);
-                        x_lo = _mm512_mask_xor_pd(x_lo, sign_mask, x_lo, neg_zero);
-                    }
-                    (sum_hi, sum_lo) = dd_add(sum_hi, sum_lo, x_hi, x_lo);
+                    let c_hi = _mm512_set1_pd(c.hi);
+                    let c_lo = _mm512_set1_pd(c.lo);
+                    let (p_hi, p_lo) = dd_mul(sum_hi, sum_lo, c_hi, c_lo);
+                    (off_hi, off_lo) = dd_add(off_hi, off_lo, p_hi, p_lo);
                 }
-                let c_hi = _mm512_set1_pd(c.hi);
-                let c_lo = _mm512_set1_pd(c.lo);
-                let (p_hi, p_lo) = dd_mul(sum_hi, sum_lo, c_hi, c_lo);
-                (off_hi, off_lo) = dd_add(off_hi, off_lo, p_hi, p_lo);
-            }
 
-            if lengths[i..i + 8].iter().any(|&l| l != max_len) {
-                let r_hi = _mm512_setr_pd(
-                    rel_root_lut[lengths[i] as usize].hi,
-                    rel_root_lut[lengths[i + 1] as usize].hi,
-                    rel_root_lut[lengths[i + 2] as usize].hi,
-                    rel_root_lut[lengths[i + 3] as usize].hi,
-                    rel_root_lut[lengths[i + 4] as usize].hi,
-                    rel_root_lut[lengths[i + 5] as usize].hi,
-                    rel_root_lut[lengths[i + 6] as usize].hi,
-                    rel_root_lut[lengths[i + 7] as usize].hi,
-                );
-                let r_lo = _mm512_setr_pd(
-                    rel_root_lut[lengths[i] as usize].lo,
-                    rel_root_lut[lengths[i + 1] as usize].lo,
-                    rel_root_lut[lengths[i + 2] as usize].lo,
-                    rel_root_lut[lengths[i + 3] as usize].lo,
-                    rel_root_lut[lengths[i + 4] as usize].lo,
-                    rel_root_lut[lengths[i + 5] as usize].lo,
-                    rel_root_lut[lengths[i + 6] as usize].lo,
-                    rel_root_lut[lengths[i + 7] as usize].lo,
-                );
-                (off_hi, off_lo) = dd_mul(off_hi, off_lo, r_hi, r_lo);
-            }
-
-            let (d_hi, d_lo) = load_8_dd(diag.as_ptr().add(i));
-            let (vi_hi, vi_lo) = load_8_dd(v.as_ptr().add(i));
-            let (dv_hi, dv_lo) = dd_mul(d_hi, d_lo, vi_hi, vi_lo);
-            let (res_hi, res_lo) = dd_add(dv_hi, dv_lo, off_hi, off_lo);
-            store_8_dd(out.as_mut_ptr().add(local), res_hi, res_lo);
-            local += 8;
-        }
-
-        for local in full..out.len() {
-            let i = start + local;
-            let s = b.reps[i] as usize;
-            let mut off = Dd::ZERO;
-            for (c, masks) in flip_groups {
-                let mut sum = Dd::ZERO;
-                for &u in masks {
-                    let entry = b.index[s ^ u];
-                    if entry != NONE {
-                        let ju = (entry & INDEX_MASK) as usize;
-                        let x = Dd { hi: v_hi[ju], lo: v_lo[ju] };
-                        sum = if (entry & ODD_BIT) != 0 {
-                            sum - x
-                        } else {
-                            sum + x
-                        };
-                    }
+                if lengths[i..i + 8].iter().any(|&l| l != max_len) {
+                    let r_hi = _mm512_setr_pd(
+                        rel_root_lut[lengths[i] as usize].hi,
+                        rel_root_lut[lengths[i + 1] as usize].hi,
+                        rel_root_lut[lengths[i + 2] as usize].hi,
+                        rel_root_lut[lengths[i + 3] as usize].hi,
+                        rel_root_lut[lengths[i + 4] as usize].hi,
+                        rel_root_lut[lengths[i + 5] as usize].hi,
+                        rel_root_lut[lengths[i + 6] as usize].hi,
+                        rel_root_lut[lengths[i + 7] as usize].hi,
+                    );
+                    let r_lo = _mm512_setr_pd(
+                        rel_root_lut[lengths[i] as usize].lo,
+                        rel_root_lut[lengths[i + 1] as usize].lo,
+                        rel_root_lut[lengths[i + 2] as usize].lo,
+                        rel_root_lut[lengths[i + 3] as usize].lo,
+                        rel_root_lut[lengths[i + 4] as usize].lo,
+                        rel_root_lut[lengths[i + 5] as usize].lo,
+                        rel_root_lut[lengths[i + 6] as usize].lo,
+                        rel_root_lut[lengths[i + 7] as usize].lo,
+                    );
+                    (off_hi, off_lo) = dd_mul(off_hi, off_lo, r_hi, r_lo);
                 }
-                off = off + *c * sum;
+
+                let (d_hi, d_lo) = load_8_dd(diag.as_ptr().add(i));
+                let (vi_hi, vi_lo) = load_8_dd(v.as_ptr().add(i));
+                let (dv_hi, dv_lo) = dd_mul(d_hi, d_lo, vi_hi, vi_lo);
+                let (res_hi, res_lo) = dd_add(dv_hi, dv_lo, off_hi, off_lo);
+                store_8_dd(out.as_mut_ptr().add(local), res_hi, res_lo);
+                local += 8;
             }
-            let len_i = lengths[i];
-            if len_i != max_len {
-                off = off * rel_root_lut[len_i as usize];
+
+            for (local, slot) in out.iter_mut().enumerate().skip(full) {
+                let i = start + local;
+                let s = b.reps[i] as usize;
+                let mut off = Dd::ZERO;
+                for (c, masks) in flip_groups {
+                    let mut sum = Dd::ZERO;
+                    for &u in masks {
+                        let entry = b.index[s ^ u];
+                        if entry != NONE {
+                            let ju = (entry & INDEX_MASK) as usize;
+                            let x = Dd {
+                                hi: v_hi[ju],
+                                lo: v_lo[ju],
+                            };
+                            sum = if (entry & ODD_BIT) != 0 {
+                                sum - x
+                            } else {
+                                sum + x
+                            };
+                        }
+                    }
+                    off = off + *c * sum;
+                }
+                let len_i = lengths[i];
+                if len_i != max_len {
+                    off = off * rel_root_lut[len_i as usize];
+                }
+                *slot = diag[i] * v[i] + off;
             }
-            out[local] = diag[i] * v[i] + off;
         }
     }
 }
@@ -1847,11 +1896,13 @@ mod avx512_dd {
 struct SendMutPtr<T>(*mut T);
 unsafe impl<T: Send> Send for SendMutPtr<T> {}
 unsafe impl<T: Send> Sync for SendMutPtr<T> {}
+
 impl<T> SendMutPtr<T> {
+    /// Whole-value accessor, so closures capture the `Sync` wrapper rather than the bare
+    /// `*mut T` field (edition-2024 closures capture disjoint fields).
     #[inline(always)]
-    unsafe fn slice_mut(&self, start: usize, len: usize) -> &mut [T] {
-        // SAFETY: caller guarantees `[start..start+len)` is valid and disjoint across threads.
-        unsafe { std::slice::from_raw_parts_mut(self.0.add(start), len) }
+    fn get(self) -> *mut T {
+        self.0
     }
 }
 
@@ -1873,7 +1924,11 @@ impl<R: Real> LinOp<R> for BlockHamiltonian<'_, R> {
 
     /// `⟨s_k|H|r_k⟩ = Σ_u c_u χ^l √(N_s / N_r)` over the flips `u` with `s ⊕ u = T^l r`
     /// (the matrix is symmetric, so the sum is gathered from the row of `s`).
+    ///
+    /// # Panics
+    /// If `v.len()` differs from `self.dim()`.
     fn apply(&self, v: &[R]) -> Vec<R> {
+        assert_eq!(v.len(), self.dim(), "input length");
         let b = self.basis;
         let n = v.len();
 
@@ -1923,36 +1978,22 @@ impl<R: Real> LinOp<R> for BlockHamiltonian<'_, R> {
             }
 
             let mut out_dd = Vec::<Dd>::with_capacity(n);
-            let max_len = self.max_len;
+            let ctx = BlockApply {
+                b,
+                diag: diag_dd,
+                flip_groups: flip_groups_dd,
+                max_len: self.max_len,
+                rel_root_lut: rel_root_dd,
+                v: v_dd,
+                v_scaled: (v_hi.as_slice(), v_lo.as_slice()),
+            };
             if n < PAR_MIN_DD {
                 unsafe {
                     let out_slice = std::slice::from_raw_parts_mut(out_dd.as_mut_ptr(), n);
                     if b.momentum == Momentum::Zero {
-                        avx512_dd::block_apply_zero(
-                            out_slice,
-                            0,
-                            b,
-                            diag_dd,
-                            flip_groups_dd,
-                            max_len,
-                            rel_root_dd,
-                            v_dd,
-                            &v_hi,
-                            &v_lo,
-                        );
+                        avx512_dd::block_apply_zero(out_slice, 0, ctx);
                     } else {
-                        avx512_dd::block_apply_pi(
-                            out_slice,
-                            0,
-                            b,
-                            diag_dd,
-                            flip_groups_dd,
-                            max_len,
-                            rel_root_dd,
-                            v_dd,
-                            &v_hi,
-                            &v_lo,
-                        );
+                        avx512_dd::block_apply_pi(out_slice, 0, ctx);
                     }
                     out_dd.set_len(n);
                 }
@@ -1960,40 +2001,16 @@ impl<R: Real> LinOp<R> for BlockHamiltonian<'_, R> {
                 const TILE: usize = 512;
                 let n_tiles = n.div_ceil(TILE);
                 let out_ptr = SendMutPtr(out_dd.as_mut_ptr());
-                let v_hi_ref = &v_hi;
-                let v_lo_ref = &v_lo;
                 WorkPool::global().parallel_for(n_tiles, &|t| {
                     let start = t * TILE;
                     let len = (n - start).min(TILE);
-                    // SAFETY: tiles `[start..start+len)` are pairwise disjoint across `t`.
-                    let part = unsafe { out_ptr.slice_mut(start, len) };
+                    // SAFETY: tiles `[start..start+len)` are valid and pairwise disjoint across `t`.
                     unsafe {
+                        let part = std::slice::from_raw_parts_mut(out_ptr.get().add(start), len);
                         if b.momentum == Momentum::Zero {
-                            avx512_dd::block_apply_zero(
-                                part,
-                                start,
-                                b,
-                                diag_dd,
-                                flip_groups_dd,
-                                max_len,
-                                rel_root_dd,
-                                v_dd,
-                                v_hi_ref,
-                                v_lo_ref,
-                            );
+                            avx512_dd::block_apply_zero(part, start, ctx);
                         } else {
-                            avx512_dd::block_apply_pi(
-                                part,
-                                start,
-                                b,
-                                diag_dd,
-                                flip_groups_dd,
-                                max_len,
-                                rel_root_dd,
-                                v_dd,
-                                v_hi_ref,
-                                v_lo_ref,
-                            );
+                            avx512_dd::block_apply_pi(part, start, ctx);
                         }
                     }
                 });
@@ -2048,67 +2065,36 @@ impl<R: Real> LinOp<R> for BlockHamiltonian<'_, R> {
 
         let mut out = vec![R::ZERO; n];
         let workers = workers_for(n);
+        let ctx = BlockApply {
+            b,
+            diag: &self.diag,
+            flip_groups: &self.flip_groups,
+            max_len: self.max_len,
+            rel_root_lut: &self.rel_root_lut,
+            v,
+            v_scaled: v_scaled.as_slice(),
+        };
         let run_part = |part: &mut [R], start: usize| {
             if b.momentum == Momentum::Zero {
                 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
                 if use_fma {
                     // SAFETY: runtime feature check verified FMA support.
                     unsafe {
-                        block_apply_zero_fma(
-                            part,
-                            start,
-                            b,
-                            &self.diag,
-                            &self.flip_groups,
-                            self.max_len,
-                            &self.rel_root_lut,
-                            v,
-                            &v_scaled,
-                        );
+                        block_apply_zero_fma(part, start, ctx);
                     }
                     return;
                 }
-                block_apply_zero_impl(
-                    part,
-                    start,
-                    b,
-                    &self.diag,
-                    &self.flip_groups,
-                    self.max_len,
-                    &self.rel_root_lut,
-                    v,
-                    &v_scaled,
-                );
+                block_apply_zero_impl(part, start, ctx);
             } else {
                 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
                 if use_fma {
                     // SAFETY: runtime feature check verified FMA support.
                     unsafe {
-                        block_apply_pi_fma(
-                            part,
-                            start,
-                            b,
-                            &self.diag,
-                            &self.flip_groups,
-                            self.max_len,
-                            &self.rel_root_lut,
-                            v,
-                            &v_scaled,
-                        );
+                        block_apply_pi_fma(part, start, ctx);
                     }
                     return;
                 }
-                block_apply_pi_impl(
-                    part,
-                    start,
-                    b,
-                    &self.diag,
-                    &self.flip_groups,
-                    self.max_len,
-                    &self.rel_root_lut,
-                    v,
-                    &v_scaled,
-                );
+                block_apply_pi_impl(part, start, ctx);
             }
         };
 
@@ -2557,5 +2543,87 @@ mod tests {
         assert_eq!(product_value(&words, 0b101), Some(-1));
         assert_eq!(product_value(&words, 0b110), Some(1));
         assert_eq!(product_value(&words, 0b001), None);
+    }
+
+    #[test]
+    fn work_pool_joins_and_recovers_after_panics() {
+        use std::sync::LazyLock;
+        use std::sync::atomic::AtomicBool;
+
+        static POOL: LazyLock<WorkPool> = LazyLock::new(|| WorkPool::with_num_bg(1));
+        let pool = &*POOL;
+        let caller = std::thread::current().id();
+
+        let caller_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.parallel_for(64, &|_| {
+                if std::thread::current().id() == caller {
+                    panic!("caller panic");
+                }
+            });
+        }));
+        assert!(caller_panic.is_err());
+
+        let barrier = std::sync::Barrier::new(2);
+        let first_caller_task = AtomicBool::new(true);
+        let worker_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.parallel_for(64, &|_| {
+                if std::thread::current().id() == caller {
+                    if first_caller_task.swap(false, Ordering::Relaxed) {
+                        barrier.wait();
+                    }
+                } else {
+                    barrier.wait();
+                    panic!("worker panic");
+                }
+            });
+        }));
+        assert!(worker_panic.is_err());
+
+        let sum = AtomicUsize::new(0);
+        pool.parallel_for(64, &|i| {
+            sum.fetch_add(i, Ordering::Relaxed);
+        });
+        assert_eq!(sum.into_inner(), 64 * 63 / 2);
+    }
+
+    #[test]
+    fn vector_operators_require_the_declared_dimension() {
+        let perm = vec![0, 1, 2];
+        let projector = MomentumProjector::new(perm.clone(), 3, Momentum::Zero).unwrap();
+        let basis = MomentumBasis::new(&perm, 3, Momentum::Zero).unwrap();
+        let sector = SectorHamiltonian {
+            diag: vec![1.0, 2.0],
+            flips: Vec::new(),
+        };
+        let block = BlockHamiltonian {
+            basis: &basis,
+            diag: vec![1.0; basis.dim()],
+            flip_groups: Vec::new(),
+            max_len: 1,
+            rel_root_lut: [1.0; 256],
+            rel_inv_root_lut: [1.0; 256],
+        };
+        for v in [vec![1.0], vec![1.0; 4]] {
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| projector.apply(&v)))
+                    .is_err()
+            );
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| basis.project(&v)))
+                    .is_err()
+            );
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sector.apply(&v)))
+                    .is_err()
+            );
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| block.apply(&v))).is_err()
+            );
+        }
+
+        assert_eq!(projector.apply(&[1.0, 2.0, 3.0]), vec![1.0, 2.0, 3.0]);
+        assert_eq!(basis.project(&[1.0, 2.0, 3.0]), vec![1.0, 2.0, 3.0]);
+        assert_eq!(sector.apply(&[1.0, 2.0]), vec![1.0, 4.0]);
+        assert_eq!(block.apply(&[1.0, 2.0, 3.0]), vec![1.0, 2.0, 3.0]);
     }
 }

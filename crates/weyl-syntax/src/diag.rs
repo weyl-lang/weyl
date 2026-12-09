@@ -159,7 +159,7 @@ pub struct Diagnostic {
     pub labels: Vec<DiagLabel>,
     pub reasoning: Vec<ReasoningStep>,
     pub notes: Vec<String>,
-    pub help: Option<String>,
+    pub help: Option<Box<str>>,
 }
 
 impl Diagnostic {
@@ -225,7 +225,7 @@ impl Diagnostic {
     }
 
     pub fn with_help(mut self, help: impl Into<String>) -> Self {
-        self.help = Some(help.into());
+        self.help = Some(help.into().into_boxed_str());
         self
     }
 

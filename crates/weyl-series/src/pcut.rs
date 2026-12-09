@@ -668,14 +668,12 @@ impl Hasher for FxHasher {
     }
 
     #[inline]
-    #[allow(clippy::chunks_exact_to_as_chunks)]
     fn write(&mut self, bytes: &[u8]) {
-        let mut chunks = bytes.chunks_exact(8);
-        for chunk in &mut chunks {
-            let w = u64::from_le_bytes(chunk.try_into().unwrap());
-            self.add_word(w);
+        let (chunks, remainder) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            self.add_word(u64::from_le_bytes(*chunk));
         }
-        for &b in chunks.remainder() {
+        for &b in remainder {
             self.add_word(b as u64);
         }
     }
@@ -983,11 +981,7 @@ fn integrate_zero_mode_fast(rhs: &[FastTerm]) -> Option<FastRat> {
         }
         total = total.add(&c);
     }
-    if total.is_zero() {
-        None
-    } else {
-        Some(total)
-    }
+    if total.is_zero() { None } else { Some(total) }
 }
 
 struct SolverScratch {
@@ -1004,28 +998,41 @@ impl SolverScratch {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn dfs_intermediate_layer(
-    dq: &[i32],
+struct LayerDfsContext<'a> {
+    dq: &'a [i32],
     min_n: i64,
     max_n: i64,
-    target_len: usize,
     max_order: usize,
+}
+
+struct LayerDfsState<'a> {
+    cur_seq: &'a mut [i32],
+    entries: &'a mut Vec<(Vec<i32>, Rational)>,
+    scratch: &'a mut SolverScratch,
+}
+
+fn dfs_intermediate_layer(
+    context: &LayerDfsContext<'_>,
+    target_len: usize,
     depth: usize,
     cur_sum: i64,
-    cur_seq: &mut [i32],
     memo: &mut [FxHashMap<SeqKey, FastFlow>],
     limit_cache: &mut FxHashMap<SeqKey, Option<FastRat>>,
-    entries: &mut Vec<(Vec<i32>, Rational)>,
-    scratch: &mut SolverScratch,
+    state: &mut LayerDfsState<'_>,
 ) {
+    let LayerDfsContext {
+        dq,
+        min_n,
+        max_n,
+        max_order,
+    } = *context;
     let rem = (max_order - depth) as i64;
     if cur_sum + rem * min_n > 0 || cur_sum + rem * max_n < 0 {
         return;
     }
 
     if depth == target_len {
-        let seq = &cur_seq[..target_len];
+        let seq = &state.cur_seq[..target_len];
         let (canon_key, sym_sign) = canonicalize_seq(seq);
         if sym_sign == 0 {
             return;
@@ -1047,8 +1054,8 @@ fn dfs_intermediate_layer(
                         .unsigned_abs(),
                 )
                 .expect("fast flow decay rate overflow");
-                accumulate_splits_rhs(canon_slice, memo, &mut scratch.rhs_raw);
-                integrate_fast_flow(mu, &scratch.rhs_raw, &mut scratch.out_raw)
+                accumulate_splits_rhs(canon_slice, memo, &mut state.scratch.rhs_raw);
+                integrate_fast_flow(mu, &state.scratch.rhs_raw, &mut state.scratch.out_raw)
             };
             if cur_sum == 0 {
                 let val = if flow.is_zero() {
@@ -1086,45 +1093,40 @@ fn dfs_intermediate_layer(
                 } else {
                     c_canon.to_rational()
                 };
-                entries.push((seq.to_vec(), c));
+                state.entries.push((seq.to_vec(), c));
             }
         }
         return;
     }
 
     for &n in dq {
-        cur_seq[depth] = n;
+        state.cur_seq[depth] = n;
         dfs_intermediate_layer(
-            dq,
-            min_n,
-            max_n,
+            context,
             target_len,
-            max_order,
             depth + 1,
             cur_sum + (n as i64),
-            cur_seq,
             memo,
             limit_cache,
-            entries,
-            scratch,
+            state,
         );
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn dfs_top_layer(
-    dq: &[i32],
-    min_n: i64,
-    max_n: i64,
-    max_order: usize,
+    context: &LayerDfsContext<'_>,
     depth: usize,
     cur_sum: i64,
-    cur_seq: &mut [i32],
     memo: &[FxHashMap<SeqKey, FastFlow>],
     top_cache: &mut FxHashMap<SeqKey, Option<FastRat>>,
-    entries: &mut Vec<(Vec<i32>, Rational)>,
-    scratch: &mut SolverScratch,
+    state: &mut LayerDfsState<'_>,
 ) {
+    let LayerDfsContext {
+        dq,
+        min_n,
+        max_n,
+        max_order,
+    } = *context;
     let rem = (max_order - depth) as i64;
     if cur_sum + rem * min_n > 0 || cur_sum + rem * max_n < 0 {
         return;
@@ -1135,8 +1137,8 @@ fn dfs_top_layer(
         if let Ok(needed_i32) = i32::try_from(needed)
             && dq.binary_search(&needed_i32).is_ok()
         {
-            cur_seq[depth] = needed_i32;
-            let seq = &cur_seq[..max_order];
+            state.cur_seq[depth] = needed_i32;
+            let seq = &state.cur_seq[..max_order];
             let (canon_key, sym_sign) = canonicalize_seq(seq);
             if sym_sign == 0 {
                 return;
@@ -1151,8 +1153,8 @@ fn dfs_top_layer(
                 } else if all_same_sgn(canon_slice) {
                     None
                 } else {
-                    accumulate_splits_rhs(canon_slice, memo, &mut scratch.rhs_raw);
-                    integrate_zero_mode_fast(&scratch.rhs_raw)
+                    accumulate_splits_rhs(canon_slice, memo, &mut state.scratch.rhs_raw);
+                    integrate_zero_mode_fast(&state.scratch.rhs_raw)
                 };
                 top_cache.insert(canon_key, computed.clone());
                 computed
@@ -1164,26 +1166,21 @@ fn dfs_top_layer(
                 } else {
                     c_canon.to_rational()
                 };
-                entries.push((seq.to_vec(), c));
+                state.entries.push((seq.to_vec(), c));
             }
         }
         return;
     }
 
     for &n in dq {
-        cur_seq[depth] = n;
+        state.cur_seq[depth] = n;
         dfs_top_layer(
-            dq,
-            min_n,
-            max_n,
-            max_order,
+            context,
             depth + 1,
             cur_sum + (n as i64),
-            cur_seq,
             memo,
             top_cache,
-            entries,
-            scratch,
+            state,
         );
     }
 }
@@ -1598,14 +1595,14 @@ mod mod_pcut {
                 };
                 sz
             ];
-            for code in 0..sz {
+            for (code, entry) in layer.iter_mut().enumerate() {
                 let mut x = code as u32;
                 for i in (0..len).rev() {
                     digits[i] = (x % base) as u8;
                     x /= base;
                 }
                 let (c_code, kind, sign) = canonicalize_digits(&digits[..len], base);
-                layer[code] = CanonEntry {
+                *entry = CanonEntry {
                     code: c_code,
                     kind,
                     sign,
@@ -1621,17 +1618,29 @@ mod mod_pcut {
         LUT.get_or_init(|| build_canon_lut(3, 8)).as_slice()
     }
 
+    struct SplitContext<'a, S: ModScalar> {
+        dq: &'a [i32],
+        base: u32,
+        pows: &'a [u32; 16],
+        canon_lut: &'a [Vec<CanonEntry>],
+        memo: &'a [Vec<FlowSpan>],
+        arena: &'a [ModTerm<S>],
+    }
+
     fn accumulate_splits_rhs<S: ModScalar>(
         canon: &[u8],
-        dq: &[i32],
-        base: u32,
-        pows: &[u32; 16],
-        canon_lut: &[Vec<CanonEntry>],
-        memo: &[Vec<FlowSpan>],
-        arena: &[ModTerm<S>],
+        context: SplitContext<'_, S>,
         acc: &mut RhsAccum<S>,
         use_grid: bool,
     ) {
+        let SplitContext {
+            dq,
+            base,
+            pows,
+            canon_lut,
+            memo,
+            arena,
+        } = context;
         if !use_grid {
             acc.rhs_raw.clear();
         }
@@ -1670,7 +1679,8 @@ mod mod_pcut {
             if right_span.len == 0 {
                 continue;
             }
-            let f_left = &arena[left_span.start as usize..(left_span.start + left_span.len) as usize];
+            let f_left =
+                &arena[left_span.start as usize..(left_span.start + left_span.len) as usize];
             let f_right =
                 &arena[right_span.start as usize..(right_span.start + right_span.len) as usize];
             let scale = sgn_diff * i64::from(lc.sign) * i64::from(rc.sign);
@@ -1745,7 +1755,11 @@ mod mod_pcut {
                         let p_next = (p + 1) as u16;
                         let c = val.div_small(inv, i64::from(p_next));
                         if !c.is_zero() {
-                            arena.push(ModTerm { p: p_next, q: mu, c });
+                            arena.push(ModTerm {
+                                p: p_next,
+                                q: mu,
+                                c,
+                            });
                         }
                     }
                 }
@@ -1875,7 +1889,11 @@ mod mod_pcut {
                     let p_next = t.p + 1;
                     let c = t.c.div_small(inv, i64::from(p_next));
                     if !c.is_zero() {
-                        arena.push(ModTerm { p: p_next, q: mu, c });
+                        arena.push(ModTerm {
+                            p: p_next,
+                            q: mu,
+                            c,
+                        });
                     }
                 }
             } else {
@@ -1975,52 +1993,75 @@ mod mod_pcut {
             .all(|&d| sgn_i64(i64::from(dq[d as usize])) == first)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn dfs_intermediate<S: ModScalar>(
-        dq: &[i32],
+    struct ModDfsContext<'a> {
+        dq: &'a [i32],
         base: u32,
-        pows: &[u32; 16],
-        canon_lut: &[Vec<CanonEntry>],
+        pows: &'a [u32; 16],
+        canon_lut: &'a [Vec<CanonEntry>],
         min_n: i64,
         max_n: i64,
-        target_len: usize,
         max_order: usize,
+        use_grid: bool,
+        inv: &'a InvLut,
+    }
+
+    struct ModDfsState<'a, S: ModScalar> {
+        cur_digits: &'a mut [u8],
+        memo: &'a mut [Vec<FlowSpan>],
+        arena: &'a mut Vec<ModTerm<S>>,
+        limit_cache: &'a mut [Option<Option<Rational>>],
+        entries: &'a mut Vec<(Vec<i32>, Rational)>,
+        acc: &'a mut RhsAccum<S>,
+    }
+
+    struct ModTopState<'a, S: ModScalar> {
+        cur_digits: &'a mut [u8],
+        memo: &'a [Vec<FlowSpan>],
+        arena: &'a [ModTerm<S>],
+        top_cache: &'a mut FxHashMap<u32, Option<Rational>>,
+        entries: &'a mut Vec<(Vec<i32>, Rational)>,
+        acc: &'a mut RhsAccum<S>,
+    }
+
+    fn dfs_intermediate<S: ModScalar>(
+        context: &ModDfsContext<'_>,
+        target_len: usize,
         depth: usize,
         cur_sum: i64,
         cur_code: u32,
-        cur_digits: &mut [u8],
-        memo: &mut [Vec<FlowSpan>],
-        arena: &mut Vec<ModTerm<S>>,
-        limit_cache: &mut [Option<Option<Rational>>],
-        entries: &mut Vec<(Vec<i32>, Rational)>,
-        acc: &mut RhsAccum<S>,
-        use_grid: bool,
-        inv: &InvLut,
+        state: &mut ModDfsState<'_, S>,
     ) -> Option<()> {
+        let ModDfsContext {
+            dq,
+            base,
+            pows,
+            canon_lut,
+            min_n,
+            max_n,
+            max_order,
+            use_grid,
+            inv,
+        } = *context;
         let rem = (max_order - depth) as i64;
         if cur_sum + rem * min_n > 0 || cur_sum + rem * max_n < 0 {
             return Some(());
         }
         if depth == target_len {
-            let digits = &cur_digits[..target_len];
+            let digits = &state.cur_digits[..target_len];
             let ce = canon_lut[target_len][cur_code as usize];
             if ce.sign == 0 {
                 return Some(());
             }
             let code = ce.code;
-            let mut span = memo[target_len][code as usize];
+            let mut span = state.memo[target_len][code as usize];
             if !span.is_computed() {
                 let mut canon_buf = [0u8; 16];
                 write_canon_digits(digits, ce.kind, (base - 1) as u8, &mut canon_buf);
                 let canon = &canon_buf[..target_len];
                 span = if target_len == 1 {
-                    let start = arena.len() as u32;
+                    let start = state.arena.len() as u32;
                     let q = dq[canon[0] as usize].unsigned_abs() as u16;
-                    arena.push(ModTerm {
-                        p: 0,
-                        q,
-                        c: S::ONE,
-                    });
+                    state.arena.push(ModTerm { p: 0, q, c: S::ONE });
                     FlowSpan { start, len: 1 }
                 } else if all_same_sgn_digits(canon, dq) {
                     FlowSpan::ZERO
@@ -2031,21 +2072,31 @@ mod mod_pcut {
                         .sum::<i64>()
                         .unsigned_abs() as u16;
                     accumulate_splits_rhs(
-                        canon, dq, base, pows, canon_lut, memo, arena, acc, use_grid,
+                        canon,
+                        SplitContext {
+                            dq,
+                            base,
+                            pows,
+                            canon_lut,
+                            memo: state.memo,
+                            arena: state.arena,
+                        },
+                        state.acc,
+                        use_grid,
                     );
                     if use_grid {
-                        integrate_mod_flow_grid(mu, acc, inv, arena)
+                        integrate_mod_flow_grid(mu, state.acc, inv, state.arena)
                     } else {
-                        integrate_mod_flow(mu, &acc.rhs_raw, inv, arena)
+                        integrate_mod_flow(mu, &state.acc.rhs_raw, inv, state.arena)
                     }
                 };
-                memo[target_len][code as usize] = span;
+                state.memo[target_len][code as usize] = span;
             }
             if cur_sum == 0 {
-                let c_opt = if let Some(cached) = &limit_cache[code as usize] {
+                let c_opt = if let Some(cached) = &state.limit_cache[code as usize] {
                     cached.clone()
                 } else {
-                    let slice = &arena[span.start as usize..(span.start + span.len) as usize];
+                    let slice = &state.arena[span.start as usize..(span.start + span.len) as usize];
                     let mut val = S::ZERO;
                     for t in slice {
                         if t.q > 0 {
@@ -2063,65 +2114,49 @@ mod mod_pcut {
                     } else {
                         Some(val.to_verified_rational()?)
                     };
-                    limit_cache[code as usize] = Some(computed.clone());
+                    state.limit_cache[code as usize] = Some(computed.clone());
                     computed
                 };
                 if let Some(c_canon) = c_opt {
                     let c = if ce.sign < 0 { -c_canon } else { c_canon };
                     let seq: Vec<i32> = digits.iter().map(|&d| dq[d as usize]).collect();
-                    entries.push((seq, c));
+                    state.entries.push((seq, c));
                 }
             }
             return Some(());
         }
         let next_base = cur_code * base;
         for d in 0..(base as u8) {
-            cur_digits[depth] = d;
+            state.cur_digits[depth] = d;
             dfs_intermediate(
-                dq,
-                base,
-                pows,
-                canon_lut,
-                min_n,
-                max_n,
+                context,
                 target_len,
-                max_order,
                 depth + 1,
                 cur_sum + i64::from(dq[d as usize]),
                 next_base + u32::from(d),
-                cur_digits,
-                memo,
-                arena,
-                limit_cache,
-                entries,
-                acc,
-                use_grid,
-                inv,
+                state,
             )?;
         }
         Some(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn dfs_top<S: ModScalar>(
-        dq: &[i32],
-        base: u32,
-        pows: &[u32; 16],
-        canon_lut: &[Vec<CanonEntry>],
-        min_n: i64,
-        max_n: i64,
-        max_order: usize,
+        context: &ModDfsContext<'_>,
         depth: usize,
         cur_sum: i64,
-        cur_digits: &mut [u8],
-        memo: &[Vec<FlowSpan>],
-        arena: &[ModTerm<S>],
-        top_cache: &mut FxHashMap<u32, Option<Rational>>,
-        entries: &mut Vec<(Vec<i32>, Rational)>,
-        acc: &mut RhsAccum<S>,
-        use_grid: bool,
-        inv: &InvLut,
+        state: &mut ModTopState<'_, S>,
     ) -> Option<()> {
+        let ModDfsContext {
+            dq,
+            base,
+            pows,
+            canon_lut,
+            min_n,
+            max_n,
+            max_order,
+            use_grid,
+            inv,
+        } = *context;
         let rem = (max_order - depth) as i64;
         if cur_sum + rem * min_n > 0 || cur_sum + rem * max_n < 0 {
             return Some(());
@@ -2131,13 +2166,13 @@ mod mod_pcut {
             if let Ok(needed_i32) = i32::try_from(needed)
                 && let Ok(d_idx) = dq.binary_search(&needed_i32)
             {
-                cur_digits[depth] = d_idx as u8;
-                let digits = &cur_digits[..max_order];
+                state.cur_digits[depth] = d_idx as u8;
+                let digits = &state.cur_digits[..max_order];
                 let (code, kind, sym_sign) = canonicalize_digits(digits, base);
                 if sym_sign == 0 {
                     return Some(());
                 }
-                let c_opt = if let Some(cached) = top_cache.get(&code) {
+                let c_opt = if let Some(cached) = state.top_cache.get(&code) {
                     cached.clone()
                 } else {
                     let mut canon_buf = [0u8; 16];
@@ -2149,12 +2184,22 @@ mod mod_pcut {
                         None
                     } else {
                         accumulate_splits_rhs(
-                            canon, dq, base, pows, canon_lut, memo, arena, acc, use_grid,
+                            canon,
+                            SplitContext {
+                                dq,
+                                base,
+                                pows,
+                                canon_lut,
+                                memo: state.memo,
+                                arena: state.arena,
+                            },
+                            state.acc,
+                            use_grid,
                         );
                         let val = if use_grid {
-                            integrate_zero_mode_grid(acc, inv)?
+                            integrate_zero_mode_grid(state.acc, inv)?
                         } else {
-                            integrate_zero_mode_mod(&acc.rhs_raw, inv)?
+                            integrate_zero_mode_mod(&state.acc.rhs_raw, inv)?
                         };
                         if val.is_zero() {
                             None
@@ -2162,37 +2207,24 @@ mod mod_pcut {
                             Some(val.to_verified_rational()?)
                         }
                     };
-                    top_cache.insert(code, computed.clone());
+                    state.top_cache.insert(code, computed.clone());
                     computed
                 };
                 if let Some(c_canon) = c_opt {
                     let c = if sym_sign < 0 { -c_canon } else { c_canon };
                     let seq: Vec<i32> = digits.iter().map(|&d| dq[d as usize]).collect();
-                    entries.push((seq, c));
+                    state.entries.push((seq, c));
                 }
             }
             return Some(());
         }
         for d in 0..(base as u8) {
-            cur_digits[depth] = d;
+            state.cur_digits[depth] = d;
             dfs_top(
-                dq,
-                base,
-                pows,
-                canon_lut,
-                min_n,
-                max_n,
-                max_order,
+                context,
                 depth + 1,
                 cur_sum + i64::from(dq[d as usize]),
-                cur_digits,
-                memo,
-                arena,
-                top_cache,
-                entries,
-                acc,
-                use_grid,
-                inv,
+                state,
             )?;
         }
         Some(())
@@ -2225,31 +2257,30 @@ mod mod_pcut {
         let mut arena: Vec<ModTerm<S>> = Vec::with_capacity(8192);
         let mut acc = RhsAccum::<S>::new();
         let mut cur_digits = [0u8; 16];
+        let context = ModDfsContext {
+            dq,
+            base: base as u32,
+            pows,
+            canon_lut,
+            min_n,
+            max_n,
+            max_order: max_ord,
+            use_grid,
+            inv,
+        };
 
         for r in 1..max_ord {
             let mut limit_cache: Vec<Option<Option<Rational>>> = vec![None; memo[r].len()];
             let mut entries = Vec::new();
-            dfs_intermediate(
-                dq,
-                base as u32,
-                pows,
-                canon_lut,
-                min_n,
-                max_n,
-                r,
-                max_ord,
-                0,
-                0,
-                0,
-                &mut cur_digits,
-                &mut memo,
-                &mut arena,
-                &mut limit_cache,
-                &mut entries,
-                &mut acc,
-                use_grid,
-                inv,
-            )?;
+            let mut state = ModDfsState {
+                cur_digits: &mut cur_digits,
+                memo: &mut memo,
+                arena: &mut arena,
+                limit_cache: &mut limit_cache,
+                entries: &mut entries,
+                acc: &mut acc,
+            };
+            dfs_intermediate(&context, r, 0, 0, 0, &mut state)?;
             debug_assert!(entries.windows(2).all(|w| w[0].0 < w[1].0));
             tables.push(CoeffTable {
                 order: r as u32,
@@ -2257,28 +2288,17 @@ mod mod_pcut {
             });
         }
 
-        let mut top_cache: FxHashMap<u32, Option<Rational>> =
-            FxHashMap::with_hasher(FxBuildHasher);
+        let mut top_cache: FxHashMap<u32, Option<Rational>> = FxHashMap::with_hasher(FxBuildHasher);
         let mut top_entries = Vec::new();
-        dfs_top(
-            dq,
-            base as u32,
-            pows,
-            canon_lut,
-            min_n,
-            max_n,
-            max_ord,
-            0,
-            0,
-            &mut cur_digits,
-            &memo,
-            &arena,
-            &mut top_cache,
-            &mut top_entries,
-            &mut acc,
-            use_grid,
-            inv,
-        )?;
+        let mut state = ModTopState {
+            cur_digits: &mut cur_digits,
+            memo: &memo,
+            arena: &arena,
+            top_cache: &mut top_cache,
+            entries: &mut top_entries,
+            acc: &mut acc,
+        };
+        dfs_top(&context, 0, 0, &mut state)?;
         debug_assert!(top_entries.windows(2).all(|w| w[0].0 < w[1].0));
         tables.push(CoeffTable {
             order: max_ord as u32,
@@ -2368,25 +2388,23 @@ pub fn compute_pcut_tables(allowed_delta_q: &[i32], max_order: u32) -> Vec<Coeff
         .collect();
     let mut cur_seq = vec![0_i32; max_ord];
     let mut scratch = SolverScratch::new();
+    let context = LayerDfsContext {
+        dq: &dq,
+        min_n,
+        max_n,
+        max_order: max_ord,
+    };
 
     for r in 1..max_ord {
         let mut limit_cache: FxHashMap<SeqKey, Option<FastRat>> =
             FxHashMap::with_hasher(FxBuildHasher);
         let mut entries = Vec::new();
-        dfs_intermediate_layer(
-            &dq,
-            min_n,
-            max_n,
-            r,
-            max_ord,
-            0,
-            0,
-            &mut cur_seq,
-            &mut memo,
-            &mut limit_cache,
-            &mut entries,
-            &mut scratch,
-        );
+        let mut state = LayerDfsState {
+            cur_seq: &mut cur_seq,
+            entries: &mut entries,
+            scratch: &mut scratch,
+        };
+        dfs_intermediate_layer(&context, r, 0, 0, &mut memo, &mut limit_cache, &mut state);
         debug_assert!(entries.windows(2).all(|w| w[0].0 < w[1].0));
         tables.push(CoeffTable {
             order: r as u32,
@@ -2396,19 +2414,12 @@ pub fn compute_pcut_tables(allowed_delta_q: &[i32], max_order: u32) -> Vec<Coeff
 
     let mut top_cache: FxHashMap<SeqKey, Option<FastRat>> = FxHashMap::with_hasher(FxBuildHasher);
     let mut top_entries = Vec::new();
-    dfs_top_layer(
-        &dq,
-        min_n,
-        max_n,
-        max_ord,
-        0,
-        0,
-        &mut cur_seq,
-        &memo,
-        &mut top_cache,
-        &mut top_entries,
-        &mut scratch,
-    );
+    let mut state = LayerDfsState {
+        cur_seq: &mut cur_seq,
+        entries: &mut top_entries,
+        scratch: &mut scratch,
+    };
+    dfs_top_layer(&context, 0, 0, &memo, &mut top_cache, &mut state);
     debug_assert!(top_entries.windows(2).all(|w| w[0].0 < w[1].0));
     tables.push(CoeffTable {
         order: max_order,

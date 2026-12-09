@@ -686,8 +686,6 @@ pub fn apply(
     }
 }
 
-/// A derivation: a start and the steps taken from it.
-
 /// Check whether `source` whiskered by `(context_left, context_right)` matches
 /// `diagram.layers[at..at + source.layers.len()]` without allocating a whiskered `Diagram`.
 fn matches_whiskered(

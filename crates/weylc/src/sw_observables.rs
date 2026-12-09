@@ -352,7 +352,9 @@ impl Pass for SpinExchangePass {
                         .iter()
                         .map(|(n, v)| format!("{n} = {v} (exact coefficient)")),
                 );
-                PassOutcome::Done { telemetry }
+                PassOutcome::Done {
+                    telemetry: Box::new(telemetry),
+                }
             }
             Err(message) => {
                 node.state = NodeState::Failed;

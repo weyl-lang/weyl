@@ -87,7 +87,6 @@ pub fn synth_gen(
 ///
 /// Charges fuse pairwise (every branch of `lhs` with every branch of `rhs`) in `D(ℤ₂)`;
 /// use [`synth_mul_in`] for another theory.
-#[allow(clippy::result_large_err)]
 pub fn synth_mul(
     interner: &mut TypeInterner,
     lhs: &Typed,
@@ -98,7 +97,6 @@ pub fn synth_mul(
 }
 
 /// [`synth_mul`] with charges fused in `theory`.
-#[allow(clippy::result_large_err)]
 pub fn synth_mul_in<T: AnyonTheory>(
     interner: &mut TypeInterner,
     theory: &T,
@@ -143,7 +141,6 @@ pub fn synth_mul_in<T: AnyonTheory>(
 }
 
 /// `T-Add`: synthesize operator sum `a + b`, verifying strict indices match and merging mixable ones.
-#[allow(clippy::result_large_err)]
 pub fn synth_add(
     interner: &mut TypeInterner,
     lhs: &Typed,
@@ -154,7 +151,6 @@ pub fn synth_add(
 }
 
 /// `T-Add` parameterized by a [`UnitContext`] (natural unit quotient `units ℏ = 1`, etc.).
-#[allow(clippy::result_large_err)]
 pub fn synth_add_in_units(
     interner: &mut TypeInterner,
     units: &UnitContext,
@@ -238,7 +234,6 @@ pub fn synth_scale(
 ///   it is `None`, since the mode factor may itself vanish (`c_i c_i = 0`);
 /// - two mode operators: `None`. The bracket is decided by the normal form
 ///   (`weyl-hir`'s fermion normal form), never by the bicharacter.
-#[allow(clippy::result_large_err)]
 pub fn synth_comm(
     interner: &mut TypeInterner,
     lhs: &Typed,
@@ -250,7 +245,6 @@ pub fn synth_comm(
 }
 
 /// [`synth_comm`] with charges fused in `theory`.
-#[allow(clippy::result_large_err)]
 pub fn synth_comm_in<T: AnyonTheory>(
     interner: &mut TypeInterner,
     theory: &T,
@@ -660,7 +654,6 @@ pub struct SymmetrySpec {
 }
 
 /// Validate strict physical indices across addition/subtraction (`E0510`, `E0521`, `E0520`).
-#[allow(clippy::result_large_err)]
 pub fn check_strict_add(
     units: &UnitContext,
     lhs: &StrictIndices,
@@ -786,7 +779,6 @@ pub fn check_strict_add(
 }
 
 /// Alias for scalar addition strict-index checking (`T-Idx-Add`).
-#[allow(clippy::result_large_err)]
 pub fn check_scalar_add(
     units: &UnitContext,
     lhs: &StrictIndices,
@@ -799,7 +791,6 @@ pub fn check_scalar_add(
 /// Validate a transcendental function argument (`cos`, `sin`, `tan`, `exp`, `log`):
 /// dimensionless (`E0510`), scalar (`E0521`), and non-`Zero @ Exact` / nonzero constant term
 /// for `log` (`E0530`).
-#[allow(clippy::result_large_err)]
 pub fn check_transcendental_arg(
     units: &UnitContext,
     fn_name: &str,
@@ -869,7 +860,6 @@ pub fn check_transcendental_arg(
 
 /// Reject division by an exact `Zero` quantity or a formal series vanishing at the
 /// expansion point (`E0530`).
-#[allow(clippy::result_large_err)]
 pub fn check_div_operand(rhs: &Typed, span: Span) -> Result<(), Diagnostic> {
     if rhs.ty.is_zero() && rhs.err.is_exact() {
         return Err(Diagnostic::error(
@@ -894,7 +884,6 @@ pub fn check_div_operand(rhs: &Typed, span: Span) -> Result<(), Diagnostic> {
 }
 
 /// Verify invariance under a declared symmetry group (`E0520`).
-#[allow(clippy::result_large_err)]
 pub fn check_symmetry_invariance(
     label: &str,
     strict: &StrictIndices,
@@ -1029,7 +1018,6 @@ pub fn synth_select_braket(
 }
 
 /// Static truncation check for `require <expr> known to O(...)` (`E0331`).
-#[allow(clippy::result_large_err)]
 pub fn check_require_trunc(
     target: &str,
     actual: &Err,
@@ -1074,7 +1062,6 @@ pub fn check_require_trunc(
 }
 
 /// Static epistemic-kind check for `require uncertainty of <target> < <threshold>` (`E0331`).
-#[allow(clippy::result_large_err)]
 pub fn check_require_epistemic(target: &str, actual: &Err, span: Span) -> Result<(), Diagnostic> {
     if actual.epi.is_exact() {
         return Err(Diagnostic::error(

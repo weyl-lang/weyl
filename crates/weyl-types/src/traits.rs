@@ -173,7 +173,6 @@ pub trait ChargeTheory {
 
 /// Extensible topological-order theory interface.
 pub trait TopoTheory: AnyonTheory {
-    #[allow(clippy::result_large_err)]
     fn verify_axioms(&self) -> Result<(), Diagnostic>;
 }
 
@@ -265,7 +264,6 @@ pub trait ModularTheory {
     /// `a` around `b` is not a scalar multiple of the identity.
     fn monodromy_phase(&self, a: usize, b: usize) -> Option<RootOfUnity>;
     /// Prove the defining relations (`(ST)³ = S²`, Verlinde integrality, …).
-    #[allow(clippy::result_large_err)]
     fn verify_modular(&self) -> Result<(), Diagnostic>;
     /// The Lagrangian algebras, each as multiplicities `K_a` over the anyons.
     fn lagrangian_algebras(&self) -> Vec<Vec<u32>>;
@@ -334,7 +332,6 @@ pub struct DoubleTopoTheory {
 }
 
 impl DoubleTopoTheory {
-    #[allow(clippy::result_large_err)]
     pub fn new(group: weyl_topo::FinGroup) -> Result<Self, Diagnostic> {
         weyl_topo::QuantumDouble::new(group)
             .map(|double| Self { double })

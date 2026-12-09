@@ -457,18 +457,17 @@ mod tests {
     }
 
     /// Jordan–Wigner matrix of `c_m` (or `c†_m`), written out independently of `apply`.
-    #[allow(clippy::needless_range_loop)]
     fn jw(n: u32, m: u32, create: bool) -> Mat {
         let dim = 1usize << n;
         let mut out = vec![vec![CRational::zero(); dim]; dim];
-        for col in 0..dim {
+        for (row, out_row) in out.iter_mut().enumerate() {
+            let col = row ^ (1 << m);
             let occupied = col >> m & 1 == 1;
             if occupied == create {
                 continue;
             }
             let below = (col & ((1 << m) - 1)).count_ones();
-            let row = col ^ (1 << m);
-            out[row][col] = CRational::from_i64(if below % 2 == 1 { -1 } else { 1 });
+            out_row[col] = CRational::from_i64(if below % 2 == 1 { -1 } else { 1 });
         }
         out
     }

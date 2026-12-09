@@ -119,8 +119,6 @@ fn overflow() -> String {
 }
 
 impl SecondCohomology {
-    // Column indices address three matrices at once in the elimination below.
-    #[allow(clippy::needless_range_loop)]
     pub fn compute(group: &FinGroup) -> Result<Self, String> {
         let n = group.order;
         let m = (n - 1) as usize;
@@ -201,8 +199,8 @@ impl SecondCohomology {
                     }
                 }
                 // Clear the pivot row with column operations, recorded in V and V⁻¹.
-                for c in t + 1..cols {
-                    let q = d[t][c].div_euclid(pivot);
+                for (c, &pivot_entry) in pivot_row.iter().enumerate().skip(t + 1) {
+                    let q = pivot_entry.div_euclid(pivot);
                     if q == 0 {
                         continue;
                     }
@@ -225,8 +223,7 @@ impl SecondCohomology {
                         next = Some((r, t, row[t].abs()));
                     }
                 }
-                for c in t + 1..cols {
-                    let x = d[t][c];
+                for (c, &x) in d[t].iter().enumerate().skip(t + 1) {
                     if x != 0 && next.is_none_or(|(_, _, b)| x.abs() < b) {
                         next = Some((t, c, x.abs()));
                     }

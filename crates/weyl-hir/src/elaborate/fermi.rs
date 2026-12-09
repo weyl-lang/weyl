@@ -771,8 +771,8 @@ impl Elaborator {
         // so H_eff can be reduced onto the operators of those characters.
         let mut symmetry = None;
         let mut broken = Vec::new();
-        for raw in self.symmetry_actions.clone() {
-            let (group, data) = match self.resolve_action(&raw, &cluster) {
+        for raw in &self.symmetry_actions {
+            let (group, data) = match self.resolve_action(raw, &cluster) {
                 Ok(x) => x,
                 Err(_) => continue, // reported by the invariance claim, if any
             };
@@ -795,7 +795,7 @@ impl Elaborator {
                 symmetry = Some(data);
                 break;
             }
-            broken.push(raw.group.clone());
+            broken.push(&raw.group);
         }
         if symmetry.is_none() && !broken.is_empty() {
             self.diagnostics.push(
@@ -811,8 +811,8 @@ impl Elaborator {
         }
         // Spin rotations commuting with H₀ and every V_j bound the couplings on P₀ further.
         let mut spin = None;
-        for (group, _, _) in self.spin_rotations.clone() {
-            let Some(Ok(doublets)) = self.spin_doublets(&group, &cluster) else {
+        for (group, _, _) in &self.spin_rotations {
+            let Some(Ok(doublets)) = self.spin_doublets(group, &cluster) else {
                 continue;
             };
             let all = std::iter::once(&h0)
@@ -821,7 +821,7 @@ impl Elaborator {
                 .collect::<Option<Vec<_>>>();
             if all.is_some_and(|ps| ps.iter().flatten().all(|p| doublets.commutes(p))) {
                 spin = Some(crate::sir::SpinRotations {
-                    group,
+                    group: group.clone(),
                     doublets: doublets.0,
                 });
                 break;

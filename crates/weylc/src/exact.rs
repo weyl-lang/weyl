@@ -226,9 +226,9 @@ pub fn analyze(root: &SyntaxNode, file: FileId) -> ExactProgram {
                 }
             }
             SyntaxKind::CheckStmt => {
-                for group in out.groups.clone() {
-                    if let Some((_, names)) = instances_of(&text, &group) {
-                        check_instances.push((group, names));
+                for group in &out.groups {
+                    if let Some((_, names)) = instances_of(&text, group) {
+                        check_instances.push((group.clone(), names));
                     }
                 }
             }
@@ -239,11 +239,11 @@ pub fn analyze(root: &SyntaxNode, file: FileId) -> ExactProgram {
         }
     }
     // `Ribbon(G)` needs a declared group.
-    for (name, group) in out.unknowns.clone() {
-        if !out.groups.contains(&group) {
+    for (name, group) in &out.unknowns {
+        if !out.groups.contains(group) {
             let span = statements
                 .iter()
-                .find(|s| s.kind() == SyntaxKind::GivenStmt && mentions(&s.trimmed_text(), &name))
+                .find(|s| s.kind() == SyntaxKind::GivenStmt && mentions(&s.trimmed_text(), name))
                 .map_or_else(|| root.span(file), |s| s.span(file));
             out.diagnostics.push(
                 error(

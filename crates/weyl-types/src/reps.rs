@@ -233,7 +233,6 @@ impl Reps {
     /// are superselected (`E0510`, `E0521`, `E0520` when they differ). A sum of distinct
     /// parity sectors is recorded as [`ParitySet::Mixed`], so `T-Ham` still rejects it while
     /// superselection does not falsely certify a zero expectation value.
-    #[allow(clippy::result_large_err)]
     pub fn direct_sum(
         &self,
         other: &Self,
