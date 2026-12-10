@@ -1455,8 +1455,9 @@ impl Elaborator {
                 if let Some(nf) = table.defined.get(&key) {
                     return nf.clone();
                 }
-                let (nf, cut) = table
-                    .tracking_cut(|table| table.in_definition(|table| self.fermion_nf(body, table, d)));
+                let (nf, cut) = table.tracking_cut(|table| {
+                    table.in_definition(|table| self.fermion_nf(body, table, d))
+                });
                 if !cut {
                     table.defined.insert(key, nf.clone());
                 }
@@ -1748,11 +1749,13 @@ impl Elaborator {
                     (
                         ModePart::Exact { poly: x, rest: rx },
                         ModePart::Exact { poly: y, rest: ry },
-                    ) => within_nf(if sub { x.sub(&y) } else { x.add(&y) })
-                        .map_or(ModePart::Unknown, |poly| ModePart::Exact {
+                    ) => within_nf(if sub { x.sub(&y) } else { x.add(&y) }).map_or(
+                        ModePart::Unknown,
+                        |poly| ModePart::Exact {
                             poly: Rc::new(poly),
                             rest: rx || ry,
-                        }),
+                        },
+                    ),
                     _ => ModePart::Unknown,
                 }
             }

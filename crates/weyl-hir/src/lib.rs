@@ -438,7 +438,10 @@ expand H_eff ≔ pCUT of H around H₀ to O(x¹⁵)
         assert_eq!(codes(&with("claim Σ_i Sᶻ_i : Hermitian")), []);
         assert_eq!(codes(&with("claim Sᶻ_0 Sᶻ_1 : Hermitian, local")), []);
         // A ladder sum is not Hermitian; a single fermion mode is neither that nor even.
-        assert_eq!(codes(&with("claim Σ_i S⁺_i : Hermitian")), [DiagCode::E0301]);
+        assert_eq!(
+            codes(&with("claim Σ_i S⁺_i : Hermitian")),
+            [DiagCode::E0301]
+        );
         assert_eq!(
             codes(&with("claim c_0 : Hermitian")),
             [DiagCode::E0301, DiagCode::E0305]

@@ -1007,14 +1007,7 @@ impl Elaborator {
                 Some(h) => target == h,
                 None => declared_groups.iter().any(|&g| g == sym.name.as_str()),
             };
-            applies
-                && synth_select_expectation_with_herm(
-                    &strict,
-                    true,
-                    true,
-                    op_hermitian,
-                    sym,
-                )
+            applies && synth_select_expectation_with_herm(&strict, true, true, op_hermitian, sym)
         });
         if forbidden && let Some(h) = equilibrium {
             self.equilibrium_selections.push((h, span));
