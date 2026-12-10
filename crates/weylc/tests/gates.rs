@@ -151,3 +151,107 @@ fn comparison_without_an_oracle_stays_undecided() {
         matches!(verdict, weyl_oracle::Verdict::Inconclusive { reason } if reason.contains("no oracle"))
     );
 }
+
+#[test]
+fn fallback_orders_reuse_completed_clusters_and_publish_the_direct_series() {
+    use std::time::{Duration, Instant};
+    use weylc::{ClusterEvalPass, Pass, PassCx, PassOutcome};
+
+    let hir = CompileSession::from_source("toric.weyl", TORIC).check().hir;
+    let (sir, graph) = weyl_hir::lower_to_sir(&hir);
+    let (_, node) = graph
+        .nodes
+        .iter()
+        .find(|(_, n)| n.pass == ClusterEvalPass::NAME)
+        .unwrap();
+    let fresh = || PassCx::new(hir.clone(), sir.clone(), Default::default());
+    let mut resumed = fresh();
+    let mut elapsed = [Duration::ZERO; 2];
+    let mut clusters = [0; 2];
+    for order in 4..=8 {
+        let alt_order = order - 4;
+        let mut direct = fresh();
+        let params =
+            serde_json::from_value(serde_json::json!({ "order": order, "alt_order": alt_order }))
+                .unwrap();
+        resumed.series.clear();
+        resumed.tir_kernels.clear();
+        for (i, cx) in [&mut resumed, &mut direct].into_iter().enumerate() {
+            let t = Instant::now();
+            let result = ClusterEvalPass.run(&mut node.clone(), cx, &params);
+            elapsed[i] += t.elapsed();
+            let PassOutcome::Done { telemetry } = result else {
+                panic!("{result:?}")
+            };
+            clusters[i] += telemetry.ir.clusters;
+        }
+        assert_eq!(resumed.series, direct.series);
+        if matches!(order, 6 | 8) {
+            eprintln!(
+                "cluster.eval 4..={order}: continued {:?} ({} clusters), direct {:?} ({} clusters)",
+                elapsed[0], clusters[0], elapsed[1], clusters[1]
+            );
+        }
+    }
+    assert!(clusters[0] < clusters[1]);
+}
+
+#[test]
+fn higher_order_gate_rejudges_ed_without_repeating_eigensolves() {
+    use weylc::{HeuristicScheduler, PassCx};
+    let source =
+        format!("{TORIC}\nrequire uncertainty of x_c < 0 otherwise expand to higher order");
+    let hir = CompileSession::from_source("gate.weyl", source).check().hir;
+    let (sir, mut graph) = weyl_hir::lower_to_sir(&hir);
+    let nodes: Vec<_> = graph.nodes.iter().map(|(id, _)| id).collect();
+    for id in nodes {
+        let node = &mut graph.nodes[id];
+        match node.pass.as_str() {
+            "cluster.eval" => {
+                node.params["order"] = 4.into();
+                node.params["alt_order"] = 0.into();
+            }
+            "oracle.ed" => node.params["size_l"] = 6.into(),
+            "gate.fallback" => {
+                node.params["step"] = 1.into();
+                node.params["max_rounds"] = 2.into();
+            }
+            _ => {}
+        }
+    }
+    let mut cx = PassCx::new(hir, sir, Default::default());
+    let diagnostics = HeuristicScheduler::new()
+        .run_all(&mut graph, &mut cx)
+        .unwrap_err();
+    assert_eq!(diagnostics[0].code, DiagCode::E0331);
+    let rounds: Vec<_> = cx
+        .telemetry
+        .iter()
+        .filter(|r| r.node == "oracle.ed")
+        .collect();
+    assert_eq!(rounds.len(), 3);
+    let work = |i: usize| rounds[i].oracle.as_ref().unwrap().ed_work.as_ref().unwrap();
+    let solves = work(1)["spectrum"]["solves"].as_u64().unwrap();
+    assert!(solves > 0);
+    assert_eq!(work(2)["spectrum"]["solves"], 0);
+    assert_eq!(work(2)["spectrum"]["energy_hits"], solves);
+    assert_eq!(work(2)["control_runs"], 0);
+    assert_eq!(work(2)["control_hits"], work(1)["control_runs"]);
+    for i in [1, 2] {
+        eprintln!("round {i}: {} ms, {}", rounds[i].timing_ms.wall_ms, work(i));
+        let comparisons = rounds[i]
+            .oracle
+            .as_ref()
+            .unwrap()
+            .comparisons
+            .as_ref()
+            .unwrap();
+        assert!(
+            comparisons
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|c| c["known_order"] == i)
+        );
+    }
+}

@@ -167,6 +167,9 @@ pub struct OracleTelemetry {
     /// Hamiltonian on a small ring: sizes, sector energies both ways, and whether they agree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unreduced_control: Option<serde_json::Value>,
+    /// ED solves, cache hits and stage timings for this pass invocation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ed_work: Option<serde_json::Value>,
     /// Concrete original-space counterexample witness when the oracle rejects a derivation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub counterexample: Option<serde_json::Value>,

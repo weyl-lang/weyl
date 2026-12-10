@@ -449,6 +449,20 @@ impl EdOracle {
         }
     }
 
+    /// Check the current series using this session's converged microscopic energies.
+    pub fn check_cached(
+        &self,
+        claim: &Claim,
+        budget: &Budget,
+        cache: &mut protocol::EdEnergyCache,
+        work: &mut protocol::EdWork,
+    ) -> (Verdict, Option<protocol::EdReport>) {
+        match Self::ed_claim(claim) {
+            Ok(ed_claim) => cache.check(&ed_claim, budget, work),
+            Err(reason) => (Verdict::Inconclusive { reason }, None),
+        }
+    }
+
     /// The reduced models of an ED claim for an external solver, one document per ray
     /// (schema [`export::MODEL_SCHEMA`]); see [`export::export_claim`].
     pub fn export_external(&self, claim: &Claim) -> Result<Vec<serde_json::Value>, String> {

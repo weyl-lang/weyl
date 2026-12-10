@@ -160,6 +160,65 @@ pub struct PcutExpansion {
     context: Option<Box<kir::ClusterContext>>,
 }
 
+/// Session-owned coefficient tables and recurrence layers, shared by all model slices.
+#[derive(Default)]
+pub struct PcutTableCache {
+    entries: std::collections::BTreeMap<Vec<i32>, (PcutExpansion, pcut::FlowWorkspace)>,
+}
+
+impl std::fmt::Debug for PcutTableCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map()
+            .entries(
+                self.entries
+                    .iter()
+                    .map(|(dq, (exp, _))| (dq, exp.max_order())),
+            )
+            .finish()
+    }
+}
+
+impl PcutTableCache {
+    /// Return a table covering the requested order and its source. Disk persistence is
+    /// best effort; computed coefficients remain available even when a write fails.
+    pub fn get(
+        &mut self,
+        selection: &[i32],
+        order: u32,
+        dir: Option<&Path>,
+    ) -> (&PcutExpansion, &'static str) {
+        let dq = canonical_delta_q(selection);
+        let (exp, flows) = self.entries.entry(dq.clone()).or_insert_with(|| {
+            (
+                PcutExpansion {
+                    allowed_delta_q: dq.clone(),
+                    tables: Vec::new(),
+                    context: None,
+                },
+                Default::default(),
+            )
+        });
+        if exp.tables.len() > order as usize {
+            return (exp, "memory");
+        }
+        let path = dir.map(|dir| dir.join(cache_key(&dq, order)));
+        if let Some(path) = &path
+            && let Ok((rule, tables)) = load_cache_file(path)
+            && rule == dq
+            && tables.len() == order as usize + 1
+        {
+            exp.tables = tables;
+            return (exp, "persisted");
+        }
+        exp.tables
+            .extend(flows.extend(&dq, order, exp.tables.len()));
+        if let Some(path) = path {
+            let _ = save_cache_file(&path, &dq, &exp.tables);
+        }
+        (exp, "computed")
+    }
+}
+
 impl Default for PcutExpansion {
     fn default() -> Self {
         Self::new()
@@ -275,6 +334,24 @@ impl PcutExpansion {
         Some(out)
     }
 
+    /// Describe a prepared prefix of these tables.
+    pub fn plan(&self, model: &SirModel, opts: &ExpandOpts) -> ExpansionPlan {
+        let n_clusters = (opts.max_order as usize) + 1;
+        let est: u64 = self
+            .tables
+            .iter()
+            .take(opts.max_order as usize + 1)
+            .map(|t| t.entries.len() as u64)
+            .sum();
+        ExpansionPlan {
+            model_name: model.name.clone(),
+            max_order: opts.max_order,
+            n_clusters,
+            estimated_sequences: est,
+            out_trunc: opts.target_trunc.clone(),
+        }
+    }
+
     /// Canonical `WEYLPCUT` v1 byte encoding of the current tables.
     pub fn encode(&self) -> Vec<u8> {
         encode_cache(&self.allowed_delta_q, &self.tables)
@@ -291,20 +368,7 @@ impl Expansion for PcutExpansion {
         if dq != self.allowed_delta_q || self.max_order() < opts.max_order {
             *self = Self::with_order(&dq, opts.max_order);
         }
-        let n_clusters = (opts.max_order as usize) + 1;
-        let est: u64 = self
-            .tables
-            .iter()
-            .take(opts.max_order as usize + 1)
-            .map(|t| t.entries.len() as u64)
-            .sum();
-        Ok(ExpansionPlan {
-            model_name: model.name.clone(),
-            max_order: opts.max_order,
-            n_clusters,
-            estimated_sequences: est,
-            out_trunc: opts.target_trunc.clone(),
-        })
+        Ok(self.plan(model, opts))
     }
 
     fn coefficients(&self, order: u32) -> &CoeffTable {
@@ -351,6 +415,25 @@ mod tests {
             terms: vec![],
             topo: None,
             fermi: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn growing_table_cache_matches_direct_tables_and_serves_shorter_orders() {
+        let mut cache = PcutTableCache::default();
+        for rule in [&[-2, 0, 2][..], &[-1, 0, 2], &[-1, 0, 1, 2, -2]] {
+            let orders: &[u32] = if rule == [-2, 0, 2] {
+                &[4, 8, 9]
+            } else {
+                &[2, 4, 5]
+            };
+            for &order in orders {
+                let (grown, _) = cache.get(rule, order, None);
+                assert_eq!(grown.tables, compute_pcut_tables(rule, order));
+            }
+            let (prefix, source) = cache.get(&canonical_delta_q(rule), 2, None);
+            assert_eq!(source, "memory");
+            assert_eq!(prefix.max_order(), *orders.last().unwrap());
         }
     }
 

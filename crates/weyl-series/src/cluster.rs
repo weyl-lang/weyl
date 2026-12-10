@@ -2085,6 +2085,20 @@ pub fn vacuum_energy_series_with(
     tables: &PcutExpansion,
     opts: &EvalOpts,
 ) -> Result<VacuumSeries, ClusterError> {
+    vacuum_energy_series_extending(sir, lattice, roles, max_order, tables, opts, None)
+}
+
+/// Continue a completed prefix for the same model, parameter roles and coefficient tables.
+/// Strip-dependent reference energies are always taken from the target geometry.
+pub fn vacuum_energy_series_extending(
+    sir: &SirModel,
+    lattice: &Lattice,
+    roles: &ParamRoles,
+    max_order: u32,
+    tables: &PcutExpansion,
+    opts: &EvalOpts,
+    prefix: Option<VacuumSeries>,
+) -> Result<VacuumSeries, ClusterError> {
     let deadline = opts.deadline;
     let max_order = max_order.min(tables.max_order());
     let size = StripSize::for_order(sir, roles, max_order);
@@ -2112,7 +2126,28 @@ pub fn vacuum_energy_series_with(
     let mut primes_per_order = vec![0];
     let mut denominators = vec!["1".to_string()];
     let mut reached = 0;
-    for k in 1..=max_order {
+    // Positive-degree coefficients are per cell on a ring already long enough
+    // for that degree. A change of strip height can change the number of bulk rows.
+    if let Some(old) = prefix.filter(|v| {
+        v.reached <= max_order
+            && v.strip.wc == size.wc
+            && v.epsilon_0 == dyn_.epsilon_0
+            && v.primes_per_order
+                .iter()
+                .skip(1)
+                .all(|&n| n >= opts.min_primes)
+    }) {
+        reached = old.reached;
+        let constant = per_cell[0].clone();
+        per_cell = old.per_cell;
+        per_cell[0] = constant.clone();
+        terms = old.terms;
+        terms.insert(vec![0; roles.vars.len()], constant);
+        primes_per_order = old.primes_per_order;
+        denominators = old.denominators;
+        stats.wall_ms_per_order.resize(reached as usize, 0);
+    }
+    for k in reached + 1..=max_order {
         if deadline.is_some_and(|d| Instant::now() > d) {
             break;
         }
@@ -2287,6 +2322,21 @@ pub fn one_particle_series_with(
     vacuum: &VacuumSeries,
     opts: &EvalOpts,
 ) -> Result<HoppingSeries, ClusterError> {
+    one_particle_series_extending(sir, lattice, roles, max_order, tables, vacuum, opts, None)
+}
+
+/// Extend the linked hopping series for the same model, roles and tables.
+#[allow(clippy::too_many_arguments)]
+pub fn one_particle_series_extending(
+    sir: &SirModel,
+    lattice: &Lattice,
+    roles: &ParamRoles,
+    max_order: u32,
+    tables: &PcutExpansion,
+    vacuum: &VacuumSeries,
+    opts: &EvalOpts,
+    prefix: Option<HoppingSeries>,
+) -> Result<HoppingSeries, ClusterError> {
     let max_order = max_order.min(vacuum.reached);
     one_particle_impl(
         OneParticleContext {
@@ -2299,6 +2349,7 @@ pub fn one_particle_series_with(
         max_order,
         Some(vacuum),
         None,
+        prefix,
     )
     .map(|(series, _)| series)
 }
@@ -2346,6 +2397,7 @@ pub fn segment_amplitudes(
         max_order,
         None,
         Some(cells as i32),
+        None,
     )?;
     let mut hopping = series.terms;
     // Order 0 is H₀ itself (E_ref + ε₀ Q), not a cluster contribution.
@@ -2395,6 +2447,7 @@ fn one_particle_impl(
     max_order: u32,
     vacuum: Option<&VacuumSeries>,
     whole: Option<i32>,
+    prefix: Option<HoppingSeries>,
 ) -> Result<(HoppingSeries, SegmentExtra), ClusterError> {
     let OneParticleContext {
         sir,
@@ -2568,7 +2621,25 @@ fn one_particle_impl(
     let mut primes_per_order = vec![0];
     let mut denominators = vec!["1".to_string()];
     let mut reached = 0;
-    for k in 1..=max_order {
+    if let Some(old) = prefix.filter(|h| {
+        h.reached <= max_order
+            && h.strip.wc == size.wc
+            && h.band == band
+            && h.band_row == band_row
+            && h.epsilon_0 == dyn_.epsilon_0
+            && h.primes_per_order
+                .iter()
+                .skip(1)
+                .all(|&n| n >= opts.min_primes)
+    }) {
+        reached = old.reached;
+        hops = old.hops;
+        terms = old.terms;
+        primes_per_order = old.primes_per_order;
+        denominators = old.denominators;
+        stats.wall_ms_per_order.resize(reached as usize, 0);
+    }
+    for k in reached + 1..=max_order {
         if deadline.is_some_and(|d| Instant::now() > d) {
             break;
         }

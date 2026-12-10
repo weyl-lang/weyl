@@ -1003,6 +1003,7 @@ struct LayerDfsContext<'a> {
     min_n: i64,
     max_n: i64,
     max_order: usize,
+    first_table: usize,
 }
 
 struct LayerDfsState<'a> {
@@ -1025,6 +1026,7 @@ fn dfs_intermediate_layer(
         min_n,
         max_n,
         max_order,
+        first_table,
     } = *context;
     let rem = (max_order - depth) as i64;
     if cur_sum + rem * min_n > 0 || cur_sum + rem * max_n < 0 {
@@ -1057,7 +1059,7 @@ fn dfs_intermediate_layer(
                 accumulate_splits_rhs(canon_slice, memo, &mut state.scratch.rhs_raw);
                 integrate_fast_flow(mu, &state.scratch.rhs_raw, &mut state.scratch.out_raw)
             };
-            if cur_sum == 0 {
+            if cur_sum == 0 && target_len >= first_table {
                 let val = if flow.is_zero() {
                     None
                 } else {
@@ -1069,7 +1071,7 @@ fn dfs_intermediate_layer(
             memo[target_len].insert(canon_key.clone(), flow);
         }
 
-        if cur_sum == 0 {
+        if cur_sum == 0 && target_len >= first_table {
             let c_opt = if let Some(val) = newly_computed_limit {
                 limit_cache.insert(canon_key, val.clone());
                 val
@@ -1126,6 +1128,7 @@ fn dfs_top_layer(
         min_n,
         max_n,
         max_order,
+        ..
     } = *context;
     let rem = (max_order - depth) as i64;
     if cur_sum + rem * min_n > 0 || cur_sum + rem * max_n < 0 {
@@ -2016,6 +2019,7 @@ mod mod_pcut {
         min_n: i64,
         max_n: i64,
         max_order: usize,
+        first_table: usize,
         use_grid: bool,
         inv: &'a InvLut,
     }
@@ -2054,6 +2058,7 @@ mod mod_pcut {
             min_n,
             max_n,
             max_order,
+            first_table,
             use_grid,
             inv,
         } = *context;
@@ -2107,7 +2112,7 @@ mod mod_pcut {
                 };
                 state.memo[target_len][code as usize] = span;
             }
-            if cur_sum == 0 {
+            if cur_sum == 0 && target_len >= first_table {
                 let c_opt = if let Some(cached) = &state.limit_cache[code as usize] {
                     cached.clone()
                 } else {
@@ -2171,6 +2176,7 @@ mod mod_pcut {
             max_order,
             use_grid,
             inv,
+            ..
         } = *context;
         let rem = (max_order - depth) as i64;
         if cur_sum + rem * min_n > 0 || cur_sum + rem * max_n < 0 {
@@ -2245,6 +2251,19 @@ mod mod_pcut {
         Some(())
     }
 
+    #[derive(Default)]
+    pub(super) struct ModularWorkspace {
+        single: FlowLayers<SingleMod>,
+        dual: FlowLayers<ModRat>,
+    }
+
+    #[derive(Default)]
+    struct FlowLayers<S: ModScalar> {
+        memo: Vec<Vec<FlowSpan>>,
+        arena: Vec<ModTerm<S>>,
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn run_with_scalar<S: ModScalar>(
         dq: &[i32],
         max_ord: usize,
@@ -2252,24 +2271,29 @@ mod mod_pcut {
         canon_lut: &[Vec<CanonEntry>],
         use_grid: bool,
         inv: &InvLut,
+        first_table: usize,
+        layers: &mut FlowLayers<S>,
     ) -> Option<Vec<CoeffTable>> {
         let base = dq.len();
         let min_n = i64::from(dq[0]);
         let max_n = i64::from(dq[base - 1]);
         let mut tables = Vec::with_capacity(max_ord + 1);
-        tables.push(CoeffTable {
-            order: 0,
-            entries: vec![(Vec::new(), Rational::one())],
-        });
-
-        let mut memo: Vec<Vec<FlowSpan>> = Vec::with_capacity(max_ord);
-        memo.push(Vec::new());
-        let mut sz = 1usize;
-        for _ in 1..max_ord {
-            sz *= base;
-            memo.push(vec![FlowSpan::UNCOMPUTED; sz]);
+        if first_table == 0 {
+            tables.push(CoeffTable {
+                order: 0,
+                entries: vec![(Vec::new(), Rational::one())],
+            });
         }
-        let mut arena: Vec<ModTerm<S>> = Vec::with_capacity(8192);
+        let FlowLayers { memo, arena } = layers;
+        // With a symmetric rule, every sequence through half the previous target
+        // could be balanced by its negation. Those intermediate layers are complete.
+        let first_layer = first_table.min(memo.len() / 2 + 1).max(1);
+        if memo.is_empty() {
+            memo.push(Vec::new());
+        }
+        for r in memo.len()..max_ord {
+            memo.push(vec![FlowSpan::UNCOMPUTED; base.pow(r as u32)]);
+        }
         let mut acc = RhsAccum::<S>::new();
         let mut cur_digits = [0u8; 16];
         let context = ModDfsContext {
@@ -2280,35 +2304,39 @@ mod mod_pcut {
             min_n,
             max_n,
             max_order: max_ord,
+            first_table,
             use_grid,
             inv,
         };
 
-        for r in 1..max_ord {
-            let mut limit_cache: Vec<Option<Option<Rational>>> = vec![None; memo[r].len()];
+        for r in first_layer..max_ord {
+            let mut limit_cache: Vec<Option<Option<Rational>>> =
+                vec![None; if r >= first_table { memo[r].len() } else { 0 }];
             let mut entries = Vec::new();
             let mut state = ModDfsState {
                 cur_digits: &mut cur_digits,
-                memo: &mut memo,
-                arena: &mut arena,
+                memo,
+                arena,
                 limit_cache: &mut limit_cache,
                 entries: &mut entries,
                 acc: &mut acc,
             };
             dfs_intermediate(&context, r, 0, 0, 0, &mut state)?;
             debug_assert!(entries.windows(2).all(|w| w[0].0 < w[1].0));
-            tables.push(CoeffTable {
-                order: r as u32,
-                entries,
-            });
+            if r >= first_table {
+                tables.push(CoeffTable {
+                    order: r as u32,
+                    entries,
+                });
+            }
         }
 
         let mut top_cache: FxHashMap<u32, Option<Rational>> = FxHashMap::with_hasher(FxBuildHasher);
         let mut top_entries = Vec::new();
         let mut state = ModTopState {
             cur_digits: &mut cur_digits,
-            memo: &memo,
-            arena: &arena,
+            memo,
+            arena,
             top_cache: &mut top_cache,
             entries: &mut top_entries,
             acc: &mut acc,
@@ -2335,9 +2363,7 @@ mod mod_pcut {
     /// the dual-prime `ModRat` path so the certified domain stays fast to re-verify in debug tests.
     fn can_use_single_prime(dq: &[i32], max_ord: usize) -> bool {
         let max_abs = dq[dq.len() - 1].unsigned_abs();
-        max_ord <= 8
-            && max_abs <= 2
-            && dq.iter().all(|&x| x == 0 || x.unsigned_abs() == max_abs)
+        max_ord <= 8 && max_abs <= 2 && dq.iter().all(|&x| x == 0 || x.unsigned_abs() == max_abs)
     }
 
     #[cfg(test)]
@@ -2350,17 +2376,20 @@ mod mod_pcut {
 
     #[cfg(test)]
     pub(super) fn try_compute_dual_prime(dq: &[i32], max_ord: usize) -> Option<Vec<CoeffTable>> {
-        try_compute_impl(dq, max_ord, false)
+        try_compute_impl(dq, max_ord, false, 0, &mut ModularWorkspace::default())
     }
 
+    #[cfg(test)]
     pub(super) fn try_compute(dq: &[i32], max_ord: usize) -> Option<Vec<CoeffTable>> {
-        try_compute_impl(dq, max_ord, true)
+        try_compute_impl(dq, max_ord, true, 0, &mut ModularWorkspace::default())
     }
 
-    fn try_compute_impl(
+    pub(super) fn try_compute_impl(
         dq: &[i32],
         max_ord: usize,
         allow_single_prime: bool,
+        first_table: usize,
+        layers: &mut ModularWorkspace,
     ) -> Option<Vec<CoeffTable>> {
         if max_ord == 0 || max_ord > 12 {
             return None;
@@ -2398,9 +2427,28 @@ mod mod_pcut {
             &owned_lut
         };
         if allow_single_prime && can_use_single_prime(dq, max_ord) {
-            run_with_scalar::<SingleMod>(dq, max_ord, &pows, canon_lut, use_grid, inv)
+            run_with_scalar::<SingleMod>(
+                dq,
+                max_ord,
+                &pows,
+                canon_lut,
+                use_grid,
+                inv,
+                first_table,
+                &mut layers.single,
+            )
         } else {
-            run_with_scalar::<ModRat>(dq, max_ord, &pows, canon_lut, use_grid, inv)
+            layers.single = FlowLayers::default();
+            run_with_scalar::<ModRat>(
+                dq,
+                max_ord,
+                &pows,
+                canon_lut,
+                use_grid,
+                inv,
+                first_table,
+                &mut layers.dual,
+            )
         }
     }
 }
@@ -2411,26 +2459,54 @@ mod mod_pcut {
 /// canonically in strict lexicographical order by `m`.
 pub fn compute_pcut_tables(allowed_delta_q: &[i32], max_order: u32) -> Vec<CoeffTable> {
     let dq = canonical_delta_q(allowed_delta_q);
-    let max_ord = max_order as usize;
-    if let Some(tables) = mod_pcut::try_compute(&dq, max_ord) {
-        return tables;
-    }
-    compute_pcut_tables_exact(&dq, max_order)
+    FlowWorkspace::default().extend(&dq, max_order, 0)
 }
 
+/// Recurrence layers belong to one canonical selection rule. Extending the target
+/// widens the DFS pruning window, so revisit intermediate layers to fill missing flows.
+#[derive(Default)]
+pub(crate) struct FlowWorkspace {
+    modular: mod_pcut::ModularWorkspace,
+    exact: Vec<FxHashMap<SeqKey, FastFlow>>,
+}
+
+impl FlowWorkspace {
+    pub(crate) fn extend(&mut self, dq: &[i32], max_order: u32, first: usize) -> Vec<CoeffTable> {
+        if let Some(tables) =
+            mod_pcut::try_compute_impl(dq, max_order as usize, true, first, &mut self.modular)
+        {
+            return tables;
+        }
+        self.modular = Default::default();
+        compute_exact_suffix(dq, max_order, first, &mut self.exact)
+    }
+}
+
+#[cfg(test)]
 fn compute_pcut_tables_exact(dq: &[i32], max_order: u32) -> Vec<CoeffTable> {
+    compute_exact_suffix(dq, max_order, 0, &mut Vec::new())
+}
+
+fn compute_exact_suffix(
+    dq: &[i32],
+    max_order: u32,
+    first: usize,
+    memo: &mut Vec<FxHashMap<SeqKey, FastFlow>>,
+) -> Vec<CoeffTable> {
     let max_ord = max_order as usize;
-    let mut tables = Vec::with_capacity(max_ord + 1);
-    tables.push(CoeffTable {
-        order: 0,
-        entries: vec![(Vec::new(), Rational::one())],
-    });
+    let mut tables = Vec::new();
+    if first == 0 {
+        tables.push(CoeffTable {
+            order: 0,
+            entries: vec![(Vec::new(), Rational::one())],
+        });
+    }
     if max_ord == 0 {
         return tables;
     }
 
     if dq.is_empty() || dq[0] > 0 || *dq.last().unwrap() < 0 {
-        for ord in 1..=max_order {
+        for ord in first.max(1) as u32..=max_order {
             tables.push(CoeffTable {
                 order: ord,
                 entries: Vec::new(),
@@ -2442,9 +2518,7 @@ fn compute_pcut_tables_exact(dq: &[i32], max_order: u32) -> Vec<CoeffTable> {
     let min_n = dq[0] as i64;
     let max_n = *dq.last().unwrap() as i64;
 
-    let mut memo: Vec<FxHashMap<SeqKey, FastFlow>> = (0..max_ord)
-        .map(|_| FxHashMap::with_hasher(FxBuildHasher))
-        .collect();
+    memo.resize_with(max_ord, FxHashMap::default);
     let mut cur_seq = vec![0_i32; max_ord];
     let mut scratch = SolverScratch::new();
     let context = LayerDfsContext {
@@ -2452,6 +2526,7 @@ fn compute_pcut_tables_exact(dq: &[i32], max_order: u32) -> Vec<CoeffTable> {
         min_n,
         max_n,
         max_order: max_ord,
+        first_table: first,
     };
 
     for r in 1..max_ord {
@@ -2463,12 +2538,14 @@ fn compute_pcut_tables_exact(dq: &[i32], max_order: u32) -> Vec<CoeffTable> {
             entries: &mut entries,
             scratch: &mut scratch,
         };
-        dfs_intermediate_layer(&context, r, 0, 0, &mut memo, &mut limit_cache, &mut state);
+        dfs_intermediate_layer(&context, r, 0, 0, memo, &mut limit_cache, &mut state);
         debug_assert!(entries.windows(2).all(|w| w[0].0 < w[1].0));
-        tables.push(CoeffTable {
-            order: r as u32,
-            entries,
-        });
+        if r >= first {
+            tables.push(CoeffTable {
+                order: r as u32,
+                entries,
+            });
+        }
     }
 
     let mut top_cache: FxHashMap<SeqKey, Option<FastRat>> = FxHashMap::with_hasher(FxBuildHasher);
@@ -2478,7 +2555,7 @@ fn compute_pcut_tables_exact(dq: &[i32], max_order: u32) -> Vec<CoeffTable> {
         entries: &mut top_entries,
         scratch: &mut scratch,
     };
-    dfs_top_layer(&context, 0, 0, &memo, &mut top_cache, &mut state);
+    dfs_top_layer(&context, 0, 0, memo, &mut top_cache, &mut state);
     debug_assert!(top_entries.windows(2).all(|w| w[0].0 < w[1].0));
     tables.push(CoeffTable {
         order: max_order,
@@ -3089,10 +3166,8 @@ mod tests {
         // `C(m)` depends only on the sequence `m`, so certifying the maximal alphabets
         // `[-1, 0, 1]` and `[-2, 0, 2]` through order 8 covers every subset in the
         // `can_use_single_prime` domain (`[-1, 1]`, `[-1, 0, 1]`, `[-2, 2]`, `[-2, 0, 2]`).
-        let maximal_cases: &[([i32; 3], u64, u64)] = &[
-            ([-1, 0, 1], 2_335, 1_728),
-            ([-2, 0, 2], 2_335, 221_184),
-        ];
+        let maximal_cases: &[([i32; 3], u64, u64)] =
+            &[([-1, 0, 1], 2_335, 1_728), ([-2, 0, 2], 2_335, 221_184)];
         for &(dq, expected_max_num, expected_max_den) in maximal_cases {
             assert!(mod_pcut::uses_single_prime(&dq, 8));
             let exact = compute_pcut_tables_exact(&dq, 8);
@@ -3131,7 +3206,10 @@ mod tests {
             assert!(mod_pcut::uses_single_prime(&dq, 8));
             let single = mod_pcut::try_compute(&dq, 8).expect("single-prime fast path");
             let dual = mod_pcut::try_compute_dual_prime(&dq, 8).expect("dual-prime path");
-            assert_eq!(single, dual, "single-prime vs dual-prime mismatch on {dq:?}");
+            assert_eq!(
+                single, dual,
+                "single-prime vs dual-prime mismatch on {dq:?}"
+            );
         }
 
         // Inputs outside the certified finite domain must stay on the dual-prime path.

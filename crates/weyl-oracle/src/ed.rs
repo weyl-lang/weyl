@@ -245,36 +245,23 @@ fn workers_for(len: usize) -> usize {
 
 /// Run `f` on every chunk index `0..n` and return the results in chunk order. `len` is the
 /// number of elements behind the chunks and decides whether threads are worth starting.
-fn par_map<T: Send>(n: usize, len: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    let workers = workers_for(len).min(n.max(1));
-    if workers <= 1 {
+fn par_map<T: Send + Sync>(n: usize, len: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    if workers_for(len) <= 1 || n <= 1 {
         return (0..n).map(f).collect();
     }
-    let cursor = AtomicUsize::new(0);
-    let (f, cursor) = (&f, &cursor);
-    let mut parts: Vec<(usize, T)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..workers)
-            .map(|_| {
-                scope.spawn(move || {
-                    let mut done = Vec::new();
-                    loop {
-                        let i = cursor.fetch_add(1, Ordering::Relaxed);
-                        if i >= n {
-                            break;
-                        }
-                        done.push((i, f(i)));
-                    }
-                    done
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .flat_map(|h| h.join().expect("ED worker panicked"))
-            .collect()
+    pooled_map(n, f)
+}
+
+/// Each result has one writer; collecting by chunk index preserves reduction order.
+fn pooled_map<T: Send + Sync>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let slots: Vec<_> = (0..n).map(|_| OnceLock::new()).collect();
+    WorkPool::global().parallel_for(n, &|i| {
+        slots[i].get_or_init(|| f(i));
     });
-    parts.sort_by_key(|(i, _)| *i);
-    parts.into_iter().map(|(_, t)| t).collect()
+    slots
+        .into_iter()
+        .map(|slot| slot.into_inner().expect("completed chunk"))
+        .collect()
 }
 
 /// Overwrite `out[i] = f(i, out[i])` for every `i`, in place.
@@ -329,13 +316,17 @@ fn dot_slice<R: Real>(a: &[R], b: &[R]) -> R {
 
 fn dot<R: Real>(a: &[R], b: &[R]) -> R {
     let chunks = a.len().div_ceil(CHUNK);
-    par_map(chunks, a.len(), |c| {
+    let part = |c: usize| {
         let start = c * CHUNK;
         let end = (start + CHUNK).min(a.len());
         dot_slice(&a[start..end], &b[start..end])
-    })
-    .into_iter()
-    .fold(R::ZERO, |acc, x| acc + x)
+    };
+    let sums = if R::BYTES > 8 && chunks > 1 {
+        pooled_map(chunks, part)
+    } else {
+        par_map(chunks, a.len(), part)
+    };
+    sums.into_iter().fold(R::ZERO, |acc, x| acc + x)
 }
 
 #[inline(always)]
@@ -363,17 +354,17 @@ fn axpy_sub_slice<R: Real>(w: &mut [R], c: R, b: &[R]) {
 
 /// `w ← w − c · b`.
 fn axpy_sub<R: Real>(w: &mut [R], c: R, b: &[R]) {
-    let workers = workers_for(w.len());
-    if workers <= 1 {
+    let parallel_min = if R::BYTES > 8 { PAR_MIN_DD } else { PAR_MIN };
+    if w.len() < parallel_min || w.len() <= CHUNK {
         axpy_sub_slice(w, c, b);
         return;
     }
-    let piece = w.len().div_ceil(workers);
-    std::thread::scope(|scope| {
-        for (k, part) in w.chunks_mut(piece).enumerate() {
-            let b_part = &b[k * piece..k * piece + part.len()];
-            scope.spawn(move || axpy_sub_slice(part, c, b_part));
-        }
+    let parts: Vec<_> = w.chunks_mut(CHUNK).map(Mutex::new).collect();
+    WorkPool::global().parallel_for(parts.len(), &|i| {
+        let mut part = parts[i].lock().unwrap();
+        let start = i * CHUNK;
+        let end = start + part.len();
+        axpy_sub_slice(&mut part, c, &b[start..end]);
     });
 }
 
@@ -463,7 +454,7 @@ pub enum Reference {
 }
 
 /// A sector of the reduced basis: fixed eigenvalues of all `Z̃`-type symmetries.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sector {
     /// Number of free bits; the sector has `2^nf` basis states.
     pub nf: usize,
@@ -2352,6 +2343,23 @@ pub fn lowest_eigenvalue<R: Real>(
     projector: Option<&MomentumProjector>,
     opts: &LanczosOpts,
 ) -> Result<Eigenvalue<R>, String> {
+    lowest_eigenvalue_timed(h, start, projector, opts, &mut LanczosTiming::default())
+}
+
+/// Time spent in the two vector kernels within the Lanczos solve.
+#[derive(Default, Debug)]
+pub(crate) struct LanczosTiming {
+    pub matvec: std::time::Duration,
+    pub reorthogonalize: std::time::Duration,
+}
+
+pub(crate) fn lowest_eigenvalue_timed<R: Real>(
+    h: &impl LinOp<R>,
+    start: Vec<R>,
+    projector: Option<&MomentumProjector>,
+    opts: &LanczosOpts,
+    timing: &mut LanczosTiming,
+) -> Result<Eigenvalue<R>, String> {
     if start.len() != h.dim() {
         return Err(format!(
             "start vector length {} does not match Hamiltonian dimension {}",
@@ -2379,7 +2387,9 @@ pub fn lowest_eigenvalue<R: Real>(
     let mut best: Option<Eigenvalue<R>> = None;
     let limit = opts.max_iterations.min(opts.max_vectors).max(1);
     for m in 1..=limit {
+        let tick = std::time::Instant::now();
         let mut w = h.apply(&v);
+        timing.matvec += tick.elapsed();
         let a = dot(&w, &v);
         alpha.push(a);
         basis.push(v);
@@ -2391,7 +2401,9 @@ pub fn lowest_eigenvalue<R: Real>(
         {
             w = p.apply(&w);
         }
+        let tick = std::time::Instant::now();
         reorthogonalize(&mut w, &basis);
+        timing.reorthogonalize += tick.elapsed();
         // Scaled Euclidean norm so large finite vectors (e.g. entries ~1e200) do not
         // overflow `dot(&w, &w)` to infinity before taking the square root.
         let w_max: f64 = w.iter().map(|x| x.to_f64().abs()).fold(0.0, f64::max);
