@@ -239,6 +239,8 @@ const MAX_BOSE_POWER: u32 = 1 << 12;
 pub(super) const MAX_COEFF_BITS: u64 = 1 << 14;
 /// Why a cluster normal form was given up past the budget.
 const OVER_BUDGET: &str = "the normal form exceeds its term budget";
+/// Most sites one sum over a finite cluster may range over.
+const MAX_CLUSTER_SUM_TERMS: i64 = 1 << 12;
 /// The deepest expression nesting, definitions included, the normal form follows.
 const MAX_NF_DEPTH: u32 = 256;
 /// Parafermion positions are kept within `±PARA_SPAN`.
@@ -2118,6 +2120,8 @@ pub(super) struct NfClass {
 /// track charges, under which `c` and `c̄` stay distinct.
 fn complex_scalar_nf(s: &ScalarExpr, table: &mut ModeTable) -> Option<SymFermi> {
     match s {
+        // A summation index is no coupling: `Σ_z z χ` and `Σ_k z χ` differ.
+        ScalarExpr::Var(name) if table.bound.iter().any(|b| b == name) => None,
         ScalarExpr::Var(name) => {
             let mut part = |tag: &str| {
                 let var = ParamWord::var(table.param(&format!("{tag} {name}")));
@@ -2361,14 +2365,25 @@ impl Elaborator {
                             let end = b.trim().parse::<i64>().map_err(|_| {
                                 format!("unsupported sum domain `{name}` on finite cluster")
                             })?;
-                            if inclusive {
-                                (start..=end).collect()
-                            } else {
-                                (start..end).collect()
+                            // Every summand is a normal form of its own: a range far
+                            // beyond the cluster is refused before it is allocated. The
+                            // length is taken in `i128`, where no pair of endpoints overflows.
+                            let len = i128::from(end) + i128::from(inclusive) - i128::from(start);
+                            if len > i128::from(MAX_CLUSTER_SUM_TERMS) {
+                                return Err(format!(
+                                    "sum domain `{name}` exceeds {MAX_CLUSTER_SUM_TERMS} sites on a finite cluster"
+                                ));
                             }
+                            // `start + k` stays at or below the last site of the range.
+                            (0..len.max(0) as i64).map(|k| start + k).collect()
                         } else if let Ok(k) = trimmed.parse::<i64>() {
                             vec![k]
                         } else {
+                            if trimmed.split(',').count() as i64 > MAX_CLUSTER_SUM_TERMS {
+                                return Err(format!(
+                                    "sum domain `{name}` exceeds {MAX_CLUSTER_SUM_TERMS} sites on a finite cluster"
+                                ));
+                            }
                             let parts: Result<Vec<i64>, _> = trimmed
                                 .split(',')
                                 .map(|p| p.trim().parse::<i64>())
@@ -2398,7 +2413,9 @@ impl Elaborator {
                     .define_exprs
                     .get(name)
                     .ok_or_else(|| format!("`{name}` is not defined"))?;
-                self.cluster_nf(body, env, cluster, table, d)?
+                // A definition sees none of the caller's summation indices: a coupling
+                // `j` in its body is not the `j` of an enclosing `Σ_j`.
+                self.cluster_nf(body, &mut Vec::new(), cluster, table, d)?
             }
             other => {
                 return Err(format!(
@@ -2440,11 +2457,17 @@ impl Elaborator {
             ));
             return;
         };
-        let n_modes = cluster.n_sites as usize * cluster.species.len();
+        let n_modes = usize::try_from(cluster.n_sites)
+            .ok()
+            .and_then(|n| n.checked_mul(cluster.species.len()))
+            .unwrap_or(usize::MAX);
         if cluster.species.is_empty() || n_modes > 16 {
             self.diagnostics.push(fail(
                 DiagCode::E0412,
-                format!("the cluster has {n_modes} fermion modes; the expansion supports 1 to 16"),
+                format!(
+                    "the cluster has {} fermion modes; the expansion supports 1 to 16",
+                    i128::from(cluster.n_sites) * cluster.species.len() as i128
+                ),
                 "cluster size out of range",
                 "",
             ));

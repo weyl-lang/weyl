@@ -15,7 +15,10 @@ use weyl_hir::query::{poly_add, poly_scale};
 use weyl_hir::{ParamPoly, SirModel, TermTemplate};
 use weyl_types::{CellOffset, GradeSet, Herm, RegionClassId};
 
-use crate::egraph::{RULE_PAULI_MUL, RULE_PHASE_FLATTEN, RULE_SORT_DISJOINT};
+use crate::egraph::{
+    RULE_ADJ_EVAL, RULE_COMM_EVAL, RULE_PAULI_MUL, RULE_PHASE_FLATTEN, RULE_PHASE_PULL,
+    RULE_SORT_DISJOINT, RULE_WORD_FLATTEN, RULE_ZERO_ABSORB,
+};
 
 pub const RULE_PHASE_FOLD: &str = "phase-fold";
 pub const RULE_ORBIT_SHIFT: &str = "orbit-shift";
@@ -27,10 +30,15 @@ pub const RULE_FACTOR_SCALAR: &str = "factor-scalar";
 pub const RULE_EXTERNAL: &str = "external-candidate";
 
 /// Every rule a proof may cite.
-pub const KNOWN_RULES: [&str; 10] = [
+pub const KNOWN_RULES: [&str; 15] = [
     RULE_PAULI_MUL,
     RULE_SORT_DISJOINT,
     RULE_PHASE_FLATTEN,
+    RULE_WORD_FLATTEN,
+    RULE_PHASE_PULL,
+    RULE_ADJ_EVAL,
+    RULE_COMM_EVAL,
+    RULE_ZERO_ABSORB,
     RULE_PHASE_FOLD,
     RULE_ORBIT_SHIFT,
     RULE_COEFF_NORMAL,

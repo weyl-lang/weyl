@@ -1092,7 +1092,8 @@ impl<F: WireCoeff> SortingSink<F> {
                 }
             }
             // Stage 3: fast-path in-place accumulation or fallback to `try_push`.
-            for (b, &off) in offs[..count].iter().enumerate() {
+            for b in 0..count {
+                let off = offs[b];
                 let rec = s.get(i + b);
                 if off != u32::MAX
                     && self.four_moduli.is_some()
@@ -1119,7 +1120,13 @@ impl<F: WireCoeff> SortingSink<F> {
                         continue;
                     }
                 }
+                let runs = self.stats.runs;
                 self.try_push(rec.coeff, rec.mono, rec.is_imaginary())?;
+                // A flush rewrote `buf` and cleared `ht`: the offsets probed in stage 2
+                // point into the old buffer, so the rest of the batch takes the slow path.
+                if self.stats.runs != runs {
+                    offs[b + 1..count].fill(u32::MAX);
+                }
             }
             i += count;
         }

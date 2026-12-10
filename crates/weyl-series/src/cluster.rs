@@ -1913,15 +1913,20 @@ impl OrderPlan {
                 .zip(moduli)
                 .map(|(&r, &p)| {
                     let d = residue_i128(dyn_.denominator, p);
-                    let inv = mod_inv_u64(d, p).unwrap_or(0);
+                    let inv = mod_inv_u64(d, p).ok_or_else(|| {
+                        ClusterError::Overflow(format!(
+                            "the coefficient denominator {} vanishes modulo the prime {p}",
+                            dyn_.denominator
+                        ))
+                    })?;
                     let mut inv_k = 1u64;
                     for _ in 0..k {
                         inv_k = mul_mod(inv_k, inv, p);
                     }
                     // D_k includes denominator^k, so D_k · e_k = Σ (D_k s_m) · amp / den^k.
-                    (mul_mod(r, inv_k, p), p)
+                    Ok((mul_mod(r, inv_k, p), p))
                 })
-                .collect();
+                .collect::<Result<_, ClusterError>>()?;
             Ok(reconstruct_with_denominator(
                 &residues,
                 &self.bound.denominator,

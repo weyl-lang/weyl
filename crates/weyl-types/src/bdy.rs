@@ -13,6 +13,7 @@ use weyl_topo::{AnyonId, AnyonSubgroup, AnyonTheory};
 use crate::traits::{GradingGroup, PauliGrading, TopoTheory};
 use crate::ty::{
     AnyonCharge, ChargeSet, GradeSet, NonUniqueFusion, OpTy, PauliGrade, RegionClassId,
+    SyndromeError,
 };
 
 /// Vertical layer domain of a stabilizer family on a 2D cylinder / strip.
@@ -132,14 +133,15 @@ impl StabilizerCatalog {
 /// Synthesize the `ChargeSet` (local symplectic syndrome) of `grade` placed at the
 /// representative cell `(0, y_rep)` of `region` against all stabilizers in `catalog`.
 ///
-/// Fails with [`NonUniqueFusion`] when two excitations at one stabilizer have no unique
-/// fusion channel (only possible for a non-abelian `theory`).
+/// Fails with [`SyndromeError::NonUniqueFusion`] when two excitations at one stabilizer
+/// have no unique fusion channel (only possible for a non-abelian `theory`), and with
+/// [`SyndromeError::UnknownGrade`] when `grade` is unknown.
 pub fn synth_syndrome<T: AnyonTheory>(
     catalog: &StabilizerCatalog,
     theory: &T,
     grade: &GradeSet,
     region: RegionClassId,
-) -> Result<ChargeSet, NonUniqueFusion> {
+) -> Result<ChargeSet, SyndromeError> {
     let y_rep = catalog.region_rep_y.get(&region).copied().unwrap_or(1);
     synth_syndrome_at_row(catalog, theory, grade, y_rep)
 }
@@ -151,7 +153,10 @@ pub fn synth_syndrome_at_row<T: AnyonTheory>(
     theory: &T,
     grade: &GradeSet,
     y_rep: i32,
-) -> Result<ChargeSet, NonUniqueFusion> {
+) -> Result<ChargeSet, SyndromeError> {
+    if grade.is_unknown() {
+        return Err(SyndromeError::UnknownGrade);
+    }
     let mut charges: smallvec::SmallVec<[AnyonCharge; 2]> = smallvec::SmallVec::new();
     let elems: Vec<&PauliGrade> = match grade {
         GradeSet::Single(g) => vec![g],
@@ -668,6 +673,35 @@ pub fn verify_boundary_condensation<T: TopoTheory>(
         return Err(vec![diag]);
     }
 
+    // The derivation below is 𝔽₂ symplectic algebra: it stands for a ℤ₂ stabilizer
+    // code only, whose anyons all fuse uniquely and are their own antiparticles.
+    let anyons = theory.anyons();
+    let z2_code = anyons.iter().all(|&a| {
+        anyons.iter().all(|&b| {
+            theory
+                .fuse(a, b)
+                .unique()
+                .is_some_and(|ab| a != b || ab == AnyonId(0))
+        })
+    });
+    if !z2_code {
+        return Err(vec![
+            Diagnostic::error(
+                DiagCode::E0360,
+                format!(
+                    "T-Bdy derives the condensate of `{}` over 𝔽₂, which needs a ℤ₂ stabilizer code",
+                    patch.boundary_name
+                ),
+            )
+            .with_primary_label(span, "the topological theory is not a ℤ₂ code")
+            .with_reasoning(
+                "T-Bdy",
+                Some(span),
+                "some anyon fuses in more than one channel or is not its own antiparticle, so the stabilizer centralizer is not an 𝔽₂ null space".to_string(),
+            ),
+        ]);
+    }
+
     let nx = patch.n_cells_x;
     let w = patch.height_w;
     validate_patch_geometry(patch, span)?;
@@ -883,10 +917,17 @@ pub fn verify_boundary_condensation<T: TopoTheory>(
                 charge = if charge.0 == 0 {
                     *anyon_id
                 } else {
-                    theory
-                        .fuse(charge, *anyon_id)
-                        .unique()
-                        .unwrap_or(AnyonId(charge.0 ^ anyon_id.0))
+                    // Unique for a ℤ₂ code, checked above.
+                    let Some(fused) = theory.fuse(charge, *anyon_id).unique() else {
+                        return Err(vec![
+                            Diagnostic::error(
+                                DiagCode::E0360,
+                                "boundary anchors fuse in more than one channel in T-Bdy",
+                            )
+                            .with_primary_label(span, "no unique condensed charge"),
+                        ]);
+                    };
+                    fused
                 };
             }
         }

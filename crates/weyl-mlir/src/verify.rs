@@ -24,7 +24,7 @@ struct Verifier<'m> {
     globals: BTreeMap<&'m str, Type>,
     /// Types of the values in scope.
     scope: HashMap<ValueId, Type>,
-    /// Every value defined so far, in scope or not.
+    /// Every value defined so far in the current function, in scope or not.
     defined: HashMap<ValueId, ()>,
     func: String,
     returns: Vec<Type>,
@@ -448,7 +448,9 @@ pub fn verify(module: &Module) -> Result<(), VerifyError> {
             return v.fail(op, "returning a memref is not supported");
         }
         v.returns = results.clone();
+        // SSA values are numbered per function: each body starts a fresh namespace.
         v.scope.clear();
+        v.defined.clear();
         v.region(op, body, "func.return")?;
     }
     Ok(())

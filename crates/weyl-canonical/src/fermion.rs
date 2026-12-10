@@ -358,9 +358,19 @@ impl Poly<FermiWord> {
     /// Action on the occupation-number basis state `state` (bit `m` set = mode `m`
     /// occupied, with `|n⟩ = Π_{m ascending} (c†_m)^{n_m} |0⟩`): the image as
     /// `(state, amplitude)` pairs, unmerged.
+    ///
+    /// # Panics
+    /// If a mode is 64 or more, which a `u64` state cannot hold.
     pub fn apply(&self, state: u64) -> Vec<(u64, CRational)> {
         let mut out = Vec::new();
         'terms: for (word, coeff) in self.terms() {
+            assert!(
+                word.annihilators()
+                    .iter()
+                    .chain(word.creators())
+                    .all(|&m| m < 64),
+                "a u64 occupation state holds modes 0..64 only"
+            );
             let mut s = state;
             let mut neg = false;
             // Rightmost factor acts first.
@@ -388,6 +398,14 @@ impl Poly<FermiWord> {
         assert!(
             n_modes <= 16,
             "a dense Fock matrix on {n_modes} modes is too large"
+        );
+        assert!(
+            self.terms().all(|(w, _)| w
+                .annihilators()
+                .iter()
+                .chain(w.creators())
+                .all(|&m| m < n_modes)),
+            "the operator acts on a mode outside 0..{n_modes}"
         );
         let dim = 1usize << n_modes;
         let mut m = vec![vec![CRational::zero(); dim]; dim];

@@ -439,7 +439,7 @@ mod tests {
         let rep = |label: &str| RepTy::irrep(&g, label).unwrap();
         let strict = StrictIndices::default();
         let sel = |b: &RepTy, o: &RepTy, k: &RepTy| {
-            synth_select_braket(Some(b), Some(o), Some(k), &strict, true, None)
+            synth_select_braket(Some(b), Some(o), Some(k), &strict, true, true, None)
         };
         // B1g ⊗ B1g ∋ A1g: the label is not "A1g", but the element may be nonzero.
         assert!(!sel(&rep("B1g"), &rep("A1g"), &rep("B1g")));

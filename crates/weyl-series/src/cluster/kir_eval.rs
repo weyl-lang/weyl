@@ -268,10 +268,16 @@ pub fn vacuum_energy_by_kir(
             .iter()
             .map(|&p| {
                 let d = Fp::new(residue_i128(dyn_.denominator, p.modulus()), p);
-                let inv = weyl_num::Field::inv(d).unwrap_or(Fp::zero_in(p));
-                (0..k).fold(Fp::one_in(p), |acc, _| acc * inv)
+                let inv = weyl_num::Field::inv(d).ok_or_else(|| {
+                    ClusterError::Overflow(format!(
+                        "the coefficient denominator {} vanishes modulo the prime {}",
+                        dyn_.denominator,
+                        p.modulus()
+                    ))
+                })?;
+                Ok((0..k).fold(Fp::one_in(p), |acc, _| acc * inv))
             })
-            .collect();
+            .collect::<Result<_, ClusterError>>()?;
         let mut result = VecTermSink::new(np);
         for (mi, mono) in plan.monomials.iter().enumerate() {
             let scaled = |v: &[Fp]| -> Vec<Fp> {

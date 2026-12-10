@@ -210,9 +210,17 @@ impl Toolchain {
         let stderr = child.stderr.take().expect("piped");
         let reader = read_to_end_async(stdout);
         let errors = read_to_end_async(stderr);
-        let status = loop {
-            if let Some(status) = child.try_wait()? {
-                break status;
+        // The child is observed without being reaped, so its PID (the group id) stays
+        // reserved and `terminate` cannot signal an unrelated process that reused it.
+        loop {
+            match exited_unreaped(&mut child) {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(error) => {
+                    self.terminate(&mut child);
+                    let _ = child.wait();
+                    return Err(error.into());
+                }
             }
             if self.deadline.is_some_and(|d| Instant::now() >= d) {
                 self.terminate(&mut child);
@@ -220,14 +228,16 @@ impl Toolchain {
                 return Err(AotError::Deadline);
             }
             std::thread::sleep(Duration::from_millis(5));
-        };
+        }
         let (Some(stdout), Some(stderr), Some(written)) = (
             self.collect(&reader, &mut child),
             self.collect(&errors, &mut child),
             self.collect(&writer, &mut child),
         ) else {
+            child.wait()?;
             return Err(AotError::Deadline);
         };
+        let status = child.wait()?;
         let (stdout, stderr) = (stdout?, stderr?);
         if !status.success() {
             return Err(AotError::Tool {
@@ -239,7 +249,8 @@ impl Toolchain {
         Ok(stdout)
     }
 
-    /// Kill the tool: its whole process group when it has one of its own, else the
+    /// Kill the tool (which must not have been reaped yet): its whole process group when
+    /// it has one of its own, else the
     /// direct child, whose descendants the driver's supervisor tears down.
     fn terminate(&self, child: &mut std::process::Child) {
         #[cfg(unix)]
@@ -350,6 +361,44 @@ impl Toolchain {
     /// Compile the module to a shared library exporting its functions.
     pub fn shared_library(&self, module: &Module, out: &Path) -> Result<(), AotError> {
         self.clang(module, out, &["-shared"])
+    }
+}
+
+/// Whether `child` has exited, observed without reaping it on Unix (`WNOWAIT`), so its PID
+/// stays reserved until the caller's `wait`.
+fn exited_unreaped(child: &mut std::process::Child) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        // SAFETY: `waitid` writes only into `info`; `WNOWAIT` leaves the child waitable.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        loop {
+            let rc = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    child.id() as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            if rc == 0 {
+                break;
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+        // `waitid` succeeded, so `info` is initialised (zero if still running).
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        // SAFETY: as above; Linux exposes the field through an accessor.
+        let pid = unsafe { info.si_pid() };
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let pid = info.si_pid;
+        Ok(pid != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(child.try_wait()?.is_some())
     }
 }
 

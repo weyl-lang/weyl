@@ -82,18 +82,20 @@ pub enum NeuralError {
 /// Thresholds of the confidence gate. Energies and forces are in the model's units.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Gate {
-    /// The largest accepted standard deviation of the committee's energy, per atom.
+    /// The largest accepted standard deviation of the committee's energy, per atom. This
+    /// and the other configured fields form the base gate; surface `require` policies add
+    /// their own thresholds below and never change it.
     pub max_energy_sigma_per_atom: f64,
     /// The largest accepted standard deviation of any force component.
     pub max_force_sigma: f64,
     /// How far outside the training range a descriptor component may lie, in units of
     /// the width of that range.
     pub domain_margin: f64,
-    /// An energy-spread violation is a hard error even when a fallback is configured
-    /// (`require uncertainty of E < …` without `otherwise`).
+    /// A violation of `max_energy_sigma_per_atom` is a hard error even when a fallback is
+    /// configured.
     #[serde(default)]
     pub hard_energy: bool,
-    /// A force-spread violation is a hard error even when a fallback is configured.
+    /// A violation of `max_force_sigma` is a hard error even when a fallback is configured.
     #[serde(default)]
     pub hard_force: bool,
     /// Tightest hard energy-spread threshold from surface `require` declarations.
@@ -324,17 +326,19 @@ impl Runtime {
 
         // Hard violations must never be masked by a simultaneous soft violation.
         // Surface `require ... < threshold` policies use strict `<` (so equality violates).
-        if let Some(threshold) = self.gate.hard_energy_sigma_per_atom {
-            if sigma_per_atom.is_nan() || sigma_per_atom >= threshold {
-                return Some((
-                    Violation::EnergySpread {
-                        sigma_per_atom,
-                        threshold,
-                    },
-                    true,
-                ));
-            }
-        } else if self.gate.hard_energy
+        if let Some(threshold) = self.gate.hard_energy_sigma_per_atom
+            && (sigma_per_atom.is_nan() || sigma_per_atom >= threshold)
+        {
+            return Some((
+                Violation::EnergySpread {
+                    sigma_per_atom,
+                    threshold,
+                },
+                true,
+            ));
+        }
+        // The configured gate is checked on its own: a looser surface policy never hides it.
+        if self.gate.hard_energy
             && (sigma_per_atom.is_nan() || sigma_per_atom > self.gate.max_energy_sigma_per_atom)
         {
             return Some((
@@ -371,19 +375,19 @@ impl Runtime {
                 }
             }
         }
-        if let Some(threshold) = self.gate.hard_force_sigma {
-            if worst.1.is_nan() || worst.1 >= threshold {
-                return Some((
-                    Violation::ForceSpread {
-                        sigma: worst.1,
-                        threshold,
-                        atom: worst.0,
-                    },
-                    true,
-                ));
-            }
-        } else if self.gate.hard_force && (worst.1.is_nan() || worst.1 > self.gate.max_force_sigma)
+        if let Some(threshold) = self.gate.hard_force_sigma
+            && (worst.1.is_nan() || worst.1 >= threshold)
         {
+            return Some((
+                Violation::ForceSpread {
+                    sigma: worst.1,
+                    threshold,
+                    atom: worst.0,
+                },
+                true,
+            ));
+        }
+        if self.gate.hard_force && (worst.1.is_nan() || worst.1 > self.gate.max_force_sigma) {
             return Some((
                 Violation::ForceSpread {
                     sigma: worst.1,
@@ -397,17 +401,19 @@ impl Runtime {
         if let Some(v) = ood {
             return Some((v, false));
         }
-        if let Some(threshold) = self.gate.soft_energy_sigma_per_atom {
-            if sigma_per_atom.is_nan() || sigma_per_atom >= threshold {
-                return Some((
-                    Violation::EnergySpread {
-                        sigma_per_atom,
-                        threshold,
-                    },
-                    false,
-                ));
-            }
-        } else if sigma_per_atom.is_nan() || sigma_per_atom > self.gate.max_energy_sigma_per_atom {
+        if let Some(threshold) = self.gate.soft_energy_sigma_per_atom
+            && (sigma_per_atom.is_nan() || sigma_per_atom >= threshold)
+        {
+            return Some((
+                Violation::EnergySpread {
+                    sigma_per_atom,
+                    threshold,
+                },
+                false,
+            ));
+        }
+        // The configured gate, when not hard, is a soft one beside any surface policy.
+        if sigma_per_atom.is_nan() || sigma_per_atom > self.gate.max_energy_sigma_per_atom {
             return Some((
                 Violation::EnergySpread {
                     sigma_per_atom,
@@ -442,18 +448,19 @@ impl Runtime {
                 }
             }
         }
-        if let Some(threshold) = self.gate.soft_force_sigma {
-            if worst.1.is_nan() || worst.1 >= threshold {
-                return Some((
-                    Violation::ForceSpread {
-                        sigma: worst.1,
-                        threshold,
-                        atom: worst.0,
-                    },
-                    false,
-                ));
-            }
-        } else if worst.1.is_nan() || worst.1 > self.gate.max_force_sigma {
+        if let Some(threshold) = self.gate.soft_force_sigma
+            && (worst.1.is_nan() || worst.1 >= threshold)
+        {
+            return Some((
+                Violation::ForceSpread {
+                    sigma: worst.1,
+                    threshold,
+                    atom: worst.0,
+                },
+                false,
+            ));
+        }
+        if worst.1.is_nan() || worst.1 > self.gate.max_force_sigma {
             return Some((
                 Violation::ForceSpread {
                     sigma: worst.1,

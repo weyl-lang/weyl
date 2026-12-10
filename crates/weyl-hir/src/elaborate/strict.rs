@@ -741,7 +741,15 @@ impl Elaborator {
 
     /// `claim H : invariant under 𝒢`: every additive term must be invariant (`E0520`). A
     /// symmetry that passes becomes available to `T-Select`.
-    pub(super) fn check_invariance(&mut self, target: &str, sym_name: &str, span: Span) {
+    /// `claim <target> : invariant under <sym_name>`. `root` is the claimed expression
+    /// when the target is not a name; a named target is checked on its definition.
+    pub(super) fn check_invariance(
+        &mut self,
+        target: &str,
+        root: Option<ExprId>,
+        sym_name: &str,
+        span: Span,
+    ) {
         let Some(sym) = self.symmetries.iter().find(|s| s.name == sym_name).cloned() else {
             self.diagnostics.push(
                 Diagnostic::error(
@@ -755,7 +763,7 @@ impl Elaborator {
             );
             return;
         };
-        let Some(&root) = self.define_exprs.get(target) else {
+        let Some(root) = root.or_else(|| self.define_exprs.get(target).copied()) else {
             return;
         };
         if let Some(bands) = self.module.band_structures.get(target)

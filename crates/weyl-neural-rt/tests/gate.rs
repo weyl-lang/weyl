@@ -348,3 +348,60 @@ fn models_are_files_and_bad_input_is_refused() {
         Err(NeuralError::Shape(_))
     ));
 }
+
+#[test]
+fn surface_policies_neither_hide_nor_harden_the_configured_gate() {
+    let (committee, _) = trained();
+    let configuration = triangle(1.05, 1.2, 1.31, [0.2, -0.4, 0.9], 0.7);
+    let prediction = committee.predict(&configuration).unwrap();
+    let sigma = prediction.energy_variance.sqrt() / configuration.atoms() as f64;
+    assert!(sigma > 0.0);
+    let base = Gate {
+        max_energy_sigma_per_atom: 2.0 * sigma,
+        max_force_sigma: 1e9,
+        domain_margin: 1e9,
+        hard_energy: false,
+        hard_force: false,
+        hard_energy_sigma_per_atom: None,
+        soft_energy_sigma_per_atom: None,
+        hard_force_sigma: None,
+        soft_force_sigma: None,
+        hard_force_axis_sigma: [None; 3],
+        soft_force_axis_sigma: [None; 3],
+    };
+    let run = |gate: Gate| {
+        Runtime {
+            committee: committee.clone(),
+            gate,
+            fallback: Some(Box::new(Morse)),
+        }
+        .evaluate(&configuration)
+    };
+    // A hard configured gate stays hard beside a looser hard policy.
+    let hidden = run(Gate {
+        max_energy_sigma_per_atom: sigma / 2.0,
+        hard_energy: true,
+        hard_energy_sigma_per_atom: Some(4.0 * sigma),
+        ..base
+    });
+    assert!(
+        matches!(&hidden, Err(NeuralError::Rejected { reason: Violation::EnergySpread { threshold, .. }, .. }) if *threshold == sigma / 2.0),
+        "{hidden:?}"
+    );
+    // A tighter soft policy beside a satisfied hard configured gate stays soft.
+    let soft = run(Gate {
+        hard_energy: true,
+        soft_energy_sigma_per_atom: Some(sigma / 2.0),
+        ..base
+    })
+    .unwrap();
+    assert!(matches!(soft.provenance, Provenance::Fallback { .. }));
+    // A satisfied gate and policy leave the network's answer.
+    let neural = run(Gate {
+        hard_energy: true,
+        soft_energy_sigma_per_atom: Some(4.0 * sigma),
+        ..base
+    })
+    .unwrap();
+    assert_eq!(neural.provenance, Provenance::Neural);
+}

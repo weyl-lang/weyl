@@ -679,7 +679,15 @@ fn spin_and_parafermion_claims_are_decided_by_normal_form() {
         mutated("D Σ_i Sᶻ_i Sᶻ_i", "D Σ_i Sᶻ²_i"),
         Vec::<DiagCode>::new()
     );
-    assert!(mutated("D Σ_i Sᶻ_i Sᶻ_i", "D Σ_i Sᶻ²_i Sᶻ²_{i+7}").contains(&DiagCode::E0303));
+    let local = SPIN_PARA.replace("claim  H : Hermitian", "claim  H : Hermitian, local");
+    assert_eq!(
+        codes(&local.replace("D Σ_i Sᶻ_i Sᶻ_i", "D Σ_i Sᶻ²_i")),
+        Vec::<DiagCode>::new()
+    );
+    let far = local.replace("D Σ_i Sᶻ_i Sᶻ_i", "D Σ_i Sᶻ²_i Sᶻ²_{i+7}");
+    assert!(codes(&far).contains(&DiagCode::E0303));
+    // Locality is checked only when claimed.
+    assert!(!mutated("D Σ_i Sᶻ_i Sᶻ_i", "D Σ_i Sᶻ²_i Sᶻ²_{i+7}").contains(&DiagCode::E0303));
     // A neutral term elsewhere does not hide a charged mode part.
     assert!(
         mutated(

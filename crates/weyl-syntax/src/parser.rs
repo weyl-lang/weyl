@@ -35,6 +35,7 @@ pub fn parse(src: &str, file: FileId) -> Parse {
         diagnostics: Vec::new(),
         combinator_depth: 0,
         expr_depth: 0,
+        braket_operator_depth: 0,
     };
     parser.parse_source_file();
     let green = parser.builder.finish();
@@ -54,6 +55,8 @@ struct Parser<'a> {
     combinator_depth: u32,
     /// Nesting depth of parenthesized expressions.
     expr_depth: usize,
+    /// Nesting depth of `⟨bra| op |ket⟩` operator slots, where `|` closes the operand.
+    braket_operator_depth: u32,
 }
 
 impl<'a> Parser<'a> {
@@ -95,6 +98,83 @@ impl<'a> Parser<'a> {
             }
         }
         None
+    }
+
+    /// Index and kind of the first non-trivia token at or after `from` on the current line.
+    fn same_line_token_from(&self, from: usize) -> Option<(usize, TokenKind)> {
+        let mut i = from;
+        while i < self.tokens.len() {
+            match self.tokens[i].kind {
+                TokenKind::Whitespace | TokenKind::Comment => i += 1,
+                TokenKind::Newline => return None,
+                k => return Some((i, k)),
+            }
+        }
+        None
+    }
+
+    /// The `|` and `⟩` at or after `from` on the line that could close a `|` opened just
+    /// before it. Bracketed groups and `⟨…⟩` spans keep the ones inside them, and a closing
+    /// bracket of an enclosing group ends the scan.
+    fn closers_from(&self, from: usize) -> Vec<(usize, TokenKind)> {
+        let mut out = Vec::new();
+        let (mut brackets, mut angles) = (0usize, 0usize);
+        for (i, tok) in self.tokens.iter().enumerate().skip(from) {
+            match tok.kind {
+                TokenKind::Newline => break,
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => brackets += 1,
+                TokenKind::RParen
+                | TokenKind::RBracket
+                | TokenKind::RBracketPlus
+                | TokenKind::RBrace => {
+                    if brackets == 0 {
+                        break;
+                    }
+                    brackets -= 1;
+                }
+                TokenKind::LAngle if brackets == 0 => angles += 1,
+                TokenKind::RAngle if brackets == 0 && angles > 0 => angles -= 1,
+                TokenKind::RAngle if brackets == 0 => out.push((i, TokenKind::RAngle)),
+                TokenKind::Pipe if brackets == 0 && angles == 0 => {
+                    out.push((i, TokenKind::Pipe));
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Whether the `|` at `at`, following an operand, opens a ket `|ψ⟩` or a norm `|x|`
+    /// as a further factor. It does not when nothing closes it, when it would enclose
+    /// nothing (`x | |x| < 1`), or when the bars do not pair up: a norm takes two and a ket
+    /// one with its `⟩`, so an odd one out is a separator, and it is the first
+    /// (`x | 2 |x| < 1`). In the operator slot of a matrix element the last `|` before the
+    /// `⟩` closes the slot, so only an odd number of three or more leaves a pair for a norm
+    /// (`⟨a| 2 |x| |b⟩`).
+    fn pipe_opens_factor(&self, at: usize) -> bool {
+        let closers = self.closers_from(at + 1);
+        let Some(&(first, _)) = closers.first() else {
+            return false;
+        };
+        let encloses = self.tokens[at + 1..first]
+            .iter()
+            .any(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment));
+        if !encloses {
+            return false;
+        }
+        let count = |closers: &[(usize, TokenKind)], kind| {
+            closers.iter().filter(|(_, k)| *k == kind).count()
+        };
+        if self.braket_operator_depth == 0 {
+            let pipes = 1 + count(&closers, TokenKind::Pipe);
+            let kets = count(&closers, TokenKind::RAngle);
+            return pipes >= kets && (pipes - kets) % 2 == 0;
+        }
+        let Some(slot_end) = closers.iter().position(|(_, k)| *k == TokenKind::RAngle) else {
+            return false;
+        };
+        let pipes = 1 + count(&closers[..slot_end], TokenKind::Pipe);
+        pipes >= 3 && pipes % 2 == 1
     }
 
     fn is_bare_definition_at(&self, at: usize) -> bool {
@@ -1126,24 +1206,29 @@ impl<'a> Parser<'a> {
         if !self.can_start_primary_here() {
             return;
         }
-        self.parse_primary();
+        self.parse_juxtapose_atom();
         let mut count = 1usize;
 
         loop {
-            let next = self.peek_same_line_kind();
-            let can_continue = matches!(
-                next,
-                Some(
+            let next = self.same_line_token_from(self.pos);
+            let can_continue = match next {
+                Some((
+                    _,
                     TokenKind::Ident
-                        | TokenKind::Number
-                        | TokenKind::LParen
-                        | TokenKind::LBracket
-                        | TokenKind::LAngle
-                        | TokenKind::LBrace
-                        | TokenKind::Sum
-                        | TokenKind::Prod
-                )
-            );
+                    | TokenKind::Number
+                    | TokenKind::LParen
+                    | TokenKind::LBracket
+                    | TokenKind::LAngle
+                    | TokenKind::LBrace
+                    | TokenKind::Sum
+                    | TokenKind::Prod,
+                )) => true,
+                // `α |0⟩`, `H |ψ⟩`, `2 |x|`: a `|` opens a ket or a norm, unless it is a
+                // separator or the `|` closing the operator slot of a matrix element
+                // `⟨a| op |b⟩`.
+                Some((i, TokenKind::Pipe)) => self.pipe_opens_factor(i),
+                _ => false,
+            };
             if !can_continue {
                 break;
             }
@@ -1163,7 +1248,7 @@ impl<'a> Parser<'a> {
             match self.raw_kind() {
                 Some(TokenKind::Sum) => self.parse_big_op(SyntaxKind::SumExpr),
                 Some(TokenKind::Prod) => self.parse_big_op(SyntaxKind::ProdExpr),
-                _ => self.parse_primary(),
+                _ => self.parse_juxtapose_atom(),
             }
             count += 1;
         }
@@ -1171,6 +1256,32 @@ impl<'a> Parser<'a> {
         if count > 1 {
             self.builder.finish_node();
         }
+    }
+
+    /// One juxtaposition factor. A numeric fraction `p/q` is a single factor, so `1/2 x`
+    /// is `(1/2) x` rather than `1 / (2 x)`.
+    fn parse_juxtapose_atom(&mut self) {
+        let cp = self.builder.checkpoint();
+        let is_number = self.raw_kind() == Some(TokenKind::Number);
+        self.parse_primary();
+        if !is_number {
+            return;
+        }
+        let Some((slash, TokenKind::Slash)) = self.same_line_token_from(self.pos) else {
+            return;
+        };
+        if !matches!(
+            self.same_line_token_from(slash + 1),
+            Some((_, TokenKind::Number))
+        ) {
+            return;
+        }
+        self.builder.start_node_at(cp, SyntaxKind::BinaryExpr);
+        self.eat_inline_trivia();
+        self.bump(); // `/`
+        self.eat_inline_trivia();
+        self.parse_primary();
+        self.builder.finish_node();
     }
 
     fn can_start_primary_here(&self) -> bool {
@@ -1205,15 +1316,23 @@ impl<'a> Parser<'a> {
         )
     }
 
+    /// Parse a bracketed group. Its delimiters enclose every `|` inside, so a group in a
+    /// `⟨bra| op |ket⟩` operator slot reads kets and norms as at top level.
+    fn parse_delimited(&mut self, group: fn(&mut Self)) {
+        let outer = std::mem::take(&mut self.braket_operator_depth);
+        group(self);
+        self.braket_operator_depth = outer;
+    }
+
     fn parse_primary(&mut self) {
         match self.raw_kind() {
             Some(TokenKind::LParen) => {
                 let cp = self.builder.checkpoint();
-                self.parse_paren_expr();
+                self.parse_delimited(Self::parse_paren_expr);
                 self.parse_postfix_scripts(cp, false);
             }
-            Some(TokenKind::LBrace) => self.parse_set_literal(),
-            Some(TokenKind::LBracket) => self.parse_comm_expr(),
+            Some(TokenKind::LBrace) => self.parse_delimited(Self::parse_set_literal),
+            Some(TokenKind::LBracket) => self.parse_delimited(Self::parse_comm_expr),
             Some(TokenKind::LAngle | TokenKind::Pipe) => self.parse_braket_expr(),
             Some(TokenKind::StringLit) => {
                 self.builder.start_node(SyntaxKind::StringLit);
@@ -1442,12 +1561,18 @@ impl<'a> Parser<'a> {
             return;
         }
         self.expr_depth += 1;
+        let mut has_element = false;
         while !self.at_eof() {
             self.eat_inline_trivia();
             match self.raw_kind() {
                 Some(TokenKind::RBrace) => break,
                 Some(TokenKind::Comma) => self.bump(),
                 Some(TokenKind::Newline) => break,
+                // `{ x | |x| < 1 }`: after an element, a `|` that opens no ket or norm
+                // separates it from the condition.
+                Some(TokenKind::Pipe) if has_element && !self.pipe_opens_factor(self.pos) => {
+                    self.bump();
+                }
                 Some(_) => {
                     // A token no expression starts with is kept as is, so the loop advances.
                     let before = self.pos;
@@ -1455,6 +1580,7 @@ impl<'a> Parser<'a> {
                     if self.pos == before {
                         self.bump();
                     }
+                    has_element = true;
                 }
                 None => break,
             }
@@ -1523,7 +1649,23 @@ impl<'a> Parser<'a> {
 
     /// `⟨vac| H_eff |vac⟩`, `⟨φ|`, or `|ψ⟩`
     fn parse_braket_expr(&mut self) {
+        const MAX_EXPR_DEPTH: usize = 256;
         self.builder.start_node(SyntaxKind::BraketExpr);
+        if self.expr_depth >= MAX_EXPR_DEPTH {
+            self.error_at_current(DiagCode::E0002, "expression nesting exceeds parser limit");
+            while !self.at_eof() && self.raw_kind() != Some(TokenKind::Newline) {
+                self.bump();
+            }
+            self.builder.finish_node();
+            return;
+        }
+        self.expr_depth += 1;
+        self.parse_braket_body();
+        self.expr_depth -= 1;
+        self.builder.finish_node();
+    }
+
+    fn parse_braket_body(&mut self) {
         if self.raw_kind() == Some(TokenKind::LAngle) {
             self.bump(); // `⟨`
             if self.first_closer_on_line() == Some(TokenKind::RAngle) {
@@ -1535,7 +1677,6 @@ impl<'a> Parser<'a> {
                 } else {
                     self.error_at_current(DiagCode::E0003, "expected ⟩ after expectation value");
                 }
-                self.builder.finish_node();
                 return;
             }
             // Bra label up to `|` or `⟩`
@@ -1551,10 +1692,18 @@ impl<'a> Parser<'a> {
                 // Look ahead on same line for a closing `⟩` (matrix element `⟨bra| op |ket⟩` or overlap `⟨bra|ket⟩`)
                 if self.has_token_before_newline(TokenKind::RAngle) {
                     self.eat_inline_trivia();
-                    // Parse operator expression until second `|` or `⟩`
-                    if !matches!(self.raw_kind(), Some(TokenKind::Pipe | TokenKind::RAngle)) {
+                    // Parse operator expression until second `|` or `⟩`; a leading `|` is
+                    // that second `|` unless it opens a norm (`⟨a| |x| |b⟩`).
+                    self.braket_operator_depth += 1;
+                    let has_operator = match self.raw_kind() {
+                        Some(TokenKind::RAngle) => false,
+                        Some(TokenKind::Pipe) => self.pipe_opens_factor(self.pos),
+                        _ => true,
+                    };
+                    if has_operator {
                         self.parse_expr();
                     }
+                    self.braket_operator_depth -= 1;
                     self.eat_inline_trivia();
                     if self.raw_kind() == Some(TokenKind::Pipe) {
                         self.bump(); // second `|`
@@ -1604,7 +1753,6 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        self.builder.finish_node();
     }
 
     /// The first of `|` or `⟩` occurring before the next newline, if any.
@@ -1640,4 +1788,105 @@ impl<'a> Parser<'a> {
 /// Helper to check whether a token was written with an ASCII fallback.
 pub fn is_ascii_fallback(form: TokenForm) -> bool {
     form == TokenForm::AsciiFallback
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every node of `kind` in the tree, with its trimmed text.
+    fn nodes(src: &str, kind: SyntaxKind) -> Vec<String> {
+        let parsed = parse(src, FileId(0));
+        let mut out = Vec::new();
+        let mut stack = vec![parsed.syntax()];
+        while let Some(n) = stack.pop() {
+            if n.kind() == kind {
+                out.push(n.trimmed_text());
+            }
+            stack.extend(n.children());
+        }
+        out
+    }
+
+    #[test]
+    fn a_numeric_fraction_is_one_juxtaposition_factor() {
+        let src = "define H ≔ 1/2 σᶻ_i\n";
+        assert_eq!(nodes(src, SyntaxKind::JuxtaposeExpr), ["1/2 σᶻ_i"]);
+        assert_eq!(nodes(src, SyntaxKind::BinaryExpr), ["1/2"]);
+        // A non-numeric quotient keeps its ordinary precedence.
+        assert_eq!(
+            nodes("define H ≔ J/2 x\n", SyntaxKind::BinaryExpr),
+            ["J/2 x"]
+        );
+    }
+
+    #[test]
+    fn juxtaposition_continues_into_kets_and_norms() {
+        let juxt = nodes("define ψ ≔ α |0⟩ + β |1⟩\n", SyntaxKind::JuxtaposeExpr);
+        assert_eq!(juxt.len(), 2, "{juxt:?}");
+        assert!(juxt.iter().any(|j| j == "α |0⟩") && juxt.iter().any(|j| j == "β |1⟩"));
+        assert_eq!(
+            nodes("claim H |ψ⟩ = 0\n", SyntaxKind::JuxtaposeExpr),
+            ["H |ψ⟩"]
+        );
+        assert_eq!(
+            nodes("define n ≔ 2 |x|\n", SyntaxKind::JuxtaposeExpr),
+            ["2 |x|"]
+        );
+        // The `|` closing a matrix element's operator slot is not a new factor.
+        let braket = nodes("define e ≔ ⟨a| H |b⟩\n", SyntaxKind::BraketExpr);
+        assert_eq!(braket, ["⟨a| H |b⟩"]);
+        // A parenthesized group in the operator slot reads its own kets and norms.
+        let grouped = "define e ≔ ⟨a| (2 |x|) |b⟩\n";
+        assert_eq!(nodes(grouped, SyntaxKind::JuxtaposeExpr), ["2 |x|"]);
+        let brakets = nodes(grouped, SyntaxKind::BraketExpr);
+        assert_eq!(brakets, ["⟨a| (2 |x|) |b⟩", "|x|"]);
+        let grouped = "define e ≔ ⟨a| (H |ψ⟩) |b⟩\n";
+        assert_eq!(nodes(grouped, SyntaxKind::JuxtaposeExpr), ["H |ψ⟩"]);
+        // Unparenthesized, the last `|` before the `⟩` closes the slot and the pair before
+        // it is a norm.
+        let bare = "define e ≔ ⟨a| 2 |x| |b⟩\n";
+        assert_eq!(nodes(bare, SyntaxKind::JuxtaposeExpr), ["2 |x|"]);
+        assert_eq!(
+            nodes(bare, SyntaxKind::BraketExpr),
+            ["⟨a| 2 |x| |b⟩", "|x|"]
+        );
+        let leading = "define e ≔ ⟨a| |x| |b⟩\n";
+        assert_eq!(
+            nodes(leading, SyntaxKind::BraketExpr),
+            ["⟨a| |x| |b⟩", "|x|"]
+        );
+    }
+
+    #[test]
+    fn a_separator_bar_is_not_a_juxtaposed_factor() {
+        // The `|` after the element encloses nothing: it separates, and `|x|` is the norm.
+        let set = "define A ≔ { x | |x| < 1 }\n";
+        assert!(nodes(set, SyntaxKind::JuxtaposeExpr).is_empty());
+        assert_eq!(nodes(set, SyntaxKind::BraketExpr), ["|x|"]);
+        assert_eq!(nodes(set, SyntaxKind::SetLiteral), ["{ x | |x| < 1 }"]);
+        // The bars of the matrix element belong to it, and nothing closes the separator.
+        let set = "define A ≔ { ψ | ⟨ψ| H |ψ⟩ = 0 }\n";
+        assert!(nodes(set, SyntaxKind::JuxtaposeExpr).is_empty());
+        assert_eq!(nodes(set, SyntaxKind::BraketExpr), ["⟨ψ| H |ψ⟩"]);
+        // Three bars do not pair up: the first is the separator, the other two a norm.
+        let set = "define A ≔ { x | 2 |x| < 1 }\n";
+        assert_eq!(nodes(set, SyntaxKind::JuxtaposeExpr), ["2 |x|"]);
+        assert_eq!(nodes(set, SyntaxKind::BraketExpr), ["|x|"]);
+        let set = "define A ≔ { |x| | x |0⟩ }\n";
+        assert_eq!(nodes(set, SyntaxKind::JuxtaposeExpr), ["x |0⟩"]);
+        // Kets as elements are still kets.
+        let set = "define B ≔ { |0⟩, α |1⟩ }\n";
+        let mut kets = nodes(set, SyntaxKind::BraketExpr);
+        kets.sort();
+        assert_eq!(kets, ["|0⟩", "|1⟩"]);
+        assert_eq!(nodes(set, SyntaxKind::JuxtaposeExpr), ["α |1⟩"]);
+    }
+
+    #[test]
+    fn nested_brakets_respect_the_depth_limit() {
+        let src = format!("define x ≔ {}⟩\n", "⟨".repeat(4096));
+        let parsed = parse(&src, FileId(0));
+        assert_eq!(parsed.syntax().text(), src);
+    }
 }

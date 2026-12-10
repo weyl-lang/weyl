@@ -255,7 +255,10 @@ impl LocalOp {
             (Self::Parafermion(x), LocalScalar::Cyclotomic(c)) => {
                 Self::Parafermion(x.scale(&x.lift(c)?))
             }
-            (Self::Qudit(x), LocalScalar::Cyclotomic(c)) => Self::Qudit(x.scale(c)),
+            (Self::Qudit(x), LocalScalar::Cyclotomic(c)) => Self::Qudit(x.scale(&x.op.lift(c)?)),
+            (Self::Qudit(x), LocalScalar::Gauss(c)) => {
+                Self::Qudit(x.scale(&gauss_to_cyclotomic(x.op.order(), c)?))
+            }
             _ => return None,
         })
     }
@@ -570,6 +573,10 @@ mod tests {
             Some(true)
         );
         assert_eq!(shift.kind().to_string(), "Qudit<S_3>");
+        // A scalar of a subfield is embedded; one outside ℚ(ζ_n) is refused, not a panic.
+        let scalar = |c| LocalScalar::Cyclotomic(c);
+        assert!(shift.scale(&scalar(weyl_num::Cyclotomic::from_i64(1, 2))).is_some());
+        assert!(shift.scale(&scalar(weyl_num::Cyclotomic::root(5, 1))).is_none());
         assert!(!shift.kind().has_pure_phase_exchange());
         // Operators of different algebras do not multiply without a tensor product.
         assert!(shift.mul(&a).is_none());

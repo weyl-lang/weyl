@@ -47,6 +47,7 @@ pub fn diagonalize_sw(
     let modes = model.modes.len();
     let sites = modes / 2;
     if model.perturbations.len() != 1
+        || !modes.is_multiple_of(2)
         || model.spin.as_ref().is_none_or(|s| {
             s.doublets
                 != (0..sites as u32)
@@ -489,13 +490,15 @@ fn dense(states: &[u64], f: impl Fn(u64) -> Sparse) -> Option<Matrix> {
 }
 
 /// The symmetry weights on a block: the identity, every element of the group generated
-/// by the linear generators (up to `MAX_ELEMENTS`) that commutes with every perturbation
-/// `v` on the block, and their products with `(S⃗²)^m`. An element under which a
-/// perturbation changes sign does not commute with `H`, so `Tr g·H^k` is not an invariant
-/// of the expansion; the subgroup fixing every `V_j` is.
+/// by the linear generators (up to `MAX_ELEMENTS`) that commutes with `H₀` and every
+/// perturbation `v` on the block, and, when `S⃗²` commutes with them too, their products
+/// with `(S⃗²)^m`. An element under which a perturbation changes sign does not commute
+/// with `H`, so `Tr g·H^k` is not an invariant of the expansion; the subgroup fixing
+/// `H₀` and every `V_j` is.
 fn weights(
     model: &FermiSwModel,
     states: &[u64],
+    h0: &Matrix,
     v: &[Matrix],
     p: u64,
     i_unit: u64,
@@ -529,16 +532,23 @@ fn weights(
         }
         frontier += 1;
     }
-    elements.retain(|(_, g)| {
-        v.iter()
-            .all(|vj| matmul(g, vj, n, p) == matmul(vj, g, n, p))
-    });
+    let commutes_with_h = |g: &Matrix| {
+        std::iter::once(h0)
+            .chain(v)
+            .all(|x| matmul(g, x, n, p) == matmul(x, g, n, p))
+    };
+    elements.retain(|(_, g)| commutes_with_h(g));
     let Some(spin) = &model.spin else {
         return elements;
     };
     let Some(c2) = dense(states, |s| casimir_image(&spin.doublets, s, p)) else {
         return elements;
     };
+    // A term breaking SU(2) (a staggered or transverse field, spin–orbit coupling) does
+    // not conserve the total spin, and `Tr (S⃗²)^m H^k` is then no invariant.
+    if !commutes_with_h(&c2) {
+        return elements;
+    }
     let mut out = elements.clone();
     let mut power = c2.clone();
     for m in 1..=spin.doublets.len().div_ceil(2).min(3) {
@@ -862,7 +872,7 @@ pub fn check_sw_spectrum(
                     }
                 }
             }
-            let weights = weights(model, states, &v, p, i_unit);
+            let weights = weights(model, states, &h0, &v, p, i_unit);
             report.weights = report.weights.max(weights.len());
             let mut eff: Vec<(&Vec<u8>, Matrix)> = Vec::new();
             for (exponent, terms) in &effective.terms {

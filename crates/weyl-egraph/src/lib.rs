@@ -11,7 +11,7 @@ pub mod diagram;
 pub mod egraph;
 pub mod proof;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use smol_str::SmolStr;
 use weyl_canonical::Phase;
@@ -161,8 +161,29 @@ impl SirRewriter {
             if phase != Phase::One {
                 continue;
             }
+            // `canonical_word` merges same-site factors and can drop sites; for bulk
+            // templates that would change the `(y_offset, sublattice)` placement footprint
+            // that step 1 deliberately preserves, so such templates keep their factors.
+            let footprint_kept = t.orbit.region_class.0 != 0 || {
+                let footprint = |it: &mut dyn Iterator<Item = (i32, SmolStr)>| {
+                    let mut fp: Vec<(i32, SmolStr)> = it.collect();
+                    fp.sort();
+                    fp.dedup();
+                    fp
+                };
+                let canon =
+                    footprint(&mut word.iter().map(|((off, sub), _)| (off.0[1], sub.clone())));
+                let local = footprint(
+                    &mut t
+                        .local
+                        .factors
+                        .iter()
+                        .map(|f| (f.offset.0[1], f.sublattice.clone())),
+                );
+                canon == local
+            };
             let (shifted, dx) = proof::shift_to_origin(&word, t);
-            if dx != 0 {
+            if footprint_kept && dx != 0 {
                 let before = show_local(t);
                 t.local = LocalOp {
                     factors: shifted
@@ -182,20 +203,23 @@ impl SirRewriter {
                 t.coeff = normal;
                 step(proof::RULE_COEFF_NORMAL, &t.name, before, show_local(t));
             }
-            // Keep the type tags describing the operator the template now is.
+            // Keep the type tags describing the operator the template now is: its grade is
+            // the canonical word (same-site factors multiplied out, cancelled sites gone),
+            // while its support keeps every site the factors are placed on.
+            let (_, now) = proof::canonical_word(t);
+            let placed: BTreeSet<_> = t
+                .local
+                .factors
+                .iter()
+                .map(|f| (f.offset, f.sublattice.clone()))
+                .collect();
             if let Some(op) = &mut t.tags.op_ty
                 && matches!(op.reps.pauli, GradeSet::Single(_))
             {
-                let grade = PauliGrade {
-                    factors: t
-                        .local
-                        .factors
-                        .iter()
-                        .map(|f| ((f.offset, f.sublattice.clone()), f.axis))
-                        .collect(),
-                };
-                op.supp.sites = grade.factors.keys().cloned().collect();
-                op.reps.pauli = GradeSet::Single(grade);
+                op.supp.sites = placed.into_iter().collect();
+                op.reps.pauli = GradeSet::Single(PauliGrade {
+                    factors: now.into_iter().collect(),
+                });
             }
         }
 
@@ -668,6 +692,36 @@ mod tests {
             verify_sir_equivalence(&before, &before, &forged),
             Err(RewriteRejection::UnknownRule("trust-me".to_string()))
         );
+    }
+
+    #[test]
+    fn cancelling_same_site_factors_keep_a_verified_type_tag() {
+        let parsed = parse(TORIC, FileId(0));
+        let elab = elaborate(&parsed.syntax(), FileId(0));
+        let (mut sir, _) = lower_to_sir(&elab.module);
+        // A bulk template written with a cancelling X² on a row of its own: the factors
+        // stay as written (the placement footprint is kept), the grade is the product.
+        let t = sir
+            .terms
+            .iter_mut()
+            .find(|t| {
+                t.orbit.region_class.0 == 0
+                    && t.tags
+                        .op_ty
+                        .as_ref()
+                        .is_some_and(|op| matches!(op.reps.pauli, GradeSet::Single(_)))
+            })
+            .expect("the toric code has a typed bulk term");
+        let first = t.local.factors[0].clone();
+        let extra = LocalFactor {
+            offset: CellOffset::new(first.offset.0[0], first.offset.0[1] + 5),
+            sublattice: first.sublattice.clone(),
+            axis: PauliAxis::X,
+        };
+        t.local.factors.extend([extra.clone(), extra]);
+        let (simple, proof) = SirRewriter::new().simplify(&sir);
+        assert!(proof.verified);
+        assert_eq!(normal_form(&simple), normal_form(&sir));
     }
 
     #[test]

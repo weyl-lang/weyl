@@ -326,7 +326,13 @@ fn parse_exact(text: &str) -> Option<Rational> {
     if neg {
         num = -num;
     }
-    let shift = exp10 - frac.len() as i32;
+    // `10^shift` is materialized: a decimal exponent past this bound is refused rather
+    // than allocated.
+    const MAX_DECIMAL_SHIFT: u32 = 4096;
+    let shift = exp10.checked_sub(i32::try_from(frac.len()).ok()?)?;
+    if shift.unsigned_abs() > MAX_DECIMAL_SHIFT {
+        return None;
+    }
     let ten = |n: u32| BigInt::from(10u32).pow(n);
     if shift >= 0 {
         Rational::new(num * ten(shift as u32), BigInt::from(1))

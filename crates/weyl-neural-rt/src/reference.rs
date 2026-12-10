@@ -25,16 +25,75 @@ struct Answer {
     forces: Vec<[f64; 3]>,
 }
 
-struct Process(Child);
+/// A reference child in its own process group. The child is never reaped before its
+/// group is killed: until `wait` the zombie keeps its PID (and so the group id) reserved,
+/// so `kill(-pid)` cannot reach an unrelated process that reused the number.
+struct Process {
+    child: Child,
+    reaped: bool,
+}
+
+impl Process {
+    /// Whether the child has exited, observed without reaping it.
+    fn exited(&mut self) -> std::io::Result<bool> {
+        #[cfg(unix)]
+        {
+            // SAFETY: `waitid` writes only into `info`; `WNOWAIT` leaves the child waitable.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            loop {
+                let rc = unsafe {
+                    libc::waitid(
+                        libc::P_PID,
+                        self.child.id() as libc::id_t,
+                        &mut info,
+                        libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                    )
+                };
+                if rc == 0 {
+                    break;
+                }
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+            // `waitid` succeeded, so `info` is initialised (zero if still running).
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            // SAFETY: as above; Linux exposes the field through an accessor.
+            let pid = unsafe { info.si_pid() };
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            let pid = info.si_pid;
+            Ok(pid != 0)
+        }
+        #[cfg(not(unix))]
+        {
+            let exited = self.child.try_wait()?.is_some();
+            self.reaped |= exited;
+            Ok(exited)
+        }
+    }
+
+    /// Kill whatever is left of the process group, then reap the child.
+    fn finish(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        if !self.reaped {
+            #[cfg(unix)]
+            // SAFETY: this child was started in its own process group and is not yet reaped.
+            unsafe {
+                libc::kill(-(self.child.id() as i32), libc::SIGKILL);
+            }
+        }
+        let status = self.child.wait();
+        self.reaped = true;
+        status
+    }
+}
+
 impl Drop for Process {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        // SAFETY: this child was started in its own process group.
-        unsafe {
-            libc::kill(-(self.0.id() as i32), libc::SIGKILL);
+        if !self.reaped {
+            let _ = self.child.kill();
+            let _ = self.finish();
         }
-        let _ = self.0.kill();
-        let _ = self.0.wait();
     }
 }
 
@@ -76,14 +135,15 @@ impl CommandReference {
         std::thread::scope(|scope| {
             // The guard is inside the scope so early errors terminate writers
             // before scoped I/O threads are joined.
-            let mut process = Process(
-                command
+            let mut process = Process {
+                child: command
                     .spawn()
                     .map_err(|error| format!("start reference: {error}"))?,
-            );
-            let mut stdin = process.0.stdin.take().expect("piped stdin");
-            let stdout = process.0.stdout.take().expect("piped stdout");
-            let stderr = process.0.stderr.take().expect("piped stderr");
+                reaped: false,
+            };
+            let mut stdin = process.child.stdin.take().expect("piped stdin");
+            let stdout = process.child.stdout.take().expect("piped stdout");
+            let stderr = process.child.stderr.take().expect("piped stderr");
             let writer = scope.spawn(move || stdin.write_all(input));
             let (send, receive) = mpsc::channel();
             let limit = (self.max_output_bytes as u64).saturating_add(1);
@@ -104,7 +164,7 @@ impl CommandReference {
             }
             drop(send);
             let mut output = [None, None];
-            let mut status = None;
+            let mut exited = false;
             loop {
                 while let Ok((stream, result)) = receive.try_recv() {
                     let bytes =
@@ -114,10 +174,10 @@ impl CommandReference {
                     }
                     output[stream] = Some(bytes);
                 }
-                if status.is_none() {
-                    status = process.0.try_wait().map_err(|error| error.to_string())?;
+                if !exited {
+                    exited = process.exited().map_err(|error| error.to_string())?;
                 }
-                if status.is_some() && output.iter().all(Option::is_some) {
+                if exited && output.iter().all(Option::is_some) {
                     break;
                 }
                 if started.elapsed() >= allowance {
@@ -125,7 +185,7 @@ impl CommandReference {
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
-            let status = status.expect("finished reference");
+            let status = process.finish().map_err(|error| error.to_string())?;
             if !status.success() {
                 return Err(format!(
                     "reference exited with {status}: {}",

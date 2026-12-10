@@ -53,7 +53,8 @@ pub use ty::{
     AlgId, AnyonCharge, CellOffset, ChargeSet, CovTy, DimVec, FunctionalTy, GradeSet, HamTy, Herm,
     IndexKind, IndexMismatch, IndexRegistry, IndexVal, Kind, ModelTy, NonUniqueFusion, OpTy,
     OpTyId, Parity, PauliGrade, RatExp, RegionClassId, ScalarTy, StateTy, StrictIndices,
-    SuppTemplate, TheoryTy, TopoIndex, Ty, TypeInterner, Typed, VectorKind, ZeroOf, fuse_unique,
+    SuppTemplate, SyndromeError, TheoryTy, TopoIndex, Ty, TypeInterner, Typed, VectorKind, ZeroOf,
+    fuse_unique,
 };
 
 #[cfg(test)]
@@ -227,7 +228,8 @@ mod tests {
         // X * Z on the same site anticommute -> AntiHerm!
         let xz = synth_mul(&mut interner, &x0, &z0, Span::dummy()).unwrap();
         let err_ham =
-            check_hermitian_local(&interner, "V", &xz, 4, Span::dummy(), None).unwrap_err();
+            check_hermitian_local(&interner, "V", &xz, true, Some(4), Span::dummy(), None)
+                .unwrap_err();
         assert_eq!(err_ham[0].code, DiagCode::E0301);
 
         // Multiplying by pure imaginary i restores Hermiticity!
@@ -237,7 +239,10 @@ mod tests {
             &ValueInfo::exact_nonzero(),
             &xz,
         );
-        assert!(check_hermitian_local(&interner, "V", &i_xz, 4, Span::dummy(), None).is_ok());
+        assert!(
+            check_hermitian_local(&interner, "V", &i_xz, true, Some(4), Span::dummy(), None)
+                .is_ok()
+        );
 
         // [X, Z]_+ = 0 (anticommutator is Zero)
         let (_, is_zero) = synth_comm(&mut interner, &x0, &z0, true, Span::dummy()).unwrap();
@@ -587,6 +592,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sin_res.t_parity, Some(Parity::Odd));
+
+        // A ℤ₂ charge survives an odd function and cancels in an even one; under a
+        // function with both parities its terms disagree.
+        let valley = StrictIndices::scalar_even([0, 0, 0, 0]).with_index(
+            "valley",
+            IndexVal::Mod {
+                value: 1,
+                modulus: 2,
+            },
+        );
+        let real = Typed::exact(Ty::Scalar(ScalarTy::Real));
+        let apply = |f: &str| {
+            check_transcendental_arg(&UnitContext::new(), f, &real, &valley, Span::dummy())
+        };
+        assert_eq!(
+            apply("sin").unwrap().extra.get("valley"),
+            valley.extra.get("valley")
+        );
+        assert!(apply("cosh").unwrap().extra.is_empty());
+        assert!(apply("cos").unwrap().extra.is_empty());
+        assert_eq!(apply("exp").unwrap_err().code, DiagCode::E0510);
 
         let tr = SymmetrySpec {
             name: "𝒯".into(),

@@ -159,10 +159,14 @@ impl Cyclotomic {
             .then(|| self.coeffs[0].clone())
     }
 
-    /// The image under the Galois automorphism `ζ ↦ ζ^k`; `k` must be a unit modulo `n`.
-    pub fn galois(&self, k: i64) -> Self {
+    /// The image under the Galois automorphism `ζ ↦ ζ^k`, or `None` when `k` is not a
+    /// unit modulo `n` (then `ζ ↦ ζ^k` is no ring homomorphism).
+    pub fn galois(&self, k: i64) -> Option<Self> {
         let n = i64::from(self.n);
         let k = k.rem_euclid(n);
+        if num_integer::gcd(k, n) != 1 {
+            return None;
+        }
         let mut poly = vec![Rational::zero(); self.n as usize];
         for (i, c) in self.coeffs.iter().enumerate() {
             if !c.is_zero() {
@@ -170,15 +174,15 @@ impl Cyclotomic {
                 poly[at] = &poly[at] + c;
             }
         }
-        Self {
+        Some(Self {
             n: self.n,
             coeffs: reduce(self.n, poly),
-        }
+        })
     }
 
     /// Complex conjugate.
     pub fn conj(&self) -> Self {
-        self.galois(-1)
+        self.galois(-1).expect("−1 is a unit modulo every n")
     }
 
     pub fn scale(&self, by: &Rational) -> Self {
@@ -550,11 +554,17 @@ mod tests {
         assert_eq!((&a * &b).conj(), &a.conj() * &b.conj());
         // Galois automorphisms are ring homomorphisms, and the norm is rational.
         for k in [1, 5, 7, 11] {
-            assert_eq!((&a * &b).galois(k), &a.galois(k) * &b.galois(k));
+            assert_eq!(
+                (&a * &b).galois(k).unwrap(),
+                &a.galois(k).unwrap() * &b.galois(k).unwrap()
+            );
         }
+        // A non-unit exponent is no automorphism.
+        assert_eq!(a.galois(2), None);
+        assert_eq!(Cyclotomic::root(4, 1).galois(2), None);
         let norm = [1, 5, 7, 11]
             .iter()
-            .fold(Cyclotomic::one(n), |acc, k| &acc * &a.galois(*k));
+            .fold(Cyclotomic::one(n), |acc, k| &acc * &a.galois(*k).unwrap());
         assert!(norm.as_rational().is_some());
         assert_eq!(Cyclotomic::zero(n).inv(), None);
     }

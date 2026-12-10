@@ -363,6 +363,69 @@ expand H_eff ≔ pCUT of H around H₀ to O(x¹⁵)
         format!("{:?}", elaborate(&parsed.syntax(), FileId(0)).diagnostics)
     }
 
+    #[test]
+    fn a_property_claim_on_an_expression_is_checked_by_the_expression() {
+        let head = "given Λ : open chain of 4 sites\ngiven S : spin-1 on vertices(Λ)\n\
+                    given c : fermion on vertices(Λ)\n\
+                    given 𝒢 : symmetry group with inversion, time reversal\n\
+                    define H ≔ Σ_i Sᶻ_i Sᶻ_{i+1}\nclaim H : Hermitian\n";
+        let with = |claim: &str| format!("{head}{claim}\n");
+        // Hermitian expressions are accepted, on their normal form.
+        assert_eq!(codes(&with("claim Σ_i Sᶻ_i : Hermitian")), []);
+        assert_eq!(codes(&with("claim Sᶻ_0 Sᶻ_1 : Hermitian, local")), []);
+        // A ladder sum is not Hermitian; a single fermion mode is neither that nor even.
+        assert_eq!(codes(&with("claim Σ_i S⁺_i : Hermitian")), [DiagCode::E0301]);
+        assert_eq!(
+            codes(&with("claim c_0 : Hermitian")),
+            [DiagCode::E0301, DiagCode::E0305]
+        );
+        // Subscripted names nothing defines are undefined names, whatever is claimed.
+        for claim in [
+            "claim Missing₀ : Hermitian",
+            "claim Missing_eff : exact",
+            "claim Missing : invariant under 𝒢",
+            "claim Missing_eff : invariant under 𝒢",
+        ] {
+            assert_eq!(codes(&with(claim)), [DiagCode::E0101], "{claim}");
+        }
+        // Neither an expression nor an undefined name displaces the Hamiltonian.
+        for claim in ["claim Σ_i Sᶻ_i : Hermitian", "claim Missing₀ : Hermitian"] {
+            let src = with(claim);
+            let parsed = parse(&src, FileId(0));
+            let elab = elaborate(&parsed.syntax(), FileId(0));
+            assert_eq!(elab.module.hamiltonian.as_deref(), Some("H"), "{claim}");
+        }
+    }
+
+    #[test]
+    fn a_property_claim_on_an_undefined_name_is_an_error() {
+        let src =
+            "given Λ : open chain of 4 sites\ngiven σ : qubit on Λ\nclaim Missing : Hermitian\n";
+        assert_eq!(codes(src), [DiagCode::E0101]);
+        assert!(messages(src).contains("`Missing` is not defined"));
+        // Nor does it displace the Hamiltonian already claimed.
+        let src = "given Λ : open chain of 4 sites\ngiven σ : qubit on Λ\n\
+                   define H ≔ Σ_i σᶻ_i σᶻ_{i+1}\nclaim H : Hermitian\nclaim Missing : Hermitian\n";
+        let parsed = parse(src, FileId(0));
+        let elab = elaborate(&parsed.syntax(), FileId(0));
+        assert_eq!(elab.module.hamiltonian.as_deref(), Some("H"));
+    }
+
+    #[test]
+    fn an_equation_without_a_right_hand_side_is_not_read_as_zero() {
+        let src =
+            "given Λ : open chain of 4 sites\ngiven σ : qubit on Λ\ndefine A ≔ σᶻ_0\nclaim A =\n";
+        let parsed = parse(src, FileId(0));
+        let mut all: Vec<DiagCode> = parsed.diagnostics.iter().map(|d| d.code).collect();
+        all.extend(
+            elaborate(&parsed.syntax(), FileId(0))
+                .diagnostics
+                .iter()
+                .map(|d| d.code),
+        );
+        assert_eq!(all, [DiagCode::E0002]);
+    }
+
     /// The benchmark with one piece of source text replaced.
     fn variant(from: &str, to: &str) -> String {
         assert!(

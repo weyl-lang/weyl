@@ -208,7 +208,13 @@ fn galois_orbits(table: &weyl_topo::CharacterTable) -> Vec<Vec<usize>> {
         }
         let mut orbit = Vec::new();
         for k in (1..=n.max(1)).filter(|k| gcd(*k, n) == 1) {
-            let row: Vec<_> = table.chars[i].iter().map(|c| c.galois(k)).collect();
+            let Some(row) = table.chars[i]
+                .iter()
+                .map(|c| c.galois(k))
+                .collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
             if let Some(j) = table.chars.iter().position(|r| *r == row)
                 && !seen[j]
             {

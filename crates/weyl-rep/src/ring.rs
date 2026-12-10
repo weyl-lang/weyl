@@ -525,8 +525,10 @@ impl FusionRing {
     ///
     /// - the unit occurs once: `Hom(1, A) = ℂ`;
     /// - `A` is self-dual: `n_a = n_ā`;
-    /// - the multiplication `A ⊗ A → A` can exist: every `a` occurs in `A ⊗ A` at least
-    ///   `n_a` times;
+    /// - the multiplication `A ⊗ A → A` can exist: for a connected étale algebra the
+    ///   products `Hom(a, A) ⊗ Hom(b, A) → Hom(a ⊗ b, A)` are injective, so
+    ///   `n_a n_b ≤ Σ_c N_{ab}^c n_c` for all `a, b` (for an abelian `A`: closure under
+    ///   fusion);
     /// - `A` is Lagrangian: `dim A = √(Σ_a d_a²)`.
     ///
     /// The braided conditions (trivial twists, `S`-invariance) need modular data and are
@@ -547,13 +549,21 @@ impl FusionRing {
                 ));
             }
         }
-        let square = algebra.tensor(algebra, self);
-        for (a, n) in algebra.parts() {
-            if square.multiplicity(a) < n {
-                return Err(format!(
-                    "`{}` does not occur {n} times in A ⊗ A",
-                    self.names[*a]
-                ));
+        for (a, na) in algebra.parts() {
+            for (b, nb) in algebra.parts() {
+                let room: u64 = self
+                    .tensor(a, b)
+                    .into_iter()
+                    .map(|(c, n)| u64::from(n) * u64::from(algebra.multiplicity(&c)))
+                    .sum();
+                if u64::from(na) * u64::from(nb) > room {
+                    return Err(format!(
+                        "A is not closed under fusion: `{}` ⊗ `{}` has room for {room} of its {} products in A",
+                        self.names[*a],
+                        self.names[*b],
+                        u64::from(na) * u64::from(nb)
+                    ));
+                }
             }
         }
         let dims = self
@@ -716,5 +726,32 @@ mod tests {
                 .unwrap_err()
                 .contains("unit")
         );
+    }
+
+    #[test]
+    fn lagrangian_check_rejects_a_subset_not_closed_under_fusion() {
+        let z2 = FinGroup::cyclic(2);
+        let double = QuantumDouble::new(FinGroup::direct_product(&z2, &z2)).unwrap();
+        let ring = FusionRing::quantum_double(&double).unwrap();
+        let fuse = |a: usize, b: usize| ring.tensor(&a, &b)[0].0;
+        // `1 ⊕ a ⊕ b ⊕ c` with `a ⊗ b ∉ {1, a, b, c}`: self-dual, of dimension 4 = √16.
+        let (a, b) = (1, 2);
+        let ab = fuse(a, b);
+        let c = (3..16).find(|&c| c != ab).unwrap();
+        let mut k = vec![0u32; 16];
+        for x in [0, a, b, c] {
+            k[x] = 1;
+        }
+        assert!(
+            ring.check_lagrangian(&ring.object(&k))
+                .unwrap_err()
+                .contains("not closed")
+        );
+        // A subgroup `{1, a, b, ab}` passes the fusion-ring conditions.
+        let mut k = vec![0u32; 16];
+        for x in [0, a, b, ab] {
+            k[x] = 1;
+        }
+        ring.check_lagrangian(&ring.object(&k)).unwrap();
     }
 }
