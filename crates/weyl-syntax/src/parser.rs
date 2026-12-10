@@ -138,6 +138,31 @@ impl<'a> Parser<'a> {
     }
 
     /// True if there is NO trivia immediately at `self.pos` (used for tight postfix scripts).
+    /// Reports a superscript, subscript, `^`, `_` or `†` right after an expression that
+    /// did not take it in: a statement may end in words (`pulls through A_ds`), but a
+    /// script there continues the expression, which would otherwise be dropped unchecked.
+    fn reject_dangling_script(&mut self, statement: &str) {
+        let dangling = matches!(
+            self.peek_same_line_kind(),
+            Some(
+                TokenKind::Superscript
+                    | TokenKind::Subscript
+                    | TokenKind::Caret
+                    | TokenKind::Underscore
+                    | TokenKind::Dagger
+            )
+        );
+        if dangling {
+            self.eat_inline_trivia();
+            self.error_at_current(
+                DiagCode::E0002,
+                format!(
+                    "unexpected script after the {statement}'s expression: it does not attach to it"
+                ),
+            );
+        }
+    }
+
     fn has_no_leading_trivia(&self) -> bool {
         matches!(self.raw_kind(), Some(k) if !k.is_trivia())
     }
@@ -542,6 +567,7 @@ impl<'a> Parser<'a> {
             && self.raw_kind() != Some(TokenKind::KwFor)
         {
             self.parse_expr();
+            self.reject_dangling_script("definition");
             // Handle trailing phrase like `one-particle dispersion of H_eff`
             while !self.at_eof() && !self.at_stmt_boundary() {
                 let next = self.peek_kind();
@@ -688,6 +714,7 @@ impl<'a> Parser<'a> {
             return;
         }
         self.parse_expr();
+        self.reject_dangling_script("claim");
         self.eat_stmt_trivia();
         match self.raw_kind() {
             Some(TokenKind::Colon) => {
@@ -729,6 +756,7 @@ impl<'a> Parser<'a> {
                 self.eat_stmt_trivia();
                 if !self.at_eof() && !self.at_stmt_boundary() {
                     self.parse_expr();
+                    self.reject_dangling_script("claim");
                 }
                 self.builder.finish_node();
             }
@@ -1179,7 +1207,11 @@ impl<'a> Parser<'a> {
 
     fn parse_primary(&mut self) {
         match self.raw_kind() {
-            Some(TokenKind::LParen) => self.parse_paren_expr(),
+            Some(TokenKind::LParen) => {
+                let cp = self.builder.checkpoint();
+                self.parse_paren_expr();
+                self.parse_postfix_scripts(cp, false);
+            }
             Some(TokenKind::LBrace) => self.parse_set_literal(),
             Some(TokenKind::LBracket) => self.parse_comm_expr(),
             Some(TokenKind::LAngle | TokenKind::Pipe) => self.parse_braket_expr(),
@@ -1211,52 +1243,51 @@ impl<'a> Parser<'a> {
             None => return,
         }
 
+        self.parse_postfix_scripts(cp, true);
+    }
+
+    /// The postfix scripts attached to the primary that began at `cp`, which become a
+    /// `PostfixAtom` around it: superscripts, `^…` (also after spaces on the line, as in
+    /// `Sˣ_1 ^ 2`) and `†`, and for a name (`subscripts`) its subscripts. A parenthesized
+    /// primary takes powers and daggers only: `(A B)²`, `(A B)†`.
+    fn parse_postfix_scripts(&mut self, cp: crate::cst::Checkpoint, subscripts: bool) {
         let mut has_postfix = false;
-        while self.has_no_leading_trivia() {
-            match self.raw_kind() {
+        loop {
+            if !self.has_no_leading_trivia() {
+                if self.peek_same_line_kind() != Some(TokenKind::Caret) {
+                    break;
+                }
+                self.eat_inline_trivia();
+            }
+            let kind = self.raw_kind();
+            let attaches = match kind {
+                Some(TokenKind::Superscript | TokenKind::Dagger | TokenKind::Caret) => true,
+                Some(TokenKind::Subscript | TokenKind::Underscore) => subscripts,
+                _ => false,
+            };
+            if !attaches {
+                break;
+            }
+            if !has_postfix {
+                self.builder.start_node_at(cp, SyntaxKind::PostfixAtom);
+                has_postfix = true;
+            }
+            match kind {
                 Some(TokenKind::Superscript) => {
-                    if !has_postfix {
-                        self.builder.start_node_at(cp, SyntaxKind::PostfixAtom);
-                        has_postfix = true;
-                    }
                     self.builder.start_node(SyntaxKind::SuperscriptArg);
                     self.bump();
                     self.builder.finish_node();
                 }
                 Some(TokenKind::Subscript) => {
-                    if !has_postfix {
-                        self.builder.start_node_at(cp, SyntaxKind::PostfixAtom);
-                        has_postfix = true;
-                    }
                     self.builder.start_node(SyntaxKind::SubscriptArg);
                     self.bump();
                     self.builder.finish_node();
                 }
-                Some(TokenKind::Dagger) => {
-                    if !has_postfix {
-                        self.builder.start_node_at(cp, SyntaxKind::PostfixAtom);
-                        has_postfix = true;
-                    }
-                    self.bump();
-                }
-                Some(TokenKind::Caret) => {
-                    if !has_postfix {
-                        self.builder.start_node_at(cp, SyntaxKind::PostfixAtom);
-                        has_postfix = true;
-                    }
-                    self.parse_superscript_arg();
-                }
-                Some(TokenKind::Underscore) => {
-                    if !has_postfix {
-                        self.builder.start_node_at(cp, SyntaxKind::PostfixAtom);
-                        has_postfix = true;
-                    }
-                    self.parse_subscript_arg();
-                }
-                _ => break,
+                Some(TokenKind::Caret) => self.parse_superscript_arg(),
+                Some(TokenKind::Underscore) => self.parse_subscript_arg(),
+                _ => self.bump(), // `†`
             }
         }
-
         if has_postfix {
             self.builder.finish_node();
         }
@@ -1277,6 +1308,13 @@ impl<'a> Parser<'a> {
     fn parse_superscript_arg(&mut self) {
         self.builder.start_node(SyntaxKind::SuperscriptArg);
         self.bump(); // `^`
+        // `Sˣ_1 ^ 2`: the script may follow spaces on the line.
+        if matches!(
+            self.peek_same_line_kind(),
+            Some(TokenKind::LBrace | TokenKind::Ident | TokenKind::Number | TokenKind::Dagger)
+        ) {
+            self.eat_inline_trivia();
+        }
         match self.raw_kind() {
             Some(TokenKind::LBrace) => self.parse_braced_script_body(),
             Some(TokenKind::Ident | TokenKind::Number | TokenKind::Dagger) => self.bump(),

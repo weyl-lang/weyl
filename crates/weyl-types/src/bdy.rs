@@ -262,7 +262,10 @@ pub enum ConservedLayerMask {
     All,
     InteriorOnly {
         conserved_y: Vec<i32>,
-        broken_y: Vec<i32>,
+        /// Layers not shown conserved: broken by a term (see
+        /// [`ConservedFamily::broken_by`]) or left undecided by one
+        /// ([`ConservedFamily::undecided_by`]).
+        unconserved_y: Vec<i32>,
     },
     None,
 }
@@ -272,7 +275,11 @@ pub struct ConservedFamily {
     pub family: SmolStr,
     pub conserved_all_layers: bool,
     pub mask: ConservedLayerMask,
+    /// `(row, term)` pairs whose syndrome is demonstrated nonzero on that layer.
     pub broken_by: Vec<(i32, SmolStr)>,
+    /// `(row, term)` pairs for terms of undecided grade: the layer is not claimed conserved,
+    /// but the term is not a witness that it is broken.
+    pub undecided_by: Vec<(i32, SmolStr)>,
 }
 
 /// Conserved stabilizer summary `Cons(H)`.
@@ -356,7 +363,23 @@ pub fn compute_conserved_rows<T: AnyonTheory>(
 
     // Broken `(family, y)` -> violating term names.
     let mut broken_map: BTreeMap<(SmolStr, i32), Vec<SmolStr>> = BTreeMap::new();
+    // `(family, y)` -> terms of undecided grade that may break it.
+    let mut undecided_map: BTreeMap<(SmolStr, i32), Vec<SmolStr>> = BTreeMap::new();
     for term in terms {
+        // A term of unknown grade may break any stabilizer, so no layer is claimed conserved;
+        // it is recorded as undecided rather than as a demonstrated violation.
+        if term.grade.is_unknown() {
+            let tname = SmolStr::new(term.name);
+            for fam in &catalog.families {
+                for y in fam.y_domain.y_rows(catalog.ref_height_w) {
+                    let list = undecided_map.entry((fam.family.clone(), y)).or_default();
+                    if !list.contains(&tname) {
+                        list.push(tname.clone());
+                    }
+                }
+            }
+            continue;
+        }
         for &row in &term.rows {
             // Only which stabilizers are violated matters here, not the fused charge.
             let elems: Vec<&PauliGrade> = match term.grade {
@@ -380,19 +403,22 @@ pub fn compute_conserved_rows<T: AnyonTheory>(
     for fam in &catalog.families {
         let rows = fam.y_domain.y_rows(catalog.ref_height_w);
         let mut conserved_y = Vec::new();
-        let mut broken_y = Vec::new();
+        let mut unconserved_y = Vec::new();
         let mut broken_by = Vec::new();
+        let mut undecided_by = Vec::new();
         for &y in &rows {
-            if let Some(violators) = broken_map.get(&(fam.family.clone(), y)) {
-                broken_y.push(y);
-                for v in violators {
-                    broken_by.push((y, v.clone()));
-                }
-            } else {
+            let key = (fam.family.clone(), y);
+            let violators = broken_map.get(&key);
+            let undecided = undecided_map.get(&key);
+            if violators.is_none() && undecided.is_none() {
                 conserved_y.push(y);
+                continue;
             }
+            unconserved_y.push(y);
+            broken_by.extend(violators.into_iter().flatten().map(|v| (y, v.clone())));
+            undecided_by.extend(undecided.into_iter().flatten().map(|v| (y, v.clone())));
         }
-        let conserved_all_layers = broken_y.is_empty();
+        let conserved_all_layers = unconserved_y.is_empty();
         let mask = if conserved_all_layers {
             ConservedLayerMask::All
         } else if conserved_y.is_empty() {
@@ -400,7 +426,7 @@ pub fn compute_conserved_rows<T: AnyonTheory>(
         } else {
             ConservedLayerMask::InteriorOnly {
                 conserved_y,
-                broken_y,
+                unconserved_y,
             }
         };
         entries.push(ConservedFamily {
@@ -408,6 +434,7 @@ pub fn compute_conserved_rows<T: AnyonTheory>(
             conserved_all_layers,
             mask,
             broken_by,
+            undecided_by,
         });
     }
 
@@ -454,12 +481,40 @@ pub fn diagnose_conserves(
                 );
             }
             Some(entry) if !entry.conserved_all_layers => {
-                let violators: Vec<String> = entry
-                    .broken_by
-                    .iter()
-                    .map(|(y, t)| format!("`{t}` at layer y={y}"))
-                    .collect();
-                diags.push(
+                let list = |pairs: &[(i32, SmolStr)]| -> Vec<String> {
+                    pairs
+                        .iter()
+                        .map(|(y, t)| format!("`{t}` at layer y={y}"))
+                        .collect()
+                };
+                let violators = list(&entry.broken_by);
+                let undecided = list(&entry.undecided_by);
+                let diag = if violators.is_empty() {
+                    Diagnostic::error(
+                        DiagCode::E0320,
+                        format!("claimed conserved stabilizer `{decl}` cannot be shown conserved"),
+                    )
+                    .with_primary_label(
+                        span,
+                        format!(
+                            "commutation of `{decl}` with {} is undecided",
+                            undecided.join(", ")
+                        ),
+                    )
+                    .with_reasoning(
+                        "Conserves",
+                        Some(span),
+                        format!(
+                            "Cons(H) does not contain `{decl}`: the grade of {} is undecided",
+                            undecided.join("; ")
+                        ),
+                    )
+                } else {
+                    let mut why =
+                        format!("Cons(H) excludes `{decl}` due to {}", violators.join("; "));
+                    if !undecided.is_empty() {
+                        why.push_str(&format!("; undecided: {}", undecided.join("; ")));
+                    }
                     Diagnostic::error(
                         DiagCode::E0320,
                         format!(
@@ -470,12 +525,9 @@ pub fn diagnose_conserves(
                         span,
                         format!("`{decl}` does not commute with {}", violators.join(", ")),
                     )
-                    .with_reasoning(
-                        "Conserves",
-                        Some(span),
-                        format!("Cons(H) excludes `{decl}` due to {}", violators.join("; ")),
-                    ),
-                );
+                    .with_reasoning("Conserves", Some(span), why)
+                };
+                diags.push(diag);
             }
             Some(_) => {}
         }
@@ -1296,6 +1348,28 @@ mod tests {
         (theory, catalog)
     }
 
+    #[test]
+    fn a_term_of_unknown_grade_conserves_no_stabilizer() {
+        let (theory, catalog) = z2_toric_catalog_and_theory();
+        let unknown = GradeSet::unknown();
+        let terms = [RowTerm {
+            name: "K",
+            grade: &unknown,
+            rows: vec![1],
+        }];
+        let cons = compute_conserved_rows(&catalog, &theory, &terms);
+        for fam in &cons.entries {
+            assert_eq!(fam.mask, ConservedLayerMask::None, "{fam:?}");
+            // The undecided term is not cited as a witness that the family is broken.
+            assert!(fam.broken_by.is_empty(), "{fam:?}");
+            assert!(fam.undecided_by.iter().all(|(_, t)| t == "K"), "{fam:?}");
+        }
+        let err = diagnose_conserves(&cons, &[SmolStr::new("A_v")], Span::dummy()).unwrap_err();
+        let text = format!("{err:?}");
+        assert!(text.contains("cannot be shown conserved"), "{text}");
+        assert!(!text.contains("broken by"), "{text}");
+    }
+
     fn build_patch_from_catalog(
         theory: &AbelianTopoTheory,
         catalog: &StabilizerCatalog,
@@ -1686,12 +1760,12 @@ mod tests {
         let cons_bulk = compute_conserved(&catalog, &theory, &bulk_terms);
         let ConservedLayerMask::InteriorOnly {
             conserved_y,
-            broken_y,
+            unconserved_y,
         } = &cons_bulk.get("A_v").unwrap().mask
         else {
             panic!("A_v should be partially broken");
         };
-        assert_eq!(broken_y, &vec![1, 2]);
+        assert_eq!(unconserved_y, &vec![1, 2]);
         assert_eq!(conserved_y, &vec![0, 3]);
 
         // Sanity check: AbelianDouble::from_group works for Z_3 too

@@ -695,8 +695,12 @@ fn relabel(grade: &GradeSet, from: &SmolStr, to: &SmolStr) -> GradeSet {
             .factors
             .iter()
             .map(|((off, label), &ax)| {
-                let label = if label == from {
-                    to.clone()
+                // A field-qualified variable (`l·τ`) keeps its field on each sublattice.
+                let label = if crate::lattice::site_of_label(label) == from.as_str() {
+                    match label.split_once('·') {
+                        Some((_, field)) => SmolStr::new(format!("{to}·{field}")),
+                        None => to.clone(),
+                    }
                 } else {
                     label.clone()
                 };
@@ -743,6 +747,26 @@ pub fn family_instances(
         .collect()
 }
 
+/// Whether a sum ranges over every edge of the lattice: `for l ∈ edges(Λ)` or a written
+/// `Σ_{l ∈ edges(Λ)}`, whose domain is kept as spelled.
+fn ranges_over_edges(domain: Option<&DomainExpr>, geom: &crate::lattice::Lattice) -> bool {
+    match domain {
+        Some(DomainExpr::Edges(_)) => true,
+        Some(DomainExpr::Named(name)) => name
+            .trim()
+            .strip_prefix("edges")
+            .map(str::trim)
+            .is_some_and(|rest| {
+                rest.is_empty()
+                    || rest
+                        .strip_prefix('(')
+                        .and_then(|r| r.strip_suffix(')'))
+                        .is_some_and(|host| host.trim() == geom.name.as_str())
+            }),
+        _ => false,
+    }
+}
+
 /// Every placement `(row, grade)` of a Hamiltonian term on the reference strip, or why its
 /// sites cannot be reduced to "cell offset + sublattice".
 pub fn term_instances(
@@ -769,19 +793,27 @@ pub fn term_instances(
     let Some(op) = get_op_ty(hir, term.body) else {
         return Err(format!("term `{}` is not an operator", term.name));
     };
+    if op.reps.pauli.is_unknown() {
+        return Err(format!(
+            "the Pauli grade of term `{}` is not known, so the stabilizers it breaks cannot be listed",
+            term.name
+        ));
+    }
 
-    // A bare edge variable (`Σ_{l ∈ edges(Λ)} σᶻ_l`) ranges over every edge sublattice.
+    // A bare edge variable (`Σ_{l ∈ edges(Λ)} σᶻ_l`) ranges over every edge sublattice;
+    // the factors of every qubit field at that site (`σˣ_l τᶻ_l`) move together.
     let mut unknown: Vec<SmolStr> = Vec::new();
     for g in grade_elems(&op.reps.pauli) {
         for (_, label) in g.factors.keys() {
-            if !geom.is_sublattice(label) && !unknown.contains(label) {
-                unknown.push(label.clone());
+            let site = crate::lattice::site_of_label(label);
+            if !geom.is_sublattice(site) && !unknown.iter().any(|u| u == site) {
+                unknown.push(SmolStr::new(site));
             }
         }
     }
     let variants: Vec<GradeSet> = match unknown.as_slice() {
         [] => vec![op.reps.pauli.clone()],
-        [var] if matches!(term.domain, Some(DomainExpr::Edges(_))) => geom
+        [var] if ranges_over_edges(term.domain.as_ref(), geom) => geom
             .edge_sublattices()
             .into_iter()
             .map(|sub| relabel(&op.reps.pauli, var, &sub))
@@ -865,7 +897,12 @@ pub fn conserved<T: AnyonTheory>(
                     placed.push((term.name.clone(), row, grade));
                 }
             }
-            Err(msg) => unresolved.push(msg),
+            // A term whose placements cannot be listed may break any stabilizer: it
+            // leaves every layer undecided rather than vanishing from `Cons(H)`.
+            Err(msg) => {
+                placed.push((term.name.clone(), 0, GradeSet::unknown()));
+                unresolved.push(msg);
+            }
         }
     }
     let row_terms: Vec<RowTerm<'_>> = placed
@@ -1291,7 +1328,22 @@ fn expr_poly(hir: &HirModule, id: ExprId, depth: u32) -> Option<ParamPoly> {
     }
     match &hir.exprs[id] {
         Expr::Number(n) => Some(ParamPoly::constant(Rational::from_i64(*n))),
-        Expr::ScalarRef(name) if name == "i" && hir.symbols.get("i").is_none() => None,
+        // The imaginary unit, or a summation index used as a site-dependent weight (typed
+        // an integer by the elaborator): no polynomial in the couplings. An undeclared
+        // lattice size such as `L` stays a parameter.
+        Expr::ScalarRef(name)
+            if hir.symbols.get(name).is_none()
+                && hir.types.get_expr(id).is_some_and(|t| {
+                    matches!(
+                        t.ty,
+                        weyl_types::Ty::Scalar(
+                            weyl_types::ScalarTy::Complex | weyl_types::ScalarTy::Int
+                        )
+                    )
+                }) =>
+        {
+            None
+        }
         Expr::ScalarRef(name) => Some(ParamPoly::linear(name.clone(), Rational::one())),
         Expr::Neg(inner) => Some(poly_scale(&expr_poly(hir, *inner, depth + 1)?, -1)),
         Expr::Mul(a, b) => try_poly_mul(

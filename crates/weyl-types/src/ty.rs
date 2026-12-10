@@ -891,25 +891,33 @@ impl GradeSet {
         }
     }
 
+    /// No grade known: `Mixed([])`, as left by a power whose summands are unknown. It
+    /// absorbs every union and product, never reading as the identity grade.
+    pub fn unknown() -> Self {
+        Self::Mixed(SmallVec::new())
+    }
+
+    pub fn is_unknown(&self) -> bool {
+        matches!(self, Self::Mixed(gs) if gs.is_empty())
+    }
+
     pub fn union(&self, other: &Self) -> Self {
-        let mut items: SmallVec<[PauliGrade; 2]> = SmallVec::new();
-        let mut push_unique = |g: &PauliGrade| {
-            if !items.contains(g) {
-                items.push(g.clone());
-            }
-        };
-        match self {
-            Self::Single(g) => push_unique(g),
-            Self::Mixed(gs) => gs.iter().for_each(&mut push_unique),
+        if self.is_unknown() || other.is_unknown() {
+            return Self::unknown();
         }
-        match other {
-            Self::Single(g) => push_unique(g),
-            Self::Mixed(gs) => gs.iter().for_each(&mut push_unique),
-        }
-        if items.len() == 1 {
-            Self::Single(items.pop().unwrap())
-        } else {
-            Self::Mixed(items)
+        Self::from_grades(self.elems().chain(other.elems()).cloned())
+    }
+
+    /// The direct sum of `grades`, each distinct grade once in first-seen order; the
+    /// identity grade when there are none.
+    pub fn from_grades(grades: impl IntoIterator<Item = PauliGrade>) -> Self {
+        let mut items: indexmap::IndexSet<PauliGrade, rustc_hash::FxBuildHasher> =
+            indexmap::IndexSet::default();
+        items.extend(grades);
+        match items.len() {
+            0 => Self::identity(),
+            1 => Self::Single(items.pop().expect("one grade")),
+            _ => Self::Mixed(items.into_iter().collect()),
         }
     }
 }
@@ -1627,5 +1635,19 @@ mod map_as_pairs {
         D: Deserializer<'de>,
     {
         Ok(Vec::<(K, V)>::deserialize(d)?.into_iter().collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_grades_absorb_unions() {
+        let id = GradeSet::identity();
+        assert!(GradeSet::unknown().union(&id).is_unknown());
+        assert!(id.union(&GradeSet::unknown()).is_unknown());
+        assert_eq!(id.union(&id), id);
+        assert_eq!(GradeSet::from_grades([]), id);
     }
 }

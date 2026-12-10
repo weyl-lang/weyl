@@ -73,9 +73,12 @@ impl GradingGroup for PauliGrading {
 pub enum SpaceKind {
     Qubit,
     Qudit(u32),
-    SpinHalf,
+    /// `Spin<S>`, carrying `2S`.
+    Spin(u16),
     Fermion,
     Boson(u32),
+    /// ℤ_N parafermion modes, carrying `N`.
+    Parafermion(u32),
 }
 
 /// Specification of a generator within an [`AlgebraFamily`].

@@ -1,0 +1,21 @@
+model  Spin-1 and ℤ₃ parafermion chains
+
+given  Λ : open chain of 8 sites
+given  S : spin-1 on vertices(Λ)
+given  χ : ℤ_3 parafermion on vertices(Λ)
+given  J, D, f : real number
+
+define H_S ≔ J Σ_i (Sˣ_i Sˣ_{i+1} + Sʸ_i Sʸ_{i+1} + Sᶻ_i Sᶻ_{i+1}) + D Σ_i Sᶻ_i Sᶻ_i
+define H_χ ≔ f Σ_i (χ†_i χ_{i+1} + χ†_{i+1} χ_i)
+define H   ≔ H_S + H_χ
+
+claim  H : Hermitian
+claim  [Sˣ_i, Sʸ_i] = i Sᶻ_i
+claim  [S⁺_i, S⁻_i] = 2 Sᶻ_i
+claim  [Sᶻ_i, S⁺_j] = 0
+claim  Sˣ_i Sˣ_i + Sʸ_i Sʸ_i + Sᶻ_i Sᶻ_i = 2
+claim  χ_i χ_i χ_i = 1
+claim  χ†_i = χ_i χ_i
+claim  χ_i χ_j χ_i χ_j χ_i χ_j = 1
+claim  χ_i χ_{i+1} χ†_i χ†_{i+1} = χ_2 χ_3 χ†_2 χ†_3
+claim  [χ_i, S⁺_j] = 0

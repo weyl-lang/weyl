@@ -260,6 +260,63 @@ impl Cyclotomic {
         })
     }
 
+    /// The same number as an element of `Q(ζ_m)`, if it lies there: solved over `Q` in
+    /// `Q(ζ_l)`, `l = lcm(n, m)`, against the power basis of `Q(ζ_m)`.
+    pub fn restrict(&self, m: u32) -> Option<Self> {
+        if m == 0 {
+            return None;
+        }
+        if let Some(q) = self.as_rational() {
+            return Some(Self::from_rational(m, q));
+        }
+        let l = u32::try_from(num_integer::lcm(u64::from(self.n), u64::from(m))).ok()?;
+        let target = self.embed(l)?;
+        let deg = totient(m);
+        let basis: Vec<Self> = (0..deg)
+            .map(|j| Self::root(m, j as i64).embed(l))
+            .collect::<Option<_>>()?;
+        // Row i: the ζ_l^i coefficients of the basis, then of the target.
+        let mut rows: Vec<Vec<Rational>> = (0..target.coeffs.len())
+            .map(|i| {
+                basis
+                    .iter()
+                    .map(|b| b.coeffs[i].clone())
+                    .chain([target.coeffs[i].clone()])
+                    .collect()
+            })
+            .collect();
+        let mut rank = 0;
+        for col in 0..deg {
+            let Some(pivot) = (rank..rows.len()).find(|r| !rows[*r][col].is_zero()) else {
+                continue;
+            };
+            rows.swap(rank, pivot);
+            let inv = rows[rank][col].inv().ok()?;
+            for entry in rows[rank].iter_mut() {
+                *entry = &*entry * &inv;
+            }
+            let pivot_row = rows[rank].clone();
+            for (r, row) in rows.iter_mut().enumerate() {
+                if r != rank && !row[col].is_zero() {
+                    let factor = row[col].clone();
+                    for (entry, p) in row.iter_mut().zip(&pivot_row) {
+                        *entry = &*entry - &(&factor * p);
+                    }
+                }
+            }
+            rank += 1;
+        }
+        // The basis is independent, so every column has a pivot; a leftover nonzero
+        // right-hand side means the number is not in `Q(ζ_m)`.
+        if rank < deg || rows[rank..].iter().any(|row| !row[deg].is_zero()) {
+            return None;
+        }
+        Some(Self {
+            n: m,
+            coeffs: rows[..deg].iter().map(|row| row[deg].clone()).collect(),
+        })
+    }
+
     fn same_field(&self, rhs: &Self) {
         assert_eq!(
             self.n, rhs.n,
@@ -402,6 +459,32 @@ mod tests {
 
     fn q(n: i64, d: i64) -> Rational {
         Rational::new_i64(n, d).unwrap()
+    }
+
+    #[test]
+    fn restriction_finds_the_number_in_a_smaller_field() {
+        // ζ₈² = i, ζ₆ = −ζ₃², and ζ₈ + ζ₈⁻¹ = √2 is not in Q(i).
+        assert_eq!(
+            Cyclotomic::root(8, 2).restrict(4),
+            Some(Cyclotomic::root(4, 1))
+        );
+        assert_eq!(
+            Cyclotomic::root(6, 1).restrict(3),
+            Some(-Cyclotomic::root(3, 2))
+        );
+        let sqrt2 = &Cyclotomic::root(8, 1) + &Cyclotomic::root(8, -1);
+        assert_eq!(sqrt2.restrict(4), None);
+        assert_eq!(sqrt2.restrict(24), sqrt2.embed(24));
+        // i lies in Q(ζ₁₂) but not in Q(ζ₆); a rational lies everywhere.
+        assert_eq!(
+            Cyclotomic::root(4, 1).restrict(12),
+            Cyclotomic::root(4, 1).embed(12)
+        );
+        assert_eq!(Cyclotomic::root(4, 1).restrict(6), None);
+        assert_eq!(
+            Cyclotomic::from_i64(8, 3).restrict(5),
+            Some(Cyclotomic::from_i64(5, 3))
+        );
     }
 
     #[test]

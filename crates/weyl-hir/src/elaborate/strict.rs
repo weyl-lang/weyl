@@ -37,6 +37,67 @@ const BUILTIN_DIMS: [(&str, [i8; 4]); 11] = [
     ("dimensionless", [0, 0, 0, 0]),
 ];
 
+/// The token after the first `spin-` of a lowercase description, up to a separator.
+fn spin_token(lower: &str) -> Option<&str> {
+    let rest = &lower[lower.find("spin-")? + "spin-".len()..];
+    let end = rest
+        .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ')' | '('))
+        .unwrap_or(rest.len());
+    Some(&rest[..end])
+}
+
+/// `2S` of the first `spin-S` in a lowercase description: `spin-½`, `spin-1/2`, `spin-1`,
+/// `spin-3/2`, … The whole token must be the label: `spin-1.5` is no spin-1.
+pub(super) fn spin_label(lower: &str) -> Option<u16> {
+    let label = spin_token(lower)?;
+    let two_s = match label {
+        "½" => 1,
+        _ => match label.split_once('/') {
+            Some((num, "2")) if num.bytes().all(|b| b.is_ascii_digit()) => {
+                num.parse::<u16>().ok()?
+            }
+            Some(_) => return None,
+            None if label.bytes().all(|b| b.is_ascii_digit()) => {
+                label.parse::<u16>().ok()?.checked_mul(2)?
+            }
+            None => return None,
+        },
+    };
+    (two_s >= 1).then_some(two_s)
+}
+
+/// A `spin-…` label that starts like a spin value but is not one (`spin-1.5`, `spin-3/4`,
+/// `spin-0`): the declaration is diagnosed rather than read as some other spin.
+pub(super) fn malformed_spin_label(lower: &str) -> Option<&str> {
+    let label = spin_token(lower)?;
+    (label.starts_with(|c: char| c.is_ascii_digit() || c == '½') && spin_label(lower).is_none())
+        .then_some(label)
+}
+
+/// `N` of `ℤ_N` / `ℤN` / `ℤ₃` / `Z_N` in a lowercase description, `N ≥ 2`.
+pub(super) fn parafermion_order(lower: &str) -> Option<u32> {
+    let at = lower.find('ℤ').map(|i| i + 'ℤ'.len_utf8()).or_else(|| {
+        lower
+            .find("z_")
+            .map(|i| i + 1)
+            .filter(|&i| i == 1 || !lower.as_bytes()[i - 2].is_ascii_alphanumeric())
+    })?;
+    // The whole order token is the integer: `ℤ_3/2` and `ℤ_3.5` are no order.
+    let token = lower[at..]
+        .trim_start_matches('_')
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')'))
+        .next()?;
+    let digits = token
+        .chars()
+        .map(|c| match c {
+            '0'..='9' => Some(c),
+            '₀'..='₉' => char::from_digit(c as u32 - '₀' as u32, 10),
+            _ => None,
+        })
+        .collect::<Option<String>>()?;
+    digits.parse::<u32>().ok().filter(|&n| n >= 2)
+}
+
 /// Parse the physical identity written in a `given` type description, e.g.
 /// `energy`, `polar vector, 𝒯-even, 𝒫-odd`, `energy per Θ, valley 1`.
 ///
@@ -54,7 +115,7 @@ pub(super) fn parse_physical_identity_checked(
     let mut vector_kind = VectorKind::Scalar;
     let mut t_parity = None;
     let mut p_parity = None;
-    let mut is_spin_half = false;
+    let mut is_spin = false;
     let mut extra = std::collections::BTreeMap::new();
     let mut unknown_clauses = Vec::new();
 
@@ -121,9 +182,10 @@ pub(super) fn parse_physical_identity_checked(
             continue;
         }
 
-        // `spin-½` / `spin-1/2` (optionally `on sites(Λ)`).
-        if tokens[0] == "spin-½" || tokens[0] == "spin-1/2" {
-            is_spin_half = true;
+        // `spin-½`, `spin-1`, `spin-3/2`, … (optionally `on sites(Λ)`): a spin is an
+        // axial, 𝒯-odd, 𝒫-even vector.
+        if spin_label(tokens[0]).is_some() {
+            is_spin = true;
             found = true;
             continue;
         }
@@ -236,7 +298,7 @@ pub(super) fn parse_physical_identity_checked(
         };
     }
 
-    if is_spin_half {
+    if is_spin {
         t_parity = t_parity.or(Some(Parity::Odd));
         p_parity = p_parity.or(Some(Parity::Even));
         if vector_kind == VectorKind::Scalar {
@@ -437,6 +499,10 @@ impl Elaborator {
                     }
                 }
                 GivenIdentity::QubitField {
+                    identity: Some(strict),
+                    ..
+                }
+                | GivenIdentity::SpinField {
                     identity: Some(strict),
                     ..
                 } => {
@@ -717,6 +783,32 @@ impl Elaborator {
         let mut summands = Vec::new();
         self.additive_summands(root, 0, &mut summands);
         let mut ok = true;
+        // Time reversal maps S⁺ to −S⁻: a ladder term carries no 𝒯 parity of its own and
+        // pairs with its partner, so the whole operator is compared with its image.
+        if sym.has_time_reversal && self.mentions_spin_ladder(root) {
+            let message = match self.time_reversal_invariant(root) {
+                Some(true) => None,
+                Some(false) => Some(format!(
+                    "`{target}` is not invariant under the time reversal in `{sym_name}`: its image Θ{target}Θ⁻¹ is a different operator"
+                )),
+                None => Some(format!(
+                    "`{target}` contains spin ladder components, whose time reversal is not decided here"
+                )),
+            };
+            if let Some(message) = message {
+                self.diagnostics.push(
+                    Diagnostic::error(DiagCode::E0520, message)
+                        .with_primary_label(span, "time-reversal invariance not verified")
+                        .with_help("Θ S^± Θ⁻¹ = −S^∓: pair every ladder term with its partner, or write it with Sˣ, Sʸ"),
+                );
+                ok = false;
+            }
+        }
+        // Whether time reversal fixes the whole operator: then an antilinear element of the
+        // spin group fixes it exactly when its unitary part does.
+        let time_reversal_fixed = spin_group.as_ref().is_some_and(|g| g.has_antilinear())
+            && self.mentions_vector_component(root)
+            && self.time_reversal_invariant(root) == Some(true);
         for id in summands {
             let strict = self.strict_of(id);
             let label = self.short_term_label(self.summand_core(id));
@@ -729,6 +821,27 @@ impl Elaborator {
                 let qty = weyl_types::Quantity::Expectation(tensor);
                 let total = 3usize.pow(qty.rank() as u32);
                 let fixed = group.independent_components(&qty);
+                // The strict indices of a Cartesian component keep no axis, so it is
+                // decided axis by axis: fixed when every element fixes its axis (Sᶻ under
+                // rotations about z), undecided otherwise, since signs may still cancel
+                // in a product.
+                if self.mentions_vector_component(id)
+                    && !(fixed == total
+                        && self.vector_components_fixed(id, group, time_reversal_fixed))
+                {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            DiagCode::E0520,
+                            format!(
+                                "term `{label}` is built from Cartesian components of a vector field, whose rotation under spin group `{sym_name}` is not decided"
+                            ),
+                        )
+                        .with_primary_label(span, "invariance not verified")
+                        .with_help("declare an explicit action on a finite cluster to decide it exactly"),
+                    );
+                    ok = false;
+                    continue;
+                }
                 if fixed != total {
                     self.diagnostics.push(
                         Diagnostic::error(

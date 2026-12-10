@@ -356,9 +356,14 @@ fn fermion_hermiticity_and_commutators_are_decided_by_normal_form() {
         codes("define K ≔ Σ_i (t c†_i c_{i+1} − t c†_{i+1} c_i)\nclaim K : Hermitian"),
         vec![DiagCode::E0301]
     );
-    // An imaginary coupling flips the requirement.
+    // A bound index is a dummy: Σ_i and Σ_j sum the same terms.
     assert_eq!(
-        codes("define K ≔ Σ_i (i t c†_i c_{i+1} − i t c†_{i+1} c_i)\nclaim K : Hermitian"),
+        codes("define K ≔ Σ_i c†_i c_{i+1} + Σ_j c†_{j+1} c_j\nclaim K : Hermitian"),
+        none
+    );
+    // An imaginary coupling flips the requirement. (Under `Σ_i`, `i` is the index.)
+    assert_eq!(
+        codes("define K ≔ Σ_j (i t c†_j c_{j+1} − i t c†_{j+1} c_j)\nclaim K : Hermitian"),
         none
     );
     // A nearest-neighbour interaction is Hermitian and local.
@@ -384,8 +389,47 @@ fn fermion_hermiticity_and_commutators_are_decided_by_normal_form() {
     // {c_i, c†_j} = 0 for different modes, 1 for the same.
     assert_eq!(codes("claim [c_i, c†_j]₊ = 0"), none);
     assert_eq!(codes("claim [c_i, c†_i]₊ = 0"), vec![DiagCode::E0340]);
-    // Neighbouring sites are different modes.
+    // Neighbouring sites are different modes; a lattice of unknown length is taken long
+    // enough to keep the distinct sites of a claim apart.
     assert_eq!(codes("claim [c_i, c†_{i+1}]₊ = 0"), none);
+    let on = |lattice: &str, body: &str| -> Vec<DiagCode> {
+        check(&format!("given Λ : {lattice}\ngiven c : fermion on vertices(Λ)\ngiven S : spin-1/2 on vertices(Λ)\n{body}\n"))
+            .iter()
+            .map(|d| d.code)
+            .collect()
+    };
+    assert_eq!(on("open chain", "claim [c_i, c†_{i+1}]₊ = 0"), none);
+    // On a ring of unknown length `i` and `i + 4` are distinct sites; on a ring of known
+    // length they coincide when the length divides 4.
+    assert_eq!(on("ring", "claim [Sˣ_i, Sʸ_{i+4}] = 0"), none);
+    assert_eq!(on("ring of 5 sites", "claim [Sˣ_i, Sʸ_{i+4}] = 0"), none);
+    assert_eq!(
+        on("ring of 4 sites", "claim [Sˣ_i, Sʸ_{i+4}] = 0"),
+        vec![DiagCode::E0340]
+    );
+    assert_eq!(on("ring of 4 sites", "claim [Sᶻ_i, Sᶻ_{i+4}] = 0"), none);
+    // A Pauli bracket is typed on the ring's representatives: `[σˣ_1, σʸ_5]` is
+    // `2i σᶻ_1` on four sites, an anti-Hermitian operator rather than zero.
+    let ring4 = |body: &str| -> Vec<DiagCode> {
+        check(&format!(
+            "given Λ : ring of 4 sites\ngiven σ : qubit on vertices(Λ)\n{body}\n"
+        ))
+        .iter()
+        .map(|d| d.code)
+        .collect()
+    };
+    assert_eq!(
+        ring4("define H ≔ [σˣ_1, σʸ_5]\nclaim H : Hermitian"),
+        vec![DiagCode::E0301]
+    );
+    assert_eq!(
+        ring4("define H ≔ i [σˣ_1, σʸ_5]\nclaim H : Hermitian"),
+        none
+    );
+    assert_eq!(
+        ring4("define H ≔ Σ_j i [σˣ_j, σʸ_{j+4}]\nclaim H : Hermitian"),
+        none
+    );
 }
 
 #[test]
@@ -467,6 +511,844 @@ fn boson_and_majorana_claims_are_decided_by_normal_form() {
     );
 }
 
+const SPIN_PARA: &str = include_str!("../../../examples/spin_parafermion_algebra.weyl");
+
+/// Spin-S and ℤ_N parafermion fields join the same normal form: every claim of the
+/// example is computed, and each has a rejected mutation.
+#[test]
+fn spin_and_parafermion_claims_are_decided_by_normal_form() {
+    let codes = |src: &str| -> Vec<DiagCode> { check(src).iter().map(|d| d.code).collect() };
+    assert_eq!(codes(SPIN_PARA), Vec::<DiagCode>::new());
+    let mutated = |from: &str, to: &str| {
+        assert!(
+            SPIN_PARA.contains(from),
+            "the example no longer contains `{from}`"
+        );
+        codes(&SPIN_PARA.replace(from, to))
+    };
+    let e0340 = [DiagCode::E0340];
+    // su(2): [Sˣ, Sʸ] = i Sᶻ, [S⁺, S⁻] = 2Sᶻ, S² = S(S+1); different sites commute.
+    // Without the `i` the claim also breaks 𝒯 parity: Sˣ Sʸ is 𝒯-even, Sᶻ 𝒯-odd.
+    assert_eq!(
+        mutated("= i Sᶻ_i", "= Sᶻ_i"),
+        [DiagCode::E0520, DiagCode::E0340]
+    );
+    assert_eq!(mutated("= 2 Sᶻ_i", "= Sᶻ_i"), e0340);
+    assert_eq!(mutated("[Sᶻ_i, S⁺_j]", "[Sᶻ_i, S⁺_i]"), e0340);
+    assert_eq!(mutated("Sᶻ_i Sᶻ_i = 2", "Sᶻ_i Sᶻ_i = 3/4"), e0340);
+    // The Casimir follows the declared spin.
+    assert_eq!(mutated("spin-1 on", "spin-3/2 on"), e0340);
+    assert_eq!(
+        codes(
+            &SPIN_PARA
+                .replace("spin-1 on", "spin-3/2 on")
+                .replace("Sᶻ_i Sᶻ_i = 2", "Sᶻ_i Sᶻ_i = 15/4")
+        ),
+        Vec::<DiagCode>::new()
+    );
+    // ℤ_3: χ³ = 1, χ† = χ², (χ_i χ_j)³ = 1 but χ_i χ_j ≠ χ_j χ_i.
+    assert_eq!(mutated("χ_i χ_i χ_i = 1", "χ²_i = 1"), e0340);
+    // A bare field name is its generator at the default site, so its rules apply.
+    assert_eq!(mutated("χ_i χ_i χ_i = 1", "χ³ = 1"), []);
+    assert_eq!(mutated("χ_i χ_i χ_i = 1", "χ³ = 2"), e0340);
+    assert_eq!(mutated("χ_i χ_i χ_i = 1", "χ = 2"), e0340);
+    // A generator acts on one site: a second subscript is not dropped.
+    assert_eq!(
+        mutated("Sᶻ_i Sᶻ_i = 2", "Sᶻ_{i}_{i} Sᶻ_i = 2"),
+        [DiagCode::E0201]
+    );
+    assert_eq!(mutated("χ†_i = χ_i χ_i", "χ†_i = χ_i"), e0340);
+    assert_eq!(
+        mutated("χ_i χ_j χ_i χ_j χ_i χ_j = 1", "χ_i χ_j = χ_j χ_i"),
+        e0340
+    );
+    assert_eq!(mutated("[χ_i, S⁺_j]", "[χ_i, χ_j]"), e0340);
+    // Exchange phases follow the lattice: χ_a χ_b χ_a† χ_b† is ω for a < b and ω̄ for
+    // a > b, whichever site is written first.
+    assert_eq!(mutated("= χ_2 χ_3 χ†_2 χ†_3", "= χ_3 χ_2 χ†_3 χ†_2"), e0340);
+    assert_eq!(
+        mutated(
+            "χ_i χ_{i+1} χ†_i χ†_{i+1} = χ_2 χ_3",
+            "χ_2 χ_1 χ†_2 χ†_1 = χ_3 χ_4"
+        ),
+        e0340
+    );
+    // Symbolic sites of different labels are in either order; a claim must hold in both.
+    assert_eq!(mutated("= χ_2 χ_3 χ†_2 χ†_3", "= χ_j χ_k χ†_j χ†_k"), e0340);
+    // A third label may sit between two others: χ_i χ†_j commutes with χ_k only when k is
+    // outside [i, j], and with χ_j only when j is not i + 1.
+    assert_eq!(mutated("[χ_i, S⁺_j]", "[χ_i χ†_j, χ_k]"), e0340);
+    assert_eq!(mutated("[χ_i, S⁺_j]", "[χ_i χ†_{i+2}, χ_j]"), e0340);
+    // Integer sites leave no room between i and i + 1, so this one holds.
+    assert_eq!(
+        mutated("[χ_i, S⁺_j]", "[χ_i χ†_{i+1}, χ_j]"),
+        Vec::<DiagCode>::new()
+    );
+    let order_note = check(&SPIN_PARA.replace("= χ_2 χ_3 χ†_2 χ†_3", "= χ_j χ_k χ†_j χ†_k"));
+    assert!(
+        order_note[0]
+            .notes
+            .iter()
+            .any(|n| n.contains("relative orders")),
+        "{:?}",
+        order_note[0]
+    );
+    // A ℤ_N-charged term is the parafermion analogue of odd fermion parity.
+    assert_eq!(
+        mutated(
+            "define H   ≔ H_S + H_χ",
+            "define H   ≔ H_S + H_χ + f Σ_i (χ_i + χ†_i)"
+        ),
+        [DiagCode::E0305]
+    );
+    // On a ring the closing bond puts `i + 1` before `i`, where the exchange phase of
+    // `χ_i χ_{i+1}` is conjugated: the claim holds on the open chain only.
+    assert_eq!(
+        mutated("open chain of 8 sites", "ring of 8 sites"),
+        [DiagCode::E0340]
+    );
+    // A shift by the period is the same site; a claim false in every order is refuted.
+    assert_eq!(
+        codes(
+            "model  R\n\ngiven  Λ : ring of 4 sites\ngiven  χ : ℤ_3 parafermion on vertices(Λ)\n\n\
+             claim  χ_{i+4} χ_{i+1} = χ_i χ_{i+1}\nclaim  χ_i χ_{i+1} = χ_{i+1} χ_i\n"
+        ),
+        [DiagCode::E0340]
+    );
+    // The relations follow the declared N.
+    assert_eq!(
+        mutated("ℤ_3 parafermion", "ℤ₄ parafermion"),
+        [DiagCode::E0340; 3]
+    );
+    // Hermiticity needs the conjugate hop.
+    assert_eq!(mutated(" + χ†_{i+1} χ_i)", ")"), [DiagCode::E0301]);
+    // Declarations: one ℤ_N per program, an order is required, components are named.
+    assert_eq!(
+        mutated(
+            "given  J, D",
+            "given  ψ : ℤ_5 parafermion on vertices(Λ)\ngiven  J, D"
+        ),
+        [DiagCode::E0101]
+    );
+    assert_eq!(mutated("ℤ_3 parafermion", "parafermion"), [DiagCode::E0101]);
+    // A clashing ℤ_N field keeps its type but has no normal form with the others.
+    let clash = SPIN_PARA
+        .replace(
+            "given  J, D",
+            "given  ψ : ℤ_5 parafermion on vertices(Λ)\ngiven  J, D",
+        )
+        .replace("[χ_i, S⁺_j] = 0", "[χ_i, ψ_j] = 0");
+    assert!(codes(&clash).contains(&DiagCode::E0101));
+    // N and S are bounded.
+    assert_eq!(
+        mutated("ℤ_3 parafermion", "ℤ_1000 parafermion"),
+        [DiagCode::E0101]
+    );
+    assert!(mutated("spin-1 on", "spin-5000 on").contains(&DiagCode::E0101));
+    // The whole label is the spin: `spin-1.5` is not read as spin-1.
+    assert!(mutated("spin-1 on", "spin-1.5 on").contains(&DiagCode::E0101));
+    assert!(mutated("spin-1 on", "spin-3/4 on").contains(&DiagCode::E0101));
+    // Powers: one superscript run may carry a spin component and a power; a power of a
+    // parafermion is an integer.
+    assert_eq!(
+        mutated("Sˣ_i Sˣ_i + Sʸ_i Sʸ_i + Sᶻ_i Sᶻ_i", "Sˣ²_i + Sʸ²_i + Sᶻ²_i"),
+        Vec::<DiagCode>::new()
+    );
+    assert_eq!(
+        mutated("χ_i χ_i χ_i = 1", "χ³_i = 1"),
+        Vec::<DiagCode>::new()
+    );
+    assert!(mutated("χ_i χ_i χ_i = 1", "χˣ_i = χ_i").contains(&DiagCode::E0101));
+    // Sites of a family keep their index: χ_{d_i} and χ_{d_j} are different sites.
+    assert_eq!(
+        mutated(
+            "χ_i χ_j χ_i χ_j χ_i χ_j = 1",
+            "χ_{d_i} χ_{d_j} = χ_{d_j} χ_{d_i}"
+        ),
+        e0340
+    );
+    assert_eq!(mutated("[Sᶻ_i, S⁺_j]", "[Sʷ_i, S⁺_j]"), [DiagCode::E0101]);
+    // A parafermion power is its residue mod N, beyond any exponent limit.
+    assert_eq!(
+        mutated("χ_i χ_i χ_i = 1", "χ¹⁰⁰_i = χ_i"),
+        Vec::<DiagCode>::new()
+    );
+    assert_eq!(mutated("χ_i χ_i χ_i = 1", "χ¹⁰⁰_i = 1"), e0340);
+    // Even powers of a spin keep acting on their site.
+    assert_eq!(
+        mutated("D Σ_i Sᶻ_i Sᶻ_i", "D Σ_i Sᶻ²_i"),
+        Vec::<DiagCode>::new()
+    );
+    assert!(mutated("D Σ_i Sᶻ_i Sᶻ_i", "D Σ_i Sᶻ²_i Sᶻ²_{i+7}").contains(&DiagCode::E0303));
+    // A neutral term elsewhere does not hide a charged mode part.
+    assert!(
+        mutated(
+            "define H   ≔ H_S + H_χ",
+            "define A   ≔ χ_0 + χ†_0\ndefine H   ≔ H_S + H_χ + A + σˣ_1"
+        )
+        .contains(&DiagCode::E0305)
+    );
+    // ℤ₂ parafermions are Majorana modes, odd against fermions.
+    let program = |n: u32, body: &str| {
+        codes(&format!(
+            "model  Parafermion chain\n\ngiven  Λ : open chain of 12 sites\n\
+             given  χ : ℤ_{n} parafermion on vertices(Λ)\ngiven  c : fermion on vertices(Λ)\n\
+             given  γ : Majorana on vertices(Λ)\ngiven  σ : qubit on vertices(Λ)\n\
+             given  t : real number\n\n{body}\n"
+        ))
+    };
+    // ℤ₂ parafermions are Majorana modes, odd against fermions: i γ χ is an even coupling.
+    assert_eq!(program(2, "claim  [χ_0, c_1]₊ = 0"), Vec::<DiagCode>::new());
+    assert_eq!(program(2, "claim  [χ_0, c_1] = 0"), [DiagCode::E0306]);
+    assert_eq!(program(2, "claim  χ_0 χ_0 = 1"), Vec::<DiagCode>::new());
+    assert_eq!(
+        program(2, "define K ≔ i t γ_0 χ_0\nclaim  K : Hermitian, local"),
+        Vec::<DiagCode>::new()
+    );
+    // A Pauli factor is neutral: it does not hide the ℤ₃ charge of the modes it multiplies.
+    assert!(
+        program(
+            3,
+            "define K ≔ σˣ_1 (χ_0 + χ†_0)\nclaim  K : Hermitian, local"
+        )
+        .contains(&DiagCode::E0305)
+    );
+    // Pauli factors are exact: σˣ A − σᶻ A does not cancel, σˣ A − σˣ A does.
+    let charged = |k: &str| {
+        program(
+            3,
+            &format!("define A ≔ χ_0 + χ†_0\ndefine K ≔ {k}\nclaim  K : Hermitian, local"),
+        )
+    };
+    assert!(charged("σˣ_1 A − σᶻ_1 A").contains(&DiagCode::E0305));
+    assert!(!charged("σˣ_1 A − σˣ_1 A + σᶻ_1").contains(&DiagCode::E0305));
+    assert!(!charged("σˣ_1 σʸ_1 σᶻ_1 − i").contains(&DiagCode::E0305));
+    // A sum keeps its domain: Σ_i A − A is (|Λ| − 1) A.
+    assert!(charged("Σ_i A − A").contains(&DiagCode::E0305));
+    assert!(
+        !charged("Σ_i (χ_i χ†_{i+1} + χ_{i+1} χ†_i) − Σ_i (χ_i χ†_{i+1} + χ_{i+1} χ†_i)")
+            .contains(&DiagCode::E0305)
+    );
+    assert!(
+        !charged("Σ_i (χ_i χ†_{i+1} + χ_{i+1} χ†_i) − Σ_j (χ_j χ†_{j+1} + χ_{j+1} χ†_j)")
+            .contains(&DiagCode::E0305)
+    );
+    // A product past the normal-form budget is neutral when no parafermion occurs in it.
+    let wide = (0..9)
+        .map(|k| format!("(σˣ_{k} + σᶻ_{k})"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        !program(
+            3,
+            &format!("define X ≔ {wide}\ndefine K ≔ X X\nclaim  K : Hermitian")
+        )
+        .contains(&DiagCode::E0305)
+    );
+    // Large spins: a product past the normal-form budget falls back to the type rules
+    // instead of expanding 128⁴ words, which cannot exchange two spin factors.
+    assert_eq!(
+        codes(
+            "model  Big spin\n\ngiven  Λ : open chain of 12 sites\ngiven  S : spin-32 on vertices(Λ)\n\n\
+             define K ≔ Sˣ_0 Sˣ_1 Sˣ_2 Sˣ_3\nclaim  K : Hermitian, local\n",
+        ),
+        vec![DiagCode::E0301]
+    );
+    // Shared definitions are normalized once, not once per occurrence.
+    let level = |k: u8| {
+        format!(
+            "A{}{}",
+            char::from(b'a' + k / 26),
+            char::from(b'a' + k % 26)
+        )
+    };
+    let doubling: String = (1..=48)
+        .map(|k| {
+            format!(
+                "define {} ≔ {} + {}\n",
+                level(k),
+                level(k - 1),
+                level(k - 1)
+            )
+        })
+        .collect();
+    for seed in ["σˣ_0", "c†_0 c_0", "χ_0 χ†_0"] {
+        assert_eq!(
+            program(
+                3,
+                &format!(
+                    "define {} ≔ {seed}\n{doubling}claim  {} : Hermitian, local",
+                    level(0),
+                    level(48)
+                )
+            ),
+            Vec::<DiagCode>::new(),
+            "{seed}"
+        );
+    }
+    // Reduced powers of a generator normalize at every order; χᴺ = 1 acts on no site.
+    assert_eq!(program(19, "claim  χ¹⁸_0 = χ†_0"), Vec::<DiagCode>::new());
+    assert_eq!(program(19, "claim  χ¹⁸_0 = χ_0"), e0340);
+    assert_eq!(
+        program(3, "define K ≔ t χ³_0 c†_9 c_9\nclaim  K : Hermitian, local"),
+        Vec::<DiagCode>::new()
+    );
+    // A spin component is 𝒯-odd; its products compare by parity, not by O(3) rank.
+    let spin = |body: &str| {
+        codes(&format!(
+            "model  Spin chain\n\ngiven  Λ : open chain of 12 sites\n\
+             given  S : spin-1 on vertices(Λ)\ngiven  σ : spin-½ on vertices(Λ)\n\
+             given  𝒢 : symmetry group with time reversal\n\n{body}\n"
+        ))
+    };
+    assert_eq!(
+        spin("define H ≔ Σ_i Sᶻ_i Sᶻ_{i+1}\nclaim  H : invariant under 𝒢"),
+        Vec::<DiagCode>::new()
+    );
+    assert_eq!(
+        spin("define H ≔ Σ_i Sᶻ_i\nclaim  H : invariant under 𝒢"),
+        [DiagCode::E0520]
+    );
+    assert_eq!(
+        spin("claim  [Sˣ_0, Sʸ_0] = i Sᶻ_0\nclaim  [σˣ_0, σʸ_0] = 2 i σᶻ_0"),
+        Vec::<DiagCode>::new()
+    );
+    // A Pauli factor beside a spin is part of the normal form: [A², Sˣ] ≠ 0 is caught.
+    assert_eq!(
+        spin("define A ≔ σˣ_0 Sᶻ_0\nclaim  [A A, Sˣ_0] = 0"),
+        [DiagCode::E0340]
+    );
+    assert_eq!(
+        spin("define A ≔ σˣ_0 Sᶻ_0\nclaim  [A, Sᶻ_0] = 0"),
+        Vec::<DiagCode>::new()
+    );
+    // 𝒯 maps S⁺ to −S⁻: a ladder term is 𝒯-invariant only beside its partner, and the
+    // whole operator is compared with its image.
+    for (body, expected) in [
+        ("S⁺_0", vec![DiagCode::E0520]),
+        ("S⁺_0 S⁻_1", vec![DiagCode::E0520]),
+        ("S⁺_0 S⁻_1 + S⁻_0 S⁺_1 + Sᶻ_0 Sᶻ_1", vec![]),
+        ("i (S⁺_0 S⁻_1 − S⁻_0 S⁺_1)", vec![]),
+        ("i (S⁺_0 S⁻_1 + S⁻_0 S⁺_1)", vec![DiagCode::E0520]),
+    ] {
+        assert_eq!(
+            spin(&format!("define A ≔ {body}\nclaim  A : invariant under 𝒢")),
+            expected,
+            "{body}"
+        );
+    }
+    // A 𝒯-odd coupling flips sign with its operator; past the term budget the image is
+    // undecided, not compared.
+    let field = |body: &str| {
+        codes(&format!(
+            "model  Spin chain\n\ngiven  Λ : open chain of 12 sites\n\
+             given  S : spin-1 on vertices(Λ)\ngiven  h : energy, 𝒯-odd\ngiven  t : energy\n\
+             given  𝒢 : symmetry group with time reversal\n\n\
+             define A ≔ {body}\nclaim  A : invariant under 𝒢\n"
+        ))
+    };
+    assert_eq!(field("h (S⁺_0 + S⁻_0)"), Vec::<DiagCode>::new());
+    assert_eq!(field("t (S⁺_0 + S⁻_0)"), [DiagCode::E0520]);
+    let ladders: String = (0..11).map(|j| format!("S⁺_{j} S⁻_{j} ")).collect();
+    assert_eq!(field(&format!("S⁺_11 {ladders}")), [DiagCode::E0520]);
+    // A sum's bound index may be the other site: Σ_j [Sˣ_j, Sʸ_1] = i Sᶻ_1, not zero.
+    assert_eq!(spin("claim  Σ_j [Sˣ_j, Sʸ_1] = 0"), [DiagCode::E0340]);
+    assert_eq!(
+        spin("claim  Σ_j [Sˣ_j, Sʸ_1] = i Sᶻ_1"),
+        Vec::<DiagCode>::new()
+    );
+    // The sum is written out over the 12 sites, so the right side is exact.
+    assert_eq!(spin("claim  Σ_j [Sˣ_j, Sʸ_1] = i Sˣ_1"), [DiagCode::E0340]);
+    assert_eq!(
+        spin("claim  [Σ_j Sᶻ_j, S⁺_3] = S⁺_3"),
+        Vec::<DiagCode>::new()
+    );
+    // A free site, or one off the chain, may be missed by the written-out sum: undecided.
+    assert_eq!(spin("claim  Σ_j [Sˣ_j, Sʸ_i] = i Sᶻ_i"), [DiagCode::E0340]);
+    assert_eq!(spin("claim  Σ_j [Sˣ_j, Sʸ_0] = i Sᶻ_0"), [DiagCode::E0340]);
+    // A bracket of two spins past the normal-form budget is undecided, not accepted.
+    assert_eq!(
+        codes(
+            "model  Big spin\n\ngiven  Λ : open chain of 4 sites\ngiven  S : spin-32 on vertices(Λ)\n\n\
+             claim  [Sˣ_0, Sʸ_0] = 0\n",
+        ),
+        [DiagCode::E0340]
+    );
+    // A Cartesian component of a vector field is decided axis by axis: fixed when every
+    // element fixes its axis, undecided when one moves it.
+    let spin_group = |group: &str, body: &str| {
+        codes(&format!(
+            "model  Spin group\n\ngiven  Λ : open chain of 4 sites\ngiven  S : spin-1 on vertices(Λ)\n\
+             given  𝒮 : spin group generated by {group}\n\n\
+             define A ≔ {body}\nclaim  A : invariant under 𝒮\n"
+        ))
+    };
+    for body in ["Sˣ_0", "S⁺_0", "Sˣ_0 Sˣ_1"] {
+        assert_eq!(spin_group("[C₂z ‖ C₂z]", body), [DiagCode::E0520], "{body}");
+    }
+    for body in ["Sᶻ_0", "Sᶻ_0 Sᶻ_1"] {
+        assert_eq!(
+            spin_group("[C₂z ‖ C₂z]", body),
+            Vec::<DiagCode>::new(),
+            "{body}"
+        );
+    }
+    for body in ["Sˣ_0", "S⁺_0", "Sᶻ_0"] {
+        assert_eq!(
+            spin_group("[E ‖ E]", body),
+            Vec::<DiagCode>::new(),
+            "{body}"
+        );
+    }
+    assert_eq!(spin_group("[C₂x ‖ E]", "Sᶻ_0"), [DiagCode::E0520]);
+    assert_eq!(spin_group("[C₂x ‖ E]", "Sˣ_0"), Vec::<DiagCode>::new());
+    // Under a spin group of time reversal alone, a component term is decided by the
+    // unitary part of each element once time reversal fixes the whole operator.
+    for body in ["S⁺_0 S⁻_1 + S⁻_0 S⁺_1", "Sᶻ_0 Sᶻ_1"] {
+        assert_eq!(
+            spin_group("[𝒯_s ‖ 𝒯_r]", body),
+            Vec::<DiagCode>::new(),
+            "{body}"
+        );
+    }
+    assert_eq!(spin_group("[𝒯_s ‖ 𝒯_r]", "Sᶻ_0"), [DiagCode::E0520]);
+    // A spin label on a particle names its multiplet: a spin-1 boson is a boson.
+    let boson = |claim: &str| {
+        codes(&format!(
+            "model  Bosons\n\ngiven  Λ : open chain of 4 sites\ngiven  a : spin-1 boson on vertices(Λ)\n\n{claim}\n"
+        ))
+    };
+    assert_eq!(boson("claim  [a_0, a†_0] = 1"), Vec::<DiagCode>::new());
+    assert_eq!(boson("claim  [a_0, a†_0] = 0"), [DiagCode::E0340]);
+    assert_eq!(
+        codes(
+            "model  Bosons\n\ngiven  Λ : open chain of 4 sites\ngiven  a : bosonic mode on vertices(Λ)\n\n\
+             claim  [a_0, a†_0] = 1\n"
+        ),
+        Vec::<DiagCode>::new()
+    );
+    // On a ring of known length, i + 4 and 5 are i and 1 again, for every algebra.
+    let alias = |claim: &str| {
+        codes(&format!(
+            "model  Ring\n\ngiven  Λ : ring of 4 sites\ngiven  S : spin-1 on vertices(Λ)\n\
+             given  χ : ℤ_3 parafermion on vertices(Λ)\n\n{claim}\n"
+        ))
+    };
+    assert_eq!(alias("claim  [Sˣ_i, Sʸ_{i+4}] = 0"), [DiagCode::E0340]);
+    assert_eq!(alias("claim  [Sˣ_1, Sʸ_5] = 0"), [DiagCode::E0340]);
+    assert_eq!(alias("claim  χ_5 χ_2 = χ_1 χ_2"), Vec::<DiagCode>::new());
+    // Each field wraps with the period of its own lattice; an open chain does not wrap.
+    let mixed = |claim: &str| {
+        codes(&format!(
+            "model  Mixed\n\ngiven  Λ : ring of 4 sites\ngiven  Μ : open chain of 6 sites\n\
+             given  S : spin-1 on vertices(Λ)\ngiven  T : spin-1 on vertices(Μ)\n\n{claim}\n"
+        ))
+    };
+    assert_eq!(mixed("claim  [Sˣ_i, Sʸ_{i+4}] = 0"), [DiagCode::E0340]);
+    assert_eq!(mixed("claim  [Tˣ_1, Tʸ_5] = 0"), Vec::<DiagCode>::new());
+    // Two qubit fields at one site are independent qubits.
+    let qubits = |claim: &str| {
+        codes(&format!(
+            "model  Q\n\ngiven  Λ : open chain of 4 sites\ngiven  σ : qubit\ngiven  τ : qubit\n\
+             given  S : spin-1 on vertices(Λ)\n\n{claim}\n"
+        ))
+    };
+    assert_eq!(qubits("claim  [σˣ_0 τˣ_0, σᶻ_0] = 0"), [DiagCode::E0340]);
+    assert_eq!(qubits("claim  [σˣ_0, τᶻ_0] = 0"), Vec::<DiagCode>::new());
+    assert_eq!(
+        qubits("claim  [σˣ_0 Sᶻ_1, τᶻ_0] = 0"),
+        Vec::<DiagCode>::new()
+    );
+    // A defined second qubit squares to a scalar.
+    assert_eq!(
+        qubits("define A ≔ τˣ_1\nclaim  A A = 1"),
+        Vec::<DiagCode>::new()
+    );
+    // A power applies to a parenthesized operator, also when spaced; a script left over
+    // after a claim's expression is an error, not dropped.
+    let powers = |claim: &str| {
+        codes(&format!(
+            "model  P\n\ngiven  Λ : open chain of 4 sites\ngiven  S : spin-1 on vertices(Λ)\n\
+             given  χ : ℤ_3 parafermion on vertices(Λ)\n\n{claim}\n"
+        ))
+    };
+    assert_eq!(powers("claim  (Sˣ_1)² = (Sᶻ_1)²"), [DiagCode::E0340]);
+    assert_eq!(powers("claim  (Sˣ_1)⁴ = (Sˣ_1)²"), Vec::<DiagCode>::new());
+    assert_eq!(
+        powers("claim  (Sˣ_1 Sʸ_2)† = Sʸ_2 Sˣ_1"),
+        Vec::<DiagCode>::new()
+    );
+    assert_eq!(powers("claim  (χ_1 χ_2)³ = 1"), Vec::<DiagCode>::new());
+    assert_eq!(
+        powers("define A ≔ (Sˣ_1)²\nclaim  A = 2"),
+        [DiagCode::E0340]
+    );
+    assert_eq!(powers("claim  Sˣ_1 ^ 2 = Sᶻ_1 ^ 2"), [DiagCode::E0340]);
+    assert_eq!(powers("claim  Sˣ_1 ^ 3 = Sˣ_1"), Vec::<DiagCode>::new());
+    assert_eq!(powers("claim  Sˣ_1 = Sˣ_1 ²"), [DiagCode::E0002]);
+    assert!(powers("claim  (Sˣ_1)ᵃ = 1").contains(&DiagCode::E0002));
+    // A spin power past the normal-form budget is undecided, not compared.
+    assert_eq!(powers("claim  Sˣ¹⁸_1 = Sᶻ¹⁸_1"), [DiagCode::E0340]);
+    // An open chain bounds a symbolic site: i + 1 is never 1, so χ_1 comes first.
+    assert_eq!(
+        powers("claim  χ_1 χ_{i+1} χ†_1 χ†_{i+1} = χ_1 χ_2 χ†_1 χ†_2"),
+        Vec::<DiagCode>::new()
+    );
+    // With 2 and 3 taken, no site of a 4-site chain is left for i and i + 1: no order is
+    // realizable, and the claim is undecided rather than vacuously true.
+    assert_eq!(
+        powers("claim  χ_i χ_{i+1} χ†_i χ†_{i+1} = χ_3 χ_2 χ†_3 χ†_2"),
+        [DiagCode::E0340]
+    );
+    // A spaced power on a parafermion or a defined operator is not dropped.
+    assert_eq!(powers("claim  χ_1 ^ 2 ^ 2 = χ_1 χ_1"), [DiagCode::E0340]);
+    assert_eq!(powers("claim  χ_1 ^ 2 ^ 2 = χ_1"), Vec::<DiagCode>::new());
+    let qubit = |claim: &str| {
+        codes(&format!(
+            "model  Q\n\ngiven  Λ : open chain of 4 sites\ngiven  σ : qubit on vertices(Λ)\n\n{claim}\n"
+        ))
+    };
+    assert_eq!(qubit("claim  σˣ_1 ^ 2 = σˣ_1"), [DiagCode::E0340]);
+    assert_eq!(qubit("claim  σˣ_1 ^ 2 = 1"), Vec::<DiagCode>::new());
+    assert_eq!(
+        qubit("define H₀ ≔ σˣ_1\nclaim  H₀² = H₀"),
+        [DiagCode::E0340]
+    );
+    assert_eq!(
+        qubit("define H₀ ≔ σˣ_1\nclaim  H₀² = 1"),
+        Vec::<DiagCode>::new()
+    );
+    // A family member is its body at the member's site; numeric offsets fold.
+    let family = |claim: &str| {
+        powers(&format!(
+            "define A_v ≔ Sˣ_v Sᶻ_{{v+1}} for v ∈ vertices(Λ)\n{claim}"
+        ))
+    };
+    assert_eq!(family("claim  A_1 ^ 2 ^ 2 = A_1"), [DiagCode::E0340]);
+    assert_eq!(family("claim  A_1 ^ 3 = A_1"), Vec::<DiagCode>::new());
+    assert_eq!(
+        family("claim  A_1 A_2 = Sˣ_1 Sᶻ_2 Sˣ_2 Sᶻ_3"),
+        Vec::<DiagCode>::new()
+    );
+    assert_eq!(
+        family("claim  A_1 A_2 = Sˣ_1 Sˣ_2 Sᶻ_2 Sᶻ_3"),
+        [DiagCode::E0340]
+    );
+    // A power written before the subscript is kept, a literal base is a number, and a
+    // superscript that is not an integer is rejected rather than dropped.
+    assert_eq!(powers("claim  χ^{2}^{2}_1 = χ_1"), Vec::<DiagCode>::new());
+    assert_eq!(powers("claim  χ^{2}^{2}_1 = χ_1 χ_1"), [DiagCode::E0340]);
+    assert_eq!(powers("claim  2 ^ 3 Sᶻ_1 = 8 Sᶻ_1"), Vec::<DiagCode>::new());
+    assert_eq!(powers("claim  2 ^ 3 Sᶻ_1 = 4 Sᶻ_1"), [DiagCode::E0340]);
+    assert!(powers("claim  χ^{a}_1 = χ_1").contains(&DiagCode::E0101));
+    assert_eq!(qubit("claim  σ^{x}^{2}_1 = σˣ_1"), [DiagCode::E0340]);
+    // Powers stop at the longest declared name: with `A²` declared, `A² ^ 3` is (A²)³.
+    assert_eq!(
+        qubit("define A ≔ σˣ_1\ndefine A² ≔ σᶻ_1\nclaim  A² ^ 3 = A²"),
+        Vec::<DiagCode>::new()
+    );
+    assert_eq!(
+        qubit("define A ≔ σˣ_1\ndefine A² ≔ σᶻ_1\nclaim  A² ^ 3 = 1"),
+        [DiagCode::E0340]
+    );
+    // A symbolic offset on a long ring keeps its small representative.
+    let long_ring = |claim: &str| {
+        codes(&format!(
+            "model  R\n\ngiven  Λ : ring of 2048 sites\ngiven  a : boson on vertices(Λ)\n\n{claim}\n"
+        ))
+    };
+    assert_eq!(
+        long_ring("claim  [a_{i-1}, a†_{i+2047}] = 1"),
+        Vec::<DiagCode>::new()
+    );
+    assert_eq!(long_ring("claim  [a_{i-1}, a†_i] = 1"), [DiagCode::E0340]);
+    // A power of an adjoint parafermion reduces modulo N; a site past i64 is no mode.
+    assert_eq!(powers("claim  χ†_1 ^ 1000 = χ†_1"), Vec::<DiagCode>::new());
+    assert_eq!(powers("claim  χ†_1 ^ 1000 = χ_1"), [DiagCode::E0340]);
+    assert_eq!(
+        powers("claim  χ_{-9223372036854775808} = χ_1"),
+        [DiagCode::E0340]
+    );
+    // The finite Pauli normal form wraps concrete sites on a ring of known length.
+    let qubit_ring = |claim: &str| {
+        codes(&format!(
+            "model  Q\n\ngiven  Λ : ring of 4 sites\ngiven  σ : qubit on vertices(Λ)\n\n{claim}\n"
+        ))
+    };
+    assert_eq!(qubit_ring("claim  σˣ_1 = σˣ_5"), Vec::<DiagCode>::new());
+    assert_eq!(qubit_ring("claim  σˣ_1 = σˣ_6"), [DiagCode::E0340]);
+    assert_eq!(
+        qubit_ring("define K ≔ σˣ_1 σʸ_5\nclaim  K : Hermitian"),
+        [DiagCode::E0301]
+    );
+    // A symbolic Pauli site the ring's period reduces meets its representative.
+    assert_eq!(qubit_ring("claim  [σˣ_i, σʸ_{i+4}] = 0"), [DiagCode::E0340]);
+    assert_eq!(qubit_ring("claim  σˣ_i = σˣ_{i+4}"), Vec::<DiagCode>::new());
+    // A qubit field keeps the lattice it is declared on.
+    assert_eq!(
+        codes(
+            "model  Q\n\ngiven  Λ : ring of 4 sites\ngiven  Μ : open chain of 6 sites\n\
+             given  σ : qubit on vertices(Μ)\n\nclaim  σˣ_1 = σˣ_5\n"
+        ),
+        [DiagCode::E0340]
+    );
+    // An anticommutator of odd operators that no rule decides is not accepted.
+    assert_eq!(
+        codes(
+            "model  Z2\n\ngiven  Λ : chain of L sites\ngiven  χ : ℤ_2 parafermion on vertices(Λ)\n\n\
+             define Q ≔ Σ_j χ_j\nclaim  [Q, Q]₊ = 0\n"
+        ),
+        [DiagCode::E0340]
+    );
+    // The displacement of a family site shifts its index: with i at 1, d_{i+1} is d_2.
+    assert_eq!(
+        powers("define A_i ≔ Sᶻ_{d_{i+1}} for i ∈ vertices(Λ)\nclaim  A_1 = Sᶻ_{d_2}"),
+        Vec::<DiagCode>::new()
+    );
+    // A finite cluster of known size writes its sums out like a chain.
+    let dimer = |claim: &str| {
+        codes(&format!(
+            "model  D\n\ngiven  Λ : dimer\ngiven  S : spin-1 on vertices(Λ)\n\n{claim}\n"
+        ))
+    };
+    assert_eq!(dimer("claim  [Σ_j Sᶻ_j, Sᶻ_1] = 0"), Vec::<DiagCode>::new());
+    assert_eq!(dimer("claim  [Σ_j Sˣ_j, Sᶻ_1] = 0"), [DiagCode::E0340]);
+    // A Pauli site the ring folds goes through the normal form: on a ring of 2, i + 2 is i.
+    let ring2 = |claim: &str| {
+        codes(&format!(
+            "model  Q\n\ngiven  Λ : ring of 2 sites\ngiven  σ : qubit on vertices(Λ)\n\n{claim}\n"
+        ))
+    };
+    assert_eq!(
+        ring2("define K ≔ Σ_i σˣ_i σʸ_{i+2}\nclaim  K : Hermitian"),
+        [DiagCode::E0301]
+    );
+    assert_eq!(
+        ring2("define K ≔ Σ_i σˣ_i σʸ_{i+1}\nclaim  K : Hermitian"),
+        Vec::<DiagCode>::new()
+    );
+    // A nonzero numeric bracket of Pauli operators is decided by the normal form.
+    let qubits = |claim: &str| {
+        codes(&format!(
+            "model  Q\n\ngiven  Λ : open chain of 4 sites\ngiven  σ : qubit on vertices(Λ)\n\
+             given  S : spin-1 on vertices(Λ)\n\n{claim}\n"
+        ))
+    };
+    assert_eq!(qubits("claim  [σˣ_i, σˣ_i]₊ = 2"), Vec::<DiagCode>::new());
+    assert_eq!(qubits("claim  [σˣ_i, σˣ_i]₊ = 3"), [DiagCode::E0340]);
+    assert_eq!(qubits("claim  [σˣ_i, σᶻ_j] = 1"), [DiagCode::E0340]);
+    assert_eq!(qubits("claim  [σˣ_i, σᶻ_i]₊ = 0"), Vec::<DiagCode>::new());
+    // Past the normal-form budget a nonzero claim is undecided, not accepted.
+    assert_eq!(qubits("claim  [Sˣ¹⁸_1, σᶻ_2] = 1"), [DiagCode::E0340]);
+    // A concrete site has one spelling, and a ring wraps the concrete index of a family
+    // site as it wraps `d_{i+4}`.
+    assert_eq!(powers("claim  [Sˣ_01, Sʸ_1] = 0"), [DiagCode::E0340]);
+    assert_eq!(powers("claim  [Sˣ_01, Sʸ_2] = 0"), Vec::<DiagCode>::new());
+    let ring_family = |claim: &str| {
+        codes(&format!(
+            "model  R\n\ngiven  Λ : ring of 4 sites\ngiven  S : spin-1 on vertices(Λ)\n\n{claim}\n"
+        ))
+    };
+    assert_eq!(
+        ring_family("claim  [Sˣ_{d_1}, Sʸ_{d_5}] = 0"),
+        [DiagCode::E0340]
+    );
+    assert_eq!(
+        ring_family("claim  [Sˣ_{d_1}, Sʸ_{d_6}] = 0"),
+        Vec::<DiagCode>::new()
+    );
+    // Parafermion family sites wrap too, and a symbolic site on a ring is a site 1..=n:
+    // `ψ_i` never comes before `χ_1`.
+    let two_para = |lattice: &str, claim: &str| {
+        codes(&format!(
+            "model  P\n\ngiven  Λ : {lattice}\ngiven  χ : ℤ_3 parafermion on vertices(Λ)\n\
+             given  ψ : ℤ_3 parafermion on vertices(Λ)\n\nclaim  {claim}\n"
+        ))
+    };
+    assert_eq!(
+        two_para("ring of 4 sites", "χ_{d_1} = χ_{d_5}"),
+        Vec::<DiagCode>::new()
+    );
+    assert_eq!(
+        two_para("ring of 4 sites", "χ_{d_1} = χ_{d_6}"),
+        [DiagCode::E0340]
+    );
+    assert_eq!(
+        two_para("ring of 4 sites", "χ_1 ψ_i χ†_1 ψ†_i = χ_1 ψ_2 χ†_1 ψ†_2"),
+        Vec::<DiagCode>::new()
+    );
+    assert_eq!(
+        two_para("ring of 4 sites", "χ_4 ψ_i χ†_4 ψ†_i = χ_1 ψ_2 χ†_1 ψ†_2"),
+        [DiagCode::E0340]
+    );
+    // Past the exact budget a spin identity is undecided: the Pauli strip forgets
+    // (S⁺)³ = 0 and cannot refute it.
+    assert_eq!(powers("claim  (S⁺_1)^17 = 0"), [DiagCode::E0340]);
+    // A bare power superscript is a power of the default z component.
+    assert_eq!(powers("claim  S²_1 = Sᶻ_1 Sᶻ_1"), Vec::<DiagCode>::new());
+    assert_eq!(powers("claim  S²_1 = Sˣ_1 Sˣ_1"), [DiagCode::E0340]);
+    // Each dagger adjoins once more.
+    assert_eq!(powers("claim  χ^{†}^{†}_1 = χ_1"), Vec::<DiagCode>::new());
+    assert_eq!(powers("claim  χ^{†}^{†}_1 = χ†_1"), [DiagCode::E0340]);
+    // A fixed site order still needs a placement on the open chain.
+    assert_eq!(powers("claim  (χ_i χ_{i+4})³ = 1"), [DiagCode::E0340]);
+    assert_eq!(powers("claim  (χ_i χ_{i+3})³ = 1"), Vec::<DiagCode>::new());
+    // The index a site is displaced from is a site too: `i + 2` never reaches site 1, so
+    // `χ_{i+2}` keeps its order after `χ_2`.
+    assert_eq!(
+        powers("claim  χ_2 χ_{i+2} χ†_2 χ†_{i+2} = χ_1 χ_2 χ†_1 χ†_2"),
+        Vec::<DiagCode>::new()
+    );
+    assert_eq!(
+        powers("claim  χ_2 χ_{i+2} χ†_2 χ†_{i+2} = χ_2 χ_1 χ†_2 χ†_1"),
+        [DiagCode::E0340]
+    );
+    // A term no placement realizes shows no charge; a realizable one does.
+    let charge_note = |k: &str| {
+        check(&format!(
+            "model  P\n\ngiven  Λ : open chain of 4 sites\n\
+             given  χ : ℤ_3 parafermion on vertices(Λ)\n\n\
+             define K ≔ {k}\nclaim  K : Hermitian, local\n"
+        ))
+        .iter()
+        .filter(|d| d.code == DiagCode::E0305)
+        .map(|d| format!("{d:?}"))
+        .collect::<String>()
+    };
+    assert!(!charge_note("χ_i χ_{i+4}").contains("contains a ℤ_3-charged term"));
+    assert!(charge_note("χ_i χ_{i+3}").contains("contains a ℤ_3-charged term"));
+    // A declared real `i` is no imaginary unit.
+    assert_eq!(
+        powers("given  i : real number\ndefine K ≔ i Sᶻ_1\nclaim  K : Hermitian"),
+        Vec::<DiagCode>::new()
+    );
+    // Nested powers of a number stop at the coefficient budget instead of exhausting
+    // memory.
+    assert_eq!(
+        powers("claim  ((((2)^128)^128)^128)^128 Sᶻ_1 = 0"),
+        [DiagCode::E0340]
+    );
+    // A function call takes a power, and a dimensionful argument is still rejected.
+    assert!(
+        codes("model  F\n\ngiven  t : energy\n\ndefine f ≔ sin(t)²\n").contains(&DiagCode::E0510)
+    );
+    // On one chain of known length a sum is written out: brackets with it are decided,
+    // and a sum cancelling its own terms is neutral and Hermitian.
+    assert_eq!(
+        powers("claim  [Σ_j Sᶻ_j, Sᶻ_1] = 0"),
+        Vec::<DiagCode>::new()
+    );
+    assert_eq!(powers("claim  [Σ_j Sˣ_j, Sᶻ_1] = 0"), [DiagCode::E0340]);
+    // A sum over the vertices written as such is written out too; an implicit index of a
+    // field on edges does not run over the vertices.
+    assert_eq!(
+        powers("claim  Σ_{j ∈ vertices(Λ)} χ_j χ†_j = 4"),
+        Vec::<DiagCode>::new()
+    );
+    assert_eq!(
+        powers("claim  Σ_{j ∈ vertices(Λ)} χ_j χ†_j = 3"),
+        [DiagCode::E0340]
+    );
+    assert_eq!(
+        codes(
+            "model  E\n\ngiven  Λ : open chain of 4 sites\n\
+             given  χ : ℤ_3 parafermion on edges(Λ)\n\nclaim  Σ_j χ_j χ†_j = 4\n"
+        ),
+        [DiagCode::E0340]
+    );
+    assert_eq!(
+        powers("define K ≔ Σ_j χ_1 − 4 χ_1\nclaim  K : Hermitian"),
+        Vec::<DiagCode>::new()
+    );
+    assert!(powers("define K ≔ Σ_j χ_1 − 3 χ_1\nclaim  K : Hermitian").contains(&DiagCode::E0305));
+    // A parafermion on the open chain of a mixed program does not wrap.
+    assert_eq!(
+        codes(
+            "model  Mixed\n\ngiven  Λ : ring of 4 sites\ngiven  Μ : open chain of 6 sites\n\
+             given  S : spin-1 on vertices(Λ)\ngiven  χ : ℤ_3 parafermion on vertices(Μ)\n\n\
+             claim  χ_i χ_{i+1} χ†_i χ†_{i+1} = χ_2 χ_3 χ†_2 χ†_3\n"
+        ),
+        Vec::<DiagCode>::new()
+    );
+    // On a ring Σ_i χ_{i+1} − Σ_i χ_i vanishes: of unknown length, charged sums alone
+    // are undecided, not reported as a charge; of known length they are written out.
+    let ring = |length: &str| {
+        check(&format!(
+            "model  Ring\n\ngiven  Λ : ring of {length} sites\ngiven  χ : ℤ_3 parafermion on vertices(Λ)\n\n\
+             define K ≔ Σ_i χ_{{i+1}} − Σ_i χ_i + Σ_i (χ†_{{i+1}} − χ†_i)\nclaim  K : Hermitian\n"
+        ))
+    };
+    assert!(ring("4").is_empty(), "{:?}", ring("4"));
+    let ring = ring("L");
+    let charge = ring
+        .iter()
+        .find(|d| d.code == DiagCode::E0305)
+        .expect("the charge is not shown neutral");
+    assert!(charge.message.contains("cannot be shown"), "{charge:?}");
+    // Dividing by a number keeps the ℤ₃ charge exact.
+    assert!(
+        !program(3, "define K ≔ (σˣ_0 χ_1 χ†_1) / 2\nclaim  K : Hermitian")
+            .contains(&DiagCode::E0305)
+    );
+    // Two independent sums do not alias: Σ_i χ_i · Σ_j χ²_j − Σ_j χ²_j · Σ_i χ_i is undecided.
+    assert!(
+        program(
+            5,
+            "define A ≔ Σ_i χ_i\ndefine B ≔ Σ_j χ²_j\ndefine C ≔ A B − B A\n\
+             define K ≔ C + C†\nclaim  K : Hermitian"
+        )
+        .contains(&DiagCode::E0305)
+    );
+    // A bound index ranges over every site, the concrete ones included: at j = 1,
+    // i (c_j c†_1 + c†_1 c_j) n_2 is i n_2, which is not Hermitian, and
+    // (χ_j χ_1 + χ_1 χ_j) χ_2 χ_3 is 2 χ_2 χ_3, which is anti-Hermitian.
+    assert!(
+        program(
+            3,
+            "define K ≔ Σ_j i (c_j c†_1 + c†_1 c_j) c†_2 c_2\nclaim  K : Hermitian"
+        )
+        .contains(&DiagCode::E0301)
+    );
+    assert!(
+        program(
+            2,
+            "define K ≔ Σ_j (χ_j χ_1 + χ_1 χ_j) χ_2 χ_3\nclaim  K : Hermitian"
+        )
+        .contains(&DiagCode::E0301)
+    );
+    // Written out, i (χ_j χ_1 + χ_1 χ_j) χ_2 χ_3 summed is 2i χ_2 χ_3, which is Hermitian.
+    assert!(
+        program(
+            2,
+            "define K ≔ Σ_j i (χ_j χ_1 + χ_1 χ_j) χ_2 χ_3\nclaim  K : Hermitian"
+        )
+        .is_empty()
+    );
+    // Hopping within one sum never meets a concrete site.
+    assert!(
+        program(
+            3,
+            "define K ≔ Σ_j t (c†_j c_{j+1} + c†_{j+1} c_j)\nclaim  K : Hermitian"
+        )
+        .is_empty()
+    );
+    // Coupling powers past the budget fall back to the type rules instead of overflowing.
+    let _ = program(
+        3,
+        "define A ≔ t χ_0\ndefine B ≔ A¹²⁸\ndefine C ≔ B¹²⁸\ndefine D ≔ C¹²⁸\nclaim  D : Hermitian",
+    );
+    // The whole order token is the order.
+    assert!(program(3, "").is_empty());
+    assert!(
+        codes(&SPIN_PARA.replace("ℤ_3 parafermion", "ℤ_3/2 parafermion"))
+            .contains(&DiagCode::E0101)
+    );
+    assert!(
+        codes(&SPIN_PARA.replace("ℤ_3 parafermion", "ℤ_3.5 parafermion"))
+            .contains(&DiagCode::E0101)
+    );
+}
+
 const BOSE_FERMI: &str = "\
 given  Λ : open chain of 4 sites
 given  c : fermion on vertices(Λ)
@@ -493,6 +1375,14 @@ fn mode_brackets_are_not_typed_by_the_pauli_bicharacter() {
     };
     let none = Vec::<DiagCode>::new();
     let src = format!("{BOSE_FERMI}define B ≔ Σ_i [a_i, a†_i]\ndefine F ≔ Σ_i [c_i, c†_i]\n");
+    // One boson mode contracts k quanta in k + 1 ways, so [a¹⁶, a†¹⁶] stays in budget
+    // and a false value is caught.
+    let high = "define A ≔ a_0¹⁶\ndefine B ≔ a†_0¹⁶\nclaim  [A, B] = ";
+    assert_eq!(codes(&format!("{high}1")), [DiagCode::E0340]);
+    // A spin label on a particle is its multiplet: the field keeps its statistics.
+    let multiplet = BOSE_FERMI.replace("c : fermion", "c : spin-3/2 fermion");
+    assert!(check(&format!("{multiplet}claim  [c_0, c†_0]₊ = 1\n")).is_empty());
+    assert!(!check(&format!("{multiplet}claim  [c_0, c†_0] = 1\n")).is_empty());
     assert_eq!(
         codes("define B ≔ Σ_i [a_i, a†_i]\ndefine F ≔ Σ_i [c_i, c†_i]"),
         none
@@ -545,6 +1435,50 @@ given σ : qubit on edges(Λ)
     let hit: Vec<_> = diags.iter().filter(|d| d.code == DiagCode::E0201).collect();
     assert_eq!(hit.len(), 1, "{diags:#?}");
     assert!(hit[0].message.contains("(A, B)"), "{}", hit[0].message);
+}
+
+/// A stabilizer built on one of two qubit fields on the same edges is broken by a field
+/// term only on that field, also when the term sums over every edge.
+#[test]
+fn stabilizers_on_a_second_qubit_field_are_kept_apart() {
+    let codes = |star: &str, field: &str| -> Vec<DiagCode> {
+        let src = format!(
+            "given Λ : square lattice on a cylinder (circumference L, height W)
+given σ : qubit on edges(Λ)
+given τ : qubit on edges(Λ)
+given x : small parameter
+define A_v ≔ ∏_{{l ∋ v}} {star}_l    for v ∈ vertices(Λ)
+define H ≔ − Σ_v A_v − x Σ_{{l ∈ edges(Λ)}} {field}_l
+claim H conserves A_v
+"
+        );
+        check(&src).iter().map(|d| d.code).collect()
+    };
+    assert_eq!(codes("σˣ", "σᶻ"), [DiagCode::E0320]);
+    assert_eq!(codes("σˣ", "τᶻ"), []);
+    assert_eq!(codes("τˣ", "σᶻ"), []);
+    assert_eq!(codes("τˣ", "τᶻ"), [DiagCode::E0320]);
+    // One edge binder shared by both fields moves both factors together: σˣ_l τᶻ_l
+    // commutes with the σ star, σᶻ_l τᶻ_l breaks both stars.
+    assert_eq!(codes("σˣ", "σᶻ_l τᶻ"), [DiagCode::E0320]);
+    assert_eq!(codes("τˣ", "σᶻ_l τᶻ"), [DiagCode::E0320]);
+    assert_eq!(codes("σˣ", "σˣ_l τᶻ"), []);
+    assert_eq!(codes("τˣ", "σᶻ_l τˣ"), []);
+    // A term whose sites cannot be placed may break any stabilizer: conservation is not
+    // claimed on its account.
+    let unplaced: Vec<DiagCode> = check(
+        "given Λ : square lattice on a cylinder (circumference L, height W)
+given σ : qubit on edges(Λ)
+given x : small parameter
+define A_v ≔ ∏_{l ∋ v} σˣ_l    for v ∈ vertices(Λ)
+define H ≔ − Σ_v A_v − x Σ_q σᶻ_{q}
+claim H conserves A_v
+",
+    )
+    .iter()
+    .map(|d| d.code)
+    .collect();
+    assert_eq!(unplaced, [DiagCode::E0201, DiagCode::E0320]);
 }
 
 /// Without an explicit cluster action a spin-group claim is decided by the projector: every
@@ -685,5 +1619,76 @@ fn blind_spot_fixes_end_to_end_hir() {
         hygienic.diagnostics.is_empty(),
         "hygienic combinator expansion must not collide with user `given v`: {:?}",
         hygienic.diagnostics
+    );
+}
+
+/// A sum over the vertices of a lattice of known length is written out site by site:
+/// explicitly scoped even when another field lives on the edges, and a summation index
+/// used as a weight takes each site's number.
+#[test]
+fn vertex_sums_are_written_out_site_by_site() {
+    let messages = |src: &str| -> Vec<String> {
+        check(src)
+            .iter()
+            .map(|d| format!("{:?}: {}", d.code, d.message))
+            .collect()
+    };
+    let refuted = |src: &str| {
+        let m = messages(src);
+        assert!(
+            matches!(m.as_slice(), [one] if one.starts_with("E0340") && one.contains("does not hold")),
+            "expected a refutation, got {m:?}"
+        );
+    };
+    let para = "given Λ : open chain of 4 sites\n\
+                given χ : ℤ₃ parafermion on Λ\n\
+                given σ : qubit on edges(Λ)\n";
+    let claim = |c: &str| format!("{para}claim {c}\n");
+    assert_eq!(
+        messages(&claim("Σ_{j ∈ vertices(Λ)} χ_j χ†_j = 4")),
+        Vec::<String>::new()
+    );
+    refuted(&claim("Σ_{j ∈ vertices(Λ)} χ_j χ†_j = 5"));
+    // An implicit index need not range over the vertices when a field lives off them.
+    let implicit = messages(&claim("Σ_j χ_j χ†_j = 5"));
+    assert!(
+        matches!(implicit.as_slice(), [one] if one.contains("not decided")),
+        "{implicit:?}"
+    );
+
+    let spin = "given Λ : open chain of 4 sites\n\
+                given S : spin-1 on Λ\n";
+    let claim = |c: &str| format!("{spin}claim {c}\n");
+    assert_eq!(
+        messages(&claim("Σ_i i Sᶻ_i : Hermitian")),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        messages(&claim("Σ_i i Sᶻ_i = Sᶻ_1 + 2 Sᶻ_2 + 3 Sᶻ_3 + 4 Sᶻ_4")),
+        Vec::<String>::new()
+    );
+    refuted(&claim("Σ_i i Sᶻ_i = Sᶻ_1 + 2 Sᶻ_2 + 3 Sᶻ_3 + 5 Sᶻ_4"));
+
+    // On a chain of unknown length the sums stay symbolic: equal tagged forms are the same
+    // operator, unequal ones are not decided.
+    let open = "given Λ : open chain
+given S : spin-1 on Λ
+define A ≔ Σ_j Sᶻ_j
+";
+    assert_eq!(
+        messages(&format!(
+            "{open}claim A = A
+claim Σ_j Sᶻ_j = Σ_i Sᶻ_i
+"
+        )),
+        Vec::<String>::new()
+    );
+    let unequal = messages(&format!(
+        "{open}claim A = 2 Σ_i Sᶻ_i
+"
+    ));
+    assert!(
+        matches!(unequal.as_slice(), [one] if one.contains("not decided")),
+        "{unequal:?}"
     );
 }

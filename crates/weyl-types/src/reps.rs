@@ -33,7 +33,7 @@ use crate::ty::{AnyonCharge, ChargeSet, GradeSet, PauliGrade, StrictIndices};
 /// Bitmask of operator algebra families present in an operator's tensor factors.
 ///
 /// Replaces a single boolean `modes` flag so Pauli, fermion (CAR), boson (CCR), Majorana,
-/// spin-$S$, and non-abelian group-qudit factors remain distinguishable under tensor
+/// spin-$S$, ℤ_N parafermion, and non-abelian group-qudit factors remain distinguishable under tensor
 /// products and sums.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct AlgFactors(pub u8);
@@ -46,6 +46,7 @@ impl AlgFactors {
     pub const MAJORANA: Self = Self(1 << 3);
     pub const SPIN: Self = Self(1 << 4);
     pub const GROUP_QUDIT: Self = Self(1 << 5);
+    pub const PARAFERMION: Self = Self(1 << 6);
 
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -198,6 +199,25 @@ impl Reps {
         }
     }
 
+    /// A single spin-$S$ generator `Sᵃ`: parity-even, non-Pauli mode factor.
+    pub fn spin_mode() -> Self {
+        Self {
+            factors: AlgFactors::SPIN,
+            parity: ParitySet::Even,
+            ..Self::trivial()
+        }
+    }
+
+    /// A single ℤ_N parafermion `χ`: parity-even (odd only for N = 2, refined by the
+    /// caller), non-Pauli mode factor.
+    pub fn parafermion_mode() -> Self {
+        Self {
+            factors: AlgFactors::PARAFERMION,
+            parity: ParitySet::Even,
+            ..Self::trivial()
+        }
+    }
+
     /// A Pauli operator with a definite grade and charge.
     pub fn pauli(grade: PauliGrade, charge: AnyonCharge) -> Self {
         Self {
@@ -210,18 +230,17 @@ impl Reps {
 
     /// Representation content of a product: the tensor product in every ring.
     pub fn tensor<T: AnyonTheory>(&self, other: &Self, theory: &T) -> Self {
-        let mut pauli: Option<GradeSet> = None;
-        for ga in self.pauli.elems() {
-            for gb in other.pauli.elems() {
-                let sum = GradeSet::Single(PauliGrading::add(ga, gb));
-                pauli = Some(match pauli {
-                    None => sum,
-                    Some(acc) => acc.union(&sum),
-                });
-            }
-        }
+        let pauli = if self.pauli.is_unknown() || other.pauli.is_unknown() {
+            GradeSet::unknown()
+        } else {
+            GradeSet::from_grades(
+                self.pauli
+                    .elems()
+                    .flat_map(|ga| other.pauli.elems().map(move |gb| PauliGrading::add(ga, gb))),
+            )
+        };
         Self {
-            pauli: pauli.unwrap_or_else(GradeSet::identity),
+            pauli,
             factors: self.factors.union(other.factors),
             parity: self.parity.combine(other.parity),
             anyon: self.anyon.fuse_pairwise(theory, &other.anyon),

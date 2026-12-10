@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use smol_str::SmolStr;
-use weyl_canonical::PauliAxis;
+use weyl_canonical::{Grade, PauliAxis, SpinComponent};
 use weyl_num::Rational;
 use weyl_syntax::{
     DiagCode, Diagnostic, FileId, Span, SyntaxElement, SyntaxKind, SyntaxNode, TokenKind,
@@ -115,6 +115,7 @@ fn elaborate_core(
         symmetric_states: Vec::new(),
         tensor_quantities: Vec::new(),
         bound_indices: Vec::new(),
+        big_op_binders: Vec::new(),
         free_indices: FxHashMap::default(),
         track_free_indices: false,
         catalog: StabilizerCatalog::default(),
@@ -125,11 +126,11 @@ fn elaborate_core(
         deferred_conserves: Vec::new(),
         deferred_equations: Vec::new(),
         indexed_fermions: FxHashMap::default(),
+        primary_qubit: None,
         band_functions: FxHashMap::default(),
         momentum_binders: std::cell::RefCell::default(),
-        fermion_fields: Vec::new(),
-        boson_fields: Vec::new(),
-        majorana_fields: Vec::new(),
+        mode_fields: Vec::new(),
+        sites_wrap: std::cell::RefCell::default(),
     };
     elab.run(root);
     ElaborateResult {
@@ -387,6 +388,10 @@ struct Elaborator {
     tensor_quantities: Vec<symmetry::TensorQuantity>,
     /// Index variables bound by `for`, `Σ` or `∏` in the definition being elaborated.
     bound_indices: Vec<SmolStr>,
+    /// The `Σ` and `∏` binders enclosing the expression being elaborated, outermost
+    /// first: they range over every site, so a normal form taken inside one must let
+    /// them coincide with other sites.
+    big_op_binders: Vec<SmolStr>,
     /// Occurrences of index variables that no binder covers, in the current definition.
     free_indices: FxHashMap<SmolStr, u32>,
     track_free_indices: bool,
@@ -403,20 +408,52 @@ struct Elaborator {
     deferred_equations: Vec<(ExprId, ExprId, Span)>,
     /// Indexed fermion fields and their declared coordinate and internal domains.
     indexed_fermions: FxHashMap<SmolStr, IndexedFermion>,
+    /// The first declared qubit field, on whose qubits the lattice stabilizers act. The
+    /// Pauli grades of any other qubit field name their field, so two fields at one site
+    /// are distinct qubits, as they are in the normal forms.
+    primary_qubit: Option<SmolStr>,
     /// `define E_σ(k) ≔ one-particle dispersion of H`: band functions by family base,
     /// with the operator whose bands they are and the subscript they are indexed by.
     band_functions: FxHashMap<SmolStr, (SmolStr, Option<SmolStr>)>,
     /// Momenta bound by the quadratic form being read (`Σ_q` over a Brillouin zone).
     momentum_binders: std::cell::RefCell<Vec<SmolStr>>,
-    /// Names of the declared fermion fields.
-    fermion_fields: Vec<SmolStr>,
-    /// Names of the declared boson fields.
-    boson_fields: Vec<SmolStr>,
-    /// Names of the declared Majorana fields.
-    majorana_fields: Vec<SmolStr>,
+    /// The declared mode fields (fermion, boson, Majorana, spin-S, ℤ_N parafermion) in
+    /// declaration order.
+    mode_fields: Vec<(SmolStr, fermi::Species)>,
+    /// The lattice shapes of [`Self::sites_wrap`], with the item count they were read
+    /// at: items are only appended, and those replaced in place are never lattices or
+    /// fields, so an unchanged count means unchanged shapes.
+    sites_wrap: std::cell::RefCell<Option<(usize, fermi::Wrap)>>,
 }
 
 impl Elaborator {
+    /// The species of a declared mode field.
+    /// A field whose generators act on one site: a mode field or a qubit field.
+    fn is_site_field(&self, name: &str) -> bool {
+        self.species_of(name).is_some()
+            || self
+                .module
+                .symbols
+                .get(name)
+                .is_some_and(|s| s.is_generator)
+    }
+
+    fn species_of(&self, field: &str) -> Option<fermi::Species> {
+        self.mode_fields
+            .iter()
+            .find(|(f, _)| f == field)
+            .map(|(_, s)| *s)
+    }
+
+    /// The declared fermion fields, in declaration order.
+    fn fermion_fields(&self) -> Vec<SmolStr> {
+        self.mode_fields
+            .iter()
+            .filter(|(_, s)| *s == fermi::Species::Fermion)
+            .map(|(f, _)| f.clone())
+            .collect()
+    }
+
     fn run(&mut self, root: &SyntaxNode) {
         let stmts: Vec<SyntaxNode> = root.children();
 
@@ -700,6 +737,21 @@ impl Elaborator {
         Typed::new(Ty::op(id), typed.err.clone())
     }
 
+    /// The strict indices of one Cartesian component (`Sᶻ_i`, `σˣ_i`) of the vector field
+    /// `field`. A component keeps the field's dimension and its 𝒯 and 𝒫 characters; its
+    /// rotational kind belongs to the whole vector, so an axial component is 𝒫-even like a
+    /// scalar and a polar one 𝒫-odd like a pseudoscalar. Products of components (`Sˣ Sʸ`,
+    /// `[Sˣ, Sʸ] = i Sᶻ`) then compare by parity, not by rank.
+    fn component_strict(&self, field: &str) -> Option<weyl_types::StrictIndices> {
+        let mut strict = self.module.types.named_strict.get(field)?.clone();
+        strict.vector_kind = match strict.vector_kind {
+            weyl_types::VectorKind::Axial => weyl_types::VectorKind::Scalar,
+            weyl_types::VectorKind::Polar => weyl_types::VectorKind::PseudoScalar,
+            kind => kind,
+        };
+        Some(strict)
+    }
+
     fn alloc_item(&mut self, item: Item, span: Span) -> ItemId {
         let id = self.module.items.alloc(item);
         self.module.spans.items.insert(id, span);
@@ -815,6 +867,21 @@ impl Elaborator {
         }
 
         let lower = type_desc.to_lowercase();
+        // A spin label on a particle (`spin-3/2 fermion`) names its multiplet, not a spin
+        // algebra: the particle species decides the statistics.
+        let particle = ["fermion", "boson", "majorana"]
+            .iter()
+            .any(|p| lower.contains(p));
+        // A spin label on a vector (`spin-½ axial vector`) names how it transforms, not
+        // a spin on lattice sites.
+        let vector = lower.contains("vector");
+        // The species is a word of the description before its sites: `boson on …`,
+        // `spin-1 boson on …`.
+        let boson = lower
+            .split_once(" on ")
+            .map_or(lower.as_str(), |(species, _)| species)
+            .split_whitespace()
+            .any(|w| matches!(w, "boson" | "bosons" | "bosonic"));
         // States and tensors that the spin-group selection rules speak about.
         let is_symmetry_given =
             self.collect_symmetry_given(&names, &format!("{type_desc} {with_desc}"));
@@ -906,13 +973,98 @@ impl Elaborator {
                     description: type_desc,
                 },
             )
-        } else if lower.contains("majorana") || lower.starts_with("boson") {
+        } else if lower.contains("parafermion") {
             let on_sites = SmolStr::new(
                 type_desc
                     .split_once(" on ")
                     .map_or("vertices(Λ)", |(_, s)| s.trim()),
             );
-            let identity = if lower.starts_with("boson") {
+            let name = names.first().cloned().unwrap_or_default();
+            let max = weyl_canonical::MAX_PARAFERMION_ORDER;
+            let n = strict::parafermion_order(&lower)
+                .filter(|&n| n <= max)
+                .unwrap_or_else(|| {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            DiagCode::E0101,
+                            format!(
+                                "`{name}`: a parafermion field needs its ℤ_N order, 2 ≤ N ≤ {max}"
+                            ),
+                        )
+                        .with_primary_label(stmt.span(self.file), "order missing or out of range")
+                        .with_help("write e.g. `given χ : ℤ_3 parafermion on vertices(Λ)`"),
+                    );
+                    3
+                });
+            (
+                Kind::Algebra,
+                GivenIdentity::ParafermionField { on_sites, n },
+            )
+        } else if let Some(two_s) = (!particle && !vector)
+            .then(|| strict::spin_label(&lower).filter(|&t| t != 1))
+            .flatten()
+            .or_else(|| {
+                if particle || vector {
+                    return None;
+                }
+                let label = strict::malformed_spin_label(&lower)?;
+                let name = names.first().cloned().unwrap_or_default();
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        DiagCode::E0101,
+                        format!("`{name}`: `spin-{label}` is not a spin; S is a positive integer or half-integer"),
+                    )
+                    .with_primary_label(stmt.span(self.file), "unsupported spin label")
+                    .with_help("write e.g. `spin-1` or `spin-3/2`"),
+                );
+                Some(2)
+            })
+        {
+            let max = weyl_canonical::MAX_TWO_S;
+            let two_s = if two_s > max {
+                let name = names.first().cloned().unwrap_or_default();
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        DiagCode::E0101,
+                        format!(
+                            "`{name}`: spin S = {} exceeds the largest supported S = {}",
+                            if two_s % 2 == 0 {
+                                format!("{}", two_s / 2)
+                            } else {
+                                format!("{two_s}/2")
+                            },
+                            max / 2
+                        ),
+                    )
+                    .with_primary_label(stmt.span(self.file), "spin out of range"),
+                );
+                max
+            } else {
+                two_s
+            };
+            let on_sites = SmolStr::new(
+                type_desc
+                    .split_once(" on ")
+                    .map_or("vertices(Λ)", |(_, s)| s.trim()),
+            );
+            (
+                Kind::Algebra,
+                GivenIdentity::SpinField {
+                    on_sites,
+                    two_s,
+                    identity: strict::parse_physical_identity(
+                        &format!("{type_desc} {with_desc}"),
+                        &self.index_registry,
+                    ),
+                },
+            )
+        } else if lower.contains("majorana") || boson {
+            let on_sites = SmolStr::new(
+                type_desc
+                    .split_once(" on ")
+                    .map_or("vertices(Λ)", |(_, s)| s.trim()),
+            );
+            let identity = if boson {
                 GivenIdentity::BosonField { on_sites }
             } else {
                 GivenIdentity::MajoranaField { on_sites }
@@ -933,12 +1085,20 @@ impl Elaborator {
                     on_sites: on_sites.into(),
                 },
             )
-        } else if lower.contains("qubit") || lower.contains("spin-½") || lower.contains("spin-1/2")
+        } else if lower.contains("qubit")
+            || (!vector && (lower.contains("spin-½") || lower.contains("spin-1/2")))
         {
+            if self.primary_qubit.is_none() {
+                self.primary_qubit = names.first().cloned();
+            }
             (
                 Kind::Algebra,
                 GivenIdentity::QubitField {
-                    on_sites: SmolStr::new("edges(Λ)"),
+                    on_sites: SmolStr::new(
+                        type_desc
+                            .split_once(" on ")
+                            .map_or("edges(Λ)", |(_, s)| s.trim()),
+                    ),
                     identity: strict::parse_physical_identity(
                         &format!("{type_desc} {with_desc}"),
                         &self.index_registry,
@@ -1136,20 +1296,40 @@ impl Elaborator {
             _ => None,
         };
         for name in &decl.names {
-            let is_gen = matches!(
-                decl.identity,
-                GivenIdentity::QubitField { .. }
-                    | GivenIdentity::FermionField { .. }
-                    | GivenIdentity::BosonField { .. }
-                    | GivenIdentity::MajoranaField { .. }
-            );
-            match decl.identity {
-                GivenIdentity::BosonField { .. } => self.boson_fields.push(name.clone()),
-                GivenIdentity::MajoranaField { .. } => self.majorana_fields.push(name.clone()),
-                _ => {}
-            }
-            if matches!(decl.identity, GivenIdentity::FermionField { .. }) {
-                self.fermion_fields.push(name.clone());
+            // A field whose ℤ_N clashes with an earlier one keeps its generator type
+            // but gets no normal form: its products with the others are undefined.
+            let mut clash = false;
+            let species = match decl.identity {
+                GivenIdentity::FermionField { .. } => Some(fermi::Species::Fermion),
+                GivenIdentity::BosonField { .. } => Some(fermi::Species::Boson),
+                GivenIdentity::MajoranaField { .. } => Some(fermi::Species::Majorana),
+                GivenIdentity::SpinField { two_s, .. } => Some(fermi::Species::Spin(two_s)),
+                GivenIdentity::ParafermionField { n, .. } => {
+                    // One ℤ_N per program: parafermions of different orders have no
+                    // common exchange phase.
+                    if let Some((other, m)) = self.mode_fields.iter().find_map(|(f, s)| match s {
+                        fermi::Species::Parafermion(m) if *m != n => Some((f.clone(), *m)),
+                        _ => None,
+                    }) {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                DiagCode::E0101,
+                                format!(
+                                    "`{name}` is a ℤ_{n} parafermion but `{other}` is a ℤ_{m} parafermion; a program uses one ℤ_N"
+                                ),
+                            )
+                            .with_primary_label(span, "parafermion order differs"),
+                        );
+                        clash = true;
+                    }
+                    Some(fermi::Species::Parafermion(n))
+                }
+                _ => None,
+            };
+            let is_gen =
+                species.is_some() || matches!(decl.identity, GivenIdentity::QubitField { .. });
+            if let Some(species) = species.filter(|_| !clash) {
+                self.mode_fields.push((name.clone(), species));
             }
             let is_small = matches!(decl.identity, GivenIdentity::SmallParameter);
             let is_int = matches!(
@@ -1493,14 +1673,13 @@ impl Elaborator {
                 typed.ty = Ty::scalar_zero(strict);
                 self.module.types.set_expr(body_id, typed.clone());
             } else if typed.ty.is_op()
-                && let Some(nf) = self.fermion_nf(body_id, &mut fermi::ModeTable::default(), 0)
-                && nf.fermionic
+                && let Some(class) = self.mode_class(body_id, true, &[])
             {
                 typed = weyl_types::refine_herm_grade(
                     &mut self.module.interner,
                     &typed,
-                    weyl_types::herm_of(&nf.poly),
-                    nf.poly.grade(),
+                    class.herm,
+                    class.grade,
                 );
                 self.module.types.set_expr(body_id, typed.clone());
             }
@@ -1572,6 +1751,11 @@ impl Elaborator {
             }
             SyntaxKind::NameRef => {
                 let name = SmolStr::new(node.trimmed_text());
+                // A bare field name is its generator at the default site.
+                if self.is_site_field(&name) {
+                    let elems = [SyntaxElement::Node(node.clone())];
+                    return self.elaborate_postfix_head(&elems, name.to_string(), span);
+                }
                 self.elaborate_name_ref(name, SmallVec::new(), span)
             }
             SyntaxKind::PostfixAtom => self.elaborate_postfix_atom(node),
@@ -1782,17 +1966,83 @@ impl Elaborator {
     /// - Small parameter with numeric superscript (`x¹⁵`, `x²`) -> `Expr::Pow`
     /// - Named symbol (`H₀`, `H_eff`, `κ₁`, `κ₂`, `E_bulk`) -> `Expr::Ref` / `Expr::ScalarRef`
     /// - Indexed operator family (`A_v`, `B_p`, `P_i`) -> `Expr::Ref { indices }`
+    ///
+    /// Integer powers and daggers that close the atom (`Sˣ_1 ^ 2`, `H₀²`, `χ_1 ^ 2 ^ 2`)
+    /// apply in order to the operator named before them, unless the whole atom is a
+    /// declared name.
     fn elaborate_postfix_atom(&mut self, node: &SyntaxNode) -> ExprId {
         let span = node.span(self.file);
+        let elems = node.significant_children();
+        if let Some(SyntaxElement::Node(paren)) = elems.first()
+            && paren.kind() == SyntaxKind::ParenExpr
+        {
+            return self.elaborate_paren_postfix(node, paren, span);
+        }
         let full_name = compact_atom_name(node).replace('†', "");
+        if self.module.symbols.get(&full_name).is_some() {
+            return self.elaborate_postfix_head(&elems, full_name, span);
+        }
+        // Strip trailing powers one at a time, stopping at the longest declared
+        // prefix: with `A²` declared, `A² ^ 3` is `(A²)³`, not `A⁶`.
+        let prefix_name = |cut: usize| {
+            elems[..cut]
+                .iter()
+                .map(|e| match e {
+                    SyntaxElement::Node(n) => n.trimmed_text(),
+                    SyntaxElement::Token(t) => t.text().to_string(),
+                })
+                .collect::<String>()
+                .replace('†', "")
+        };
+        let mut cut = elems.len();
+        while cut > 1 && Self::is_power_script(&elems[cut - 1]) {
+            cut -= 1;
+            if self.module.symbols.get(&prefix_name(cut)).is_some() {
+                break;
+            }
+        }
+        if cut == elems.len() {
+            return self.elaborate_postfix_head(&elems, full_name, span);
+        }
+        let id = self.elaborate_postfix_head(&elems[..cut], prefix_name(cut), span);
+        self.apply_scripts(&elems[cut..], id, span)
+    }
 
+    /// A script that is an integer power or a dagger.
+    fn is_power_script(elem: &SyntaxElement) -> bool {
+        match elem {
+            SyntaxElement::Token(t) => t.kind() == TokenKind::Dagger,
+            SyntaxElement::Node(n) if n.kind() == SyntaxKind::SuperscriptArg => {
+                let decoded = decode_superscript(Self::script_body(&n.trimmed_text()));
+                decoded == "†" || decoded.parse::<i32>().is_ok()
+            }
+            SyntaxElement::Node(_) => false,
+        }
+    }
+
+    /// The body of a superscript: `^{2}`, `^ 2` and `²` give `2` (still encoded).
+    fn script_body(raw: &str) -> &str {
+        raw.trim_start_matches('^')
+            .trim_start()
+            .trim_start_matches('{')
+            .trim_end_matches('}')
+            .trim()
+    }
+
+    /// The atom named by `elems` (no trailing powers split off), as `full_name`.
+    fn elaborate_postfix_head(
+        &mut self,
+        elems: &[SyntaxElement],
+        full_name: String,
+        span: Span,
+    ) -> ExprId {
         // Extract base name, superscripts, subscripts, dagger
         let mut base = String::new();
         let mut sups: Vec<String> = Vec::new();
         let mut subs: Vec<String> = Vec::new();
         let mut has_dagger = false;
 
-        for elem in node.significant_children() {
+        for elem in elems.iter().cloned() {
             match elem {
                 SyntaxElement::Node(n) if n.kind() == SyntaxKind::NameRef => {
                     base = n.trimmed_text();
@@ -1804,9 +2054,14 @@ impl Elaborator {
                     let raw = n.trimmed_text();
                     let cleaned = raw
                         .trim_start_matches('^')
+                        .trim_start()
                         .trim_start_matches('{')
                         .trim_end_matches('}');
-                    sups.push(decode_superscript(cleaned));
+                    match decode_superscript(cleaned) {
+                        // Each dagger adjoins once more: `χ^{†}^{†}` is `χ`.
+                        sup if sup == "†" => has_dagger = !has_dagger,
+                        sup => sups.push(sup),
+                    }
                 }
                 SyntaxElement::Node(n) if n.kind() == SyntaxKind::SubscriptArg => {
                     let raw = n.trimmed_text();
@@ -1822,7 +2077,7 @@ impl Elaborator {
                     });
                 }
                 SyntaxElement::Token(t) if t.kind() == TokenKind::Dagger => {
-                    has_dagger = true;
+                    has_dagger = !has_dagger;
                 }
                 _ => {}
             }
@@ -1842,26 +2097,21 @@ impl Elaborator {
             if has_dagger {
                 id = self.wrap_adjoint(id, span);
             }
-            if let Some(sup_str) = sups.first()
-                && let Ok(exp) = sup_str.parse::<i32>()
-            {
+            if let Some(exp) = self.script_power(&sups, &full_name, span) {
                 id = self.wrap_pow(id, exp, span);
             }
             return id;
         }
 
         // 2. Check if the exact full name is a known symbol (e.g. `H₀`, `H_eff`, `κ₁`, `E_bulk`, `e₀`)
-        if self.module.symbols.get(&full_name).is_some() {
-            let mut id = self.elaborate_name_ref(SmolStr::new(full_name), SmallVec::new(), span);
-            if has_dagger {
-                id = self.wrap_adjoint(id, span);
-            }
-            if let Some(sup_str) = sups.first()
-                && let Ok(exp) = sup_str.parse::<i32>()
-            {
-                id = self.wrap_pow(id, exp, span);
-            }
-            return id;
+        // Its superscripts are part of the name. A field's own name is its generator.
+        if self.module.symbols.get(&full_name).is_some() && !self.is_site_field(&full_name) {
+            let id = self.elaborate_name_ref(SmolStr::new(full_name), SmallVec::new(), span);
+            return if has_dagger {
+                self.wrap_adjoint(id, span)
+            } else {
+                id
+            };
         }
 
         if let Some(info) = &base_sym
@@ -1877,10 +2127,68 @@ impl Elaborator {
             return self.elaborate_name_ref(base.into(), SmallVec::new(), span);
         }
 
-        // 3a. Fermion mode `c_i` / `c†_i`: parity-odd generator on one site.
-        let is_boson = self.boson_fields.iter().any(|f| f == base.as_str());
-        let is_majorana = self.majorana_fields.iter().any(|f| f == base.as_str());
-        if is_boson || is_majorana || self.fermion_fields.iter().any(|f| f == base.as_str()) {
+        // 3a. A mode on one site: fermion `c_i` / `c†_i`, boson `a_i`, Majorana `γ_i`,
+        // parafermion `χ_i` (a superscript is a power), spin `Sᶻ_i`, `S⁺_i` (a superscript
+        // is the component, a second one a power).
+        if subs.len() > 1 && self.is_site_field(&base) {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    DiagCode::E0201,
+                    format!("`{full_name}` takes one site subscript, not {}", subs.len()),
+                )
+                .with_primary_label(span, "a generator acts on one site")
+                .with_help("write the site as one subscript, e.g. `σᶻ_{d_i}`"),
+            );
+        }
+        if let Some(species) = self.species_of(base.as_str()) {
+            let (comp, power) = match species {
+                fermi::Species::Spin(_) => {
+                    // One superscript run may carry the component and a power: `Sᶻ²_i`.
+                    // A run of digits alone is a power of the default `z` component, as
+                    // `S²_i` is `(S_i)²`.
+                    let default_power = sups
+                        .first()
+                        .is_some_and(|c| !c.is_empty() && c.bytes().all(|b| b.is_ascii_digit()));
+                    let comp_text = sups.first().filter(|_| !default_power).map(|c| {
+                        let at = c.char_indices().nth(1).map_or(c.len(), |(at, _)| at);
+                        c.split_at(at)
+                    });
+                    let comp =
+                        comp_text.map_or(Some(SpinComponent::Z), |(c, _)| SpinComponent::parse(c));
+                    let Some(comp) = comp else {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                DiagCode::E0101,
+                                format!(
+                                    "unknown spin component `{}` on `{base}`",
+                                    sups.first().map_or("", String::as_str)
+                                ),
+                            )
+                            .with_primary_label(span, "expected x, y, z, + or −"),
+                        );
+                        return self.elaborate_name_ref(base.into(), SmallVec::new(), span);
+                    };
+                    let name = match comp {
+                        SpinComponent::X => "x",
+                        SpinComponent::Y => "y",
+                        SpinComponent::Z => "z",
+                        SpinComponent::Plus => "+",
+                        SpinComponent::Minus => "-",
+                    };
+                    // The rest of the first run, then every later superscript.
+                    let powers: Vec<String> = comp_text
+                        .map(|(_, rest)| rest)
+                        .filter(|rest| !rest.is_empty())
+                        .map(str::to_string)
+                        .into_iter()
+                        .chain(sups.iter().skip(usize::from(!default_power)).cloned())
+                        .collect();
+                    (name, powers)
+                }
+                _ => ("c", sups.clone()),
+            };
+            // An explicit power is an integer, never ignored.
+            let power = self.script_power(&power, &full_name, span);
             let site_str = subs.first().cloned().unwrap_or_else(|| "i".to_string());
             let site_str: String = site_str.split_whitespace().collect();
             let site_expr = if self.indexed_fermions.contains_key(base.as_str()) {
@@ -1905,35 +2213,59 @@ impl Elaborator {
             let id = self.alloc_expr(
                 Expr::Gen {
                     generator: SmolStr::new(&base),
-                    comp: CompIdx::Named(SmolStr::new("c")),
+                    comp: CompIdx::Named(SmolStr::new(comp)),
                     site: site_expr,
                 },
                 span,
             );
-            let typed = weyl_types::synth_fermion_gen(
+            let reps = match species {
+                fermi::Species::Fermion => weyl_types::Reps::fermion_mode(),
+                fermi::Species::Majorana => weyl_types::Reps::majorana_mode(),
+                fermi::Species::Boson => weyl_types::Reps::boson_mode(),
+                fermi::Species::Spin(_) => weyl_types::Reps::spin_mode(),
+                fermi::Species::Parafermion(_) => weyl_types::Reps::parafermion_mode(),
+            };
+            let typed = weyl_types::synth_mode_gen(
                 &mut self.module.interner,
                 AlgId(0),
+                reps,
                 offset,
                 label,
                 crate::lattice::BULK,
             );
-            // A boson mode is parity-even; a Majorana mode is Hermitian and odd.
-            let typed = if is_boson {
-                weyl_types::refine_herm_grade(
+            // Each species carries its own algebra factor; Hermiticity and parity are
+            // refined below.
+            let refined = match species {
+                fermi::Species::Fermion => None,
+                fermi::Species::Majorana => Some((weyl_types::Herm::Herm, Grade::Odd)),
+                // χ† = χ in ℤ₂: a Majorana.
+                fermi::Species::Parafermion(2) => Some((weyl_types::Herm::Herm, Grade::Odd)),
+                fermi::Species::Boson | fermi::Species::Parafermion(_) => {
+                    Some((weyl_types::Herm::Gen, Grade::Even))
+                }
+                fermi::Species::Spin(_) if matches!(comp, "+" | "-") => {
+                    Some((weyl_types::Herm::Gen, Grade::Even))
+                }
+                fermi::Species::Spin(_) => Some((weyl_types::Herm::Herm, Grade::Even)),
+            };
+            let typed = match refined {
+                Some((herm, grade)) => weyl_types::refine_herm_grade(
                     &mut self.module.interner,
                     &typed,
-                    weyl_types::Herm::Gen,
-                    Some(weyl_canonical::Grade::Even),
-                )
-            } else if is_majorana {
-                weyl_types::refine_herm_grade(
-                    &mut self.module.interner,
-                    &typed,
-                    weyl_types::Herm::Herm,
-                    Some(weyl_canonical::Grade::Odd),
-                )
-            } else {
-                typed
+                    herm,
+                    Some(grade),
+                ),
+                None => typed,
+            };
+            // 𝒯 maps S⁺ to −S⁻: a ladder component has no 𝒯 parity of its own.
+            let typed = match (species, self.component_strict(&base)) {
+                (fermi::Species::Spin(_), Some(mut strict)) => {
+                    if matches!(comp, "+" | "-") {
+                        strict.t_parity = None;
+                    }
+                    self.with_strict(&typed, |_| strict)
+                }
+                _ => typed,
             };
             self.module.types.set_expr(id, typed);
             let mut id = if has_dagger {
@@ -1941,9 +2273,14 @@ impl Elaborator {
             } else {
                 id
             };
-            if let Some(sup_str) = sups.first()
-                && let Ok(exp) = sup_str.parse::<i32>()
-            {
+            if let Some(exp) = power {
+                // χᴺ = 1: a parafermion power is its residue, so any exponent normalizes.
+                let exp = match species {
+                    fermi::Species::Parafermion(n) => {
+                        i32::try_from(n).map_or(exp, |n| exp.rem_euclid(n))
+                    }
+                    _ => exp,
+                };
                 id = self.wrap_pow(id, exp, span);
             }
             return id;
@@ -1969,7 +2306,14 @@ impl Elaborator {
             let site_str = subs.first().cloned().unwrap_or_else(|| "l".to_string());
             let site_expr = parse_site_expr(&site_str);
             self.note_index_use(&site_expr);
+            // On a ring of known period a site has one representative (`σʸ_5` is `σʸ_1`
+            // on four sites), so grades, charges and normal forms agree on coincidences.
+            let site_expr = match self.sites_wrap().period(&base) {
+                Some(period) => reduce_ring_site(site_expr, period),
+                None => site_expr,
+            };
             let (offset, label) = site_expr_to_cell_site(&site_expr);
+            let grade_label = self.qubit_site_label(&base, &label);
 
             let id = self.alloc_expr(
                 Expr::Gen {
@@ -1981,8 +2325,14 @@ impl Elaborator {
             );
             // T-Gen: the charge is the local syndrome against the registered stabilizers.
             let region = self.gen_region(&label);
-            let charge = self.gen_charge(axis, offset, &label, region, span);
-            let typed = synth_gen(
+            let charge = self.gen_charge(
+                axis,
+                offset,
+                grade_label.as_ref().unwrap_or(&label),
+                region,
+                span,
+            );
+            let mut typed = synth_gen(
                 &mut self.module.interner,
                 AlgId(0),
                 axis,
@@ -1991,21 +2341,38 @@ impl Elaborator {
                 region,
                 charge,
             );
-            let typed = match self.module.types.named_strict.get(base.as_str()).cloned() {
+            if let Some(grade_label) = grade_label
+                && let Some(op_id) = typed.ty.as_op()
+            {
+                let mut op = self.module.interner.get_op(op_id).clone();
+                op.reps.pauli = weyl_types::GradeSet::Single(weyl_types::PauliGrade::single(
+                    offset,
+                    grade_label,
+                    axis,
+                ));
+                typed.ty = Ty::op(self.module.interner.intern_op(op));
+            }
+            let typed = match self.component_strict(&base) {
                 Some(strict) => self.with_strict(&typed, |_| strict),
                 None => typed,
             };
             self.module.types.set_expr(id, typed);
-            return if has_dagger {
+            let id = if has_dagger {
                 self.wrap_adjoint(id, span)
             } else {
                 id
             };
+            // Superscripts after the axis are powers.
+            let power = self.script_power(sups.get(1..).unwrap_or_default(), &full_name, span);
+            return match power {
+                Some(exp) => self.wrap_pow(id, exp, span),
+                None => id,
+            };
         }
 
         // 4. Power of a numeric literal, scalar, small parameter (`2³`, `x¹⁵`, `x²`), or Pauli operator (`A²`)
-        if let Some(sup_str) = sups.first()
-            && let Ok(exp) = sup_str.parse::<i32>()
+        if sups.first().is_some_and(|sup| sup.parse::<i32>().is_ok())
+            && let Some(exp) = self.script_power(&sups, &full_name, span)
         {
             let base_id = if let Ok(n) = base.parse::<i64>() {
                 let lit = self.alloc_expr(Expr::Number(n), span);
@@ -2019,6 +2386,17 @@ impl Elaborator {
             return self.wrap_pow(base_id, exp, span);
         }
 
+        // A bare numeric literal, whose powers were split off (`2 ^ 3`).
+        if sups.is_empty()
+            && subs.is_empty()
+            && let Ok(n) = base.parse::<i64>()
+        {
+            let lit = self.alloc_expr(Expr::Number(n), span);
+            self.module
+                .types
+                .set_expr(lit, Typed::exact(Ty::Scalar(ScalarTy::Real)));
+            return lit;
+        }
         // Fallback: treat full compact name as reference
         let id = self.elaborate_name_ref(SmolStr::new(full_name), SmallVec::new(), span);
         if has_dagger {
@@ -2028,28 +2406,158 @@ impl Elaborator {
         }
     }
 
+    /// The power of superscripts read as successive integer powers (`χ^{2}^{2}_1` is
+    /// `χ⁴_1`); `None` without one. A superscript that is no integer is an error, never
+    /// dropped.
+    fn script_power(&mut self, sups: &[String], full_name: &str, span: Span) -> Option<i32> {
+        let mut power: Option<i32> = None;
+        for sup in sups {
+            let Ok(exp) = sup.parse::<i32>() else {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        DiagCode::E0101,
+                        format!("`{full_name}`: the superscript `{sup}` is not an integer power"),
+                    )
+                    .with_primary_label(span, "expected an integer power"),
+                );
+                return None;
+            };
+            let Some(total) = power.map_or(Some(exp), |p| p.checked_mul(exp)) else {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        DiagCode::E0101,
+                        format!("`{full_name}`: the power overflows"),
+                    )
+                    .with_primary_label(span, "power too large"),
+                );
+                return None;
+            };
+            power = Some(total);
+        }
+        power
+    }
+
+    /// `(A B)²`, `(A B)^3`, `(A B)†`: the scripts on a parenthesized expression, applied
+    /// left to right. Only powers and daggers attach to a parenthesis.
+    fn elaborate_paren_postfix(
+        &mut self,
+        node: &SyntaxNode,
+        paren: &SyntaxNode,
+        span: Span,
+    ) -> ExprId {
+        let id = self.elaborate_expr(paren);
+        self.apply_paren_scripts(node, id, span)
+    }
+
+    /// The powers and daggers that follow the parenthesized primary of `node`, applied
+    /// to `id`: the parenthesized expression itself, or the call it is the argument of.
+    fn apply_paren_scripts(&mut self, node: &SyntaxNode, id: ExprId, span: Span) -> ExprId {
+        let elems = node.significant_children();
+        self.apply_scripts(elems.get(1..).unwrap_or_default(), id, span)
+    }
+
+    /// Powers and daggers applied to `id` left to right. A parafermion generator's power
+    /// is its residue (`χᴺ = 1`).
+    fn apply_scripts(&mut self, elems: &[SyntaxElement], mut id: ExprId, span: Span) -> ExprId {
+        for elem in elems {
+            match elem {
+                SyntaxElement::Token(t) if t.kind() == TokenKind::Dagger => {
+                    id = self.wrap_adjoint(id, span);
+                }
+                SyntaxElement::Node(n) if n.kind() == SyntaxKind::SuperscriptArg => {
+                    let raw = n.trimmed_text();
+                    let decoded = decode_superscript(Self::script_body(&raw));
+                    if decoded == "†" {
+                        id = self.wrap_adjoint(id, span);
+                    } else if let Ok(exp) = decoded.parse::<i32>() {
+                        let exp = self
+                            .parafermion_order(id)
+                            .map_or(exp, |n| exp.rem_euclid(n));
+                        id = self.wrap_pow(id, exp, span);
+                    } else {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                DiagCode::E0002,
+                                format!("`{raw}` is not a power: a parenthesized expression takes an integer power or `†`"),
+                            )
+                            .with_primary_label(n.span(self.file), "expected an integer power"),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        id
+    }
+
+    /// The `N` of a ℤ_N parafermion generator, its adjoint or a power of either, whose
+    /// `N`-th power is 1, so that a power of it reduces modulo `N`.
+    fn parafermion_order(&self, mut id: ExprId) -> Option<i32> {
+        loop {
+            match &self.module.exprs[id] {
+                Expr::Adjoint(inner) | Expr::Pow { base: inner, .. } => id = *inner,
+                Expr::Gen { generator, .. } => {
+                    return match self.species_of(generator) {
+                        Some(fermi::Species::Parafermion(n)) => i32::try_from(n).ok(),
+                        _ => None,
+                    };
+                }
+                _ => return None,
+            }
+        }
+    }
+
     fn wrap_pow(&mut self, base_id: ExprId, exp: i32, span: Span) -> ExprId {
         let id = self.alloc_expr(Expr::Pow { base: base_id, exp }, span);
         if let Some(mut bt) = self.module.types.get_expr(base_id).cloned() {
             if let Some(op_id) = bt.ty.as_op() {
                 let mut op = self.module.interner.get_op(op_id).clone();
                 if exp >= 0 && exp % 2 == 0 {
-                    if matches!(op.reps.pauli, weyl_types::GradeSet::Single(_)) {
+                    if let weyl_types::GradeSet::Single(grade) = &op.reps.pauli {
+                        // A Pauli string squares to a scalar; a factor off the Pauli grade
+                        // (a spin, mode or parafermion generator) keeps acting on its site.
+                        // Only a purely Pauli operator: `σˣ_i Sᶻ_i` squares to `(Sᶻ_i)²`.
+                        // A Majorana generator squares to 1 as well. Support keys a site by
+                        // its label, the Pauli grade of a secondary qubit field by
+                        // `label·field`.
+                        let majorana = matches!(
+                            &self.module.exprs[base_id],
+                            Expr::Gen { generator, .. }
+                                if self.species_of(generator) == Some(fermi::Species::Majorana)
+                        );
+                        let scalar = majorana
+                            || !op.reps.has_modes()
+                                && op.supp.sites.iter().all(|(offset, label)| {
+                                    // A secondary qubit field grades `label·field`.
+                                    grade.factors.keys().any(|(o, l)| {
+                                        o == offset
+                                            && l.strip_prefix(label.as_str()).is_some_and(|rest| {
+                                                rest.is_empty() || rest.starts_with('·')
+                                            })
+                                    })
+                                });
                         op.reps.pauli =
                             weyl_types::GradeSet::Single(weyl_types::PauliGrade::identity());
-                        op.supp.sites.clear();
-                        op.reps.anyon = weyl_types::ChargeSet::trivial();
+                        if scalar {
+                            op.supp.sites.clear();
+                            op.reps.anyon = weyl_types::ChargeSet::trivial();
+                        }
                     } else {
-                        op.reps.pauli = weyl_types::GradeSet::Mixed(SmallVec::new());
+                        op.reps.pauli = weyl_types::GradeSet::unknown();
                     }
                     op.reps.parity = weyl_types::ParitySet::Even;
                 }
                 if exp == 0 {
+                    // Every operator's zeroth power is the identity.
+                    op.reps.pauli =
+                        weyl_types::GradeSet::Single(weyl_types::PauliGrade::identity());
+                    op.supp.sites.clear();
                     op.reps.anyon = weyl_types::ChargeSet::trivial();
                     op.reps.parity = weyl_types::ParitySet::Even;
                 }
-                if let Some(dim) = op.reps.spacetime.dim.try_scale(exp) {
-                    op.reps.spacetime.dim = dim;
+                // T-Idx-Pow: dimension, parities and O(3) character all follow the power.
+                if op.reps.spacetime.dim.try_scale(exp).is_some() {
+                    op.reps.spacetime = op.reps.spacetime.pow(exp);
                 }
                 let new_op = self.module.interner.intern_op(op);
                 bt.ty = Ty::op(new_op);
@@ -2132,10 +2640,17 @@ impl Elaborator {
             }
             id
         } else {
+            // A summation index used as a scalar is the integer site it stands for; any
+            // other undeclared name (a lattice size `L`) is a real parameter.
+            let scalar = if self.bound_indices.contains(&name) {
+                ScalarTy::Int
+            } else {
+                ScalarTy::Real
+            };
             let id = self.alloc_expr(Expr::ScalarRef(name), span);
             self.module
                 .types
-                .set_expr(id, Typed::exact(Ty::Scalar(ScalarTy::Real)));
+                .set_expr(id, Typed::exact(Ty::Scalar(scalar)));
             id
         }
     }
@@ -2144,12 +2659,16 @@ impl Elaborator {
     fn elaborate_factor(&mut self, factors: &mut &[SyntaxNode]) -> ExprId {
         let (head, tail) = factors.split_first().expect("nonempty product");
         *factors = tail;
-        let Some((paren, rest)) = tail
-            .split_first()
-            .filter(|(n, _)| n.kind() == SyntaxKind::ParenExpr)
-        else {
+        // The argument list, bare or carrying the call's powers (`sin(t)²`).
+        let Some((arg_node, rest)) = tail.split_first().filter(|(n, _)| {
+            n.kind() == SyntaxKind::ParenExpr || Self::scripted_paren(n).is_some()
+        }) else {
             return self.elaborate_expr(head);
         };
+        let scripted = (arg_node.kind() == SyntaxKind::PostfixAtom).then_some(arg_node);
+        let paren = &scripted
+            .and_then(Self::scripted_paren)
+            .unwrap_or_else(|| arg_node.clone());
         let name = compact_atom_name(head);
         let symbol = self.module.symbols.get(&name);
         let declared = symbol.is_some_and(|s| s.is_function);
@@ -2279,7 +2798,26 @@ impl Elaborator {
         if trig {
             self.strict_of(id);
         }
-        id
+        match scripted {
+            Some(node) => {
+                let span = span.merge(node.span(self.file));
+                self.apply_paren_scripts(node, id, span)
+            }
+            None => id,
+        }
+    }
+
+    /// The parenthesized primary of a `PostfixAtom` such as `(t)²`.
+    fn scripted_paren(node: &SyntaxNode) -> Option<SyntaxNode> {
+        if node.kind() != SyntaxKind::PostfixAtom {
+            return None;
+        }
+        match node.significant_children().first() {
+            Some(SyntaxElement::Node(paren)) if paren.kind() == SyntaxKind::ParenExpr => {
+                Some(paren.clone())
+            }
+            _ => None,
+        }
     }
 
     fn elaborate_juxtapose(&mut self, node: &SyntaxNode) -> ExprId {
@@ -2303,18 +2841,7 @@ impl Elaborator {
                     }),
                     Some(rt),
                 ) if rt.ty.is_op() => {
-                    let sclass = match st {
-                        ScalarTy::Complex => {
-                            if matches!(&self.module.exprs[acc], Expr::ScalarRef(s) if s == "i")
-                                && self.module.symbols.get("i").is_none()
-                            {
-                                ScalarClass::PureImaginary
-                            } else {
-                                ScalarClass::Complex
-                            }
-                        }
-                        _ => ScalarClass::Real,
-                    };
+                    let sclass = self.scalar_class(acc, *st);
                     let scalar_expr =
                         expr_to_scalar(&self.module.exprs[acc], acc, *st == ScalarTy::Complex);
                     let id = self.alloc_expr(Expr::Scale(scalar_expr, rhs), span);
@@ -2494,6 +3021,7 @@ impl Elaborator {
         let mut body_node: Option<SyntaxNode> = None;
 
         let prev_bound_len = self.bound_indices.len();
+        let prev_big_op_len = self.big_op_binders.len();
         for child in node.children() {
             if child.kind() == SyntaxKind::SubscriptArg {
                 let raw = child.trimmed_text();
@@ -2531,6 +3059,7 @@ impl Elaborator {
                     );
                 }
                 self.bound_indices.push(binder.clone());
+                self.big_op_binders.push(binder.clone());
             } else {
                 body_node = Some(child);
             }
@@ -2555,6 +3084,7 @@ impl Elaborator {
             .unwrap_or_else(|| self.alloc_expr(Expr::Number(0), span));
         self.region_ctx.pop();
         self.bound_indices.truncate(prev_bound_len);
+        self.big_op_binders.truncate(prev_big_op_len);
 
         // Specialize symbolic star `∏_{l ∋ v} σˣ_l` and plaquette `∏_{l ∈ ∂p} σᶻ_l`
         // onto canonical 4-edge representative unit-cell supports so T-Comm and T-Pcut
@@ -2588,6 +3118,17 @@ impl Elaborator {
     /// Synthesize `∏_{l ∋ v} σˣ_l` (4 star edges) and `∏_{l ∈ ∂p} σᶻ_l` (4 plaquette edges)
     /// using real `synth_gen` + `synth_mul` folds so overlaps (`{h_i, u_i}` -> 2 edges, ω = 0)
     /// are verified algebraically by `weyl-types`!
+    /// The Pauli-grade site label of `generator` at `label`: qualified by the field when
+    /// it is not the primary qubit field, so two fields at one site are distinct qubits.
+    pub(super) fn qubit_site_label(&self, generator: &str, label: &str) -> Option<SmolStr> {
+        match &self.primary_qubit {
+            Some(primary) if primary.as_str() != generator => {
+                Some(SmolStr::new(format!("{label}·{generator}")))
+            }
+            _ => None,
+        }
+    }
+
     fn synthesize_canonical_product(
         &mut self,
         binder: &str,
@@ -2595,11 +3136,11 @@ impl Elaborator {
         body_id: ExprId,
         span: Span,
     ) -> Option<Typed> {
-        let axis = match &self.module.exprs[body_id] {
+        let (axis, generator) = match &self.module.exprs[body_id] {
             Expr::Gen {
                 comp: CompIdx::Pauli(ax),
                 site,
-                ..
+                generator,
             } => {
                 let uses_binder = match site {
                     SiteExpr::Var(v) | SiteExpr::Raw(v) => v == binder,
@@ -2608,7 +3149,7 @@ impl Elaborator {
                 if !uses_binder {
                     return self.module.types.get_expr(body_id).cloned();
                 }
-                *ax
+                (*ax, generator.clone())
             }
             _ => return self.module.types.get_expr(body_id).cloned(),
         };
@@ -2634,6 +3175,9 @@ impl Elaborator {
 
         let mut acc: Option<Typed> = None;
         for (off, lbl) in sites {
+            let lbl = self
+                .qubit_site_label(&generator, lbl)
+                .unwrap_or_else(|| SmolStr::new(lbl));
             let factor = synth_gen(
                 &mut self.module.interner,
                 AlgId(0),
@@ -2664,10 +3208,10 @@ impl Elaborator {
         if !(has_modes(lt, interner) || has_modes(rt, interner)) || !ty.ty.is_op() {
             return ty;
         }
-        let Some(poly) = self.mode_bracket_nf(id) else {
+        let Some(class) = self.mode_class(id, false, &self.big_op_binders) else {
             return ty;
         };
-        if weyl_canonical::OperatorAlgebra::is_zero(&poly) {
+        if class.zero {
             let (alg, spacetime) = ty
                 .ty
                 .as_op()
@@ -2678,12 +3222,7 @@ impl Elaborator {
                 .unwrap_or_else(|| (AlgId(0), weyl_types::StrictIndices::default()));
             return Typed::new(Ty::op_zero(alg, spacetime), ty.err);
         }
-        weyl_types::refine_herm_grade(
-            &mut self.module.interner,
-            &ty,
-            weyl_types::herm_of(&poly),
-            poly.grade(),
-        )
+        weyl_types::refine_herm_grade(&mut self.module.interner, &ty, class.herm, class.grade)
     }
 
     fn elaborate_comm(&mut self, node: &SyntaxNode) -> ExprId {
@@ -2903,16 +3442,36 @@ impl Elaborator {
 
     fn scalar_class(&self, scalar_id: ExprId, scalar_ty: ScalarTy) -> ScalarClass {
         match scalar_ty {
-            ScalarTy::Complex => {
-                if matches!(&self.module.exprs[scalar_id], Expr::ScalarRef(s) if s == "i")
-                    && self.module.symbols.get("i").is_none()
-                {
-                    ScalarClass::PureImaginary
-                } else {
-                    ScalarClass::Complex
-                }
-            }
+            ScalarTy::Complex => match self.imaginary_parity(scalar_id, 0) {
+                Some(true) => ScalarClass::PureImaginary,
+                Some(false) => ScalarClass::Real,
+                None => ScalarClass::Complex,
+            },
             _ => ScalarClass::Real,
+        }
+    }
+
+    /// Whether scalar `id` is real (`Some(false)`) or purely imaginary (`Some(true)`):
+    /// a product, quotient or integer power of real factors and the imaginary unit `i`.
+    /// `None` for a general complex number.
+    fn imaginary_parity(&self, id: ExprId, depth: u32) -> Option<bool> {
+        if depth > 64 {
+            return None;
+        }
+        let d = depth + 1;
+        match &self.module.exprs[id] {
+            Expr::ScalarRef(s) if self.is_imaginary_unit(s) => Some(true),
+            Expr::Number(_) => Some(false),
+            Expr::Neg(x) => self.imaginary_parity(*x, d),
+            Expr::Mul(a, b) | Expr::Div(a, b) => {
+                Some(self.imaginary_parity(*a, d)? ^ self.imaginary_parity(*b, d)?)
+            }
+            Expr::Pow { base, exp } => Some(self.imaginary_parity(*base, d)? && exp % 2 != 0),
+            _ => match self.module.types.get_expr(id).map(|t| &t.ty) {
+                Some(Ty::Scalar(ScalarTy::Complex)) | None => None,
+                Some(Ty::Scalar(_)) => Some(false),
+                Some(_) => None,
+            },
         }
     }
 
@@ -3178,7 +3737,8 @@ impl Elaborator {
         {
             if let Some(&body) = self.define_exprs.get(target)
                 && typed.ty.is_op()
-                && let Some(poly) = pauli::PauliNormalForms::default().normalize(&self.module, body)
+                && let Some(poly) =
+                    pauli::PauliNormalForms::new(self.sites_wrap()).normalize(&self.module, body)
             {
                 typed = weyl_types::refine_herm_grade(
                     &mut self.module.interner,
@@ -3188,10 +3748,31 @@ impl Elaborator {
                 );
             }
             let def_span = self.define_spans.get(target).copied();
+            let parity_even = typed
+                .ty
+                .as_op()
+                .is_some_and(|op| self.module.interner.get_op(op).reps.parity.is_even());
             if let Err(diags) =
                 check_hermitian_local(&self.module.interner, target, &typed, 4, span, def_span)
             {
                 self.diagnostics.extend(diags);
+            }
+            // A ℤ_N-charged term is the parafermion analogue of odd fermion parity.
+            if parity_even && let Some(&body) = self.define_exprs.get(target) {
+                let (message, label) = match self.mode_charge(body) {
+                    fermi::ModeCharge::Neutral => return,
+                    fermi::ModeCharge::Charged(n) => (
+                        format!("`{target}` contains a ℤ_{n}-charged term"),
+                        format!("nonzero ℤ_{n} charge"),
+                    ),
+                    fermi::ModeCharge::Undecided(n) => (
+                        format!("`{target}` cannot be shown ℤ_{n}-neutral in every site order"),
+                        format!("ℤ_{n} charge undecided"),
+                    ),
+                };
+                self.diagnostics.push(
+                    Diagnostic::error(DiagCode::E0305, message).with_primary_label(span, label),
+                );
             }
         }
     }
@@ -3270,6 +3851,7 @@ impl Elaborator {
                         )
                         .with_help("claim the anticommutator instead: `[c_i, c_j]₊ = 0`"),
                     );
+                    return;
                 } else {
                     // {c_i, c†_i} = 1: decided by the normal form where there is one,
                     // otherwise by recognizing an adjoint pair on the same mode.
@@ -3278,21 +3860,25 @@ impl Elaborator {
                         other => (false, other.clone()),
                     };
                     let ((da, ea), (db, eb)) = (strip(a), strip(b));
+                    // Neither decided nor an adjoint pair: the claim goes on to the rules
+                    // below, which leave a mode bracket undecided rather than accept it.
                     let nonzero = match self.fermion_bracket_vanishes(a, b, true) {
-                        Some(zero) => !zero,
-                        None => da != db && ea == eb,
+                        Some(zero) => Some(!zero),
+                        None => (da != db && ea == eb).then_some(true),
                     };
-                    if nonzero {
-                        self.diagnostics.push(
-                            Diagnostic::error(
-                                DiagCode::E0340,
-                                "claimed anticommutator is zero, but the two odd operators share a mode",
-                            )
-                            .with_primary_label(span, "anticommutator is non-zero"),
-                        );
+                    if let Some(nonzero) = nonzero {
+                        if nonzero {
+                            self.diagnostics.push(
+                                Diagnostic::error(
+                                    DiagCode::E0340,
+                                    "claimed anticommutator is zero, but the two odd operators share a mode",
+                                )
+                                .with_primary_label(span, "anticommutator is non-zero"),
+                            );
+                        }
+                        return;
                     }
                 }
-                return;
             }
         }
 
@@ -3333,6 +3919,28 @@ impl Elaborator {
                 );
             }
             return;
+        }
+
+        // Two mode operands are invisible to the Pauli bicharacter, which besides decides
+        // only a vanishing bracket: without a normal form (past the expansion budget, or
+        // outside the supported algebras) the claim is undecided, and an undecided claim
+        // is not accepted.
+        if let (Expr::Comm { lhs: a, rhs: b, .. }, Expr::Number(value)) =
+            (&self.module.exprs[lhs], &self.module.exprs[rhs])
+        {
+            let modes =
+                |id: ExprId| get_op_ty(&self.module, id).is_some_and(|op| op.reps.has_modes());
+            if (modes(*a) && modes(*b)) || *value != 0 {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        DiagCode::E0340,
+                        "the bracket has no normal form here, so the claim is not decided",
+                    )
+                    .with_primary_label(span, "bracket not decided")
+                    .with_help("the expansion exceeds the normal-form budget or keeps a sum symbolic; claim it on smaller operators, a lower spin or a lattice of known length"),
+                );
+                return;
+            }
         }
 
         // Verify commutator / anticommutator zero claims `[A, B] = 0` or `[A, B]₊ = 0`
@@ -3974,6 +4582,31 @@ fn parse_site_expr(s: &str) -> SiteExpr {
 pub(crate) fn is_sw_method(method: &str) -> bool {
     let m = method.to_lowercase();
     m == "sw" || m.contains("schrieffer")
+}
+
+/// `site` reduced to its representative on a ring of `period` sites numbered
+/// `1..=period`: a literal site modulo the period, a shifted index `i+δ` to the
+/// displacement nearest zero.
+fn reduce_ring_site(site: SiteExpr, period: i64) -> SiteExpr {
+    match &site {
+        SiteExpr::Var(v) if let Ok(n) = v.parse::<i64>() => n.checked_sub(1).map_or(site, |m| {
+            SiteExpr::Var(SmolStr::new((m.rem_euclid(period) + 1).to_string()))
+        }),
+        SiteExpr::Indexed { prefix, var, delta } if prefix == var => {
+            let d = i64::from(*delta).rem_euclid(period);
+            let d = if d > period / 2 { d - period } else { d };
+            match i32::try_from(d) {
+                Ok(0) => SiteExpr::Var(var.clone()),
+                Ok(delta) => SiteExpr::Indexed {
+                    prefix: prefix.clone(),
+                    var: var.clone(),
+                    delta,
+                },
+                Err(_) => site,
+            }
+        }
+        _ => site,
+    }
 }
 
 fn site_expr_to_cell_site(site: &SiteExpr) -> (CellOffset, SmolStr) {

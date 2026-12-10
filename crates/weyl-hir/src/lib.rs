@@ -292,6 +292,12 @@ expand H_eff ≔ pCUT of H around H₀ to O(x¹⁵)
         assert_eq!(cons("A_v").conserved_rows, [1, 2, 3]);
         assert!(cons("B_p").broken_rows.is_empty());
         assert_eq!(cons("P_i").broken_rows, [0]);
+        // Every term has a known grade, so no row is left undecided.
+        assert!(
+            ["A_v", "B_p", "P_i"]
+                .iter()
+                .all(|f| cons(f).undecided_rows.is_empty())
+        );
     }
 
     #[test]

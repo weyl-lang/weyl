@@ -95,6 +95,12 @@ pub struct RegionClass {
     pub name: SmolStr,
 }
 
+/// The lattice site of a Pauli-grade site label: a qubit field other than the primary
+/// one qualifies its sites by name (`h·τ` is the edge `h`).
+pub fn site_of_label(label: &str) -> &str {
+    label.split_once('·').map_or(label, |(site, _)| site)
+}
+
 /// Why an index expression could not be reduced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IndexError {
@@ -392,6 +398,7 @@ impl Lattice {
 
     /// Region class of a sublattice that exists on one boundary row only.
     pub fn region_of_label(&self, label: &str) -> Option<RegionClassId> {
+        let label = site_of_label(label);
         if Self::dangling(self.bottom.as_ref()).is_some_and(|d| d == label) {
             Some(BOTTOM)
         } else if Self::dangling(self.top.as_ref()).is_some_and(|d| d == label) {
@@ -420,12 +427,14 @@ impl Lattice {
     }
 
     pub fn is_sublattice(&self, label: &str) -> bool {
+        let label = site_of_label(label);
         self.unit_cell.sublattices.iter().any(|s| s.name == label)
             || self.region_of_label(label).is_some()
     }
 
     /// Whether the site `label` exists in row `y` of a reference strip of height `w`.
     pub fn site_exists(&self, label: &str, y: i32, w: i32) -> bool {
+        let label = site_of_label(label);
         if let Some(spec) = self.unit_cell.sublattices.iter().find(|s| s.name == label) {
             return !self.open_y() || (spec.first_row..=w + spec.last_row_offset).contains(&y);
         }

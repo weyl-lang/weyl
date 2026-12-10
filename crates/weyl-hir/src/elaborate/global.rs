@@ -169,9 +169,31 @@ impl Elaborator {
         let product_axis = |body: ExprId| match &self.module.exprs[body] {
             Expr::Gen {
                 comp: CompIdx::Pauli(ax),
+                generator,
                 ..
-            } => Some(*ax),
+            } => Some((*ax, generator.clone())),
             _ => None,
+        };
+        // The lattice templates name edges only; a field other than the primary qubit
+        // field qualifies them, as it does its generators' grades.
+        let qualified = |this: &Self,
+                         (templates, rows): (BTreeMap<RegionClassId, PauliGrade>, YDomain),
+                         generator: &str| {
+            let templates = templates
+                .into_iter()
+                .map(|(region, grade)| {
+                    let factors = grade
+                        .factors
+                        .into_iter()
+                        .map(|((offset, label), axis)| {
+                            let label = this.qubit_site_label(generator, &label).unwrap_or(label);
+                            ((offset, label), axis)
+                        })
+                        .collect();
+                    (region, PauliGrade { factors })
+                })
+                .collect::<BTreeMap<_, _>>();
+            (templates, rows)
         };
         // A family carries one template per cell, so a cell with several vertex (or
         // plaquette) sublattices, like the honeycomb's A and B, would keep only the first.
@@ -228,12 +250,15 @@ impl Elaborator {
                 domain: DomainExpr::IncidentEdges { .. },
                 body: inner,
                 ..
-            } => product_axis(*inner).map(|ax| (self.geom.star(ax), YDomain::VertexRows)),
+            } => product_axis(*inner)
+                .map(|(ax, g)| qualified(self, (self.geom.star(ax), YDomain::VertexRows), &g)),
             Expr::Prod {
                 domain: DomainExpr::BoundaryEdges { .. },
                 body: inner,
                 ..
-            } => product_axis(*inner).map(|ax| (self.geom.plaquette(ax), YDomain::PlaquetteRows)),
+            } => product_axis(*inner).map(|(ax, g)| {
+                qualified(self, (self.geom.plaquette(ax), YDomain::PlaquetteRows), &g)
+            }),
             _ => None,
         };
         let (templates, y_domain) = match geometric {
@@ -586,20 +611,27 @@ impl Elaborator {
                 let rows = query::family(&self.module, &entry.family)
                     .map(|f| f.y_domain.y_rows(self.catalog.ref_height_w))
                     .unwrap_or_default();
-                let (conserved_rows, broken_rows) = match &entry.mask {
+                let (conserved_rows, unconserved) = match &entry.mask {
                     ConservedLayerMask::All => (rows, Vec::new()),
                     ConservedLayerMask::None => (Vec::new(), rows),
                     ConservedLayerMask::InteriorOnly {
                         conserved_y,
-                        broken_y,
-                    } => (conserved_y.clone(), broken_y.clone()),
+                        unconserved_y,
+                    } => (conserved_y.clone(), unconserved_y.clone()),
                 };
+                // A row is broken only where a term demonstrably breaks it; the rest of
+                // the rows not shown conserved are undecided.
+                let (broken_rows, undecided_rows) = unconserved
+                    .into_iter()
+                    .partition(|y| entry.broken_by.iter().any(|(row, _)| row == y));
                 self.module.conserved.push(ConservedSummary {
                     hamiltonian: target.clone(),
                     family: entry.family.clone(),
                     conserved_rows,
                     broken_rows,
+                    undecided_rows,
                     broken_by: entry.broken_by.clone(),
+                    undecided_by: entry.undecided_by.clone(),
                 });
             }
             computed.insert(target, cons);
@@ -861,7 +893,7 @@ impl Elaborator {
     /// Decide finite Pauli identities, mode identities by CAR/CCR normal ordering,
     /// and symbolic Pauli identities on the reference strip.
     fn check_operator_equations(&mut self) {
-        let mut pauli = super::pauli::PauliNormalForms::default();
+        let mut pauli = super::pauli::PauliNormalForms::new(self.sites_wrap());
         for (lhs, rhs, span) in std::mem::take(&mut self.deferred_equations) {
             if let (Some(l), Some(r)) = (
                 pauli.normalize(&self.module, lhs),
@@ -884,30 +916,113 @@ impl Elaborator {
                 self.check_numeric_bracket_claim(lhs, rhs, span);
                 continue;
             }
-            let mut modes = super::fermi::ModeTable::default();
-            if let (Some(l), Some(r)) = (
-                self.fermion_nf(lhs, &mut modes, 0),
-                self.fermion_nf(rhs, &mut modes, 0),
-            ) && !l.summed
-                && !r.summed
-                && (l.fermionic || r.fermionic)
+            let wrap = self.sites_wrap();
+            // `pauli`: also decide a claim without modes, whose Pauli factors the mode
+            // normal form holds as spin-½ components.
+            let decide = |expand: Option<i64>, pauli: bool| {
+                super::fermi::under_every_site_order(wrap.clone(), |modes| {
+                    if let Some(n) = expand {
+                        modes.expand_over(n);
+                    }
+                    let l = self.fermion_nf(lhs, modes, 0)?;
+                    let r = self.fermion_nf(rhs, modes, 0)?;
+                    if !(pauli || l.fermionic || r.fermionic) {
+                        return None;
+                    }
+                    // Sums kept symbolic are tagged by their domain: equal tagged forms are
+                    // the same operator, but unequal ones may still agree once the sums
+                    // are written out.
+                    if l.summed || r.summed || modes.unexpanded {
+                        return (l.poly == r.poly).then_some(true);
+                    }
+                    Some(l.poly == r.poly)
+                })
+            };
+            // A sum is kept symbolic, which cannot bracket its bound site with another;
+            // on one lattice of known length it is written out site by site instead, when
+            // every other site is concrete and on the lattice.
+            let ops = [lhs, rhs].map(|id| {
+                self.module
+                    .types
+                    .get_expr(id)
+                    .and_then(|t| t.ty.as_op())
+                    .map(|op| self.module.interner.get_op(op).reps.has_modes())
+            });
+            // A scalar claim (e.g. on an estimate) is no operator identity.
+            let operator = ops.iter().any(Option::is_some);
+            let modes = ops.iter().any(|m| m == &Some(true));
+            let stripped = std::cell::OnceCell::new();
+            let strip = || {
+                stripped
+                    .get_or_init(|| {
+                        Some((
+                            query::operator_normal_form(&self.module, &self.catalog, lhs).ok()?,
+                            query::operator_normal_form(&self.module, &self.catalog, rhs).ok()?,
+                        ))
+                    })
+                    .as_ref()
+            };
+            let verdicts = decide(None, false)
+                .or_else(|| decide(Some(wrap.sites()?), false))
+                .or_else(|| {
+                    // A Pauli claim the reference strip cannot reduce, such as one on a
+                    // family member `A_1`.
+                    (operator && !modes && strip().is_none()).then_some(())?;
+                    decide(None, true).or_else(|| decide(Some(wrap.sites()?), true))
+                });
+            if let Some(super::fermi::SiteVerdicts {
+                values: verdicts,
+                approximate,
+            }) = verdicts
             {
-                if l.poly != r.poly {
+                // Some order is realizable, so failing in all of them refutes the claim.
+                if approximate && verdicts.contains(&false) && verdicts.contains(&true) {
                     self.diagnostics.push(
                         Diagnostic::error(
                             DiagCode::E0340,
-                            "claimed operator identity does not hold: the two sides have different normal forms",
+                            "claimed operator identity is not decided: the sides differ only in relative orders of the parafermion sites that the closed lattice may not realize",
                         )
-                        .with_primary_label(span, "the sides differ under the canonical (anti)commutation relations"),
+                        .with_primary_label(span, "undecided on a closed lattice"),
                     );
+                } else if verdicts.contains(&false) {
+                    let mut diag = Diagnostic::error(
+                        DiagCode::E0340,
+                        "claimed operator identity does not hold: the two sides have different normal forms",
+                    )
+                    .with_primary_label(span, "the sides differ under the canonical (anti)commutation relations");
+                    if verdicts.contains(&true) {
+                        diag = diag.with_note(
+                            "the identity holds for some relative orders of the parafermion sites but not for all; the sites' order is not fixed by the claim",
+                        );
+                    }
+                    self.diagnostics.push(diag);
                 }
                 continue;
             }
-            let (Ok(l), Ok(r)) = (
-                query::operator_normal_form(&self.module, &self.catalog, lhs),
-                query::operator_normal_form(&self.module, &self.catalog, rhs),
-            ) else {
-                // Not reducible to core words (e.g. a product of sums): left to later stages.
+            // The reference-strip form sees Pauli grades only: dropping a spin, mode or
+            // parafermion factor forgets its relations (`(S⁺)^{2S+1} = 0`), so such an
+            // identity is neither confirmed nor refuted by it.
+            let undecided = |span| {
+                Diagnostic::error(
+                    DiagCode::E0340,
+                    if modes {
+                        "claimed operator identity is not decided: its mode operators have no exact normal form here"
+                    } else {
+                        "claimed operator identity is not decided: it has no exact normal form here"
+                    },
+                )
+                .with_primary_label(span, "identity not decided")
+                .with_help("the expansion exceeds the normal-form budget or sums over sites; claim it on smaller operators")
+            };
+            if modes {
+                self.diagnostics.push(undecided(span));
+                continue;
+            }
+            let Some((l, r)) = strip() else {
+                // Not reducible to core words (e.g. a product of sums): no form decides it.
+                if operator {
+                    self.diagnostics.push(undecided(span));
+                }
                 continue;
             };
             let differing = l
@@ -915,7 +1030,9 @@ impl Elaborator {
                 .chain(r.keys())
                 .find(|k| l.get(*k) != r.get(*k))
                 .cloned();
-            let Some(word) = differing else { continue };
+            let Some(word) = differing else {
+                continue;
+            };
             let show = |nf: &query::OperatorNormalForm| {
                 nf.get(&word)
                     .map(|c| c.format_human())
@@ -933,8 +1050,8 @@ impl Elaborator {
                     format!(
                         "coefficient of {}: left side {}, right side {}",
                         query::describe_normal_word(&word),
-                        show(&l),
-                        show(&r)
+                        show(l),
+                        show(r)
                     ),
                 ),
             );

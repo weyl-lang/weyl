@@ -297,9 +297,9 @@ impl crate::opalg::Monomial for PauliWord {
         out.push((word, crate::scalar::CRational::from_phase(phase)));
     }
 
-    fn adjoint(&self) -> (Self, crate::scalar::CRational) {
+    fn adjoint_into(&self, out: &mut Vec<(Self, crate::scalar::CRational)>) {
         let (phase, word) = self.adjoint_word();
-        (word, crate::scalar::CRational::from_phase(phase))
+        out.push((word, crate::scalar::CRational::from_phase(phase)));
     }
 
     fn grade(&self) -> Grade {

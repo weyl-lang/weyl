@@ -21,7 +21,7 @@ use smol_str::SmolStr;
 use weyl_num::Rational;
 use weyl_syntax::{DiagCode, Diagnostic, Span, SyntaxNode};
 use weyl_topo::PointGroup;
-use weyl_topo::point_group::Mat3;
+use weyl_topo::point_group::{Basis, Mat3};
 use weyl_types::{LatticeHarmonic, Quantity, RepTy, Slot, TensorTy, check_irrep_claim};
 
 use super::Elaborator;
@@ -1149,12 +1149,22 @@ impl Elaborator {
                 "point groups are named by their Hermann–Mauguin or Schoenflies symbol in the standard setting (`4/mmm`, `D4h`, `m-3m`, …)".into(),
             );
         };
-        let Some(twice) = trim_point(point) else {
+        let Some(twice) = trim_point(point, pg.basis) else {
+            let letters = match pg.basis {
+                Basis::Cartesian => {
+                    "Γ, X = (½,0,0), Y = (0,½,0), Z = (0,0,½), M = (½,½,0), R = (½,½,½)"
+                }
+                Basis::Hexagonal => "Γ, M = (½,0,0), A = (0,0,½), L = (½,0,½)",
+            };
             return fail(
                 self,
                 format!("`{point}` is not a time-reversal-invariant momentum"),
                 "unknown momentum",
-                "a momentum is Γ, X = (½,0,0), Y = (0,½,0), Z = (0,0,½), M = (½,½,0), R = (½,½,½), or a triple of 0 and ½ in reciprocal-lattice coordinates".into(),
+                format!(
+                    "a momentum of the {} lattice of {} is {letters}, or a triple of 0 and ½ in reciprocal-lattice coordinates",
+                    pg.basis.name(),
+                    pg.name
+                ),
             );
         };
         let k = twice.map(|t| Rational::new_i64(i64::from(t), 2).expect("nonzero denominator"));
@@ -1181,7 +1191,7 @@ impl Elaborator {
                 group.labels.join(", ")
             );
             if named.relabelled() {
-                why.push_str(" (with its axes relabelled to the standard setting)");
+                why.push_str(" (in the frame that brings it to the standard setting)");
             }
             return fail(
                 self,
@@ -1540,16 +1550,18 @@ impl Elaborator {
     }
 }
 
-/// `2k₀` for a time-reversal-invariant momentum written as a letter or a triple of 0 and
-/// ½ (`(½, 0, 0)`, `(1/2, 1/2, 0)`), in reciprocal-lattice coordinates.
-fn trim_point(text: &str) -> Option<[i32; 3]> {
-    let named = match text {
-        "Γ" | "G" | "Gamma" => Some([0, 0, 0]),
-        "X" => Some([1, 0, 0]),
-        "Y" => Some([0, 1, 0]),
-        "Z" => Some([0, 0, 1]),
-        "M" => Some([1, 1, 0]),
-        "R" => Some([1, 1, 1]),
+/// `2k₀` for a time-reversal-invariant momentum written as a letter of the lattice's
+/// Brillouin zone or a triple of 0 and ½ (`(½, 0, 0)`, `(1/2, 1/2, 0)`), in
+/// reciprocal-lattice coordinates.
+fn trim_point(text: &str, basis: Basis) -> Option<[i32; 3]> {
+    let named = match (text, basis) {
+        ("Γ" | "G" | "Gamma", _) => Some([0, 0, 0]),
+        ("X", Basis::Cartesian) | ("M", Basis::Hexagonal) => Some([1, 0, 0]),
+        ("Y", Basis::Cartesian) => Some([0, 1, 0]),
+        ("Z", Basis::Cartesian) | ("A", Basis::Hexagonal) => Some([0, 0, 1]),
+        ("M", Basis::Cartesian) => Some([1, 1, 0]),
+        ("R", Basis::Cartesian) => Some([1, 1, 1]),
+        ("L", Basis::Hexagonal) => Some([1, 0, 1]),
         _ => None,
     };
     if named.is_some() {
