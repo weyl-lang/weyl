@@ -619,12 +619,12 @@ impl Lattice {
         Ok(())
     }
 
-    /// Reject a declared periodic size smaller than twice the support radius, where a
-    /// template would overlap itself.
+    /// Reject a declared periodic size not exceeding twice the support extent, where a
+    /// template would overlap its own periodic image (the rule `T-Bdy` patches obey).
     pub fn check_self_overlap(&self, r_max: i32) -> Result<(), IndexError> {
         if self.periodic_x()
             && let Some(Extent::Fixed(size)) = self.circumference
-            && i64::from(size) < 2 * i64::from(r_max)
+            && i64::from(size) <= 2 * i64::from(r_max)
         {
             return Err(IndexError::SelfOverlap {
                 extent: r_max,
@@ -633,7 +633,7 @@ impl Lattice {
         }
         if !self.open_y()
             && let Some(Extent::Fixed(size)) = self.height
-            && i64::from(size) < 2 * i64::from(r_max)
+            && i64::from(size) <= 2 * i64::from(r_max)
         {
             return Err(IndexError::SelfOverlap {
                 extent: r_max,

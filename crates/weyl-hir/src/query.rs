@@ -15,8 +15,8 @@ use weyl_num::Rational;
 use weyl_syntax::{DiagCode, Diagnostic, Span};
 use weyl_topo::{AnyonId, AnyonTheory};
 use weyl_types::{
-    AbelianTopoTheory, AnyonCharge, ChargeSet, ConservedSet, GradeSet, NonUniqueFusion, OpTyId,
-    PauliGrade, RegionClassId, RowTerm, StabilizerCatalog, StabilizerFamilySpec, Typed, YDomain,
+    AbelianTopoTheory, AnyonCharge, ChargeSet, ConservedSet, GradeSet, OpTyId, PauliGrade,
+    RegionClassId, RowTerm, StabilizerCatalog, StabilizerFamilySpec, SyndromeError, Typed, YDomain,
     compute_conserved_rows, syndrome_hits, synth_syndrome,
 };
 
@@ -202,7 +202,7 @@ fn resolved_poly(hir: &HirModule, id: ExprId, depth: u32) -> Option<ParamPoly> {
     };
     match &hir.exprs[id] {
         Expr::Neg(inner) => Some(poly_scale(&resolved_poly(hir, *inner, depth + 1)?, -1)),
-        Expr::Mul(a, b) => two(*a, *b).map(|(a, b)| poly_mul(&a, &b)),
+        Expr::Mul(a, b) => two(*a, *b).and_then(|(a, b)| bounded_poly_mul(&a, &b)),
         Expr::Add(a, b) => two(*a, *b).map(|(a, b)| poly_add(&a, &b)),
         Expr::Sub(a, b) => two(*a, *b).map(|(a, b)| poly_add(&a, &poly_scale(&b, -1))),
         Expr::Div(a, b) => {
@@ -219,12 +219,7 @@ fn resolved_poly(hir: &HirModule, id: ExprId, depth: u32) -> Option<ParamPoly> {
             ))
         }
         Expr::Pow { base, exp } if *exp >= 0 => {
-            let b = resolved_poly(hir, *base, depth + 1)?;
-            let mut acc = ParamPoly::constant(Rational::one());
-            for _ in 0..*exp {
-                acc = poly_mul(&acc, &b);
-            }
-            Some(acc)
+            try_poly_pow(resolved_poly(hir, *base, depth + 1)?, *exp as u64)
         }
         _ => expr_poly(hir, id, depth),
     }
@@ -1307,7 +1302,7 @@ pub fn coeff_poly(hir: &HirModule, term: &HamTerm) -> Option<ParamPoly> {
         && let Some(fam) = family(hir, name)
         && let Some(body) = define_body(hir, &fam.base).or_else(|| define_body(hir, &fam.name))
     {
-        acc = try_poly_mul(&acc, &family_body_coeff(hir, body, 0)?)?;
+        acc = bounded_poly_mul(&acc, &family_body_coeff(hir, body, 0)?)?;
     }
     Some(acc)
 }
@@ -1346,7 +1341,7 @@ fn expr_poly(hir: &HirModule, id: ExprId, depth: u32) -> Option<ParamPoly> {
         }
         Expr::ScalarRef(name) => Some(ParamPoly::linear(name.clone(), Rational::one())),
         Expr::Neg(inner) => Some(poly_scale(&expr_poly(hir, *inner, depth + 1)?, -1)),
-        Expr::Mul(a, b) => try_poly_mul(
+        Expr::Mul(a, b) => bounded_poly_mul(
             &expr_poly(hir, *a, depth + 1)?,
             &expr_poly(hir, *b, depth + 1)?,
         ),
@@ -1374,19 +1369,7 @@ fn expr_poly(hir: &HirModule, id: ExprId, depth: u32) -> Option<ParamPoly> {
             ))
         }
         Expr::Pow { base, exp } if *exp >= 0 => {
-            let mut base_poly = expr_poly(hir, *base, depth + 1)?;
-            let mut acc = ParamPoly::constant(Rational::one());
-            let mut e = *exp as u64;
-            while e > 0 {
-                if e & 1 == 1 {
-                    acc = try_poly_mul(&acc, &base_poly)?;
-                }
-                e >>= 1;
-                if e > 0 {
-                    base_poly = try_poly_mul(&base_poly, &base_poly)?;
-                }
-            }
-            Some(acc)
+            try_poly_pow(expr_poly(hir, *base, depth + 1)?, *exp as u64)
         }
         _ => None,
     }
@@ -1415,7 +1398,21 @@ pub fn poly_add(a: &ParamPoly, b: &ParamPoly) -> ParamPoly {
 
 /// Fallible product of two parameter polynomials, returning `None` on exponent overflow.
 pub fn try_poly_mul(a: &ParamPoly, b: &ParamPoly) -> Option<ParamPoly> {
-    let mut out = Vec::new();
+    accumulate_product(a, b, usize::MAX, u64::MAX)
+}
+
+/// `a·b` accumulated straight into canonical form, so memory follows the distinct
+/// monomials rather than the `|a|·|b|` raw products. `None` on exponent overflow, once
+/// more than `max_terms` distinct monomials appear, or once a coefficient's numerator or
+/// denominator passes `max_bits` bits.
+fn accumulate_product(
+    a: &ParamPoly,
+    b: &ParamPoly,
+    max_terms: usize,
+    max_bits: u64,
+) -> Option<ParamPoly> {
+    let fits = |c: &Rational| c.numer().bits().max(c.denom().bits()) <= max_bits;
+    let mut map: BTreeMap<Monomial, Rational> = BTreeMap::new();
     for (ma, ca) in &a.terms {
         for (mb, cb) in &b.terms {
             let mut mono = ma.clone();
@@ -1423,10 +1420,85 @@ pub fn try_poly_mul(a: &ParamPoly, b: &ParamPoly) -> Option<ParamPoly> {
                 let slot = mono.entry(v.clone()).or_insert(0);
                 *slot = slot.checked_add(*e)?;
             }
-            out.push((mono, ca.clone() * cb.clone()));
+            let product = ca.clone() * cb.clone();
+            if !fits(&product) {
+                return None;
+            }
+            match map.get_mut(&mono) {
+                Some(slot) => {
+                    *slot = slot.clone() + product;
+                    if !fits(slot) {
+                        return None;
+                    }
+                }
+                None => {
+                    if map.len() >= max_terms {
+                        return None;
+                    }
+                    map.insert(mono, product);
+                }
+            }
         }
     }
-    Some(poly_normalize(out))
+    Some(ParamPoly {
+        terms: map
+            .into_iter()
+            .filter(|(_, c)| *c != Rational::zero())
+            .collect(),
+    })
+}
+
+/// The most terms a power of a parameter polynomial may expand to.
+const MAX_POW_TERMS: usize = 1 << 16;
+/// The most term-by-term products one multiplication step of a power may take.
+const MAX_POW_PAIRS: usize = 1 << 24;
+/// The largest exponent applied to a polynomial whose coefficients can grow.
+const MAX_POW_EXP: u64 = 4096;
+/// The most bits a coefficient of a source-built product may reach: nested powers such as
+/// `((2^4096)^4096)^4096` stay within [`MAX_POW_EXP`] at every level, yet their value does
+/// not fit in memory.
+const MAX_POW_COEFF_BITS: u64 = 1 << 14;
+
+/// A product of source-built polynomials (a step of [`try_poly_pow`], or a written
+/// product), refused before any work when it would take more than [`MAX_POW_PAIRS`]
+/// products, and as soon as it passes [`MAX_POW_TERMS`] terms or a coefficient passes
+/// [`MAX_POW_COEFF_BITS`] bits.
+fn bounded_poly_mul(a: &ParamPoly, b: &ParamPoly) -> Option<ParamPoly> {
+    if a.terms.len().saturating_mul(b.terms.len()) > MAX_POW_PAIRS {
+        return None;
+    }
+    accumulate_product(a, b, MAX_POW_TERMS, MAX_POW_COEFF_BITS)
+}
+
+/// `base^exp` by repeated squaring, returning `None` on exponent overflow, when a step
+/// would exceed [`MAX_POW_PAIRS`] products, [`MAX_POW_TERMS`] terms or
+/// [`MAX_POW_COEFF_BITS`] coefficient bits, or past [`MAX_POW_EXP`] for a base whose
+/// coefficients can grow.
+pub fn try_poly_pow(mut base: ParamPoly, mut exp: u64) -> Option<ParamPoly> {
+    // Coefficients grow like `c^exp`; only a unit monomial (or zero) stays small under a huge
+    // exponent.
+    let unit_monomial = match base.terms.as_slice() {
+        [] => true,
+        [(_, c)] => *c == Rational::one() || *c == -Rational::one(),
+        _ => false,
+    };
+    if exp > MAX_POW_EXP && !unit_monomial {
+        return None;
+    }
+    if base.terms.len() > MAX_POW_TERMS {
+        return None;
+    }
+    let mut acc = ParamPoly::constant(Rational::one());
+    while exp > 0 {
+        if exp & 1 == 1 {
+            acc = bounded_poly_mul(&acc, &base)?;
+        }
+        exp >>= 1;
+        if exp > 0 {
+            base = bounded_poly_mul(&base, &base)?;
+        }
+    }
+    Some(acc)
 }
 
 /// Product of two parameter polynomials, in canonical form.
@@ -1706,7 +1778,7 @@ impl<'a> TypeDb<'a> {
         &self,
         op: OpTyId,
         region: RegionClassId,
-    ) -> Result<AnyonCharge, NonUniqueFusion> {
+    ) -> Result<AnyonCharge, SyndromeError> {
         if let Some(hit) = self.syndrome_cache.borrow().get(&(op, region)) {
             return Ok(hit.clone());
         }
@@ -2063,7 +2135,7 @@ impl IncrementalDb {
         file: weyl_syntax::FileId,
         op: OpTyId,
         region: RegionClassId,
-    ) -> Result<AnyonCharge, NonUniqueFusion> {
+    ) -> Result<AnyonCharge, SyndromeError> {
         let rev = self.revision;
         // Charges carry no spans: only a structural change invalidates them.
         let (dep_changed, _) = self.elab_changed_at(file);
@@ -2158,18 +2230,56 @@ impl IncrementalDb {
 
 /// Fingerprints of a parsed file for [`IncrementalDb`]: `(structure, layout)`.
 ///
-/// The structural one ignores trivia (comments & whitespace), so formatting/comment edits
-/// trigger early cutoff; the layout one also hashes each significant token's offset and the
+/// The structural one hashes the CST shape, significant tokens and line breaks but ignores
+/// whitespace, comments and repeated blank lines, so formatting/comment edits trigger early
+/// cutoff; the layout one also hashes each significant token's offset and the
 /// syntax diagnostics' spans, so it changes exactly when a span-carrying result would.
 fn parse_fingerprint(parsed: &weyl_syntax::Parse) -> (u64, u64) {
     use std::hash::{Hash, Hasher};
+    use weyl_syntax::cst::SyntaxElement;
+    use weyl_syntax::token::TokenKind;
+    enum Visit {
+        Enter(SyntaxElement),
+        Exit,
+    }
     let mut h = rustc_hash::FxHasher::default();
     let mut layout = rustc_hash::FxHasher::default();
-    for tok in parsed.syntax().descendants_tokens() {
-        if !tok.kind().is_trivia() {
-            tok.kind().hash(&mut h);
-            tok.text().hash(&mut h);
-            tok.text_range().hash(&mut layout);
+    // Pre-order walk hashing every node kind (with its end), every significant token,
+    // and line breaks (a run of blank lines counts once): statement boundaries depend on
+    // newlines and the CST shape, so neither may be invisible to early cutoff.
+    // Line breaks before the first significant token separate nothing.
+    let mut last_newline = false;
+    let mut seen_token = false;
+    let mut stack = vec![Visit::Enter(SyntaxElement::Node(parsed.syntax()))];
+    while let Some(visit) = stack.pop() {
+        match visit {
+            Visit::Exit => 0xFFu8.hash(&mut h),
+            Visit::Enter(SyntaxElement::Node(node)) => {
+                1u8.hash(&mut h);
+                node.kind().hash(&mut h);
+                stack.push(Visit::Exit);
+                stack.extend(
+                    node.children_with_tokens()
+                        .into_iter()
+                        .rev()
+                        .map(Visit::Enter),
+                );
+            }
+            Visit::Enter(SyntaxElement::Token(tok)) => {
+                if tok.kind() == TokenKind::Newline {
+                    if seen_token && !last_newline {
+                        2u8.hash(&mut h);
+                        last_newline = true;
+                    }
+                } else if !tok.kind().is_trivia() {
+                    3u8.hash(&mut h);
+                    tok.kind().hash(&mut h);
+                    tok.text().hash(&mut h);
+                    tok.text_range().hash(&mut layout);
+                    last_newline = false;
+                    seen_token = true;
+                }
+            }
         }
     }
     parsed.diagnostics.len().hash(&mut h);
@@ -2181,4 +2291,59 @@ fn parse_fingerprint(parsed: &weyl_syntax::Parse) -> (u64, u64) {
     let structure = h.finish();
     structure.hash(&mut layout);
     (structure, layout.finish())
+}
+
+#[cfg(test)]
+mod tests {
+    use weyl_syntax::{FileId, parse};
+
+    use super::{parse_fingerprint, try_poly_pow};
+    use crate::sir::ParamPoly;
+    use weyl_num::Rational;
+
+    fn structure(src: &str) -> u64 {
+        parse_fingerprint(&parse(src, FileId(0))).0
+    }
+
+    #[test]
+    fn line_breaks_are_part_of_the_structural_fingerprint() {
+        let two = "define A ≔ x\ndefine B ≔ y\n";
+        assert_eq!(
+            structure(two),
+            structure("define A ≔ x\n\n\ndefine B ≔ y\n")
+        );
+        assert_eq!(
+            structure(two),
+            structure("define A ≔ x   -- note\ndefine B ≔ y\n")
+        );
+        assert_ne!(structure(two), structure("define A ≔ x define B ≔ y\n"));
+        assert_eq!(
+            structure(two),
+            structure("-- a note\n\ndefine A ≔ x\ndefine B ≔ y\n")
+        );
+    }
+
+    #[test]
+    fn huge_powers_are_refused_rather_than_expanded() {
+        let x_plus_one = super::poly_normalize(vec![
+            (
+                std::collections::BTreeMap::from([("x".into(), 1)]),
+                Rational::one(),
+            ),
+            (std::collections::BTreeMap::new(), Rational::one()),
+        ]);
+        let cube = try_poly_pow(x_plus_one.clone(), 3).expect("a small power expands");
+        assert_eq!(cube.terms.len(), 4);
+        assert!(try_poly_pow(x_plus_one, u64::MAX).is_none());
+        // Nested small powers: each level is within the exponent limit, the value is not.
+        let two = ParamPoly::constant(Rational::from_i64(2));
+        let level = try_poly_pow(two, 4096).expect("2^4096 fits");
+        assert!(try_poly_pow(level, 4096).is_none());
+        // A unit monomial stays one term, but its exponent still overflows.
+        assert!(try_poly_pow(ParamPoly::linear("x", Rational::one()), u64::MAX).is_none());
+        assert_eq!(
+            try_poly_pow(ParamPoly::constant(-Rational::one()), u64::MAX),
+            Some(ParamPoly::constant(-Rational::one()))
+        );
+    }
 }

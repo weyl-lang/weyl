@@ -107,7 +107,6 @@ impl RuntimeSpec {
         };
         match (policy.quantity, is_hard) {
             (GateQuantity::Energy, true) => {
-                self.gate.hard_energy = true;
                 self.gate.hard_energy_sigma_per_atom = Some(
                     self.gate
                         .hard_energy_sigma_per_atom
@@ -133,7 +132,6 @@ impl RuntimeSpec {
                             .map_or(threshold, |prev| prev.min(threshold)),
                     );
                 } else {
-                    self.gate.hard_force = true;
                     self.gate.hard_force_sigma = Some(
                         self.gate
                             .hard_force_sigma
@@ -158,30 +156,6 @@ impl RuntimeSpec {
                             .soft_force_sigma
                             .map_or(threshold, |prev| prev.min(threshold)),
                     );
-                }
-            }
-        }
-        // Keep the top-level summary thresholds equal to the tightest applied surface policy.
-        match policy.quantity {
-            GateQuantity::Energy => {
-                let tightest = [
-                    self.gate.hard_energy_sigma_per_atom,
-                    self.gate.soft_energy_sigma_per_atom,
-                ]
-                .into_iter()
-                .flatten()
-                .reduce(f64::min);
-                if let Some(t) = tightest {
-                    self.gate.max_energy_sigma_per_atom = t;
-                }
-            }
-            GateQuantity::Force => {
-                let tightest = [self.gate.hard_force_sigma, self.gate.soft_force_sigma]
-                    .into_iter()
-                    .flatten()
-                    .reduce(f64::min);
-                if let Some(t) = tightest {
-                    self.gate.max_force_sigma = t;
                 }
             }
         }

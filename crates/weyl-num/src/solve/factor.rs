@@ -675,7 +675,14 @@ fn factor_squarefree(f: &UniPoly) -> Option<Vec<UniPoly>> {
             .fold(UniPoly::new(n, vec![Cyclotomic::one(n)]), |acc, k| {
                 u_mul(
                     &acc,
-                    &UniPoly::new(n, shifted.coeffs.iter().map(|c| c.galois(*k)).collect()),
+                    &UniPoly::new(
+                        n,
+                        shifted
+                            .coeffs
+                            .iter()
+                            .map(|c| c.galois(*k).expect("k is a unit modulo n"))
+                            .collect(),
+                    ),
                 )
             });
         if norm.gcd(&norm.derivative()).degree() > 0 {

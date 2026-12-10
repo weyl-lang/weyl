@@ -307,6 +307,14 @@ impl QuditOp {
         out.normalized(group)
     }
 
+    /// `c` embedded in the coefficient field `ℚ(ζ_n)`, if it lies in it.
+    pub fn lift(&self, c: &Cyclotomic) -> Option<Cyclotomic> {
+        if c.order() == self.n {
+            return Some(c.clone());
+        }
+        c.embed(self.n).or_else(|| c.restrict(self.n))
+    }
+
     pub fn scale(&self, by: &Cyclotomic) -> Self {
         assert_eq!(
             self.n,

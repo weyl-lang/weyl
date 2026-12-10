@@ -3631,16 +3631,27 @@ impl Elaborator {
                     {
                         clauses.push(self.conserved_charges(target.clone(), cc, span));
                     }
-                    self.check_claim_property(&target, &props, span);
+                    let subject = self.claim_subject(&target, lhs_node, &props);
+                    self.check_claim_property(&target, subject, &props, span);
                     // `invariant under 𝒢`: `under` is a keyword, so the group follows directly.
                     if let Some(pos) = props
                         .iter()
                         .position(|p| p.eq_ignore_ascii_case("invariant"))
                         && let Some(sym) = props.get(pos + 1)
                     {
-                        self.check_invariance(&target, sym, span);
+                        match subject {
+                            ClaimSubject::Named => self.check_invariance(&target, None, sym, span),
+                            ClaimSubject::Expr(root) => {
+                                self.check_invariance(&target, Some(root), sym, span);
+                            }
+                            ClaimSubject::Undefined | ClaimSubject::Unchecked => {}
+                        }
                     }
-                    if props.iter().any(|p| p.eq_ignore_ascii_case("Hermitian")) {
+                    // Only a named operator becomes the model's Hamiltonian: neither an
+                    // undefined name nor a bare expression displaces the one declared.
+                    if subject == ClaimSubject::Named
+                        && props.iter().any(|p| p.eq_ignore_ascii_case("Hermitian"))
+                    {
                         self.hamiltonian = Some(target.clone());
                         self.deferred_ham.push((target.clone(), span));
                     }
@@ -3687,12 +3698,20 @@ impl Elaborator {
                         .descendants_tokens()
                         .iter()
                         .any(|t| t.kind() == TokenKind::Approx);
+                    let Some(rhs_node) = cl.children().into_iter().next() else {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                DiagCode::E0002,
+                                "this equation has no right-hand side",
+                            )
+                            .with_primary_label(span, "expected an expression after the relation"),
+                        );
+                        clauses.push(ClaimKind::Raw(lhs_node.trimmed_text()));
+                        i += 2;
+                        continue;
+                    };
                     let lhs_id = self.elaborate_expr(lhs_node);
-                    let rhs_id = cl
-                        .children()
-                        .first()
-                        .map(|n| self.elaborate_expr(n))
-                        .unwrap_or_else(|| self.alloc_expr(Expr::Number(0), span));
+                    let rhs_id = self.elaborate_expr(&rhs_node);
                     self.check_claim_equation(lhs_id, rhs_id, approx, span);
                     self.check_equation_indices(lhs_id, rhs_id, span);
                     clauses.push(ClaimKind::Equation {
@@ -3729,25 +3748,112 @@ impl Elaborator {
         self.module.items[item_id] = Item::Claim(ClaimDecl { clauses });
     }
 
-    fn check_claim_property(&mut self, target: &str, props: &[SmolStr], span: Span) {
-        if props.iter().any(|p| p.eq_ignore_ascii_case("exact"))
-            && let Some(t) = self.module.types.named_types.get(target)
-            && !t.err.is_exact()
-        {
+    /// What a property claim is about. Only the properties checked here (`exact`,
+    /// `Hermitian`, `local`, `invariant`) need the target resolved; a target that is not a
+    /// declared name is then elaborated, and an undeclared name (`Missing`, `Missing₀`,
+    /// `Missing_eff`), which as an expression would stand for a free real parameter, is
+    /// told apart from an operator expression (`c_0`, `Σ_i S⁺_i`).
+    fn claim_subject(
+        &mut self,
+        target: &str,
+        lhs_node: &SyntaxNode,
+        props: &[SmolStr],
+    ) -> ClaimSubject {
+        let checked = props.iter().any(|p| {
+            ["exact", "Hermitian", "local", "invariant"]
+                .iter()
+                .any(|q| p.eq_ignore_ascii_case(q))
+        });
+        if !checked {
+            return ClaimSubject::Unchecked;
+        }
+        if self.module.types.named_types.contains_key(target) {
+            return ClaimSubject::Named;
+        }
+        if lhs_node.kind() == SyntaxKind::NameRef {
+            return ClaimSubject::Undefined;
+        }
+        let id = self.elaborate_expr(lhs_node);
+        match &self.module.exprs[id] {
+            Expr::ScalarRef(name)
+                if !self.module.symbols.get(name).is_some() && !self.is_imaginary_unit(name) =>
+            {
+                ClaimSubject::Undefined
+            }
+            _ => ClaimSubject::Expr(id),
+        }
+    }
+
+    /// Check the claimed `exact`, `Hermitian` and `local` of a named operator by its
+    /// definition's type, and of an expression target (`Σ_i i Sᶻ_i`) by the type and
+    /// normal form of the expression itself. An undefined name is reported as E0101.
+    fn check_claim_property(
+        &mut self,
+        target: &str,
+        subject: ClaimSubject,
+        props: &[SmolStr],
+        span: Span,
+    ) {
+        let (typed, body) = match subject {
+            ClaimSubject::Unchecked => return,
+            ClaimSubject::Undefined => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        DiagCode::E0101,
+                        format!("`{target}` is not defined, so it has no properties to claim"),
+                    )
+                    .with_primary_label(span, "undefined name"),
+                );
+                return;
+            }
+            ClaimSubject::Named => (
+                self.module.types.named_types.get(target).cloned(),
+                self.define_exprs.get(target).copied(),
+            ),
+            ClaimSubject::Expr(id) => (self.module.types.get_expr(id).cloned(), Some(id)),
+        };
+        let wants_exact = props.iter().any(|p| p.eq_ignore_ascii_case("exact"));
+        let wants_herm = props.iter().any(|p| p.eq_ignore_ascii_case("Hermitian"));
+        let wants_local = props.iter().any(|p| p.eq_ignore_ascii_case("local"));
+        let Some(mut typed) = typed else {
+            // An expression no type was inferred for: the claim is undecided, and an
+            // undecided claim is not accepted.
+            if wants_exact || wants_herm || wants_local {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        DiagCode::E0101,
+                        format!("`{target}` has no inferred type, so its properties are not decided"),
+                    )
+                    .with_primary_label(span, "claim not decided")
+                    .with_help("define the operator and claim the property of its name"),
+                );
+            }
+            return;
+        };
+        if wants_exact && !typed.err.is_exact() {
             self.diagnostics.push(
                 Diagnostic::error(
                     DiagCode::E0330,
-                    format!("`{target}` carries {} and cannot be claimed exact", t.err),
+                    format!("`{target}` carries {} and cannot be claimed exact", typed.err),
                 )
                 .with_primary_label(span, "error grades are inferred"),
             );
         }
-        let wants_herm = props.iter().any(|p| p.eq_ignore_ascii_case("Hermitian"));
-        let wants_local = props.iter().any(|p| p.eq_ignore_ascii_case("local"));
-        if (wants_herm || wants_local)
-            && let Some(mut typed) = self.module.types.named_types.get(target).cloned()
-        {
-            if let Some(&body) = self.define_exprs.get(target)
+        if wants_herm || wants_local {
+            // A definition's type is refined by its normal form when it is elaborated
+            // (overlapping-support clause of T-Mul); an expression target is refined here.
+            if let ClaimSubject::Expr(id) = subject
+                && typed.ty.is_op()
+                && let Some(class) = self.mode_class(id, true, &[])
+            {
+                typed = weyl_types::refine_herm_grade(
+                    &mut self.module.interner,
+                    &typed,
+                    class.herm,
+                    class.grade,
+                );
+            }
+            if let Some(body) = body
                 && typed.ty.is_op()
                 && let Some(poly) =
                     pauli::PauliNormalForms::new(self.sites_wrap()).normalize(&self.module, body)
@@ -3764,13 +3870,19 @@ impl Elaborator {
                 .ty
                 .as_op()
                 .is_some_and(|op| self.module.interner.get_op(op).reps.parity.is_even());
-            if let Err(diags) =
-                check_hermitian_local(&self.module.interner, target, &typed, 4, span, def_span)
-            {
+            if let Err(diags) = check_hermitian_local(
+                &self.module.interner,
+                target,
+                &typed,
+                wants_herm,
+                wants_local.then_some(4),
+                span,
+                def_span,
+            ) {
                 self.diagnostics.extend(diags);
             }
             // A ℤ_N-charged term is the parafermion analogue of odd fermion parity.
-            if parity_even && let Some(&body) = self.define_exprs.get(target) {
+            if parity_even && let Some(body) = body {
                 let (message, label) = match self.mode_charge(body) {
                     fermi::ModeCharge::Neutral => return,
                     fermi::ModeCharge::Charged(n) => (
@@ -4475,6 +4587,19 @@ fn uncommented(node: &SyntaxNode) -> String {
         .filter(|t| t.kind() != TokenKind::Comment)
         .map(|t| t.text())
         .collect()
+}
+
+/// The target of a `claim <target> : <properties>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClaimSubject {
+    /// None of the claimed properties is checked against the target here.
+    Unchecked,
+    /// A declared name, checked by its type and definition.
+    Named,
+    /// An expression, checked by its own type and normal form.
+    Expr(ExprId),
+    /// A name that nothing declares.
+    Undefined,
 }
 
 fn compact_atom_name(node: &SyntaxNode) -> String {

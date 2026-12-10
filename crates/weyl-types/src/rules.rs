@@ -12,7 +12,7 @@ use crate::irrep::RepTy;
 use crate::reps::{Exchange, Reps};
 use crate::traits::{AbelianTopoTheory, GradingGroup, PauliGrading};
 use crate::ty::{
-    AlgId, AnyonCharge, CellOffset, GradeSet, Herm, OpTy, OpTyId, Parity, PauliGrade,
+    AlgId, AnyonCharge, CellOffset, GradeSet, Herm, IndexVal, OpTy, OpTyId, Parity, PauliGrade,
     RegionClassId, StrictIndices, SuppTemplate, Ty, TypeInterner, Typed, VectorKind,
 };
 
@@ -354,11 +354,16 @@ pub fn synth_comm_in<T: AnyonTheory>(
 }
 
 /// `T-Ham`: check `claim H : Hermitian, local`.
+///
+/// Either claim makes the operator a Hamiltonian, so even fermion parity is always
+/// checked. `hermitian` checks the Hermiticity grade; `local_max_diam = Some(R)` checks
+/// that the support diameter is at most `R`. The other two checks run only when claimed.
 pub fn check_hermitian_local(
     interner: &TypeInterner,
     name: &str,
     op_typed: &Typed,
-    max_diam: i32,
+    hermitian: bool,
+    local_max_diam: Option<i32>,
     claim_span: Span,
     def_span: Option<Span>,
 ) -> Result<(), Vec<Diagnostic>> {
@@ -374,7 +379,7 @@ pub fn check_hermitian_local(
     let op = interner.get_op(op_id);
     let mut diags = Vec::new();
 
-    if op.herm != Herm::Herm {
+    if hermitian && op.herm != Herm::Herm {
         let mut d = Diagnostic::error(
             DiagCode::E0301,
             format!("`{name}` is claimed Hermitian but inferred as {}", op.herm),
@@ -405,6 +410,9 @@ pub fn check_hermitian_local(
         );
     }
 
+    let Some(max_diam) = local_max_diam else {
+        return if diags.is_empty() { Ok(()) } else { Err(diags) };
+    };
     let diam = op.supp.diameter();
     if diam > max_diam {
         diags.push(
@@ -494,6 +502,26 @@ pub fn check_pcut(
                             Some(expand_span),
                             format!(
                                 "`{}` and `{}` both contain fermion, boson or Majorana modes; the Pauli bicharacter does not decide their commutator",
+                                ti.name, tj.name
+                            ),
+                        )
+                        .with_help("keep non-commuting terms in the perturbation V rather than H₀"),
+                );
+            } else if op_i.reps.pauli.is_unknown() || op_j.reps.pauli.is_unknown() {
+                diags.push(
+                    Diagnostic::error(DiagCode::E0413, "the terms of H₀ are not shown to commute")
+                        .with_primary_label(
+                            expand_span,
+                            format!(
+                                "`{}` and `{}` cannot be shown to commute",
+                                ti.name, tj.name
+                            ),
+                        )
+                        .with_reasoning(
+                            "T-Pcut",
+                            Some(expand_span),
+                            format!(
+                                "the Pauli grade of `{}` or `{}` is unknown, so the bicharacter does not decide their commutator",
                                 ti.name, tj.name
                             ),
                         )
@@ -858,23 +886,60 @@ pub fn check_transcendental_arg(
         )
         .with_primary_label(span, "non-scalar argument"));
     }
-    let map_parity = |p: Option<Parity>| match fn_name {
-        // Odd functions: f(-x) = -f(x) preserve parity.
-        "sin" | "tan" | "sinh" => p.or(Some(Parity::Even)),
-        // Even functions: f(-x) = f(x) turn both Even and Odd into Even; Mixed stays Mixed.
-        "cos" | "cosh" => match p {
-            Some(Parity::Mixed) => Some(Parity::Mixed),
-            _ => Some(Parity::Even),
-        },
-        // Neither even nor odd (exp, log, etc.): Even stays Even; Odd or Mixed becomes Mixed.
-        _ => match p {
-            Some(Parity::Odd | Parity::Mixed) => Some(Parity::Mixed),
-            _ => Some(Parity::Even),
-        },
+    let odd_fn = matches!(fn_name, "sin" | "tan" | "sinh");
+    let even_fn = matches!(fn_name, "cos" | "cosh");
+    // An unconstrained (`None`) parity stays unconstrained: nothing certifies `f(x)`.
+    let map_parity = |p: Option<Parity>| {
+        let p = p?;
+        Some(match fn_name {
+            // Odd functions: f(-x) = -f(x) preserve parity.
+            _ if odd_fn => p,
+            // Even functions: f(-x) = f(x) turn both Even and Odd into Even; Mixed stays Mixed.
+            "cos" | "cosh" => match p {
+                Parity::Mixed => Parity::Mixed,
+                _ => Parity::Even,
+            },
+            // Neither even nor odd (exp, log, etc.): Even stays Even; Odd or Mixed becomes Mixed.
+            _ => match p {
+                Parity::Odd | Parity::Mixed => Parity::Mixed,
+                Parity::Even => Parity::Even,
+            },
+        })
     };
+    // `f(x)` is a series in `x`: its terms carry the charges `0, q, 2q, …` (odd powers
+    // only, `q, 3q, …`, for an odd `f`; even powers only, `0, 2q, …`, for an even one),
+    // which agree only for a neutral `x`, or a ℤ₂ charge under an odd or even `f`: odd
+    // `f` keeps the charge, even `f` is neutral.
+    let mut extra = std::collections::BTreeMap::new();
+    for (key, val) in &arg_strict.extra {
+        match val {
+            _ if val.is_conflict() => {
+                return Err(Diagnostic::error(
+                    DiagCode::E0510,
+                    format!("strict index `{key}` is inconsistent in the argument of `{fn_name}`: {val:?}"),
+                )
+                .with_primary_label(span, "incompatible strict index"));
+            }
+            _ if val.is_identity() => {}
+            IndexVal::Mod { modulus: 2, .. } if odd_fn => {
+                extra.insert(key.clone(), val.clone());
+            }
+            IndexVal::Mod { modulus: 2, .. } if even_fn => {}
+            _ => {
+                return Err(Diagnostic::error(
+                    DiagCode::E0510,
+                    format!(
+                        "argument to `{fn_name}` carries the non-trivial strict index `{key}` = {val:?}, which the terms of its series do not share"
+                    ),
+                )
+                .with_primary_label(span, "charged argument to a transcendental function"));
+            }
+        }
+    }
     let mut out = StrictIndices::scalar_even([0, 0, 0, 0]);
     out.t_parity = map_parity(arg_strict.t_parity);
     out.p_parity = map_parity(arg_strict.p_parity);
+    out.extra = extra;
     Ok(out)
 }
 
@@ -1016,17 +1081,26 @@ pub fn synth_select_expectation_with_herm(
 
 /// `T-Select` for general matrix elements `⟨f | O | i⟩`: returns `true` when trivial irrep
 /// is absent from `ρ_f* ⊗ ρ_O ⊗ ρ_i` or conserved charge / parity selection forbids the transition.
+/// `op_hermitian` decides the `𝒯` rule of a same-state bracket, which forbids only the
+/// imaginary part of a non-Hermitian `⟨O⟩`.
 pub fn synth_select_braket(
     bra: Option<&RepTy>,
     op: Option<&RepTy>,
     ket: Option<&RepTy>,
     op_strict: &StrictIndices,
     op_charge_trivial: bool,
+    op_hermitian: bool,
     same_state_eq_sym: Option<&SymmetrySpec>,
 ) -> bool {
     if let Some(sym) = same_state_eq_sym {
         let op_invariant = op.is_none_or(RepTy::contains_trivial);
-        return synth_select_expectation(op_strict, op_charge_trivial, op_invariant, sym);
+        return synth_select_expectation_with_herm(
+            op_strict,
+            op_charge_trivial,
+            op_invariant,
+            op_hermitian,
+            sym,
+        );
     }
     if !op_charge_trivial && bra.is_some() && bra == ket {
         return true;
@@ -1116,7 +1190,12 @@ fn grade_elems(gs: &GradeSet) -> Vec<&PauliGrade> {
     }
 }
 
+/// Whether every grade of `a` commutes with every grade of `b`; an unknown grade set
+/// (an empty `Mixed`) is never shown to commute.
 fn grades_all_commute(a: &GradeSet, b: &GradeSet) -> bool {
+    if a.is_unknown() || b.is_unknown() {
+        return false;
+    }
     let gs_a = grade_elems(a);
     let gs_b = grade_elems(b);
     gs_a.iter().all(|ga| {

@@ -1086,6 +1086,32 @@ impl fmt::Display for NonUniqueFusion {
 
 impl std::error::Error for NonUniqueFusion {}
 
+/// Why an operator's syndrome is no definite charge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyndromeError {
+    /// Two excitations at one stabilizer fuse in more than one channel.
+    NonUniqueFusion(NonUniqueFusion),
+    /// The operator's Pauli grade is unknown, so its charge is too (never trivial).
+    UnknownGrade,
+}
+
+impl From<NonUniqueFusion> for SyndromeError {
+    fn from(e: NonUniqueFusion) -> Self {
+        Self::NonUniqueFusion(e)
+    }
+}
+
+impl fmt::Display for SyndromeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NonUniqueFusion(e) => e.fmt(f),
+            Self::UnknownGrade => write!(f, "the operator's Pauli grade is unknown"),
+        }
+    }
+}
+
+impl std::error::Error for SyndromeError {}
+
 /// The unique fusion channel of `a × b`, or [`NonUniqueFusion`].
 pub fn fuse_unique<T: AnyonTheory>(
     theory: &T,

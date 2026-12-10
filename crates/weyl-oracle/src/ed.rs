@@ -2230,7 +2230,12 @@ fn tridiagonal_ritz<R: Real>(alpha: &[R], beta: &[R]) -> Result<(Vec<R>, Vec<R>)
         'sweep: loop {
             let m = (l..n - 1)
                 .find(|&i| {
-                    e[i].abs().to_f64() <= R::EPSILON * (d[i].abs() + d[i + 1].abs()).to_f64()
+                    // Relative to the neighbouring diagonal, with an absolute floor at the
+                    // matrix norm (1 after scaling): near a zero eigenvalue of a chiral
+                    // or bipartite Hamiltonian `d_i ≈ d_{i+1} ≈ 0`, and a rounding-level
+                    // `e_i` must still deflate.
+                    e[i].abs().to_f64()
+                        <= R::EPSILON * (d[i].abs() + d[i + 1].abs()).to_f64().max(1.0)
                 })
                 .unwrap_or(n - 1);
             if m == l {
@@ -2378,13 +2383,15 @@ pub fn lowest_eigenvalue<R: Real>(
         let a = dot(&w, &v);
         alpha.push(a);
         basis.push(v);
-        // Full reorthogonalization, twice (classical Gram–Schmidt needs the second pass).
-        reorthogonalize(&mut w, &basis);
+        // Project back into the sector first: the projection mixes in components along
+        // the basis, which the full reorthogonalization (twice: classical Gram–Schmidt
+        // needs the second pass) then removes.
         if let Some(p) = projector
             && m % opts.reproject_every.max(1) == 0
         {
             w = p.apply(&w);
         }
+        reorthogonalize(&mut w, &basis);
         // Scaled Euclidean norm so large finite vectors (e.g. entries ~1e200) do not
         // overflow `dot(&w, &w)` to infinity before taking the square root.
         let w_max: f64 = w.iter().map(|x| x.to_f64().abs()).fold(0.0, f64::max);

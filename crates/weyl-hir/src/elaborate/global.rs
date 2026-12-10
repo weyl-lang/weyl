@@ -482,7 +482,7 @@ impl Elaborator {
                     .with_primary_label(span, "lattice too small for the support radius")
                     .with_help(format!(
                         "use a periodic size of at least {}",
-                        2 * i64::from(self.r_max)
+                        2 * i64::from(self.r_max) + 1
                     )),
             );
         }
@@ -864,9 +864,13 @@ impl Elaborator {
                 CoeffAt::NonZero
             }
             Expr::ScalarRef(name) => self.eval_param(name, point),
-            Expr::Neg(inner) | Expr::Pow { base: inner, .. } => {
-                self.eval_scalar_expr(*inner, point, depth + 1)
-            }
+            Expr::Neg(inner) => self.eval_scalar_expr(*inner, point, depth + 1),
+            // `x⁰ = 1` even at `x = 0`, and a negative power of zero is a pole.
+            Expr::Pow { exp: 0, .. } => CoeffAt::NonZero,
+            Expr::Pow { base, exp } => match self.eval_scalar_expr(*base, point, depth + 1) {
+                CoeffAt::Zero if *exp < 0 => CoeffAt::Unknown(SmolStr::new("<pole>")),
+                other => other,
+            },
             Expr::Mul(a, b) => self
                 .eval_scalar_expr(*a, point, depth + 1)
                 .mul(self.eval_scalar_expr(*b, point, depth + 1)),
@@ -929,10 +933,17 @@ impl Elaborator {
                     if !(pauli || l.fermionic || r.fermionic) {
                         return None;
                     }
+                    // A site the written-out sums cannot stand for (a free symbolic
+                    // site, or one off the lattice) got a mode disjoint from every
+                    // concrete one, though it may coincide with any of them: neither
+                    // equal nor unequal forms decide the claim.
+                    if modes.unexpanded {
+                        return None;
+                    }
                     // Sums kept symbolic are tagged by their domain: equal tagged forms are
                     // the same operator, but unequal ones may still agree once the sums
                     // are written out.
-                    if l.summed || r.summed || modes.unexpanded {
+                    if l.summed || r.summed {
                         return (l.poly == r.poly).then_some(true);
                     }
                     Some(l.poly == r.poly)

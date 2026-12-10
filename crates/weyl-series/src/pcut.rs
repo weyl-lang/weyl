@@ -1231,74 +1231,9 @@ mod mod_pcut {
         fn to_verified_rational(self) -> Option<Rational>;
     }
 
-    /// Single 63-bit prime `P0 = 2^63 - 25` (Wang bound `2^31 - 1`), used when `max_ord <= 8`
-    /// and `max_abs <= 2` where all exact numerators/denominators are strictly `< 10^6 << 2^31`.
-    #[derive(Copy, Clone, Default)]
-    struct SingleMod(u64);
-
-    impl ModScalar for SingleMod {
-        const ZERO: Self = Self(0);
-        const ONE: Self = Self(1);
-
-        #[inline(always)]
-        fn is_zero(self) -> bool {
-            self.0 == 0
-        }
-
-        #[inline(always)]
-        fn neg(self) -> Self {
-            Self(neg_m(self.0, P0))
-        }
-
-        #[inline(always)]
-        fn add(self, rhs: Self) -> Self {
-            Self(add_m(self.0, rhs.0, P0))
-        }
-
-        #[inline(always)]
-        fn mul(self, rhs: Self) -> Self {
-            Self(reduce_pm(self.0 as u128 * rhs.0 as u128, P0, C0))
-        }
-
-        #[inline(always)]
-        fn mul_u64(self, k: u64) -> Self {
-            Self(reduce_pm(self.0 as u128 * k as u128, P0, C0))
-        }
-
-        #[inline(always)]
-        fn mul_scaled(self, rhs: Self, scale: i64) -> Self {
-            let prod = self.mul(rhs);
-            match scale {
-                1 => prod,
-                -1 => prod.neg(),
-                2 => prod.add(prod),
-                -2 => prod.add(prod).neg(),
-                _ => {
-                    let m = prod.mul_u64(scale.unsigned_abs());
-                    if scale < 0 { m.neg() } else { m }
-                }
-            }
-        }
-
-        #[inline(always)]
-        fn div_small(self, inv: &InvLut, d: i64) -> Self {
-            let m = Self(reduce_pm(
-                self.0 as u128 * inv.inv[d.unsigned_abs() as usize].a as u128,
-                P0,
-                C0,
-            ));
-            if d < 0 { m.neg() } else { m }
-        }
-
-        fn to_verified_rational(self) -> Option<Rational> {
-            if self.0 == 0 {
-                return Some(Rational::zero());
-            }
-            let (n, d) = reconstruct_i64_u64(self.0, P0)?;
-            Some(Rational::from_reduced_i64_u64(n, d))
-        }
-    }
-
+    /// Residues modulo `P0` and `P1`: every coefficient is reconstructed from `P0` by Wang's
+    /// algorithm and then certified against `P1`, so an out-of-bound value is rejected (and the
+    /// caller falls back to exact arithmetic) instead of silently mis-reconstructed.
     #[derive(Copy, Clone, Default)]
     struct ModRat {
         a: u64,
@@ -2343,11 +2278,7 @@ mod mod_pcut {
             owned_lut = build_canon_lut(base as u32, max_ord);
             &owned_lut
         };
-        if max_ord <= 8 && max_abs <= 2 {
-            run_with_scalar::<SingleMod>(dq, max_ord, &pows, canon_lut, use_grid, inv)
-        } else {
-            run_with_scalar::<ModRat>(dq, max_ord, &pows, canon_lut, use_grid, inv)
-        }
+        run_with_scalar::<ModRat>(dq, max_ord, &pows, canon_lut, use_grid, inv)
     }
 }
 

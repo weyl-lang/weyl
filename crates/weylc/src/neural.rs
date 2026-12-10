@@ -177,7 +177,9 @@ mod tests {
             runtime.apply_surface_gate(g).unwrap();
         }
         // 10⁻³ eV/atom in a meV model is 1 meV/atom.
-        assert!((runtime.gate.max_energy_sigma_per_atom - 1.0).abs() < 1e-9);
+        assert!((runtime.gate.soft_energy_sigma_per_atom.unwrap() - 1.0).abs() < 1e-9);
+        // The configured gate is left as it was.
+        assert!((runtime.gate.max_energy_sigma_per_atom - 0.05).abs() < 1e-12);
         // `F_x` configures only the x-axis hard gate without tightening `F_y`/`F_z`.
         assert!((runtime.gate.hard_force_axis_sigma[0].unwrap() - 2.5e-4).abs() < 1e-15);
         assert!(runtime.gate.hard_force_axis_sigma[1].is_none());
