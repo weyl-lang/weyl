@@ -238,6 +238,13 @@ impl Monomial for SpinWord {
 }
 
 /// Polynomials in spin-`S` operators, sites of any (fixed) spin.
+///
+/// # Panics
+///
+/// Multiplying words that put two different spins on one site panics: a site is one
+/// spin space. Callers that build sites from user input check this first, as
+/// `weyl_types::LocalOp` does (its product is `None` then) and as the elaborator does by
+/// giving each spin field its own modes.
 pub type SpinPoly = Poly<SpinWord>;
 
 /// The three Cartesian components and the two ladder operators of a spin.

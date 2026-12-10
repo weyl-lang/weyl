@@ -404,6 +404,53 @@ pub struct ConservedSummary {
 }
 
 impl HirModule {
+    /// The body of the definition `name`.
+    pub fn define_body(&self, name: &str) -> Option<ExprId> {
+        self.items.iter().find_map(|(_, item)| match item {
+            Item::Define(d) if d.name == name => Some(d.body),
+            _ => None,
+        })
+    }
+
+    /// Whether `id` reads a `spin_exchange` coefficient, directly or through definitions:
+    /// such a value is computed, and a claim on it decided, by the `sw.observables` pass.
+    pub fn depends_on_spin_exchange(&self, id: ExprId) -> bool {
+        self.depends_on_spin_exchange_at(id, 0)
+    }
+
+    fn depends_on_spin_exchange_at(&self, id: ExprId, depth: usize) -> bool {
+        if depth > 96 {
+            return false;
+        }
+        let go = |id| self.depends_on_spin_exchange_at(id, depth + 1);
+        match &self.exprs[id] {
+            Expr::Call { callee, args } => callee == "spin_exchange" || args.iter().any(|a| go(*a)),
+            Expr::Ref { name, .. } | Expr::ScalarRef(name) => {
+                self.define_body(name).is_some_and(go)
+            }
+            Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(a, b) => {
+                go(*a) || go(*b)
+            }
+            Expr::Neg(a)
+            | Expr::Adjoint(a)
+            | Expr::Pow { base: a, .. }
+            | Expr::Sum { body: a, .. }
+            | Expr::Prod { body: a, .. }
+            | Expr::Act { on: a, .. } => go(*a),
+            Expr::Comm { lhs, rhs, .. } => go(*lhs) || go(*rhs),
+            Expr::Braket { op, .. } => op.is_some_and(go),
+            Expr::Scale(s, a) => {
+                go(*a)
+                    || match s {
+                        ScalarExpr::Expr(e) => go(*e),
+                        ScalarExpr::Var(n) => self.define_body(n).is_some_and(go),
+                        _ => false,
+                    }
+            }
+            _ => false,
+        }
+    }
+
     /// Human-readable dump of the HIR module (`weylc dump-ir --emit hir`).
     pub fn dump(&self) -> String {
         let mut out = String::new();

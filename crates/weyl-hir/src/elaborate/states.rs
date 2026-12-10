@@ -10,7 +10,8 @@ use crate::hir::{Expr, ExprId, GivenDecl, GivenIdentity, Item, ItemId, StateExpr
 use smol_str::SmolStr;
 use weyl_syntax::{DiagCode, Diagnostic, Span, SyntaxElement, SyntaxKind, SyntaxNode, TokenKind};
 use weyl_types::{
-    CovTy, Err, ErrLattice, FunctionalTy, Herm, Kind, Quantity, Slot, StateTy, TensorTy, Ty, Typed,
+    CovTy, Err, ErrLattice, FunctionalTy, Herm, Kind, Quantity, Reciprocity, ResponsePart, Slot,
+    StateTy, TensorTy, Ty, Typed,
 };
 
 pub(super) fn carrier(desc: &str) -> Option<(Kind, Ty)> {
@@ -31,16 +32,62 @@ pub(super) fn response_clause(desc: &str) -> Option<&str> {
         .find(|clause| clause.split_whitespace().take(2).eq(["response", "of"]))
 }
 
+/// The part of a response a description clause names: `T-odd part` or `T-even part`.
+fn part_clause(clause: &str) -> Option<ResponsePart> {
+    match clause.trim() {
+        "T-odd part" | "𝒯-odd part" => Some(ResponsePart::TOdd),
+        "T-even part" | "𝒯-even part" => Some(ResponsePart::TEven),
+        _ => None,
+    }
+}
+
+/// The part a declaration names in one of its comma-separated clauses.
+pub(super) fn declared_part(desc: &str) -> Option<ResponsePart> {
+    desc.split(',').find_map(part_clause)
+}
+
+/// The response clause of a declaration, with a part clause written before it
+/// (`charge conductivity, T-even part, response of …`) moved after it.
+pub(super) fn response_declaration(desc: &str) -> Option<String> {
+    let clause = response_clause(desc)?;
+    let before = &desc[..desc.len() - clause.len()];
+    let mut out = clause.to_owned();
+    if let Some(part) = before
+        .split(',')
+        .map(str::trim)
+        .find(|c| part_clause(c).is_some())
+    {
+        out.push_str(", ");
+        out.push_str(part);
+    }
+    Some(out)
+}
+
+/// How a response observable relates to the observable whose field drives it, by their
+/// canonical physical identity.
+fn reciprocity(a: &Observable, b: &Observable) -> Reciprocity {
+    match (a.key.as_str(), b.key.as_str()) {
+        (x, y) if x == y => Reciprocity::Same,
+        ("electric polarization", "electric current")
+        | ("electric current", "electric polarization") => Reciprocity::Derivative,
+        _ => Reciprocity::Unrelated,
+    }
+}
+
 struct Observable {
     name: SmolStr,
+    /// The physical identity: aliases of one observable share it, and a declared name
+    /// with a physical description takes that description's.
+    key: SmolStr,
     tensor: TensorTy,
     fixed: Option<u8>,
     err: Err,
 }
 
 fn physical_observable(name: &str) -> Option<Observable> {
-    // The field in a Kubo conductivity couples to the electric current.
-    let (name, tensor, fixed) = match name {
+    // The field in a Kubo response is the vector potential, `E = −∂ₜA`, which couples to
+    // the electric current: "electric field" names the current as the driven observable.
+    let (key, tensor, fixed) = match name {
         "electric current" | "charge current" | "electric field" => {
             ("electric current", TensorTy::current(), None)
         }
@@ -48,13 +95,16 @@ fn physical_observable(name: &str) -> Option<Observable> {
         "x-spin current" => ("spin current", TensorTy::spin_current(), Some(0)),
         "y-spin current" => ("spin current", TensorTy::spin_current(), Some(1)),
         "z-spin current" => ("spin current", TensorTy::spin_current(), Some(2)),
-        "magnetization" | "spin density" | "spin polarization" => (name, TensorTy::spin(), None),
+        "magnetization" | "spin density" | "spin polarization" => {
+            ("spin density", TensorTy::spin(), None)
+        }
         "electric polarization" => (name, TensorTy::new([Slot::Polar]), None),
         "orbital moment" => (name, TensorTy::new([Slot::Axial]), None),
         _ => return None,
     };
     Some(Observable {
-        name: name.into(),
+        name: key.into(),
+        key: key.into(),
         tensor,
         fixed,
         err: Err::exact(),
@@ -115,6 +165,7 @@ impl Elaborator {
         };
         Some(Observable {
             name: name.into(),
+            key: name.into(),
             tensor,
             fixed: None,
             err,
@@ -130,6 +181,7 @@ impl Elaborator {
         a: Observable,
         b: Observable,
         state: &str,
+        part: ResponsePart,
     ) -> Result<Typed, String> {
         let Some(declared) = self.symmetric_states.iter().rev().find(|st| {
             st.name == state
@@ -152,7 +204,8 @@ impl Elaborator {
             fixed.push((a.tensor.slots.len(), axis));
         }
         let quantity = Quantity::Response {
-            same_observable: a.name == b.name,
+            reciprocity: reciprocity(&a, &b),
+            part,
             response: a.tensor,
             field: b.tensor,
         };
@@ -177,7 +230,18 @@ impl Elaborator {
     /// `given χ : response of J to F in ρ`. A declaration has no operand expressions,
     /// so the operands are declared or physical names.
     fn response(&mut self, name: &SmolStr, clause: &str) -> Result<Typed, String> {
-        let parsed = clause
+        let mut clauses = clause.split(',');
+        let head = clauses.next().unwrap_or_default().trim();
+        let mut part = ResponsePart::Full;
+        for extra in clauses {
+            part = part_clause(extra).ok_or_else(|| {
+                format!(
+                    "unknown response clause `{}`; expected `T-odd part` or `T-even part`",
+                    extra.trim()
+                )
+            })?;
+        }
+        let parsed = head
             .strip_prefix("response of ")
             .and_then(|rest| rest.split_once(" to "))
             .and_then(|(a, rest)| rest.rsplit_once(" in ").map(|(b, state)| (a, b, state)));
@@ -188,7 +252,7 @@ impl Elaborator {
         let b = self
             .observable(field)
             .ok_or_else(|| format!("unknown coupled observable `{field}`"))?;
-        self.response_quantity(name, clause, a, b, state)
+        self.response_quantity(name, clause, a, b, state, part)
     }
 
     pub(super) fn elaborate_response_given(&mut self, id: ItemId, span: Span) {
@@ -283,7 +347,8 @@ impl Elaborator {
         Ok((
             id,
             Observable {
-                name: text.into(),
+                name: text.as_str().into(),
+                key: text.into(),
                 tensor,
                 fixed: None,
                 err: typed.err,
@@ -364,7 +429,8 @@ impl Elaborator {
                     .split_whitespace()
                     .collect::<Vec<_>>()
                     .join(" ");
-                let typed = self.response_quantity(name, &description, a, b, &state)?;
+                let typed =
+                    self.response_quantity(name, &description, a, b, &state, ResponsePart::Full)?;
                 Ok((
                     Expr::State(StateExpr::Response {
                         observable,
@@ -527,20 +593,20 @@ mod tests {
                    claim χ_[xy] : allowed\nclaim κ_[xy] = 0";
         let result = check(src);
         assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
-        for (name, same) in [("χ_ij", false), ("κ_ij", true)] {
+        for (name, same) in [
+            ("χ_ij", Reciprocity::Unrelated),
+            ("κ_ij", Reciprocity::Same),
+        ] {
             let t = &result.module.types.named_types[name];
             let Ty::Functional(FunctionalTy::Response {
-                quantity:
-                    Quantity::Response {
-                        same_observable, ..
-                    },
+                quantity: Quantity::Response { reciprocity, .. },
                 state,
                 hamiltonian,
             }) = &t.ty
             else {
                 panic!("expected response")
             };
-            assert_eq!(*same_observable, same);
+            assert_eq!(*reciprocity, same);
             assert_eq!((state.as_str(), hamiltonian), ("ρ", &None));
             assert!(t.err.is_exact());
         }

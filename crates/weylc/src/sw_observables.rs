@@ -113,13 +113,6 @@ fn diagnostic(message: impl Into<String>) -> Diagnostic {
     Diagnostic::error(DiagCode::E0340, message)
 }
 
-fn body(hir: &HirModule, name: &str) -> Option<ExprId> {
-    hir.items.iter().find_map(|(_, item)| match item {
-        Item::Define(d) if d.name == name => Some(d.body),
-        _ => None,
-    })
-}
-
 fn name(hir: &HirModule, id: ExprId) -> Option<&str> {
     match &hir.exprs[id] {
         Expr::Ref { name, .. } | Expr::ScalarRef(name) => Some(name),
@@ -176,35 +169,6 @@ pub fn check(hir: &HirModule) -> Vec<Diagnostic> {
         .collect()
 }
 
-fn depends(hir: &HirModule, id: ExprId, depth: usize) -> bool {
-    if depth > 96 {
-        return false;
-    }
-    let go = |id| depends(hir, id, depth + 1);
-    match &hir.exprs[id] {
-        Expr::Call { callee, args } => callee == "spin_exchange" || args.iter().any(|a| go(*a)),
-        Expr::Ref { name, .. } | Expr::ScalarRef(name) => body(hir, name).is_some_and(go),
-        Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(a, b) => go(*a) || go(*b),
-        Expr::Neg(a)
-        | Expr::Adjoint(a)
-        | Expr::Pow { base: a, .. }
-        | Expr::Sum { body: a, .. }
-        | Expr::Prod { body: a, .. }
-        | Expr::Act { on: a, .. } => go(*a),
-        Expr::Comm { lhs, rhs, .. } => go(*lhs) || go(*rhs),
-        Expr::Braket { op, .. } => op.is_some_and(go),
-        Expr::Scale(s, a) => {
-            go(*a)
-                || match s {
-                    ScalarExpr::Expr(e) => go(*e),
-                    ScalarExpr::Var(n) => body(hir, n).is_some_and(go),
-                    _ => false,
-                }
-        }
-        _ => false,
-    }
-}
-
 struct Evaluator<'a> {
     cx: &'a PassCx,
     cache: BTreeMap<(String, u8), Vec<Q>>,
@@ -221,7 +185,8 @@ impl Evaluator<'_> {
         match expr {
             Expr::Number(n) => Ok(q(n)),
             Expr::Ref { name, .. } | Expr::ScalarRef(name) => {
-                let next = body(hir, &name)
+                let next = hir
+                    .define_body(&name)
                     .ok_or_else(|| format!("no exact scalar definition for `{name}`"))?;
                 self.eval(next, d)
             }
@@ -247,7 +212,9 @@ impl Evaluator<'_> {
                 let scale = match s {
                     ScalarExpr::Int(n) => q(n),
                     ScalarExpr::Expr(e) => self.eval(e, d)?,
-                    ScalarExpr::Var(n) => self.eval(body(hir, &n).ok_or("undefined scalar")?, d)?,
+                    ScalarExpr::Var(n) => {
+                        self.eval(hir.define_body(&n).ok_or("undefined scalar")?, d)?
+                    }
                     _ => return Err("unsupported scalar in exchange coefficient".into()),
                 };
                 Ok(scale * self.eval(a, d)?)
@@ -303,13 +270,14 @@ impl Pass for SpinExchangePass {
             let mut claims = 0;
             for (_, item) in cx.hir.items.iter() {
                 match item {
-                    Item::Define(def) if depends(&cx.hir, def.body, 0) => {
+                    Item::Define(def) if cx.hir.depends_on_spin_exchange(def.body) => {
                         values.insert(def.name.to_string(), eval.eval(def.body, 0)?);
                     }
                     Item::Claim(claim) => {
                         for clause in &claim.clauses {
                             if let ClaimKind::Equation { lhs, rhs, approx } = clause
-                                && (depends(&cx.hir, *lhs, 0) || depends(&cx.hir, *rhs, 0))
+                                && (cx.hir.depends_on_spin_exchange(*lhs)
+                                    || cx.hir.depends_on_spin_exchange(*rhs))
                             {
                                 if *approx {
                                     return Err(

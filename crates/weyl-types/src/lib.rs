@@ -31,7 +31,9 @@ pub use err::{
     EpiKind, EpiMethod, EpiSource, Err, ErrLattice, ExponentVector, RuntimeUncertainty, Trunc,
     Valuation, ValueInfo, VarSet, add_err, div_err, mul_err,
 };
-pub use fiber::{Quantity, Slot, SpinGroup, SpinGroupElem, SpinGroupError, TensorTy};
+pub use fiber::{
+    Quantity, Reciprocity, ResponsePart, Slot, SpinGroup, SpinGroupElem, SpinGroupError, TensorTy,
+};
 pub use irrep::{
     LatticeHarmonic, RepTy, check_irrep_claim, expectation_forbidden, matrix_element_forbidden,
 };

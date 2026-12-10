@@ -1895,7 +1895,20 @@ impl Elaborator {
                 (Some(Species::Spin(_)), ..) | (_, Some(CompIdx::Pauli(_)), _) => Slot::Spin,
                 (_, _, weyl_types::VectorKind::Polar) => Slot::Polar,
                 (_, _, weyl_types::VectorKind::Axial) => Slot::Axial,
-                _ => return false,
+                (_, _, weyl_types::VectorKind::PseudoScalar) => {
+                    if !group.fixes_pseudoscalar(time_reversal_fixed) {
+                        fixed.set(false);
+                    }
+                    return false;
+                }
+                // A scalar is fixed by every unitary element; an antilinear one fixes it
+                // only when time reversal fixes the whole operator.
+                (_, _, weyl_types::VectorKind::Scalar) => {
+                    if group.has_antilinear() && !time_reversal_fixed {
+                        fixed.set(false);
+                    }
+                    return false;
+                }
             };
             let axes: &[u8] = match comp {
                 Some(CompIdx::Pauli(weyl_canonical::PauliAxis::X)) => &[0],

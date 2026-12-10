@@ -559,11 +559,17 @@ impl Elaborator {
             }
         }
         for k in momenta {
-            for axis in ["x", "y", "z"] {
+            for axis in ["x", "y", "z", "1", "2", "3", "₁", "₂", "₃"] {
                 self.module
                     .types
                     .named_strict
                     .insert(format!("{k}_{axis}").into(), wavevector.clone());
+            }
+            for axis in ["₁", "₂", "₃"] {
+                self.module
+                    .types
+                    .named_strict
+                    .insert(format!("{k}{axis}").into(), wavevector.clone());
             }
         }
         // `units U = 1` for a declared quantity `U` puts its dimension in the quotient:
@@ -754,14 +760,25 @@ impl Elaborator {
         };
         if let Some(bands) = self.module.band_structures.get(target)
             && let Some(group) = self.spin_groups.iter().find(|g| g.name == sym_name)
-            && let Some(invariant) = bands.invariant_under(group)
         {
-            if invariant {
-                self.verified_symmetries.push(sym);
+            // The per-term checks below see fermion bilinears as scalars and cannot follow
+            // the spin and momentum they carry: undecided is the only other verdict.
+            let verdict = if self.cartesian_ky_bands.contains(target)
+                && group.space_basis == weyl_topo::point_group::Basis::Hexagonal
+            {
+                None
             } else {
-                self.diagnostics.push(Diagnostic::error(DiagCode::E0520,
+                bands.invariant_under(group)
+            };
+            match verdict {
+                Some(true) => self.verified_symmetries.push(sym),
+                Some(false) => self.diagnostics.push(Diagnostic::error(DiagCode::E0520,
                     format!("the spin-resolved dispersion of {target} is not invariant under {sym_name}"))
-                    .with_primary_label(span, "the transformed momentum and spin must have the same energy"));
+                    .with_primary_label(span, "the transformed momentum and spin must have the same energy")),
+                None => self.diagnostics.push(Diagnostic::error(DiagCode::E0520,
+                    format!("whether the band structure of {target} is invariant under spin group {sym_name} is not decided"))
+                    .with_primary_label(span, "invariance not verified")
+                    .with_help("decided for a single band and for a Hermitian spin-½ doublet (↑, ↓); further labels carry orbital content whose transformation is not declared; on a hexagonal lattice momenta must be written `k_1`, `k_2`, `k_3` (lattice coordinates), not Cartesian `k_y`")),
             }
             return;
         }
@@ -817,33 +834,47 @@ impl Elaborator {
             // axial-vector term has one fixed component under spin rotations about z, yet
             // the term itself rotates.
             if let Some(group) = &spin_group {
-                let tensor = weyl_types::TensorTy::from_strict(&strict);
-                let qty = weyl_types::Quantity::Expectation(tensor);
-                let total = 3usize.pow(qty.rank() as u32);
-                let fixed = group.independent_components(&qty);
-                // The strict indices of a Cartesian component keep no axis, so it is
-                // decided axis by axis: fixed when every element fixes its axis (Sᶻ under
-                // rotations about z), undecided otherwise, since signs may still cancel
-                // in a product.
-                if self.mentions_vector_component(id)
-                    && !(fixed == total
-                        && self.vector_components_fixed(id, group, time_reversal_fixed))
-                {
-                    self.diagnostics.push(
-                        Diagnostic::error(
-                            DiagCode::E0520,
-                            format!(
-                                "term `{label}` is built from Cartesian components of a vector field, whose rotation under spin group `{sym_name}` is not decided"
-                            ),
-                        )
-                        .with_primary_label(span, "invariance not verified")
-                        .with_help("declare an explicit action on a finite cluster to decide it exactly"),
-                    );
-                    ok = false;
-                    continue;
-                }
-                if fixed != total {
-                    self.diagnostics.push(
+                // The strict indices of a Cartesian component keep no axis, nor whether
+                // it rotates with spin or with space, so it is decided generator by
+                // generator: fixed when every element fixes each axis in its own fiber
+                // (Sᶻ under spin rotations about z), undecided otherwise, since signs may
+                // still cancel in a product.
+                if self.mentions_vector_component(id) {
+                    if !self.vector_components_fixed(id, group, time_reversal_fixed) {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                DiagCode::E0520,
+                                format!(
+                                    "term `{label}` is built from Cartesian components of a vector field, whose rotation under spin group `{sym_name}` is not decided"
+                                ),
+                            )
+                            .with_primary_label(span, "invariance not verified")
+                            .with_help("declare an explicit action on a finite cluster to decide it exactly"),
+                        );
+                        ok = false;
+                        continue;
+                    }
+                } else {
+                    let tensor = weyl_types::TensorTy::from_strict(&strict);
+                    let qty = weyl_types::Quantity::Expectation(tensor);
+                    let total = 3usize.pow(qty.rank() as u32);
+                    if !group.decides(&qty) {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                DiagCode::E0520,
+                                format!(
+                                    "term `{label}` carries {} spin indices; its invariance under the continuous spin rotations of `{sym_name}` is not decided by their finite stand-in",
+                                    qty.spin_rank()
+                                ),
+                            )
+                            .with_primary_label(span, "invariance not verified"),
+                        );
+                        ok = false;
+                        continue;
+                    }
+                    let fixed = group.independent_components(&qty);
+                    if fixed != total {
+                        self.diagnostics.push(
                         Diagnostic::error(
                             DiagCode::E0520,
                             format!(
@@ -852,8 +883,9 @@ impl Elaborator {
                         )
                         .with_primary_label(span, "not invariant under spin group"),
                     );
-                    ok = false;
-                    continue;
+                        ok = false;
+                        continue;
+                    }
                 }
             }
             if let Err(d) = check_symmetry_invariance(&label, &strict, true, &sym, span) {
