@@ -1,10 +1,23 @@
 //! User and scheduler control over exact IBP elimination.
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use weyl_num::linear::Limits;
-use weyl_tir::ibp::{IbpReduction, IbpSystem};
+use weyl_tir::ibp::{IbpFamily, IbpReduction, IbpSystem};
+
+/// An IBP input document: an integral family (it has `propagators`), whose Laporta
+/// system is generated, or explicit relations.
+pub fn system_from_json(value: serde_json::Value) -> Result<IbpSystem> {
+    if value.get("propagators").is_some() {
+        let family: IbpFamily = serde_json::from_value(value).context("IBP family")?;
+        family.generate().map_err(anyhow::Error::msg)
+    } else {
+        let system: IbpSystem = serde_json::from_value(value).context("IBP relations")?;
+        system.validate().map_err(anyhow::Error::msg)?;
+        Ok(system)
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]

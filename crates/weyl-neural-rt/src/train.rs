@@ -8,7 +8,7 @@
 
 use weyl_num::DetRng;
 
-use crate::model::{Activation, Committee, Descriptor, Network};
+use crate::model::{Activation, Atomic, Committee, Descriptor, Network};
 use crate::{Configuration, NeuralError};
 
 #[derive(Debug, Clone)]
@@ -190,7 +190,9 @@ pub fn fit(
                 networks[s].set_parameters(&values);
             }
         }
-        committee.members.push(networks);
+        committee
+            .members
+            .push(networks.into_iter().map(Atomic::Dense).collect());
         let member = Committee {
             members: vec![committee.members[m].clone()],
             ..committee.clone()

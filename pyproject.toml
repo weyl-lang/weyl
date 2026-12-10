@@ -8,6 +8,8 @@ dynamic = ["version"]
 description = "Numerical kernels and native artifacts from the Weyl compiler"
 readme = "README.md"
 license = "MIT"
+# The bindings take and return NumPy arrays.
+dependencies = ["numpy"]
 
 [tool.maturin]
 manifest-path = "crates/weyl-ffi/Cargo.toml"

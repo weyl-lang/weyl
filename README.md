@@ -253,8 +253,21 @@ size. The output includes exact reduction coefficients and pivot telemetry.
 `--plan tadpole-reduction.json.plan.json` reuses the selected elimination plan.
 The exported affine map retains coordinate labels and the kinematic point; its
 FFI `apply` operation and generated C entry point accept separate input and
-output dimensions. These kernels evaluate supplied IBP relations at their
-recorded point; they do not generate relations from an integral's denominators.
+output dimensions.
+
+The input may instead be an integral family, and `weylc ibp` (or an MCP session)
+generates its Laporta system at the point: `loops` and `externals` name the
+momenta, `kinematics` gives every external product `[p, q, p·q]`, and
+`propagators` gives one `{"momentum": {"k": 1, "p": 1}, "mass_term": …}` per
+scalar product with a loop momentum, as `D = q² + mass_term`; those that are
+never denominators act as irreducible numerators. Seeds lie in the `sectors`
+(propagators allowed positive powers) and their subsectors, with up to
+`max_dots` extra denominator powers and `max_numerators` numerator powers.
+The point must give `d`. Integrals are named `I(a1,…,an)` and ordered most
+complex first, so the default plan keeps the simplest integrals as masters.
+Scaleless sectors are detected by Lee's criterion and their integrals dropped.
+Sector symmetries are not applied, so equivalent sectors keep separate masters.
+Integrals beyond the seeds that the relations cannot fix also remain as masters.
 
 `weylc mcp examples/tadpole_ibp.json --log ibp-session.jsonl` opens an IBP
 scheduling session on those fixed relations. Submit `ibp.reduce` with a pivot
@@ -329,9 +342,42 @@ In Python, `native.sdp(0, [t], "jacobi")` returns the objective, matrices, and
 numerical block spectra; `Kernels.sdp` provides the same interpreted operation.
 Builds with Eigen or LAPACK also accept `"eigen"` or `"lapack"`. The example
 minimizes `t` subject to `[[t, 1], [1, t]]` and `[t]` being PSD, with optimum
-`t = 1`. These are solver-facing evaluations and numerical diagnostics; an
-optimization driver chooses the iterates and stopping criterion. Native compiler
-plan search applies through the usual `compile --search` path.
+`t = 1`. Native compiler plan search applies through the usual `compile --search`
+path.
+
+`weylc sdp problem.json -o blocks.json --solve solution.json` also solves the
+problem. The built-in solver is a dense primal–dual interior-point method (infeasible
+start, HKM direction, Mehrotra predictor–corrector). `--csdp csdp` hands the problem
+to CSDP as an SDPA sparse file instead (`weyl_ffi::sdp::sdpa` writes that file). The
+solution records the status, objective and dual bound, relative gap, primal and dual
+infeasibilities, the variables, and every block's slack `F(x)`, slack spectrum and
+dual matrix. The status is `optimal`, `inaccurate`, `primal_infeasible` (the dual
+matrices are then a Farkas certificate), `unbounded` (the variables are then an
+improving ray), `iteration_limit` or `stalled`. The exit status is 0 only for an
+optimal solution. In Python, `Kernels.solve_sdp(index)` returns the same record.
+The numbers are floating-point estimates that carry the source error tag; they never
+become exact values.
+
+A full-basis Hermitian matvec kernel can be run as a quantum time evolution:
+
+```console
+$ weylc quantum kernels.json --hamiltonian 0 --observable 1 --initial 5 \
+    --time 1.0 --steps 40 --order 2 --shots 10000 --qasm circuit.qasm --job job.json
+```
+
+The Hamiltonian's Pauli terms become a first- or second-order product formula for
+`exp(-i H t)`, written as an OpenQASM 3 program over `qubit[n] q` (qubit `i` is bit
+`i` of the basis index; the identity part is a `gphase`). The job JSON records the
+Pauli Hamiltonian and observable, the sector, the starting basis state, the Trotter
+settings, shots, seed and noise model, and a rigorous commutator bound on the
+product formula's state error. The built-in statevector backend runs the program as
+read back from its OpenQASM text, optionally with depolarizing noise after every
+gate (`--single`, `--two`, `--trajectories`), and samples each observable term
+`--shots` times (0 reads the statevector). The result gives the estimate, its
+standard error, a Hoeffding half-width at confidence 1 − 10⁻³, and the Trotter bound
+on the expectation. Its error tag is always epistemic, listing the backend, the
+Trotter bound, the samples and the noise; it is never `Exact` and does not replace
+the exact rational judge.
 
 `weylc mcp kernels.json --log native.jsonl` opens an exported TIR array as a
 numerical scheduling session. Graph inspection exposes tensor axes and SDP block

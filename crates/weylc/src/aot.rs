@@ -205,7 +205,10 @@ fn optimize_with_checkpoint(
                     let dim = basis.dim();
                     if w.input.len() == dim && *precision == weyl_tir::Precision::F64 {
                         reference.apply(w.kernel, &w.input)?
-                    } else if w.input.len() == dim * 2 {
+                    } else if w.input.len() == dim * 2
+                        || (w.input.len() == dim * 4
+                            && *precision == weyl_tir::Precision::DoubleDouble)
+                    {
                         eval_paired_matvec(basis, terms, *precision, &w.input)?
                     } else {
                         reference.apply(w.kernel, &w.input)?
@@ -392,8 +395,9 @@ fn optimize_with_checkpoint(
     })
 }
 
-/// Reference evaluation of a paired-buffer `MatVec` kernel (`2 * dim` doubles: either
-/// `[in_hi, in_lo]` for double-double real kernels or `[in_re, in_im]` for complex `f64`).
+/// Reference evaluation of a multi-plane `MatVec` kernel: `[in_hi, in_lo]` for real
+/// double-double, `[in_re, in_im]` for complex `f64`, and `[re_hi, re_lo, im_hi, im_lo]`
+/// (`4 * dim` doubles) for complex double-double.
 fn eval_paired_matvec(
     basis: &weyl_tir::SectorBasis,
     terms: &[weyl_tir::PauliTerm],
@@ -409,20 +413,31 @@ fn eval_paired_matvec(
         .map(|(i, &s)| (s, i))
         .collect();
     if precision == weyl_tir::Precision::DoubleDouble {
-        let in_dd: Vec<weyl_num::dd::Dd> = (0..dim)
-            .map(|i| weyl_num::dd::Dd {
-                hi: input[i],
-                lo: input[dim + i],
-            })
-            .collect();
-        let mut out_dd = vec![weyl_num::dd::Dd::ZERO; dim];
+        use weyl_num::dd::Dd;
+        // `[hi, lo]` planes for a real kernel, `[re_hi, re_lo, im_hi, im_lo]` for a complex one.
+        let complex = input.len() == 4 * dim;
+        let plane = |p: usize| -> Vec<Dd> {
+            (0..dim)
+                .map(|i| Dd {
+                    hi: input[2 * p * dim + i],
+                    lo: input[(2 * p + 1) * dim + i],
+                })
+                .collect()
+        };
+        let in_re = plane(0);
+        let in_im = if complex {
+            plane(1)
+        } else {
+            vec![Dd::ZERO; dim]
+        };
+        let mut out_re = vec![Dd::ZERO; dim];
+        let mut out_im = vec![Dd::ZERO; dim];
         for term in terms {
             if term.coeff.is_zero() {
                 continue;
             }
-            let c = weyl_num::dd::Dd::from_rational(&term.coeff);
+            let c = Dd::from_rational(&term.coeff);
             for (col, &ket) in basis.states.iter().enumerate() {
-                let amp = in_dd[col];
                 let mut target = ket;
                 let mut phase = term.phase;
                 for (site, axis) in term.word.entries() {
@@ -437,19 +452,28 @@ fn eval_paired_matvec(
                         PauliAxis::Z => {}
                     }
                 }
-                let sign = match phase {
-                    Phase::One => weyl_num::dd::Dd::ONE,
-                    Phase::MinusOne => -weyl_num::dd::Dd::ONE,
-                    _ => bail!("complex double-double matvec is not supported"),
+                let (ar, ai) = (c * in_re[col], c * in_im[col]);
+                let (dr, di) = match phase {
+                    Phase::One => (ar, ai),
+                    Phase::MinusOne => (-ar, -ai),
+                    Phase::I if complex => (-ai, ar),
+                    Phase::MinusI if complex => (ai, -ar),
+                    _ => bail!("double-double matvec with imaginary terms needs 4 * dim inputs"),
                 };
                 if let Some(&row) = index_of.get(&target) {
-                    out_dd[row] = out_dd[row] + c * sign * amp;
+                    out_re[row] = out_re[row] + dr;
+                    out_im[row] = out_im[row] + di;
                 }
             }
         }
-        let mut out = Vec::with_capacity(2 * dim);
-        out.extend(out_dd.iter().map(|d| d.hi));
-        out.extend(out_dd.iter().map(|d| d.lo));
+        let mut out = Vec::with_capacity(input.len());
+        for values in [&out_re, &out_im]
+            .into_iter()
+            .take(if complex { 2 } else { 1 })
+        {
+            out.extend(values.iter().map(|d| d.hi));
+            out.extend(values.iter().map(|d| d.lo));
+        }
         return Ok(out);
     }
     let (in_re, in_im) = (&input[..dim], &input[dim..]);
@@ -505,13 +529,23 @@ mod tests {
     use weyl_num::Rational;
     use weyl_tir::{PauliTerm, Precision, SectorBasis};
 
+    /// A fresh directory beside the test binary, inside the build directory; removed
+    /// when dropped. A leftover from an interrupted run is replaced.
+    fn test_dir(name: &str) -> SearchDir {
+        let exe = std::env::current_exe().unwrap();
+        let path = exe
+            .parent()
+            .unwrap()
+            .join(format!("weyl-{name}-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir(&path).unwrap();
+        SearchDir(path)
+    }
+
     #[test]
     fn search_selects_compact_sector_kernel_and_reuses_its_plan() {
         let tools = Toolchain::discover().expect("native search requires LLVM tools");
-        let dir = SearchDir(
-            std::env::temp_dir().join(format!("weyl-search-test-{}", std::process::id())),
-        );
-        std::fs::create_dir(&dir.0).unwrap();
+        let dir = test_dir("search");
         let term = |n, factors: &[(u32, PauliAxis)]| PauliTerm {
             coeff: Rational::new_i64(n, 7).unwrap(),
             phase: Phase::One,
@@ -588,5 +622,73 @@ mod tests {
             result.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
             expected.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
         );
+    }
+
+    /// A complex double-double kernel compiles natively with the `[re_hi, re_lo,
+    /// im_hi, im_lo]` buffer layout and agrees with the double-double reference.
+    #[test]
+    fn complex_double_double_matvec_matches_the_reference() {
+        let tools = Toolchain::discover().expect("native compilation requires LLVM tools");
+        let dir = test_dir("cdd");
+        use PauliAxis::{X, Y, Z};
+        let term = |n, d, phase, factors: &[(u32, PauliAxis)]| PauliTerm {
+            coeff: Rational::new_i64(n, d).unwrap(),
+            phase,
+            word: PauliWord::from_factors(factors.iter().copied()).1,
+        };
+        let kernel = TirKernel::MatVec {
+            basis: SectorBasis::full(2),
+            terms: vec![
+                term(1, 3, Phase::One, &[(0, Y)]),
+                term(2, 7, Phase::MinusOne, &[(0, Z), (1, X)]),
+                term(5, 11, Phase::I, &[(1, Z)]),
+                term(1, 1 << 20, Phase::One, &[]),
+            ],
+            precision: Precision::DoubleDouble,
+        };
+        assert_eq!(kernel.matvec_planes(), Some(4));
+        let kernels = [("h", &kernel)];
+        let artifact = compile(
+            &tools,
+            &kernels,
+            &dir.0.join("cdd.so"),
+            ArtifactKind::Shared,
+            CompileOptions::default(),
+        )
+        .unwrap();
+        // SAFETY: this test just generated the artifact and its metadata.
+        let native = unsafe { NativeKernels::load(&artifact.binary, &artifact.manifest) }.unwrap();
+        let input: Vec<f64> = (0..16)
+            .map(|i| {
+                if i % 8 < 4 {
+                    (i as f64 + 1.0) / 9.0
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let TirKernel::MatVec {
+            basis,
+            terms,
+            precision,
+        } = &kernel
+        else {
+            unreachable!()
+        };
+        let expected = eval_paired_matvec(basis, terms, *precision, &input).unwrap();
+        let result = native.call(0, &input).unwrap();
+        assert_eq!(result.len(), 16);
+        for (i, (r, e)) in result.chunks(4).zip(expected.chunks(4)).enumerate() {
+            for (a, b) in r.iter().zip(e) {
+                assert!(
+                    (a - b).abs() <= 1e-30_f64.max(b.abs() * 1e-15),
+                    "plane {i}: {a} vs {b}"
+                );
+            }
+        }
+        // The hi planes agree exactly; only the low words may differ in rounding.
+        for p in [0, 2] {
+            assert_eq!(&result[p * 4..p * 4 + 4], &expected[p * 4..p * 4 + 4]);
+        }
     }
 }

@@ -1,28 +1,41 @@
-//! Cranelift JIT backend for TIR `MatVec` kernels (`weyl-jit-clif`).
+//! Cranelift JIT backend for TIR kernels (`weyl-jit-clif`).
 //!
-//! A [`TirKernel::MatVec`] over the full computational basis of `n` qubits is a sum of
-//! Pauli words with real coefficients. Row `b` of its action is
+//! Every numerical [`TirKernel`] compiles to native code:
+//!
+//! * [`TirKernel::MatVec`] over a full or sector-reduced basis of up to 64 qubits, real or
+//!   complex, in `f64` or double-double precision ([`compile_matvec`]);
+//! * [`TirKernel::Tensor`] contraction programs ([`compile_tensor`]);
+//! * [`TirKernel::AffineMap`] ([`compile_affine`]);
+//! * [`TirKernel::SeriesTable`], [`TirKernel::MultiSeriesTable`] and
+//!   [`TirKernel::OperatorSeries`] evaluators ([`compile_series`]).
+//!
+//! A `MatVec` row `b` is
 //!
 //! ```text
-//! out[b] = Σ_t  c_t · s_t(b ⊕ f_t) · in[b ⊕ f_t]
+//! out[b] = Σ_t  c_t · s_t(k_t) · in[k_t],    k_t = b ⊕ f_t
 //! ```
 //!
-//! where `f_t` is the word's flip mask (its `X` and `Y` sites) and `s_t(k) = ±1` is its
-//! phase on the ket `k`: the word's own phase, a factor `i` per `Y`, and a sign for every
-//! `Y` or `Z` site set in `k`. The generated function is that loop with every mask and
-//! coefficient a constant: one load, one population count and one multiply-add per term.
+//! where `f_t` is the word's flip mask (its `X` and `Y` sites) and `s_t(k)` its phase on
+//! the ket `k`: the word's own phase, a factor `i` per `Y`, and a sign for every `Y` or `Z`
+//! site set in `k`. The generated function is that loop with every mask and coefficient a
+//! constant: one load, one population count and one multiply-add per term and plane.
 //!
-//! Terms are added in the kernel's order with plain IEEE operations, so the compiled
+//! Buffers are planar, as [`TirKernel::matvec_planes`] fixes them and the MLIR backend
+//! uses them: `[v]` for real `f64`, `[re, im]` for complex `f64`, `[hi, lo]` for real
+//! double-double and `[re_hi, re_lo, im_hi, im_lo]` for complex double-double.
+//!
+//! Terms are added in the kernel's order with plain IEEE operations, so a real `f64`
 //! kernel returns bit for bit what the reference interpreter
-//! ([`TirKernel::apply_matvec_f64`]) returns, on any number of threads. In double-double
-//! precision the generated arithmetic is the sum and product of [`weyl_num::dd::Dd`].
+//! ([`TirKernel::apply_matvec_f64`]) returns, on any number of threads; double-double
+//! arithmetic is the sum and product of [`weyl_num::dd::Dd`]. The tensor, affine and series
+//! kernels perform the operations of their reference evaluators in the same order.
 
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{AbiParam, InstBuilder, MemFlags, Value, types};
+use cranelift_codegen::ir::{AbiParam, InstBuilder, MemFlags, Type, Value, types};
 use cranelift_codegen::settings::{self, Configurable};
-use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
-use cranelift_module::{Linkage, Module, default_libcall_names};
+use cranelift_module::{FuncId, Linkage, Module, default_libcall_names};
 use thiserror::Error;
 use weyl_canonical::{PauliAxis, Phase};
 use weyl_num::dd::Dd;
@@ -30,263 +43,96 @@ use weyl_tir::{Precision, TirKernel};
 
 #[derive(Debug, Error)]
 pub enum JitError {
-    #[error("kernel variant is not JIT-compilable")]
+    #[error("kernel variant is not JIT-compilable by this entry point")]
     UnsupportedKernel,
-    #[error("the kernel's basis is a sector of the {0}-qubit space; only full bases are compiled")]
-    SectorBasis(u32),
-    #[error("{0} qubits exceed the 62 a compiled index holds")]
-    TooManyQubits(u32),
-    #[error("a real-valued kernel cannot compile a matrix with imaginary terms")]
-    Complex,
     #[error("invalid TIR kernel: {0}")]
     InvalidKernel(String),
+    #[error("wrong buffer: {0}")]
+    Buffer(String),
     #[error("Cranelift: {0}")]
     Codegen(String),
 }
 
-/// One Pauli word as the generated loop sees it.
-#[derive(Debug, Clone, PartialEq)]
-struct Term {
-    coeff: Dd,
-    flip: i64,
-    sign_mask: i64,
+fn codegen(e: impl std::fmt::Display) -> JitError {
+    JitError::Codegen(e.to_string())
 }
 
-/// A `MatVec` kernel compiled to native code (supports both full and sector-reduced bases).
-pub struct CompiledMatVec {
-    basis_dim: usize,
-    precision: Precision,
-    /// Words that contribute (those with a real phase and a nonzero coefficient).
-    n_terms: usize,
-    /// Backing tables for sector-reduced bases (`states` and per-term `perm`); empty for full basis.
-    states: Vec<i64>,
-    perm: Vec<i64>,
-    /// `fn(input, output, states, perm, start, end)`: rows `start..end`.
-    entry: unsafe extern "C" fn(*const f64, *mut f64, *const i64, *const i64, i64, i64),
-    /// Owns the executable memory `entry` points into.
+/// Executable memory of one compiled function; freed on drop.
+struct Code {
     module: Option<JITModule>,
 }
 
-impl std::fmt::Debug for CompiledMatVec {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CompiledMatVec")
-            .field("basis_dim", &self.basis_dim)
-            .field("precision", &self.precision)
-            .field("n_terms", &self.n_terms)
-            .finish_non_exhaustive()
-    }
-}
-
-// The generated function reads its input, writes disjoint rows of its output, and
-// touches no other state, so calls on different row ranges may run concurrently.
-unsafe impl Send for CompiledMatVec {}
-unsafe impl Sync for CompiledMatVec {}
-
-impl Drop for CompiledMatVec {
+impl Drop for Code {
     fn drop(&mut self) {
         if let Some(module) = self.module.take() {
-            // SAFETY: `entry` is the only pointer into the module's code and dies with
-            // `self`; no call can be in flight while `self` is being dropped.
+            // SAFETY: the entry pointer into this module lives in the same handle as
+            // `self` and dies with it; no call can be in flight during the drop.
             unsafe { module.free_memory() };
         }
     }
 }
 
-/// Rows per unit of parallel work.
-const ROWS_PER_TASK: usize = 1 << 14;
-
-impl CompiledMatVec {
-    /// Basis dimension fixed when this kernel was compiled.
-    pub fn basis_dim(&self) -> usize {
-        self.basis_dim
+/// A module for the host, the context of its one function with `params(pointer type)` →
+/// `returns`, and the pointer type.
+fn new_function(
+    name: &str,
+    params: &dyn Fn(Type) -> Vec<Type>,
+    returns: &[Type],
+) -> Result<(JITModule, cranelift_codegen::Context, FuncId, Type), JitError> {
+    let mut flags = settings::builder();
+    flags.set("opt_level", "speed").map_err(codegen)?;
+    flags
+        .set("use_colocated_libcalls", "false")
+        .map_err(codegen)?;
+    flags.set("is_pic", "false").map_err(codegen)?;
+    let isa = cranelift_native::builder()
+        .map_err(codegen)?
+        .finish(settings::Flags::new(flags))
+        .map_err(codegen)?;
+    let mut module = JITModule::new(JITBuilder::with_isa(isa, default_libcall_names()));
+    let ptr = module.target_config().pointer_type();
+    let mut ctx = module.make_context();
+    for ty in params(ptr) {
+        ctx.func.signature.params.push(AbiParam::new(ty));
     }
-
-    /// Floating-point precision fixed when this kernel was compiled.
-    pub fn precision(&self) -> Precision {
-        self.precision
+    for ty in returns {
+        ctx.func.signature.returns.push(AbiParam::new(*ty));
     }
-
-    /// Number of contributing Pauli terms compiled into this kernel.
-    pub fn n_terms(&self) -> usize {
-        self.n_terms
-    }
-
-    /// Run the kernel over all rows, in parallel when the basis is large.
-    fn run(&self, input: *const f64, output: *mut f64) {
-        let dim = self.basis_dim;
-        let workers = if dim < 1 << 17 {
-            1
-        } else {
-            std::thread::available_parallelism()
-                .map_or(1, |w| w.get())
-                .min(dim.div_ceil(ROWS_PER_TASK))
-        };
-        let states_ptr = self.states.as_ptr();
-        let perm_ptr = self.perm.as_ptr();
-        if workers <= 1 {
-            // SAFETY: the callers below guarantee `input` and `output` hold `dim`
-            // elements of this kernel's precision and do not overlap.
-            unsafe { (self.entry)(input, output, states_ptr, perm_ptr, 0, dim as i64) };
-            return;
-        }
-        let piece = dim.div_ceil(workers);
-        let (input, output, states_p, perm_p) = (
-            input as usize,
-            output as usize,
-            states_ptr as usize,
-            perm_ptr as usize,
-        );
-        std::thread::scope(|scope| {
-            for w in 0..workers {
-                let (start, end) = (w * piece, ((w + 1) * piece).min(dim));
-                let entry = self.entry;
-                scope.spawn(move || {
-                    // SAFETY: as above; the row ranges of the workers are disjoint.
-                    unsafe {
-                        entry(
-                            input as *const f64,
-                            output as *mut f64,
-                            states_p as *const i64,
-                            perm_p as *const i64,
-                            start as i64,
-                            end as i64,
-                        )
-                    };
-                });
-            }
-        });
-    }
-
-    /// `output = H · input` for a kernel compiled at `f64` precision.
-    ///
-    /// # Panics
-    /// If the kernel is not `f64` or a slice does not have the basis dimension.
-    pub fn apply_f64(&self, input: &[f64], output: &mut [f64]) {
-        assert_eq!(self.precision, Precision::F64, "kernel precision");
-        assert_eq!(input.len(), self.basis_dim, "input length");
-        assert_eq!(output.len(), self.basis_dim, "output length");
-        self.run(input.as_ptr(), output.as_mut_ptr());
-    }
-
-    /// `output = H · input` for a kernel compiled at double-double precision.
-    ///
-    /// # Panics
-    /// If the kernel is not double-double or a slice does not have the basis dimension.
-    pub fn apply_dd(&self, input: &[Dd], output: &mut [Dd]) {
-        assert_eq!(self.precision, Precision::DoubleDouble, "kernel precision");
-        assert_eq!(input.len(), self.basis_dim, "input length");
-        assert_eq!(output.len(), self.basis_dim, "output length");
-        // `Dd` is `repr(C)` with fields `hi`, `lo`: a slice of them is a slice of pairs.
-        self.run(input.as_ptr().cast(), output.as_mut_ptr().cast());
-    }
+    let id = module
+        .declare_function(name, Linkage::Export, &ctx.func.signature)
+        .map_err(codegen)?;
+    Ok((module, ctx, id, ptr))
 }
 
-/// Basis metadata extracted from a [`TirKernel::MatVec`].
-struct LoweredBasis {
-    dim: usize,
-    full: bool,
-    states: Vec<i64>,
-    perm: Vec<i64>,
-}
-
-/// The contributing words of a kernel as flip mask, sign mask and signed coefficient.
-fn lower_terms(kernel: &TirKernel) -> Result<(LoweredBasis, Precision, Vec<Term>), JitError> {
-    kernel
-        .validate_numerical_shape()
-        .map_err(JitError::InvalidKernel)?;
-    let TirKernel::MatVec {
-        basis,
-        terms,
-        precision,
-    } = kernel
-    else {
-        return Err(JitError::UnsupportedKernel);
-    };
-    let n = basis.n_qubits;
-    if n > 62 {
-        return Err(JitError::TooManyQubits(n));
-    }
-    let full = basis.states.len() as u64 == 1u64 << n
-        && basis.states.iter().enumerate().all(|(i, &s)| s == i as u64);
-    let mut out = Vec::new();
-    for term in terms {
-        let (mut flip, mut sign_mask) = (0i64, 0i64);
-        let mut phase = term.phase;
-        for (site, axis) in term.word.entries() {
-            let bit = 1i64 << site;
-            match axis {
-                PauliAxis::X => flip |= bit,
-                PauliAxis::Z => sign_mask |= bit,
-                PauliAxis::Y => {
-                    // Y|k⟩ = i (−1)^k |k ⊕ 1⟩.
-                    flip |= bit;
-                    sign_mask |= bit;
-                    phase = phase * Phase::I;
-                }
-            }
-        }
-        if term.coeff.is_zero() {
-            continue;
-        }
-        // Lower F64 coefficients directly via exact IEEE-754 `Rational::to_f64` so the f64
-        // JIT matches the TIR reference interpreter bit-for-bit; use `Dd::from_rational`
-        // for DoubleDouble kernels.
-        let mut coeff = match precision {
-            Precision::F64 => Dd::from_f64(term.coeff.to_f64()),
-            Precision::DoubleDouble => Dd::from_rational(&term.coeff),
-        };
-        if !coeff.hi.is_finite() || !coeff.lo.is_finite() {
-            return Err(JitError::Codegen(format!(
-                "non-finite lowered coefficient for rational {}",
-                term.coeff
-            )));
-        }
-        match phase {
-            Phase::One => {}
-            Phase::MinusOne => coeff = -coeff,
-            // A real interface must not silently discard an imaginary word; use
-            // `compile_complex_matvec` for kernels with imaginary Pauli terms.
-            _ => return Err(JitError::Complex),
-        }
-        if coeff.hi == 0.0 {
-            continue;
-        }
-        out.push(Term {
-            coeff,
-            flip,
-            sign_mask,
-        });
-    }
-    let dim = basis.states.len();
-    let (states, perm) = if full {
-        (Vec::new(), Vec::new())
-    } else {
-        let index_of: std::collections::BTreeMap<u64, i64> = basis
-            .states
-            .iter()
-            .enumerate()
-            .map(|(i, &s)| (s, i as i64))
-            .collect();
-        let states: Vec<i64> = basis.states.iter().map(|&s| s as i64).collect();
-        let mut perm = Vec::with_capacity(out.len() * dim);
-        for t in &out {
-            let flip = t.flip as u64;
-            for &s in &basis.states {
-                perm.push(index_of.get(&(s ^ flip)).copied().unwrap_or(-1));
-            }
-        }
-        (states, perm)
-    };
+/// Define, finalize and return the entry address of the function built in `ctx`.
+fn finish(
+    mut module: JITModule,
+    mut ctx: cranelift_codegen::Context,
+    id: FuncId,
+) -> Result<(Code, *const u8), JitError> {
+    module
+        .define_function(id, &mut ctx)
+        .map_err(|e| JitError::Codegen(format!("{e:?}")))?;
+    module.clear_context(&mut ctx);
+    module.finalize_definitions().map_err(codegen)?;
+    let entry = module.get_finalized_function(id);
     Ok((
-        LoweredBasis {
-            dim,
-            full,
-            states,
-            perm,
+        Code {
+            module: Some(module),
         },
-        *precision,
-        out,
+        entry,
     ))
+}
+
+/// `base + (index << shift)` as a pointer.
+fn element(b: &mut FunctionBuilder, ptr: Type, base: Value, index: Value, shift: i64) -> Value {
+    let offset = b.ins().ishl_imm(index, shift);
+    let offset = if ptr == types::I64 {
+        offset
+    } else {
+        b.ins().ireduce(ptr, offset)
+    };
+    b.ins().iadd(base, offset)
 }
 
 /// Double-double building blocks, emitted instruction for instruction as in `weyl_num::dd`.
@@ -329,35 +175,393 @@ impl DdOps {
     }
 }
 
-/// JIT-compile a [`TirKernel::MatVec`] over a full or sector-reduced basis.
+// ---------------------------------------------------------------------------------------
+// MatVec
+// ---------------------------------------------------------------------------------------
+
+/// One Pauli word as the generated loop sees it: `coeff` carries the sign of a real
+/// phase, and `imaginary` a further factor `i`.
+#[derive(Debug, Clone, PartialEq)]
+struct Term {
+    coeff: Dd,
+    imaginary: bool,
+    flip: i64,
+    sign_mask: i64,
+}
+
+/// Basis metadata extracted from a [`TirKernel::MatVec`].
+struct LoweredBasis {
+    dim: usize,
+    full: bool,
+    states: Vec<i64>,
+    perm: Vec<i64>,
+}
+
+/// The contributing words of a kernel as flip mask, sign mask and signed coefficient.
+fn lower_terms(kernel: &TirKernel) -> Result<(LoweredBasis, Precision, Vec<Term>), JitError> {
+    kernel
+        .validate_numerical_shape()
+        .map_err(JitError::InvalidKernel)?;
+    let TirKernel::MatVec {
+        basis,
+        terms,
+        precision,
+    } = kernel
+    else {
+        return Err(JitError::UnsupportedKernel);
+    };
+    let n = basis.n_qubits;
+    // A full basis is the identity enumeration; at 64 qubits it cannot be held.
+    let full = n < 64
+        && basis.states.len() as u64 == 1u64 << n
+        && basis.states.iter().enumerate().all(|(i, &s)| s == i as u64);
+    let mut out = Vec::new();
+    for term in terms {
+        if term.coeff.is_zero() {
+            continue;
+        }
+        let (mut flip, mut sign_mask) = (0u64, 0u64);
+        let mut phase = term.phase;
+        for (site, axis) in term.word.entries() {
+            let bit = 1u64 << site;
+            match axis {
+                PauliAxis::X => flip |= bit,
+                PauliAxis::Z => sign_mask |= bit,
+                PauliAxis::Y => {
+                    // Y|k⟩ = i (−1)^k |k ⊕ 1⟩.
+                    flip |= bit;
+                    sign_mask |= bit;
+                    phase = phase * Phase::I;
+                }
+            }
+        }
+        // Lower F64 coefficients via exact IEEE-754 `Rational::to_f64` so the f64 JIT
+        // matches the TIR reference interpreter bit for bit; `Dd::from_rational` for
+        // double-double kernels.
+        let mut coeff = match precision {
+            Precision::F64 => Dd::from_f64(term.coeff.to_f64()),
+            Precision::DoubleDouble => Dd::from_rational(&term.coeff),
+        };
+        if !coeff.hi.is_finite() || !coeff.lo.is_finite() {
+            return Err(JitError::Codegen(format!(
+                "non-finite lowered coefficient for rational {}",
+                term.coeff
+            )));
+        }
+        if matches!(phase, Phase::MinusOne | Phase::MinusI) {
+            coeff = -coeff;
+        }
+        if coeff.hi == 0.0 {
+            continue;
+        }
+        out.push(Term {
+            coeff,
+            imaginary: matches!(phase, Phase::I | Phase::MinusI),
+            // The masks are bit patterns; site 63 is the sign bit.
+            flip: flip as i64,
+            sign_mask: sign_mask as i64,
+        });
+    }
+    let dim = basis.states.len();
+    let (states, perm) = if full {
+        (Vec::new(), Vec::new())
+    } else {
+        let index_of: std::collections::HashMap<u64, i64> = basis
+            .states
+            .iter()
+            .enumerate()
+            .map(|(i, &s)| (s, i as i64))
+            .collect();
+        let states: Vec<i64> = basis.states.iter().map(|&s| s as i64).collect();
+        let len = out
+            .len()
+            .checked_mul(dim)
+            .ok_or_else(|| JitError::InvalidKernel("sector table size overflow".into()))?;
+        let mut perm = Vec::with_capacity(len);
+        for t in &out {
+            let flip = t.flip as u64;
+            for &s in &basis.states {
+                perm.push(index_of.get(&(s ^ flip)).copied().unwrap_or(-1));
+            }
+        }
+        (states, perm)
+    };
+    Ok((
+        LoweredBasis {
+            dim,
+            full,
+            states,
+            perm,
+        },
+        *precision,
+        out,
+    ))
+}
+
+/// `fn(buffers, states, perm, start, end)`: rows `start..end`; `buffers` holds the input
+/// planes followed by the output planes.
+type MatVecEntry = unsafe extern "C" fn(*const *mut f64, *const i64, *const i64, i64, i64);
+
+/// A `MatVec` kernel compiled to native code.
+pub struct CompiledMatVec {
+    basis_dim: usize,
+    precision: Precision,
+    complex: bool,
+    /// Words that contribute (those with a nonzero coefficient).
+    n_terms: usize,
+    /// Backing tables for sector-reduced bases; empty for the full basis.
+    states: Vec<i64>,
+    perm: Vec<i64>,
+    entry: MatVecEntry,
+    _code: Code,
+}
+
+impl std::fmt::Debug for CompiledMatVec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompiledMatVec")
+            .field("basis_dim", &self.basis_dim)
+            .field("precision", &self.precision)
+            .field("complex", &self.complex)
+            .field("n_terms", &self.n_terms)
+            .finish_non_exhaustive()
+    }
+}
+
+// The generated function reads its input, writes disjoint rows of its output, and
+// touches no other state, so calls on different row ranges may run concurrently.
+unsafe impl Send for CompiledMatVec {}
+unsafe impl Sync for CompiledMatVec {}
+
+/// Rows per unit of parallel work.
+const ROWS_PER_TASK: usize = 1 << 14;
+
+impl CompiledMatVec {
+    /// Basis dimension fixed when this kernel was compiled.
+    pub fn basis_dim(&self) -> usize {
+        self.basis_dim
+    }
+
+    /// Floating-point precision fixed when this kernel was compiled.
+    pub fn precision(&self) -> Precision {
+        self.precision
+    }
+
+    /// Whether the kernel has imaginary terms and so complex buffers.
+    pub fn is_complex(&self) -> bool {
+        self.complex
+    }
+
+    /// `dim`-long planes per buffer, as [`TirKernel::matvec_planes`].
+    pub fn planes(&self) -> usize {
+        let dd = usize::from(self.precision == Precision::DoubleDouble);
+        (1 + usize::from(self.complex)) << dd
+    }
+
+    /// Number of contributing Pauli terms compiled into this kernel.
+    pub fn n_terms(&self) -> usize {
+        self.n_terms
+    }
+
+    /// Run the kernel over all rows, in parallel when the basis is large.
+    ///
+    /// # Safety
+    /// `buffers` holds `2 · planes` pointers to `basis_dim` doubles each; the output
+    /// planes do not overlap any other plane.
+    unsafe fn run(&self, buffers: &[*mut f64]) {
+        debug_assert_eq!(buffers.len(), 2 * self.planes());
+        let dim = self.basis_dim;
+        let workers = if dim < 1 << 17 {
+            1
+        } else {
+            std::thread::available_parallelism()
+                .map_or(1, |w| w.get())
+                .min(dim.div_ceil(ROWS_PER_TASK))
+        };
+        let (states, perm) = (self.states.as_ptr(), self.perm.as_ptr());
+        if workers <= 1 {
+            // SAFETY: per this function's contract.
+            unsafe { (self.entry)(buffers.as_ptr(), states, perm, 0, dim as i64) };
+            return;
+        }
+        let piece = dim.div_ceil(workers);
+        let (buffers, states, perm) = (buffers.as_ptr() as usize, states as usize, perm as usize);
+        std::thread::scope(|scope| {
+            for w in 0..workers {
+                let (start, end) = (w * piece, ((w + 1) * piece).min(dim));
+                let entry = self.entry;
+                scope.spawn(move || {
+                    // SAFETY: as above; the row ranges of the workers are disjoint and
+                    // the pointer array outlives the scope.
+                    unsafe {
+                        entry(
+                            buffers as *const *mut f64,
+                            states as *const i64,
+                            perm as *const i64,
+                            start as i64,
+                            end as i64,
+                        )
+                    };
+                });
+            }
+        });
+    }
+
+    /// `outputs = H · inputs` on planar buffers, `planes` of each.
+    pub fn apply_planes(
+        &self,
+        inputs: &[&[f64]],
+        outputs: &mut [&mut [f64]],
+    ) -> Result<(), JitError> {
+        let planes = self.planes();
+        if inputs.len() != planes || outputs.len() != planes {
+            return Err(JitError::Buffer(format!(
+                "the kernel takes {planes} input and {planes} output planes"
+            )));
+        }
+        if inputs
+            .iter()
+            .map(|p| p.len())
+            .chain(outputs.iter().map(|p| p.len()))
+            .any(|len| len != self.basis_dim)
+        {
+            return Err(JitError::Buffer(format!(
+                "every plane holds {} values",
+                self.basis_dim
+            )));
+        }
+        let mut pointers: Vec<*mut f64> = inputs.iter().map(|p| p.as_ptr().cast_mut()).collect();
+        pointers.extend(outputs.iter_mut().map(|p| p.as_mut_ptr()));
+        // SAFETY: the lengths are checked above, and the borrows keep the outputs
+        // exclusive.
+        unsafe { self.run(&pointers) };
+        Ok(())
+    }
+
+    /// `H · input` for the flat planar layout (`planes · dim` values).
+    pub fn apply(&self, input: &[f64]) -> Result<Vec<f64>, JitError> {
+        let dim = self.basis_dim;
+        if input.len() != dim * self.planes() {
+            return Err(JitError::Buffer(format!(
+                "the input holds {} values",
+                dim * self.planes()
+            )));
+        }
+        let mut output = vec![0.0; input.len()];
+        let inputs: Vec<&[f64]> = input.chunks(dim.max(1)).collect();
+        let mut outputs: Vec<&mut [f64]> = output.chunks_mut(dim.max(1)).collect();
+        if dim == 0 {
+            return Ok(output);
+        }
+        self.apply_planes(&inputs, &mut outputs)?;
+        Ok(output)
+    }
+
+    /// `output = H · input` for a real kernel compiled at `f64` precision.
+    ///
+    /// # Panics
+    /// If the kernel is not real `f64` or a slice does not have the basis dimension.
+    pub fn apply_f64(&self, input: &[f64], output: &mut [f64]) {
+        assert_eq!(self.planes(), 1, "real f64 kernel");
+        self.apply_planes(&[input], &mut [output])
+            .expect("buffer lengths");
+    }
+
+    /// `out = H · in` for a complex kernel compiled at `f64` precision.
+    ///
+    /// # Panics
+    /// If the kernel is not complex `f64` or a slice does not have the basis dimension.
+    pub fn apply_complex_f64(
+        &self,
+        in_re: &[f64],
+        in_im: &[f64],
+        out_re: &mut [f64],
+        out_im: &mut [f64],
+    ) {
+        assert!(
+            self.complex && self.precision == Precision::F64,
+            "complex f64 kernel"
+        );
+        self.apply_planes(&[in_re, in_im], &mut [out_re, out_im])
+            .expect("buffer lengths");
+    }
+
+    /// `output = H · input` for a real kernel compiled at double-double precision.
+    ///
+    /// # Panics
+    /// If the kernel is not real double-double or a slice does not have the basis dimension.
+    pub fn apply_dd(&self, input: &[Dd], output: &mut [Dd]) {
+        assert!(
+            !self.complex && self.precision == Precision::DoubleDouble,
+            "real double-double kernel"
+        );
+        assert_eq!(output.len(), self.basis_dim, "output length");
+        let (hi, lo) = split(input);
+        let (mut out_hi, mut out_lo) = (vec![0.0; output.len()], vec![0.0; output.len()]);
+        self.apply_planes(&[&hi, &lo], &mut [&mut out_hi, &mut out_lo])
+            .expect("buffer lengths");
+        join(&out_hi, &out_lo, output);
+    }
+
+    /// `out = H · in` for a complex kernel compiled at double-double precision.
+    ///
+    /// # Panics
+    /// If the kernel is not complex double-double or a slice does not have the basis
+    /// dimension.
+    pub fn apply_complex_dd(
+        &self,
+        in_re: &[Dd],
+        in_im: &[Dd],
+        out_re: &mut [Dd],
+        out_im: &mut [Dd],
+    ) {
+        assert!(
+            self.complex && self.precision == Precision::DoubleDouble,
+            "complex double-double kernel"
+        );
+        assert_eq!(out_re.len(), self.basis_dim, "output length");
+        assert_eq!(out_im.len(), self.basis_dim, "output length");
+        let ((re_hi, re_lo), (im_hi, im_lo)) = (split(in_re), split(in_im));
+        let n = self.basis_dim;
+        let mut out = [vec![0.0; n], vec![0.0; n], vec![0.0; n], vec![0.0; n]];
+        let [a, b, c, d] = &mut out;
+        self.apply_planes(
+            &[&re_hi, &re_lo, &im_hi, &im_lo],
+            &mut [&mut a[..], &mut b[..], &mut c[..], &mut d[..]],
+        )
+        .expect("buffer lengths");
+        join(&out[0], &out[1], out_re);
+        join(&out[2], &out[3], out_im);
+    }
+}
+
+fn split(values: &[Dd]) -> (Vec<f64>, Vec<f64>) {
+    values.iter().map(|d| (d.hi, d.lo)).unzip()
+}
+
+fn join(hi: &[f64], lo: &[f64], out: &mut [Dd]) {
+    for ((o, h), l) in out.iter_mut().zip(hi).zip(lo) {
+        *o = Dd { hi: *h, lo: *l };
+    }
+}
+
+/// JIT-compile a [`TirKernel::MatVec`] over a full or sector-reduced basis, real or
+/// complex, in either precision.
 pub fn compile_matvec(kernel: &TirKernel) -> Result<CompiledMatVec, JitError> {
     let (basis, precision, terms) = lower_terms(kernel)?;
-    let codegen = |e: &dyn std::fmt::Display| JitError::Codegen(e.to_string());
-
-    let mut flags = settings::builder();
-    flags.set("opt_level", "speed").map_err(|e| codegen(&e))?;
-    flags
-        .set("use_colocated_libcalls", "false")
-        .map_err(|e| codegen(&e))?;
-    flags.set("is_pic", "false").map_err(|e| codegen(&e))?;
-    let isa = cranelift_native::builder()
-        .map_err(|e| codegen(&e))?
-        .finish(settings::Flags::new(flags))
-        .map_err(|e| codegen(&e))?;
-    let mut module = JITModule::new(JITBuilder::with_isa(isa, default_libcall_names()));
-
-    let ptr = module.target_config().pointer_type();
-    let mut ctx = module.make_context();
-    for ty in [ptr, ptr, ptr, ptr, types::I64, types::I64] {
-        ctx.func.signature.params.push(AbiParam::new(ty));
-    }
-    let id = module
-        .declare_function("matvec", Linkage::Export, &ctx.func.signature)
-        .map_err(|e| codegen(&e))?;
-
+    let complex = terms.iter().any(|t| t.imaginary);
     let dd = precision == Precision::DoubleDouble;
-    // log₂ of the bytes per element.
-    let shift = if dd { 4 } else { 3 };
+    // Components (re, im) and words per component (hi, lo).
+    let components = 1 + usize::from(complex);
+    let words = 1 + usize::from(dd);
+    let planes = components * words;
+
+    let (module, mut ctx, id, ptr) = new_function(
+        "matvec",
+        &|ptr| vec![ptr, ptr, ptr, types::I64, types::I64],
+        &[],
+    )?;
+    let ptr_bytes = ptr.bytes() as i32;
+
     let mem = MemFlags::trusted();
     let mut fb_ctx = FunctionBuilderContext::new();
     {
@@ -372,9 +576,12 @@ pub fn compile_matvec(kernel: &TirKernel) -> Result<CompiledMatVec, JitError> {
         b.switch_to_block(entry);
         b.seal_block(entry);
         let params = b.block_params(entry).to_vec();
-        let (input, output, states_p, perm_p, start, end) = (
-            params[0], params[1], params[2], params[3], params[4], params[5],
-        );
+        let (buffers, states_p, perm_p, start, end) =
+            (params[0], params[1], params[2], params[3], params[4]);
+        let plane_ptrs: Vec<Value> = (0..2 * planes)
+            .map(|p| b.ins().load(ptr, mem, buffers, p as i32 * ptr_bytes))
+            .collect();
+        let (inputs, outputs) = plane_ptrs.split_at(planes);
         b.ins().jump(header, &[start]);
 
         b.switch_to_block(header);
@@ -385,133 +592,116 @@ pub fn compile_matvec(kernel: &TirKernel) -> Result<CompiledMatVec, JitError> {
         b.switch_to_block(body);
         b.seal_block(body);
         let zero = b.ins().f64const(0.0);
-        let mut acc = (zero, zero);
+        // Per component: (hi, lo); `lo` stays zero in f64.
+        let mut acc: Vec<(Value, Value)> = vec![(zero, zero); components];
         for (ti, t) in terms.iter().enumerate() {
-            if basis.full {
-                // Fast path: full computational basis (ket == col == row ^ flip).
+            // `col`: the input index; `ket`: the basis state whose bits set the sign.
+            let (col, ket, cont) = if basis.full {
                 let ket = if t.flip == 0 {
                     row
                 } else {
                     b.ins().bxor_imm(row, t.flip)
                 };
-                let sign_bit = if t.sign_mask == 0 {
-                    None
-                } else {
-                    let masked = b.ins().band_imm(ket, t.sign_mask);
-                    let count = b.ins().popcnt(masked);
-                    Some(b.ins().ishl_imm(count, 63))
-                };
-                let offset = b.ins().ishl_imm(ket, shift);
-                let offset = if ptr == types::I64 {
-                    offset
-                } else {
-                    b.ins().ireduce(ptr, offset)
-                };
-                let addr = b.ins().iadd(input, offset);
-                let signed = |b: &mut FunctionBuilder, v: Value| match sign_bit {
-                    None => v,
-                    Some(bit) => {
-                        let bits = b.ins().bitcast(types::I64, MemFlags::new(), v);
-                        let bits = b.ins().bxor(bits, bit);
-                        b.ins().bitcast(types::F64, MemFlags::new(), bits)
-                    }
-                };
-                let hi = b.ins().load(types::F64, mem, addr, 0);
-                let hi = signed(&mut b, hi);
-                let c_hi = b.ins().f64const(t.coeff.hi);
-                if dd {
-                    let lo = b.ins().load(types::F64, mem, addr, 8);
-                    let lo = signed(&mut b, lo);
-                    let c_lo = b.ins().f64const(t.coeff.lo);
-                    let product = DdOps::mul(&mut b, (c_hi, c_lo), (hi, lo));
-                    acc = DdOps::add(&mut b, acc, product);
-                } else {
-                    let product = b.ins().fmul(c_hi, hi);
-                    acc.0 = b.ins().fadd(acc.0, product);
-                }
+                (ket, ket, None)
             } else {
-                // Sector-reduced basis: look up `col = perm[ti * dim + row]`.
-                let base_idx = (ti * basis.dim) as i64;
-                let perm_idx = b.ins().iadd_imm(row, base_idx);
-                let perm_off = b.ins().ishl_imm(perm_idx, 3);
-                let perm_off = if ptr == types::I64 {
-                    perm_off
-                } else {
-                    b.ins().ireduce(ptr, perm_off)
-                };
-                let perm_addr = b.ins().iadd(perm_p, perm_off);
+                let perm_idx = b.ins().iadd_imm(row, (ti * basis.dim) as i64);
+                let perm_addr = element(&mut b, ptr, perm_p, perm_idx, 3);
                 let col = b.ins().load(types::I64, mem, perm_addr, 0);
-                let zero_i = b.ins().iconst(types::I64, 0);
-                let valid = b.ins().icmp(IntCC::SignedGreaterThanOrEqual, col, zero_i);
-                let hit_blk = b.create_block();
-                let cont_blk = b.create_block();
-                b.append_block_param(cont_blk, types::F64);
-                b.append_block_param(cont_blk, types::F64);
-                b.ins().brif(valid, hit_blk, &[], cont_blk, &[acc.0, acc.1]);
-
-                b.switch_to_block(hit_blk);
-                b.seal_block(hit_blk);
-                let col_off_i64 = b.ins().ishl_imm(col, 3);
-                let col_off_i64 = if ptr == types::I64 {
-                    col_off_i64
-                } else {
-                    b.ins().ireduce(ptr, col_off_i64)
-                };
-                let ket_addr = b.ins().iadd(states_p, col_off_i64);
+                let valid = b.ins().icmp_imm(IntCC::SignedGreaterThanOrEqual, col, 0);
+                let hit = b.create_block();
+                let cont = b.create_block();
+                for _ in 0..2 * components {
+                    b.append_block_param(cont, types::F64);
+                }
+                let carried: Vec<Value> = acc.iter().flat_map(|&(h, l)| [h, l]).collect();
+                b.ins().brif(valid, hit, &[], cont, &carried);
+                b.switch_to_block(hit);
+                b.seal_block(hit);
+                let ket_addr = element(&mut b, ptr, states_p, col, 3);
                 let ket = b.ins().load(types::I64, mem, ket_addr, 0);
-                let sign_bit = if t.sign_mask == 0 {
-                    None
-                } else {
-                    let masked = b.ins().band_imm(ket, t.sign_mask);
-                    let count = b.ins().popcnt(masked);
-                    Some(b.ins().ishl_imm(count, 63))
-                };
-                let in_off = b.ins().ishl_imm(col, shift);
-                let in_off = if ptr == types::I64 {
-                    in_off
-                } else {
-                    b.ins().ireduce(ptr, in_off)
-                };
-                let addr = b.ins().iadd(input, in_off);
-                let signed = |b: &mut FunctionBuilder, v: Value| match sign_bit {
-                    None => v,
-                    Some(bit) => {
-                        let bits = b.ins().bitcast(types::I64, MemFlags::new(), v);
-                        let bits = b.ins().bxor(bits, bit);
-                        b.ins().bitcast(types::F64, MemFlags::new(), bits)
+                (col, ket, Some(cont))
+            };
+            let sign_bit = if t.sign_mask == 0 {
+                None
+            } else {
+                let masked = b.ins().band_imm(ket, t.sign_mask);
+                let count = b.ins().popcnt(masked);
+                Some(b.ins().ishl_imm(count, 63))
+            };
+            // The signed input of each component.
+            let mut value: Vec<(Value, Value)> = Vec::with_capacity(components);
+            for c in 0..components {
+                let load = |w: usize, b: &mut FunctionBuilder| {
+                    let addr = element(b, ptr, inputs[c * words + w], col, 3);
+                    let v = b.ins().load(types::F64, mem, addr, 0);
+                    match sign_bit {
+                        None => v,
+                        Some(bit) => {
+                            let bits = b.ins().bitcast(types::I64, MemFlags::new(), v);
+                            let bits = b.ins().bxor(bits, bit);
+                            b.ins().bitcast(types::F64, MemFlags::new(), bits)
+                        }
                     }
                 };
-                let hi = b.ins().load(types::F64, mem, addr, 0);
-                let hi = signed(&mut b, hi);
-                let c_hi = b.ins().f64const(t.coeff.hi);
-                let next_acc = if dd {
-                    let lo = b.ins().load(types::F64, mem, addr, 8);
-                    let lo = signed(&mut b, lo);
-                    let c_lo = b.ins().f64const(t.coeff.lo);
-                    let product = DdOps::mul(&mut b, (c_hi, c_lo), (hi, lo));
-                    DdOps::add(&mut b, acc, product)
+                let hi = load(0, &mut b);
+                let lo = if dd { load(1, &mut b) } else { zero };
+                value.push((hi, lo));
+            }
+            let c_hi = b.ins().f64const(t.coeff.hi);
+            let c_lo = b.ins().f64const(t.coeff.lo);
+            let product = |b: &mut FunctionBuilder, v: (Value, Value)| {
+                if dd {
+                    DdOps::mul(b, (c_hi, c_lo), v)
                 } else {
-                    let product = b.ins().fmul(c_hi, hi);
-                    (b.ins().fadd(acc.0, product), acc.1)
-                };
-                b.ins().jump(cont_blk, &[next_acc.0, next_acc.1]);
-
-                b.switch_to_block(cont_blk);
-                b.seal_block(cont_blk);
-                let p = b.block_params(cont_blk);
-                acc = (p[0], p[1]);
+                    (b.ins().fmul(c_hi, v.0), zero)
+                }
+            };
+            let negate = |b: &mut FunctionBuilder, v: (Value, Value)| {
+                if dd {
+                    (b.ins().fneg(v.0), b.ins().fneg(v.1))
+                } else {
+                    (b.ins().fneg(v.0), zero)
+                }
+            };
+            // c·a for a real word; i·c·a = (−c·a_im, c·a_re) for an imaginary one.
+            let deltas: Vec<(Value, Value)> = if !t.imaginary {
+                value.iter().map(|&v| product(&mut b, v)).collect()
+            } else {
+                let re = product(&mut b, value[1]);
+                let re = negate(&mut b, re);
+                let im = product(&mut b, value[0]);
+                vec![re, im]
+            };
+            let next: Vec<(Value, Value)> = acc
+                .iter()
+                .zip(&deltas)
+                .map(|(&a, &d)| {
+                    if dd {
+                        DdOps::add(&mut b, a, d)
+                    } else {
+                        (b.ins().fadd(a.0, d.0), zero)
+                    }
+                })
+                .collect();
+            match cont {
+                None => acc = next,
+                Some(cont) => {
+                    let carried: Vec<Value> = next.iter().flat_map(|&(h, l)| [h, l]).collect();
+                    b.ins().jump(cont, &carried);
+                    b.switch_to_block(cont);
+                    b.seal_block(cont);
+                    let p = b.block_params(cont).to_vec();
+                    acc = p.chunks(2).map(|w| (w[0], w[1])).collect();
+                }
             }
         }
-        let offset = b.ins().ishl_imm(row, shift);
-        let offset = if ptr == types::I64 {
-            offset
-        } else {
-            b.ins().ireduce(ptr, offset)
-        };
-        let addr = b.ins().iadd(output, offset);
-        b.ins().store(mem, acc.0, addr, 0);
-        if dd {
-            b.ins().store(mem, acc.1, addr, 8);
+        for (c, &(hi, lo)) in acc.iter().enumerate() {
+            let addr = element(&mut b, ptr, outputs[c * words], row, 3);
+            b.ins().store(mem, hi, addr, 0);
+            if dd {
+                let addr = element(&mut b, ptr, outputs[c * words + 1], row, 3);
+                b.ins().store(mem, lo, addr, 0);
+            }
         }
         let next = b.ins().iadd_imm(row, 1);
         b.ins().jump(header, &[next]);
@@ -522,380 +712,257 @@ pub fn compile_matvec(kernel: &TirKernel) -> Result<CompiledMatVec, JitError> {
         b.ins().return_(&[]);
         b.finalize();
     }
-    module
-        .define_function(id, &mut ctx)
-        .map_err(|e| JitError::Codegen(format!("{e:?}")))?;
-    module.clear_context(&mut ctx);
-    module.finalize_definitions().map_err(|e| codegen(&e))?;
-    let code = module.get_finalized_function(id);
-    // SAFETY: `code` is the entry of the function defined above with the signature
-    // `(ptr, ptr, ptr, ptr, i64, i64)` in the target's C calling convention, and
-    // the module that owns it is kept alive in the returned handle.
-    let entry = unsafe {
-        std::mem::transmute::<
-            *const u8,
-            unsafe extern "C" fn(*const f64, *mut f64, *const i64, *const i64, i64, i64),
-        >(code)
-    };
+    let (code, entry) = finish(module, ctx, id)?;
+    // SAFETY: `entry` is the function defined above with the signature
+    // `(ptr, ptr, ptr, i64, i64)` in the target's C calling convention, and the module
+    // that owns it is kept alive in the returned handle.
+    let entry = unsafe { std::mem::transmute::<*const u8, MatVecEntry>(entry) };
     Ok(CompiledMatVec {
         basis_dim: basis.dim,
         precision,
+        complex,
         n_terms: terms.len(),
         states: basis.states,
         perm: basis.perm,
         entry,
-        module: Some(module),
+        _code: code,
     })
 }
 
-/// A complex-valued `MatVec` kernel compiled to native code (supports full and sector bases).
-pub struct CompiledComplexMatVec {
-    basis_dim: usize,
-    n_terms: usize,
-    states: Vec<i64>,
-    perm: Vec<i64>,
-    /// `fn(in_re, in_im, out_re, out_im, states, perm, start, end)`.
-    entry: unsafe extern "C" fn(
-        *const f64,
-        *const f64,
-        *mut f64,
-        *mut f64,
-        *const i64,
-        *const i64,
-        i64,
-        i64,
-    ),
-    module: Option<JITModule>,
+// ---------------------------------------------------------------------------------------
+// Tensor and affine kernels
+// ---------------------------------------------------------------------------------------
+
+/// `fn(input, output, scratch)`.
+type BufferEntry = unsafe extern "C" fn(*const f64, *mut f64, *mut f64);
+
+/// A tensor contraction program or affine map compiled to native code.
+pub struct CompiledBuffers {
+    input_len: usize,
+    output_len: usize,
+    scratch_len: usize,
+    entry: BufferEntry,
+    _code: Code,
 }
 
-unsafe impl Send for CompiledComplexMatVec {}
-unsafe impl Sync for CompiledComplexMatVec {}
+unsafe impl Send for CompiledBuffers {}
+unsafe impl Sync for CompiledBuffers {}
 
-impl Drop for CompiledComplexMatVec {
-    fn drop(&mut self) {
-        if let Some(module) = self.module.take() {
-            unsafe { module.free_memory() };
+impl CompiledBuffers {
+    pub fn input_len(&self) -> usize {
+        self.input_len
+    }
+
+    pub fn output_len(&self) -> usize {
+        self.output_len
+    }
+
+    /// The kernel's result on `input`.
+    pub fn apply(&self, input: &[f64]) -> Result<Vec<f64>, JitError> {
+        if input.len() != self.input_len {
+            return Err(JitError::Buffer(format!(
+                "the input holds {} values",
+                self.input_len
+            )));
         }
+        let mut output = vec![0.0; self.output_len];
+        let mut scratch = vec![0.0; self.scratch_len];
+        // SAFETY: the buffers have the lengths the function was generated for.
+        unsafe { (self.entry)(input.as_ptr(), output.as_mut_ptr(), scratch.as_mut_ptr()) };
+        Ok(output)
     }
 }
 
-impl CompiledComplexMatVec {
-    /// Basis dimension fixed when this kernel was compiled.
-    pub fn basis_dim(&self) -> usize {
-        self.basis_dim
-    }
-
-    /// Number of contributing Pauli terms compiled into this kernel.
-    pub fn n_terms(&self) -> usize {
-        self.n_terms
-    }
-
-    pub fn apply_f64(&self, in_re: &[f64], in_im: &[f64], out_re: &mut [f64], out_im: &mut [f64]) {
-        assert_eq!(in_re.len(), self.basis_dim);
-        assert_eq!(in_im.len(), self.basis_dim);
-        assert_eq!(out_re.len(), self.basis_dim);
-        assert_eq!(out_im.len(), self.basis_dim);
-        unsafe {
-            (self.entry)(
-                in_re.as_ptr(),
-                in_im.as_ptr(),
-                out_re.as_mut_ptr(),
-                out_im.as_mut_ptr(),
-                self.states.as_ptr(),
-                self.perm.as_ptr(),
-                0,
-                self.basis_dim as i64,
-            );
-        }
-    }
+fn buffer_function() -> Result<(JITModule, cranelift_codegen::Context, FuncId, Type), JitError> {
+    new_function("kernel", &|ptr| vec![ptr; 3], &[])
 }
 
-/// JIT-compile a complex [`TirKernel::MatVec`] (supporting `Phase::I`/`MinusI` and sector bases).
-pub fn compile_complex_matvec(kernel: &TirKernel) -> Result<CompiledComplexMatVec, JitError> {
+fn finish_buffers(
+    module: JITModule,
+    ctx: cranelift_codegen::Context,
+    id: FuncId,
+    lens: (usize, usize, usize),
+) -> Result<CompiledBuffers, JitError> {
+    let (code, entry) = finish(module, ctx, id)?;
+    // SAFETY: the function has the signature `(ptr, ptr, ptr)` in the C convention, and
+    // its module lives in the returned handle.
+    let entry = unsafe { std::mem::transmute::<*const u8, BufferEntry>(entry) };
+    Ok(CompiledBuffers {
+        input_len: lens.0,
+        output_len: lens.1,
+        scratch_len: lens.2,
+        entry,
+        _code: code,
+    })
+}
+
+/// Nested counted loops over `levels` (`(counter, trip count)`, outermost first), with
+/// `inner` emitted in the innermost body.
+fn emit_loops(
+    b: &mut FunctionBuilder,
+    levels: &[(Variable, i64)],
+    inner: &mut dyn FnMut(&mut FunctionBuilder),
+) {
+    let Some((&(var, trips), rest)) = levels.split_first() else {
+        inner(b);
+        return;
+    };
+    let zero = b.ins().iconst(types::I64, 0);
+    b.def_var(var, zero);
+    let header = b.create_block();
+    let body = b.create_block();
+    let exit = b.create_block();
+    b.ins().jump(header, &[]);
+    b.switch_to_block(header);
+    let i = b.use_var(var);
+    let more = b.ins().icmp_imm(IntCC::SignedLessThan, i, trips);
+    b.ins().brif(more, body, &[], exit, &[]);
+    b.switch_to_block(body);
+    b.seal_block(body);
+    emit_loops(b, rest, inner);
+    let i = b.use_var(var);
+    let next = b.ins().iadd_imm(i, 1);
+    b.def_var(var, next);
+    b.ins().jump(header, &[]);
+    b.seal_block(header);
+    b.switch_to_block(exit);
+    b.seal_block(exit);
+}
+
+/// JIT-compile a [`TirKernel::Tensor`] contraction program: input tensors back to back,
+/// intermediate results in the scratch buffer, the last result in the output.
+pub fn compile_tensor(kernel: &TirKernel) -> Result<CompiledBuffers, JitError> {
     kernel
         .validate_numerical_shape()
         .map_err(JitError::InvalidKernel)?;
-    let TirKernel::MatVec {
-        basis,
-        terms,
-        precision,
-    } = kernel
-    else {
+    let TirKernel::Tensor(program) = kernel else {
         return Err(JitError::UnsupportedKernel);
     };
-    if *precision != Precision::F64 {
-        return Err(JitError::InvalidKernel(
-            "complex JIT matvec only supports f64 precision".to_string(),
-        ));
-    }
-    let n = basis.n_qubits;
-    if n > 62 {
-        return Err(JitError::TooManyQubits(n));
-    }
-    let dim = basis.states.len();
-    let mut lowered: Vec<(f64, f64, i64, i64)> = Vec::new();
-    for term in terms {
-        if term.coeff.is_zero() {
-            continue;
+    let invalid = JitError::InvalidKernel;
+    let shapes = program.shapes().map_err(invalid)?;
+    let input_len = program.input_len().map_err(invalid)?;
+    let output_len = program.output_len().map_err(invalid)?;
+    let scratch_len = program.scratch_len().map_err(invalid)?;
+    let dims: Vec<i64> = program.axes.iter().map(|a| a.dimension as i64).collect();
+    // Row-major strides of a tensor's axes, by axis id.
+    let strides = |axes: &[usize]| {
+        let mut s = vec![0i64; dims.len()];
+        let mut stride = 1i64;
+        for &a in axes.iter().rev() {
+            s[a] = stride;
+            stride *= dims[a];
         }
-        let (mut flip, mut sign_mask) = (0i64, 0i64);
-        let mut phase = term.phase;
-        for (site, axis) in term.word.entries() {
-            let bit = 1i64 << site;
-            match axis {
-                PauliAxis::X => flip |= bit,
-                PauliAxis::Z => sign_mask |= bit,
-                PauliAxis::Y => {
-                    flip |= bit;
-                    sign_mask |= bit;
-                    phase = phase * Phase::I;
-                }
-            }
-        }
-        let c = term.coeff.to_f64();
-        let (re, im) = match phase {
-            Phase::One => (c, 0.0),
-            Phase::MinusOne => (-c, 0.0),
-            Phase::I => (0.0, c),
-            Phase::MinusI => (0.0, -c),
-        };
-        lowered.push((re, im, flip, sign_mask));
-    }
-    let index_of: std::collections::BTreeMap<u64, i64> = basis
-        .states
-        .iter()
-        .enumerate()
-        .map(|(i, &s)| (s, i as i64))
-        .collect();
-    let states: Vec<i64> = basis.states.iter().map(|&s| s as i64).collect();
-    let mut perm = Vec::with_capacity(lowered.len() * dim);
-    for &(_, _, flip, _) in &lowered {
-        for &s in &basis.states {
-            perm.push(index_of.get(&(s ^ (flip as u64))).copied().unwrap_or(-1));
-        }
-    }
+        s
+    };
 
-    let codegen = |e: &dyn std::fmt::Display| JitError::Codegen(e.to_string());
-    let mut flags = settings::builder();
-    flags.set("opt_level", "speed").map_err(|e| codegen(&e))?;
-    flags
-        .set("use_colocated_libcalls", "false")
-        .map_err(|e| codegen(&e))?;
-    flags.set("is_pic", "false").map_err(|e| codegen(&e))?;
-    let isa = cranelift_native::builder()
-        .map_err(|e| codegen(&e))?
-        .finish(settings::Flags::new(flags))
-        .map_err(|e| codegen(&e))?;
-    let mut module = JITModule::new(JITBuilder::with_isa(isa, default_libcall_names()));
-
-    let ptr = module.target_config().pointer_type();
-    let mut ctx = module.make_context();
-    for ty in [ptr, ptr, ptr, ptr, ptr, ptr, types::I64, types::I64] {
-        ctx.func.signature.params.push(AbiParam::new(ty));
-    }
-    let id = module
-        .declare_function("complex_matvec", Linkage::Export, &ctx.func.signature)
-        .map_err(|e| codegen(&e))?;
-
+    let (module, mut ctx, id, ptr) = buffer_function()?;
     let mem = MemFlags::trusted();
     let mut fb_ctx = FunctionBuilderContext::new();
     {
         let mut b = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
         let entry = b.create_block();
-        let header = b.create_block();
-        let body = b.create_block();
-        let exit = b.create_block();
         b.append_block_params_for_function_params(entry);
-        b.append_block_param(header, types::I64);
-
         b.switch_to_block(entry);
         b.seal_block(entry);
         let p = b.block_params(entry).to_vec();
-        let (in_re, in_im, out_re, out_im, states_p, perm_p, start, end) =
-            (p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]);
-        b.ins().jump(header, &[start]);
-
-        b.switch_to_block(header);
-        let row = b.block_params(header)[0];
-        let more = b.ins().icmp(IntCC::SignedLessThan, row, end);
-        b.ins().brif(more, body, &[], exit, &[]);
-
-        b.switch_to_block(body);
-        b.seal_block(body);
-        let zero = b.ins().f64const(0.0);
-        let mut acc_re = zero;
-        let mut acc_im = zero;
-        for (ti, &(c_re_val, c_im_val, _, sign_mask)) in lowered.iter().enumerate() {
-            let perm_idx = b.ins().iadd_imm(row, (ti * dim) as i64);
-            let perm_off = b.ins().ishl_imm(perm_idx, 3);
-            let perm_off = if ptr == types::I64 {
-                perm_off
-            } else {
-                b.ins().ireduce(ptr, perm_off)
-            };
-            let perm_addr = b.ins().iadd(perm_p, perm_off);
-            let col = b.ins().load(types::I64, mem, perm_addr, 0);
-            let zero_i = b.ins().iconst(types::I64, 0);
-            let valid = b.ins().icmp(IntCC::SignedGreaterThanOrEqual, col, zero_i);
-            let hit_blk = b.create_block();
-            let cont_blk = b.create_block();
-            b.append_block_param(cont_blk, types::F64);
-            b.append_block_param(cont_blk, types::F64);
-            b.ins()
-                .brif(valid, hit_blk, &[], cont_blk, &[acc_re, acc_im]);
-
-            b.switch_to_block(hit_blk);
-            b.seal_block(hit_blk);
-            let col_off = b.ins().ishl_imm(col, 3);
-            let col_off = if ptr == types::I64 {
-                col_off
-            } else {
-                b.ins().ireduce(ptr, col_off)
-            };
-            let ket_addr = b.ins().iadd(states_p, col_off);
-            let ket = b.ins().load(types::I64, mem, ket_addr, 0);
-            let sign_bit = if sign_mask == 0 {
-                None
-            } else {
-                let masked = b.ins().band_imm(ket, sign_mask);
-                let count = b.ins().popcnt(masked);
-                Some(b.ins().ishl_imm(count, 63))
-            };
-            let signed = |b: &mut FunctionBuilder, v: Value| match sign_bit {
-                None => v,
-                Some(bit) => {
-                    let bits = b.ins().bitcast(types::I64, MemFlags::new(), v);
-                    let bits = b.ins().bxor(bits, bit);
-                    b.ins().bitcast(types::F64, MemFlags::new(), bits)
-                }
-            };
-            let re_addr = b.ins().iadd(in_re, col_off);
-            let im_addr = b.ins().iadd(in_im, col_off);
-            let raw_re = b.ins().load(types::F64, mem, re_addr, 0);
-            let a_re = signed(&mut b, raw_re);
-            let raw_im = b.ins().load(types::F64, mem, im_addr, 0);
-            let a_im = signed(&mut b, raw_im);
-            let w_re = b.ins().f64const(c_re_val);
-            let w_im = b.ins().f64const(c_im_val);
-            // (w_re + i w_im) * (a_re + i a_im)
-            let p1 = b.ins().fmul(w_re, a_re);
-            let p2 = b.ins().fmul(w_im, a_im);
-            let d_re = b.ins().fsub(p1, p2);
-            let p3 = b.ins().fmul(w_re, a_im);
-            let p4 = b.ins().fmul(w_im, a_re);
-            let d_im = b.ins().fadd(p3, p4);
-            let n_re = b.ins().fadd(acc_re, d_re);
-            let n_im = b.ins().fadd(acc_im, d_im);
-            b.ins().jump(cont_blk, &[n_re, n_im]);
-
-            b.switch_to_block(cont_blk);
-            b.seal_block(cont_blk);
-            let bp = b.block_params(cont_blk);
-            acc_re = bp[0];
-            acc_im = bp[1];
+        let (input, output, scratch) = (p[0], p[1], p[2]);
+        let counters: Vec<Variable> = (0..dims.len())
+            .map(|a| Variable::from_u32(a as u32))
+            .collect();
+        for &v in &counters {
+            b.declare_var(v, types::I64);
         }
-        let row_off = b.ins().ishl_imm(row, 3);
-        let row_off = if ptr == types::I64 {
-            row_off
-        } else {
-            b.ins().ireduce(ptr, row_off)
-        };
-        let out_re_addr = b.ins().iadd(out_re, row_off);
-        let out_im_addr = b.ins().iadd(out_im, row_off);
-        b.ins().store(mem, acc_re, out_re_addr, 0);
-        b.ins().store(mem, acc_im, out_im_addr, 0);
-        let next = b.ins().iadd_imm(row, 1);
-        b.ins().jump(header, &[next]);
-        b.seal_block(header);
+        let sum = Variable::from_u32(dims.len() as u32);
+        b.declare_var(sum, types::F64);
 
-        b.switch_to_block(exit);
-        b.seal_block(exit);
+        // Base pointer of every tensor: inputs, then step results.
+        let mut bases = Vec::new();
+        let mut offset = 0usize;
+        for tensor in &program.inputs {
+            bases.push(b.ins().iadd_imm(input, (offset * 8) as i64));
+            offset += program.elements(&tensor.axes).map_err(invalid)?;
+        }
+        let mut scratch_offset = 0usize;
+        for (i, step) in program.steps.iter().enumerate() {
+            if i + 1 == program.steps.len() {
+                bases.push(output);
+            } else {
+                bases.push(b.ins().iadd_imm(scratch, (scratch_offset * 8) as i64));
+                scratch_offset += program.elements(&step.output.axes).map_err(invalid)?;
+            }
+        }
+
+        for (si, (step, shape)) in program.steps.iter().zip(&shapes).enumerate() {
+            let (left_s, right_s, out_s) = (
+                strides(&shape.left.axes),
+                strides(&shape.right.axes),
+                strides(&shape.output.axes),
+            );
+            let (left, right, out) = (
+                bases[step.left],
+                bases[step.right],
+                bases[program.inputs.len() + si],
+            );
+            let outer: Vec<(Variable, i64)> = shape
+                .output
+                .axes
+                .iter()
+                .map(|&a| (counters[a], dims[a]))
+                .collect();
+            let reduction: Vec<(Variable, i64)> = shape
+                .reduction
+                .iter()
+                .map(|&a| (counters[a], dims[a]))
+                .collect();
+            let linear = |b: &mut FunctionBuilder, axes: &[usize], s: &[i64]| {
+                let mut index = b.ins().iconst(types::I64, 0);
+                for &a in axes {
+                    let i = b.use_var(counters[a]);
+                    let term = b.ins().imul_imm(i, s[a]);
+                    index = b.ins().iadd(index, term);
+                }
+                index
+            };
+            let (left_axes, right_axes, out_axes) =
+                (&shape.left.axes, &shape.right.axes, &shape.output.axes);
+            emit_loops(&mut b, &outer, &mut |b| {
+                let zero = b.ins().f64const(0.0);
+                b.def_var(sum, zero);
+                emit_loops(b, &reduction, &mut |b| {
+                    let li = linear(b, left_axes, &left_s);
+                    let ri = linear(b, right_axes, &right_s);
+                    let la = element(b, ptr, left, li, 3);
+                    let ra = element(b, ptr, right, ri, 3);
+                    let l = b.ins().load(types::F64, mem, la, 0);
+                    let r = b.ins().load(types::F64, mem, ra, 0);
+                    let product = b.ins().fmul(l, r);
+                    let s = b.use_var(sum);
+                    let s = b.ins().fadd(s, product);
+                    b.def_var(sum, s);
+                });
+                let oi = linear(b, out_axes, &out_s);
+                let oa = element(b, ptr, out, oi, 3);
+                let s = b.use_var(sum);
+                b.ins().store(mem, s, oa, 0);
+            });
+        }
         b.ins().return_(&[]);
         b.finalize();
     }
-    module
-        .define_function(id, &mut ctx)
-        .map_err(|e| JitError::Codegen(format!("{e:?}")))?;
-    module.clear_context(&mut ctx);
-    module.finalize_definitions().map_err(|e| codegen(&e))?;
-    let code = module.get_finalized_function(id);
-    let entry = unsafe {
-        std::mem::transmute::<
-            *const u8,
-            unsafe extern "C" fn(
-                *const f64,
-                *const f64,
-                *mut f64,
-                *mut f64,
-                *const i64,
-                *const i64,
-                i64,
-                i64,
-            ),
-        >(code)
-    };
-    Ok(CompiledComplexMatVec {
-        basis_dim: dim,
-        n_terms: lowered.len(),
-        states,
-        perm,
-        entry,
-        module: Some(module),
-    })
+    finish_buffers(module, ctx, id, (input_len, output_len, scratch_len))
 }
 
-/// A JIT-compiled [`TirKernel::SeriesTable`] evaluator (Horner's rule in native code).
-pub struct CompiledSeries {
-    pub degree: usize,
-    entry: unsafe extern "C" fn(f64) -> f64,
-    module: Option<JITModule>,
-}
-
-unsafe impl Send for CompiledSeries {}
-unsafe impl Sync for CompiledSeries {}
-
-impl Drop for CompiledSeries {
-    fn drop(&mut self) {
-        if let Some(module) = self.module.take() {
-            unsafe { module.free_memory() };
-        }
-    }
-}
-
-impl CompiledSeries {
-    pub fn eval(&self, x: f64) -> f64 {
-        unsafe { (self.entry)(x) }
-    }
-}
-
-/// JIT-compile a [`TirKernel::SeriesTable`] using Horner's rule.
-pub fn compile_series(kernel: &TirKernel) -> Result<CompiledSeries, JitError> {
+/// JIT-compile a [`TirKernel::AffineMap`]: `output[r] = offset[r] + Σ a[r][c] · input[c]`,
+/// summed in column order.
+pub fn compile_affine(kernel: &TirKernel) -> Result<CompiledBuffers, JitError> {
     kernel
         .validate_numerical_shape()
         .map_err(JitError::InvalidKernel)?;
-    let TirKernel::SeriesTable { coeffs, .. } = kernel else {
+    let TirKernel::AffineMap(map) = kernel else {
         return Err(JitError::UnsupportedKernel);
     };
-    let codegen = |e: &dyn std::fmt::Display| JitError::Codegen(e.to_string());
-    let mut flags = settings::builder();
-    flags.set("opt_level", "speed").map_err(|e| codegen(&e))?;
-    flags
-        .set("use_colocated_libcalls", "false")
-        .map_err(|e| codegen(&e))?;
-    flags.set("is_pic", "false").map_err(|e| codegen(&e))?;
-    let isa = cranelift_native::builder()
-        .map_err(|e| codegen(&e))?
-        .finish(settings::Flags::new(flags))
-        .map_err(|e| codegen(&e))?;
-    let mut module = JITModule::new(JITBuilder::with_isa(isa, default_libcall_names()));
-
-    let mut ctx = module.make_context();
-    ctx.func.signature.params.push(AbiParam::new(types::F64));
-    ctx.func.signature.returns.push(AbiParam::new(types::F64));
-    let id = module
-        .declare_function("series_eval", Linkage::Export, &ctx.func.signature)
-        .map_err(|e| codegen(&e))?;
-
+    let (module, mut ctx, id, _) = buffer_function()?;
+    let mem = MemFlags::trusted();
     let mut fb_ctx = FunctionBuilderContext::new();
     {
         let mut b = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
@@ -903,27 +970,186 @@ pub fn compile_series(kernel: &TirKernel) -> Result<CompiledSeries, JitError> {
         b.append_block_params_for_function_params(entry);
         b.switch_to_block(entry);
         b.seal_block(entry);
-        let x = b.block_params(entry)[0];
-        let mut acc = b.ins().f64const(0.0);
-        for c in coeffs.iter().rev() {
-            let cf = b.ins().f64const(c.to_f64());
-            let prod = b.ins().fmul(acc, x);
-            acc = b.ins().fadd(prod, cf);
+        let p = b.block_params(entry).to_vec();
+        let (input, output) = (p[0], p[1]);
+        for (r, (row, offset)) in map.rows.iter().zip(&map.offset).enumerate() {
+            let mut sum = b.ins().f64const(offset.to_f64());
+            for (column, value) in row {
+                let x = b.ins().load(types::F64, mem, input, (*column * 8) as i32);
+                let a = b.ins().f64const(value.to_f64());
+                let product = b.ins().fmul(a, x);
+                sum = b.ins().fadd(sum, product);
+            }
+            b.ins().store(mem, sum, output, (r * 8) as i32);
         }
-        b.ins().return_(&[acc]);
+        b.ins().return_(&[]);
         b.finalize();
     }
-    module
-        .define_function(id, &mut ctx)
-        .map_err(|e| JitError::Codegen(format!("{e:?}")))?;
-    module.clear_context(&mut ctx);
-    module.finalize_definitions().map_err(|e| codegen(&e))?;
-    let code = module.get_finalized_function(id);
-    let entry = unsafe { std::mem::transmute::<*const u8, unsafe extern "C" fn(f64) -> f64>(code) };
+    if map.inputs.len().max(map.outputs.len()) > i32::MAX as usize / 8 {
+        return Err(JitError::InvalidKernel("affine map too large".into()));
+    }
+    finish_buffers(module, ctx, id, (map.inputs.len(), map.outputs.len(), 0))
+}
+
+// ---------------------------------------------------------------------------------------
+// Series
+// ---------------------------------------------------------------------------------------
+
+/// A JIT-compiled series evaluator: a univariate [`TirKernel::SeriesTable`] (Horner's
+/// rule) or a multivariate [`TirKernel::MultiSeriesTable`] / [`TirKernel::OperatorSeries`]
+/// coefficient (the ordered monomial sum of [`TirKernel::eval_multi_series_f64`]).
+pub struct CompiledSeries {
+    /// Number of variables the evaluator reads.
+    pub arity: usize,
+    entry: unsafe extern "C" fn(*const f64) -> f64,
+    _code: Code,
+}
+
+unsafe impl Send for CompiledSeries {}
+unsafe impl Sync for CompiledSeries {}
+
+impl CompiledSeries {
+    /// The series at `point` (one value per variable).
+    pub fn eval_at(&self, point: &[f64]) -> Result<f64, JitError> {
+        if point.len() != self.arity {
+            return Err(JitError::Buffer(format!(
+                "the series takes {} variables",
+                self.arity
+            )));
+        }
+        // SAFETY: `point` holds the `arity` values the function reads.
+        Ok(unsafe { (self.entry)(point.as_ptr()) })
+    }
+
+    /// A univariate series at `x`.
+    ///
+    /// # Panics
+    /// If the series is not univariate.
+    pub fn eval(&self, x: f64) -> f64 {
+        self.eval_at(&[x]).expect("univariate series")
+    }
+}
+
+/// Exponents above this are a counted loop rather than unrolled multiplications.
+const UNROLL: u32 = 16;
+
+/// JIT-compile a series kernel.
+pub fn compile_series(kernel: &TirKernel) -> Result<CompiledSeries, JitError> {
+    kernel
+        .validate_numerical_shape()
+        .map_err(JitError::InvalidKernel)?;
+    let (module, mut ctx, id, _) = new_function("series", &|ptr| vec![ptr], &[types::F64])?;
+    let mem = MemFlags::trusted();
+    let mut fb_ctx = FunctionBuilderContext::new();
+    let arity;
+    {
+        let mut b = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        b.seal_block(entry);
+        let point = b.block_params(entry)[0];
+        let result = match kernel {
+            TirKernel::SeriesTable { coeffs, .. } => {
+                arity = 1;
+                let x = b.ins().load(types::F64, mem, point, 0);
+                let mut acc = b.ins().f64const(0.0);
+                for c in coeffs.iter().rev() {
+                    let cf = b.ins().f64const(c.to_f64());
+                    let prod = b.ins().fmul(acc, x);
+                    acc = b.ins().fadd(prod, cf);
+                }
+                acc
+            }
+            TirKernel::MultiSeriesTable { vars, terms, .. }
+            | TirKernel::OperatorSeries { vars, terms, .. } => {
+                arity = vars.len();
+                if arity > i32::MAX as usize / 8 {
+                    return Err(JitError::InvalidKernel("too many series variables".into()));
+                }
+                let xs: Vec<Value> = (0..arity)
+                    .map(|i| b.ins().load(types::F64, mem, point, (i * 8) as i32))
+                    .collect();
+                let product = Variable::from_u32(0);
+                let counter = Variable::from_u32(1);
+                b.declare_var(product, types::F64);
+                b.declare_var(counter, types::I64);
+                let mut sum = b.ins().f64const(0.0);
+                for (exponents, coefficient) in terms {
+                    let one = b.ins().f64const(1.0);
+                    b.def_var(product, one);
+                    for (&exponent, &x) in exponents.iter().zip(&xs) {
+                        if exponent <= UNROLL {
+                            for _ in 0..exponent {
+                                let p = b.use_var(product);
+                                let p = b.ins().fmul(p, x);
+                                b.def_var(product, p);
+                            }
+                        } else {
+                            emit_loops(&mut b, &[(counter, i64::from(exponent))], &mut |b| {
+                                let p = b.use_var(product);
+                                let p = b.ins().fmul(p, x);
+                                b.def_var(product, p);
+                            });
+                        }
+                    }
+                    let c = b.ins().f64const(coefficient.to_f64());
+                    let p = b.use_var(product);
+                    let term = b.ins().fmul(c, p);
+                    sum = b.ins().fadd(sum, term);
+                }
+                sum
+            }
+            _ => return Err(JitError::UnsupportedKernel),
+        };
+        b.ins().return_(&[result]);
+        b.finalize();
+    }
+    let (code, entry) = finish(module, ctx, id)?;
+    // SAFETY: the function has the signature `(ptr) -> f64` in the C convention, and its
+    // module lives in the returned handle.
+    let entry =
+        unsafe { std::mem::transmute::<*const u8, unsafe extern "C" fn(*const f64) -> f64>(entry) };
     Ok(CompiledSeries {
-        degree: coeffs.len().saturating_sub(1),
+        arity,
         entry,
-        module: Some(module),
+        _code: code,
+    })
+}
+
+// ---------------------------------------------------------------------------------------
+// Any kernel
+// ---------------------------------------------------------------------------------------
+
+/// Any [`TirKernel`] compiled to native code.
+pub enum Compiled {
+    MatVec(CompiledMatVec),
+    Buffers(CompiledBuffers),
+    Series(CompiledSeries),
+}
+
+impl Compiled {
+    /// The kernel on a flat input, in the buffer layout of [`weyl_tir::KernelExport`]:
+    /// `MatVec` planes, tensor inputs back to back, affine inputs, or a series point;
+    /// a series returns one value.
+    pub fn apply(&self, input: &[f64]) -> Result<Vec<f64>, JitError> {
+        match self {
+            Self::MatVec(k) => k.apply(input),
+            Self::Buffers(k) => k.apply(input),
+            Self::Series(k) => Ok(vec![k.eval_at(input)?]),
+        }
+    }
+}
+
+/// JIT-compile any numerical [`TirKernel`].
+pub fn compile(kernel: &TirKernel) -> Result<Compiled, JitError> {
+    Ok(match kernel {
+        TirKernel::MatVec { .. } => Compiled::MatVec(compile_matvec(kernel)?),
+        TirKernel::Tensor(_) => Compiled::Buffers(compile_tensor(kernel)?),
+        TirKernel::AffineMap(_) => Compiled::Buffers(compile_affine(kernel)?),
+        TirKernel::SeriesTable { .. }
+        | TirKernel::MultiSeriesTable { .. }
+        | TirKernel::OperatorSeries { .. } => Compiled::Series(compile_series(kernel)?),
     })
 }
 
@@ -931,7 +1157,8 @@ pub fn compile_series(kernel: &TirKernel) -> Result<CompiledSeries, JitError> {
 mod tests {
     use weyl_canonical::PauliWord;
     use weyl_num::Rational;
-    use weyl_tir::{PauliTerm, SectorBasis};
+    use weyl_tir::tensor::{Axis, Contraction, Tensor, TensorProgram};
+    use weyl_tir::{PauliTerm, SectorBasis, affine::AffineMap};
     use weyl_types::Err;
 
     use super::*;
@@ -945,6 +1172,14 @@ mod tests {
                 seed ^= seed << 17;
                 (seed >> 11) as f64 / (1u64 << 52) as f64 - 1.0
             })
+            .collect()
+    }
+
+    fn dds(n: usize, seed: u64) -> Vec<Dd> {
+        values(n, seed)
+            .iter()
+            .zip(values(n, seed ^ 0xABCD))
+            .map(|(h, l)| Dd::from_f64(*h) + Dd::from_f64(l * 1e-17))
             .collect()
     }
 
@@ -976,6 +1211,61 @@ mod tests {
         }
     }
 
+    /// A Hermitian kernel with imaginary words: single `Y`s and an `X Y` string.
+    fn complex_kernel(basis: SectorBasis, precision: Precision) -> TirKernel {
+        use PauliAxis::{X, Y, Z};
+        TirKernel::MatVec {
+            basis,
+            terms: vec![
+                term((1, 3), Phase::One, &[(0, Y)]),
+                term((-2, 7), Phase::One, &[(1, X), (2, Y)]),
+                term((5, 11), Phase::One, &[(0, Z), (1, Z)]),
+                term((3, 13), Phase::MinusOne, &[(2, Y), (0, Z)]),
+                term((1, 5), Phase::One, &[]),
+            ],
+            precision,
+        }
+    }
+
+    /// The same sum in `Dd`, term by term in kernel order, over complex planes.
+    fn dd_reference(k: &TirKernel, states: &[u64], re: &[Dd], im: &[Dd]) -> (Vec<Dd>, Vec<Dd>) {
+        let (_, _, terms) = lower_terms(k).unwrap();
+        let index: std::collections::HashMap<u64, usize> =
+            states.iter().enumerate().map(|(i, &s)| (s, i)).collect();
+        let mut out = (vec![Dd::ZERO; states.len()], vec![Dd::ZERO; states.len()]);
+        for (row, &b) in states.iter().enumerate() {
+            let (mut acc_re, mut acc_im) = (Dd::ZERO, Dd::ZERO);
+            for t in &terms {
+                let ket = b ^ t.flip as u64;
+                let Some(&col) = index.get(&ket) else {
+                    continue;
+                };
+                let sign = |v: Dd| {
+                    if (ket & t.sign_mask as u64).count_ones() % 2 == 1 {
+                        -v
+                    } else {
+                        v
+                    }
+                };
+                let (ar, ai) = (sign(re[col]), sign(im[col]));
+                let (dr, di) = if t.imaginary {
+                    (-(t.coeff * ai), t.coeff * ar)
+                } else {
+                    (t.coeff * ar, t.coeff * ai)
+                };
+                acc_re = acc_re + dr;
+                acc_im = acc_im + di;
+            }
+            out.0[row] = acc_re;
+            out.1[row] = acc_im;
+        }
+        out
+    }
+
+    fn bits(v: &[Dd]) -> Vec<(u64, u64)> {
+        v.iter().map(|d| (d.hi.to_bits(), d.lo.to_bits())).collect()
+    }
+
     #[test]
     fn compiled_kernel_matches_the_interpreter_bit_for_bit() {
         // Small enough for one thread, and large enough for several.
@@ -984,6 +1274,7 @@ mod tests {
             let compiled = compile_matvec(&k).unwrap();
             assert_eq!(compiled.basis_dim, 1 << n);
             assert_eq!(compiled.n_terms, 7);
+            assert_eq!(compiled.planes(), 1);
             let input = values(1 << n, 0x9E37_79B9_7F4A_7C15);
             let mut out = vec![0.0; 1 << n];
             compiled.apply_f64(&input, &mut out);
@@ -1002,113 +1293,124 @@ mod tests {
         let n = 6u32;
         let k = kernel(n, Precision::DoubleDouble);
         let compiled = compile_matvec(&k).unwrap();
-        let (hi, lo) = (values(1 << n, 7), values(1 << n, 11));
-        let input: Vec<Dd> = hi
-            .iter()
-            .zip(&lo)
-            .map(|(h, l)| Dd::from_f64(*h) + Dd::from_f64(l * 1e-17))
-            .collect();
+        assert_eq!(compiled.planes(), 2);
+        let input = dds(1 << n, 7);
         let mut out = vec![Dd::ZERO; 1 << n];
         compiled.apply_dd(&input, &mut out);
-
-        // The same sum in `Dd`, term by term in kernel order.
-        let (_, _, terms) = lower_terms(&k).unwrap();
-        for (row, got) in out.iter().enumerate() {
-            let mut acc = Dd::ZERO;
-            for t in &terms {
-                let ket = row ^ t.flip as usize;
-                let v = input[ket];
-                let v = if (ket as i64 & t.sign_mask).count_ones() % 2 == 1 {
-                    -v
-                } else {
-                    v
-                };
-                acc = acc + t.coeff * v;
-            }
-            assert_eq!(
-                (got.hi.to_bits(), got.lo.to_bits()),
-                (acc.hi.to_bits(), acc.lo.to_bits()),
-                "row {row}"
-            );
-        }
+        let states: Vec<u64> = (0..1u64 << n).collect();
+        let zero = vec![Dd::ZERO; 1 << n];
+        let (reference, _) = dd_reference(&k, &states, &input, &zero);
+        assert_eq!(bits(&out), bits(&reference));
         // And it carries more than a double: against the f64 kernel the low word matters.
         assert!(out.iter().any(|d| d.lo != 0.0));
+        // The flat planar layout is the same computation.
+        let flat: Vec<f64> = input
+            .iter()
+            .map(|d| d.hi)
+            .chain(input.iter().map(|d| d.lo))
+            .collect();
+        let flat_out = compiled.apply(&flat).unwrap();
+        assert_eq!(
+            flat_out[..1 << n],
+            out.iter().map(|d| d.hi).collect::<Vec<_>>()[..]
+        );
     }
 
     #[test]
-    fn imaginary_words_are_refused_like_the_reference() {
-        use PauliAxis::Y;
-        let k = TirKernel::MatVec {
-            basis: SectorBasis::full(4),
-            terms: vec![term((9, 2), Phase::One, &[(3, Y)])],
-            precision: Precision::F64,
+    fn complex_kernels_match_their_reference_in_both_precisions() {
+        let n = 4u32;
+        let sector = SectorBasis {
+            n_qubits: n,
+            label: "sample".into(),
+            states: vec![0, 1, 2, 3, 5, 6, 9, 12, 15],
         };
-        assert!(matches!(compile_matvec(&k), Err(JitError::Complex)));
-        assert!(k.apply_matvec_f64(&[0.0; 16]).is_none());
-        // A zero coefficient contributes nothing, so its phase does not matter.
-        let zero = TirKernel::MatVec {
-            basis: SectorBasis::full(4),
-            terms: vec![term((0, 1), Phase::One, &[(3, Y)])],
-            precision: Precision::F64,
-        };
-        assert_eq!(compile_matvec(&zero).unwrap().n_terms, 0);
-    }
+        for basis in [SectorBasis::full(n), sector] {
+            let states = basis.states.clone();
+            let dim = states.len();
+            // Double-double: bit for bit against `Dd`.
+            let k = complex_kernel(basis.clone(), Precision::DoubleDouble);
+            let compiled = compile_matvec(&k).unwrap();
+            assert!(compiled.is_complex());
+            assert_eq!(compiled.planes(), k.matvec_planes().unwrap());
+            let (re, im) = (dds(dim, 3), dds(dim, 5));
+            let (mut out_re, mut out_im) = (vec![Dd::ZERO; dim], vec![Dd::ZERO; dim]);
+            compiled.apply_complex_dd(&re, &im, &mut out_re, &mut out_im);
+            let (ref_re, ref_im) = dd_reference(&k, &states, &re, &im);
+            assert_eq!(bits(&out_re), bits(&ref_re));
+            assert_eq!(bits(&out_im), bits(&ref_im));
 
-    #[test]
-    fn kernels_that_cannot_be_compiled_are_refused() {
-        let series = TirKernel::SeriesTable {
-            var: "x".into(),
-            coeffs: vec![],
-            err: Err::exact(),
-        };
-        assert!(matches!(
-            compile_matvec(&series),
-            Err(JitError::UnsupportedKernel)
-        ));
-        let sector = TirKernel::MatVec {
-            basis: SectorBasis {
-                n_qubits: 3,
-                label: "even".into(),
-                states: vec![0, 3, 5, 6],
-            },
-            terms: vec![
-                term((1, 1), Phase::One, &[(0, PauliAxis::X), (1, PauliAxis::X)]),
-                term((1, 2), Phase::One, &[(2, PauliAxis::Z)]),
-            ],
-            precision: Precision::F64,
-        };
-        let compiled_sector = compile_matvec(&sector).unwrap();
-        let input = [1.0, -2.0, 0.5, 3.0];
-        let mut out_sector = vec![0.0; 4];
-        compiled_sector.apply_f64(&input, &mut out_sector);
-        assert_eq!(out_sector, sector.apply_matvec_f64(&input).unwrap());
+            // f64: the same sum in doubles.
+            let k = complex_kernel(basis, Precision::F64);
+            let compiled = compile_matvec(&k).unwrap();
+            assert_eq!(compiled.planes(), 2);
+            let (re, im) = (values(dim, 3), values(dim, 5));
+            let (mut out_re, mut out_im) = (vec![0.0; dim], vec![0.0; dim]);
+            compiled.apply_complex_f64(&re, &im, &mut out_re, &mut out_im);
+            let lift = |v: &[f64]| v.iter().map(|x| Dd::from_f64(*x)).collect::<Vec<_>>();
+            let (ref_re, ref_im) = dd_reference(&k, &states, &lift(&re), &lift(&im));
+            for (got, want) in out_re
+                .iter()
+                .chain(&out_im)
+                .zip(ref_re.iter().chain(&ref_im))
+            {
+                assert!((got - want.to_f64()).abs() < 1e-15, "{got} vs {want:?}");
+            }
+        }
 
-        // Complex Pauli MatVec (σ^y on 1 qubit: Y|0⟩ = i|1⟩, Y|1⟩ = -i|0⟩).
-        let complex = TirKernel::MatVec {
+        // σ^y on one qubit: Y|0⟩ = i|1⟩, Y|1⟩ = −i|0⟩.
+        let y = TirKernel::MatVec {
             basis: SectorBasis::full(1),
             terms: vec![term((1, 1), Phase::One, &[(0, PauliAxis::Y)])],
             precision: Precision::F64,
         };
-        let compiled_c = compile_complex_matvec(&complex).unwrap();
+        let compiled = compile_matvec(&y).unwrap();
         let (mut out_re, mut out_im) = (vec![0.0; 2], vec![0.0; 2]);
-        compiled_c.apply_f64(&[1.0, 0.0], &[0.0, 0.0], &mut out_re, &mut out_im);
+        compiled.apply_complex_f64(&[1.0, 0.0], &[0.0, 0.0], &mut out_re, &mut out_im);
         assert_eq!(out_re, [0.0, 0.0]);
         assert_eq!(out_im, [0.0, 1.0]);
+        assert!(y.apply_matvec_f64(&[0.0; 2]).is_none());
+        assert!(compile_matvec(&y).unwrap().apply(&[0.0; 3]).is_err());
+    }
 
-        // SeriesTable JIT compilation: 1 + 2x + 3x^2 at x = 0.5 -> 2.75.
-        let poly = TirKernel::SeriesTable {
-            var: "x".into(),
-            coeffs: vec![
-                Rational::from_i64(1),
-                Rational::from_i64(2),
-                Rational::from_i64(3),
-            ],
-            err: Err::exact(),
+    #[test]
+    fn sixty_four_qubit_sectors_compile() {
+        use PauliAxis::{X, Z};
+        let top = 1u64 << 63;
+        let basis = SectorBasis {
+            n_qubits: 64,
+            label: "edge".into(),
+            states: vec![0, 1, top, top | 1],
         };
-        let compiled_s = compile_series(&poly).unwrap();
-        assert_eq!(compiled_s.eval(0.5), 2.75);
+        let k = TirKernel::MatVec {
+            basis: basis.clone(),
+            terms: vec![
+                term((1, 2), Phase::One, &[(63, X)]),
+                term((1, 3), Phase::One, &[(63, Z), (0, Z)]),
+                term((1, 1), Phase::One, &[(62, X)]),
+            ],
+            precision: Precision::F64,
+        };
+        let compiled = compile_matvec(&k).unwrap();
+        let input = [1.0, 2.0, 3.0, 4.0];
+        let mut out = [0.0; 4];
+        compiled.apply_f64(&input, &mut out);
+        assert_eq!(out.to_vec(), k.apply_matvec_f64(&input).unwrap());
+        // X₆₃ swaps 0 ↔ 2⁶³ and 1 ↔ 2⁶³+1; Z₆₃Z₀ is +1, −1, −1, +1.
+        assert_eq!(
+            out,
+            [1.5 + 1.0 / 3.0, 2.0 - 2.0 / 3.0, 0.5 - 1.0, 1.0 + 4.0 / 3.0]
+        );
+    }
 
-        // An empty operator is the zero map.
+    #[test]
+    fn zero_coefficients_and_empty_operators_contribute_nothing() {
+        let zero = TirKernel::MatVec {
+            basis: SectorBasis::full(4),
+            terms: vec![term((0, 1), Phase::One, &[(3, PauliAxis::Y)])],
+            precision: Precision::F64,
+        };
+        let compiled = compile_matvec(&zero).unwrap();
+        assert_eq!((compiled.n_terms(), compiled.planes()), (0, 1));
         let empty = TirKernel::MatVec {
             basis: SectorBasis::full(2),
             terms: vec![],
@@ -1118,5 +1420,117 @@ mod tests {
         let mut out = vec![1.0; 4];
         compiled.apply_f64(&[1.0, 2.0, 3.0, 4.0], &mut out);
         assert_eq!(out, [0.0; 4]);
+    }
+
+    #[test]
+    fn tensor_programs_match_the_evaluator_bit_for_bit() {
+        let axis = |name: &str, dimension| Axis {
+            name: name.into(),
+            dimension,
+        };
+        let tensor = |name: &str, axes: &[usize]| Tensor {
+            name: name.into(),
+            axes: axes.to_vec(),
+        };
+        // T[i,l] = Σ_{j,k} A[i,j,k] B[k,j] ; then U[l,i] = Σ T[i,m] C[m,l] (a transpose).
+        let program = TensorProgram {
+            name: "chain".into(),
+            axes: vec![
+                axis("i", 3),
+                axis("j", 4),
+                axis("k", 5),
+                axis("m", 2),
+                axis("l", 3),
+            ],
+            inputs: vec![
+                tensor("A", &[0, 1, 2]),
+                tensor("B", &[2, 1, 3]),
+                tensor("C", &[3, 4]),
+            ],
+            steps: vec![
+                Contraction {
+                    left: 0,
+                    right: 1,
+                    output: tensor("T", &[0, 3]),
+                },
+                Contraction {
+                    left: 3,
+                    right: 2,
+                    output: tensor("U", &[4, 0]),
+                },
+            ],
+            err: Err::exact(),
+        };
+        let k = TirKernel::Tensor(program.clone());
+        let compiled = compile_tensor(&k).unwrap();
+        let input = values(program.input_len().unwrap(), 17);
+        let got = compiled.apply(&input).unwrap();
+        let want = program.evaluate(&input).unwrap();
+        assert_eq!(
+            got.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            want.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        );
+        assert!(compiled.apply(&input[1..]).is_err());
+        assert!(matches!(
+            compile_matvec(&k),
+            Err(JitError::UnsupportedKernel)
+        ));
+    }
+
+    #[test]
+    fn affine_maps_and_series_match_their_evaluators_bit_for_bit() {
+        let r = |n, d| Rational::new_i64(n, d).unwrap();
+        let map = AffineMap {
+            name: "map".into(),
+            parameters: Default::default(),
+            inputs: vec!["x".into(), "y".into(), "z".into()],
+            outputs: vec!["u".into(), "v".into()],
+            rows: vec![
+                [(0, r(1, 3)), (2, r(-5, 7))].into_iter().collect(),
+                [(1, r(2, 9))].into_iter().collect(),
+            ],
+            offset: vec![r(1, 10), r(-3, 11)],
+            err: Err::exact(),
+            sdp: None,
+        };
+        let input = values(3, 23);
+        let got = compile(&TirKernel::AffineMap(map.clone()))
+            .unwrap()
+            .apply(&input)
+            .unwrap();
+        assert_eq!(got, map.evaluate(&input).unwrap());
+
+        // 1 + 2x + 3x² at x = 1/2.
+        let poly = TirKernel::SeriesTable {
+            var: "x".into(),
+            coeffs: vec![r(1, 1), r(2, 1), r(3, 1)],
+            err: Err::exact(),
+        };
+        assert_eq!(compile_series(&poly).unwrap().eval(0.5), 2.75);
+        assert_eq!(
+            compile_series(&poly).unwrap().eval(0.3),
+            poly.eval_series_f64(0.3).unwrap()
+        );
+
+        // Multivariate, with an exponent past the unrolled range.
+        let multi = TirKernel::multi_series(
+            vec!["a".into(), "b".into()],
+            [
+                (vec![0, 0], r(1, 3)),
+                (vec![1, 2], r(-2, 5)),
+                (vec![40, 1], r(7, 3)),
+                (vec![3, 0], r(1, 7)),
+            ],
+            Err::exact(),
+        );
+        let compiled = compile_series(&multi).unwrap();
+        assert_eq!(compiled.arity, 2);
+        for point in [[0.9, -0.7], [1.01, 0.3]] {
+            assert_eq!(
+                compiled.eval_at(&point).unwrap().to_bits(),
+                multi.eval_multi_series_f64(&point).unwrap().to_bits()
+            );
+        }
+        assert!(compiled.eval_at(&[1.0]).is_err());
     }
 }

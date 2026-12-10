@@ -20,10 +20,13 @@
 //!    without one it is a hard error. A doubtful prediction is never returned as if it
 //!    were fine.
 //!
-//! Everything is plain Rust and deterministic: no ONNX runtime, no foreign code.
+//! Dense networks are plain Rust and deterministic. A species' network may instead be
+//! an ONNX model evaluated by ONNX Runtime ([`onnx`], feature `onnx`); the same three
+//! rules apply to it.
 
 pub mod delivery;
 pub mod model;
+pub mod onnx;
 pub mod reference;
 pub mod train;
 
@@ -34,7 +37,8 @@ pub use delivery::{
     BatchEvaluation, GateQuantity, ModelUnits, RuntimeSpec, SampleResult, SurfaceGatePolicy,
     parse_threshold, parse_threshold_with_unit,
 };
-pub use model::{Activation, Committee, Descriptor, Network, Prediction};
+pub use model::{Activation, Angular, Atomic, Committee, Descriptor, Network, Prediction};
+pub use onnx::OnnxNetwork;
 
 /// A molecular configuration: one species index and one position per atom.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

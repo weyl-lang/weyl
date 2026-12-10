@@ -65,6 +65,62 @@ fn pivot_search_preserves_exact_relations_and_stops_at_its_budget() {
     );
 }
 
+#[test]
+fn ibp_cli_generates_the_laporta_system_of_a_family() {
+    use std::collections::BTreeMap;
+    use std::process::Command;
+    use weyl_tir::ibp::{IbpFamily, Propagator};
+    let propagator = |momentum: &[(&str, i64)]| Propagator {
+        momentum: momentum.iter().map(|(n, c)| (n.to_string(), *c)).collect(),
+        mass_term: Q::zero(),
+    };
+    // The massless bubble: I(2,1) = −(d − 3)/p² · I(1,1).
+    let family = IbpFamily {
+        name: "massless_bubble".into(),
+        point: BTreeMap::from([("d".to_string(), Q::new_i64(37, 10).unwrap())]),
+        loops: vec!["k".into()],
+        externals: vec!["p".into()],
+        kinematics: vec![("p".into(), "p".into(), Q::from_i64(3))],
+        propagators: vec![propagator(&[("k", 1)]), propagator(&[("k", 1), ("p", 1)])],
+        sectors: vec![vec![0, 1]],
+        max_dots: 2,
+        max_numerators: 1,
+    };
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("weyl-ibp-family-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (input, output) = (dir.join("family.json"), dir.join("reduction.json"));
+    std::fs::write(&input, serde_json::to_vec(&family).unwrap()).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_weylc"))
+        .arg("ibp")
+        .arg(&input)
+        .arg("-o")
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let reduction: weyl_tir::ibp::IbpReduction =
+        serde_json::from_slice(&std::fs::read(&output).unwrap()).unwrap();
+    let TirKernel::AffineMap(map) = &reduction.kernel else {
+        panic!("expected linear reduction")
+    };
+    let seeds: Vec<&String> = reduction
+        .masters
+        .iter()
+        .filter(|m| family.is_seed(&IbpFamily::exponents(m).unwrap()))
+        .collect();
+    assert_eq!(seeds, ["I(1,1)"]);
+    let row = map.outputs.iter().position(|o| o == "I(2,1)").unwrap();
+    let master = map.inputs.iter().position(|i| i == "I(1,1)").unwrap();
+    assert_eq!(map.rows[row][&master], Q::new_i64(-7, 30).unwrap());
+    assert_eq!(reduction.point["p·p"], Q::from_i64(3));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[cfg(feature = "mlir")]
 #[test]
 fn ibp_cli_exports_a_callable_native_reduction() {

@@ -136,13 +136,15 @@ fn resources(module: &crate::ir::Module, kernels: &[(&str, &TirKernel)]) -> Reso
                     (map.inputs.len() as u64 + map.outputs.len() as u64) * 8
                 }
                 TirKernel::MatVec { basis, .. } => {
-                    let paired = module.func(name).is_some_and(|f| {
-                        matches!(
-                            f.attr("function_type"),
-                            Some(Attr::FuncType { inputs, .. }) if inputs.len() == 4
-                        )
-                    });
-                    basis.dim() as u64 * if paired { 32 } else { 16 }
+                    // One f64 per buffer element: 2 buffers (real), 4 (complex or DD), 8 (complex DD).
+                    let buffers = module
+                        .func(name)
+                        .and_then(|f| match f.attr("function_type") {
+                            Some(Attr::FuncType { inputs, .. }) => Some(inputs.len() as u64),
+                            _ => None,
+                        })
+                        .unwrap_or(2);
+                    basis.dim() as u64 * buffers * 8
                 }
                 TirKernel::SeriesTable { .. } => 16,
                 TirKernel::MultiSeriesTable { vars, .. }
@@ -349,38 +351,34 @@ pub fn compile(
             TirKernel::MatVec { basis, .. } => {
                 let dim = basis.dim();
                 let memref = "double *, double *, int64_t, int64_t, int64_t";
-                if fn_inputs.len() == 2 && fn_results.is_empty() {
-                    writeln!(c, "extern void {raw}({memref}, {memref});").unwrap();
-                    (
-                        dim,
-                        dim,
-                        format!(
-                            "{raw}((double *)input, (double *)input, 0, {dim}, 1, output, output, 0, {dim}, 1);"
-                        ),
-                    )
-                } else if fn_inputs.len() == 4 && fn_results.is_empty() {
-                    let paired = dim.checked_mul(2).ok_or_else(|| {
-                        AotError::Invalid(format!("matvec `{symbol}` buffer length overflow"))
-                    })?;
-                    writeln!(
-                        c,
-                        "extern void {raw}({memref}, {memref}, {memref}, {memref});"
-                    )
-                    .unwrap();
-                    (
-                        paired,
-                        paired,
-                        format!(
-                            "double *in_a = (double *)input; double *in_b = in_a + {dim}; double *out_a = output; double *out_b = output + {dim}; {raw}(in_a, in_a, 0, {dim}, 1, in_b, in_b, 0, {dim}, 1, out_a, out_a, 0, {dim}, 1, out_b, out_b, 0, {dim}, 1);"
-                        ),
-                    )
-                } else {
+                // Real: (in, out); complex or DD: 2 + 2 planes; complex DD: 4 + 4 planes.
+                // The flat C buffers hold the planes back to back.
+                let planes = fn_inputs.len() / 2;
+                if !matches!(fn_inputs.len(), 2 | 4 | 8) || !fn_results.is_empty() {
                     return Err(AotError::Invalid(format!(
                         "matvec kernel `{symbol}` lowered to unsupported signature ({} inputs, {} results)",
                         fn_inputs.len(),
                         fn_results.len()
                     )));
                 }
+                let len = dim.checked_mul(planes).ok_or_else(|| {
+                    AotError::Invalid(format!("matvec `{symbol}` buffer length overflow"))
+                })?;
+                let params = vec![memref; fn_inputs.len()].join(", ");
+                writeln!(c, "extern void {raw}({params});").unwrap();
+                let mut call = String::from("double *in = (double *)input;");
+                let mut args = Vec::new();
+                for (buffer, plane) in ["in", "output"]
+                    .iter()
+                    .flat_map(|b| (0..planes).map(move |p| (*b, p)))
+                {
+                    args.push(format!(
+                        "{buffer} + {offset}, {buffer} + {offset}, 0, {dim}, 1",
+                        offset = plane * dim
+                    ));
+                }
+                call.push_str(&format!(" {raw}({});", args.join(", ")));
+                (len, len, call)
             }
             TirKernel::SeriesTable { .. } => {
                 if fn_inputs != [crate::ir::Type::F64] || fn_results != [crate::ir::Type::F64] {

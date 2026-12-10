@@ -72,3 +72,55 @@ fn sdp_cli_preserves_blocks_and_executes_the_spectral_epigraph() {
     drop(native);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// `weylc sdp --solve` writes the interior-point solution; `--csdp` uses CSDP.
+#[test]
+fn sdp_cli_solves_the_spectral_epigraph() {
+    use std::process::Command;
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("weyl-sdp-solve-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("problem.json");
+    std::fs::write(&input, include_str!("../../../examples/spectral_sdp.json")).unwrap();
+    let mut solvers = vec![None];
+    let csdp = std::env::var_os("WEYL_CSDP").unwrap_or_else(|| "csdp".into());
+    if Command::new(&csdp).arg("/nonexistent").output().is_ok() {
+        solvers.push(Some(csdp));
+    } else {
+        println!("skipped CSDP: not found");
+    }
+    for solver in solvers {
+        let solution = dir.join("solution.json");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_weylc"));
+        command
+            .arg("sdp")
+            .arg(&input)
+            .arg("-o")
+            .arg(dir.join("kernels.json"))
+            .arg("--solve")
+            .arg(&solution);
+        if let Some(program) = &solver {
+            command.arg("--csdp").arg(program);
+        }
+        let result = command.output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&solution).unwrap()).unwrap();
+        assert_eq!(value["status"], "optimal");
+        assert_eq!(
+            value["solver"],
+            if solver.is_some() {
+                "csdp"
+            } else {
+                "interior point (built in)"
+            }
+        );
+        assert!((value["objective"].as_f64().unwrap() - 1.0).abs() < 1e-6);
+        assert_eq!(value["blocks"][0]["name"], "spectral_bound");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

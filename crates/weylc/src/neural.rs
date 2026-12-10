@@ -124,9 +124,9 @@ impl NeuralJob {
         json!({
             "model": committee.name, "species": committee.species,
             "members": committee.members.len(), "gate": self.runtime.gate,
-            "parameters": committee.members.iter().flatten().map(|network|
-                network.weights.iter().flatten().map(Vec::len).sum::<usize>()
-                    + network.biases.iter().map(Vec::len).sum::<usize>()).sum::<usize>(),
+            "parameters": committee.members.iter().flatten()
+                .map(|network| network.parameter_count())
+                .sum::<Option<usize>>(),
             "configurations": self.configurations.iter().enumerate().map(|(index,c)|
                 json!({"index": index, "atoms": c.atoms(), "species": c.species})).collect::<Vec<_>>(),
             "fallback": self.runtime.fallback.as_ref().map(|command| &command.name),

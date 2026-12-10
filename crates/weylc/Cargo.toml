@@ -18,7 +18,7 @@ weyl-hir = { path = "../weyl-hir" }
 weyl-jit-clif = { path = "../weyl-jit-clif", optional = true }
 weyl-mcp = { path = "../weyl-mcp" }
 weyl-mlir = { path = "../weyl-mlir", optional = true }
-weyl-ffi = { path = "../weyl-ffi", optional = true, features = ["native"] }
+weyl-ffi = { path = "../weyl-ffi", features = ["native"] }
 weyl-num = { path = "../weyl-num" }
 weyl-neural-rt = { path = "../weyl-neural-rt" }
 weyl-oracle = { path = "../weyl-oracle" }
@@ -35,7 +35,9 @@ default = ["jit"]
 # Cranelift matvec for the unreduced ED control of the pCUT pipeline.
 jit = ["dep:weyl-jit-clif"]
 # Native compilation and MLIR / LLVM IR emission.
-mlir = ["dep:weyl-mlir", "dep:weyl-ffi"]
+mlir = ["dep:weyl-mlir"]
+# Neural potentials whose atomic networks are ONNX models.
+onnx = ["weyl-neural-rt/onnx"]
 
 [dev-dependencies]
 criterion.workspace = true
