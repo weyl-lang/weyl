@@ -306,8 +306,9 @@ impl BarLevel {
                     // with one.
                     first < b
                         && !infix_only(kinds[first])
-                        && prev_solid[b - 1]
-                            .is_some_and(|last| !infix_only(kinds[last]) && kinds[last] != TokenKind::Minus)
+                        && prev_solid[b - 1].is_some_and(|last| {
+                            !infix_only(kinds[last]) && kinds[last] != TokenKind::Minus
+                        })
                 }
                 && self.pairs_enclose[p + 2];
         }

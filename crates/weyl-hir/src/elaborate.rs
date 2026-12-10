@@ -3639,8 +3639,7 @@ impl Elaborator {
                         clauses.push(self.conserved_charges(target.clone(), cc, span));
                     }
                     let subject = self.claim_subject(&target, lhs_node, &props);
-                    let hamiltonian_ok =
-                        self.check_claim_property(&target, subject, &props, span);
+                    let hamiltonian_ok = self.check_claim_property(&target, subject, &props, span);
                     // `invariant under 𝒢`: `under` is a keyword, so the group follows directly.
                     if let Some(pos) = props
                         .iter()
@@ -3856,7 +3855,9 @@ impl Elaborator {
                 self.diagnostics.push(
                     Diagnostic::error(
                         DiagCode::E0101,
-                        format!("`{target}` has no inferred type, so its properties are not decided"),
+                        format!(
+                            "`{target}` has no inferred type, so its properties are not decided"
+                        ),
                     )
                     .with_primary_label(span, "claim not decided")
                     .with_help(help),
@@ -3868,7 +3869,10 @@ impl Elaborator {
             self.diagnostics.push(
                 Diagnostic::error(
                     DiagCode::E0330,
-                    format!("`{target}` carries {} and cannot be claimed exact", typed.err),
+                    format!(
+                        "`{target}` carries {} and cannot be claimed exact",
+                        typed.err
+                    ),
                 )
                 .with_primary_label(span, "error grades are inferred"),
             );
@@ -3904,9 +3908,10 @@ impl Elaborator {
                 .ty
                 .as_op()
                 .is_some_and(|op| self.module.interner.get_op(op).reps.parity.is_even());
-            let hermitian = typed.ty.as_op().is_some_and(|op| {
-                self.module.interner.get_op(op).herm == weyl_types::Herm::Herm
-            });
+            let hermitian = typed
+                .ty
+                .as_op()
+                .is_some_and(|op| self.module.interner.get_op(op).herm == weyl_types::Herm::Herm);
             if let Err(diags) = check_hermitian_local(
                 &self.module.interner,
                 target,

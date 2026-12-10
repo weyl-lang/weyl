@@ -642,8 +642,11 @@ fn relative_terms(
                         .checked_mul(t.sign)
                         .ok_or("the multiplicity of a term overflows")?;
                     placed.coeffs = coeffs.iter().chain(&t.coeffs).cloned().collect();
-                    placed.recip_coeffs =
-                        recip_coeffs.iter().chain(&t.recip_coeffs).copied().collect();
+                    placed.recip_coeffs = recip_coeffs
+                        .iter()
+                        .chain(&t.recip_coeffs)
+                        .copied()
+                        .collect();
                     match &t.domain {
                         None => {
                             placed.domain = domain.clone();
@@ -1207,7 +1210,8 @@ pub(crate) fn product_contains_sum(hir: &HirModule, id: ExprId) -> bool {
             Expr::Pow { base, exp } => walk(hir, *base, in_mul || *exp > 1, memo, depth + 1),
             Expr::Div(a, _) if is_op(*a) => walk(hir, *a, in_mul, memo, depth + 1),
             Expr::Ref { name, .. }
-                if family(hir, name).is_none() && define_body(hir, name).is_some_and(|b| b != id) =>
+                if family(hir, name).is_none()
+                    && define_body(hir, name).is_some_and(|b| b != id) =>
             {
                 let body = define_body(hir, name).expect("checked above");
                 memo.through((name.clone(), in_mul), in_mul, |memo| {

@@ -575,8 +575,16 @@ mod tests {
         assert_eq!(shift.kind().to_string(), "Qudit<S_3>");
         // A scalar of a subfield is embedded; one outside ℚ(ζ_n) is refused, not a panic.
         let scalar = |c| LocalScalar::Cyclotomic(c);
-        assert!(shift.scale(&scalar(weyl_num::Cyclotomic::from_i64(1, 2))).is_some());
-        assert!(shift.scale(&scalar(weyl_num::Cyclotomic::root(5, 1))).is_none());
+        assert!(
+            shift
+                .scale(&scalar(weyl_num::Cyclotomic::from_i64(1, 2)))
+                .is_some()
+        );
+        assert!(
+            shift
+                .scale(&scalar(weyl_num::Cyclotomic::root(5, 1)))
+                .is_none()
+        );
         assert!(!shift.kind().has_pure_phase_exchange());
         // Operators of different algebras do not multiply without a tensor product.
         assert!(shift.mul(&a).is_none());

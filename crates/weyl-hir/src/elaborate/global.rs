@@ -493,7 +493,9 @@ impl Elaborator {
                     format!("`{name}` cannot be decomposed into additive terms: {why}"),
                 )
                 .with_primary_label(span, "too many terms to check")
-                .with_help("write the operator with fewer distinct terms, or as a sum `Σ` over a domain"),
+                .with_help(
+                    "write the operator with fewer distinct terms, or as a sum `Σ` over a domain",
+                ),
             );
         }
     }
