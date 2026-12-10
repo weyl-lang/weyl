@@ -6,6 +6,12 @@
 //! * `spin`: an `O(3)` matrix on the spin fiber. Reversal of all spin components
 //!   (`𝒯_s`) is the matrix `−1`.
 //! * `space`: an `O(3)` matrix on real space.
+//!
+//! Each fiber is written in a lattice [`Basis`]: Cartesian, or the hexagonal
+//! `(a₁, a₂, c)` of the hexagonal and trigonal point groups, in which every operation is
+//! still an integer matrix. Tensor components are always named in Cartesian axes
+//! (`x ‖ a₁`, `z ‖ c`); a hexagonal fiber converts them exactly (see
+//! [`SpinGroup::forbids`]).
 //! * `antilinear`: whether the element conjugates c-numbers. There is exactly one such
 //!   bit per element. Momentum is not an independent slot: `k ↦ ±space·k`, with the
 //!   minus sign for antilinear elements, because `e^{ik·r}` is conjugated.
@@ -34,7 +40,7 @@ use smol_str::SmolStr;
 use weyl_num::Rational;
 use weyl_topo::PointGroup;
 use weyl_topo::point_group::{
-    self as pg, IDENTITY, Mat3, close_under_products, mat_det, mat_mul, mat_neg,
+    self as pg, Basis, IDENTITY, Mat3, close_under_products, mat_det, mat_mul, mat_neg,
 };
 
 use crate::irrep::LatticeHarmonic;
@@ -87,37 +93,19 @@ impl SpinGroupElem {
     }
 
     /// A linear operation rotates spin properly; an antilinear one reverses it as well.
-    /// Both spin and space matrices must be signed permutation matrices (one `±1` per row
-    /// and column).
-    pub fn is_physical(&self) -> bool {
-        let is_signed_perm = |m: &Mat3| -> bool {
-            let mut col_used = [false; 3];
-            for row in m {
-                let mut found = None;
-                for (c, &v) in row.iter().enumerate() {
-                    if v == 1 || v == -1 {
-                        if found.is_some() || col_used[c] {
-                            return false;
-                        }
-                        found = Some(c);
-                        col_used[c] = true;
-                    } else if v != 0 {
-                        return false;
-                    }
-                }
-                if found.is_none() {
-                    return false;
-                }
-            }
-            true
-        };
-        is_signed_perm(&self.spin)
-            && is_signed_perm(&self.space)
+    /// The spin and space matrices must be isometries of their fibers' lattice bases
+    /// (signed permutations in the Cartesian basis).
+    pub fn is_physical(&self, spin: Basis, space: Basis) -> bool {
+        spin.is_isometry(&self.spin)
+            && space.is_isometry(&self.space)
             && mat_det(&self.spin) == if self.antilinear { -1 } else { 1 }
     }
 
-    /// The matrix by which momentum transforms.
-    pub fn momentum(&self) -> Mat3 {
+    /// The action on lattice vectors `n` of a harmonic `cos(n·k)`, `sin(n·k)`: the space
+    /// matrix, negated for an antilinear element (which also reverses `k`). Momentum in
+    /// reciprocal-lattice coordinates transforms by the inverse transpose of this, which
+    /// differs from it in the hexagonal basis; [`LatticeHarmonic::transform`] takes this.
+    pub fn harmonic_action(&self) -> Mat3 {
         if self.antilinear {
             mat_neg(&self.space)
         } else {
@@ -157,6 +145,9 @@ pub enum SpinGroupError {
     Unphysical(String),
     /// The generators do not close into a finite group of the supported kind.
     NotClosed,
+    /// An operation of one lattice basis is combined with a point group of another
+    /// (a fourfold axis with a hexagonal group, say).
+    MixedBasis(String),
 }
 
 impl fmt::Display for SpinGroupError {
@@ -173,6 +164,10 @@ impl fmt::Display for SpinGroupError {
                 "`{text}` reverses spin without complex conjugation (or the converse); an element has a single antilinear bit, so `𝒯_s` and `𝒯_r` must appear together"
             ),
             Self::NotClosed => write!(f, "the generators do not close into a finite group"),
+            Self::MixedBasis(text) => write!(
+                f,
+                "`{text}` is not an operation of the lattice the other generators act on (a hexagonal or trigonal group admits no fourfold axis, and a Cartesian one no threefold or sixfold axis about z)"
+            ),
         }
     }
 }
@@ -183,6 +178,10 @@ impl std::error::Error for SpinGroupError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpinGroup {
     pub name: SmolStr,
+    /// The lattice basis of the spin fiber's matrices.
+    pub spin_basis: Basis,
+    /// The lattice basis of the space fiber's matrices (and of momenta).
+    pub space_basis: Basis,
     pub elements: Vec<SpinGroupElem>,
 }
 
@@ -198,6 +197,16 @@ fn normalize(token: &str) -> String {
             other => other,
         })
         .collect()
+}
+
+/// The Cartesian operation `m` in the hexagonal basis `(a₁, a₂, c)` with `x ∥ a₁`, if it
+/// maps the hexagonal lattice to itself: `B⁻¹ m B` for `B = (a₁ a₂ c)`, `a₂ = (−½, √3/2, 0)`.
+/// That needs `m` to keep x, y and z axes apart (`diag(p, t, u)`); then `a₁ ↦ p a₁` and
+/// `a₂ ↦ ((t − p)/2) a₁ + t a₂`. `C₂x` becomes `C2_100_HEX`; `m_xy` and `C₄z` have none.
+fn to_hexagonal(m: &Mat3) -> Option<Mat3> {
+    let diagonal = (0..3).all(|i| (0..3).all(|j| i == j || m[i][j] == 0));
+    let (p, t, u) = (m[0][0], m[1][1], m[2][2]);
+    (diagonal && (t - p) % 2 == 0).then_some([[p, (t - p) / 2, 0], [0, t, 0], [0, 0, u]])
 }
 
 /// A proper rotation or mirror named in either slot.
@@ -220,13 +229,25 @@ fn named_operation(token: &str) -> Option<Mat3> {
 }
 
 impl SpinGroup {
-    /// The group generated by `generators`.
+    /// The group generated by `generators`, whose spin and space matrices are written in
+    /// `spin_basis` and `space_basis`.
     pub fn from_generators(
         name: impl Into<SmolStr>,
+        spin_basis: Basis,
+        space_basis: Basis,
         generators: &[SpinGroupElem],
     ) -> Result<Self, SpinGroupError> {
-        if let Some(bad) = generators.iter().find(|g| !g.is_physical()) {
-            return Err(SpinGroupError::Unphysical(bad.to_string()));
+        if let Some(bad) = generators
+            .iter()
+            .find(|g| !g.is_physical(spin_basis, space_basis))
+        {
+            let isometries =
+                spin_basis.is_isometry(&bad.spin) && space_basis.is_isometry(&bad.space);
+            return Err(if isometries {
+                SpinGroupError::Unphysical(bad.to_string())
+            } else {
+                SpinGroupError::MixedBasis(bad.to_string())
+            });
         }
         let elements = close_under_products(
             SpinGroupElem::IDENTITY,
@@ -237,13 +258,15 @@ impl SpinGroup {
         .ok_or(SpinGroupError::NotClosed)?;
         Ok(Self {
             name: name.into(),
+            spin_basis,
+            space_basis,
             elements,
         })
     }
 
     /// The diagonal embedding of a point group: spin and space locked, optionally with
     /// physical time reversal. This is the symmetry of a model with spin–orbit coupling
-    /// (a magnetic point group of type I or II).
+    /// (a magnetic point group of type I or II). Both fibers are in the group's basis.
     pub fn locked(name: impl Into<SmolStr>, group: &PointGroup, time_reversal: bool) -> Self {
         let mut gens: Vec<SpinGroupElem> = group
             .mats
@@ -253,7 +276,8 @@ impl SpinGroup {
         if time_reversal {
             gens.push(SpinGroupElem::time_reversal());
         }
-        Self::from_generators(name, &gens).expect("locked elements are physical and finite")
+        Self::from_generators(name, group.basis, group.basis, &gens)
+            .expect("locked elements are physical and finite")
     }
 
     /// Parse generators written in the surface syntax:
@@ -265,12 +289,16 @@ impl SpinGroup {
     /// A slot is a product of named operations (`E`, `C₂z`, `C₂x`, `C₂y`, `C₄z`,
     /// `m_x`, `m_y`, `m_z`, `m_xy`, `𝒫`); `C₂⊥` is a twofold spin rotation about an axis
     /// perpendicular to the collinear axis `z`. The space slot may instead name a point
-    /// group, standing for all its elements. `𝒯_s` reverses spin and `𝒯_r` marks the
+    /// group, standing for all its elements; naming a hexagonal or trigonal group puts
+    /// the space fiber in the hexagonal basis (`x ∥ a₁`), into which every Cartesian
+    /// operation that preserves the hexagonal lattice is converted (`C₂x`, `m_y`, `mmm`;
+    /// not `m_xy`, `C₄z`). `𝒯_s` reverses spin and `𝒯_r` marks the
     /// element antilinear; they must appear together. `spin rotations about z` stands
     /// for the continuous group, represented by its fourfold subgroup, which has the
     /// same invariants on tensors with at most one spin index.
     pub fn parse(name: impl Into<SmolStr>, text: &str) -> Result<Self, SpinGroupError> {
         let mut generators = Vec::new();
+        let mut slots = Vec::new();
         let mut rest = text;
         while let Some(open) = rest.find('[') {
             let Some(len) = rest[open..].find(']') else {
@@ -283,7 +311,36 @@ impl SpinGroup {
             else {
                 return Err(SpinGroupError::Syntax(format!("[{body}]")));
             };
-
+            slots.push((body, spin_text, space_text));
+        }
+        // A hexagonal or trigonal group in any space slot puts every space operation in
+        // its basis; a token that names an operation is that operation, not a group.
+        // Each group is built once (closing it computes its character table) and kept
+        // for the generator pass.
+        let mut groups: std::collections::BTreeMap<&str, PointGroup> = Default::default();
+        for token in slots
+            .iter()
+            .flat_map(|(_, _, space_text)| space_text.split_whitespace())
+        {
+            if !groups.contains_key(token)
+                && named_operation(&normalize(token)).is_none()
+                && let Some(group) = PointGroup::named(token)
+            {
+                groups.insert(token, group);
+            }
+        }
+        let space_basis = groups
+            .values()
+            .map(|group| group.basis)
+            .max()
+            .unwrap_or(Basis::Cartesian);
+        let in_basis = |token: &str, m: &Mat3| match space_basis {
+            Basis::Hexagonal => {
+                to_hexagonal(m).ok_or_else(|| SpinGroupError::MixedBasis(token.to_string()))
+            }
+            Basis::Cartesian => Ok(*m),
+        };
+        for (body, spin_text, space_text) in slots {
             let mut spin = IDENTITY;
             let mut spin_reversed = false;
             for token in spin_text.split_whitespace() {
@@ -309,11 +366,21 @@ impl SpinGroup {
                 if key == "Tr" {
                     antilinear = !antilinear;
                 } else if let Some(m) = named_operation(&key) {
+                    let m = in_basis(token, &m)?;
                     spaces = spaces.iter().map(|s| mat_mul(s, &m)).collect();
-                } else if let Some(group) = PointGroup::named(token) {
+                } else if let Some(group) = groups.get(token) {
+                    let mats = if group.basis == space_basis {
+                        group.mats.clone()
+                    } else {
+                        group
+                            .mats
+                            .iter()
+                            .map(|m| in_basis(token, m))
+                            .collect::<Result<Vec<_>, _>>()?
+                    };
                     spaces = spaces
                         .iter()
-                        .flat_map(|s| group.mats.iter().map(move |m| mat_mul(s, m)))
+                        .flat_map(|s| mats.iter().map(move |m| mat_mul(s, m)))
                         .collect();
                 } else {
                     return Err(SpinGroupError::UnknownOperation {
@@ -337,7 +404,7 @@ impl SpinGroup {
         if generators.is_empty() {
             return Err(SpinGroupError::Syntax(text.trim().to_string()));
         }
-        Self::from_generators(name, &generators)
+        Self::from_generators(name, Basis::Cartesian, space_basis, &generators)
     }
 
     pub fn order(&self) -> usize {
@@ -379,54 +446,131 @@ impl SpinGroup {
             } else {
                 spin
             };
-            sign != 0 && f.transform(&g.momentum()) == f.scale(&Rational::from_i64(sign))
+            sign != 0 && f.transform(&g.harmonic_action()) == f.scale(&Rational::from_i64(sign))
+        })
+    }
+
+    /// Whether every element fixes the Cartesian axis `axis` (0, 1, 2 for x, y, z) of a
+    /// `slot` index: then the component along it is mapped to itself, a decision the
+    /// group average over whole tensors cannot make. An antilinear element also
+    /// conjugates the coefficients of whatever carries the component, so it fixes nothing
+    /// here unless `time_reversal_fixed` says time reversal fixes that carrier: then the
+    /// element acts as its unitary part `g Θ⁻¹`.
+    pub fn fixes_axis(&self, slot: Slot, axis: u8, time_reversal_fixed: bool) -> bool {
+        let basis = match slot {
+            Slot::Spin => self.spin_basis,
+            Slot::Polar | Slot::Axial => self.space_basis,
+        };
+        // The axis in lattice coordinates, up to scale: ŷ ∝ a₁ + 2a₂ in the hexagonal basis.
+        let v: [i64; 3] = match (basis, axis) {
+            (Basis::Hexagonal, 1) => [1, 2, 0],
+            (_, 0) => [1, 0, 0],
+            (_, 1) => [0, 1, 0],
+            _ => [0, 0, 1],
+        };
+        self.elements.iter().all(|g| {
+            // On an operator time reversal fixes, `g` acts as its unitary part `g Θ⁻¹`.
+            let g = match (g.antilinear, time_reversal_fixed) {
+                (false, _) => *g,
+                (true, true) => g.compose(&SpinGroupElem::time_reversal()),
+                (true, false) => return false,
+            };
+            let m = slot.matrix(&g);
+            (0..3).all(|r| (0..3).map(|c| i64::from(m[r][c]) * v[c]).sum::<i64>() == v[r])
         })
     }
 
     /// `T-Select`: whether symmetry forces the combination `Σ c_I T_I` of components of
-    /// `quantity` to vanish. Each component is `(indices, coefficient)`, one index
-    /// (0, 1, 2 for x, y, z) per slot, response slots before field slots.
+    /// `quantity` to vanish. Each component is `(indices, coefficient)`, one Cartesian
+    /// index (0, 1, 2 for x, y, z) per slot, response slots before field slots.
+    ///
+    /// The group acts on lattice components, `T_cart = H^{⊗} T_lat` with `H` the basis
+    /// vectors of each slot's fiber. For the hexagonal basis `H` has the entry `√3/2`
+    /// (`ŷ · a₂`), so the functional splits as `f + √3 f′` with `f`, `f′` rational, by
+    /// the parity of the number of `y` indices; the invariant tensors have a rational
+    /// basis, so the combination vanishes on them exactly when both parts do.
     pub fn forbids(&self, quantity: &Quantity, combination: &[(Vec<u8>, Rational)]) -> bool {
         let rank = quantity.rank();
-        let split = quantity.transposition();
-        let acting: Vec<&SpinGroupElem> = self
-            .elements
+        let slots: Vec<Slot> = quantity.slots().collect();
+        let bases: Vec<Basis> = slots
             .iter()
-            .filter(|g| !g.antilinear || quantity.constrained_by_antilinear())
+            .map(|slot| match slot {
+                Slot::Spin => self.spin_basis,
+                Slot::Polar | Slot::Axial => self.space_basis,
+            })
             .collect();
-        // Sparse action of Σ_{g ∈ acting} ρ(g)ᵀ on `combination`: avoids allocating 3^rank × 3^rank.
-        // Note: `forbids` checks `P^T c = 0`, where `P_{j,i} = (1/|G|) Σ_g ρ(g)_{i,j}`, so
-        // `(P^T c)_j = (1/|G|) Σ_g Σ_k c_k ρ(g)_{I_k, j}`.
-        let mut accum: std::collections::BTreeMap<Vec<u8>, Rational> =
-            std::collections::BTreeMap::new();
+        let mut parts: [Functional; 2] = Default::default();
         for (index, c) in combination {
             assert_eq!(index.len(), rank, "one index per tensor slot");
             if c.is_zero() {
                 continue;
             }
-            for g in &acting {
-                let mut sign = quantity.scalar_sign(g);
-                // Invert the rotation/matrix action to find the unique `j` with ρ(g)_{index, j} != 0.
+            let mut terms: Vec<(Vec<u8>, Rational, bool)> = vec![(Vec::new(), c.clone(), false)];
+            for (&axis, &basis) in index.iter().zip(&bases) {
+                let column = cartesian_axis(basis, axis);
+                terms = terms
+                    .into_iter()
+                    .flat_map(|(lattice, c, root)| {
+                        column.iter().map(move |(j, h, sqrt3)| {
+                            let mut lattice = lattice.clone();
+                            lattice.push(*j);
+                            let mut c = &c * h;
+                            if root && *sqrt3 {
+                                c = &c * &Rational::from_i64(3);
+                            }
+                            (lattice, c, root ^ sqrt3)
+                        })
+                    })
+                    .collect();
+            }
+            for (lattice, c, root) in terms {
+                add_to(&mut parts[usize::from(root)], lattice, c);
+            }
+        }
+        parts
+            .iter()
+            .all(|f| self.annihilates_invariants(quantity, &slots, f))
+    }
+
+    /// Whether `Pᵀ f = 0` for the group average `P = (1/|G|) Σ_g ρ(g)` on lattice
+    /// components: `(Pᵀ f)_J ∝ Σ_g Σ_I f_I ρ(g)_{I, J}`, expanded sparsely over the
+    /// nonzero entries of each slot's matrix.
+    fn annihilates_invariants(&self, quantity: &Quantity, slots: &[Slot], f: &Functional) -> bool {
+        let split = quantity.transposition();
+        let mut accum = Functional::new();
+        for g in self
+            .elements
+            .iter()
+            .filter(|g| !g.antilinear || quantity.constrained_by_antilinear())
+        {
+            let sign = Rational::from_i64(i64::from(quantity.scalar_sign(g)));
+            let mats: Vec<Mat3> = slots.iter().map(|slot| slot.matrix(g)).collect();
+            for (index, c) in f {
                 let mut unrotated = index.clone();
                 if g.antilinear
                     && let Some(cut) = split
                 {
                     unrotated.rotate_right(cut);
                 }
-                let mut preimage = vec![0u8; rank];
-                for (slot, (kind, &row)) in quantity.slots().zip(&unrotated).enumerate() {
-                    let m = kind.matrix(g);
-                    let col = (0..3)
-                        .find(|&col| m[row as usize][col] != 0)
-                        .expect("an orthogonal matrix has no zero row");
-                    sign *= i32::from(m[row as usize][col]);
-                    preimage[slot] = col as u8;
+                let mut images: Vec<(Vec<u8>, Rational)> = vec![(Vec::new(), &sign * c)];
+                for (m, &row) in mats.iter().zip(&unrotated) {
+                    images = images
+                        .into_iter()
+                        .flat_map(|(cols, c)| {
+                            (0..3u8).filter_map(move |col| {
+                                let v = m[row as usize][col as usize];
+                                (v != 0).then(|| {
+                                    let mut cols = cols.clone();
+                                    cols.push(col);
+                                    (cols, &c * &Rational::from_i64(i64::from(v)))
+                                })
+                            })
+                        })
+                        .collect();
                 }
-                let delta = if sign > 0 { c.clone() } else { -c.clone() };
-                accum
-                    .entry(preimage)
-                    .and_modify(|v| *v = &*v + &delta)
-                    .or_insert(delta);
+                for (cols, c) in images {
+                    add_to(&mut accum, cols, c);
+                }
             }
         }
         accum.values().all(Rational::is_zero)
@@ -489,6 +633,26 @@ impl SpinGroup {
         }
         let dim = &total_trace / &Rational::from_i64(acting.len() as i64);
         dim.to_f64().round() as usize
+    }
+}
+
+/// A linear functional on tensor components, by component index.
+type Functional = std::collections::BTreeMap<Vec<u8>, Rational>;
+
+fn add_to(f: &mut Functional, index: Vec<u8>, c: Rational) {
+    f.entry(index).and_modify(|v| *v = &*v + &c).or_insert(c);
+}
+
+/// Row `axis` of the basis matrix `H` (`T_cart = H T_lat`): the lattice components a
+/// Cartesian component draws on, each as `(lattice index, coefficient, times √3)`.
+fn cartesian_axis(basis: Basis, axis: u8) -> Vec<(u8, Rational, bool)> {
+    let half = || Rational::new_i64(1, 2).expect("nonzero denominator");
+    match (basis, axis) {
+        (Basis::Cartesian, _) | (Basis::Hexagonal, 2) => vec![(axis, Rational::from_i64(1), false)],
+        // x̂ · a₁ = 1, x̂ · a₂ = −½.
+        (Basis::Hexagonal, 0) => vec![(0, Rational::from_i64(1), false), (1, -half(), false)],
+        // ŷ · a₂ = √3/2.
+        (Basis::Hexagonal, _) => vec![(1, half(), true)],
     }
 }
 
@@ -708,11 +872,15 @@ mod tests {
         assert!(g.contains(&SpinGroupElem::new(C2X, C4Z, false)));
         // It keeps σ_z and reverses k: (k, σ) ↦ (−k, σ).
         assert_eq!(effective_tr.spin[2][2], 1);
-        assert_eq!(effective_tr.momentum(), mat_neg(&IDENTITY));
+        assert_eq!(effective_tr.harmonic_action(), mat_neg(&IDENTITY));
         // Its square is linear and trivial; physical time reversal is broken.
         assert_eq!(effective_tr.compose(&effective_tr), SpinGroupElem::IDENTITY);
         assert!(g.has_antilinear() && !g.has_time_reversal());
-        assert!(g.elements.iter().all(SpinGroupElem::is_physical));
+        assert!(
+            g.elements
+                .iter()
+                .all(|e| e.is_physical(Basis::Cartesian, Basis::Cartesian))
+        );
 
         // 𝒯_s without 𝒯_r would reverse spin linearly; it is rejected, not composed.
         for bad in ["[𝒯_s ‖ E]", "[E ‖ 𝒯_r]", "[𝒯_s C₂⊥ ‖ C₄z]"] {
@@ -863,5 +1031,90 @@ mod tests {
         assert!(!c4v.forbids(&polar, &one(&[Z])));
         assert!(c4v.forbids(&polar, &one(&[X])));
         assert!(c4v.contains(&SpinGroupElem::locked(MX)));
+    }
+
+    /// Hexagonal groups act on lattice components; claims are still written in
+    /// Cartesian `x, y, z` and converted exactly, `√3` included.
+    #[test]
+    fn hexagonal_groups_decide_cartesian_components() {
+        let sigma = Quantity::conductivity();
+        let hall = vec![(vec![X, Y], q(1)), (vec![Y, X], q(-1))];
+        let shear = vec![(vec![X, Y], q(1)), (vec![Y, X], q(1))];
+        let anisotropy = vec![(vec![X, X], q(1)), (vec![Y, Y], q(-1))];
+        // A threefold axis makes the basal plane isotropic and leaves the Hall part.
+        let c3 = SpinGroup::locked("3", &PointGroup::named("3").unwrap(), false);
+        assert_eq!(c3.space_basis, Basis::Hexagonal);
+        assert!(c3.forbids(&sigma, &anisotropy));
+        assert!(c3.forbids(&sigma, &shear));
+        assert!(!c3.forbids(&sigma, &hall));
+        assert!(!c3.forbids(&sigma, &one(&[X, Y])));
+        assert!(c3.forbids(&sigma, &one(&[X, Z])));
+        assert_eq!(c3.independent_components(&sigma), 3);
+        // D6h with time reversal: σ_xx = σ_yy and σ_zz only.
+        let d6h = SpinGroup::locked("6/mmm1′", &PointGroup::named("6/mmm").unwrap(), true);
+        assert!(d6h.forbids(&sigma, &anisotropy));
+        assert!(d6h.forbids(&sigma, &hall));
+        assert!(!d6h.forbids(&sigma, &one(&[Y, Y])));
+        assert_eq!(d6h.independent_components(&sigma), 2);
+        // The second-order response of D3h: β_yyy = −β_yxx ≠ 0 and β_xxx = 0, with the
+        // twofold axes along the Cartesian x of −6m2's C₂ ⟂ a₁ (here y ⟂ x = a₁).
+        let d3h = SpinGroup::locked("-6m2", &PointGroup::named("-6m2").unwrap(), false);
+        let rank3 = Quantity::Expectation(TensorTy::new([Slot::Polar; 3]));
+        assert!(d3h.forbids(&rank3, &one(&[X, X, X])));
+        assert!(!d3h.forbids(&rank3, &one(&[Y, Y, Y])));
+        assert!(d3h.forbids(&rank3, &[(vec![Y, Y, Y], q(1)), (vec![Y, X, X], q(1))]));
+        assert_eq!(d3h.independent_components(&rank3), 1);
+        // A spin group in the hexagonal basis: a hexagonal space group with spin flips.
+        let g = SpinGroup::parse("G", "[E ‖ 6/mmm], [𝒯_s ‖ 𝒯_r]").unwrap();
+        assert_eq!((g.order(), g.space_basis), (48, Basis::Hexagonal));
+        // A fourfold axis cannot join a hexagonal group.
+        assert!(matches!(
+            SpinGroup::parse("bad", "[E ‖ 6/mmm], [E ‖ C₄z]"),
+            Err(SpinGroupError::MixedBasis(_))
+        ));
+        // Nor a Cartesian operation that is no hexagonal isometry: `m_xy` swaps x and y,
+        // which the hexagonal lattice does not allow (as a matrix in (a₁, a₂, c) it would
+        // be the mirror swapping a₁ and a₂, another plane). Nor a tetragonal group.
+        for bad in [
+            "[E ‖ 6/mmm], [E ‖ m_xy]",
+            "[E ‖ m_xy 6/mmm]",
+            "[E ‖ 6/mmm], [E ‖ 4/mmm]",
+        ] {
+            assert!(
+                matches!(
+                    SpinGroup::parse("bad", bad),
+                    Err(SpinGroupError::MixedBasis(_))
+                ),
+                "{bad}"
+            );
+        }
+        // Cartesian operations that preserve the lattice are converted, so redundant
+        // generators change nothing: C₂x is C2_100_HEX, mmm the orthohexagonal subgroup.
+        let g = SpinGroup::parse("G", "[E ‖ 6/mmm], [𝒯_s ‖ 𝒯_r m_z], [E ‖ 𝒫 C₂z]").unwrap();
+        assert_eq!(g.space_basis, Basis::Hexagonal);
+        let plain = SpinGroup::parse("G", "[E ‖ 6/mmm]").unwrap();
+        for redundant in [
+            "[E ‖ 6/mmm], [E ‖ C₂x]",
+            "[E ‖ C₂x 6/mmm]",
+            "[E ‖ 6/mmm], [E ‖ mmm]",
+        ] {
+            let g = SpinGroup::parse("G", redundant).unwrap();
+            assert_eq!(
+                (g.order(), g.space_basis),
+                (plain.order(), Basis::Hexagonal),
+                "{redundant}"
+            );
+        }
+        assert!(
+            SpinGroup::parse("G", "[E ‖ 6/mmm]")
+                .unwrap()
+                .contains(&SpinGroupElem::new(IDENTITY, pg::C2_100_HEX, false))
+        );
+        // A token naming an operation is that operation, and a spin slot names no
+        // space group: neither moves the space fiber into the hexagonal basis.
+        for cartesian in ["[E ‖ C3]", "[C3 ‖ C₂z]"] {
+            let g = SpinGroup::parse("G", cartesian).unwrap();
+            assert_eq!(g.space_basis, Basis::Cartesian, "{cartesian}");
+        }
     }
 }

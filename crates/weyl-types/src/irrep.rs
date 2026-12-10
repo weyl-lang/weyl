@@ -181,7 +181,8 @@ pub fn check_irrep_claim(
 }
 
 /// A real function on the Brillouin zone, `Σ_n a_n cos(n·k) + b_n sin(n·k)` with integer
-/// harmonics `n` (lattice vectors in units of the lattice constants).
+/// harmonics `n`: lattice vectors in lattice coordinates (Cartesian, or `(a₁, a₂, c)` for
+/// a hexagonal point group), with `k` in reciprocal-lattice coordinates.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LatticeHarmonic {
     /// `(n, is_sine) ↦ coefficient`; `n` is normalized so its first nonzero entry is
@@ -320,7 +321,10 @@ impl LatticeHarmonic {
         self.transform(lt)
     }
 
-    /// `(g·f)(k) = f(g⁻¹k)` for an orthogonal integer matrix `g`.
+    /// `(g·f)(k) = f(gᵀk)`, sending each harmonic `n ↦ g n`, for an integer matrix `g`
+    /// acting on lattice coordinates (any [`Basis`](weyl_topo::point_group::Basis)). Momenta
+    /// in reciprocal-lattice coordinates transform by `g_k = (g⁻¹)ᵀ`, so this is the
+    /// natural action `f ↦ f ∘ g_k⁻¹`; for an orthogonal `g` it is `f(g⁻¹k)`.
     pub fn transform(&self, g: &Mat3) -> Self {
         let mut out = Self::zero();
         for ((n, sine), c) in &self.terms {
@@ -401,6 +405,30 @@ mod tests {
 
     fn q(n: i64) -> Rational {
         Rational::from_i64(n)
+    }
+
+    #[test]
+    fn hexagonal_harmonics_fall_into_the_irreps_of_6_mmm() {
+        // Nearest-neighbour harmonics on the triangular lattice, n in lattice coordinates.
+        let g = Arc::new(PointGroup::named("6/mmm").unwrap());
+        let one = Rational::from_i64(1);
+        let cos = |n| LatticeHarmonic::cos(n, one.clone());
+        let sin = |n| LatticeHarmonic::sin(n, one.clone());
+        let s_wave = cos([1, 0, 0]).add(&cos([0, 1, 0])).add(&cos([1, 1, 0]));
+        assert_eq!(
+            s_wave.irrep_content(&g).unwrap().to_string(),
+            "A1g of 6/mmm"
+        );
+        // The f-wave sin(k·a₁) + sin(k·a₂) − sin(k·(a₁ + a₂)) ~ x³ − 3xy², with C₂′ ‖ x.
+        let f_wave = sin([1, 0, 0]).add(&sin([0, 1, 0])).sub(&sin([1, 1, 0]));
+        let content = f_wave.irrep_content(&g).unwrap().to_string();
+        assert_eq!(content, "B1u of 6/mmm");
+        // cos(k·a₁) − cos(k·a₂) is one partner of the d-wave pair E2g.
+        let d_wave = cos([1, 0, 0]).sub(&cos([0, 1, 0]));
+        assert_eq!(
+            d_wave.irrep_content(&g).unwrap().to_string(),
+            "E2g of 6/mmm"
+        );
     }
 
     #[test]

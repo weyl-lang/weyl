@@ -391,9 +391,16 @@ pub struct ConservedSummary {
     pub hamiltonian: SmolStr,
     pub family: SmolStr,
     pub conserved_rows: Vec<i32>,
+    /// Rows a term demonstrably breaks (see `broken_by`).
     pub broken_rows: Vec<i32>,
+    /// Rows neither shown conserved nor demonstrably broken (see `undecided_by`).
+    #[serde(default)]
+    pub undecided_rows: Vec<i32>,
     /// `(row, term)` pairs that break the family.
     pub broken_by: Vec<(i32, SmolStr)>,
+    /// `(row, term)` pairs whose term has undecided grade, so the row is not claimed conserved.
+    #[serde(default)]
+    pub undecided_by: Vec<(i32, SmolStr)>,
 }
 
 impl HirModule {
@@ -556,6 +563,20 @@ pub enum GivenIdentity {
     /// Majorana modes `γ_i = γ†_i` (`γ : Majorana on vertices(Λ)`).
     MajoranaField {
         on_sites: SmolStr,
+    },
+    /// Spin-`S` operators `Sᵃ_i` (`a = x, y, z, +, −`) for `S ≥ 1`
+    /// (`S : spin-1 on vertices(Λ)`); spin-½ fields are qubits.
+    SpinField {
+        on_sites: SmolStr,
+        /// `2S`.
+        two_s: u16,
+        /// Physical identity of the field (axial, 𝒯-odd, 𝒫-even unless declared).
+        identity: Option<weyl_types::StrictIndices>,
+    },
+    /// ℤ_N parafermions `χ_i`, `χ_j χ_k = ω χ_k χ_j` (`χ : ℤ_3 parafermion on vertices(Λ)`).
+    ParafermionField {
+        on_sites: SmolStr,
+        n: u32,
     },
     QubitField {
         on_sites: SmolStr,

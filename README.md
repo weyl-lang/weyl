@@ -91,8 +91,7 @@ Version 0.1.0 is a preview. These workflows run end to end and are covered by te
 
 Known limits of this version: symbolic Hamiltonian lattices are square lattices and finite
 chains; Schrieffer–Wolff clusters are one-dimensional with at most 16 fermion modes;
-momentum-space band derivation covers quadratic fermion Hamiltonians; point groups are the
-subgroups of m-3m. The documentation marks every feature that is designed but not
+momentum-space band derivation covers quadratic fermion Hamiltonians. The documentation marks every feature that is designed but not
 implemented with a *Draft* badge.
 
 ## Install

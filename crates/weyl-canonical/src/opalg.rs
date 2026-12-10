@@ -26,8 +26,10 @@ pub trait Monomial: Clone + Ord {
     /// Terms may repeat; the caller collects them.
     fn mul_into(&self, rhs: &Self, out: &mut Vec<(Self, CRational)>);
 
-    /// `self† = coefficient · monomial`.
-    fn adjoint(&self) -> (Self, CRational);
+    /// `self†` in normal form, appended to `out` as `(monomial, coefficient)` terms. Most
+    /// algebras give one term; one whose phases are not in `ℚ(i)` (ℤ_N parafermions)
+    /// expands the conjugate phase in its basis.
+    fn adjoint_into(&self, out: &mut Vec<(Self, CRational)>);
 
     /// ℤ₂ parity of the monomial (fermion parity; `Even` for bosonic algebras). Every term
     /// of a product has the product of the parities.
@@ -280,9 +282,13 @@ impl<W: Monomial> OperatorAlgebra for Poly<W> {
 
     fn adjoint(&self) -> Self {
         let mut out = Self::zero();
+        let mut scratch = Vec::new();
         for (w, c) in &self.terms {
-            let (adj, k) = w.adjoint();
-            out.add_term(adj, &(&c.conj() * &k));
+            w.adjoint_into(&mut scratch);
+            let c = c.conj();
+            for (adj, k) in scratch.drain(..) {
+                out.add_term(adj, &(&c * &k));
+            }
         }
         out
     }
@@ -335,13 +341,26 @@ impl<A: Monomial, B: Monomial> Monomial for Tensor<A, B> {
         }
     }
 
-    fn adjoint(&self) -> (Self, CRational) {
+    fn adjoint_into(&self, out: &mut Vec<(Self, CRational)>) {
         // (a ⊗ b)† = b† a† = (−1)^{|a||b|} a† ⊗ b†.
-        let (a, ca) = self.0.adjoint();
-        let (b, cb) = self.1.adjoint();
-        let c = &ca * &cb;
+        let (mut left, mut right) = (Vec::new(), Vec::new());
+        self.0.adjoint_into(&mut left);
+        self.1.adjoint_into(&mut right);
         let odd = self.0.grade() == Grade::Odd && self.1.grade() == Grade::Odd;
-        (Self(a, b), if odd { -c } else { c })
+        if left.len() == 1 && right.len() == 1 {
+            // Every species but ℤ_N parafermions: one term, moved rather than cloned.
+            let (a, ca) = left.pop().expect("one term");
+            let (b, cb) = right.pop().expect("one term");
+            let c = &ca * &cb;
+            out.push((Self(a, b), if odd { -c } else { c }));
+            return;
+        }
+        for (a, ca) in &left {
+            for (b, cb) in &right {
+                let c = ca * cb;
+                out.push((Self(a.clone(), b.clone()), if odd { -c } else { c }));
+            }
+        }
     }
 
     fn grade(&self) -> Grade {
@@ -467,8 +486,8 @@ impl Monomial for ParamWord {
         out.push((Self { powers }, CRational::one()));
     }
 
-    fn adjoint(&self) -> (Self, CRational) {
-        (self.clone(), CRational::one())
+    fn adjoint_into(&self, out: &mut Vec<(Self, CRational)>) {
+        out.push((self.clone(), CRational::one()));
     }
 
     fn grade(&self) -> Grade {

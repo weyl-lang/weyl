@@ -1,9 +1,9 @@
 //! Operator algebras beyond Pauli as type-level citizens:
-//! Majorana, CAR, CCR and `Qudit<G>`.
+//! Majorana, CAR, CCR, `Spin<S>`, ℤ_N parafermions and `Qudit<G>`.
 //!
-//! Pauli and Majorana monomials have a pure-phase exchange law, so their Hermiticity
-//! and commutation follow from a grade and a bicharacter. CAR, CCR and non-abelian
-//! group qudits do not: on overlapping support the typing rules ask for the normal
+//! Pauli, Majorana and parafermion monomials have a pure-phase exchange law, so their
+//! Hermiticity and commutation follow from a grade and a bicharacter. CAR, CCR,
+//! `Spin<S>` beyond `S = ½` and non-abelian group qudits do not: on overlapping support the typing rules ask for the normal
 //! form. [`LocalOp`] is that normal form on the symbolic support of an expression, and
 //! the functions here are the normal-form halves of `T-Mul`, `T-Comm` and `T-Ham`:
 //! they *decide* Hermiticity, parity and vanishing commutators instead of
@@ -13,7 +13,8 @@ use std::fmt;
 
 use smol_str::SmolStr;
 use weyl_canonical::{
-    BosePoly, CRational, FermiPoly, Grade, MajoranaPoly, OperatorAlgebra, PauliPoly,
+    BosePoly, CRational, FermiPoly, Grade, MajoranaPoly, OperatorAlgebra, ParafermionPoly,
+    PauliPoly, SpinPoly, gauss_to_cyclotomic,
 };
 use weyl_num::Cyclotomic;
 use weyl_syntax::{DiagCode, Diagnostic, Span};
@@ -33,6 +34,11 @@ pub enum AlgebraKind {
     Car,
     /// `[a_i, a_j†] = δ_ij`.
     Ccr,
+    /// `Spin<S>` (carrying `2S`, when one `S` is shown: a scalar or an operator on sites
+    /// of different spins has none): `[Sᵃ, Sᵇ] = i ε_abc Sᶜ`, `S·S = S(S+1)`.
+    Spin(Option<u16>),
+    /// ℤ_N parafermions (carrying `N`): `χ_j χ_k = ω χ_k χ_j` for `j < k`, `χ^N = 1`.
+    Parafermion(u32),
     /// The group algebra `C[G]` on each edge, with shifts `L^h` and projectors `δ_k`.
     GroupQudit(SmolStr),
 }
@@ -41,9 +47,11 @@ impl AlgebraKind {
     /// The algebra a local space carries by default.
     pub fn of_space(space: SpaceKind) -> Option<Self> {
         match space {
-            SpaceKind::Qubit | SpaceKind::SpinHalf => Some(Self::Pauli),
+            SpaceKind::Qubit => Some(Self::Pauli),
+            SpaceKind::Spin(two_s) => Some(Self::Spin(Some(two_s))),
             SpaceKind::Fermion => Some(Self::Car),
             SpaceKind::Boson(_) => Some(Self::Ccr),
+            SpaceKind::Parafermion(n) => Some(Self::Parafermion(n)),
             SpaceKind::Qudit(_) => None,
         }
     }
@@ -51,12 +59,12 @@ impl AlgebraKind {
     /// Whether two monomials always commute up to a phase, so that the bicharacter
     /// decides commutation and Hermiticity without a normal form.
     pub fn has_pure_phase_exchange(&self) -> bool {
-        matches!(self, Self::Pauli | Self::Majorana)
+        matches!(self, Self::Pauli | Self::Majorana | Self::Parafermion(_))
     }
 
     /// Whether the algebra has a fermion parity (odd elements anticommute at a distance).
     pub fn is_fermionic(&self) -> bool {
-        matches!(self, Self::Majorana | Self::Car)
+        matches!(self, Self::Majorana | Self::Car | Self::Parafermion(2))
     }
 
     /// The defining relations, for diagnostics and `weylc explain`.
@@ -66,6 +74,15 @@ impl AlgebraKind {
             Self::Majorana => &["γᵢ γⱼ + γⱼ γᵢ = 2δᵢⱼ", "γᵢ† = γᵢ"],
             Self::Car => &["{cᵢ, cⱼ†} = δᵢⱼ", "{cᵢ, cⱼ} = 0"],
             Self::Ccr => &["[aᵢ, aⱼ†] = δᵢⱼ", "[aᵢ, aⱼ] = 0"],
+            Self::Spin(_) => &[
+                "[Sˣ, Sʸ] = iSᶻ (cyclic), S± = Sˣ ± iSʸ",
+                "Sˣ² + Sʸ² + Sᶻ² = S(S+1)",
+                "(S⁺)^{2S+1} = 0",
+            ],
+            Self::Parafermion(_) => &[
+                "χⱼ χₖ = ω χₖ χⱼ (j < k), ω = e^{2πi/N}",
+                "χⱼ^N = 1, χⱼ† = χⱼ^{N−1}",
+            ],
             Self::GroupQudit(_) => &["Lᵍ Lʰ = Lᵍʰ", "δ_g δ_h = δ_{g,h} δ_g", "Lʰ δ_k = δ_{hk} Lʰ"],
         }
     }
@@ -78,6 +95,10 @@ impl fmt::Display for AlgebraKind {
             Self::Majorana => write!(f, "Majorana"),
             Self::Car => write!(f, "fermion (CAR)"),
             Self::Ccr => write!(f, "boson (CCR)"),
+            Self::Spin(Some(two_s)) if two_s % 2 == 0 => write!(f, "Spin<{}>", two_s / 2),
+            Self::Spin(Some(two_s)) => write!(f, "Spin<{two_s}/2>"),
+            Self::Spin(None) => write!(f, "spin"),
+            Self::Parafermion(n) => write!(f, "ℤ_{n} parafermion"),
             Self::GroupQudit(g) => write!(f, "Qudit<{g}>"),
         }
     }
@@ -90,6 +111,8 @@ pub enum LocalOp {
     Majorana(MajoranaPoly),
     Fermi(FermiPoly),
     Bose(BosePoly),
+    Spin(SpinPoly),
+    Parafermion(ParafermionPoly),
     Qudit(GroupQuditOp),
 }
 
@@ -109,6 +132,16 @@ pub struct Refinements {
     pub projector: bool,
 }
 
+/// Whether every site of the two spin polynomials carries one spin `S`, within each
+/// polynomial and across both.
+fn spins_agree(x: &SpinPoly, y: &SpinPoly) -> bool {
+    let mut spins = std::collections::BTreeMap::new();
+    x.terms()
+        .chain(y.terms())
+        .flat_map(|(w, _)| w.factors())
+        .all(|f| *spins.entry(f.site).or_insert(f.two_s) == f.two_s)
+}
+
 macro_rules! same_algebra {
     ($a:expr, $b:expr, |$x:ident, $y:ident| $body:expr) => {
         match ($a, $b) {
@@ -116,6 +149,12 @@ macro_rules! same_algebra {
             (LocalOp::Majorana($x), LocalOp::Majorana($y)) => Some(LocalOp::Majorana($body)),
             (LocalOp::Fermi($x), LocalOp::Fermi($y)) => Some(LocalOp::Fermi($body)),
             (LocalOp::Bose($x), LocalOp::Bose($y)) => Some(LocalOp::Bose($body)),
+            (LocalOp::Spin($x), LocalOp::Spin($y)) if spins_agree($x, $y) => {
+                Some(LocalOp::Spin($body))
+            }
+            (LocalOp::Parafermion($x), LocalOp::Parafermion($y)) if $x.order() == $y.order() => {
+                Some(LocalOp::Parafermion($body))
+            }
             (LocalOp::Qudit($x), LocalOp::Qudit($y)) if $x.group == $y.group => {
                 Some(LocalOp::Qudit($body))
             }
@@ -131,6 +170,8 @@ macro_rules! each_algebra {
             LocalOp::Majorana($x) => $body,
             LocalOp::Fermi($x) => $body,
             LocalOp::Bose($x) => $body,
+            LocalOp::Spin($x) => $body,
+            LocalOp::Parafermion($x) => $body,
             LocalOp::Qudit($x) => $body,
         }
     };
@@ -143,6 +184,14 @@ impl LocalOp {
             Self::Majorana(_) => AlgebraKind::Majorana,
             Self::Fermi(_) => AlgebraKind::Car,
             Self::Bose(_) => AlgebraKind::Ccr,
+            Self::Spin(x) => {
+                let mut spins = x
+                    .terms()
+                    .flat_map(|(w, _)| w.factors().iter().map(|f| f.two_s));
+                let first = spins.next();
+                AlgebraKind::Spin(first.filter(|&s| spins.all(|t| t == s)))
+            }
+            Self::Parafermion(x) => AlgebraKind::Parafermion(x.order()),
             Self::Qudit(op) => AlgebraKind::GroupQudit(SmolStr::new(&op.group.name)),
         }
     }
@@ -174,6 +223,8 @@ impl LocalOp {
             Self::Majorana(x) => Self::Majorana(x.neg()),
             Self::Fermi(x) => Self::Fermi(x.neg()),
             Self::Bose(x) => Self::Bose(x.neg()),
+            Self::Spin(x) => Self::Spin(x.neg()),
+            Self::Parafermion(x) => Self::Parafermion(x.neg()),
             Self::Qudit(x) => Self::Qudit(x.neg()),
         }
     }
@@ -184,6 +235,8 @@ impl LocalOp {
             Self::Majorana(x) => Self::Majorana(x.adjoint()),
             Self::Fermi(x) => Self::Fermi(x.adjoint()),
             Self::Bose(x) => Self::Bose(x.adjoint()),
+            Self::Spin(x) => Self::Spin(x.adjoint()),
+            Self::Parafermion(x) => Self::Parafermion(x.adjoint()),
             Self::Qudit(x) => Self::Qudit(x.adjoint()),
         }
     }
@@ -195,6 +248,13 @@ impl LocalOp {
             (Self::Majorana(x), LocalScalar::Gauss(c)) => Self::Majorana(x.scale(c)),
             (Self::Fermi(x), LocalScalar::Gauss(c)) => Self::Fermi(x.scale(c)),
             (Self::Bose(x), LocalScalar::Gauss(c)) => Self::Bose(x.scale(c)),
+            (Self::Spin(x), LocalScalar::Gauss(c)) => Self::Spin(x.scale(c)),
+            (Self::Parafermion(x), LocalScalar::Gauss(c)) => {
+                Self::Parafermion(x.scale(&gauss_to_cyclotomic(x.field(), c)?))
+            }
+            (Self::Parafermion(x), LocalScalar::Cyclotomic(c)) => {
+                Self::Parafermion(x.scale(&x.lift(c)?))
+            }
             (Self::Qudit(x), LocalScalar::Cyclotomic(c)) => Self::Qudit(x.scale(c)),
             _ => return None,
         })
@@ -209,11 +269,25 @@ impl LocalOp {
     }
 
     /// The fermion parity shared by all terms; `None` if the operator mixes parities.
+    /// ℤ₂ parafermions are Majorana modes, graded by their charge; for N > 2 a ℤ_N charge
+    /// is not a fermion parity, and [`LocalOp::zn_charged`] reports it.
     pub fn grade(&self) -> Option<Grade> {
         match self {
             Self::Majorana(x) => x.grade(),
             Self::Fermi(x) => x.grade(),
-            Self::Pauli(_) | Self::Bose(_) | Self::Qudit(_) => Some(Grade::Even),
+            Self::Parafermion(x) if x.order() > 2 => Some(Grade::Even),
+            Self::Parafermion(x) => x
+                .charge()
+                .map(|q| if q == 0 { Grade::Even } else { Grade::Odd }),
+            Self::Pauli(_) | Self::Bose(_) | Self::Spin(_) | Self::Qudit(_) => Some(Grade::Even),
+        }
+    }
+
+    /// The `N` of a ℤ_N parafermion operator (N > 2) with a term of nonzero charge.
+    pub fn zn_charged(&self) -> Option<u32> {
+        match self {
+            Self::Parafermion(x) if x.order() > 2 && x.charge() != Some(0) => Some(x.order()),
+            _ => None,
         }
     }
 
@@ -305,14 +379,23 @@ pub fn check_hermitian_normal_form(name: &str, nf: &LocalOp, span: Span) -> Resu
         )
         .with_help("add the Hermitian conjugate of each term (`+ h.c.`)"));
     }
-    if nf.grade() != Some(Grade::Even) {
-        return Err(Diagnostic::error(
-            DiagCode::E0305,
-            format!("`{name}` contains a fermion-parity-odd term"),
+    let (what, label) = if let Some(n) = nf.zn_charged() {
+        (
+            format!("a ℤ_{n}-charged term"),
+            format!("nonzero ℤ_{n} charge"),
         )
-        .with_primary_label(span, "odd fermion parity"));
-    }
-    Ok(())
+    } else if nf.grade() != Some(Grade::Even) {
+        (
+            "a fermion-parity-odd term".to_string(),
+            "odd fermion parity".to_string(),
+        )
+    } else {
+        return Ok(());
+    };
+    Err(
+        Diagnostic::error(DiagCode::E0305, format!("`{name}` contains {what}"))
+            .with_primary_label(span, label),
+    )
 }
 
 /// `claim U : unitary` / `claim P : projector` / `claim S : anti-Hermitian` against the
@@ -491,5 +574,82 @@ mod tests {
         // Operators of different algebras do not multiply without a tensor product.
         assert!(shift.mul(&a).is_none());
         assert_eq!(commutator_vanishes(&shift, &a, false), None);
+    }
+
+    #[test]
+    fn spin_s_and_parafermions_are_decided_by_normal_form() {
+        use weyl_canonical::SpinComponent as C;
+        // Spin 1: the Heisenberg bond and the single-ion anisotropy are Hamiltonians;
+        // S⁺ alone is not Hermitian, and Sᶻ does not commute with Sˣ on the same site.
+        let s = |i, c| LocalOp::Spin(SpinPoly::spin(i, 2, c));
+        let bond = [C::X, C::Y, C::Z]
+            .into_iter()
+            .map(|c| s(0, c).mul(&s(1, c)).unwrap())
+            .reduce(|a, b| a.add(&b).unwrap())
+            .unwrap();
+        assert!(check_hermitian_normal_form("H", &bond, Span::dummy()).is_ok());
+        let d = s(0, C::Z).mul(&s(0, C::Z)).unwrap();
+        assert!(check_hermitian_normal_form("D", &d, Span::dummy()).is_ok());
+        assert_eq!(s(0, C::Plus).herm(), Herm::Gen);
+        assert_eq!(
+            commutator_vanishes(&s(0, C::Z), &s(0, C::X), false),
+            Some(false)
+        );
+        assert_eq!(
+            commutator_vanishes(&s(0, C::Z), &s(1, C::X), false),
+            Some(true)
+        );
+        assert_eq!(bond.kind(), AlgebraKind::Spin(Some(2)));
+        assert_eq!(bond.kind().to_string(), "Spin<1>");
+        assert_eq!(
+            AlgebraKind::of_space(SpaceKind::Spin(3)),
+            Some(AlgebraKind::Spin(Some(3)))
+        );
+        assert!(!AlgebraKind::Spin(Some(2)).has_pure_phase_exchange());
+        // One site cannot carry two spins: spin 1 and spin 3/2 on site 0 do not combine.
+        let s32 = LocalOp::Spin(SpinPoly::spin(0, 3, C::Z));
+        assert_eq!(s(0, C::Z).mul(&s32), None);
+        assert_eq!(commutator_vanishes(&s(0, C::Z), &s32, false), None);
+        assert!(s(1, C::Z).mul(&s32).is_some());
+        // A scalar, or an operator on sites of different spins, shows no single S.
+        assert_eq!(
+            s(1, C::Z).mul(&s32).unwrap().kind(),
+            AlgebraKind::Spin(None)
+        );
+        assert_eq!(
+            s(0, C::Z).sub(&s(0, C::Z)).unwrap().kind(),
+            AlgebraKind::Spin(None)
+        );
+
+        // ℤ₃ parafermions: the clock bond χ₀† χ₁ + h.c. is a neutral Hamiltonian;
+        // χ + χ† is Hermitian but charged.
+        let chi = |j| LocalOp::Parafermion(ParafermionPoly::generator(3, j));
+        let hop = chi(0).adjoint().mul(&chi(1)).unwrap();
+        let h = hop.add(&hop.adjoint()).unwrap();
+        assert!(check_hermitian_normal_form("H", &h, Span::dummy()).is_ok());
+        let charged = chi(0).add(&chi(0).adjoint()).unwrap();
+        assert_eq!(charged.herm(), Herm::Herm);
+        let err = check_hermitian_normal_form("H", &charged, Span::dummy()).unwrap_err();
+        assert_eq!(err.code, DiagCode::E0305);
+        assert!(err.message.contains("ℤ_3"));
+        // A ℤ₃ charge is not a fermion parity; a ℤ₂ parafermion is a Majorana mode.
+        assert_eq!(charged.grade(), Some(Grade::Even));
+        assert_eq!(charged.zn_charged(), Some(3));
+        let majorana = LocalOp::Parafermion(ParafermionPoly::generator(2, 0));
+        assert_eq!(majorana.grade(), Some(Grade::Odd));
+        assert_eq!(majorana.zn_charged(), None);
+        // A Gaussian scalar lifts into ℚ(ζ₁₂): i(hop − hop†) is Hermitian.
+        let ih = hop
+            .sub(&hop.adjoint())
+            .unwrap()
+            .scale(&LocalScalar::Gauss(CRational::i()))
+            .unwrap();
+        assert_eq!(ih.herm(), Herm::Herm);
+        assert!(AlgebraKind::Parafermion(3).has_pure_phase_exchange());
+        assert!(
+            chi(0)
+                .mul(&LocalOp::Parafermion(ParafermionPoly::generator(4, 0)))
+                .is_none()
+        );
     }
 }

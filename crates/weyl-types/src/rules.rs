@@ -41,11 +41,31 @@ pub fn synth_fermion_gen(
     site_label: impl Into<SmolStr>,
     region: RegionClassId,
 ) -> Typed {
+    synth_mode_gen(
+        interner,
+        alg,
+        Reps::fermion_mode(),
+        offset,
+        site_label,
+        region,
+    )
+}
+
+/// `T-Gen` for a mode generator of any species: a general single-site operator carrying
+/// the species' representation content `reps` (its algebra factor and parity).
+pub fn synth_mode_gen(
+    interner: &mut TypeInterner,
+    alg: AlgId,
+    reps: Reps,
+    offset: CellOffset,
+    site_label: impl Into<SmolStr>,
+    region: RegionClassId,
+) -> Typed {
     let op = OpTy {
         alg,
         supp: SuppTemplate::single(region, offset, site_label.into()),
         herm: Herm::Gen,
-        reps: Reps::fermion_mode(),
+        reps,
     };
     let id = interner.intern_op(op);
     Typed::exact(Ty::op(id))

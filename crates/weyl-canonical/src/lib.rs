@@ -1,20 +1,27 @@
 //! Canonical normal-form operator algebras: Pauli, Majorana, CAR and CCR words, and the
-//! polynomial algebra [`Poly`] over any of them.
+//! polynomial algebra [`Poly`] over any of them; `Spin<S>` words and ℤ_N parafermions.
 
 pub mod algebra;
 pub mod boson;
 pub mod fermion;
 pub mod opalg;
+pub mod parafermion;
 pub mod pauli;
 pub mod scalar;
+pub mod spin;
 pub mod symplectic;
 
 pub use algebra::{Grade, GradedAlgebra, Phase, WordBuf};
 pub use boson::{BoseFactor, BosePoly, BoseWord};
 pub use fermion::{FermiPoly, FermiWord, MajoranaAlgebra, MajoranaPoly, MajoranaWord};
 pub use opalg::{Monomial, OperatorAlgebra, ParamWord, Poly, Tensor};
+pub use parafermion::{
+    MAX_PARAFERMION_ORDER, ParaPoly, ParaWord, ParafermionPoly, ParafermionWord,
+    gauss_to_cyclotomic, parafermion_field,
+};
 pub use pauli::{PauliAlgebra, PauliAxis, PauliPoly, PauliWord};
 pub use scalar::CRational;
+pub use spin::{MAX_TWO_S, SpinComponent, SpinFactor, SpinPoly, SpinWord};
 pub use symplectic::{
     GeneratorRelation, SymplecticElimination, SymplecticError, SymplecticVec,
     f2_gaussian_elimination,

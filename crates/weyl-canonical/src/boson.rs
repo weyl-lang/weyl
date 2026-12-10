@@ -132,7 +132,7 @@ impl Monomial for BoseWord {
         );
     }
 
-    fn adjoint(&self) -> (Self, CRational) {
+    fn adjoint_into(&self, out: &mut Vec<(Self, CRational)>) {
         let factors = self
             .factors
             .iter()
@@ -142,7 +142,7 @@ impl Monomial for BoseWord {
                 ann: f.cre,
             })
             .collect();
-        (Self { factors }, CRational::one())
+        out.push((Self { factors }, CRational::one()));
     }
 
     fn grade(&self) -> Grade {

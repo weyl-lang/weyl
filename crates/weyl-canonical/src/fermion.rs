@@ -162,9 +162,9 @@ impl Monomial for MajoranaWord {
         out.push((word, CRational::from_phase(phase)));
     }
 
-    fn adjoint(&self) -> (Self, CRational) {
+    fn adjoint_into(&self, out: &mut Vec<(Self, CRational)>) {
         let (phase, word) = self.adjoint_word();
-        (word, CRational::from_phase(phase))
+        out.push((word, CRational::from_phase(phase)));
     }
 
     fn grade(&self) -> Grade {
@@ -297,7 +297,7 @@ impl Monomial for FermiWord {
         out.extend(current.into_iter().map(|(w, neg)| (w, sign(neg))));
     }
 
-    fn adjoint(&self) -> (Self, CRational) {
+    fn adjoint_into(&self, out: &mut Vec<(Self, CRational)>) {
         // (c†_A c_B)† = c†_{B reversed} c_{A reversed}; each reversal of k factors costs
         // (−1)^{k(k−1)/2}.
         let rev = |k: usize| (k * k.saturating_sub(1) / 2) % 2 == 1;
@@ -305,7 +305,7 @@ impl Monomial for FermiWord {
             cre: self.ann.clone(),
             ann: self.cre.clone(),
         };
-        (word, sign(rev(self.cre.len()) ^ rev(self.ann.len())))
+        out.push((word, sign(rev(self.cre.len()) ^ rev(self.ann.len()))));
     }
 
     fn grade(&self) -> Grade {
