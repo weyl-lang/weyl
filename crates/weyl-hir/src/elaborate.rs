@@ -129,6 +129,8 @@ fn elaborate_core(
         primary_qubit: None,
         band_functions: FxHashMap::default(),
         momentum_binders: std::cell::RefCell::default(),
+        cartesian_ky: std::cell::Cell::default(),
+        cartesian_ky_bands: rustc_hash::FxHashSet::default(),
         mode_fields: Vec::new(),
         sites_wrap: std::cell::RefCell::default(),
     };
@@ -417,6 +419,13 @@ struct Elaborator {
     band_functions: FxHashMap<SmolStr, (SmolStr, Option<SmolStr>)>,
     /// Momenta bound by the quadratic form being read (`Σ_q` over a Brillouin zone).
     momentum_binders: std::cell::RefCell<Vec<SmolStr>>,
+    /// Set while reading a momentum function that names a Cartesian `k_y`. Harmonics are
+    /// read in lattice coordinates, where the second component is `k·a₂`; that is `k_y a`
+    /// on a Cartesian lattice but not on a hexagonal one, so claims decided in the
+    /// hexagonal basis refuse such functions (`k_1`, `k_2`, `k_3` name `k·a_i` anywhere).
+    cartesian_ky: std::cell::Cell<bool>,
+    /// Quadratic operators whose band structure was read with a Cartesian `k_y`.
+    cartesian_ky_bands: rustc_hash::FxHashSet<SmolStr>,
     /// The declared mode fields (fermion, boson, Majorana, spin-S, ℤ_N parafermion) in
     /// declaration order.
     mode_fields: Vec<(SmolStr, fermi::Species)>,
@@ -892,13 +901,8 @@ impl Elaborator {
                 "chain" | "ring" | "dimer" | "trimer" | "tetramer" | "cluster"
             )
         });
-        let (kind, identity) = if let Some(clause) = states::response_clause(&type_desc) {
-            (
-                Kind::State,
-                GivenIdentity::Response {
-                    clause: clause.into(),
-                },
-            )
+        let (kind, identity) = if let Some(clause) = states::response_declaration(&type_desc) {
+            (Kind::State, GivenIdentity::Response { clause })
         } else if matches!(lower.as_str(), "sector" | "symmetry sector") {
             (Kind::Sector, GivenIdentity::Other(type_desc))
         } else if let Some(model) = morphism::model_description(&type_desc) {
@@ -1157,7 +1161,7 @@ impl Elaborator {
                         )
                         .with_primary_label(stmt.span(self.file), "invalid spin-group generator")
                         .with_help(
-                            "write each generator as `[spin ‖ space]`, e.g. `[C₂⊥ ‖ C₄z]` or `[𝒯_s C₂⊥ ‖ 𝒯_r]`",
+                            "write each generator as `[spin ‖ space]`, e.g. `[C₂x ‖ C₄z]` or `[𝒯_s C₂⊥ ‖ 𝒯_r]` (with `spin rotations about z`)",
                         ),
                     );
                     weyl_types::SymmetrySpec {
@@ -1637,11 +1641,17 @@ impl Elaborator {
             );
             // Fermion expressions: Hermiticity and parity come from the normal form
             // (overlapping-support clause of T-Mul), not from the bicharacter.
-            if typed.ty.is_op()
-                && let Some(form) = self.defined_quadratic(body_id)
-            {
+            let (form, reads_ky) = if typed.ty.is_op() {
+                self.reading_ky(|this| this.defined_quadratic(body_id))
+            } else {
+                (None, false)
+            };
+            if let Some(form) = form {
                 let hermitian = match form {
                     symmetry::QuadraticOperator::Momentum(bands) => {
+                        if reads_ky {
+                            self.cartesian_ky_bands.insert(decl_clone.name.clone());
+                        }
                         let hermitian = bands.hermitian();
                         self.module
                             .band_structures
@@ -1668,7 +1678,9 @@ impl Elaborator {
                     Some(weyl_canonical::Grade::Even),
                 );
                 self.module.types.set_expr(body_id, typed.clone());
-            } else if self.spin_density_zero(body_id) == Some(true) && typed.err.epi.is_exact() {
+            } else if self.quadratic_expectation_zero(body_id) == Some(true)
+                && typed.err.epi.is_exact()
+            {
                 let strict = self.strict_of(body_id);
                 typed.ty = Ty::scalar_zero(strict);
                 self.module.types.set_expr(body_id, typed.clone());
@@ -3790,7 +3802,9 @@ impl Elaborator {
 
     fn check_claim_equation(&mut self, lhs: ExprId, rhs: ExprId, approx: bool, span: Span) {
         if !approx {
-            // Exact equality `=` forbids non-Exact values (E0330)
+            // Exact equality `=` forbids non-Exact values (E0330), which then leave
+            // nothing for a normal form to decide.
+            let mut inexact = false;
             for eid in [lhs, rhs] {
                 if let Some(t) = self.module.types.get_expr(eid)
                     && !t.err.is_exact()
@@ -3803,7 +3817,11 @@ impl Elaborator {
                         .with_primary_label(span, format!("value carries error grade {}", t.err))
                         .with_help("write `claim ... ≈ ... within 3σ` for approximate comparisons"),
                     );
+                    inexact = true;
                 }
+            }
+            if inexact {
+                return;
             }
 
             if self.check_band_equation(lhs, rhs, span) {

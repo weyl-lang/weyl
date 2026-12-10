@@ -68,39 +68,133 @@ pub(super) struct TensorQuantity {
     pub description: String,
 }
 
-/// Under an antiunitary operation the imaginary part of a coefficient changes sign.
-fn momentum_invariant(
-    f: &KFunction,
-    group: &weyl_types::SpinGroup,
-    spin_odd: bool,
-    imaginary: bool,
-) -> bool {
-    f.values()
-        .all(|h| group.admits_diagonal_harmonic(h, spin_odd, imaginary))
+/// The Pauli components `(h₀, h)` of a one-particle matrix, and their images under
+/// spin-group elements.
+struct PauliForm {
+    h0: KFunction,
+    h: [KFunction; 3],
+}
+
+/// The image of a Pauli form under one element, with the `√3` parts of a hexagonal spin
+/// fiber kept apart from the rational ones.
+#[derive(Default, PartialEq)]
+struct PauliImage {
+    h0: KFunction,
+    h: [KFunction; 3],
+    root: [KFunction; 3],
+}
+
+fn k_image(f: &KFunction, action: &Mat3) -> KFunction {
+    let mut out = KFunction::new();
+    for (key, harmonic) in f {
+        add_harmonic(&mut out, key.clone(), harmonic.transform(action));
+    }
+    out
+}
+
+fn k_accumulate(out: &mut KFunction, f: &KFunction, by: &Rational) {
+    for (key, harmonic) in f {
+        add_harmonic(out, key.clone(), harmonic.scale(by));
+    }
+}
+
+impl PauliForm {
+    /// `g h g⁻¹`: `h₀ ↦ h₀ ∘ g⁻¹` and `h_ν ↦ Σ_μ S_νμ (h_μ ∘ g⁻¹)`, with `S` the spin
+    /// matrix of `g` (whose determinant −1 for an antilinear element is the reversal
+    /// `𝒯_s` of `σ`) and `g` acting on `k` by
+    /// [`weyl_types::SpinGroupElem::harmonic_action`].
+    fn image(&self, group: &weyl_types::SpinGroup, g: &weyl_types::SpinGroupElem) -> PauliImage {
+        let action = g.harmonic_action();
+        let moved: Vec<KFunction> = self.h.iter().map(|f| k_image(f, &action)).collect();
+        let spin = group.cartesian_spin(g);
+        let mut out = PauliImage {
+            h0: k_image(&self.h0, &action),
+            ..PauliImage::default()
+        };
+        for (nu, row) in spin.iter().enumerate() {
+            for (mu, (coeff, sqrt3)) in row.iter().enumerate() {
+                if !coeff.is_zero() {
+                    let target = if *sqrt3 {
+                        &mut out.root[nu]
+                    } else {
+                        &mut out.h[nu]
+                    };
+                    k_accumulate(target, &moved[mu], coeff);
+                }
+            }
+        }
+        out
+    }
+
+    fn accumulate(&self, sum: &mut PauliImage, image: &PauliImage) {
+        let one = Rational::one();
+        k_accumulate(&mut sum.h0, &image.h0, &one);
+        for nu in 0..3 {
+            k_accumulate(&mut sum.h[nu], &image.h[nu], &one);
+            k_accumulate(&mut sum.root[nu], &image.root[nu], &one);
+        }
+    }
 }
 
 impl BandStructure {
-    /// Check each diagonal spin block in the scalar and Sᶻ channels.
-    pub(super) fn invariant_under(&self, group: &weyl_types::SpinGroup) -> Option<bool> {
-        let parts = [(false, &self.matrix), (true, &self.imaginary)];
-        if self.labels.len() == 1 {
-            return Some(
-                parts.iter().all(|(imaginary, part)| {
-                    momentum_invariant(&part[0], group, false, *imaginary)
-                }),
-            );
-        }
-        let up = self.spin.iter().position(|s| *s == Some(1))?;
-        let down = self.spin.iter().position(|s| *s == Some(-1))?;
-        if self.labels.len() != 2 || !self.conserves_spin_z() {
+    /// Twice the Pauli components of a single band or a Hermitian spin-½ doublet:
+    /// `H_↑↑ = h₀ + h_z`, `H_↓↓ = h₀ − h_z`, `H_↑↓ = h_x − i h_y`. More labels carry
+    /// orbital or sublattice content whose transformation is not declared.
+    fn pauli_form(&self) -> Option<PauliForm> {
+        if !self.hermitian() {
             return None;
         }
-        Some(parts.iter().all(|(imaginary, part)| {
-            let up = &part[up * self.labels.len() + up];
-            let down = &part[down * self.labels.len() + down];
-            momentum_invariant(&k_add(up, down, 1), group, false, *imaginary)
-                && momentum_invariant(&k_add(up, down, -1), group, true, *imaginary)
-        }))
+        match self.labels.len() {
+            1 => Some(PauliForm {
+                h0: k_add(self.entry(0, 0), self.entry(0, 0), 1),
+                h: Default::default(),
+            }),
+            2 => {
+                let up = self.spin.iter().position(|s| *s == Some(1))?;
+                let down = self.spin.iter().position(|s| *s == Some(-1))?;
+                let (re, im) = (|a, b| self.entry(a, b), |a, b| self.imaginary_entry(a, b));
+                Some(PauliForm {
+                    h0: k_add(re(up, up), re(down, down), 1),
+                    h: [
+                        k_add(re(up, down), re(down, up), 1),
+                        k_add(im(down, up), im(up, down), -1),
+                        k_add(re(up, up), re(down, down), -1),
+                    ],
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the dispersion is invariant under every element of `group`; `None` when
+    /// that is not decided here. Off-diagonal spin terms (Rashba, Dresselhaus, `σˣ`
+    /// exchange) are decided with the rest.
+    pub(super) fn invariant_under(&self, group: &weyl_types::SpinGroup) -> Option<bool> {
+        let form = self.pauli_form()?;
+        let unchanged = PauliImage {
+            h0: form.h0.clone(),
+            h: form.h.clone(),
+            root: Default::default(),
+        };
+        Some(
+            group
+                .elements
+                .iter()
+                .all(|g| form.image(group, g) == unchanged),
+        )
+    }
+
+    /// Whether `⟨Σ_k c†_k M(k) c_k⟩` vanishes in every state invariant under `group`:
+    /// the group average of `M` is zero. An antilinear `g` leaves the expectation of a
+    /// Hermitian operator unchanged as well, `⟨g O g⁻¹⟩ = ⟨O⟩* = ⟨O⟩`. `None` when the
+    /// operator is not a single band or a spin-½ doublet.
+    pub(super) fn averages_to_zero(&self, group: &weyl_types::SpinGroup) -> Option<bool> {
+        let form = self.pauli_form()?;
+        let mut sum = PauliImage::default();
+        for g in &group.elements {
+            form.accumulate(&mut sum, &form.image(group, g));
+        }
+        Some(sum == PauliImage::default())
     }
 }
 
@@ -209,6 +303,99 @@ fn displacement(site: &str, origin: &str, basis: &[SmolStr]) -> Option<[i32; 3]>
         tail = &tail[end..];
     }
     Some(delta)
+}
+
+/// A term `[p/q][·] base_indices` (or `baseᶻ`): the factor (`None` if it does not fit
+/// i64), the base and the index text; `None` if it has no indices.
+fn split_term(text: &str) -> Option<(Option<Rational>, String, String)> {
+    let text = text.trim();
+    let digits = text
+        .char_indices()
+        .find(|(_, c)| !c.is_ascii_digit() && *c != '/')
+        .map_or(text.len(), |(at, _)| at);
+    let literal = &text[..digits];
+    let factor = if literal.is_empty() {
+        Some(Rational::one())
+    } else {
+        match literal.split_once('/') {
+            Some((p, q)) => p
+                .parse::<i64>()
+                .ok()
+                .zip(q.parse::<i64>().ok())
+                .and_then(|(p, q)| Rational::new_i64(p, q).ok()),
+            None => literal.parse::<i64>().ok().map(Rational::from_i64),
+        }
+    };
+    let name: String = text[digits..]
+        .trim_start_matches(['·', '*'])
+        .split_whitespace()
+        .collect();
+    let (base, indices) = match name.split_once('_') {
+        Some((b, i)) => (b.to_string(), i.to_string()),
+        None => {
+            let (at, _) = name
+                .char_indices()
+                .rev()
+                .take_while(|(_, c)| matches!(c, 'ˣ' | 'ʸ' | 'ᶻ'))
+                .last()?;
+            (name[..at].to_string(), name[at..].to_string())
+        }
+    };
+    (!base.is_empty()).then_some((factor, base, indices))
+}
+
+/// A bracketed run of tensor indices: `(start, len, antisymmetric)`.
+type IndexGroup = (usize, usize, bool);
+
+/// Indices such as `xy`, `{z[xy]}` or `(xy)z`: the axes, and each bracketed run —
+/// `[…]` antisymmetrizes, `(…)` symmetrizes.
+fn parse_indices(indices: &str) -> Option<(Vec<u8>, Vec<IndexGroup>)> {
+    let mut axes = Vec::new();
+    let mut groups = Vec::new();
+    let mut open: Option<(usize, char)> = None;
+    for c in indices.chars() {
+        match c {
+            '{' | '}' => {}
+            '[' | '(' => {
+                if open.is_some() {
+                    return None;
+                }
+                open = Some((axes.len(), c));
+            }
+            ']' | ')' => {
+                let (start, o) = open.take()?;
+                let len = axes.len() - start;
+                if (o == '[') != (c == ']') || len < 2 {
+                    return None;
+                }
+                groups.push((start, len, o == '['));
+            }
+            _ => axes.push(axis_of(c)?),
+        }
+    }
+    open.is_none().then_some((axes, groups))
+}
+
+/// All permutations of `0..n` with their parities (`±1`).
+fn permutations(n: usize) -> Vec<(Vec<usize>, i64)> {
+    if n == 0 {
+        return vec![(Vec::new(), 1)];
+    }
+    let mut out = Vec::new();
+    for (perm, parity) in permutations(n - 1) {
+        // Insert `n − 1` at position `at`: it passes `n − 1 − at` larger-indexed entries.
+        for at in 0..n {
+            let mut p = perm.clone();
+            p.insert(at, n - 1);
+            let sign = if (n - 1 - at).is_multiple_of(2) {
+                parity
+            } else {
+                -parity
+            };
+            out.push((p, sign));
+        }
+    }
+    out
 }
 
 fn axis_of(c: char) -> Option<u8> {
@@ -351,8 +538,12 @@ impl Elaborator {
         };
         let state = desc
             .rsplit_once(" in ")
-            .map(|(_, s)| SmolStr::new(s.split_whitespace().next().unwrap_or("")))
+            .map(|(_, s)| SmolStr::new(s.split([' ', ',']).find(|w| !w.is_empty()).unwrap_or("")))
             .unwrap_or_default();
+        let quantity = match super::states::declared_part(desc) {
+            Some(part) => quantity.with_part(part),
+            None => quantity,
+        };
         for name in names {
             self.tensor_quantities.push(TensorQuantity {
                 name: name.clone(),
@@ -376,7 +567,9 @@ impl Elaborator {
             })
     }
 
-    /// `k_x` for a momentum variable `k`: the axis it names.
+    /// `k_x` for a momentum variable `k`: the lattice component it names. `k_1 a`, `k_2 a`,
+    /// `k_3 a` are `k·a_i` in any basis (`a` the lattice constant); `k_x`, `k_y`, `k_z` are the same components, which
+    /// are Cartesian only on a Cartesian lattice (see `cartesian_ky`).
     fn momentum_component(&self, name: &str) -> Option<u8> {
         let compact: String = name
             .chars()
@@ -384,9 +577,51 @@ impl Elaborator {
             .collect();
         let axis = compact.chars().last()?;
         let base = &compact[..compact.len() - axis.len_utf8()];
-        (!base.is_empty() && self.is_momentum_var(base))
-            .then(|| axis_of(axis))
-            .flatten()
+        if base.is_empty() || !self.is_momentum_var(base) {
+            return None;
+        }
+        let component = match axis {
+            '1' | '₁' => 0,
+            '2' | '₂' => 1,
+            '3' | '₃' => 2,
+            _ => axis_of(axis)?,
+        };
+        if matches!(axis, 'y' | 'ʸ') {
+            self.cartesian_ky.set(true);
+        }
+        Some(component)
+    }
+
+    /// Run `read` and report whether it named a Cartesian `k_y`, directly or through a
+    /// band structure read with one; the flag of an enclosing read is kept.
+    pub(super) fn reading_ky<'a, R>(&'a self, read: impl FnOnce(&'a Self) -> R) -> (R, bool) {
+        let outer = self.cartesian_ky.replace(false);
+        let value = read(self);
+        let used = self.cartesian_ky.get();
+        self.cartesian_ky.set(outer || used);
+        (value, used)
+    }
+
+    /// The band structure of a defined operator, marking a Cartesian `k_y` read in it.
+    fn band_structure(&self, name: &str) -> Option<&BandStructure> {
+        let bands = self.module.band_structures.get(name)?;
+        if self.cartesian_ky_bands.contains(name) {
+            self.cartesian_ky.set(true);
+        }
+        Some(bands)
+    }
+
+    /// The error for a claim decided in the hexagonal basis on a function that names a
+    /// Cartesian `k_y`.
+    fn hexagonal_ky_error(&mut self, span: Span, target: &str, rule: &'static str) {
+        self.sym_error(
+            DiagCode::E0520,
+            span,
+            format!("`{target}` names a Cartesian `k_y`, which is not a lattice coordinate of the hexagonal basis"),
+            "ambiguous momentum component",
+            rule,
+            "harmonics are read in lattice coordinates `k·a_i`; on the hexagonal lattice write `k_1`, `k_2`, `k_3` (`k_1 = k_x a` with x ∥ a₁)".into(),
+        );
     }
 
     /// The one-particle matrix of `Σ_k Σ_ab h_ab(k) c†_{ka} c_{kb}` written as any sum of
@@ -405,7 +640,7 @@ impl Elaborator {
             if let Some(hops) = self.module.real_space_hoppings.get(name) {
                 return Some(QuadraticOperator::Real(hops.clone()));
             }
-            if let Some(bands) = self.module.band_structures.get(name) {
+            if let Some(bands) = self.band_structure(name) {
                 return Some(QuadraticOperator::Momentum(bands.clone()));
             }
         }
@@ -668,63 +903,52 @@ impl Elaborator {
         Some((binders, *op))
     }
 
-    /// The `2Sᶻ`-density of a quadratic operator: `M = c · diag(2Sᶻ_a)` with `c ≠ 0`.
-    fn spin_density(&self, root: ExprId) -> Option<(BandStructure, ExprId)> {
+    /// A summed expectation `Σ_k ⟨c†_k M(k) c_k⟩` of a quadratic operator.
+    fn quadratic_expectation(&self, root: ExprId) -> Option<BandStructure> {
         let (binders, op) = self.summed_expectation(root)?;
-        let form = self.quadratic_form(op, binders)?;
-        if form.imaginary.iter().any(|entry| !entry.is_empty()) {
-            return None;
-        }
-        let n = form.labels.len();
-        let mut scale = None;
-        for a in 0..n {
-            for b in 0..n {
-                let entry = form.entry(a, b);
-                if a != b {
-                    if !entry.is_empty() {
-                        return None;
-                    }
-                    continue;
-                }
-                let spin = form.spin[a]?;
-                let expected = scale.get_or_insert_with(|| k_add(&KFunction::new(), entry, spin));
-                if expected.is_empty() || k_add(&KFunction::new(), expected, spin) != *entry {
-                    return None;
-                }
-            }
-        }
-        Some((form, op))
+        self.quadratic_form(op, binders)
     }
 
-    /// Whether a declared spin density vanishes in the state it is taken in: the state is
-    /// invariant under a spin group that forbids `⟨Sᶻ⟩`, and the Hamiltonian it is the
-    /// equilibrium state of is invariant under that group.
-    pub(super) fn spin_density_zero(&self, root: ExprId) -> Option<bool> {
-        let (form, _) = self.spin_density(root)?;
+    /// Whether a declared quadratic expectation `Σ_k ⟨c†_k M(k) c_k⟩` vanishes in the
+    /// state it is taken in: the state is the equilibrium state of a Hamiltonian
+    /// invariant under a spin group, and the group average of `M(k)`, form factor and
+    /// spin axis included, is zero. A d-wave `Σ_k (cos k_x − cos k_y) ⟨σᶻ_k⟩` is not the
+    /// magnetization and is not forced to vanish by what forbids `⟨Sᶻ⟩`.
+    /// Undecided when either side names a Cartesian `k_y` and the group acts in the
+    /// hexagonal basis.
+    pub(super) fn quadratic_expectation_zero(&self, root: ExprId) -> Option<bool> {
         let state = self.expectation_state()?;
         let group = self.spin_groups.iter().find(|g| g.name == state.group)?;
-        let hamiltonian = match &state.equilibrium_of {
-            Some(h) => self.module.band_structures.get(h),
+        let (form, form_ky) = self.reading_ky(|this| this.quadratic_expectation(root));
+        let form = form?;
+        let (hamiltonian, ham_ky) = self.reading_ky(|this| match &state.equilibrium_of {
+            Some(h) => this.band_structure(h),
             None => {
-                let mut on_field = self
+                let mut on_field = this
                     .module
                     .band_structures
-                    .values()
-                    .filter(|b| b.field == form.field);
+                    .iter()
+                    .filter(|(_, b)| b.field == form.field);
                 match (on_field.next(), on_field.next()) {
-                    (Some(only), None) => Some(only),
+                    (Some((name, only)), None) => {
+                        if this.cartesian_ky_bands.contains(name) {
+                            this.cartesian_ky.set(true);
+                        }
+                        Some(only)
+                    }
                     _ => None,
                 }
             }
-        };
-        Some(
-            hamiltonian
-                .is_some_and(|h| h.field == form.field && h.invariant_under(group) == Some(true))
-                && group.forbids(
-                    &Quantity::Expectation(TensorTy::spin()),
-                    &[(vec![2], Rational::one())],
-                ),
-        )
+        });
+        if (form_ky || ham_ky) && group.space_basis == Basis::Hexagonal {
+            return None;
+        }
+        if !hamiltonian
+            .is_some_and(|h| h.field == form.field && h.invariant_under(group) == Some(true))
+        {
+            return Some(false);
+        }
+        form.averages_to_zero(group)
     }
 
     /// The state an unlabelled `⟨·⟩` is taken in: the only declared state.
@@ -970,7 +1194,7 @@ impl Elaborator {
                 if self.module.symbols.get(callee).is_none()
                     && let Some((h, label)) = self.band_call(callee)
                 {
-                    return self.module.band_structures.get(&h)?.band(&label).cloned();
+                    return self.band_structure(&h)?.band(&label).cloned();
                 }
                 let body = *self.define_exprs.get(callee)?;
                 self.k_function(body, d)?
@@ -1060,7 +1284,12 @@ impl Elaborator {
             );
             return true;
         };
-        let Some(function) = self.k_function_named(target) else {
+        let (function, reads_ky) = self.reading_ky(|this| this.k_function_named(target));
+        if reads_ky && group.basis == Basis::Hexagonal {
+            self.hexagonal_ky_error(span, target, "T-Sym");
+            return true;
+        }
+        let Some(function) = function else {
             self.sym_error(
                 DiagCode::E0520,
                 span,
@@ -1203,7 +1432,12 @@ impl Elaborator {
                 why,
             );
         };
-        let Some(function) = self.k_function_named(target) else {
+        let (function, reads_ky) = self.reading_ky(|this| this.k_function_named(target));
+        if reads_ky && pg.basis == Basis::Hexagonal {
+            self.hexagonal_ky_error(span, target, "T-Sym");
+            return true;
+        }
+        let Some(function) = function else {
             return fail(
                 self,
                 format!("the representation of `{target}` cannot be determined"),
@@ -1233,9 +1467,10 @@ impl Elaborator {
         true
     }
 
-    /// `Lᵀ` for each branch `k = L s` of a locus `k_a = 0` or `k_a = ± k_b`, where the
-    /// components belong to a momentum variable.
-    fn locus_branches(&self, locus: &str) -> Option<Vec<Mat3>> {
+    /// Each branch `k = k₀ + L s` of a locus `k_a = 0`, `k_a = ± k_b` or the zone-boundary
+    /// plane `k_a = π` (`π/a`, `π/c`, `±π`: `k·a_a = π`), as `(Lᵀ, 2k₀)` with `2k₀` in
+    /// reciprocal-lattice coordinates; the components belong to a momentum variable.
+    fn locus_branches(&self, locus: &str) -> Option<Vec<(Mat3, [i32; 3])>> {
         let (lhs, rhs) = locus.split_once('=')?;
         let a = self.momentum_component(lhs.trim())? as usize;
         let rhs: String = rhs.chars().filter(|c| !c.is_whitespace()).collect();
@@ -1252,7 +1487,20 @@ impl Elaborator {
             lt
         };
         if rhs == "0" {
-            return Some(vec![branch(None, 0)]);
+            return Some(vec![(branch(None, 0), [0; 3])]);
+        }
+        // `k_a = π` and `k_a = −π` are the same plane modulo a reciprocal lattice vector;
+        // `/a` divides by the lattice constant along `a_a` (lengths are in its units).
+        let unsigned = rhs.trim_start_matches(['±', '+', '−', '-']);
+        if let Some(per) = unsigned.strip_prefix('π')
+            && (per.is_empty()
+                || per
+                    .strip_prefix('/')
+                    .is_some_and(|l| self.is_lattice_length(l)))
+        {
+            let mut twice = [0; 3];
+            twice[a] = 1;
+            return Some(vec![(branch(None, 0), twice)]);
         }
         let (signs, component): (&[i8], &str) = if let Some(rest) = rhs.strip_prefix('±') {
             (&[1, -1], rest)
@@ -1262,7 +1510,25 @@ impl Elaborator {
             (&[1], rhs.strip_prefix('+').unwrap_or(&rhs))
         };
         let b = self.momentum_component(component)? as usize;
-        (a != b).then(|| signs.iter().map(|s| branch(Some(b), *s)).collect())
+        (a != b).then(|| {
+            signs
+                .iter()
+                .map(|s| (branch(Some(b), *s), [0; 3]))
+                .collect()
+        })
+    }
+
+    /// Whether `name` stands for a lattice constant in `π/name`: an identifier that is
+    /// not a number and, if declared, is a length.
+    fn is_lattice_length(&self, name: &str) -> bool {
+        name.chars().next().is_some_and(char::is_alphabetic)
+            && name.chars().all(char::is_alphanumeric)
+            && self
+                .module
+                .types
+                .named_strict
+                .get(name)
+                .is_none_or(|strict| strict.dim == weyl_types::DimVec::from_arr([0, 1, 0, 0]))
     }
 
     /// `Δ(k) = 0 on k_x = ± k_y`.
@@ -1290,13 +1556,15 @@ impl Elaborator {
                 ),
                 "unsupported locus",
                 "T-Select",
-                "supported: a momentum component set to 0, or equated to ±, + or − another".into(),
+                "supported: a momentum component set to 0 or to the zone boundary π (`k_z = π/c`), or equated to ±, + or − another".into(),
             );
             return true;
         };
-        let nonzero = function
-            .values()
-            .any(|f| branches.iter().any(|lt| !f.restrict(lt).is_zero()));
+        let nonzero = function.values().any(|f| {
+            branches
+                .iter()
+                .any(|(lt, twice)| !f.around_trim(*twice).restrict(lt).is_zero())
+        });
         if nonzero {
             self.sym_error(
                 DiagCode::E0530,
@@ -1312,24 +1580,29 @@ impl Elaborator {
 
     /// Components of a declared tensor: `M_z = 0`, `σ_[xy] = 0`, `σˢ_xx − σˢ_yy : allowed`.
     fn tensor_claim(&mut self, body: &str, span: Span) -> bool {
-        let (lhs, wants_zero) = if let Some((lhs, verdict)) = body.rsplit_once(':') {
+        // `lhs : allowed`, `lhs : forbidden`, or the linear relation `lhs = rhs`, which
+        // claims that `lhs − rhs` vanishes.
+        let (lhs, rhs, wants_zero) = if let Some((lhs, verdict)) = body.rsplit_once(':') {
             match verdict.trim() {
-                "allowed" => (lhs, false),
-                "forbidden" => (lhs, true),
+                "allowed" => (lhs, "", false),
+                "forbidden" => (lhs, "", true),
                 _ => return false,
             }
         } else if let Some((lhs, rhs)) = body.split_once('=') {
-            if rhs.trim() != "0" {
-                return false;
-            }
-            (lhs, true)
+            (lhs, if rhs.trim() == "0" { "" } else { rhs }, true)
         } else {
             return false;
         };
 
         let target = lhs.trim();
+        let shown = if rhs.is_empty() {
+            target.to_string()
+        } else {
+            format!("{target} − ({})", rhs.trim())
+        };
         // Any one-body density `Σ_k ⟨c† h c⟩`: only a spin density can be forced to vanish.
-        if let Some(id) = self.define_exprs.get(target)
+        if rhs.is_empty()
+            && let Some(id) = self.define_exprs.get(target)
             && self
                 .summed_expectation(*id)
                 .and_then(|(binders, op)| self.quadratic_form(op, binders))
@@ -1356,75 +1629,79 @@ impl Elaborator {
             return true;
         }
 
-        // Split into signed terms.
+        // Split `lhs − rhs` into signed terms.
         let mut terms: Vec<(Rational, String)> = Vec::new();
-        let mut sign = 1;
-        let mut current = String::new();
-        let mut depth = 0;
-        for c in lhs.chars() {
-            match c {
-                '(' | '[' => {
-                    depth += 1;
-                    current.push(c);
-                }
-                ')' | ']' => {
-                    depth -= 1;
-                    current.push(c);
-                }
-                '+' | '−' | '-' if depth == 0 => {
-                    if !current.trim().is_empty() {
-                        terms.push((Rational::from_i64(sign), current.trim().to_string()));
+        for (side, side_sign) in [(lhs, 1i64), (rhs, -1i64)] {
+            let mut sign = side_sign;
+            let mut current = String::new();
+            let mut depth = 0;
+            for c in side.chars() {
+                match c {
+                    '(' | '[' | '{' => {
+                        depth += 1;
+                        current.push(c);
                     }
-                    current.clear();
-                    sign = if c == '+' { 1 } else { -1 };
+                    ')' | ']' | '}' => {
+                        depth -= 1;
+                        current.push(c);
+                    }
+                    '+' | '−' | '-' if depth == 0 => {
+                        if !current.trim().is_empty() {
+                            terms.push((Rational::from_i64(sign), current.trim().to_string()));
+                        }
+                        current.clear();
+                        sign = if c == '+' { side_sign } else { -side_sign };
+                    }
+                    _ => current.push(c),
                 }
-                _ => current.push(c),
             }
-        }
-        if !current.trim().is_empty() {
-            terms.push((Rational::from_i64(sign), current.trim().to_string()));
+            if !current.trim().is_empty() {
+                terms.push((Rational::from_i64(sign), current.trim().to_string()));
+            }
         }
         if terms.is_empty() {
             return false;
         }
 
+        // Once a term names a declared tensor, the claim is a selection rule: a term that
+        // does not parse is an error, not a reason to leave the claim to other checks.
+        let mentions_tensor = terms.iter().any(|(_, text)| {
+            split_term(text).is_some_and(|(_, base, _)| {
+                self.tensor_quantities
+                    .iter()
+                    .any(|q| q.base == base.as_str())
+            })
+        });
+        let malformed = |this: &mut Self, why: String| -> bool {
+            if mentions_tensor {
+                this.sym_error(
+                    DiagCode::E0530,
+                    span,
+                    format!("the selection rule `{}` is not well formed: {why}", body.trim()),
+                    "malformed tensor claim",
+                    "T-Select",
+                    "write a linear combination of components such as `σ_xx − 1/2 σ_yy`, `σ_[xy]` or `σˢ_{z(xy)}`, then `= 0`, `= <combination>`, `: allowed` or `: forbidden`".into(),
+                );
+            }
+            mentions_tensor
+        };
         let mut combination: Vec<(Vec<u8>, Rational)> = Vec::new();
         let mut subject: Option<TensorQuantity> = None;
         for (coeff, text) in &terms {
-            // An optional integer factor, then `base_indices` or `baseᶻ`.
-            let text = text.trim();
-            let digits = text.chars().take_while(char::is_ascii_digit).count();
-            let factor = if digits == 0 {
-                1i64
-            } else {
-                match text[..digits].parse::<i64>() {
-                    Ok(v) => v,
-                    Err(_) => {
-                        self.diagnostics.push(
-                            Diagnostic::error(
-                                DiagCode::E0101,
-                                format!("integer coefficient `{}` overflows i64", &text[..digits]),
-                            )
-                            .with_primary_label(span, "coefficient out of range"),
-                        );
-                        return true;
-                    }
-                }
+            let Some((factor, base, indices)) = split_term(text) else {
+                return malformed(
+                    self,
+                    format!("`{}` is not `[p/q] base_indices`", text.trim()),
+                );
             };
-            let name: String = text[digits..].split_whitespace().collect();
-            let (base, indices) = match name.split_once('_') {
-                Some((b, i)) => (b.to_string(), i.to_string()),
-                None => {
-                    let cut = name
-                        .char_indices()
-                        .rev()
-                        .take_while(|(_, c)| matches!(c, 'ˣ' | 'ʸ' | 'ᶻ'))
-                        .last();
-                    match cut {
-                        Some((at, _)) => (name[..at].to_string(), name[at..].to_string()),
-                        None => return false,
-                    }
-                }
+            let Some(factor) = factor else {
+                return malformed(
+                    self,
+                    format!(
+                        "the coefficient of `{}` is not a rational `p` or `p/q` within i64",
+                        text.trim()
+                    ),
+                );
             };
             let Some(q) = self
                 .tensor_quantities
@@ -1432,7 +1709,7 @@ impl Elaborator {
                 .find(|q| q.base == base.as_str())
                 .cloned()
             else {
-                return false;
+                return malformed(self, format!("`{base}` is not a declared tensor quantity"));
             };
             if subject.as_ref().is_some_and(|s| s.base != q.base) {
                 self.sym_error(
@@ -1445,15 +1722,17 @@ impl Elaborator {
                 );
                 return true;
             }
-            // `[xy]` is the antisymmetric part, `(xy)` the symmetric part.
-            let inner: String = indices
-                .chars()
-                .filter(|c| !matches!(c, '[' | ']' | '(' | ')' | '{' | '}'))
-                .collect();
-            let Some(axes) = inner.chars().map(axis_of).collect::<Option<Vec<u8>>>() else {
-                return false;
+            // `[xy]` is the antisymmetric part, `(xy)` the symmetric part, anywhere among
+            // the indices (`σ_{z[xy]}`).
+            let Some((axes, groups)) = parse_indices(&indices) else {
+                return malformed(
+                    self,
+                    format!(
+                        "`{indices}` is not a run of axes x, y, z with `[…]` or `(…)` groups of at least two"
+                    ),
+                );
             };
-            let weight = coeff * &Rational::from_i64(factor);
+            let weight = coeff * &factor;
             let full = |axes: &[u8]| -> Vec<u8> {
                 let mut components = axes.to_vec();
                 for &(slot, axis) in &q.fixed {
@@ -1478,18 +1757,28 @@ impl Elaborator {
                 );
                 return true;
             }
-            combination.push((full(&axes), weight.clone()));
-            if (indices.starts_with('[') || indices.starts_with('(')) && axes.len() >= 2 {
-                let mut swapped = axes.clone();
-                let n = swapped.len();
-                swapped.swap(n - 2, n - 1);
-                let partner = if indices.starts_with('[') {
-                    -weight
-                } else {
-                    weight
-                };
-                combination.push((full(&swapped), partner));
+            let mut expanded = vec![(axes, weight)];
+            for &(start, len, antisymmetric) in &groups {
+                let perms = permutations(len);
+                expanded = expanded
+                    .iter()
+                    .flat_map(|(axes, w)| {
+                        perms.iter().map(move |(perm, parity)| {
+                            let mut permuted = axes.clone();
+                            for (i, &p) in perm.iter().enumerate() {
+                                permuted[start + i] = axes[start + p];
+                            }
+                            let w = if antisymmetric && *parity < 0 {
+                                -w.clone()
+                            } else {
+                                w.clone()
+                            };
+                            (permuted, w)
+                        })
+                    })
+                    .collect();
             }
+            combination.extend(expanded.iter().map(|(axes, w)| (full(axes), w.clone())));
             subject = Some(q);
         }
         let Some(q) = subject else {
@@ -1515,6 +1804,24 @@ impl Elaborator {
             );
             return true;
         };
+        if !group.decides(&q.quantity) {
+            self.sym_error(
+                DiagCode::E0530,
+                span,
+                format!(
+                    "whether `{}` vanishes under the continuous spin rotations of `{}` is not decided",
+                    shown,
+                    group.name
+                ),
+                "undecided selection rule",
+                "T-Select",
+                format!(
+                    "{} has too many spin indices for the finite rotation that stands for the continuous group",
+                    q.description
+                ),
+            );
+            return true;
+        }
         let forbidden = group.forbids(&q.quantity, &combination);
         let allowed_total = group.independent_components(&q.quantity);
         let group_order = group.order();
@@ -1523,7 +1830,7 @@ impl Elaborator {
             (true, false) => self.sym_error(
                 DiagCode::E0530,
                 span,
-                format!("`{}` is not forced to vanish by `{}`", lhs.trim(), group_name),
+                format!("`{}` is not forced to vanish by `{}`", shown, group_name),
                 "symmetry-allowed component",
                 "T-Select",
                 format!(
@@ -1536,7 +1843,7 @@ impl Elaborator {
             (false, true) => self.sym_error(
                 DiagCode::E0530,
                 span,
-                format!("`{}` is claimed allowed, but `{}` forces it to vanish", lhs.trim(), group_name),
+                format!("`{}` is claimed allowed, but `{}` forces it to vanish", shown, group_name),
                 "symmetry-forbidden component",
                 "T-Select",
                 format!(

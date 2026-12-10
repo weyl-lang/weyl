@@ -1007,20 +1007,30 @@ impl Elaborator {
                     DiagCode::E0340,
                     if modes {
                         "claimed operator identity is not decided: its mode operators have no exact normal form here"
-                    } else {
+                    } else if operator {
                         "claimed operator identity is not decided: it has no exact normal form here"
+                    } else {
+                        "claimed identity is not decided: neither side reduces to an exact normal form here"
                     },
                 )
                 .with_primary_label(span, "identity not decided")
-                .with_help("the expansion exceeds the normal-form budget or sums over sites; claim it on smaller operators")
+                .with_help(if operator {
+                    "the expansion exceeds the normal-form budget or sums over sites; claim it on smaller operators"
+                } else {
+                    "a scalar identity is decided when both sides reduce to exact polynomials; a summed expectation value is decided as a selection rule `Σ_k ⟨M(k) c† c⟩ = 0`, with any weight inside the bracket"
+                })
             };
             if modes {
                 self.diagnostics.push(undecided(span));
                 continue;
             }
             let Some((l, r)) = strip() else {
-                // Not reducible to core words (e.g. a product of sums): no form decides it.
-                if operator {
+                // Not reducible to core words (e.g. a product of sums, or an expectation
+                // weighted by a function of the summed momentum): no form decides it,
+                // unless it is on an exchange coefficient the `sw.observables` pass decides.
+                if !(self.module.depends_on_spin_exchange(lhs)
+                    || self.module.depends_on_spin_exchange(rhs))
+                {
                     self.diagnostics.push(undecided(span));
                 }
                 continue;

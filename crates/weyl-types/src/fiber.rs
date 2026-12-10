@@ -148,6 +148,9 @@ pub enum SpinGroupError {
     /// An operation of one lattice basis is combined with a point group of another
     /// (a fourfold axis with a hexagonal group, say).
     MixedBasis(String),
+    /// `C₂⊥` names a twofold spin axis perpendicular to the collinear axis `z`; which
+    /// one is immaterial only when spin rotations about `z` are also generators.
+    AmbiguousAxis(String),
 }
 
 impl fmt::Display for SpinGroupError {
@@ -168,6 +171,10 @@ impl fmt::Display for SpinGroupError {
                 f,
                 "`{text}` is not an operation of the lattice the other generators act on (a hexagonal or trigonal group admits no fourfold axis, and a Cartesian one no threefold or sixfold axis about z)"
             ),
+            Self::AmbiguousAxis(text) => write!(
+                f,
+                "`{text}` names a twofold spin axis perpendicular to z without fixing which; without `spin rotations about z` the choice changes the group, so write `C₂x` or `C₂y`"
+            ),
         }
     }
 }
@@ -183,6 +190,11 @@ pub struct SpinGroup {
     /// The lattice basis of the space fiber's matrices (and of momenta).
     pub space_basis: Basis,
     pub elements: Vec<SpinGroupElem>,
+    /// For a group generated with continuous spin rotations about `z`: the order `n` of
+    /// the rotation `C_n z` (in the spin basis) that stands for them. Averaging over `C_n`
+    /// projects onto the same invariants as the continuous group exactly on tensors with
+    /// fewer than `n` spin indices (weights `e^{imφ}` with `|m| < n`); see [`Self::decides`].
+    pub spin_rotation_order: Option<u8>,
 }
 
 fn normalize(token: &str) -> String {
@@ -207,6 +219,16 @@ fn to_hexagonal(m: &Mat3) -> Option<Mat3> {
     let diagonal = (0..3).all(|i| (0..3).all(|j| i == j || m[i][j] == 0));
     let (p, t, u) = (m[0][0], m[1][1], m[2][2]);
     (diagonal && (t - p) % 2 == 0).then_some([[p, (t - p) / 2, 0], [0, t, 0], [0, 0, u]])
+}
+
+/// An operation that exists only in the hexagonal basis (`x ∥ a₁`): the threefold and
+/// sixfold axes about z.
+fn hexagonal_operation(token: &str) -> Option<Mat3> {
+    Some(match token {
+        "C3z" | "3z" => pg::C3Z_HEX,
+        "C6z" | "6z" => pg::C6Z_HEX,
+        _ => return None,
+    })
 }
 
 /// A proper rotation or mirror named in either slot.
@@ -261,6 +283,7 @@ impl SpinGroup {
             spin_basis,
             space_basis,
             elements,
+            spin_rotation_order: None,
         })
     }
 
@@ -286,16 +309,18 @@ impl SpinGroup {
     /// [E ‖ mmm], [C₂⊥ ‖ C₄z], [𝒯_s C₂⊥ ‖ 𝒯_r], spin rotations about z
     /// ```
     ///
-    /// A slot is a product of named operations (`E`, `C₂z`, `C₂x`, `C₂y`, `C₄z`,
-    /// `m_x`, `m_y`, `m_z`, `m_xy`, `𝒫`); `C₂⊥` is a twofold spin rotation about an axis
-    /// perpendicular to the collinear axis `z`. The space slot may instead name a point
-    /// group, standing for all its elements; naming a hexagonal or trigonal group puts
-    /// the space fiber in the hexagonal basis (`x ∥ a₁`), into which every Cartesian
-    /// operation that preserves the hexagonal lattice is converted (`C₂x`, `m_y`, `mmm`;
-    /// not `m_xy`, `C₄z`). `𝒯_s` reverses spin and `𝒯_r` marks the
-    /// element antilinear; they must appear together. `spin rotations about z` stands
-    /// for the continuous group, represented by its fourfold subgroup, which has the
-    /// same invariants on tensors with at most one spin index.
+    /// A slot is a product of named operations (`E`, `C₂z`, `C₂x`, `C₂y`, `C₄z`, `C₃z`,
+    /// `C₆z`, `m_x`, `m_y`, `m_z`, `m_xy`, `𝒫`). `C₂⊥` is a twofold spin rotation about
+    /// an axis perpendicular to the collinear axis `z`; it needs `spin rotations about z`
+    /// among the generators, which make all such axes equivalent. The space slot may
+    /// instead name a point group, standing for all its elements. Each fiber is in the
+    /// hexagonal basis (`x ∥ a₁`) when one of its slots names `C₃z`, `C₆z` or (space
+    /// slot) a hexagonal or trigonal group; every Cartesian operation of that fiber is
+    /// then converted (`C₂x`, `m_y`, `mmm`; not `m_xy`, `C₄z`). `𝒯_s` reverses spin and
+    /// `𝒯_r` marks the element antilinear; they must appear together. `spin rotations
+    /// about z` stands for the continuous group, represented by its subgroup `C₄z`
+    /// (`C₆z` in a hexagonal spin fiber), which has the same invariants on tensors with
+    /// fewer than four (six) spin indices; [`Self::decides`] guards the rest.
     pub fn parse(name: impl Into<SmolStr>, text: &str) -> Result<Self, SpinGroupError> {
         let mut generators = Vec::new();
         let mut slots = Vec::new();
@@ -313,6 +338,7 @@ impl SpinGroup {
             };
             slots.push((body, spin_text, space_text));
         }
+        let continuous = text.to_lowercase().contains("spin rotations about z");
         // A hexagonal or trigonal group in any space slot puts every space operation in
         // its basis; a token that names an operation is that operation, not a group.
         // Each group is built once (closing it computes its character table) and kept
@@ -322,24 +348,54 @@ impl SpinGroup {
             .iter()
             .flat_map(|(_, _, space_text)| space_text.split_whitespace())
         {
+            let key = normalize(token);
             if !groups.contains_key(token)
-                && named_operation(&normalize(token)).is_none()
+                && named_operation(&key).is_none()
+                && hexagonal_operation(&key).is_none()
                 && let Some(group) = PointGroup::named(token)
             {
                 groups.insert(token, group);
             }
         }
-        let space_basis = groups
-            .values()
-            .map(|group| group.basis)
-            .max()
-            .unwrap_or(Basis::Cartesian);
-        let in_basis = |token: &str, m: &Mat3| match space_basis {
-            Basis::Hexagonal => {
-                to_hexagonal(m).ok_or_else(|| SpinGroupError::MixedBasis(token.to_string()))
-            }
-            Basis::Cartesian => Ok(*m),
+        let hexagonal_token = |token: &str| hexagonal_operation(&normalize(token)).is_some();
+        let space_basis = if slots
+            .iter()
+            .flat_map(|(_, _, space_text)| space_text.split_whitespace())
+            .any(hexagonal_token)
+        {
+            Basis::Hexagonal
+        } else {
+            groups
+                .values()
+                .map(|group| group.basis)
+                .max()
+                .unwrap_or(Basis::Cartesian)
         };
+        let spin_basis = if slots
+            .iter()
+            .flat_map(|(_, spin_text, _)| spin_text.split_whitespace())
+            .any(hexagonal_token)
+        {
+            Basis::Hexagonal
+        } else {
+            Basis::Cartesian
+        };
+        let in_basis =
+            |basis: Basis, token: &str, key: &str| -> Option<Result<Mat3, SpinGroupError>> {
+                let mixed = || SpinGroupError::MixedBasis(token.to_string());
+                if let Some(m) = hexagonal_operation(key) {
+                    return Some(if basis == Basis::Hexagonal {
+                        Ok(m)
+                    } else {
+                        Err(mixed())
+                    });
+                }
+                let m = named_operation(key)?;
+                Some(match basis {
+                    Basis::Hexagonal => to_hexagonal(&m).ok_or_else(mixed),
+                    Basis::Cartesian => Ok(m),
+                })
+            };
         for (body, spin_text, space_text) in slots {
             let mut spin = IDENTITY;
             let mut spin_reversed = false;
@@ -348,15 +404,19 @@ impl SpinGroup {
                 if key == "Ts" {
                     spin = mat_neg(&spin);
                     spin_reversed = !spin_reversed;
-                } else {
-                    let m = named_operation(&key)
-                        .filter(|m| mat_det(m) == 1)
-                        .ok_or_else(|| SpinGroupError::UnknownOperation {
-                            slot: "spin",
-                            token: token.to_string(),
-                        })?;
-                    spin = mat_mul(&spin, &m);
+                    continue;
                 }
+                if key == "C2p" && !continuous {
+                    return Err(SpinGroupError::AmbiguousAxis(format!("[{body}]")));
+                }
+                let m = in_basis(spin_basis, token, &key)
+                    .transpose()?
+                    .filter(|m| mat_det(m) == 1)
+                    .ok_or_else(|| SpinGroupError::UnknownOperation {
+                        slot: "spin",
+                        token: token.to_string(),
+                    })?;
+                spin = mat_mul(&spin, &m);
             }
 
             let mut spaces = vec![IDENTITY];
@@ -365,8 +425,8 @@ impl SpinGroup {
                 let key = normalize(token);
                 if key == "Tr" {
                     antilinear = !antilinear;
-                } else if let Some(m) = named_operation(&key) {
-                    let m = in_basis(token, &m)?;
+                } else if let Some(m) = in_basis(space_basis, token, &key) {
+                    let m = m?;
                     spaces = spaces.iter().map(|s| mat_mul(s, &m)).collect();
                 } else if let Some(group) = groups.get(token) {
                     let mats = if group.basis == space_basis {
@@ -375,7 +435,10 @@ impl SpinGroup {
                         group
                             .mats
                             .iter()
-                            .map(|m| in_basis(token, m))
+                            .map(|m| {
+                                to_hexagonal(m)
+                                    .ok_or_else(|| SpinGroupError::MixedBasis(token.to_string()))
+                            })
                             .collect::<Result<Vec<_>, _>>()?
                     };
                     spaces = spaces
@@ -398,13 +461,28 @@ impl SpinGroup {
                     .map(|space| SpinGroupElem::new(spin, space, antilinear)),
             );
         }
-        if text.to_lowercase().contains("spin rotations about z") {
-            generators.push(SpinGroupElem::new(pg::C4Z, IDENTITY, false));
+        let rotation = match spin_basis {
+            Basis::Cartesian => (pg::C4Z, 4),
+            Basis::Hexagonal => (pg::C6Z_HEX, 6),
+        };
+        if continuous {
+            generators.push(SpinGroupElem::new(rotation.0, IDENTITY, false));
         }
         if generators.is_empty() {
             return Err(SpinGroupError::Syntax(text.trim().to_string()));
         }
-        Self::from_generators(name, Basis::Cartesian, space_basis, &generators)
+        let mut group = Self::from_generators(name, spin_basis, space_basis, &generators)?;
+        group.spin_rotation_order = continuous.then_some(rotation.1);
+        Ok(group)
+    }
+
+    /// Whether this group's elements decide the invariants of `quantity`: always, unless
+    /// they stand for continuous spin rotations through `C_n z` and the quantity has `n`
+    /// or more spin indices, where `C_n` admits harmonics `e^{±inφ}` the continuous group
+    /// does not.
+    pub fn decides(&self, quantity: &Quantity) -> bool {
+        self.spin_rotation_order
+            .is_none_or(|n| quantity.spin_rank() < usize::from(n))
     }
 
     pub fn order(&self) -> usize {
@@ -480,6 +558,60 @@ impl SpinGroup {
         })
     }
 
+    /// The spin matrix of `g` on Cartesian components: entry `(ν, μ)` is `(r, root)`,
+    /// meaning `r · √3` when `root` and `r` otherwise. In the hexagonal basis the matrix
+    /// is `D Ĥ S Ĥ⁻¹ D⁻¹` with `Ĥ` rational and `D = diag(1, √3, 1)`, so `√3` appears
+    /// exactly when one of `ν`, `μ` is `y`.
+    pub fn cartesian_spin(&self, g: &SpinGroupElem) -> [[(Rational, bool); 3]; 3] {
+        let int = |m: &Mat3| m.map(|row| row.map(|x| Rational::from_i64(i64::from(x))));
+        let r = match self.spin_basis {
+            Basis::Cartesian => int(&g.spin),
+            Basis::Hexagonal => {
+                let half = Rational::new_i64(1, 2).expect("nonzero denominator");
+                let (zero, one) = (Rational::zero(), Rational::from_i64(1));
+                let h = [
+                    [one.clone(), -half.clone(), zero.clone()],
+                    [zero.clone(), half, zero.clone()],
+                    [zero.clone(), zero.clone(), one.clone()],
+                ];
+                let h_inv = [
+                    [one.clone(), one.clone(), zero.clone()],
+                    [zero.clone(), Rational::from_i64(2), zero.clone()],
+                    [zero.clone(), zero, one],
+                ];
+                let mul = |a: &[[Rational; 3]; 3], b: &[[Rational; 3]; 3]| {
+                    std::array::from_fn::<_, 3, _>(|i| {
+                        std::array::from_fn::<_, 3, _>(|j| {
+                            (0..3).fold(Rational::zero(), |acc, k| &acc + &(&a[i][k] * &b[k][j]))
+                        })
+                    })
+                };
+                mul(&mul(&h, &int(&g.spin)), &h_inv)
+            }
+        };
+        let third = Rational::new_i64(1, 3).expect("nonzero denominator");
+        std::array::from_fn(|nu| {
+            std::array::from_fn(|mu| match (nu == 1, mu == 1) {
+                (true, false) => (r[nu][mu].clone(), true),
+                (false, true) => (&r[nu][mu] * &third, true),
+                _ => (r[nu][mu].clone(), false),
+            })
+        })
+    }
+
+    /// Whether every element fixes a spatial pseudoscalar (`det(space) = +1`); antilinear
+    /// elements are judged as in [`Self::fixes_axis`].
+    pub fn fixes_pseudoscalar(&self, time_reversal_fixed: bool) -> bool {
+        self.elements.iter().all(|g| {
+            let g = match (g.antilinear, time_reversal_fixed) {
+                (false, _) => *g,
+                (true, true) => g.compose(&SpinGroupElem::time_reversal()),
+                (true, false) => return false,
+            };
+            mat_det(&g.space) == 1
+        })
+    }
+
     /// `T-Select`: whether symmetry forces the combination `Σ c_I T_I` of components of
     /// `quantity` to vanish. Each component is `(indices, coefficient)`, one Cartesian
     /// index (0, 1, 2 for x, y, z) per slot, response slots before field slots.
@@ -538,18 +670,12 @@ impl SpinGroup {
     fn annihilates_invariants(&self, quantity: &Quantity, slots: &[Slot], f: &Functional) -> bool {
         let split = quantity.transposition();
         let mut accum = Functional::new();
-        for g in self
-            .elements
-            .iter()
-            .filter(|g| !g.antilinear || quantity.constrained_by_antilinear())
-        {
-            let sign = Rational::from_i64(i64::from(quantity.scalar_sign(g)));
+        for (g, transposed, sign) in quantity.operations(&self.elements) {
+            let sign = Rational::from_i64(i64::from(sign));
             let mats: Vec<Mat3> = slots.iter().map(|slot| slot.matrix(g)).collect();
             for (index, c) in f {
                 let mut unrotated = index.clone();
-                if g.antilinear
-                    && let Some(cut) = split
-                {
+                if transposed && let Some(cut) = split {
                     unrotated.rotate_right(cut);
                 }
                 let mut images: Vec<(Vec<u8>, Rational)> = vec![(Vec::new(), &sign * c)];
@@ -583,16 +709,12 @@ impl SpinGroup {
     pub fn independent_components(&self, quantity: &Quantity) -> usize {
         let rank = quantity.rank();
         let split = quantity.transposition();
-        let acting: Vec<&SpinGroupElem> = self
-            .elements
-            .iter()
-            .filter(|g| !g.antilinear || quantity.constrained_by_antilinear())
-            .collect();
+        let acting = quantity.operations(&self.elements);
         let slots: Vec<Slot> = quantity.slots().collect();
         let mut total_trace = Rational::zero();
-        for g in &acting {
-            let mut tr = Rational::from_i64(i64::from(quantity.scalar_sign(g)));
-            if g.antilinear
+        for &(g, transposed, sign) in &acting {
+            let mut tr = Rational::from_i64(i64::from(sign));
+            if transposed
                 && let Some(cut) = split
                 && rank > 0
             {
@@ -753,6 +875,47 @@ impl TensorTy {
     }
 }
 
+/// How the observable `A` of a response `χ_AB` relates to the observable `B` whose field
+/// drives it.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Reciprocity {
+    /// Different observables: an antilinear element maps `χ_AB` to another response,
+    /// `χ_BA`, and says nothing about `χ_AB` alone.
+    Unrelated,
+    /// The same observable (a conductivity, `B = A`): `χ_AB` and `χ_BA` are one tensor.
+    Same,
+    /// One is the time derivative of the other (`J = Ṗ` for the polarization driven by
+    /// an electric field): `χ_BA = −χ_AB`, indices exchanged.
+    Derivative,
+}
+
+impl Reciprocity {
+    /// The sign `s` in `χ_BA = s χ_AB`, when the two are one tensor.
+    fn sign(self) -> Option<i32> {
+        match self {
+            Self::Unrelated => None,
+            Self::Same => Some(1),
+            Self::Derivative => Some(-1),
+        }
+    }
+}
+
+/// Which part of a response the tensor is. In the Lehmann representation the
+/// coefficient of each pair of states is `⟨n|A|m⟩⟨m|B|n⟩`; an antilinear element maps it
+/// to its complex conjugate, so its real and imaginary parts transform separately and
+/// without exchanging `A` and `B`. The part even under the conjugation is odd under time
+/// reversal (dissipative, `∝ τ`: Drude, extrinsic Edelstein); the odd part is even under
+/// it (intrinsic: anomalous Hall, static magnetoelectric, dielectric).
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ResponsePart {
+    #[default]
+    Full,
+    /// `𝒯`-odd: an antilinear `g` acts as `+ρ(g)`.
+    TOdd,
+    /// `𝒯`-even: an antilinear `g` acts as `−ρ(g)`.
+    TEven,
+}
+
 /// What kind of object a tensor is; this decides how antilinear elements constrain it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Quantity {
@@ -763,8 +926,8 @@ pub enum Quantity {
     Response {
         response: TensorTy,
         field: TensorTy,
-        /// Onsager transposition acts within this tensor only for the same observable.
-        same_observable: bool,
+        reciprocity: Reciprocity,
+        part: ResponsePart,
     },
 }
 
@@ -772,7 +935,8 @@ impl Quantity {
     /// The charge conductivity `σ_ij`.
     pub fn conductivity() -> Self {
         Self::Response {
-            same_observable: true,
+            reciprocity: Reciprocity::Same,
+            part: ResponsePart::Full,
             response: TensorTy::current(),
             field: TensorTy::current(),
         }
@@ -781,14 +945,28 @@ impl Quantity {
     /// The spin conductivity `σ^a_ij`, indices `(a, i, j)`.
     pub fn spin_conductivity() -> Self {
         Self::Response {
-            same_observable: false,
+            reciprocity: Reciprocity::Unrelated,
+            part: ResponsePart::Full,
             response: TensorTy::spin_current(),
             field: TensorTy::current(),
         }
     }
 
+    /// The same response restricted to one part; an expectation has no parts.
+    pub fn with_part(mut self, part: ResponsePart) -> Self {
+        if let Self::Response { part: p, .. } = &mut self {
+            *p = part;
+        }
+        self
+    }
+
     pub fn rank(&self) -> usize {
         self.slots().count()
+    }
+
+    /// The number of spin indices.
+    pub fn spin_rank(&self) -> usize {
+        self.slots().filter(|s| *s == Slot::Spin).count()
     }
 
     fn slots(&self) -> Box<dyn Iterator<Item = Slot> + '_> {
@@ -809,26 +987,72 @@ impl Quantity {
         }
     }
 
-    /// An antilinear element maps `χ_AB` to `χ_BA`. That is a constraint on one tensor
-    /// only if `A` and `B` are the same kind of observable; otherwise it relates two
-    /// different response functions and says nothing about either alone.
-    fn constrained_by_antilinear(&self) -> bool {
+    /// The sign `s` of the exchange `χ_BA = s χ_AB` within this tensor: `A` and `B`
+    /// related and with the same fibers, so that exchanging them commutes with the group.
+    fn exchange_sign(&self) -> Option<i32> {
         match self {
-            Self::Expectation(_) => true,
             Self::Response {
-                same_observable, ..
-            } => *same_observable,
+                response,
+                field,
+                reciprocity,
+                ..
+            } if response.slots == field.slots => reciprocity.sign(),
+            _ => None,
         }
+    }
+
+    /// The operations whose average projects onto the allowed tensors, each as
+    /// `(g, exchange the blocks, sign)`; the sign includes [`Self::scalar_sign`].
+    ///
+    /// * An expectation: every element.
+    /// * A full response: unitary elements; an antilinear one maps `χ_AB` to
+    ///   `s χ_AB` with the blocks exchanged when `A`, `B` are related, and is dropped
+    ///   otherwise.
+    /// * One part: every element, an antilinear one with `±1` and no exchange; when
+    ///   `A`, `B` are related, also the exchange itself, with `s` for the `𝒯`-odd part
+    ///   and `−s` for the `𝒯`-even one (a conductivity's Drude part is symmetric and its
+    ///   Hall part antisymmetric; a dielectric response the reverse). The exchange
+    ///   commutes with every element, so the set is a group.
+    fn operations<'g>(&self, elements: &'g [SpinGroupElem]) -> Vec<(&'g SpinGroupElem, bool, i32)> {
+        let part = match self {
+            Self::Expectation(_) => ResponsePart::Full,
+            Self::Response { part, .. } => *part,
+        };
+        let exchange = self.exchange_sign();
+        let mut ops = Vec::with_capacity(elements.len() * 2);
+        for g in elements {
+            let sign = self.scalar_sign(g);
+            if !g.antilinear {
+                ops.push((g, false, sign));
+                continue;
+            }
+            match (part, self) {
+                (_, Self::Expectation(_)) => ops.push((g, false, sign)),
+                (ResponsePart::Full, _) => {
+                    if let Some(s) = exchange {
+                        ops.push((g, true, s * sign));
+                    }
+                }
+                (ResponsePart::TOdd, _) => ops.push((g, false, sign)),
+                (ResponsePart::TEven, _) => ops.push((g, false, -sign)),
+            }
+        }
+        if part != ResponsePart::Full
+            && let Some(s) = exchange
+        {
+            let e = if part == ResponsePart::TOdd { s } else { -s };
+            let swapped: Vec<_> = ops.iter().map(|&(g, t, sign)| (g, !t, e * sign)).collect();
+            ops.extend(swapped);
+        }
+        ops
     }
 
     /// Where the response block ends, when antilinear elements exchange the blocks.
     fn transposition(&self) -> Option<usize> {
         match self {
-            Self::Response {
-                response,
-                same_observable: true,
-                ..
-            } => Some(response.slots.len()),
+            Self::Response { response, .. } if self.exchange_sign().is_some() => {
+                Some(response.slots.len())
+            }
             _ => None,
         }
     }
@@ -883,7 +1107,7 @@ mod tests {
         );
 
         // 𝒯_s without 𝒯_r would reverse spin linearly; it is rejected, not composed.
-        for bad in ["[𝒯_s ‖ E]", "[E ‖ 𝒯_r]", "[𝒯_s C₂⊥ ‖ C₄z]"] {
+        for bad in ["[𝒯_s ‖ E]", "[E ‖ 𝒯_r]", "[𝒯_s C₂x ‖ C₄z]"] {
             assert!(
                 matches!(
                     SpinGroup::parse("bad", bad),
@@ -957,7 +1181,7 @@ mod tests {
         let linear = SpinGroup::parse("G", "[E ‖ C₄z]").unwrap();
         let hall = vec![(vec![X, Y], q(1)), (vec![Y, X], q(-1))];
         assert!(!linear.forbids(&Quantity::conductivity(), &hall));
-        let with_tr = SpinGroup::parse("G", "[E ‖ C₄z], [𝒯_s C₂⊥ ‖ 𝒯_r]").unwrap();
+        let with_tr = SpinGroup::parse("G", "[E ‖ C₄z], [𝒯_s C₂x ‖ 𝒯_r]").unwrap();
         assert!(with_tr.forbids(&Quantity::conductivity(), &hall));
         // The spin Hall conductivity is not constrained by Onsager (a spin current and
         // a charge current are different observables); it survives time reversal.
@@ -969,6 +1193,126 @@ mod tests {
         // A non-magnetic metal has no spin-polarized current: σˢ_xx − σˢ_yy vanishes.
         let diff = vec![(vec![Z, X, X], q(1)), (vec![Z, Y, Y], q(-1))];
         assert!(nonmagnetic.forbids(&Quantity::spin_conductivity(), &diff));
+    }
+
+    #[test]
+    fn continuous_spin_rotations_and_hexagonal_spin_slots() {
+        let spin_tensor = |n: usize| {
+            Quantity::Expectation(TensorTy {
+                slots: vec![Slot::Spin; n],
+                momentum_odd: false,
+                pseudo: false,
+            })
+        };
+        // The fourfold stand-in has the invariants of SO(2)_z on spin tensors of rank < 4:
+        // Sᶻ; SᶻSᶻ, SˣSˣ + SʸSʸ, SˣSʸ − SʸSˣ.
+        let collinear = SpinGroup::parse("G", "[E ‖ C₄z], spin rotations about z").unwrap();
+        assert_eq!(collinear.spin_rotation_order, Some(4));
+        assert_eq!(collinear.independent_components(&spin_tensor(1)), 1);
+        assert_eq!(collinear.independent_components(&spin_tensor(2)), 3);
+        assert!(collinear.decides(&spin_tensor(3)));
+        // At rank 4, C₄ admits e^{±4iφ} (SˣSˣSˣSˣ + SʸSʸSʸSʸ − …), SO(2) does not.
+        assert!(!collinear.decides(&spin_tensor(4)));
+        // A hexagonal spin slot puts the stand-in at sixfold order.
+        let hex = SpinGroup::parse("G", "[C₃z ‖ C₃z], spin rotations about z").unwrap();
+        assert_eq!(hex.spin_basis, Basis::Hexagonal);
+        assert_eq!(hex.space_basis, Basis::Hexagonal);
+        assert_eq!(hex.spin_rotation_order, Some(6));
+        assert!(hex.decides(&spin_tensor(5)));
+        assert_eq!(hex.independent_components(&spin_tensor(2)), 3);
+        // A threefold spin rotation locked to a threefold space axis: the in-plane spin
+        // components rotate with the lattice, so only Sᶻ is a fixed spin vector.
+        let locked = SpinGroup::parse("G", "[C₃z ‖ C₃z]").unwrap();
+        assert_eq!(locked.independent_components(&spin_tensor(1)), 1);
+        assert!(locked.contains(&SpinGroupElem::new(pg::C3Z_HEX, pg::C3Z_HEX, false)));
+        // A sixfold spin axis with a fourfold space axis is fine (separate fibers), but a
+        // fourfold spin axis cannot share a fiber with a sixfold one.
+        assert!(SpinGroup::parse("G", "[C₆z ‖ C₄z]").is_ok());
+        assert!(matches!(
+            SpinGroup::parse("G", "[C₆z ‖ E], [C₄z ‖ E]"),
+            Err(SpinGroupError::MixedBasis(_))
+        ));
+        // C₂⊥ without the continuous rotations does not say which axis.
+        assert!(matches!(
+            SpinGroup::parse("G", "[C₂⊥ ‖ C₄z]"),
+            Err(SpinGroupError::AmbiguousAxis(_))
+        ));
+    }
+
+    #[test]
+    fn response_parts_transform_without_exchange() {
+        use super::{Reciprocity, ResponsePart};
+        let nonmagnetic = SpinGroup::locked("4/mmm1′", &PointGroup::named("4/mmm").unwrap(), true);
+        let sigma = Quantity::conductivity();
+        let (odd, even) = (
+            sigma.clone().with_part(ResponsePart::TOdd),
+            sigma.with_part(ResponsePart::TEven),
+        );
+        let hall = vec![(vec![X, Y], q(1)), (vec![Y, X], q(-1))];
+        // Drude survives time reversal; the intrinsic part of σ needs it broken.
+        assert!(!nonmagnetic.forbids(&odd, &one(&[X, X])));
+        assert!(nonmagnetic.forbids(&odd, &hall));
+        assert!(nonmagnetic.forbids(&even, &one(&[X, X])));
+        assert_eq!(nonmagnetic.independent_components(&even), 0);
+        // Exchange identities: the 𝒯-odd part is symmetric, the 𝒯-even antisymmetric,
+        // even with no antilinear element at all.
+        let rotations = SpinGroup::parse("G", "[E ‖ C₄z]").unwrap();
+        assert!(rotations.forbids(&odd, &hall));
+        assert!(rotations.forbids(&even, &one(&[X, X])));
+        assert!(!rotations.forbids(&even, &hall));
+        // The intrinsic spin Hall effect is 𝒯-even; its dissipative part needs 𝒯 broken.
+        let spin_hall = vec![(vec![Z, X, Y], q(1)), (vec![Z, Y, X], q(-1))];
+        let spin_sigma = Quantity::spin_conductivity();
+        assert!(!nonmagnetic.forbids(
+            &spin_sigma.clone().with_part(ResponsePart::TEven),
+            &spin_hall
+        ));
+        assert!(nonmagnetic.forbids(&spin_sigma.with_part(ResponsePart::TOdd), &spin_hall));
+        // The magnetization driven by an electric field: the static magnetoelectric
+        // effect is 𝒯-even, allowed under 𝒫𝒯 and forbidden under 𝒯; the current-induced
+        // (Edelstein) part is 𝒯-odd, the reverse.
+        let magnetoelectric = |part| Quantity::Response {
+            response: TensorTy::spin(),
+            field: TensorTy::current(),
+            reciprocity: Reciprocity::Unrelated,
+            part,
+        };
+        let pt = SpinGroup::from_generators(
+            "PT",
+            Basis::Cartesian,
+            Basis::Cartesian,
+            &[SpinGroupElem::new(mat_neg(&IDENTITY), pg::INVERSION, true)],
+        )
+        .unwrap();
+        let t = SpinGroup::from_generators(
+            "T",
+            Basis::Cartesian,
+            Basis::Cartesian,
+            &[SpinGroupElem::time_reversal()],
+        )
+        .unwrap();
+        let alpha = one(&[Z, Z]);
+        assert!(!pt.forbids(&magnetoelectric(ResponsePart::TEven), &alpha));
+        assert!(pt.forbids(&magnetoelectric(ResponsePart::TOdd), &alpha));
+        assert!(t.forbids(&magnetoelectric(ResponsePart::TEven), &alpha));
+        assert!(!t.forbids(&magnetoelectric(ResponsePart::TOdd), &alpha));
+        // The full response is constrained by neither antilinear element.
+        assert!(!pt.forbids(&magnetoelectric(ResponsePart::Full), &alpha));
+        assert!(!t.forbids(&magnetoelectric(ResponsePart::Full), &alpha));
+        // The polarization driven by an electric field (`J = Ṗ`): the static dielectric
+        // tensor is 𝒯-even and symmetric, the gyrotropic part 𝒯-odd and antisymmetric.
+        let dielectric = |part| Quantity::Response {
+            response: TensorTy::new([Slot::Polar]),
+            field: TensorTy::current(),
+            reciprocity: Reciprocity::Derivative,
+            part,
+        };
+        assert!(!t.forbids(&dielectric(ResponsePart::TEven), &one(&[X, X])));
+        assert!(t.forbids(&dielectric(ResponsePart::TEven), &hall));
+        assert!(t.forbids(&dielectric(ResponsePart::TOdd), &hall));
+        assert!(t.forbids(&dielectric(ResponsePart::Full), &hall));
+        assert!(!rotations.forbids(&dielectric(ResponsePart::TOdd), &hall));
+        assert!(rotations.forbids(&dielectric(ResponsePart::TOdd), &one(&[X, X])));
     }
 
     /// With spin and space locked, the fibered rules reduce to the coarse rules of

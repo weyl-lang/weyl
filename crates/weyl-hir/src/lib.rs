@@ -249,6 +249,115 @@ expand H_eff ≔ pCUT of H around H₀ to O(x¹⁵)
         assert!(codes(&ALTERMAGNET.replace("cos(k_x a)", "cos(k_x)")).contains(&DiagCode::E0510));
     }
 
+    /// The altermagnet with extra source lines after it.
+    fn altermagnet_with(extra: &str) -> String {
+        format!("{ALTERMAGNET}{extra}\n")
+    }
+
+    #[test]
+    fn tensor_selection_rules_take_braces_rationals_and_a_right_side() {
+        for ok in [
+            "claim  σ_{[xy]} = 0",
+            "claim  1/2 σ_[xy] = 0",
+            "claim  σ_xx = σ_yy",
+        ] {
+            let src = altermagnet_with(ok);
+            assert!(codes(&src).is_empty(), "{ok}: {}", messages(&src));
+        }
+        assert_eq!(
+            codes(&altermagnet_with("claim  σ_xx = 2σ_yy")),
+            [DiagCode::E0530]
+        );
+        assert_eq!(
+            codes(&altermagnet_with("claim  σˢ_xx = σˢ_yy")),
+            [DiagCode::E0530]
+        );
+        // A rule that names a declared tensor but does not parse is an error, not unhandled.
+        let malformed = altermagnet_with("claim  σ_[x] = 0");
+        assert_eq!(codes(&malformed), [DiagCode::E0530]);
+        assert!(messages(&malformed).contains("not well formed"));
+    }
+
+    /// The T-even part of the spin conductivity is forbidden its d-wave component; the
+    /// T-odd part carries it.
+    #[test]
+    fn response_parts_are_selected_separately() {
+        assert_eq!(
+            codes(&ALTERMAGNET.replace("T-even part", "T-odd part")),
+            [DiagCode::E0530]
+        );
+    }
+
+    #[test]
+    fn perpendicular_spin_axis_needs_the_continuous_rotations() {
+        let src = ALTERMAGNET
+            .replace("[𝒯_s C₂⊥ ‖ 𝒯_r],", "[𝒯_s C₂⊥ ‖ 𝒯_r]")
+            .replace("           spin rotations about z\n", "");
+        let found = messages(&src);
+        assert!(
+            found.contains("twofold spin axis perpendicular to z"),
+            "{found}"
+        );
+    }
+
+    #[test]
+    fn momentum_weighted_expectations_are_decided_only_inside_the_bracket() {
+        // A d-wave weight survives the group average: not the magnetization.
+        let inside = altermagnet_with(
+            "define Q ≔ Σ_k ⟨(cos(k_x a) − cos(k_y a)) (c†_{k↑} c_{k↑} − c†_{k↓} c_{k↓})⟩\n\
+             claim  Q = 0",
+        );
+        assert_eq!(codes(&inside), [DiagCode::E0530]);
+        // An odd weight on the charge density is averaged away by inversion.
+        let odd = altermagnet_with(
+            "define P ≔ Σ_k ⟨sin(k_x a) (c†_{k↑} c_{k↑} + c†_{k↓} c_{k↓})⟩\nclaim  P = 0",
+        );
+        assert!(codes(&odd).is_empty(), "{}", messages(&odd));
+        // Outside the bracket no form decides it, and it is not accepted.
+        let outside =
+            altermagnet_with("define Q ≔ Σ_k J(k) ⟨c†_{k↑} c_{k↑} − c†_{k↓} c_{k↓}⟩\nclaim  Q = 0");
+        assert_eq!(codes(&outside), [DiagCode::E0340]);
+    }
+
+    #[test]
+    fn nodes_on_the_zone_boundary() {
+        let src = altermagnet_with(
+            "define S(k) ≔ sin(k_x a)\n\
+             claim  S(k) = 0  on  k_x = π/a\n\
+             claim  S(k) = 0  on  k_x = −π",
+        );
+        assert!(codes(&src).is_empty(), "{}", messages(&src));
+        let interior = altermagnet_with("define S(k) ≔ sin(k_x a)\nclaim  S(k) = 0  on  k_x = π/2");
+        assert_eq!(codes(&interior), [DiagCode::E0530]);
+    }
+
+    #[test]
+    fn hexagonal_claims_name_lattice_components() {
+        let model = |f: &str| {
+            format!(
+                "given  Λ : triangular lattice (lattice constant a : length)\n\
+                 given  c_{{kσ}} : fermion, k ∈ BZ(Λ), σ ∈ {{↑, ↓}}\n\
+                 define f(k) ≔ {f}\n\
+                 claim  f : A1g of 6/mmm\n"
+            )
+        };
+        for f in [
+            "cos(k_1 a) + cos(k_2 a) + cos(k_1 a + k_2 a)",
+            "cos(k₁ a) + cos(k₂ a) + cos(k₁ a + k₂ a)",
+        ] {
+            let src = model(f);
+            assert!(codes(&src).is_empty(), "{f}: {}", messages(&src));
+        }
+        assert_eq!(
+            codes(&model("cos(k_1 a) + cos(k_2 a) + cos(k_1 a − k_2 a)")),
+            [DiagCode::E0520]
+        );
+        // A Cartesian `k_y` is not `k·a₂`: refused rather than read as one.
+        let cartesian = model("cos(k_x a) + cos(k_y a) + cos(k_x a + k_y a)");
+        assert_eq!(codes(&cartesian), [DiagCode::E0520]);
+        assert!(messages(&cartesian).contains("Cartesian `k_y`"));
+    }
+
     fn messages(src: &str) -> String {
         let parsed = parse(src, FileId(0));
         format!("{:?}", elaborate(&parsed.syntax(), FileId(0)).diagnostics)
