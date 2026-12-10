@@ -1231,6 +1231,86 @@ mod mod_pcut {
         fn to_verified_rational(self) -> Option<Rational>;
     }
 
+    /// Single 63-bit prime `P0 = 2^63 - 25` (`WANG_BOUND = 2^31 - 1`, `2 * WANG_BOUND^2 < P0`).
+    ///
+    /// Soundness requires only a bound on the final reconstructed coefficients `C(m) = n / d`,
+    /// not on intermediate flow terms:
+    /// 1. Every divisor in `div_small` satisfies `1 <= |d| <= max_abs * max_ord <= 250 << P0`,
+    ///    so reduction modulo `P0` is an exact ring homomorphism `Z_(P0) -> F_{P0}`.
+    /// 2. Each `C(m)` depends solely on the sequence `m` and not on unused elements of `dq`, so
+    ///    certifying the maximal alphabet `U` covers every subset `dq ⊆ U`.
+    /// 3. If every exact `C(m) = n / d` in the guarded finite domain satisfies `|n|, d <= B`
+    ///    where `B = WANG_BOUND`, then `C(m) == 0 <=> residue == 0 (mod P0)` (since `|n| < P0`)
+    ///    and Wang's uniqueness theorem (`2 B^2 < P0`) guarantees `reconstruct_i64_u64` recovers
+    ///    the unique exact reduced fraction `(n, d)`.
+    ///
+    /// Exhaustively certified by unit tests against the exact solver on the maximal domain.
+    #[derive(Copy, Clone, Default)]
+    struct SingleMod(u64);
+
+    impl ModScalar for SingleMod {
+        const ZERO: Self = Self(0);
+        const ONE: Self = Self(1);
+
+        #[inline(always)]
+        fn is_zero(self) -> bool {
+            self.0 == 0
+        }
+
+        #[inline(always)]
+        fn neg(self) -> Self {
+            Self(neg_m(self.0, P0))
+        }
+
+        #[inline(always)]
+        fn add(self, rhs: Self) -> Self {
+            Self(add_m(self.0, rhs.0, P0))
+        }
+
+        #[inline(always)]
+        fn mul(self, rhs: Self) -> Self {
+            Self(reduce_pm(self.0 as u128 * rhs.0 as u128, P0, C0))
+        }
+
+        #[inline(always)]
+        fn mul_u64(self, k: u64) -> Self {
+            Self(reduce_pm(self.0 as u128 * k as u128, P0, C0))
+        }
+
+        #[inline(always)]
+        fn mul_scaled(self, rhs: Self, scale: i64) -> Self {
+            let prod = self.mul(rhs);
+            match scale {
+                1 => prod,
+                -1 => prod.neg(),
+                2 => prod.add(prod),
+                -2 => prod.add(prod).neg(),
+                _ => {
+                    let m = prod.mul_u64(scale.unsigned_abs());
+                    if scale < 0 { m.neg() } else { m }
+                }
+            }
+        }
+
+        #[inline(always)]
+        fn div_small(self, inv: &InvLut, d: i64) -> Self {
+            let m = Self(reduce_pm(
+                self.0 as u128 * inv.inv[d.unsigned_abs() as usize].a as u128,
+                P0,
+                C0,
+            ));
+            if d < 0 { m.neg() } else { m }
+        }
+
+        fn to_verified_rational(self) -> Option<Rational> {
+            if self.0 == 0 {
+                return Some(Rational::zero());
+            }
+            let (n, d) = reconstruct_i64_u64(self.0, P0)?;
+            Some(Rational::from_reduced_i64_u64(n, d))
+        }
+    }
+
     /// Residues modulo `P0` and `P1`: every coefficient is reconstructed from `P0` by Wang's
     /// algorithm and then certified against `P1`, so an out-of-bound value is rejected (and the
     /// caller falls back to exact arithmetic) instead of silently mis-reconstructed.
@@ -2242,7 +2322,46 @@ mod mod_pcut {
         Some(tables)
     }
 
+    /// True when `(dq, max_ord)` lies inside the finite domain exhaustively certified to have
+    /// every exact `C(m) = n / d` satisfy `|n|, d <= WANG_BOUND` (and zero secular terms).
+    ///
+    /// Covers `dq ⊆ g·{-1, 0, 1}` with `g ∈ {1, 2}` (`[-1, 1]`, `[-1, 0, 1]`, `[-2, 2]`,
+    /// `[-2, 0, 2]`) and `max_ord <= 8`:
+    /// - `[-1, 0, 1]`, order `<= 8`: `max |num| = 2_335`, `max den = 1_728`
+    /// - `[-2, 0, 2]`, order `<= 8`: `max |num| = 2_335`, `max den = 221_184` (`1_728 * 2^7`)
+    ///
+    /// Both are `< 1.1e-4 * WANG_BOUND` (`2^31 - 1 = 2_147_483_647`).
+    /// Note that `[-2, -1, 0, 1, 2]` at order 8 reaches denominator `5_529_600` and is kept on
+    /// the dual-prime `ModRat` path so the certified domain stays fast to re-verify in debug tests.
+    fn can_use_single_prime(dq: &[i32], max_ord: usize) -> bool {
+        let max_abs = dq[dq.len() - 1].unsigned_abs();
+        max_ord <= 8
+            && max_abs <= 2
+            && dq.iter().all(|&x| x == 0 || x.unsigned_abs() == max_abs)
+    }
+
+    #[cfg(test)]
+    pub(super) const SINGLE_PRIME_WANG_BOUND: u64 = WANG_BOUND;
+
+    #[cfg(test)]
+    pub(super) fn uses_single_prime(dq: &[i32], max_ord: usize) -> bool {
+        !dq.is_empty() && can_use_single_prime(dq, max_ord)
+    }
+
+    #[cfg(test)]
+    pub(super) fn try_compute_dual_prime(dq: &[i32], max_ord: usize) -> Option<Vec<CoeffTable>> {
+        try_compute_impl(dq, max_ord, false)
+    }
+
     pub(super) fn try_compute(dq: &[i32], max_ord: usize) -> Option<Vec<CoeffTable>> {
+        try_compute_impl(dq, max_ord, true)
+    }
+
+    fn try_compute_impl(
+        dq: &[i32],
+        max_ord: usize,
+        allow_single_prime: bool,
+    ) -> Option<Vec<CoeffTable>> {
         if max_ord == 0 || max_ord > 12 {
             return None;
         }
@@ -2278,7 +2397,11 @@ mod mod_pcut {
             owned_lut = build_canon_lut(base as u32, max_ord);
             &owned_lut
         };
-        run_with_scalar::<ModRat>(dq, max_ord, &pows, canon_lut, use_grid, inv)
+        if allow_single_prime && can_use_single_prime(dq, max_ord) {
+            run_with_scalar::<SingleMod>(dq, max_ord, &pows, canon_lut, use_grid, inv)
+        } else {
+            run_with_scalar::<ModRat>(dq, max_ord, &pows, canon_lut, use_grid, inv)
+        }
     }
 }
 
@@ -2292,6 +2415,11 @@ pub fn compute_pcut_tables(allowed_delta_q: &[i32], max_order: u32) -> Vec<Coeff
     if let Some(tables) = mod_pcut::try_compute(&dq, max_ord) {
         return tables;
     }
+    compute_pcut_tables_exact(&dq, max_order)
+}
+
+fn compute_pcut_tables_exact(dq: &[i32], max_order: u32) -> Vec<CoeffTable> {
+    let max_ord = max_order as usize;
     let mut tables = Vec::with_capacity(max_ord + 1);
     tables.push(CoeffTable {
         order: 0,
@@ -2320,7 +2448,7 @@ pub fn compute_pcut_tables(allowed_delta_q: &[i32], max_order: u32) -> Vec<Coeff
     let mut cur_seq = vec![0_i32; max_ord];
     let mut scratch = SolverScratch::new();
     let context = LayerDfsContext {
-        dq: &dq,
+        dq,
         min_n,
         max_n,
         max_order: max_ord,
@@ -2953,6 +3081,63 @@ mod tests {
         assert_eq!(decoded, tables);
         let bytes2 = encode_cache(&dq, &decoded);
         assert_eq!(bytes1, bytes2);
+    }
+
+    #[test]
+    fn single_prime_domain_is_exhaustively_certified_within_wang_bound() {
+        let bound = mod_pcut::SINGLE_PRIME_WANG_BOUND;
+        // `C(m)` depends only on the sequence `m`, so certifying the maximal alphabets
+        // `[-1, 0, 1]` and `[-2, 0, 2]` through order 8 covers every subset in the
+        // `can_use_single_prime` domain (`[-1, 1]`, `[-1, 0, 1]`, `[-2, 2]`, `[-2, 0, 2]`).
+        let maximal_cases: &[([i32; 3], u64, u64)] = &[
+            ([-1, 0, 1], 2_335, 1_728),
+            ([-2, 0, 2], 2_335, 221_184),
+        ];
+        for &(dq, expected_max_num, expected_max_den) in maximal_cases {
+            assert!(mod_pcut::uses_single_prime(&dq, 8));
+            let exact = compute_pcut_tables_exact(&dq, 8);
+            let mut max_num = 0u64;
+            let mut max_den = 0u64;
+            for table in &exact {
+                for (seq, coeff) in &table.entries {
+                    let (_, num_digits) = coeff.numer().to_u64_digits();
+                    let den_digits = coeff.denom().to_u64_digits();
+                    assert!(
+                        num_digits.len() <= 1 && den_digits.len() <= 1,
+                        "coefficient for {seq:?} in {dq:?} exceeds u64: {coeff}"
+                    );
+                    let n = num_digits.first().copied().unwrap_or(0);
+                    let d = den_digits.first().copied().unwrap_or(1);
+                    assert!(
+                        n <= bound && d <= bound,
+                        "coefficient {coeff} for {seq:?} in {dq:?} exceeds Wang bound {bound}"
+                    );
+                    max_num = max_num.max(n);
+                    max_den = max_den.max(d);
+                }
+            }
+            assert_eq!(
+                (max_num, max_den),
+                (expected_max_num, expected_max_den),
+                "unexpected exact maxima for {dq:?} through order 8"
+            );
+            let single = mod_pcut::try_compute(&dq, 8).expect("single-prime fast path");
+            let dual = mod_pcut::try_compute_dual_prime(&dq, 8).expect("dual-prime path");
+            assert_eq!(single, exact, "single-prime mismatch on {dq:?}");
+            assert_eq!(dual, exact, "dual-prime mismatch on {dq:?}");
+        }
+
+        for dq in [vec![-1, 1], vec![-2, 2]] {
+            assert!(mod_pcut::uses_single_prime(&dq, 8));
+            let single = mod_pcut::try_compute(&dq, 8).expect("single-prime fast path");
+            let dual = mod_pcut::try_compute_dual_prime(&dq, 8).expect("dual-prime path");
+            assert_eq!(single, dual, "single-prime vs dual-prime mismatch on {dq:?}");
+        }
+
+        // Inputs outside the certified finite domain must stay on the dual-prime path.
+        assert!(!mod_pcut::uses_single_prime(&[-2, -1, 0, 1, 2], 8));
+        assert!(!mod_pcut::uses_single_prime(&[-2, 0, 2], 9));
+        assert!(!mod_pcut::uses_single_prime(&[-3, 0, 3], 8));
     }
 
     #[test]
