@@ -5,8 +5,9 @@ use weyl_tir::TirKernel;
 
 use crate::{FfiError, Kernels};
 
-/// A solver for the eigenvalues of a real symmetric matrix.
-pub trait SymmetricEigen {
+/// A solver for the eigenvalues of a real symmetric matrix; one solver may serve
+/// several threads.
+pub trait SymmetricEigen: Send + Sync {
     fn name(&self) -> &'static str;
     /// The eigenvalues of the `n × n` matrix `a` (row-major), increasing.
     fn eigenvalues(&self, n: usize, a: &[f64]) -> Result<Vec<f64>, FfiError>;

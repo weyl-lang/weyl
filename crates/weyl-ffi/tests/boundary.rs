@@ -355,27 +355,62 @@ fn python_imports_the_module() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::copy(&library, dir.join("weyl.so")).unwrap();
     std::fs::write(dir.join("kernels.json"), fixture().to_json()).unwrap();
+    let sdp: weyl_tir::sdp::SdpProblem =
+        serde_json::from_str(include_str!("../../../examples/spectral_sdp.json")).unwrap();
+    std::fs::write(
+        dir.join("sdp.json"),
+        Kernels::new(vec![sdp.kernel().unwrap()]).to_json(),
+    )
+    .unwrap();
     let script = r#"
 import sys, math
+import numpy as np
 sys.path.insert(0, sys.argv[1])
 import weyl
 ks = weyl.Kernels.from_json(open(sys.argv[1] + "/kernels.json").read())
 assert len(ks) == 3 and ks.size(1) == 16 and weyl.ABI_VERSION == 2
 assert ks.eval(0, 2.0) == 1.5
 assert abs(ks.eval_at(2, [3.0, 2.0]) - 2.0) < 1e-12
+assert abs(ks.eval_at(2, np.array([3.0, 2.0])) - 2.0) < 1e-12
+xs = np.linspace(-1.0, 2.0, 7)
+assert np.array_equal(ks.eval_many(0, xs), np.array([ks.eval(0, x) for x in xs]))
+# Lists, contiguous float64 arrays, int arrays and strided views give the same result.
+e0 = np.zeros(16); e0[0] = 1.0
 out = ks.apply(1, [1.0] + [0.0] * 15)
+assert isinstance(out, np.ndarray) and out.dtype == np.float64 and out.shape == (16,)
 assert out[0] == -3.0 and out[1] == -0.5 and out[3] == 0.0
+assert np.array_equal(ks.apply(1, e0), out) and np.array_equal(ks.apply(1, e0.astype(np.int64)), out)
+assert np.array_equal(ks.apply(1, np.repeat(e0, 2)[::2]), out)
+# An unaligned or byte-swapped float64 array is copied into an aligned one by NumPy.
+unaligned = np.zeros(16 * 8 + 1, dtype=np.uint8)[1:].view(np.float64)
+unaligned[:] = e0
+assert not unaligned.flags.aligned
+assert np.array_equal(ks.apply(1, unaligned), out)
+assert np.array_equal(ks.apply(1, e0.astype(">f8")), out)
+assert ks.eval_many(0, unaligned)[0] == ks.eval(0, 1.0)
+# The returned array owns no copy of its own: NumPy wraps the buffer Rust computed.
+assert not out.flags.owndata and out.base is not None and out.flags.c_contiguous
+v = np.random.default_rng(7).standard_normal(16)
 m = ks.matrix(1)
-assert len(m) == 16 and all(m[i][j] == m[j][i] for i in range(16) for j in range(16))
+assert m.shape == (16, 16) and m.dtype == np.float64 and np.array_equal(m, m.T)
+assert np.allclose(m @ v, ks.apply(1, v), atol=1e-12)
 names = weyl.backends()
 assert names[0].startswith("jacobi")
 spectra = [ks.spectrum(1, n.split(" ")[0]) for n in names]
-assert all(ks.spectrum(1, n) == s for n, s in zip(names, spectra)) and ks.spectrum(1) == spectra[0]
-assert all(abs(a - b) < 1e-10 for s in spectra for a, b in zip(s, spectra[0]))
-assert abs(sum(x * x for x in spectra[0]) - 64.0) < 1e-9
+assert all(np.array_equal(ks.spectrum(1, n), s) for n, s in zip(names, spectra))
+assert np.array_equal(ks.spectrum(1), spectra[0])
+assert all(np.allclose(s, spectra[0], atol=1e-10) for s in spectra)
+assert np.allclose(spectra[0], np.linalg.eigvalsh(m), atol=1e-10)
+assert abs(float(spectra[0] @ spectra[0]) - 64.0) < 1e-9
 assert ks.cross_check(1) < 1e-10
+sdp = weyl.Kernels.from_json(open(sys.argv[1] + "/sdp.json").read())
+solution = sdp.solve_sdp(0)
+assert solution["status"] == "optimal" and abs(solution["objective"] - 1.0) < 1e-7
+assert abs(solution["variables"][0] - 1.0) < 1e-7 and solution["sense"] == "minimize"
 for bad, kind in [(lambda: ks.eval(1, 0.0), ValueError), (lambda: ks.size(9), IndexError),
                   (lambda: ks.apply(1, [0.0]), ValueError), (lambda: weyl.Kernels.from_json("nope"), ValueError),
+                  (lambda: ks.apply(1, np.zeros((4, 4))), TypeError),
+                  (lambda: ks.apply(1, ["a"] * 16), (TypeError, ValueError)),
                   (lambda: ks.spectrum(1, "nosuch"), ValueError)]:
     try:
         bad()

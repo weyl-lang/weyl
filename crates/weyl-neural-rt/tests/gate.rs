@@ -3,8 +3,8 @@
 
 use weyl_neural_rt::train::{TrainOptions, fit};
 use weyl_neural_rt::{
-    Activation, Committee, Configuration, Descriptor, Gate, NeuralError, Provenance, Reference,
-    Runtime, Violation,
+    Activation, Atomic, Committee, Configuration, Descriptor, Gate, NeuralError, Provenance,
+    Reference, Runtime, Violation,
 };
 use weyl_num::DetRng;
 use weyl_types::{EpiSource, Err};
@@ -96,6 +96,7 @@ fn fit_now() -> (Committee, Vec<f64>) {
                 (4.0, 1.6),
                 (1.0, 1.0),
             ],
+            angular: vec![],
         },
         hidden: vec![10, 10],
         activation: Activation::Tanh,
@@ -327,7 +328,10 @@ fn models_are_files_and_bad_input_is_refused() {
         Err(NeuralError::Format(_))
     ));
     let mut broken = committee.clone();
-    broken.members[0][0].weights[0].pop();
+    let Atomic::Dense(network) = &mut broken.members[0][0] else {
+        unreachable!("trained networks are dense")
+    };
+    network.weights[0].pop();
     assert!(matches!(
         Committee::from_json(&broken.to_json()),
         Err(NeuralError::Format(_))

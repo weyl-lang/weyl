@@ -4,7 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# In-process MLIR pass pipeline, LLVM code generation and JIT through melior (the MLIR C
+# API). Needs MLIR 23 development files; `MLIR_SYS_230_PREFIX` names the LLVM prefix when
+# `llvm-config` 23 is not on the path.
+melior = ["dep:melior"]
+
 [dependencies]
+melior = { workspace = true, optional = true }
 num-bigint.workspace = true
 serde.workspace = true
 serde_json.workspace = true

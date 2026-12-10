@@ -260,6 +260,47 @@ impl Op {
             _ => None,
         }
     }
+
+    /// Equal up to a one-to-one renaming of SSA values: the same operation built at a
+    /// different point of a module (value numbers are module-wide) compares equal.
+    pub fn same_up_to_values(&self, other: &Op) -> bool {
+        #[derive(Default)]
+        struct Renaming {
+            there: BTreeMap<ValueId, ValueId>,
+            back: BTreeMap<ValueId, ValueId>,
+        }
+        impl Renaming {
+            fn pair(&mut self, a: ValueId, b: ValueId) -> bool {
+                match (self.there.get(&a), self.back.get(&b)) {
+                    (None, None) => {
+                        self.there.insert(a, b);
+                        self.back.insert(b, a);
+                        true
+                    }
+                    (Some(&x), Some(&y)) => x == b && y == a,
+                    _ => false,
+                }
+            }
+            fn defs(&mut self, a: &[ValueDef], b: &[ValueDef]) -> bool {
+                a.len() == b.len()
+                    && a.iter().zip(b).all(|(x, y)| x.ty == y.ty && self.pair(x.id, y.id))
+            }
+        }
+        fn walk(a: &Op, b: &Op, r: &mut Renaming) -> bool {
+            a.name == b.name
+                && a.attrs == b.attrs
+                && a.operands.len() == b.operands.len()
+                && a.operands.iter().zip(&b.operands).all(|(x, y)| r.pair(*x, *y))
+                && r.defs(&a.results, &b.results)
+                && a.regions.len() == b.regions.len()
+                && a.regions.iter().zip(&b.regions).all(|(x, y)| {
+                    r.defs(&x.args, &y.args)
+                        && x.ops.len() == y.ops.len()
+                        && x.ops.iter().zip(&y.ops).all(|(p, q)| walk(p, q, r))
+                })
+        }
+        walk(self, other, &mut Renaming::default())
+    }
 }
 
 /// A region holding one block: its arguments and its operations.

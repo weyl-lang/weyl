@@ -15,9 +15,20 @@ eigen = ["dep:cxx", "dep:cxx-build"]
 # A Fortran library through the C ABI: LAPACK's `dsyev`. Needs liblapack
 # (`WEYL_LAPACK_LIB_DIR`: extra link directories, `:`-separated).
 lapack = []
-# The `weyl` Python module (PyO3). Needs the Python development files.
-python = ["dep:pyo3", "native"]
+# The `weyl` Python module (PyO3), exchanging vectors as NumPy arrays without copies.
+# Needs the Python development files; NumPy at run time.
+python = ["dep:pyo3", "dep:numpy", "native"]
 native = ["dep:libloading"]
+# ARPACK's implicitly restarted Lanczos (`dsaupd`/`dseupd`) through the Fortran ABI.
+# Needs libarpack (`WEYL_ARPACK_LIB_DIR`: extra link directories, `:`-separated).
+arpack = []
+# HDF5 export through the C API. Needs libhdf5 1.10 or later (`WEYL_HDF5_LIB_DIR`;
+# default: the Debian serial build's directory when it exists).
+hdf5 = []
+# ITensor v3 (C++) in process through `cxx`: DMRG ground states. Needs a C++17 compiler
+# and a built ITensor tree (`WEYL_ITENSOR_DIR`, holding `itensor/all.h` and
+# `lib/libitensor.a`), with LAPACK and BLAS.
+itensor = ["dep:cxx", "dep:cxx-build"]
 
 [dependencies]
 serde.workspace = true
@@ -28,11 +39,12 @@ weyl-num = { path = "../weyl-num" }
 weyl-neural-rt = { path = "../weyl-neural-rt" }
 weyl-tir = { path = "../weyl-tir" }
 weyl-types = { path = "../weyl-types" }
+weyl-canonical = { path = "../weyl-canonical" }
 cxx = { version = "1.0", optional = true }
 pyo3 = { version = "0.30", optional = true }
+numpy = { version = "0.30", optional = true }
 
 [build-dependencies]
 cxx-build = { version = "1.0", optional = true }
 
 [dev-dependencies]
-weyl-canonical = { path = "../weyl-canonical" }

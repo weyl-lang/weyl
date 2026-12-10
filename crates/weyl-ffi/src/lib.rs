@@ -9,7 +9,11 @@
 //! * **in** ([`dense`]): dense symmetric eigensolvers as a second implementation for
 //!   checks: Eigen through `cxx` (feature `eigen`; C++ exceptions become `Err`) and
 //!   LAPACK through `bindgen` over its Fortran ABI (feature `lapack`), next to a
-//!   reference Jacobi solver written here.
+//!   reference Jacobi solver written here; ARPACK's Lanczos for the lowest eigenpairs
+//!   of large sparse operators ([`arpack`], feature `arpack`) and ITensor's DMRG
+//!   through `cxx` ([`itensor`], feature `itensor`);
+//! * **to files and other codes**: HDF5 ([`hdf5`], feature `hdf5`) and generated
+//!   TeNPy / ITensors.jl DMRG scripts ([`mps`]).
 //!
 //! No core crate depends on this one. Everything that passes through it is a `f64`:
 //! foreign libraries serve as numerical back ends and as independent checks, and what
@@ -18,16 +22,24 @@
 pub use weyl_neural_rt as neural;
 use weyl_tir::{Precision, TirKernel};
 
+#[cfg(feature = "arpack")]
+pub mod arpack;
 pub mod capi;
 pub mod dense;
 #[cfg(feature = "eigen")]
 pub mod eigen;
+#[cfg(feature = "hdf5")]
+pub mod hdf5;
+#[cfg(feature = "itensor")]
+pub mod itensor;
 #[cfg(feature = "lapack")]
 pub mod lapack;
+pub mod mps;
 #[cfg(feature = "native")]
 pub mod native;
 #[cfg(feature = "python")]
 pub mod python;
+pub mod quantum;
 pub mod sdp;
 
 /// What can go wrong at the boundary.
@@ -67,7 +79,7 @@ pub enum FfiError {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Kernels(Vec<TirKernel>);
 
-fn kind(kernel: &TirKernel) -> &'static str {
+pub(crate) fn kind(kernel: &TirKernel) -> &'static str {
     match kernel {
         TirKernel::Tensor(_) => "tensor program",
         TirKernel::AffineMap(_) => "affine map",

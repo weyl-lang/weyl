@@ -88,14 +88,15 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-
 # tracing = "0.1"
 # tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
 # --- Phase 2/3 FFI, MLIR, Neural RT ---
-# melior = { version = "0.21", features = ["ods-dialects"] }
+melior = "0.30"
 # pyo3 = { version = "0.24", features = ["abi3-py311", "num-bigint", "num-rational"] }
 # numpy = "0.24"
 # cxx = { version = "1.0", features = ["c++17"] }
 # cxx-build = "1.0"
 # ndarray = { version = "0.16", features = ["rayon", "serde"] }
 # hdf5 = { version = "0.8", features = ["static"] }
-# ort = { version = "2.0", features = ["download-binaries", "ndarray"] }
+# ONNX Runtime, loaded at run time (ORT_DYLIB_PATH or the system library).
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-23"] }
 # --- Testing & Benchmarking ---
 insta = { version = "1.42", features = ["yaml", "redactions", "glob"] }
 proptest = "1.6"

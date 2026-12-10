@@ -41,8 +41,45 @@ jobs:
           curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-snapshot.gpg
           echo "deb [signed-by=/usr/share/keyrings/llvm-snapshot.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" | sudo tee /etc/apt/sources.list.d/llvm-23.list
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libeigen3-dev libclang-dev liblapack-dev libblas-dev python3-dev python3-numpy python3-scipy clang-23 mlir-23-tools
+          # libmlir-23-dev and llvm-23-dev: the `melior` feature's in-process MLIR; ARPACK,
+          # HDF5 and CSDP: weyl-ffi's `arpack` and `hdf5` features and the SDP cross-check.
+          sudo apt-get install -y --no-install-recommends libeigen3-dev libclang-dev liblapack-dev libblas-dev python3-dev python3-numpy python3-scipy python3-venv clang-23 mlir-23-tools libmlir-23-dev llvm-23-dev libarpack2-dev libhdf5-dev coinor-csdp
           /usr/lib/llvm-23/bin/mlir-opt --version
+          echo "MLIR_SYS_230_PREFIX=/usr/lib/llvm-23" >> "$GITHUB_ENV"
+          echo "TABLEGEN_230_PREFIX=/usr/lib/llvm-23" >> "$GITHUB_ENV"
+          echo "WEYL_CSDP=$(command -v csdp)" >> "$GITHUB_ENV"
+
+      # The `onnx` feature loads ONNX Runtime 1.23 at run time; Ubuntu 24.04 does not
+      # package it.
+      - name: Install ONNX Runtime
+        run: |
+          mkdir -p "$RUNNER_TEMP/onnxruntime"
+          curl -fsSL https://github.com/microsoft/onnxruntime/releases/download/v1.23.2/onnxruntime-linux-x64-1.23.2.tgz | tar -xz -C "$RUNNER_TEMP/onnxruntime" --strip-components=1
+          echo "ORT_DYLIB_PATH=$RUNNER_TEMP/onnxruntime/lib/libonnxruntime.so" >> "$GITHUB_ENV"
+
+      # The `itensor` feature links a built ITensor v3 tree.
+      - name: Restore ITensor build
+        id: itensor-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/itensor
+          key: itensor-v3-${{ runner.os }}-${{ runner.arch }}-ea88f512d258ef23b5554950639c5acedf4df1f0
+
+      - name: Build ITensor
+        if: steps.itensor-cache.outputs.cache-hit != 'true'
+        run: |
+          git clone --branch v3 https://github.com/ITensor/ITensor.git ~/itensor
+          git -C ~/itensor checkout ea88f512d258ef23b5554950639c5acedf4df1f0
+          sed -e 's/^CCCOM=.*/CCCOM=g++ -m64 -std=c++17 -fconcepts -fPIC/' -e 's/^PLATFORM=.*/PLATFORM=lapack/' -e 's/^BLAS_LAPACK_LIBFLAGS=.*/BLAS_LAPACK_LIBFLAGS=-lpthread -lblas -llapack/' ~/itensor/options.mk.sample > ~/itensor/options.mk
+          make -C ~/itensor -j"$(nproc)"
+
+      # The generated TeNPy scripts are run against TeNPy itself.
+      - name: Point at ITensor and install TeNPy
+        run: |
+          echo "WEYL_ITENSOR_DIR=$HOME/itensor" >> "$GITHUB_ENV"
+          python3 -m venv "$RUNNER_TEMP/tenpy"
+          "$RUNNER_TEMP/tenpy/bin/pip" install --quiet physics-tenpy
+          echo "WEYL_TENPY_PYTHON=$RUNNER_TEMP/tenpy/bin/python" >> "$GITHUB_ENV"
 
       - name: Restore Cargo downloads
         uses: actions/cache/restore@v6
@@ -144,7 +181,7 @@ jobs:
 
       - name: Upload crash inputs
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: fuzz-crashes-${{ matrix.target }}
           path: fuzz/artifacts

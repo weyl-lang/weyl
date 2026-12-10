@@ -40,11 +40,68 @@ enum Commands {
         #[arg(short, long)]
         output: PathBuf,
     },
-    /// Export an affine SDP objective and PSD blocks as numerical kernels.
+    /// Export an affine SDP objective and PSD blocks as numerical kernels, and
+    /// optionally solve it (exit status 0 only for an optimal solution).
     Sdp {
         file: PathBuf,
         #[arg(short, long)]
         output: PathBuf,
+        /// Write the numerical solution here: the built-in interior-point method, or
+        /// CSDP with `--csdp`.
+        #[arg(long)]
+        solve: Option<PathBuf>,
+        /// The CSDP program (for example `csdp`) to solve with instead.
+        #[arg(long, requires = "solve")]
+        csdp: Option<PathBuf>,
+        /// The relative gap and infeasibilities the built-in solver must reach.
+        #[arg(long, default_value_t = 1e-8)]
+        tolerance: f64,
+    },
+    /// Trotterize `exp(-i H t)` of a full-basis matvec kernel into an OpenQASM 3
+    /// circuit and estimate an observable on the statevector backend; the result's
+    /// error tag lists the Trotter bound, shots and noise.
+    Quantum {
+        /// Kernel JSON, as `dump-ir --emit tir-json` writes it.
+        file: PathBuf,
+        /// The Hamiltonian kernel's index.
+        #[arg(long, default_value_t = 0)]
+        hamiltonian: usize,
+        /// The observable kernel's index (default: the Hamiltonian).
+        #[arg(long)]
+        observable: Option<usize>,
+        /// The starting basis state; bit `i` is qubit `i`.
+        #[arg(long, default_value_t = 0)]
+        initial: u64,
+        #[arg(long)]
+        time: f64,
+        #[arg(long, default_value_t = 1)]
+        steps: u32,
+        /// Product-formula order: 1 or 2.
+        #[arg(long, default_value_t = 2)]
+        order: u32,
+        /// Shots per observable term; 0 reads the statevector.
+        #[arg(long, default_value_t = 0)]
+        shots: u64,
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
+        /// Depolarizing probability after one-qubit gates.
+        #[arg(long, default_value_t = 0.0)]
+        single: f64,
+        /// Depolarizing probability after CX gates.
+        #[arg(long, default_value_t = 0.0)]
+        two: f64,
+        /// Noise trajectories; noise is applied only when this is positive.
+        #[arg(long, default_value_t = 0)]
+        trajectories: u32,
+        /// Write the job (Hamiltonian, circuit, settings) here.
+        #[arg(long)]
+        job: Option<PathBuf>,
+        /// Write the OpenQASM 3 program here.
+        #[arg(long)]
+        qasm: Option<PathBuf>,
+        /// Write the result here instead of standard output.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
     },
     /// Evaluate molecular configurations through a neural committee and its confidence policy.
     Neural {
@@ -55,7 +112,8 @@ enum Commands {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
-    /// Reduce exact IBP relations to master integrals and export a numerical map.
+    /// Reduce exact IBP relations to master integrals and export a numerical map. The
+    /// input is the relations or an integral family, whose Laporta system is generated.
     Ibp {
         file: PathBuf,
         #[arg(short, long)]
@@ -287,10 +345,91 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
             )?;
             Ok(ExitCode::SUCCESS)
         }
-        Commands::Sdp { file, output } => {
+        Commands::Sdp {
+            file,
+            output,
+            solve,
+            csdp,
+            tolerance,
+        } => {
             let problem: weyl_tir::sdp::SdpProblem = serde_json::from_slice(&std::fs::read(file)?)?;
             let kernel = problem.kernel().map_err(anyhow::Error::msg)?;
-            std::fs::write(output, serde_json::to_string_pretty(&vec![kernel])?)?;
+            std::fs::write(output, serde_json::to_string_pretty(&vec![&kernel])?)?;
+            let Some(path) = solve else {
+                return Ok(ExitCode::SUCCESS);
+            };
+            let solution = match csdp {
+                Some(program) => {
+                    weyl_ffi::sdp::solve_csdp(&kernel, &program, &std::env::temp_dir())?
+                }
+                None => weyl_ffi::sdp::solve(
+                    &kernel,
+                    weyl_ffi::sdp::SdpOptions {
+                        tolerance,
+                        ..Default::default()
+                    },
+                )?,
+            };
+            std::fs::write(path, serde_json::to_string_pretty(&solution)?)?;
+            Ok(if solution.status == weyl_ffi::sdp::SdpStatus::Optimal {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
+        }
+        Commands::Quantum {
+            file,
+            hamiltonian,
+            observable,
+            initial,
+            time,
+            steps,
+            order,
+            shots,
+            seed,
+            single,
+            two,
+            trajectories,
+            job,
+            qasm,
+            output,
+        } => {
+            use weyl_ffi::quantum::{Evolution, Noise, QuantumJob};
+            let kernels = weyl_ffi::Kernels::from_json(&std::fs::read_to_string(file)?)?;
+            let noise = if trajectories > 0 {
+                Noise::Depolarizing {
+                    single,
+                    two,
+                    trajectories,
+                }
+            } else if single != 0.0 || two != 0.0 {
+                anyhow::bail!("noise probabilities need `--trajectories`");
+            } else {
+                Noise::None
+            };
+            let task = QuantumJob::new(
+                &kernels,
+                hamiltonian,
+                observable.unwrap_or(hamiltonian),
+                initial,
+                Evolution { time, steps, order },
+                shots,
+                noise,
+                seed,
+            )?;
+            if let Some(path) = job {
+                std::fs::write(path, serde_json::to_string_pretty(&task)?)?;
+            }
+            if let Some(path) = qasm {
+                std::fs::write(path, &task.openqasm)?;
+            }
+            let result = task.run_statevector()?;
+            let json = serde_json::to_string_pretty(&result)?;
+            if let Some(path) = output {
+                std::fs::write(path, json)?;
+            } else {
+                println!("{json}");
+            }
             Ok(ExitCode::SUCCESS)
         }
         Commands::Neural {
@@ -321,7 +460,8 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
             plan,
             search,
         } => {
-            let system: weyl_tir::ibp::IbpSystem = serde_json::from_slice(&std::fs::read(file)?)?;
+            let system =
+                weylc::ibp::system_from_json(serde_json::from_slice(&std::fs::read(file)?)?)?;
             let (document, reduction, selected) = if let Some(path) = search {
                 let request = serde_json::from_slice(&std::fs::read(path)?)?;
                 let result = weylc::ibp::search(&system, &request)?;

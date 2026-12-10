@@ -335,25 +335,58 @@ impl TirKernel {
         }
     }
 
-    /// Reference f64 matrix-free application $y = H \cdot v$ for real symmetric `MatVec` kernels.
-    pub fn apply_matvec_f64(&self, input: &[f64]) -> Option<Vec<f64>> {
-        self.validate_numerical_shape().ok()?;
-        let Self::MatVec { basis, terms, .. } = self else {
+    /// Whether a `MatVec` kernel has a term with an imaginary matrix element, after
+    /// each `Y` contributes its factor of `i`. `None` for any other kernel.
+    pub fn matvec_is_complex(&self) -> Option<bool> {
+        let Self::MatVec { terms, .. } = self else {
             return None;
         };
-        if input.len() != basis.dim() {
-            return None;
-        }
-        // A real numerical interface must not silently discard imaginary terms.
-        for term in terms.iter().filter(|t| !t.coeff.is_zero()) {
+        Some(terms.iter().filter(|t| !t.coeff.is_zero()).any(|term| {
             let phase = term
                 .word
                 .entries()
                 .filter(|(_, axis)| *axis == PauliAxis::Y)
                 .fold(term.phase, |p, _| p * Phase::I);
-            if matches!(phase, Phase::I | Phase::MinusI) {
-                return None;
-            }
+            matches!(phase, Phase::I | Phase::MinusI)
+        }))
+    }
+
+    /// The number of `dim`-long planes a `MatVec` buffer holds: 1 (real `f64`),
+    /// 2 (`[re, im]` complex `f64` or `[hi, lo]` real double-double) or 4
+    /// (`[re_hi, re_lo, im_hi, im_lo]` complex double-double).
+    pub fn matvec_planes(&self) -> Option<usize> {
+        let Self::MatVec { precision, .. } = self else {
+            return None;
+        };
+        let complex = self.matvec_is_complex()?;
+        Some(match (precision, complex) {
+            (Precision::F64, false) => 1,
+            (Precision::F64, true) | (Precision::DoubleDouble, false) => 2,
+            (Precision::DoubleDouble, true) => 4,
+        })
+    }
+
+    /// Reference f64 matrix-free application $y = H \cdot v$ for real symmetric `MatVec` kernels.
+    pub fn apply_matvec_f64(&self, input: &[f64]) -> Option<Vec<f64>> {
+        // A real numerical interface must not silently discard imaginary terms.
+        if self.matvec_is_complex()? {
+            return None;
+        }
+        let zero = vec![0.0f64; input.len()];
+        self.apply_matvec_complex_f64(input, &zero)
+            .map(|(re, _)| re)
+    }
+
+    /// Reference f64 matrix-free application $y = H \cdot v$ for any `MatVec` kernel, on
+    /// a complex vector given as its real and imaginary parts. Basis states the operator
+    /// maps outside the sector are dropped.
+    pub fn apply_matvec_complex_f64(&self, re: &[f64], im: &[f64]) -> Option<(Vec<f64>, Vec<f64>)> {
+        self.validate_numerical_shape().ok()?;
+        let Self::MatVec { basis, terms, .. } = self else {
+            return None;
+        };
+        if re.len() != basis.dim() || im.len() != basis.dim() {
+            return None;
         }
         // Fast lookup from basis bitstring -> index
         let mut index_of = std::collections::HashMap::with_capacity(basis.dim());
@@ -361,12 +394,13 @@ impl TirKernel {
             index_of.insert(state, idx);
         }
 
-        let mut out = vec![0.0f64; basis.dim()];
+        let mut out_re = vec![0.0f64; basis.dim()];
+        let mut out_im = vec![0.0f64; basis.dim()];
         for term in terms {
             let c = term.coeff.to_f64();
             for (col, &ket) in basis.states.iter().enumerate() {
-                let amp = input[col];
-                if amp == 0.0 {
+                let (a, b) = (re[col], im[col]);
+                if a == 0.0 && b == 0.0 {
                     continue;
                 }
                 let mut target = ket;
@@ -390,16 +424,19 @@ impl TirKernel {
                     }
                 }
                 if let Some(&row) = index_of.get(&target) {
-                    let sign = match phase {
-                        Phase::One => 1.0,
-                        Phase::MinusOne => -1.0,
-                        _ => 0.0,
+                    // c · phase · (a + i b)
+                    let (pr, pi) = match phase {
+                        Phase::One => (a, b),
+                        Phase::MinusOne => (-a, -b),
+                        Phase::I => (-b, a),
+                        Phase::MinusI => (b, -a),
                     };
-                    out[row] += c * sign * amp;
+                    out_re[row] += c * pr;
+                    out_im[row] += c * pi;
                 }
             }
         }
-        Some(out)
+        Some((out_re, out_im))
     }
 
     /// Human-readable TIR dump (`weylc dump-ir --emit tir`).

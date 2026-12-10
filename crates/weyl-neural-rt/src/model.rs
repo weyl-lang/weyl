@@ -1,11 +1,14 @@
-//! The model: radial symmetry functions, per-species networks, a committee of them.
+//! The model: symmetry functions, per-species networks, a committee of them.
 //!
 //! The energy of a configuration is a sum of atomic energies, each a network of the
 //! central atom's species applied to its descriptor (Behler–Parrinello). The descriptor
-//! here is two-body only: for every neighbour species `s` and every radial function `k`,
-//! `G_i[s, k] = Σ_{j ∈ s} exp(−η_k (r_ij − μ_k)²) · f_c(r_ij)` with the cosine cutoff
-//! `f_c`. It is invariant under translations, rotations and permutations of like atoms;
-//! it does not resolve angles beyond what the pair distances determine.
+//! has two-body and three-body parts. Radial: for every neighbour species `s` and every
+//! radial function `k`, `G_i[s, k] = Σ_{j ∈ s} exp(−η_k (r_ij − μ_k)²) · f_c(r_ij)` with
+//! the cosine cutoff `f_c`. Angular ([`Angular`]): for every unordered pair of neighbour
+//! species and every angular function, Behler's G4 or G5 sum over neighbour pairs, which
+//! resolves bond angles. Both are invariant under translations, rotations and
+//! permutations of like atoms. The network of a species is dense ([`Network`]) or an
+//! ONNX model ([`crate::onnx`]).
 //!
 //! Forces are the exact gradient of the predicted energy, by the chain rule through the
 //! networks and the descriptor.
@@ -13,6 +16,10 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{Configuration, NeuralError};
+
+/// One atom's network output: energy, gradient in the scaled descriptor, and the
+/// descriptor scale factors.
+type AtomOutput = (f64, Vec<f64>, Vec<f64>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Activation {
@@ -176,33 +183,192 @@ impl Network {
     }
 }
 
-/// The radial symmetry functions.
+/// The network of one species: dense and in Rust, or an ONNX model.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Atomic {
+    Dense(Network),
+    Onnx(crate::onnx::OnnxNetwork),
+}
+
+impl Atomic {
+    pub fn check(&self, inputs: usize) -> Result<(), NeuralError> {
+        match self {
+            Atomic::Dense(network) => network.check(inputs),
+            Atomic::Onnx(network) => network.check(),
+        }
+    }
+
+    /// Every atom's energy and its gradient in the (scaled) descriptor.
+    pub fn evaluate(&self, inputs: &[&[f64]]) -> Result<Vec<(f64, Vec<f64>)>, NeuralError> {
+        match self {
+            Atomic::Dense(network) => Ok(inputs
+                .iter()
+                .map(|x| {
+                    let (value, gradient, _) = network.gradients(x, false);
+                    (value, gradient)
+                })
+                .collect()),
+            Atomic::Onnx(network) => network.evaluate(inputs),
+        }
+    }
+
+    /// The number of trainable parameters, when they are visible here.
+    pub fn parameter_count(&self) -> Option<usize> {
+        match self {
+            Atomic::Dense(network) => Some(
+                network
+                    .weights
+                    .iter()
+                    .flatten()
+                    .map(Vec::len)
+                    .sum::<usize>()
+                    + network.biases.iter().map(Vec::len).sum::<usize>(),
+            ),
+            Atomic::Onnx(_) => None,
+        }
+    }
+}
+
+/// One angular (three-body) symmetry function,
+/// `G_i = 2^{1−ζ} Σ_{j<k} (1 + λ cos θ_jik)^ζ · e^{−η (r_ij² + r_ik² [+ r_jk²])} · f_c(r_ij) f_c(r_ik) [f_c(r_jk)]`,
+/// the bracketed factors present in the narrow form (Behler's G4) and absent in the
+/// wide form (G5).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Angular {
+    pub eta: f64,
+    /// `ζ ≥ 1`, so that the function is continuously differentiable at `cos θ = ∓1`.
+    pub zeta: f64,
+    /// `λ = ±1`: whether the function peaks at `θ = 0` or at `θ = π`.
+    pub lambda: f64,
+    /// G5: no factor of the `j–k` distance.
+    #[serde(default)]
+    pub wide: bool,
+}
+
+/// The symmetry functions: radial (two-body) and angular (three-body).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Descriptor {
     pub cutoff: f64,
     /// `(η, μ)` of every radial function.
     pub radial: Vec<(f64, f64)>,
+    /// The angular functions; each has one component per unordered pair of neighbour
+    /// species.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub angular: Vec<Angular>,
 }
 
 impl Descriptor {
+    /// The cosine cutoff and its derivative.
+    fn cut(&self, r: f64) -> (f64, f64) {
+        if r >= self.cutoff {
+            return (0.0, 0.0);
+        }
+        let x = std::f64::consts::PI * (r / self.cutoff);
+        (
+            0.5 * (x.cos() + 1.0),
+            -0.5 * std::f64::consts::PI / self.cutoff * x.sin(),
+        )
+    }
+
     /// One radial function and its derivative in the distance.
     fn radial(&self, k: usize, r: f64) -> (f64, f64) {
         if r >= self.cutoff {
             return (0.0, 0.0);
         }
         let (eta, mu) = self.radial[k];
-        let x = std::f64::consts::PI * (r / self.cutoff);
-        let (cut, d_cut) = (
-            0.5 * (x.cos() + 1.0),
-            -0.5 * std::f64::consts::PI / self.cutoff * x.sin(),
-        );
+        let (cut, d_cut) = self.cut(r);
         let gauss = (-eta * (r - mu) * (r - mu)).exp();
         (gauss * cut, gauss * (-2.0 * eta * (r - mu) * cut + d_cut))
     }
 
+    /// `e^{−η r²} f_c(r)` and its derivative.
+    fn damped(&self, eta: f64, r: f64) -> (f64, f64) {
+        let (cut, d_cut) = self.cut(r);
+        let gauss = (-eta * r * r).exp();
+        (gauss * cut, gauss * (-2.0 * eta * r * cut + d_cut))
+    }
+
+    /// The number of unordered pairs of `species` neighbour kinds.
+    fn pairs(species: usize) -> usize {
+        species * (species + 1) / 2
+    }
+
+    /// The index of the unordered pair `{a, b}`.
+    fn pair(species: usize, a: usize, b: usize) -> usize {
+        let (a, b) = if a <= b { (a, b) } else { (b, a) };
+        a * species - a * (a + 1) / 2 + b
+    }
+
+    /// The component of angular function `f` for neighbours of species `a` and `b`.
+    fn angular_component(&self, species: usize, f: usize, a: usize, b: usize) -> usize {
+        species * self.radial.len() + f * Self::pairs(species) + Self::pair(species, a, b)
+    }
+
     /// The number of components for `species` kinds of neighbour.
     pub fn width(&self, species: usize) -> usize {
-        species * self.radial.len()
+        species * self.radial.len() + self.angular.len() * Self::pairs(species)
+    }
+
+    /// One angular term of a triple `i, j, k` (with `j`, `k` the neighbours) and its
+    /// gradients in the positions of `i`, `j`, `k`; `None` outside the cutoff.
+    fn triple(&self, f: &Angular, x: [&[f64; 3]; 3]) -> Option<(f64, [[f64; 3]; 3])> {
+        let sub = |a: &[f64; 3], b: &[f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+        let dot = |a: &[f64; 3], b: &[f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let (rij, rik, rjk) = (sub(x[1], x[0]), sub(x[2], x[0]), sub(x[2], x[1]));
+        let (a, b, c) = (
+            dot(&rij, &rij).sqrt(),
+            dot(&rik, &rik).sqrt(),
+            dot(&rjk, &rjk).sqrt(),
+        );
+        if a >= self.cutoff || b >= self.cutoff || (!f.wide && c >= self.cutoff) {
+            return None;
+        }
+        let cos = dot(&rij, &rik) / (a * b);
+        let base = 1.0 + f.lambda * cos;
+        let scale = 2f64.powf(1.0 - f.zeta);
+        let (p, dp) = if base <= 0.0 {
+            (0.0, 0.0)
+        } else {
+            let p = base.powf(f.zeta);
+            (p, f.zeta * f.lambda * p / base)
+        };
+        let (fa, dfa) = self.damped(f.eta, a);
+        let (fb, dfb) = self.damped(f.eta, b);
+        let (fc, dfc) = if f.wide {
+            (1.0, 0.0)
+        } else {
+            self.damped(f.eta, c)
+        };
+        let value = scale * p * fa * fb * fc;
+        // ∂/∂cos, ∂/∂a, ∂/∂b, ∂/∂c of the term.
+        let (t_cos, t_a, t_b, t_c) = (
+            scale * dp * fa * fb * fc,
+            scale * p * dfa * fb * fc,
+            scale * p * fa * dfb * fc,
+            scale * p * fa * fb * dfc,
+        );
+        let mut grad = [[0.0; 3]; 3];
+        for axis in 0..3 {
+            let d_cos_j = rik[axis] / (a * b) - cos * rij[axis] / (a * a);
+            let d_cos_k = rij[axis] / (a * b) - cos * rik[axis] / (b * b);
+            let (ua, ub, uc) = (rij[axis] / a, rik[axis] / b, rjk[axis] / c);
+            grad[1][axis] = t_cos * d_cos_j + t_a * ua - t_c * uc;
+            grad[2][axis] = t_cos * d_cos_k + t_b * ub + t_c * uc;
+            grad[0][axis] = -(grad[1][axis] + grad[2][axis]);
+        }
+        Some((value, grad))
+    }
+
+    /// The neighbours of atom `i` within the cutoff.
+    fn neighbours(&self, configuration: &Configuration, i: usize) -> Vec<usize> {
+        (0..configuration.atoms())
+            .filter(|&j| {
+                j != i
+                    && distance(&configuration.positions[i], &configuration.positions[j])
+                        < self.cutoff
+            })
+            .collect()
     }
 
     /// The descriptor of every atom.
@@ -219,8 +385,98 @@ impl Descriptor {
                     out[i][configuration.species[j] * k + c] += self.radial(c, r).0;
                 }
             }
+            if self.angular.is_empty() {
+                continue;
+            }
+            let near = self.neighbours(configuration, i);
+            for (n, &j) in near.iter().enumerate() {
+                for &l in &near[n + 1..] {
+                    let x = [
+                        &configuration.positions[i],
+                        &configuration.positions[j],
+                        &configuration.positions[l],
+                    ];
+                    for (f, angular) in self.angular.iter().enumerate() {
+                        if let Some((value, _)) = self.triple(angular, x) {
+                            let c = self.angular_component(
+                                species,
+                                f,
+                                configuration.species[j],
+                                configuration.species[l],
+                            );
+                            out[i][c] += value;
+                        }
+                    }
+                }
+            }
         }
         out
+    }
+
+    /// Add `−∂(Σ_c w_c G_i[c])/∂x` to `forces`: the force from atom `i`'s energy, given
+    /// `w = ∂E_i/∂G_i`.
+    fn backward(
+        &self,
+        configuration: &Configuration,
+        species: usize,
+        i: usize,
+        weights: &[f64],
+        forces: &mut [[f64; 3]],
+    ) {
+        let k = self.radial.len();
+        for j in 0..configuration.atoms() {
+            if i == j {
+                continue;
+            }
+            let (a, b) = (configuration.positions[i], configuration.positions[j]);
+            let r = distance(&a, &b);
+            if r >= self.cutoff {
+                continue;
+            }
+            // ∂E_i/∂r_ij through every radial function of j's species.
+            let slope: f64 = (0..k)
+                .map(|c| weights[configuration.species[j] * k + c] * self.radial(c, r).1)
+                .sum();
+            if slope == 0.0 {
+                continue;
+            }
+            for axis in 0..3 {
+                let unit = (a[axis] - b[axis]) / r;
+                forces[i][axis] -= slope * unit;
+                forces[j][axis] += slope * unit;
+            }
+        }
+        if self.angular.is_empty() {
+            return;
+        }
+        let near = self.neighbours(configuration, i);
+        for (n, &j) in near.iter().enumerate() {
+            for &l in &near[n + 1..] {
+                let x = [
+                    &configuration.positions[i],
+                    &configuration.positions[j],
+                    &configuration.positions[l],
+                ];
+                for (f, angular) in self.angular.iter().enumerate() {
+                    let c = self.angular_component(
+                        species,
+                        f,
+                        configuration.species[j],
+                        configuration.species[l],
+                    );
+                    if weights[c] == 0.0 {
+                        continue;
+                    }
+                    if let Some((_, grad)) = self.triple(angular, x) {
+                        for (atom, g) in [i, j, l].into_iter().zip(grad) {
+                            for axis in 0..3 {
+                                forces[atom][axis] -= weights[c] * g[axis];
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -243,7 +499,7 @@ pub struct Committee {
     /// Inputs are mapped from it to `[−1, 1]`, and it is the domain the gate checks.
     pub ranges: Vec<Vec<(f64, f64)>>,
     /// For every member: one network per central species.
-    pub members: Vec<Vec<Network>>,
+    pub members: Vec<Vec<Atomic>>,
 }
 
 /// What a committee says about a configuration.
@@ -268,7 +524,7 @@ impl Committee {
         }
         let positive = |x: f64| x.is_finite() && x > 0.0;
         if !positive(self.descriptor.cutoff)
-            || self.descriptor.radial.is_empty()
+            || (self.descriptor.radial.is_empty() && self.descriptor.angular.is_empty())
             || self
                 .descriptor
                 .radial
@@ -276,9 +532,16 @@ impl Committee {
                 .any(|(eta, mu)| !(positive(*eta) && mu.is_finite()))
         {
             return bad(
-                "the descriptor needs a positive cutoff and radial functions with η > 0"
+                "the descriptor needs a positive cutoff and symmetry functions, radial ones with η > 0"
                     .to_string(),
             );
+        }
+        if self.descriptor.angular.iter().any(|a| {
+            !(a.eta.is_finite() && a.eta >= 0.0)
+                || !(a.zeta.is_finite() && a.zeta >= 1.0)
+                || (a.lambda != 1.0 && a.lambda != -1.0)
+        }) {
+            return bad("angular functions need η ≥ 0, ζ ≥ 1 and λ = ±1".to_string());
         }
         if self.ranges.len() != self.species.len()
             || self.ranges.iter().any(|r| {
@@ -394,46 +657,41 @@ impl Committee {
     /// One member's energy and forces.
     fn member(
         &self,
-        member: &[Network],
+        member: &[Atomic],
         configuration: &Configuration,
         descriptors: &[Vec<f64>],
-    ) -> (f64, Vec<[f64; 3]>) {
-        let k = self.descriptor.radial.len();
+    ) -> Result<(f64, Vec<[f64; 3]>), NeuralError> {
         let atoms = configuration.atoms();
+        let species = self.species.len();
         let mut energy = 0.0;
         let mut forces = vec![[0.0; 3]; atoms];
-        for i in 0..atoms {
-            let species = configuration.species[i];
-            let (input, factors) = self.scaled(species, &descriptors[i]);
-            let (value, gradient, _) = member[species].gradients(&input, false);
-            energy += value;
-            for j in 0..atoms {
-                if i == j {
-                    continue;
-                }
-                let (a, b) = (configuration.positions[i], configuration.positions[j]);
-                let r = distance(&a, &b);
-                if r >= self.descriptor.cutoff {
-                    continue;
-                }
-                // ∂E_i/∂r_ij through every radial function of j's species.
-                let slope: f64 = (0..k)
-                    .map(|c| {
-                        let component = configuration.species[j] * k + c;
-                        gradient[component] * factors[component] * self.descriptor.radial(c, r).1
-                    })
-                    .sum();
-                if slope == 0.0 {
-                    continue;
-                }
-                for axis in 0..3 {
-                    let unit = (a[axis] - b[axis]) / r;
-                    forces[i][axis] -= slope * unit;
-                    forces[j][axis] += slope * unit;
-                }
+        // Every species' atoms are evaluated as one batch.
+        let mut outputs: Vec<Option<AtomOutput>> = vec![None; atoms];
+        for (s, network) in member.iter().enumerate() {
+            let at: Vec<usize> = (0..atoms)
+                .filter(|&i| configuration.species[i] == s)
+                .collect();
+            if at.is_empty() {
+                continue;
+            }
+            let scaled: Vec<(Vec<f64>, Vec<f64>)> = at
+                .iter()
+                .map(|&i| self.scaled(s, &descriptors[i]))
+                .collect();
+            let inputs: Vec<&[f64]> = scaled.iter().map(|(x, _)| x.as_slice()).collect();
+            let values = network.evaluate(&inputs)?;
+            for ((&i, (_, factors)), (value, gradient)) in at.iter().zip(scaled).zip(values) {
+                outputs[i] = Some((value, gradient, factors));
             }
         }
-        (energy, forces)
+        for (i, output) in outputs.into_iter().enumerate() {
+            let (value, gradient, factors) = output.expect("every atom has a species");
+            energy += value;
+            let weights: Vec<f64> = gradient.iter().zip(&factors).map(|(g, f)| g * f).collect();
+            self.descriptor
+                .backward(configuration, species, i, &weights, &mut forces);
+        }
+        Ok((energy, forces))
     }
 
     /// The committee's mean energy and forces with the variance over its members.
@@ -444,7 +702,7 @@ impl Committee {
             .members
             .iter()
             .map(|m| self.member(m, configuration, &descriptors))
-            .collect();
+            .collect::<Result<_, _>>()?;
         let count = results.len() as f64;
         let energy = results.iter().map(|r| r.0).sum::<f64>() / count;
         let energy_variance = results.iter().map(|r| (r.0 - energy).powi(2)).sum::<f64>() / count;

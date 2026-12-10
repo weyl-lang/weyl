@@ -11,6 +11,14 @@ serde_json = { workspace = true, features = ["float_roundtrip"] }
 thiserror.workspace = true
 weyl-num = { path = "../weyl-num" }
 weyl-types = { path = "../weyl-types" }
+ort = { workspace = true, optional = true }
+
+[features]
+# Atomic networks evaluated by ONNX Runtime.
+onnx = ["dep:ort"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+ort.workspace = true

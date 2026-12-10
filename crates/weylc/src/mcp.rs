@@ -202,7 +202,10 @@ fn numerical_kernels(kernels: &[weyl_tir::TirKernel]) -> Vec<Value> {
                 "nonzeros": map.rows.iter().map(|r| r.len()).sum::<usize>(),
             }),
             TirKernel::MatVec { basis, terms, precision } => json!({
-                "kind": "matvec", "input_len": basis.dim(), "output_len": basis.dim(),
+                "kind": "matvec",
+                "input_len": basis.dim() * kernel.matvec_planes().unwrap_or(1),
+                "output_len": basis.dim() * kernel.matvec_planes().unwrap_or(1),
+                "planes": kernel.matvec_planes(),
                 "terms": terms.len(), "precision": format!("{precision:?}"), "sector": basis.label,
             }),
             TirKernel::SeriesTable { var, coeffs, err } => json!({
@@ -343,9 +346,8 @@ impl McpSession {
                     .map_err(|error| bad_input(error.to_string()))?;
                 (None, Some(job))
             } else {
-                let system: weyl_tir::ibp::IbpSystem = serde_json::from_value(value)
-                    .map_err(|error| bad_input(format!("IBP input: {error}")))?;
-                system.validate().map_err(bad_input)?;
+                let system = crate::ibp::system_from_json(value)
+                    .map_err(|error| bad_input(format!("IBP input: {error:#}")))?;
                 (Some(system), None)
             }
         } else {

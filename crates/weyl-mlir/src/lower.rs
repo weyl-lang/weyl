@@ -81,8 +81,6 @@ pub enum LowerError {
         "the sector basis has {0} qubits; basis states are stored as 64-bit words with a sign bit to spare"
     )]
     TooManyQubits(u32),
-    #[error("real-valued AOT cannot lower a matrix with imaginary terms")]
-    Complex,
     #[error("invalid numerical kernel: {0}")]
     Shape(String),
 }
@@ -241,6 +239,7 @@ fn lower_into(
             let (mut groups, mut masks) = (Vec::new(), Vec::new());
             let (mut coeffs_re, mut coeffs_im) = (Vec::new(), Vec::new());
             let (mut coeffs_hi, mut coeffs_lo) = (Vec::new(), Vec::new());
+            let (mut coeffs_im_hi, mut coeffs_im_lo) = (Vec::new(), Vec::new());
             let mut is_complex = false;
             for term in terms {
                 if term.coeff.is_zero() {
@@ -273,7 +272,15 @@ fn lower_into(
                         (0.0, -c_f64)
                     }
                 };
-                let (hi, lo) = rational_to_dd(&term.coeff, phase);
+                // Exact magnitude split into a double-double, placed on the real or
+                // imaginary axis with the sign of the phase.
+                let (hi, lo) = rational_to_dd(&term.coeff, Phase::One);
+                let (re_dd, im_dd) = match phase {
+                    Phase::One => ((hi, lo), (0.0, 0.0)),
+                    Phase::MinusOne => ((-hi, -lo), (0.0, 0.0)),
+                    Phase::I => ((0.0, 0.0), (hi, lo)),
+                    Phase::MinusI => ((0.0, 0.0), (-hi, -lo)),
+                };
                 let group = flips.iter().position(|m| *m == xmask).unwrap_or_else(|| {
                     flips.push(xmask);
                     flips.len() - 1
@@ -282,11 +289,10 @@ fn lower_into(
                 masks.push(zmask as i64);
                 coeffs_re.push(re);
                 coeffs_im.push(im);
-                coeffs_hi.push(hi);
-                coeffs_lo.push(lo);
-            }
-            if *precision == Precision::DoubleDouble && is_complex {
-                return Err(LowerError::Complex);
+                coeffs_hi.push(re_dd.0);
+                coeffs_lo.push(re_dd.1);
+                coeffs_im_hi.push(im_dd.0);
+                coeffs_im_lo.push(im_dd.1);
             }
             let n_terms = coeffs_re.len();
             let mut perm: Vec<i64> = Vec::new();
@@ -318,6 +324,10 @@ fn lower_into(
                 if *precision == Precision::DoubleDouble {
                     b.global_f64(&table("coeff_hi"), &coeffs_hi);
                     b.global_f64(&table("coeff_lo"), &coeffs_lo);
+                    if is_complex {
+                        b.global_f64(&table("coeff_im_hi"), &coeffs_im_hi);
+                        b.global_f64(&table("coeff_im_lo"), &coeffs_im_lo);
+                    }
                 } else if is_complex {
                     b.global_f64(&table("coeff_re"), &coeffs_re);
                     b.global_f64(&table("coeff_im"), &coeffs_im);
@@ -333,7 +343,110 @@ fn lower_into(
                     .enumerate()
                     .all(|(i, state)| *state == i as u64);
 
-            if *precision == Precision::DoubleDouble {
+            if *precision == Precision::DoubleDouble && is_complex {
+                // Complex DoubleDouble MatVec:
+                // (in_re_hi, in_re_lo, in_im_hi, in_im_lo, out_re_hi, out_re_lo, out_im_hi, out_im_lo).
+                b.func(name, &vec![vector; 8], &[], &[], |b, args| {
+                    let input = [(args[0], args[1]), (args[2], args[3])];
+                    let output = [(args[4], args[5]), (args[6], args[7])];
+                    let zero = b.f64(0.0);
+                    b.for_n(dim as u64, |b, i| {
+                        for &(hi, lo) in &output {
+                            b.store(zero, hi, i);
+                            b.store(zero, lo, i);
+                        }
+                    });
+                    if dim == 0 || n_terms == 0 {
+                        return Vec::new();
+                    }
+                    let states = b.get_global(&table("states"));
+                    let perm = (options.permutation == PermutationStorage::Table)
+                        .then(|| b.get_global(&table("perm")));
+                    let flips = (options.permutation == PermutationStorage::Compute)
+                        .then(|| b.get_global(&table("flips")));
+                    let group = b.get_global(&table("group"));
+                    let mask = b.get_global(&table("mask"));
+                    let coeff = [
+                        (
+                            b.get_global(&table("coeff_hi")),
+                            b.get_global(&table("coeff_lo")),
+                        ),
+                        (
+                            b.get_global(&table("coeff_im_hi")),
+                            b.get_global(&table("coeff_im_lo")),
+                        ),
+                    ];
+                    let dim_index = b.index(dim as i64);
+                    let (zero_i, one_i) = (b.i64(0), b.i64(1));
+                    let lookup_cell =
+                        (flips.is_some() && !full_basis).then(|| b.alloca(Type::I64, 1));
+                    let first = b.index(0);
+                    let emit = |b: &mut Builder, t: ValueId, index: ValueId| {
+                        let c = coeff.map(|(hi, lo)| (b.load(hi, t), b.load(lo, t)));
+                        let m = b.load(mask, t);
+                        let g = b.load(group, t);
+                        let g = b.cast("arith.index_cast", g, Type::Index);
+                        let mapped = emit_mapped_index(
+                            b,
+                            MappedIndexContext {
+                                perm,
+                                flips,
+                                states,
+                                full_basis,
+                                lookup_cell,
+                                first,
+                                dim,
+                                dim_index,
+                            },
+                            g,
+                            index,
+                        );
+                        let inside = b.cmpi(CmpI::Sge, mapped, zero_i);
+                        b.if_then(inside, |b| {
+                            let mapped = b.cast("arith.index_cast", mapped, Type::Index);
+                            let (col, row) = match options.matvec_order {
+                                MatVecOrder::TermsFirst => (index, mapped),
+                                MatVecOrder::RowsFirst => (mapped, index),
+                            };
+                            let ket = b.load(states, col);
+                            let under = b.bin("arith.andi", ket, m);
+                            let count = b.un("math.ctpop", under);
+                            let parity = b.bin("arith.andi", count, one_i);
+                            let odd = b.cmpi(CmpI::Eq, parity, one_i);
+                            let w = c.map(|(hi, lo)| {
+                                let neg_hi = b.un("arith.negf", hi);
+                                let neg_lo = b.un("arith.negf", lo);
+                                (b.select(odd, neg_hi, hi), b.select(odd, neg_lo, lo))
+                            });
+                            let a = input.map(|(hi, lo)| (b.load(hi, col), b.load(lo, col)));
+                            // (w_re + i w_im)(a_re + i a_im), every product and sum in DD.
+                            let wr_ar = emit_dd_mul(b, w[0], a[0]);
+                            let wi_ai = emit_dd_mul(b, w[1], a[1]);
+                            let neg_wi_ai =
+                                (b.un("arith.negf", wi_ai.0), b.un("arith.negf", wi_ai.1));
+                            let d_re = emit_dd_add(b, wr_ar, neg_wi_ai);
+                            let wr_ai = emit_dd_mul(b, w[0], a[1]);
+                            let wi_ar = emit_dd_mul(b, w[1], a[0]);
+                            let d_im = emit_dd_add(b, wr_ai, wi_ar);
+                            for (&(hi, lo), d) in output.iter().zip([d_re, d_im]) {
+                                let old = (b.load(hi, row), b.load(lo, row));
+                                let (new_hi, new_lo) = emit_dd_add(b, old, d);
+                                b.store(new_hi, hi, row);
+                                b.store(new_lo, lo, row);
+                            }
+                        });
+                    };
+                    match options.matvec_order {
+                        MatVecOrder::TermsFirst => b.for_n(n_terms as u64, |b, t| {
+                            b.for_n(dim as u64, |b, col| emit(b, t, col))
+                        }),
+                        MatVecOrder::RowsFirst => b.for_n(dim as u64, |b, row| {
+                            b.for_n(n_terms as u64, |b, t| emit(b, t, row))
+                        }),
+                    }
+                    Vec::new()
+                });
+            } else if *precision == Precision::DoubleDouble {
                 // DoubleDouble MatVec: (in_hi, in_lo, out_hi, out_lo) using Knuth TwoSum + Dekker TwoProd.
                 b.func(
                     name,
@@ -1117,6 +1230,67 @@ mod tests {
         let v1 = it.f64_buffer(out_hi)[1] + it.f64_buffer(out_lo)[1];
         assert!((v0 - 1.0 / 3.0).abs() < 1e-15, "v0 = {v0}");
         assert!((v1 + 1.0 / 3.0).abs() < 1e-15, "v1 = {v1}");
+
+        // 3. Complex DoubleDouble MatVec: H = (1/3) Y + 2^20 I − 2^20 I on
+        // a = (1, i): Y a = (1, i), so H a = (1/3, i/3). The partial sum 2^20 + 1/3
+        // keeps 1/3 to 2^-86 in double-double; plain f64 would keep only 2^-33.
+        let complex_dd = TirKernel::MatVec {
+            basis: SectorBasis::full(1),
+            terms: vec![
+                PauliTerm {
+                    coeff: Rational::from_i64(1 << 20),
+                    phase: Phase::One,
+                    word: PauliWord::identity(),
+                },
+                PauliTerm {
+                    coeff: Rational::new_i64(1, 3).unwrap(),
+                    phase: Phase::One,
+                    word: PauliWord::single(0, PauliAxis::Y),
+                },
+                PauliTerm {
+                    coeff: Rational::from_i64(1 << 20),
+                    phase: Phase::MinusOne,
+                    word: PauliWord::identity(),
+                },
+            ],
+            precision: Precision::DoubleDouble,
+        };
+        let module = checked(&complex_dd, "h_cdd");
+        let mut it = Interpreter::new(&module);
+        let planes = [
+            vec![1.0, 0.0],
+            vec![0.0, 0.0],
+            vec![0.0, 1.0],
+            vec![0.0, 0.0],
+        ];
+        let mut args: Vec<RtValue> = planes
+            .into_iter()
+            .map(|p| RtValue::MemRef(it.add_buffer(Buffer::F64(p))))
+            .collect();
+        let outputs: Vec<_> = (0..4)
+            .map(|_| it.add_buffer(Buffer::F64(vec![f64::NAN; 2])))
+            .collect();
+        args.extend(outputs.iter().map(|o| RtValue::MemRef(*o)));
+        it.call("h_cdd", &args).unwrap();
+        let third = weyl_num::dd::Dd::from_rational(&Rational::new_i64(1, 3).unwrap());
+        let value = |plane: usize, i: usize| {
+            (
+                it.f64_buffer(outputs[2 * plane])[i],
+                it.f64_buffer(outputs[2 * plane + 1])[i],
+            )
+        };
+        for (plane, i) in [(0, 0), (1, 1)] {
+            let (hi, lo) = value(plane, i);
+            assert_eq!(hi, third.hi, "plane {plane} row {i}");
+            assert!(
+                (lo - third.lo).abs() < 1e-25,
+                "plane {plane} row {i}: lo {lo}"
+            );
+        }
+        for (plane, i) in [(0, 1), (1, 0)] {
+            let (hi, lo) = value(plane, i);
+            assert_eq!(hi + lo, 0.0, "plane {plane} row {i}");
+        }
     }
 
     #[test]
