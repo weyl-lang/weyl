@@ -293,7 +293,7 @@ impl MicroModel {
 // =============================================================================
 
 /// An echelon basis of row vectors, each remembering which generators it is the sum of.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Echelon {
     /// `(vector, generators)`; every vector's highest set bit is set in no other vector
     /// above... kept fully reduced: a pivot bit appears in exactly one row.
@@ -425,7 +425,7 @@ impl Affine {
 }
 
 /// The Hamiltonian restricted to the ground sector of its conserved stabilizers.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reduced {
     pub n_eff: usize,
     pub x_terms: Vec<ReducedTerm>,

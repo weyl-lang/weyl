@@ -130,9 +130,24 @@ fn mutated_series_is_rejected_with_its_order() {
         max_mem_bytes: 4 << 30,
         ..Budget::default()
     };
-    let (verdict, report_ok) = EdOracle.check_with_report(&request(terms.clone()), &budget);
+    let mut cache = weyl_oracle::protocol::EdEnergyCache::default();
+    let mut work = weyl_oracle::protocol::EdWork::default();
+    let (verdict, report_ok) =
+        EdOracle.check_cached(&request(terms.clone()), &budget, &mut cache, &mut work);
     assert_eq!(verdict, Verdict::Pass, "{report_ok:?}");
     assert_eq!(report_ok.unwrap().band.as_deref(), Some("P"));
+
+    // An additional sample on the same ray needs only its vacuum and particle solves.
+    let mut extended = request(terms.clone());
+    let Claim::ExactDiagonalization(req) = &mut extended else {
+        unreachable!()
+    };
+    req.t_values.push(q(1, 5));
+    let mut extra = weyl_oracle::protocol::EdWork::default();
+    let (_, extended_report) = EdOracle.check_cached(&extended, &budget, &mut cache, &mut extra);
+    assert!(extended_report.is_some());
+    assert_eq!(extra.solves, 2);
+    assert_eq!(extra.energy_hits, work.solves);
 
     // x·κ₁² (order 3) and x²·κ₁²·κ₂ (order 5), each off by a small rational.
     for (exps, order) in [(vec![1u32, 2, 0], 3u32), (vec![2, 2, 1], 5)] {
@@ -142,7 +157,11 @@ fn mutated_series_is_rejected_with_its_order() {
             .find(|(e, _)| *e == exps)
             .expect("term present");
         slot.1 = slot.1.clone() + q(1, 64);
-        match EdOracle.check_with_report(&request(bad), &budget).0 {
+        let mut repeated = weyl_oracle::protocol::EdWork::default();
+        let (verdict, _) = EdOracle.check_cached(&request(bad), &budget, &mut cache, &mut repeated);
+        assert_eq!(repeated.solves, 0);
+        assert_eq!(repeated.energy_hits, work.solves);
+        match verdict {
             Verdict::Fail(diag) => {
                 assert_eq!(diag.first_bad_order, Some(order), "{}", diag.message);
                 assert_eq!(diag.expected_slope, Some(6.0));

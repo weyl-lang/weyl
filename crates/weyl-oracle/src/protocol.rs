@@ -31,8 +31,8 @@ use weyl_tir::{Precision, TirKernel};
 
 use crate::dd::{Dd, Real};
 use crate::ed::{
-    BlockHamiltonian, LanczosOpts, LinOp, Momentum, MomentumBasis, Reference, Sector,
-    lowest_eigenvalue,
+    BlockHamiltonian, Eigenvalue, LanczosOpts, LanczosTiming, LinOp, Momentum, MomentumBasis,
+    Reference, Sector, lowest_eigenvalue_timed,
 };
 use crate::micro::{MicroModel, Reduced, ZLoop, eval_poly};
 use crate::{Budget, OracleCounterexample, OracleDiag, RayPointWitness, Verdict};
@@ -533,12 +533,60 @@ pub(crate) fn ray_setup(
     Ok(RaySetup { red, band, wanted })
 }
 
-/// Run the protocol at the claim's precision.
-pub fn check_ed(claim: &EdClaim, budget: &Budget) -> (Verdict, Option<EdReport>) {
-    match claim.precision {
-        Precision::F64 => run::<f64>(claim, budget, None),
-        Precision::DoubleDouble => run::<Dd>(claim, budget, None),
+/// Converged energies retain their working precision; Krylov vectors are released
+/// after each solve. The reduced operator and sector include the ray-dependent
+/// stabilizer signs, symmetry generators and reference state.
+#[derive(Debug, Default)]
+pub struct EdEnergyCache {
+    f64_blocks: Vec<ReducedSpectrum<f64>>,
+    dd_blocks: Vec<ReducedSpectrum<Dd>>,
+}
+
+#[derive(Debug)]
+struct ReducedSpectrum<R> {
+    size: (u32, u32),
+    red: Reduced,
+    blocks: Vec<BlockSpectrum<R>>,
+}
+
+#[derive(Debug)]
+struct BlockSpectrum<R> {
+    sector: Sector,
+    momentum: Momentum,
+    dimension: usize,
+    points: BTreeMap<BTreeMap<SmolStr, Rational>, Eigenvalue<R>>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct EdWork {
+    pub solves: usize,
+    pub energy_hits: usize,
+    pub preparation_us: u64,
+    pub hamiltonian_us: u64,
+    pub lanczos_us: u64,
+    /// Subsets of lanczos_us.
+    pub matvec_us: u64,
+    pub reorthogonalization_us: u64,
+    pub comparison_us: u64,
+}
+
+impl EdEnergyCache {
+    /// Re-evaluate the current observables against converged energies.
+    pub fn check(
+        &mut self,
+        claim: &EdClaim,
+        budget: &Budget,
+        work: &mut EdWork,
+    ) -> (Verdict, Option<EdReport>) {
+        match claim.precision {
+            Precision::F64 => run(claim, budget, None, &mut self.f64_blocks, work),
+            Precision::DoubleDouble => run(claim, budget, None, &mut self.dd_blocks, work),
+        }
     }
+}
+
+pub fn check_ed(claim: &EdClaim, budget: &Budget) -> (Verdict, Option<EdReport>) {
+    EdEnergyCache::default().check(claim, budget, &mut EdWork::default())
 }
 
 /// Run the protocol on eigenvalues an external solver computed from the models of
@@ -558,7 +606,13 @@ pub fn check_ed_external(
     if let Err(e) = validate_external(claim, external) {
         return inconclusive(format!("external solver: {e}"));
     }
-    run::<f64>(claim, budget, Some(external))
+    run::<f64>(
+        claim,
+        budget,
+        Some(external),
+        &mut Vec::new(),
+        &mut EdWork::default(),
+    )
 }
 
 /// The keys of an exported model that fix its Hamiltonian; an [`ExternalEnergies`] echoes
@@ -926,6 +980,8 @@ fn run<R: Real>(
     claim: &EdClaim,
     budget: &Budget,
     external: Option<&[ExternalEnergies]>,
+    cache: &mut Vec<ReducedSpectrum<R>>,
+    work: &mut EdWork,
 ) -> (Verdict, Option<EdReport>) {
     let t0 = Instant::now();
     let over_budget = || t0.elapsed().as_millis() as u64 > budget.max_wall_ms;
@@ -1005,7 +1061,9 @@ fn run<R: Real>(
         .div_ceil(max_step)
         .min(u64::from(u32::MAX)) as u32;
 
+    work.preparation_us += t0.elapsed().as_micros() as u64;
     for ray in &claim.rays {
+        let preparing = Instant::now();
         let setup = match ray_setup(claim, &model, ray) {
             Ok(s) => s,
             Err(e) => return inconclusive(e),
@@ -1016,42 +1074,83 @@ fn run<R: Real>(
         if let Some(band) = &setup.band {
             report.band = Some(band.to_string());
         }
-        struct Prepared<'s, R> {
-            sector: &'s Sector,
-            basis: MomentumBasis,
-            start: Vec<R>,
+        let size = (claim.size_l, claim.height_w);
+        let index = cache
+            .iter()
+            .position(|entry| entry.size == size && entry.red == *red)
+            .unwrap_or_else(|| {
+                cache.push(ReducedSpectrum {
+                    size,
+                    red: red.clone(),
+                    blocks: Vec::new(),
+                });
+                cache.len() - 1
+            });
+        let blocks = &mut cache[index].blocks;
+        let points: Vec<_> = claim
+            .t_values
+            .iter()
+            .map(|t| point(claim, ray, t))
+            .collect();
+        struct Prepared<R> {
+            block: usize,
+            basis_start: Option<(MomentumBasis, Vec<R>)>,
         }
-        let mut prepared: Vec<Prepared<R>> = Vec::new();
+        let mut prepared = Vec::new();
         let mut ray_sectors: Vec<SectorReport> = Vec::new();
         for (reference, momentum, sector) in &setup.wanted {
-            // Building the momentum basis needs one vector of the whole sector and the
-            // orbit tables (6 bytes per state).
-            let bytes = (sector.dim() as u64).saturating_mul(R::BYTES + 10);
-            if bytes.saturating_mul(2) > budget.max_mem_bytes {
-                return inconclusive(format!(
-                    "a sector of dimension 2^{} needs {} MiB for its orbit tables; the memory budget is {} MiB",
-                    sector.nf,
-                    bytes >> 20,
-                    budget.max_mem_bytes >> 20
-                ));
-            }
-            let Some(perm) = red
-                .translation
-                .as_ref()
-                .and_then(|map| sector.translation(map))
-            else {
-                return inconclusive(
-                    "translation does not act as a permutation of the reduced basis; momentum sectors are unavailable",
-                );
-            };
-            let basis = match MomentumBasis::new(&perm, claim.size_l as usize, *momentum) {
-                Ok(b) => b,
-                Err(e) => return inconclusive(e),
-            };
-            drop(perm);
-            let start = match sector.reference_state::<R>(red) {
-                Ok(v) => basis.project(&v),
-                Err(e) => return inconclusive(format!("reference state of {reference:?}: {e}")),
+            let block = blocks
+                .iter()
+                .position(|b| b.sector == *sector && b.momentum == *momentum)
+                .unwrap_or_else(|| {
+                    blocks.push(BlockSpectrum {
+                        sector: sector.clone(),
+                        momentum: *momentum,
+                        dimension: 0,
+                        points: BTreeMap::new(),
+                    });
+                    blocks.len() - 1
+                });
+            let needs_basis = external.is_some()
+                || points
+                    .iter()
+                    .any(|at| !blocks[block].points.contains_key(at));
+            let basis_start = if needs_basis {
+                // Building the momentum basis needs one vector of the whole sector and the
+                // orbit tables (6 bytes per state).
+                let bytes = (sector.dim() as u64).saturating_mul(R::BYTES + 10);
+                if bytes.saturating_mul(2) > budget.max_mem_bytes {
+                    return inconclusive(format!(
+                        "a sector of dimension 2^{} needs {} MiB for its orbit tables; the memory budget is {} MiB",
+                        sector.nf,
+                        bytes >> 20,
+                        budget.max_mem_bytes >> 20
+                    ));
+                }
+                let Some(perm) = red
+                    .translation
+                    .as_ref()
+                    .and_then(|map| sector.translation(map))
+                else {
+                    return inconclusive(
+                        "translation does not act as a permutation of the reduced basis; momentum sectors are unavailable",
+                    );
+                };
+                let basis = match MomentumBasis::new(&perm, claim.size_l as usize, *momentum) {
+                    Ok(b) => b,
+                    Err(e) => return inconclusive(e),
+                };
+                drop(perm);
+                let start = match sector.reference_state::<R>(red) {
+                    Ok(v) => basis.project(&v),
+                    Err(e) => {
+                        return inconclusive(format!("reference state of {reference:?}: {e}"));
+                    }
+                };
+                blocks[block].dimension = basis.dim();
+                Some((basis, start))
+            } else {
+                None
             };
             // The reduction, and so the sector's labels, depend on the ray.
             let loops = claim
@@ -1069,20 +1168,17 @@ fn run<R: Real>(
                 reference: reference.clone(),
                 momentum: *momentum,
                 symmetry_values: sector.symmetry_values.clone(),
-                dimension: basis.dim(),
+                dimension: blocks[block].dimension,
                 loops,
             };
             if !report.sectors.contains(&sector_report) {
                 report.sectors.push(sector_report.clone());
             }
             ray_sectors.push(sector_report);
-            prepared.push(Prepared {
-                sector,
-                basis,
-                start,
-            });
+            prepared.push(Prepared { block, basis_start });
         }
 
+        work.preparation_us += preparing.elapsed().as_micros() as u64;
         // Energies `[sector][t]` with their error estimates.
         let mut energies: Vec<Vec<(R, f64)>> = vec![Vec::new(); prepared.len()];
         if let Some(external) = external {
@@ -1105,9 +1201,16 @@ fn run<R: Real>(
                 Err(e) => return inconclusive(format!("external solver: {e}")),
             }
         } else {
-            for t in &claim.t_values {
-                let at = point(claim, ray, t);
+            for (t, at) in claim.t_values.iter().zip(&points) {
                 for (i, p) in prepared.iter().enumerate() {
+                    let block = &mut blocks[p.block];
+                    if let Some(e) = block.points.get(at) {
+                        work.energy_hits += 1;
+                        report.lanczos_iterations_max =
+                            report.lanczos_iterations_max.max(e.iterations);
+                        energies[i].push((e.value, e.error));
+                        continue;
+                    }
                     if over_budget() {
                         return inconclusive(format!(
                             "wall-clock budget of {} s exhausted after {} of {} eigenvalue problems on ray {:?} (L = {}, sector dimension 2^{})",
@@ -1116,13 +1219,16 @@ fn run<R: Real>(
                             prepared.len() * claim.t_values.len(),
                             ray.iter().map(ToString::to_string).collect::<Vec<_>>(),
                             claim.size_l,
-                            p.sector.nf
+                            block.sector.nf
                         ));
                     }
-                    let h = match BlockHamiltonian::<R>::new(red, p.sector, &p.basis, &at) {
+                    let (basis, start) = p.basis_start.as_ref().expect("prepared unsolved sector");
+                    let tick = Instant::now();
+                    let h = match BlockHamiltonian::<R>::new(red, &block.sector, basis, at) {
                         Ok(h) => h,
                         Err(e) => return inconclusive(format!("sector Hamiltonian: {e}")),
                     };
+                    work.hamiltonian_us += tick.elapsed().as_micros() as u64;
                     // Reorthogonalized Lanczos keeps its vectors: as many as fit.
                     let denom = (h.dim().max(1) as u64).saturating_mul(R::BYTES);
                     let max_vectors = ((budget.max_mem_bytes / 2 / denom) as usize).min(200);
@@ -1137,7 +1243,15 @@ fn run<R: Real>(
                         max_vectors,
                         ..LanczosOpts::default()
                     };
-                    let e = match lowest_eigenvalue(&h, p.start.clone(), None, &opts) {
+                    let tick = Instant::now();
+                    let mut timing = LanczosTiming::default();
+                    work.solves += 1;
+                    let result =
+                        lowest_eigenvalue_timed(&h, start.clone(), None, &opts, &mut timing);
+                    work.matvec_us += timing.matvec.as_micros() as u64;
+                    work.reorthogonalization_us += timing.reorthogonalize.as_micros() as u64;
+                    work.lanczos_us += tick.elapsed().as_micros() as u64;
+                    let e = match result {
                         Ok(e) => e,
                         Err(e) => return inconclusive(format!("Lanczos: {e}")),
                     };
@@ -1148,11 +1262,13 @@ fn run<R: Real>(
                         ));
                     }
                     report.lanczos_iterations_max = report.lanczos_iterations_max.max(e.iterations);
+                    block.points.insert(at.clone(), e);
                     energies[i].push((e.value, e.error));
                 }
             }
         }
 
+        let comparing = Instant::now();
         report.energies.push(energies_document(
             &report.solver,
             claim,
@@ -1246,6 +1362,7 @@ fn run<R: Real>(
                 .outcomes
                 .push(judge(&obs.name, ray, &coeffs, wrap_order, residuals));
         }
+        work.comparison_us += comparing.elapsed().as_micros() as u64;
     }
     report.wall_ms = t0.elapsed().as_millis() as u64;
 

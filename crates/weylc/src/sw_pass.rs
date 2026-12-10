@@ -668,6 +668,7 @@ impl Pass for SwSpectrumOraclePass {
                 "rays": report.rays,
             })),
             unreduced_control: None,
+            ed_work: None,
             counterexample: match &verdict {
                 Verdict::Fail(d) => d
                     .counterexample

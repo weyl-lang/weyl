@@ -19,12 +19,12 @@ use weyl_mcp::{
 use weyl_num::Rational;
 use weyl_oracle::{Budget, Claim, EdOracle, FreeFermionOracle, Oracle, Verdict};
 use weyl_series::cluster::{
-    ClusterError, EvalOpts, ParamRoles, delta_q_values, one_particle_series_with,
-    vacuum_energy_series_with,
+    ClusterError, EvalOpts, HoppingSeries, ParamRoles, VacuumSeries, delta_q_values,
+    one_particle_series_extending, vacuum_energy_series_extending,
 };
 use weyl_series::pade::{DlogPade, PadeError, dlog_pade};
 use weyl_series::slice::total_order_slice;
-use weyl_series::{ExpandOpts, Expansion, PcutExpansion};
+use weyl_series::{ExpandOpts, PcutTableCache};
 use weyl_syntax::{DiagCode, Diagnostic};
 use weyl_tir::{Precision, TirKernel};
 use weyl_types::{EpiKind, EpiMethod, EpiSource, Err, Trunc};
@@ -138,9 +138,66 @@ pub struct CertifiedBound {
     pub source: String,
 }
 
+/// Positive-order physical coefficients are local to this expansion and parameter slice.
+#[derive(Debug)]
+struct ClusterPrefix {
+    sir: SirModel,
+    lattice: weyl_hir::Lattice,
+    roles: ParamRoles,
+    delta_q: Vec<i32>,
+    vacuum: Option<VacuumSeries>,
+    hopping: Option<HoppingSeries>,
+}
+
+type ClusterPrefixes = BTreeMap<(SmolStr, Option<BTreeMap<SmolStr, i64>>), ClusterPrefix>;
+
+impl ClusterPrefix {
+    fn for_slice<'a>(
+        prefixes: &'a mut ClusterPrefixes,
+        name: &SmolStr,
+        sir: &SirModel,
+        lattice: &weyl_hir::Lattice,
+        roles: &ParamRoles,
+    ) -> Result<&'a mut Self, ClusterError> {
+        use std::collections::btree_map::Entry;
+        let create = || -> Result<Self, ClusterError> {
+            Ok(Self {
+                delta_q: delta_q_values(sir, lattice, roles)?,
+                sir: sir.clone(),
+                lattice: lattice.clone(),
+                roles: roles.clone(),
+                vacuum: None,
+                hopping: None,
+            })
+        };
+        Ok(match prefixes.entry((name.clone(), roles.fixed.clone())) {
+            Entry::Vacant(e) => e.insert(create()?),
+            Entry::Occupied(mut e) => {
+                let old = e.get();
+                if old.roles != *roles || old.sir != *sir || old.lattice != *lattice {
+                    e.insert(create()?);
+                }
+                e.into_mut()
+            }
+        })
+    }
+}
+
+#[derive(Debug)]
+struct CachedControl {
+    sir: SirModel,
+    lattice: weyl_hir::Lattice,
+    at: BTreeMap<SmolStr, Rational>,
+    report: crate::control::ControlReport,
+}
+
 /// Shared execution context passed to compiler passes.
 #[derive(Debug)]
 pub struct PassCx {
+    tables: PcutTableCache,
+    prefixes: ClusterPrefixes,
+    ed_energies: weyl_oracle::protocol::EdEnergyCache,
+    ed_controls: Vec<CachedControl>,
     pub run_id: String,
     pub hir: HirModule,
     pub sir: SirModel,
@@ -161,6 +218,10 @@ pub struct PassCx {
 impl PassCx {
     pub fn new(hir: HirModule, sir: SirModel, budget: SessionBudget) -> Self {
         Self {
+            tables: Default::default(),
+            prefixes: Default::default(),
+            ed_energies: Default::default(),
+            ed_controls: Vec::new(),
             run_id: "r-000001".to_string(),
             hir,
             sir,
@@ -293,31 +354,28 @@ impl Pass for PcutCoeffsPass {
             }
             _ => {}
         }
-        let mut expansion = PcutExpansion::new();
-        match expansion.prepare(&cx.sir, &opts) {
-            Ok(plan) => {
-                node.state = NodeState::Done;
-                let mut rec = TelemetryRecord::done(
-                    &cx.run_id,
-                    Self::NAME,
-                    &node.out_err,
-                    t0.elapsed().as_millis() as u64,
-                );
-                rec.ir = IrStats {
-                    layer: "SIR".to_string(),
-                    terms_peak: plan.estimated_sequences,
-                    bytes_peak: 0,
-                    spill_bytes: 0,
-                    clusters: plan.n_clusters as u32,
-                };
-                PassOutcome::Done {
-                    telemetry: Box::new(rec),
-                }
-            }
-            Err(diag) => {
-                node.state = NodeState::Failed;
-                PassOutcome::Failed(diag)
-            }
+        let (tables, _) = cx.tables.get(
+            &opts.allowed_delta_q,
+            opts.max_order,
+            coefficient_cache_dir().as_deref(),
+        );
+        let plan = tables.plan(&cx.sir, &opts);
+        node.state = NodeState::Done;
+        let mut rec = TelemetryRecord::done(
+            &cx.run_id,
+            Self::NAME,
+            &node.out_err,
+            t0.elapsed().as_millis() as u64,
+        );
+        rec.ir = IrStats {
+            layer: "SIR".to_string(),
+            terms_peak: plan.estimated_sequences,
+            bytes_peak: 0,
+            spill_bytes: 0,
+            clusters: plan.n_clusters as u32,
+        };
+        PassOutcome::Done {
+            telemetry: Box::new(rec),
         }
     }
 }
@@ -541,8 +599,14 @@ impl Pass for ClusterEvalPass {
         let eval_sir = dedicated_sir.as_ref().unwrap_or(&cx.sir);
 
         // The selection rule is read off the instantiated strip.
-        let delta_q = match delta_q_values(eval_sir, &cx.hir.lattice, &roles) {
-            Ok(dq) => dq,
+        let prefix = match ClusterPrefix::for_slice(
+            &mut cx.prefixes,
+            &exp.name,
+            eval_sir,
+            &cx.hir.lattice,
+            &roles,
+        ) {
+            Ok(prefix) => prefix,
             Err(e) => {
                 return pcut_failure(
                     node,
@@ -551,12 +615,8 @@ impl Pass for ClusterEvalPass {
                 );
             }
         };
-        let (tables, cache) = match coefficient_cache_dir()
-            .map(|dir| PcutExpansion::load_or_compute(&dir, &delta_q, order))
-        {
-            Some(Ok(t)) => (t, "persisted"),
-            _ => (PcutExpansion::with_order(&delta_q, order), "computed"),
-        };
+        let dir = coefficient_cache_dir();
+        let (tables, cache) = cx.tables.get(&prefix.delta_q, order, dir.as_deref());
 
         let budget_ms = p
             .deadline_ms
@@ -583,13 +643,14 @@ impl Pass for ClusterEvalPass {
         };
         // Work of every evaluation of this node, for the telemetry.
         let mut work = weyl_series::cluster::EvalStats::default();
-        let series = match vacuum_energy_series_with(
+        let series = match vacuum_energy_series_extending(
             eval_sir,
             &cx.hir.lattice,
             &roles,
             order,
-            &tables,
+            tables,
             &eval,
+            prefix.vacuum.take(),
         ) {
             Ok(s) => s,
             Err(e) => {
@@ -754,14 +815,15 @@ impl Pass for ClusterEvalPass {
             .filter(|d| d.operator == exp.name)
             .collect();
         if !dispersions.is_empty() {
-            let hops = match one_particle_series_with(
+            let hops = match one_particle_series_extending(
                 eval_sir,
                 &cx.hir.lattice,
                 &roles,
                 series.reached,
-                &tables,
+                tables,
                 &series,
                 &eval,
+                prefix.hopping.take(),
             ) {
                 Ok(h) => {
                     work.absorb(&h.stats);
@@ -839,11 +901,14 @@ impl Pass for ClusterEvalPass {
                 node.out_err = hop_err;
             }
             hopping_reached = Some(hops.reached);
+            prefix.hopping = Some(hops);
         }
 
         // The multi-parameter expansion (`to total order N in (…) otherwise`), at each fixed
         // value of the integer parameters: its coefficients depend on them through the
         // selection rule.
+        let reached = series.reached;
+        prefix.vacuum = Some(series);
         let mut alt_hints = Vec::new();
         if let Some(alt) = &exp.alt_trunc {
             let Some((vars, alt_trunc_order)) = total_order(alt) else {
@@ -912,23 +977,25 @@ impl Pass for ClusterEvalPass {
                         ),
                     )
                 };
-                let delta_q = match delta_q_values(eval_sir, &cx.hir.lattice, &roles) {
-                    Ok(dq) => dq,
+                let prefix = match ClusterPrefix::for_slice(
+                    &mut cx.prefixes,
+                    &exp.name,
+                    eval_sir,
+                    &cx.hir.lattice,
+                    &roles,
+                ) {
+                    Ok(prefix) => prefix,
                     Err(e) => return fail(node, e),
                 };
-                let tables = match coefficient_cache_dir()
-                    .map(|dir| PcutExpansion::load_or_compute(&dir, &delta_q, alt_order))
-                {
-                    Some(Ok(t)) => t,
-                    _ => PcutExpansion::with_order(&delta_q, alt_order),
-                };
-                let vac = match vacuum_energy_series_with(
+                let (tables, _) = cx.tables.get(&prefix.delta_q, alt_order, dir.as_deref());
+                let vac = match vacuum_energy_series_extending(
                     eval_sir,
                     &cx.hir.lattice,
                     &roles,
                     alt_order,
-                    &tables,
+                    tables,
                     &eval,
+                    prefix.vacuum.take(),
                 ) {
                     Ok(v) => {
                         work.absorb(&v.stats);
@@ -985,14 +1052,15 @@ impl Pass for ClusterEvalPass {
 
                 let mut hop_reached = None;
                 if !dispersions.is_empty() {
-                    let hops = match one_particle_series_with(
+                    let hops = match one_particle_series_extending(
                         eval_sir,
                         &cx.hir.lattice,
                         &roles,
                         vac.reached,
-                        &tables,
+                        tables,
                         &vac,
                         &eval,
+                        prefix.hopping.take(),
                     ) {
                         Ok(h) => {
                             work.absorb(&h.stats);
@@ -1051,6 +1119,7 @@ impl Pass for ClusterEvalPass {
                             hops.reached
                         ));
                     }
+                    prefix.hopping = Some(hops);
                 }
                 if vac.reached < alt_order {
                     alt_hints.push(format!(
@@ -1061,7 +1130,7 @@ impl Pass for ClusterEvalPass {
                 }
                 runs.push(serde_json::json!({
                     "at": fixed,
-                    "delta_q": delta_q,
+                    "delta_q": prefix.delta_q,
                     "epsilon_0": vac.epsilon_0,
                     "requested_order": alt_order,
                     "vacuum_reached_order": vac.reached,
@@ -1069,6 +1138,7 @@ impl Pass for ClusterEvalPass {
                     "strip": { "cells": vac.strip.lc, "rows": vac.strip.wc + 1, "qubits": vac.n_qubits },
                     "vacuum_wall_ms_per_order": vac.stats.wall_ms_per_order,
                 }));
+                prefix.vacuum = Some(vac);
             }
             if let Some(obj) = node.params.as_object_mut() {
                 obj.insert(
@@ -1097,10 +1167,10 @@ impl Pass for ClusterEvalPass {
             clusters: 1 + work.segments,
         };
         rec.timing_ms.normalize_ms = work.normalize_ms;
-        if series.reached < order {
+        if reached < order {
             rec.hints.push(format!(
                 "deadline reached: series complete through order {} of {order}",
-                series.reached
+                reached
             ));
         }
         if let Some(r) = hopping_reached.filter(|r| *r < order) {
@@ -1248,6 +1318,7 @@ impl Pass for FreeFermionOraclePass {
                         size_l: None,
                         comparisons: None,
                         unreduced_control: None,
+                        ed_work: None,
                         counterexample: None,
                     }),
                     hints: Vec::new(),
@@ -1577,6 +1648,10 @@ impl Pass for EdOraclePass {
             },
         };
         let mut comparisons = Vec::new();
+        let mut work = weyl_oracle::protocol::EdWork::default();
+        let mut control_us = 0u64;
+        let mut control_hits = 0;
+        let mut control_runs = 0;
         let mut controls: Vec<serde_json::Value> = Vec::new();
         let mut sectors = serde_json::Value::Null;
         let mut observables_done: Vec<String> = Vec::new();
@@ -1708,14 +1783,40 @@ impl Pass for EdOraclePass {
                             at.insert(s.clone(), Rational::from_i64(i64::from(value)));
                         }
                     }
-                    match crate::control::unreduced_control_for_expand(
-                        &cx.hir,
-                        Some(source.as_str()),
-                        control_l,
-                        height_w,
-                        &at,
-                        None,
-                    ) {
+                    let tick = Instant::now();
+                    let sir = weyl_hir::lower_sir_for_expand(&cx.hir, source);
+                    let result = if let Some(entry) = cx.ed_controls.iter().find(|entry| {
+                        entry.report.size_l == control_l
+                            && entry.report.height_w == height_w
+                            && entry.at == at
+                            && entry.sir == sir
+                            && entry.lattice == *lattice
+                    }) {
+                        control_hits += 1;
+                        Ok(entry.report.clone())
+                    } else {
+                        control_runs += 1;
+                        crate::control::unreduced_control_for_expand(
+                            &cx.hir,
+                            Some(source.as_str()),
+                            control_l,
+                            height_w,
+                            &at,
+                            None,
+                        )
+                        .inspect(|report| {
+                            if report.max_difference < crate::control::CONTROL_TOLERANCE {
+                                cx.ed_controls.push(CachedControl {
+                                    sir,
+                                    lattice: lattice.clone(),
+                                    at,
+                                    report: report.clone(),
+                                });
+                            }
+                        })
+                    };
+                    control_us += tick.elapsed().as_micros() as u64;
+                    match result {
                         Ok(report) => {
                             let agrees = report.max_difference < crate::control::CONTROL_TOLERANCE;
                             controls.push(serde_json::json!({ "at": fixed, "agrees": agrees, "report": report }));
@@ -1764,7 +1865,8 @@ impl Pass for EdOraclePass {
                     max_mem_bytes,
                     ..Budget::default()
                 };
-                let (v, report) = oracle.check_with_report(&claim, &budget);
+                let (v, report) =
+                    oracle.check_cached(&claim, &budget, &mut cx.ed_energies, &mut work);
                 if let Some(report) = &report {
                     sectors = sectors_json(&report.sectors);
                     // A comparison in other sectors than the stated ones is not the
@@ -1866,6 +1968,7 @@ impl Pass for EdOraclePass {
                 precision: Some(precision_name.to_string()),
                 size_l,
                 comparisons: (!comparisons.is_empty()).then(|| serde_json::json!(comparisons)),
+                ed_work: Some(serde_json::json!({ "spectrum": work, "control_us": control_us, "control_runs": control_runs, "control_hits": control_hits })),
                 unreduced_control: (!controls.is_empty()).then(|| serde_json::json!(controls)),
                 counterexample: match &verdict {
                     Verdict::Fail(d) => d
@@ -2807,6 +2910,7 @@ impl HeuristicScheduler {
                     size_l: None,
                     comparisons: None,
                     unreduced_control: None,
+                    ed_work: None,
                     counterexample: None,
                 });
                 rec.hints.push(reason);
