@@ -109,6 +109,7 @@ fn elaborate_core(
         index_registry: weyl_types::IndexRegistry::default(),
         symmetries: Vec::new(),
         verified_symmetries: Vec::new(),
+        equilibrium_selections: Vec::new(),
         symmetry_actions: Vec::new(),
         spin_rotations: Vec::new(),
         spin_groups: Vec::new(),
@@ -375,9 +376,13 @@ struct Elaborator {
     /// Open strict indices and extra base dimensions declared by `given … : strict index …`
     /// and `given … : base dimension`.
     index_registry: weyl_types::IndexRegistry,
-    /// Declared symmetry groups, and those a `claim … : invariant under …` has verified.
+    /// Declared symmetry groups, and those a `claim X : invariant under …` has verified,
+    /// each with the named operator `X` it was verified for.
     symmetries: Vec<SymmetrySpec>,
-    verified_symmetries: Vec<SymmetrySpec>,
+    verified_symmetries: Vec<(SmolStr, SymmetrySpec)>,
+    /// `(H, span)` for every expectation value `T-Select` forced to vanish in the
+    /// equilibrium state of `H`: rechecked against the final model Hamiltonian.
+    equilibrium_selections: Vec<(SmolStr, Span)>,
     /// Symmetry groups whose `with` clause gives each generator's action on the modes.
     symmetry_actions: Vec<action::RawAction>,
     /// `given 𝒮 : spin rotations of (c↑, c↓)`: the group and its `(up, down)` fields.
@@ -3326,11 +3331,13 @@ impl Elaborator {
             span,
         );
         let same_state = pipe_count >= 2 && bra.is_some() && bra == ket;
-        let forbidden = same_state
+        // `⟨O⟩` without pipes is the expectation in the equilibrium state; `⟨ψ|O|ψ⟩` names it.
+        let expectation_state = if has_pipes { bra.as_deref() } else { None };
+        let forbidden = (same_state || !has_pipes)
             && err.epi.is_exact()
             && op.is_some_and(|o| {
                 self.module.types.get_expr(o).is_some_and(|t| t.ty.is_op())
-                    && self.expectation_is_forbidden(o, bra.as_deref())
+                    && self.expectation_is_forbidden(o, expectation_state, span)
             });
         let is_real_expectation = (!has_pipes || same_state)
             && op.is_none_or(|o| {
@@ -3632,24 +3639,35 @@ impl Elaborator {
                         clauses.push(self.conserved_charges(target.clone(), cc, span));
                     }
                     let subject = self.claim_subject(&target, lhs_node, &props);
-                    self.check_claim_property(&target, subject, &props, span);
+                    let hamiltonian_ok =
+                        self.check_claim_property(&target, subject, &props, span);
                     // `invariant under 𝒢`: `under` is a keyword, so the group follows directly.
                     if let Some(pos) = props
                         .iter()
                         .position(|p| p.eq_ignore_ascii_case("invariant"))
                         && let Some(sym) = props.get(pos + 1)
                     {
+                        // A verified group is recorded against the named operator, so that
+                        // `T-Select` uses it only for that operator's equilibrium state; a
+                        // bare expression is checked but names no state.
                         match subject {
-                            ClaimSubject::Named => self.check_invariance(&target, None, sym, span),
+                            ClaimSubject::Named => {
+                                if let Some(group) = self.check_invariance(&target, None, sym, span)
+                                {
+                                    self.verified_symmetries.push((target.clone(), group));
+                                }
+                            }
                             ClaimSubject::Expr(root) => {
                                 self.check_invariance(&target, Some(root), sym, span);
                             }
                             ClaimSubject::Undefined | ClaimSubject::Unchecked => {}
                         }
                     }
-                    // Only a named operator becomes the model's Hamiltonian: neither an
-                    // undefined name nor a bare expression displaces the one declared.
+                    // Only a named operator shown Hermitian becomes the model's Hamiltonian:
+                    // neither an undefined name, a bare expression, a scalar nor a refuted
+                    // claim displaces the one declared.
                     if subject == ClaimSubject::Named
+                        && hamiltonian_ok
                         && props.iter().any(|p| p.eq_ignore_ascii_case("Hermitian"))
                     {
                         self.hamiltonian = Some(target.clone());
@@ -3767,10 +3785,19 @@ impl Elaborator {
         if !checked {
             return ClaimSubject::Unchecked;
         }
-        if self.module.types.named_types.contains_key(target) {
+        // A defined name is claimed by its name, whether or not a type was inferred for it.
+        // `B₀` is a subscripted name rather than a `NameRef`, but is as much a name.
+        if self.module.types.named_types.contains_key(target)
+            || self.define_exprs.contains_key(target)
+        {
             return ClaimSubject::Named;
         }
-        if lhs_node.kind() == SyntaxKind::NameRef {
+        // A bare name that is neither defined nor declared, nor the imaginary unit, is
+        // undefined; a declared one (`i`, a coupling) is elaborated as the expression it is.
+        if lhs_node.kind() == SyntaxKind::NameRef
+            && self.module.symbols.get(target).is_none()
+            && !self.is_imaginary_unit(target)
+        {
             return ClaimSubject::Undefined;
         }
         let id = self.elaborate_expr(lhs_node);
@@ -3787,15 +3814,17 @@ impl Elaborator {
     /// Check the claimed `exact`, `Hermitian` and `local` of a named operator by its
     /// definition's type, and of an expression target (`Σ_i i Sᶻ_i`) by the type and
     /// normal form of the expression itself. An undefined name is reported as E0101.
+    /// Returns whether the target was shown a Hermitian, fermion-parity-even and
+    /// charge-neutral operator, the conditions on a model Hamiltonian.
     fn check_claim_property(
         &mut self,
         target: &str,
         subject: ClaimSubject,
         props: &[SmolStr],
         span: Span,
-    ) {
+    ) -> bool {
         let (typed, body) = match subject {
-            ClaimSubject::Unchecked => return,
+            ClaimSubject::Unchecked => return false,
             ClaimSubject::Undefined => {
                 self.diagnostics.push(
                     Diagnostic::error(
@@ -3804,7 +3833,7 @@ impl Elaborator {
                     )
                     .with_primary_label(span, "undefined name"),
                 );
-                return;
+                return false;
             }
             ClaimSubject::Named => (
                 self.module.types.named_types.get(target).cloned(),
@@ -3819,16 +3848,21 @@ impl Elaborator {
             // An expression no type was inferred for: the claim is undecided, and an
             // undecided claim is not accepted.
             if wants_exact || wants_herm || wants_local {
+                let help = if matches!(subject, ClaimSubject::Named) {
+                    "fix the errors in its definition, from which its type is inferred"
+                } else {
+                    "define the operator and claim the property of its name"
+                };
                 self.diagnostics.push(
                     Diagnostic::error(
                         DiagCode::E0101,
                         format!("`{target}` has no inferred type, so its properties are not decided"),
                     )
                     .with_primary_label(span, "claim not decided")
-                    .with_help("define the operator and claim the property of its name"),
+                    .with_help(help),
                 );
             }
-            return;
+            return false;
         };
         if wants_exact && !typed.err.is_exact() {
             self.diagnostics.push(
@@ -3870,6 +3904,9 @@ impl Elaborator {
                 .ty
                 .as_op()
                 .is_some_and(|op| self.module.interner.get_op(op).reps.parity.is_even());
+            let hermitian = typed.ty.as_op().is_some_and(|op| {
+                self.module.interner.get_op(op).herm == weyl_types::Herm::Herm
+            });
             if let Err(diags) = check_hermitian_local(
                 &self.module.interner,
                 target,
@@ -3881,10 +3918,15 @@ impl Elaborator {
             ) {
                 self.diagnostics.extend(diags);
             }
-            // A ℤ_N-charged term is the parafermion analogue of odd fermion parity.
-            if parity_even && let Some(body) = body {
+            // A ℤ_N-charged term is the parafermion analogue of odd fermion parity, and is
+            // refused for the same reason under either claim: a charged operator fails to
+            // commute with charged operators arbitrarily far away, so it is not local.
+            if !parity_even {
+                return false;
+            }
+            if let Some(body) = body {
                 let (message, label) = match self.mode_charge(body) {
-                    fermi::ModeCharge::Neutral => return,
+                    fermi::ModeCharge::Neutral => return hermitian,
                     fermi::ModeCharge::Charged(n) => (
                         format!("`{target}` contains a ℤ_{n}-charged term"),
                         format!("nonzero ℤ_{n} charge"),
@@ -3895,10 +3937,19 @@ impl Elaborator {
                     ),
                 };
                 self.diagnostics.push(
-                    Diagnostic::error(DiagCode::E0305, message).with_primary_label(span, label),
+                    Diagnostic::error(DiagCode::E0305, message)
+                        .with_primary_label(span, label)
+                        .with_help(
+                            "a Hamiltonian and a local operator are both ℤ_N-neutral: a \
+                             charged operator fails to commute with charged operators \
+                             arbitrarily far away",
+                        ),
                 );
+                return false;
             }
+            return hermitian;
         }
+        false
     }
 
     /// Both sides of an equation carry the same strict indices (`T-Idx-Add`).

@@ -358,6 +358,70 @@ expand H_eff ≔ pCUT of H around H₀ to O(x¹⁵)
         assert!(messages(&cartesian).contains("Cartesian `k_y`"));
     }
 
+    const HUBBARD: &str = include_str!("../../../examples/hubbard_dimer_sw.weyl");
+
+    /// The Hubbard dimer's declarations, without its claims, followed by `extra`.
+    fn hubbard_with(extra: &str) -> String {
+        let (head, _) = HUBBARD.split_once("define H₀").unwrap();
+        format!("{head}{extra}\n")
+    }
+
+    /// An operator the exact cluster check cannot normalize is not decided by the coarse
+    /// check that ignores the spin structure.
+    #[test]
+    fn an_undecided_cluster_invariance_is_not_accepted() {
+        let src = hubbard_with("define X ≔ c↑†_1 c↑_1 / t\nclaim X : invariant under 𝒮");
+        assert!(codes(&src).contains(&DiagCode::E0520), "{}", messages(&src));
+    }
+
+    /// A Hermitian claim that fails does not make its target the model Hamiltonian.
+    #[test]
+    fn a_failed_hermitian_claim_names_no_hamiltonian() {
+        let src = hubbard_with("define H ≔ c↑†_1 c↑_2\nclaim H : Hermitian");
+        let parsed = parse(&src, FileId(0));
+        let elab = elaborate(&parsed.syntax(), FileId(0));
+        assert!(elab.diagnostics.iter().any(|d| d.code == DiagCode::E0301));
+        assert_eq!(elab.module.hamiltonian, None);
+    }
+
+    /// A defined subscripted name is claimed by its name, whether or not its type is known.
+    #[test]
+    fn a_defined_subscripted_name_is_claimed_by_name() {
+        let src = hubbard_with("define B₀ ≔ B₀\nclaim B₀ : Hermitian");
+        let found = messages(&src);
+        assert!(!found.contains("define the operator"), "{found}");
+        assert!(!found.contains("is not defined"), "{found}");
+    }
+
+    /// Superselection forces a fermion-odd expectation to zero in every state, with or
+    /// without a verified symmetry and with or without the bra and ket written out.
+    #[test]
+    fn superselection_zeroes_odd_expectations_without_a_group() {
+        let head = "given Λ : open chain of 2 sites\ngiven c : fermion on vertices(Λ)\n";
+        for m in ["⟨c_1⟩", "⟨vac| c_1 |vac⟩"] {
+            let src = format!("{head}define M ≔ {m}\ndefine r ≔ 1 / M\n");
+            assert_eq!(codes(&src), [DiagCode::E0530], "{m}: {}", messages(&src));
+        }
+        let even = format!("{head}define M ≔ ⟨c†_1 c_1⟩\ndefine r ≔ 1 / M\n");
+        assert!(codes(&even).is_empty(), "{}", messages(&even));
+    }
+
+    /// A definition used twice by each next one is expanded once, not `2ⁿ` times.
+    #[test]
+    fn shared_definitions_are_expanded_once() {
+        let mut src = String::from(
+            "given Λ : open chain of 4 sites\ngiven σ : qubit on vertices(Λ)\n\
+             define A₀ ≔ σᶻ_1 + σˣ_2\n",
+        );
+        for n in 1..40 {
+            src.push_str(&format!("define A{n} ≔ A{} + A{}\n", n - 1, n - 1));
+        }
+        src.push_str("define H ≔ A39\nclaim H : Hermitian\n");
+        let start = std::time::Instant::now();
+        let _ = codes(&src);
+        assert!(start.elapsed() < std::time::Duration::from_secs(20));
+    }
+
     fn messages(src: &str) -> String {
         let parsed = parse(src, FileId(0));
         format!("{:?}", elaborate(&parsed.syntax(), FileId(0)).diagnostics)
@@ -409,6 +473,23 @@ expand H_eff ≔ pCUT of H around H₀ to O(x¹⁵)
         let parsed = parse(src, FileId(0));
         let elab = elaborate(&parsed.syntax(), FileId(0));
         assert_eq!(elab.module.hamiltonian.as_deref(), Some("H"));
+    }
+
+    #[test]
+    fn a_property_claim_on_a_declared_or_defined_name_is_not_undefined() {
+        let head = "given Λ : open chain of 4 sites\ngiven σ : qubit on Λ\n\
+                    given g : real number\n";
+        // The imaginary unit and a declared parameter are scalars, not undefined names.
+        for claim in ["claim i : Hermitian", "claim g : Hermitian, local"] {
+            let src = format!("{head}{claim}\n");
+            let msgs = messages(&src);
+            assert!(!msgs.contains("is not defined"), "{claim}: {msgs}");
+            assert!(msgs.contains("is not an operator"), "{claim}: {msgs}");
+        }
+        // A defined name with errors in its definition is claimed by its name: only the
+        // definition is reported.
+        let src = format!("{head}define B ≔ σᶻ_{{0}}_{{0}}\nclaim B : Hermitian\n");
+        assert_eq!(codes(&src), [DiagCode::E0201], "{}", messages(&src));
     }
 
     #[test]

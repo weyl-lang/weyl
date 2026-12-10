@@ -355,9 +355,11 @@ pub fn synth_comm_in<T: AnyonTheory>(
 
 /// `T-Ham`: check `claim H : Hermitian, local`.
 ///
-/// Either claim makes the operator a Hamiltonian, so even fermion parity is always
-/// checked. `hermitian` checks the Hermiticity grade; `local_max_diam = Some(R)` checks
-/// that the support diameter is at most `R`. The other two checks run only when claimed.
+/// Either claim requires even fermion parity, so it is always checked: a Hamiltonian
+/// is even, and so is a local operator on fermions, since an odd one (`c_0`) fails to
+/// commute with odd operators arbitrarily far away. `hermitian` checks the Hermiticity
+/// grade; `local_max_diam = Some(R)` checks that the support diameter is at most `R`.
+/// The other two checks run only when claimed.
 pub fn check_hermitian_local(
     interner: &TypeInterner,
     name: &str,
@@ -406,7 +408,12 @@ pub fn check_hermitian_local(
                 DiagCode::E0305,
                 format!("`{name}` contains a fermion-parity-odd term"),
             )
-            .with_primary_label(claim_span, "odd fermion parity"),
+            .with_primary_label(claim_span, "odd fermion parity")
+            .with_help(
+                "a Hamiltonian and a local operator are both fermion-parity even: an odd \
+                 operator fails to commute with odd operators arbitrarily far away; pair \
+                 each fermion operator with another (`c†_i c_j`)",
+            ),
         );
     }
 

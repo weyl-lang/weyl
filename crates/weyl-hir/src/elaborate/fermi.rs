@@ -95,9 +95,15 @@ pub(super) struct ModeTable {
     /// of keeping it symbolic; `expand_budget` bounds the bodies so normalized.
     expand: Option<i64>,
     expand_budget: usize,
+    /// Expression nodes a cluster normal form has visited, across nested sums and the
+    /// definitions they reference (see [`MAX_CLUSTER_STEPS`]).
+    cluster_steps: usize,
     /// While expanding: a site was met that is symbolic, or outside the open chain, so
     /// the written-out sum does not stand for the claim.
     pub(super) unexpanded: bool,
+    /// The walk reached [`MAX_NF_DEPTH`] since the flag was last cleared: a result so
+    /// cut off depends on how deep it was asked for, and is not memoized.
+    depth_cut: bool,
     /// The label of each parafermion mode id met in this scenario; a position that two
     /// labels reach in one scenario is kept as [`SHARED_SITE`].
     para_labels: HashMap<u32, SmolStr>,
@@ -241,12 +247,29 @@ pub(super) const MAX_COEFF_BITS: u64 = 1 << 14;
 const OVER_BUDGET: &str = "the normal form exceeds its term budget";
 /// Most sites one sum over a finite cluster may range over.
 const MAX_CLUSTER_SUM_TERMS: i64 = 1 << 12;
+/// Most modes a cluster an invariance is decided on may have: its doublets, generator
+/// images and mode names are allocated mode by mode.
+const MAX_CLUSTER_MODES: i64 = 1 << 12;
+/// Most expression nodes one cluster normal form may visit: each sum is bounded by
+/// [`MAX_CLUSTER_SUM_TERMS`], but sums nest, and a definition is expanded wherever it is
+/// referenced, so only a bound on the whole walk bounds the work.
+const MAX_CLUSTER_STEPS: usize = 1 << 20;
 /// The deepest expression nesting, definitions included, the normal form follows.
 const MAX_NF_DEPTH: u32 = 256;
 /// Parafermion positions are kept within `±PARA_SPAN`.
 const PARA_SPAN: i64 = 1 << 20;
 
 impl ModeTable {
+    /// `f`, and whether the depth cut-off was reached inside it; the flag stays set for
+    /// the enclosing walk.
+    fn tracking_cut<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> (T, bool) {
+        let outer = std::mem::replace(&mut self.depth_cut, false);
+        let value = f(self);
+        let cut = self.depth_cut;
+        self.depth_cut |= outer;
+        (value, cut)
+    }
+
     /// Index `name` as `(δ, label)`: a bound index by its binder depth, or the site it
     /// stands for.
     fn index_site(&self, name: &SmolStr) -> (i64, SmolStr) {
@@ -1054,6 +1077,14 @@ fn within_budget(x: &SymFermi, y: &SymFermi, bracket: bool) -> bool {
         .is_some_and(|n| n <= MAX_NF_TERMS)
 }
 
+/// `p`, the result of a sum, difference or division, unless it exceeds the normal-form
+/// budget: [`MAX_NF_TERMS`] terms, or a coefficient of more than [`MAX_COEFF_BITS`] bits.
+/// Operands within the budget give a result at most twice its size, so checking the
+/// result bounds the work of every chain of such operations.
+pub(super) fn within_nf<W: Monomial>(p: Poly<W>) -> Option<Poly<W>> {
+    (p.n_terms() <= MAX_NF_TERMS && coeff_bits(&p) <= MAX_COEFF_BITS).then_some(p)
+}
+
 /// `x · y`, unless it may exceed the normal-form budget.
 fn bounded_mul(x: &SymFermi, y: &SymFermi) -> Option<SymFermi> {
     within_budget(x, y, false).then(|| x.mul(y))
@@ -1173,6 +1204,7 @@ impl Elaborator {
         depth: u32,
     ) -> Option<FermiNf> {
         if depth > MAX_NF_DEPTH {
+            table.depth_cut = true;
             return None;
         }
         let plain = |poly: SymFermi| FermiNf {
@@ -1277,11 +1309,11 @@ impl Elaborator {
                     self.fermion_nf(*a, table, d)?,
                     self.fermion_nf(*b, table, d)?,
                 );
-                let poly = if matches!(self.module.exprs[id], Expr::Add(..)) {
+                let poly = within_nf(if matches!(self.module.exprs[id], Expr::Add(..)) {
                     x.poly.add(&y.poly)
                 } else {
                     x.poly.sub(&y.poly)
-                };
+                })?;
                 FermiNf {
                     poly,
                     summed: x.summed || y.summed,
@@ -1317,7 +1349,7 @@ impl Elaborator {
                     .flatten()?;
                 let x = self.fermion_nf(*a, table, d)?;
                 FermiNf {
-                    poly: x.poly.scale(&inv),
+                    poly: within_nf(x.poly.scale(&inv))?,
                     ..x
                 }
             }
@@ -1390,9 +1422,7 @@ impl Elaborator {
                         return None;
                     }
                     out.poly += x.poly;
-                    if out.poly.terms().count() > MAX_NF_TERMS {
-                        return None;
-                    }
+                    out.poly = within_nf(std::mem::take(&mut out.poly))?;
                     out.fermionic |= x.fermionic;
                     out.operator |= x.operator;
                 }
@@ -1425,8 +1455,11 @@ impl Elaborator {
                 if let Some(nf) = table.defined.get(&key) {
                     return nf.clone();
                 }
-                let nf = table.in_definition(|table| self.fermion_nf(body, table, d));
-                table.defined.insert(key, nf.clone());
+                let (nf, cut) = table
+                    .tracking_cut(|table| table.in_definition(|table| self.fermion_nf(body, table, d)));
+                if !cut {
+                    table.defined.insert(key, nf.clone());
+                }
                 nf?
             }
             // A family member `A_1`, `A_{i+1}`: the body with its index bound to the site
@@ -1446,10 +1479,14 @@ impl Elaborator {
                 if let Some(nf) = table.defined.get(&key) {
                     return nf.clone();
                 }
-                let nf = table.in_definition(|table| {
-                    table.binding_at(&param, Some(at), |table| self.fermion_nf(body, table, d))
+                let (nf, cut) = table.tracking_cut(|table| {
+                    table.in_definition(|table| {
+                        table.binding_at(&param, Some(at), |table| self.fermion_nf(body, table, d))
+                    })
                 });
-                table.defined.insert(key, nf.clone());
+                if !cut {
+                    table.defined.insert(key, nf.clone());
+                }
                 nf?
             }
             _ => return None,
@@ -1698,10 +1735,11 @@ impl Elaborator {
             return part.clone();
         }
         if depth > MAX_NF_DEPTH {
+            table.depth_cut = true;
             return ModePart::Unknown;
         }
         let d = depth + 1;
-        let part = match &self.module.exprs[id] {
+        let (part, cut) = table.tracking_cut(|table| match &self.module.exprs[id] {
             Expr::Add(a, b) | Expr::Sub(a, b) => {
                 let x = self.mode_part(*a, table, memo, mentions, d);
                 let y = self.mode_part(*b, table, memo, mentions, d);
@@ -1710,10 +1748,11 @@ impl Elaborator {
                     (
                         ModePart::Exact { poly: x, rest: rx },
                         ModePart::Exact { poly: y, rest: ry },
-                    ) => ModePart::Exact {
-                        poly: Rc::new(if sub { x.sub(&y) } else { x.add(&y) }),
-                        rest: rx || ry,
-                    },
+                    ) => within_nf(if sub { x.sub(&y) } else { x.add(&y) })
+                        .map_or(ModePart::Unknown, |poly| ModePart::Exact {
+                            poly: Rc::new(poly),
+                            rest: rx || ry,
+                        }),
                     _ => ModePart::Unknown,
                 }
             }
@@ -1751,7 +1790,7 @@ impl Elaborator {
                 match inv {
                     Some(inv) => self
                         .mode_part(*a, table, memo, mentions, d)
-                        .map(|x| x.scale(&inv)),
+                        .and_then(|x| within_nf(x.scale(&inv))),
                     None => self.opaque_part(id, mentions),
                 }
             }
@@ -1823,13 +1862,15 @@ impl Elaborator {
             _ => self
                 .leaf_part(id, table, d)
                 .unwrap_or_else(|| self.opaque_part(id, mentions)),
-        };
+        });
         // Whatever cut the polynomial off, a part free of parafermions is neutral.
         let part = match part {
             ModePart::Unknown if !self.mentions_parafermion(id, mentions, 0) => ModePart::neutral(),
             part => part,
         };
-        memo.insert(key, part.clone());
+        if !cut {
+            memo.insert(key, part.clone());
+        }
         part
     }
 
@@ -2186,7 +2227,24 @@ impl Cluster {
         } else {
             return None;
         };
-        Some((site0 * self.species.len() as i64 + s) as u32)
+        u32::try_from(
+            site0
+                .checked_mul(i64::try_from(self.species.len()).ok()?)?
+                .checked_add(s)?,
+        )
+        .ok()
+    }
+
+    /// Refuse a cluster with more than [`MAX_CLUSTER_MODES`] modes before anything is
+    /// allocated per mode.
+    fn check_modes(&self) -> Result<(), String> {
+        let modes = i128::from(self.n_sites) * self.species.len().max(1) as i128;
+        if modes > i128::from(MAX_CLUSTER_MODES) {
+            return Err(format!(
+                "the cluster has {modes} modes, beyond the {MAX_CLUSTER_MODES} an exact check allocates"
+            ));
+        }
+        Ok(())
     }
 
     fn mode_names(&self) -> Vec<SmolStr> {
@@ -2278,6 +2336,12 @@ impl Elaborator {
         if depth > 96 {
             return Err("the expression is nested too deeply".into());
         }
+        table.cluster_steps += 1;
+        if table.cluster_steps > MAX_CLUSTER_STEPS {
+            return Err(format!(
+                "the cluster expansion exceeds {MAX_CLUSTER_STEPS} steps"
+            ));
+        }
         let d = depth + 1;
         Ok(match &self.module.exprs[id] {
             Expr::Gen {
@@ -2300,12 +2364,16 @@ impl Elaborator {
             },
             Expr::Adjoint(inner) => self.cluster_nf(*inner, env, cluster, table, d)?.adjoint(),
             Expr::Neg(inner) => self.cluster_nf(*inner, env, cluster, table, d)?.neg(),
-            Expr::Add(a, b) => self
-                .cluster_nf(*a, env, cluster, table, d)?
-                .add(&self.cluster_nf(*b, env, cluster, table, d)?),
-            Expr::Sub(a, b) => self
-                .cluster_nf(*a, env, cluster, table, d)?
-                .sub(&self.cluster_nf(*b, env, cluster, table, d)?),
+            Expr::Add(a, b) => within_nf(
+                self.cluster_nf(*a, env, cluster, table, d)?
+                    .add(&self.cluster_nf(*b, env, cluster, table, d)?),
+            )
+            .ok_or(OVER_BUDGET)?,
+            Expr::Sub(a, b) => within_nf(
+                self.cluster_nf(*a, env, cluster, table, d)?
+                    .sub(&self.cluster_nf(*b, env, cluster, table, d)?),
+            )
+            .ok_or(OVER_BUDGET)?,
             Expr::Mul(a, b) => bounded_mul(
                 &self.cluster_nf(*a, env, cluster, table, d)?,
                 &self.cluster_nf(*b, env, cluster, table, d)?,
@@ -2317,7 +2385,8 @@ impl Elaborator {
                     .then(|| denom.constant().inv())
                     .flatten()
                     .ok_or("only division by a nonzero number is supported")?;
-                self.cluster_nf(*a, env, cluster, table, d)?.scale(&inv)
+                within_nf(self.cluster_nf(*a, env, cluster, table, d)?.scale(&inv))
+                    .ok_or(OVER_BUDGET)?
             }
             Expr::Scale(s, inner) => bounded_mul(
                 &self.cluster_scalar(s, env, cluster, table, d)?,
@@ -2346,6 +2415,11 @@ impl Elaborator {
                         if (name == binder && !self.sites_wrap().off_vertex)
                             || super::site_lattice(name) == self.geom.name.as_str() =>
                     {
+                        if cluster.n_sites > MAX_CLUSTER_SUM_TERMS {
+                            return Err(format!(
+                                "a sum over the cluster exceeds {MAX_CLUSTER_SUM_TERMS} sites"
+                            ));
+                        }
                         (1..=cluster.n_sites).collect()
                     }
                     crate::DomainExpr::Named(name) => {
@@ -2404,7 +2478,7 @@ impl Elaborator {
                     env.push((binder.clone(), site));
                     let term = self.cluster_nf(*body, env, cluster, table, d);
                     env.pop();
-                    total = total.add(&term?);
+                    total = within_nf(total.add(&term?)).ok_or(OVER_BUDGET)?;
                 }
                 total
             }
@@ -2858,6 +2932,9 @@ impl Elaborator {
         cluster: &Cluster,
     ) -> Option<Result<weyl_rep::spin::Doublets, String>> {
         let (_, up, down) = self.spin_rotations.iter().find(|(n, _, _)| n == name)?;
+        if let Err(err) = cluster.check_modes() {
+            return Some(Err(err));
+        }
         let pairs: Option<Vec<(u32, u32)>> = (1..=cluster.n_sites)
             .map(|site| Some((cluster.mode(up, site)?, cluster.mode(down, site)?)))
             .collect();
@@ -2980,7 +3057,10 @@ impl Elaborator {
             .find(|a| a.group == sym_name)?
             .clone();
         let cluster = self.cluster()?;
-        let (group, _) = match self.resolve_action(&raw, &cluster) {
+        let (group, _) = match cluster
+            .check_modes()
+            .and_then(|()| self.resolve_action(&raw, &cluster))
+        {
             Ok(x) => x,
             Err(err) => {
                 self.diagnostics.push(
