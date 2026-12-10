@@ -105,3 +105,47 @@ jobs:
         run: |
           rustup update stable --no-self-update
           cargo +stable test --locked -p weyl-lean -- --include-ignored
+
+  nightly-fuzz:
+    name: Parser fuzzing (${{ matrix.target }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [lexer_spans, parse_lossless, elaborate_no_panic]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # `cargo fuzz` builds with AddressSanitizer, which needs the nightly compiler.
+      - name: Install nightly toolchain and cargo-fuzz
+        run: |
+          rustup toolchain install nightly --profile minimal --no-self-update
+          cargo +stable install cargo-fuzz --locked
+
+      - name: Restore fuzz corpus
+        id: corpus-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+
+      - name: Fuzz ${{ matrix.target }} for 5 minutes
+        run: cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=300
+
+      - name: Save fuzz corpus
+        if: always() && steps.corpus-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: ${{ steps.corpus-cache.outputs.cache-primary-key }}
+
+      - name: Upload crash inputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crashes-${{ matrix.target }}
+          path: fuzz/artifacts
+          if-no-files-found: ignore
