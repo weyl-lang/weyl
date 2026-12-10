@@ -739,17 +739,17 @@ impl Elaborator {
         out
     }
 
-    /// `claim H : invariant under 𝒢`: every additive term must be invariant (`E0520`). A
-    /// symmetry that passes becomes available to `T-Select`.
-    /// `claim <target> : invariant under <sym_name>`. `root` is the claimed expression
-    /// when the target is not a name; a named target is checked on its definition.
+    /// `claim <target> : invariant under <sym_name>`: every additive term must be invariant
+    /// (`E0520`). `root` is the claimed expression when the target is not a name; a named
+    /// target is checked on its definition. Returns the group when the claim is verified;
+    /// the caller decides what it is verified for (only a named operator feeds `T-Select`).
     pub(super) fn check_invariance(
         &mut self,
         target: &str,
         root: Option<ExprId>,
         sym_name: &str,
         span: Span,
-    ) {
+    ) -> Option<SymmetrySpec> {
         let Some(sym) = self.symmetries.iter().find(|s| s.name == sym_name).cloned() else {
             self.diagnostics.push(
                 Diagnostic::error(
@@ -761,11 +761,9 @@ impl Elaborator {
                     "declare it, e.g. `given 𝒢 : symmetry group with inversion, time reversal`",
                 ),
             );
-            return;
+            return None;
         };
-        let Some(root) = root.or_else(|| self.define_exprs.get(target).copied()) else {
-            return;
-        };
+        let root = root.or_else(|| self.define_exprs.get(target).copied())?;
         if let Some(bands) = self.module.band_structures.get(target)
             && let Some(group) = self.spin_groups.iter().find(|g| g.name == sym_name)
         {
@@ -779,7 +777,7 @@ impl Elaborator {
                 bands.invariant_under(group)
             };
             match verdict {
-                Some(true) => self.verified_symmetries.push(sym),
+                Some(true) => return Some(sym),
                 Some(false) => self.diagnostics.push(Diagnostic::error(DiagCode::E0520,
                     format!("the spin-resolved dispersion of {target} is not invariant under {sym_name}"))
                     .with_primary_label(span, "the transformed momentum and spin must have the same energy")),
@@ -788,17 +786,33 @@ impl Elaborator {
                     .with_primary_label(span, "invariance not verified")
                     .with_help("decided for a single band and for a Hermitian spin-½ doublet (↑, ↓); further labels carry orbital content whose transformation is not declared; on a hexagonal lattice momenta must be written `k_1`, `k_2`, `k_3` (lattice coordinates), not Cartesian `k_y`")),
             }
-            return;
+            return None;
         }
         // With an explicit action on a finite cluster the claim is decided exactly.
         if let Some(holds) = self
             .exact_spin_invariance(root, sym_name, span)
             .or_else(|| self.exact_invariance(root, sym_name, span))
         {
-            if holds {
-                self.verified_symmetries.push(sym);
-            }
-            return;
+            return holds.then_some(sym);
+        }
+        // A group declared by its action on the modes (spin rotations of a doublet, or
+        // generators given by their images) is decided only by that action: the coarse
+        // per-term rules below know nothing of it and would pass any operator.
+        let acts_on_modes = self.spin_rotations.iter().any(|(n, _, _)| n == sym_name)
+            || self.symmetry_actions.iter().any(|a| a.group == sym_name);
+        if acts_on_modes {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    DiagCode::E0520,
+                    format!("whether `{target}` is invariant under `{sym_name}` is not decided"),
+                )
+                .with_primary_label(span, "invariance not verified")
+                .with_help(
+                    "the action is decided exactly on a finite cluster, for an operator that is a \
+                     fermion polynomial with polynomial couplings",
+                ),
+            );
+            return None;
         }
         let spin_group = self
             .spin_groups
@@ -806,7 +820,7 @@ impl Elaborator {
             .find(|g| g.name == sym_name)
             .cloned();
         let mut summands = Vec::new();
-        self.additive_summands(root, 0, &mut summands);
+        self.additive_summands(root, &mut summands);
         let mut ok = true;
         // Time reversal maps S⁺ to −S⁻: a ladder term carries no 𝒯 parity of its own and
         // pairs with its partner, so the whole operator is compared with its image.
@@ -901,33 +915,37 @@ impl Elaborator {
                 ok = false;
             }
         }
-        if ok {
-            self.verified_symmetries.push(sym);
-        }
+        ok.then_some(sym)
     }
 
-    fn additive_summands(&self, root: ExprId, _depth: u32, out: &mut Vec<ExprId>) {
-        let mut stack: Vec<(ExprId, Vec<SmolStr>)> = vec![(root, Vec::new())];
-        while let Some((id, mut active_refs)) = stack.pop() {
+    /// The distinct additive terms of `root`, following references to additive
+    /// definitions. Each node is visited once: a definition shared by several summands
+    /// (`a₁ ≔ a₀ + a₀, a₂ ≔ a₁ + a₁, …`) contributes its terms once, not `2ⁿ` times, and a
+    /// cyclic reference ends the walk. Invariance is a property of each distinct term, so
+    /// neither signs nor multiplicities are kept.
+    fn additive_summands(&self, root: ExprId, out: &mut Vec<ExprId>) {
+        let mut seen = rustc_hash::FxHashSet::default();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
             match &self.module.exprs[id] {
                 Expr::Add(a, b) | Expr::Sub(a, b) => {
-                    stack.push((*b, active_refs.clone()));
-                    stack.push((*a, active_refs));
+                    stack.push(*b);
+                    stack.push(*a);
                 }
-                Expr::Neg(inner) => stack.push((*inner, active_refs)),
+                Expr::Neg(inner) => stack.push(*inner),
                 Expr::Ref { name, .. }
-                    if !active_refs.contains(name)
-                        && self.define_exprs.get(name).is_some_and(|&b| {
-                            b != id
-                                && matches!(
-                                    self.module.exprs[b],
-                                    Expr::Add(..) | Expr::Sub(..) | Expr::Neg(..) | Expr::Scale(..)
-                                )
-                        }) =>
+                    if self.define_exprs.get(name).is_some_and(|&b| {
+                        b != id
+                            && matches!(
+                                self.module.exprs[b],
+                                Expr::Add(..) | Expr::Sub(..) | Expr::Neg(..) | Expr::Scale(..)
+                            )
+                    }) =>
                 {
-                    let target = self.define_exprs[name];
-                    active_refs.push(name.clone());
-                    stack.push((target, active_refs));
+                    stack.push(self.define_exprs[name]);
                 }
                 _ => out.push(id),
             }
@@ -944,7 +962,12 @@ impl Elaborator {
     }
 
     /// `T-Select` for an expectation value in a state invariant under a verified symmetry.
-    pub(super) fn expectation_is_forbidden(&mut self, op: ExprId, state: Option<&str>) -> bool {
+    pub(super) fn expectation_is_forbidden(
+        &mut self,
+        op: ExprId,
+        state: Option<&str>,
+        span: Span,
+    ) -> bool {
         let strict = self.strict_of(op);
         let op_ty = super::get_op_ty(&self.module, op);
         // Superselection forbids the expectation when the operator is purely fermion-odd or no
@@ -952,6 +975,11 @@ impl Elaborator {
         let charge_trivial = op_ty
             .as_ref()
             .is_none_or(|o| o.reps.superselection_allows(&self.topo));
+        // Superselection holds in every physical state, whatever its symmetry or the model
+        // Hamiltonian: the zero depends on neither.
+        if !charge_trivial {
+            return true;
+        }
         let op_hermitian = op_ty
             .as_ref()
             .is_none_or(|o| o.herm == weyl_types::Herm::Herm);
@@ -964,19 +992,59 @@ impl Elaborator {
                     .collect()
             })
             .unwrap_or_default();
-        let use_equilibrium = declared_groups.is_empty() && matches!(state, None | Some("vac"));
-        self.verified_symmetries.iter().any(|sym| {
-            let applies =
-                use_equilibrium || declared_groups.iter().any(|&g| g == sym.name.as_str());
+        // The equilibrium state is that of the model Hamiltonian: only a symmetry verified
+        // for that operator constrains it. Later statements may still change which operator
+        // that is, so the choice is recorded and rechecked once the module is complete.
+        let equilibrium = (declared_groups.is_empty() && matches!(state, None | Some("vac")))
+            .then(|| {
+                self.hamiltonian
+                    .clone()
+                    .or_else(|| crate::query::model_hamiltonian(&self.module))
+            })
+            .flatten();
+        let forbidden = self.verified_symmetries.iter().any(|(target, sym)| {
+            let applies = match &equilibrium {
+                Some(h) => target == h,
+                None => declared_groups.iter().any(|&g| g == sym.name.as_str()),
+            };
             applies
                 && synth_select_expectation_with_herm(
                     &strict,
-                    charge_trivial,
+                    true,
                     true,
                     op_hermitian,
                     sym,
                 )
-        })
+        });
+        if forbidden && let Some(h) = equilibrium {
+            self.equilibrium_selections.push((h, span));
+        }
+        forbidden
+    }
+
+    /// `T-Select` in the equilibrium state used the Hamiltonian known at that point; a
+    /// later `claim … : Hermitian` or definition may make another operator the model's.
+    /// A zero derived from the wrong operator's symmetry is reported (`E0530`).
+    pub(super) fn recheck_equilibrium_selections(&mut self) {
+        let model = crate::query::model_hamiltonian(&self.module);
+        for (h, span) in std::mem::take(&mut self.equilibrium_selections) {
+            if model.as_ref() == Some(&h) {
+                continue;
+            }
+            let actual = model
+                .as_deref()
+                .map_or_else(|| "undetermined".to_string(), |m| format!("`{m}`"));
+            self.diagnostics.push(
+                Diagnostic::error(
+                    DiagCode::E0530,
+                    format!(
+                        "this expectation value was set to zero by a symmetry of `{h}`, but the model Hamiltonian is {actual}"
+                    ),
+                )
+                .with_primary_label(span, "selection rule from the wrong Hamiltonian")
+                .with_help("claim the model Hamiltonian `Hermitian` before the expectation values it constrains"),
+            );
+        }
     }
 
     /// `require Δ known to O(x¹¹)` and `require uncertainty of x_c < 10⁻³ [otherwise …]`.

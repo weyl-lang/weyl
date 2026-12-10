@@ -393,7 +393,7 @@ fn term_body_key(hir: &HirModule, term: &HamTerm) -> TermBodyKey {
     }
     .or(op_ty.as_ref().map(|o| o.supp.region))
     .unwrap_or(RegionClassId(0));
-    if let Some((phase, factors)) = query::pauli_expr_phase(hir, term.body, 0) {
+    if let Some((phase, factors)) = query::pauli_expr_phase(hir, term.body) {
         return TermBodyKey::Pauli(region, phase, factors);
     }
     if let Some(op) = op_ty
@@ -422,9 +422,12 @@ fn split_hamiltonian_for(
         let (Some(target), Some(around)) = (ref_name(exp.target), ref_name(exp.around)) else {
             continue;
         };
-        let h0 = query::ham_terms(hir, &around);
+        // An operator that cannot be decomposed into terms is an elaboration error
+        // (`E0301`), so a module that reaches lowering decomposes.
+        let h0 = query::ham_terms(hir, &around).unwrap_or_default();
         let mut remaining: Vec<(HamTerm, TermBodyKey, Option<ParamPoly>)> =
             query::ham_terms(hir, &target)
+                .unwrap_or_default()
                 .into_iter()
                 .map(|t| {
                     let key = term_body_key(hir, &t);
@@ -478,7 +481,7 @@ fn split_hamiltonian_for(
     }
     // Without an `expand … around H₀`, nothing is declared unperturbed.
     let v = query::model_hamiltonian(hir)
-        .map(|h| query::ham_terms(hir, &h))
+        .and_then(|h| query::ham_terms(hir, &h).ok())
         .unwrap_or_default();
     let overrides = vec![None; v.len()];
     (Vec::new(), v, overrides)
@@ -566,7 +569,7 @@ fn push_templates(
     };
     let mut imaginary_pauli = false;
     if family.is_none()
-        && let Some((phase, _)) = query::pauli_expr_phase(hir, term.body, 0)
+        && let Some((phase, _)) = query::pauli_expr_phase(hir, term.body)
     {
         match phase {
             weyl_canonical::Phase::One => {}

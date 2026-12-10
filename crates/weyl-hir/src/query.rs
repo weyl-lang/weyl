@@ -7,6 +7,7 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
@@ -176,12 +177,64 @@ fn collect_refs(hir: &HirModule, root: ExprId, out: &mut std::collections::BTree
 /// The scalar `define name ≔ …` as a polynomial in the model's parameters, with
 /// references to other scalar definitions substituted.
 pub fn define_poly(hir: &HirModule, name: &str) -> Option<ParamPoly> {
-    resolved_poly(hir, define_body(hir, name)?, 0)
+    resolved_poly_of(hir, define_body(hir, name)?)
+}
+
+/// Expansions of definitions within one query, each computed once however often it is
+/// referenced: `a₁ ≔ a₀ + a₀, a₂ ≔ a₁ + a₁, …` costs one expansion per definition, not
+/// `2ⁿ`. A reference to a definition still being expanded (a cycle, which a redefinition
+/// can close) gets the query's fail-closed value. A walk cut off by the depth limit marks
+/// the whole query `cut`, and the query then fails closed, so every recorded expansion is
+/// valid wherever the definition is met again.
+struct DefineMemo<K, V> {
+    done: FxHashMap<K, V>,
+    active: Vec<K>,
+    cut: bool,
+}
+
+impl<K, V> Default for DefineMemo<K, V> {
+    fn default() -> Self {
+        Self {
+            done: FxHashMap::default(),
+            active: Vec::new(),
+            cut: false,
+        }
+    }
+}
+
+impl<K: std::hash::Hash + Eq + Clone, V: Clone> DefineMemo<K, V> {
+    /// The expansion of the definition `key`, computed by `expand` on first use.
+    fn through(&mut self, key: K, cyclic: V, expand: impl FnOnce(&mut Self) -> V) -> V {
+        if let Some(done) = self.done.get(&key) {
+            return done.clone();
+        }
+        if self.active.contains(&key) {
+            return cyclic;
+        }
+        self.active.push(key.clone());
+        let value = expand(self);
+        self.active.pop();
+        self.done.insert(key, value.clone());
+        value
+    }
+}
+
+/// [`resolved_poly`] from the top, failing closed when the walk was cut off.
+fn resolved_poly_of(hir: &HirModule, id: ExprId) -> Option<ParamPoly> {
+    let mut memo = DefineMemo::default();
+    let poly = resolved_poly(hir, id, 0, &mut memo);
+    if memo.cut { None } else { poly }
 }
 
 /// [`expr_poly`] that also substitutes references to scalar definitions.
-fn resolved_poly(hir: &HirModule, id: ExprId, depth: u32) -> Option<ParamPoly> {
+fn resolved_poly(
+    hir: &HirModule,
+    id: ExprId,
+    depth: u32,
+    memo: &mut DefineMemo<SmolStr, Option<ParamPoly>>,
+) -> Option<ParamPoly> {
     if depth > 64 {
+        memo.cut = true;
         return None;
     }
     let reference = match &hir.exprs[id] {
@@ -192,34 +245,27 @@ fn resolved_poly(hir: &HirModule, id: ExprId, depth: u32) -> Option<ParamPoly> {
     if let Some(name) = reference
         && let Some(body) = define_body(hir, name)
     {
-        return resolved_poly(hir, body, depth + 1);
+        return memo.through(name.clone(), None, |memo| {
+            resolved_poly(hir, body, depth + 1, memo)
+        });
     }
-    let two = |a: ExprId, b: ExprId| {
+    let mut two = |a: ExprId, b: ExprId| {
         Some((
-            resolved_poly(hir, a, depth + 1)?,
-            resolved_poly(hir, b, depth + 1)?,
+            resolved_poly(hir, a, depth + 1, memo)?,
+            resolved_poly(hir, b, depth + 1, memo)?,
         ))
     };
     match &hir.exprs[id] {
-        Expr::Neg(inner) => Some(poly_scale(&resolved_poly(hir, *inner, depth + 1)?, -1)),
+        Expr::Neg(inner) => Some(poly_scale(
+            &resolved_poly(hir, *inner, depth + 1, memo)?,
+            -1,
+        )),
         Expr::Mul(a, b) => two(*a, *b).and_then(|(a, b)| bounded_poly_mul(&a, &b)),
-        Expr::Add(a, b) => two(*a, *b).map(|(a, b)| poly_add(&a, &b)),
-        Expr::Sub(a, b) => two(*a, *b).map(|(a, b)| poly_add(&a, &poly_scale(&b, -1))),
-        Expr::Div(a, b) => {
-            let (num, den) = two(*a, *b)?;
-            let [(mono, c)] = den.terms.as_slice() else {
-                return None;
-            };
-            if !mono.is_empty() || c.is_zero() {
-                return None;
-            }
-            let inv = c.inv().ok()?;
-            Some(poly_normalize(
-                num.terms.into_iter().map(|(m, k)| (m, k * inv.clone())),
-            ))
-        }
+        Expr::Add(a, b) => two(*a, *b).and_then(|(a, b)| bounded_poly_add(&a, &b, 1)),
+        Expr::Sub(a, b) => two(*a, *b).and_then(|(a, b)| bounded_poly_add(&a, &b, -1)),
+        Expr::Div(a, b) => two(*a, *b).and_then(|(num, den)| bounded_poly_div(num, &den)),
         Expr::Pow { base, exp } if *exp >= 0 => {
-            try_poly_pow(resolved_poly(hir, *base, depth + 1)?, *exp as u64)
+            try_poly_pow(resolved_poly(hir, *base, depth + 1, memo)?, *exp as u64)
         }
         _ => expr_poly(hir, id, depth),
     }
@@ -253,7 +299,7 @@ pub fn vacuum_densities(hir: &HirModule) -> Vec<VacuumDensity> {
             continue;
         };
         let (braket, offset) = match &hir.exprs[*num] {
-            Expr::Sub(a, b) => match resolved_poly(hir, *b, 0) {
+            Expr::Sub(a, b) => match resolved_poly_of(hir, *b) {
                 Some(off) => (*a, off),
                 None => continue,
             },
@@ -384,26 +430,86 @@ pub fn term_label(hir: &HirModule, id: ExprId) -> SmolStr {
 }
 
 /// Decompose `define <target>` into additive terms, following references to composite
-/// definitions (`H ≔ H₀ + V`) but keeping stabilizer families as leaves.
-pub fn ham_terms(hir: &HirModule, target: &str) -> Vec<HamTerm> {
-    let mut out = Vec::new();
-    if let Some(root) = define_body(hir, target) {
-        collect_ham_terms(hir, root, &[], 1, None, 0, &mut out);
+/// definitions (`H ≔ H₀ + V`) but keeping stabilizer families as leaves. Fails when the
+/// decomposition exceeds [`MAX_HAM_TERMS`] terms.
+pub fn ham_terms(hir: &HirModule, target: &str) -> Result<Vec<HamTerm>, String> {
+    match define_body(hir, target) {
+        Some(root) => additive_terms(hir, root),
+        None => Ok(Vec::new()),
     }
-    out
 }
 
-fn collect_ham_terms(
+/// Most distinct additive terms one operator decomposes into, and most scalar factors
+/// one term collects from a product.
+const MAX_HAM_TERMS: usize = 1 << 14;
+const MAX_TERM_FACTORS: usize = 1 << 12;
+
+/// The additive terms of definitions met by [`additive_terms`], each relative to the
+/// reference: no enclosing coefficient, sign `+1`, no enclosing sum.
+type TermMemo = DefineMemo<SmolStr, Option<Result<Rc<Vec<HamTerm>>, String>>>;
+
+/// The additive terms of `root`. A definition is decomposed once, however often it is
+/// referenced, and its terms are then placed under each reference's coefficients, sign and
+/// sums; identical terms are merged by adding their signs, so `a₁ ≔ a₀ + a₀, a₂ ≔ a₁ + a₁, …`
+/// stays one term with sign `2ⁿ`, and terms whose signs cancel are dropped.
+fn additive_terms(hir: &HirModule, root: ExprId) -> Result<Vec<HamTerm>, String> {
+    let mut memo = TermMemo::default();
+    let terms = relative_terms(hir, root, &mut memo)?;
+    if memo.cut {
+        return Err("the operator is nested too deeply to decompose into terms".into());
+    }
+    Ok(terms.into_iter().filter(|t| t.sign != 0).collect())
+}
+
+/// Additive terms under construction, with identical ones merged.
+#[derive(Default)]
+struct TermSet {
+    terms: Vec<HamTerm>,
+    index: FxHashMap<TermKey, usize>,
+}
+
+type TermKey = (
+    ExprId,
+    Vec<ScalarExpr>,
+    Vec<ExprId>,
+    Option<DomainExpr>,
+    Vec<DomainExpr>,
+);
+
+impl TermSet {
+    fn push(&mut self, term: HamTerm) -> Result<(), String> {
+        let key = (
+            term.body,
+            term.coeffs.clone(),
+            term.recip_coeffs.clone(),
+            term.domain.clone(),
+            term.extra_domains.clone(),
+        );
+        if let Some(&at) = self.index.get(&key) {
+            let merged = &mut self.terms[at].sign;
+            *merged = merged
+                .checked_add(term.sign)
+                .ok_or("the multiplicity of a term overflows")?;
+            return Ok(());
+        }
+        if self.terms.len() >= MAX_HAM_TERMS {
+            return Err(format!(
+                "the operator decomposes into more than {MAX_HAM_TERMS} distinct terms"
+            ));
+        }
+        self.index.insert(key, self.terms.len());
+        self.terms.push(term);
+        Ok(())
+    }
+}
+
+fn relative_terms(
     hir: &HirModule,
     root: ExprId,
-    coeffs: &[ScalarExpr],
-    sign: i64,
-    domain: Option<&DomainExpr>,
-    _depth: u32,
-    out: &mut Vec<HamTerm>,
-) {
-    // Explicit work stack with active-reference cycle detection so arbitrarily deep
-    // additive sums never drop terms and cyclic definitions terminate cleanly.
+    memo: &mut TermMemo,
+) -> Result<Vec<HamTerm>, String> {
+    // Within one definition the expression is a tree, walked with an explicit stack so
+    // arbitrarily long sums never overflow; references are decomposed through `memo`.
     struct Frame {
         id: ExprId,
         coeffs: Vec<ScalarExpr>,
@@ -411,17 +517,16 @@ fn collect_ham_terms(
         sign: i64,
         domain: Option<DomainExpr>,
         extra_domains: Vec<DomainExpr>,
-        active_refs: Vec<SmolStr>,
     }
     let mut stack = vec![Frame {
         id: root,
-        coeffs: coeffs.to_vec(),
+        coeffs: Vec::new(),
         recip_coeffs: Vec::new(),
-        sign,
-        domain: domain.cloned(),
+        sign: 1,
+        domain: None,
         extra_domains: Vec::new(),
-        active_refs: Vec::new(),
     }];
+    let mut out = TermSet::default();
     let is_scalar = |expr_id: ExprId| {
         hir.types.get_expr(expr_id).is_some_and(|t| {
             matches!(
@@ -439,60 +544,30 @@ fn collect_ham_terms(
             sign,
             mut domain,
             mut extra_domains,
-            mut active_refs,
         } = frame;
+        let operand = |id: ExprId, sign: i64| Frame {
+            id,
+            coeffs: coeffs.clone(),
+            recip_coeffs: recip_coeffs.clone(),
+            sign,
+            domain: domain.clone(),
+            extra_domains: extra_domains.clone(),
+        };
         match &hir.exprs[id] {
-            Expr::Add(a, b) => {
+            Expr::Add(a, b) | Expr::Sub(a, b) => {
+                let b_sign = if matches!(hir.exprs[id], Expr::Sub(..)) {
+                    -sign
+                } else {
+                    sign
+                };
                 // Push rhs first so lhs is processed first, preserving source order.
-                stack.push(Frame {
-                    id: *b,
-                    coeffs: coeffs.clone(),
-                    recip_coeffs: recip_coeffs.clone(),
-                    sign,
-                    domain: domain.clone(),
-                    extra_domains: extra_domains.clone(),
-                    active_refs: active_refs.clone(),
-                });
-                stack.push(Frame {
-                    id: *a,
-                    coeffs,
-                    recip_coeffs,
-                    sign,
-                    domain,
-                    extra_domains,
-                    active_refs,
-                });
-            }
-            Expr::Sub(a, b) => {
-                stack.push(Frame {
-                    id: *b,
-                    coeffs: coeffs.clone(),
-                    recip_coeffs: recip_coeffs.clone(),
-                    sign: -sign,
-                    domain: domain.clone(),
-                    extra_domains: extra_domains.clone(),
-                    active_refs: active_refs.clone(),
-                });
-                stack.push(Frame {
-                    id: *a,
-                    coeffs,
-                    recip_coeffs,
-                    sign,
-                    domain,
-                    extra_domains,
-                    active_refs,
-                });
+                let (b, a) = (operand(*b, b_sign), operand(*a, sign));
+                stack.push(b);
+                stack.push(a);
             }
             Expr::Neg(inner) => {
-                stack.push(Frame {
-                    id: *inner,
-                    coeffs,
-                    recip_coeffs,
-                    sign: -sign,
-                    domain,
-                    extra_domains,
-                    active_refs,
-                });
+                let inner = operand(*inner, -sign);
+                stack.push(inner);
             }
             Expr::Scale(scalar, inner) => {
                 coeffs.push(scalar.clone());
@@ -503,7 +578,6 @@ fn collect_ham_terms(
                     sign,
                     domain,
                     extra_domains,
-                    active_refs,
                 });
             }
             Expr::Mul(a, b) if is_scalar(*a) && is_op(*b) => {
@@ -515,7 +589,6 @@ fn collect_ham_terms(
                     sign,
                     domain,
                     extra_domains,
-                    active_refs,
                 });
             }
             Expr::Mul(a, b) if is_op(*a) && is_scalar(*b) => {
@@ -527,7 +600,6 @@ fn collect_ham_terms(
                     sign,
                     domain,
                     extra_domains,
-                    active_refs,
                 });
             }
             Expr::Div(a, b) if is_op(*a) && is_scalar(*b) => {
@@ -539,7 +611,6 @@ fn collect_ham_terms(
                     sign,
                     domain,
                     extra_domains,
-                    active_refs,
                 });
             }
             Expr::Sum {
@@ -555,37 +626,52 @@ fn collect_ham_terms(
                     sign,
                     domain,
                     extra_domains,
-                    active_refs,
                 });
             }
             Expr::Ref { name, .. }
                 if family(hir, name).is_none()
-                    && !active_refs.contains(name)
-                    && define_body(hir, name).is_some_and(|b| b != id) =>
+                    && let Some(body) = define_body(hir, name).filter(|&b| b != id)
+                    && let Some(inner) = memo.through(name.clone(), None, |memo| {
+                        Some(relative_terms(hir, body, memo).map(Rc::new))
+                    }) =>
             {
-                let body = define_body(hir, name).expect("checked above");
-                active_refs.push(name.clone());
-                stack.push(Frame {
-                    id: body,
-                    coeffs,
-                    recip_coeffs,
-                    sign,
-                    domain,
-                    extra_domains,
-                    active_refs,
-                });
+                // A cyclic reference is not decomposed again: it stays a leaf below.
+                for t in inner?.iter() {
+                    let mut placed = t.clone();
+                    placed.sign = sign
+                        .checked_mul(t.sign)
+                        .ok_or("the multiplicity of a term overflows")?;
+                    placed.coeffs = coeffs.iter().chain(&t.coeffs).cloned().collect();
+                    placed.recip_coeffs =
+                        recip_coeffs.iter().chain(&t.recip_coeffs).copied().collect();
+                    match &t.domain {
+                        None => {
+                            placed.domain = domain.clone();
+                            placed.extra_domains = extra_domains.clone();
+                        }
+                        Some(_) => {
+                            placed.extra_domains = extra_domains
+                                .iter()
+                                .chain(&domain)
+                                .chain(&t.extra_domains)
+                                .cloned()
+                                .collect();
+                        }
+                    }
+                    out.push(placed)?;
+                }
             }
             _ => {
                 // If an operator product contains nested scalar factors such as `(2 · X_a) · Z_b`,
                 // extract those scalar factors so they are not dropped when lowering the product.
-                collect_nested_mul_scalars(
-                    hir,
-                    id,
-                    &mut coeffs,
-                    &mut recip_coeffs,
-                    &mut active_refs,
-                    0,
-                );
+                let (inner_coeffs, inner_recips) = nested_mul_scalars(hir, id)?;
+                coeffs.extend(inner_coeffs);
+                recip_coeffs.extend(inner_recips);
+                if coeffs.len() + recip_coeffs.len() > MAX_TERM_FACTORS {
+                    return Err(format!(
+                        "a term collects more than {MAX_TERM_FACTORS} scalar factors"
+                    ));
+                }
                 out.push(HamTerm {
                     name: term_label(hir, id),
                     body: id,
@@ -594,23 +680,41 @@ fn collect_ham_terms(
                     sign,
                     domain,
                     extra_domains,
-                });
+                })?;
             }
         }
     }
+    Ok(out.terms)
+}
+
+/// Scalar factors and denominators nested in an operator product, from the top.
+type Factors = (Vec<ScalarExpr>, Vec<ExprId>);
+
+/// The scalar factors nested inside the operator product `id`, such as the `2` of
+/// `(2 · X_a) · Z_b`. A shared definition is searched once; a product too deep to search,
+/// or with more than [`MAX_TERM_FACTORS`] factors, is refused rather than losing factors.
+fn nested_mul_scalars(hir: &HirModule, id: ExprId) -> Result<Factors, String> {
+    let mut memo = DefineMemo::default();
+    let mut out = (Vec::new(), Vec::new());
+    collect_nested_mul_scalars(hir, id, &mut out, &mut memo, 0)?;
+    if memo.cut {
+        return Err("an operator product is nested too deeply to collect its coefficients".into());
+    }
+    Ok(out)
 }
 
 fn collect_nested_mul_scalars(
     hir: &HirModule,
     id: ExprId,
-    coeffs: &mut Vec<ScalarExpr>,
-    recip_coeffs: &mut Vec<ExprId>,
-    active_refs: &mut Vec<SmolStr>,
+    out: &mut Factors,
+    memo: &mut DefineMemo<SmolStr, Result<Rc<Factors>, String>>,
     depth: u32,
-) {
+) -> Result<(), String> {
     if depth > 64 {
-        return;
+        memo.cut = true;
+        return Ok(());
     }
+    let too_many = || format!("a term collects more than {MAX_TERM_FACTORS} scalar factors");
     let is_scalar = |expr_id: ExprId| {
         hir.types.get_expr(expr_id).is_some_and(|t| {
             matches!(
@@ -622,57 +726,65 @@ fn collect_nested_mul_scalars(
     let is_op = |expr_id: ExprId| hir.types.get_expr(expr_id).is_some_and(|t| t.ty.is_op());
     match &hir.exprs[id] {
         Expr::Mul(a, b) if is_op(*a) && is_op(*b) => {
-            collect_nested_mul_scalars(hir, *a, coeffs, recip_coeffs, active_refs, depth + 1);
-            collect_nested_mul_scalars(hir, *b, coeffs, recip_coeffs, active_refs, depth + 1);
+            collect_nested_mul_scalars(hir, *a, out, memo, depth + 1)?;
+            collect_nested_mul_scalars(hir, *b, out, memo, depth + 1)?;
         }
         Expr::Mul(a, b) if is_scalar(*a) && is_op(*b) => {
-            coeffs.push(ScalarExpr::Expr(*a));
-            collect_nested_mul_scalars(hir, *b, coeffs, recip_coeffs, active_refs, depth + 1);
+            out.0.push(ScalarExpr::Expr(*a));
+            collect_nested_mul_scalars(hir, *b, out, memo, depth + 1)?;
         }
         Expr::Mul(a, b) if is_op(*a) && is_scalar(*b) => {
-            coeffs.push(ScalarExpr::Expr(*b));
-            collect_nested_mul_scalars(hir, *a, coeffs, recip_coeffs, active_refs, depth + 1);
+            out.0.push(ScalarExpr::Expr(*b));
+            collect_nested_mul_scalars(hir, *a, out, memo, depth + 1)?;
         }
         Expr::Scale(s, inner) => {
-            coeffs.push(s.clone());
-            collect_nested_mul_scalars(hir, *inner, coeffs, recip_coeffs, active_refs, depth + 1);
+            out.0.push(s.clone());
+            collect_nested_mul_scalars(hir, *inner, out, memo, depth + 1)?;
         }
         Expr::Div(a, b) if is_op(*a) && is_scalar(*b) => {
-            recip_coeffs.push(*b);
-            collect_nested_mul_scalars(hir, *a, coeffs, recip_coeffs, active_refs, depth + 1);
+            out.1.push(*b);
+            collect_nested_mul_scalars(hir, *a, out, memo, depth + 1)?;
         }
         Expr::Neg(inner) | Expr::Adjoint(inner) => {
             // Sign/conjugation is handled by `pauli_expr_phase`; still descend for nested scales.
-            collect_nested_mul_scalars(hir, *inner, coeffs, recip_coeffs, active_refs, depth + 1);
+            collect_nested_mul_scalars(hir, *inner, out, memo, depth + 1)?;
         }
         Expr::Pow { base, exp } if *exp >= 0 => {
-            let mut sub_coeffs = Vec::new();
-            let mut sub_recips = Vec::new();
-            collect_nested_mul_scalars(
-                hir,
-                *base,
-                &mut sub_coeffs,
-                &mut sub_recips,
-                active_refs,
-                depth + 1,
-            );
-            for _ in 0..*exp {
-                coeffs.extend(sub_coeffs.iter().cloned());
-                recip_coeffs.extend(sub_recips.iter().copied());
+            let mut sub = (Vec::new(), Vec::new());
+            collect_nested_mul_scalars(hir, *base, &mut sub, memo, depth + 1)?;
+            if !(sub.0.is_empty() && sub.1.is_empty()) {
+                let copies = usize::try_from(*exp).map_err(|_| too_many())?;
+                let added = (sub.0.len() + sub.1.len())
+                    .checked_mul(copies)
+                    .ok_or_else(too_many)?;
+                if out.0.len() + out.1.len() + added > MAX_TERM_FACTORS {
+                    return Err(too_many());
+                }
+                for _ in 0..copies {
+                    out.0.extend(sub.0.iter().cloned());
+                    out.1.extend(sub.1.iter().copied());
+                }
             }
         }
         Expr::Ref { name, .. }
             if family(hir, name).is_none()
-                && !active_refs.contains(name)
-                && define_body(hir, name).is_some_and(|b| b != id) =>
+                && let Some(body) = define_body(hir, name).filter(|&b| b != id) =>
         {
-            let body = define_body(hir, name).expect("checked above");
-            active_refs.push(name.clone());
-            collect_nested_mul_scalars(hir, body, coeffs, recip_coeffs, active_refs, depth + 1);
-            active_refs.pop();
+            // A cyclic reference contributes no factors of its own.
+            let inner = memo.through(name.clone(), Ok(Rc::default()), |memo| {
+                let mut sub = (Vec::new(), Vec::new());
+                collect_nested_mul_scalars(hir, body, &mut sub, memo, depth + 1)?;
+                Ok(Rc::new(sub))
+            })?;
+            out.0.extend(inner.0.iter().cloned());
+            out.1.extend(inner.1.iter().copied());
         }
         _ => {}
     }
+    if out.0.len() + out.1.len() > MAX_TERM_FACTORS {
+        return Err(too_many());
+    }
+    Ok(())
 }
 
 /// The grades of a homogeneous or mixed grade set.
@@ -885,7 +997,13 @@ pub fn conserved<T: AnyonTheory>(
     let all = conservation_catalog(hir, catalog);
     let mut placed: Vec<(SmolStr, i32, GradeSet)> = Vec::new();
     let mut unresolved = Vec::new();
-    for term in ham_terms(hir, target) {
+    // An operator that cannot be decomposed into terms may break any stabilizer.
+    let terms = ham_terms(hir, target).unwrap_or_else(|msg| {
+        placed.push((SmolStr::new(target), 0, GradeSet::unknown()));
+        unresolved.push(msg);
+        Vec::new()
+    });
+    for term in terms {
         match term_instances(hir, &all, &term) {
             Ok(insts) => {
                 for (row, grade) in insts {
@@ -933,10 +1051,24 @@ pub(crate) type PauliFactors =
 pub(crate) fn pauli_expr_phase(
     hir: &HirModule,
     id: ExprId,
+) -> Option<(weyl_canonical::Phase, PauliFactors)> {
+    let mut memo = PhaseMemo::default();
+    let found = pauli_phase(hir, id, 0, &mut memo);
+    if memo.cut { None } else { found }
+}
+
+/// Phases of the definitions met by [`pauli_phase`], each computed once.
+type PhaseMemo = DefineMemo<SmolStr, Option<(weyl_canonical::Phase, PauliFactors)>>;
+
+fn pauli_phase(
+    hir: &HirModule,
+    id: ExprId,
     depth: u32,
+    memo: &mut PhaseMemo,
 ) -> Option<(weyl_canonical::Phase, PauliFactors)> {
     use weyl_canonical::Phase;
     if depth > 64 {
+        memo.cut = true;
         return None;
     }
     match &hir.exprs[id] {
@@ -948,10 +1080,10 @@ pub(crate) fn pauli_expr_phase(
             Some((Phase::One, g.factors.clone()))
         }
         Expr::Neg(inner) => {
-            let (p, factors) = pauli_expr_phase(hir, *inner, depth + 1)?;
+            let (p, factors) = pauli_phase(hir, *inner, depth + 1, memo)?;
             Some((p * Phase::MinusOne, factors))
         }
-        Expr::Scale(_, inner) => pauli_expr_phase(hir, *inner, depth + 1),
+        Expr::Scale(_, inner) => pauli_phase(hir, *inner, depth + 1, memo),
         Expr::Div(a, b)
             if hir.types.get_expr(*a).is_some_and(|t| t.ty.is_op())
                 && hir.types.get_expr(*b).is_some_and(|t| {
@@ -961,7 +1093,7 @@ pub(crate) fn pauli_expr_phase(
                     )
                 }) =>
         {
-            pauli_expr_phase(hir, *a, depth + 1)
+            pauli_phase(hir, *a, depth + 1, memo)
         }
         Expr::Mul(a, b)
             if hir.types.get_expr(*a).is_some_and(|t| {
@@ -971,7 +1103,7 @@ pub(crate) fn pauli_expr_phase(
                 )
             }) && hir.types.get_expr(*b).is_some_and(|t| t.ty.is_op()) =>
         {
-            pauli_expr_phase(hir, *b, depth + 1)
+            pauli_phase(hir, *b, depth + 1, memo)
         }
         Expr::Mul(a, b)
             if hir.types.get_expr(*a).is_some_and(|t| t.ty.is_op())
@@ -982,11 +1114,11 @@ pub(crate) fn pauli_expr_phase(
                     )
                 }) =>
         {
-            pauli_expr_phase(hir, *a, depth + 1)
+            pauli_phase(hir, *a, depth + 1, memo)
         }
         Expr::Mul(a, b) => {
-            let (pa, mut fa) = pauli_expr_phase(hir, *a, depth + 1)?;
-            let (pb, fb) = pauli_expr_phase(hir, *b, depth + 1)?;
+            let (pa, mut fa) = pauli_phase(hir, *a, depth + 1, memo)?;
+            let (pb, fb) = pauli_phase(hir, *b, depth + 1, memo)?;
             let mut phase = pa * pb;
             for (site, ax_b) in fb {
                 match fa.get(&site).copied() {
@@ -1010,7 +1142,7 @@ pub(crate) fn pauli_expr_phase(
             Some((phase, fa))
         }
         Expr::Adjoint(inner) => {
-            let (p, factors) = pauli_expr_phase(hir, *inner, depth + 1)?;
+            let (p, factors) = pauli_phase(hir, *inner, depth + 1, memo)?;
             let conj_p = match p {
                 Phase::One => Phase::One,
                 Phase::MinusOne => Phase::MinusOne,
@@ -1020,7 +1152,7 @@ pub(crate) fn pauli_expr_phase(
             Some((conj_p, factors))
         }
         Expr::Pow { base, exp } if *exp >= 0 => {
-            let (p, factors) = pauli_expr_phase(hir, *base, depth + 1)?;
+            let (p, factors) = pauli_phase(hir, *base, depth + 1, memo)?;
             let mut pow_p = Phase::One;
             for _ in 0..(*exp % 4) {
                 pow_p = pow_p * p;
@@ -1036,7 +1168,9 @@ pub(crate) fn pauli_expr_phase(
             if body == id {
                 return None;
             }
-            pauli_expr_phase(hir, body, depth + 1)
+            memo.through(name.clone(), None, |memo| {
+                pauli_phase(hir, body, depth + 1, memo)
+            })
         }
         _ => None,
     }
@@ -1046,45 +1180,45 @@ pub(crate) fn pauli_expr_phase(
 /// inside its operator operands (e.g. `(X_a + X_a) Z_b`), whose multiplicity cannot be
 /// recovered from `PauliGrade` alone.
 pub(crate) fn product_contains_sum(hir: &HirModule, id: ExprId) -> bool {
+    /// Each definition is walked once per context (inside a product or not). A cycle or a
+    /// walk cut off by the depth limit is undecided, which counts as containing a sum.
     fn walk(
         hir: &HirModule,
         id: ExprId,
         in_mul: bool,
-        active_refs: &mut Vec<SmolStr>,
+        memo: &mut DefineMemo<(SmolStr, bool), bool>,
         depth: u32,
     ) -> bool {
         if depth > 64 {
-            return in_mul;
+            memo.cut = true;
+            return true;
         }
         let is_op = |eid: ExprId| hir.types.get_expr(eid).is_some_and(|t| t.ty.is_op());
         match &hir.exprs[id] {
             Expr::Add(_, _) | Expr::Sub(_, _) if in_mul => true,
             Expr::Mul(a, b) if is_op(*a) && is_op(*b) => {
-                walk(hir, *a, true, active_refs, depth + 1)
-                    || walk(hir, *b, true, active_refs, depth + 1)
+                walk(hir, *a, true, memo, depth + 1) || walk(hir, *b, true, memo, depth + 1)
             }
-            Expr::Mul(a, b) if is_op(*a) => walk(hir, *a, in_mul, active_refs, depth + 1),
-            Expr::Mul(a, b) if is_op(*b) => walk(hir, *b, in_mul, active_refs, depth + 1),
+            Expr::Mul(a, _) if is_op(*a) => walk(hir, *a, in_mul, memo, depth + 1),
+            Expr::Mul(_, b) if is_op(*b) => walk(hir, *b, in_mul, memo, depth + 1),
             Expr::Scale(_, inner) | Expr::Neg(inner) | Expr::Adjoint(inner) => {
-                walk(hir, *inner, in_mul, active_refs, depth + 1)
+                walk(hir, *inner, in_mul, memo, depth + 1)
             }
-            Expr::Pow { base, exp } => walk(hir, *base, in_mul || *exp > 1, active_refs, depth + 1),
-            Expr::Div(a, _) if is_op(*a) => walk(hir, *a, in_mul, active_refs, depth + 1),
+            Expr::Pow { base, exp } => walk(hir, *base, in_mul || *exp > 1, memo, depth + 1),
+            Expr::Div(a, _) if is_op(*a) => walk(hir, *a, in_mul, memo, depth + 1),
             Expr::Ref { name, .. }
-                if family(hir, name).is_none()
-                    && !active_refs.contains(name)
-                    && define_body(hir, name).is_some_and(|b| b != id) =>
+                if family(hir, name).is_none() && define_body(hir, name).is_some_and(|b| b != id) =>
             {
                 let body = define_body(hir, name).expect("checked above");
-                active_refs.push(name.clone());
-                let found = walk(hir, body, in_mul, active_refs, depth + 1);
-                active_refs.pop();
-                found
+                memo.through((name.clone(), in_mul), in_mul, |memo| {
+                    walk(hir, body, in_mul, memo, depth + 1)
+                })
             }
             _ => false,
         }
     }
-    walk(hir, id, false, &mut Vec::new(), 0)
+    let mut memo = DefineMemo::default();
+    walk(hir, id, false, &mut memo, 0) || memo.cut
 }
 
 /// Normal form of the operator `root`, or why it cannot be computed.
@@ -1094,8 +1228,7 @@ pub fn operator_normal_form(
     root: ExprId,
 ) -> Result<OperatorNormalForm, String> {
     let all = conservation_catalog(hir, catalog);
-    let mut terms = Vec::new();
-    collect_ham_terms(hir, root, &[], 1, None, 0, &mut terms);
+    let terms = additive_terms(hir, root)?;
     let mut out: OperatorNormalForm = BTreeMap::new();
     for term in &terms {
         if matches!(hir.exprs[term.body], Expr::Number(0)) {
@@ -1117,7 +1250,7 @@ pub fn operator_normal_form(
             .ok_or_else(|| format!("coefficient of `{}` is not a polynomial", term.name))?;
         let is_family =
             matches!(&hir.exprs[term.body], Expr::Ref { name, .. } if family(hir, name).is_some());
-        if !is_family && let Some((phase, _)) = pauli_expr_phase(hir, term.body, 0) {
+        if !is_family && let Some((phase, _)) = pauli_expr_phase(hir, term.body) {
             match phase {
                 weyl_canonical::Phase::One => {}
                 weyl_canonical::Phase::MinusOne => coeff = poly_scale(&coeff, -1),
@@ -1191,9 +1324,11 @@ fn family_body_coeff_phased(
     hir: &HirModule,
     id: ExprId,
     depth: u32,
+    memo: &mut PhaseMemo,
 ) -> Option<(weyl_canonical::Phase, ParamPoly)> {
     use weyl_canonical::Phase;
     if depth > 64 {
+        memo.cut = true;
         return None;
     }
     let is_scalar = |eid: ExprId| {
@@ -1208,11 +1343,11 @@ fn family_body_coeff_phased(
     match &hir.exprs[id] {
         Expr::Add(_, _) | Expr::Sub(_, _) => None,
         Expr::Neg(inner) => {
-            let (p, poly) = family_body_coeff_phased(hir, *inner, depth + 1)?;
+            let (p, poly) = family_body_coeff_phased(hir, *inner, depth + 1, memo)?;
             Some((p * Phase::MinusOne, poly))
         }
         Expr::Adjoint(inner) => {
-            let (p, poly) = family_body_coeff_phased(hir, *inner, depth + 1)?;
+            let (p, poly) = family_body_coeff_phased(hir, *inner, depth + 1, memo)?;
             let conj_p = match p {
                 Phase::One => Phase::One,
                 Phase::MinusOne => Phase::MinusOne,
@@ -1222,23 +1357,23 @@ fn family_body_coeff_phased(
             Some((conj_p, poly))
         }
         Expr::Scale(s, inner) => {
-            let (p, poly) = family_body_coeff_phased(hir, *inner, depth + 1)?;
-            Some((p, poly_mul(&scalar_poly(hir, s)?, &poly)))
+            let (p, poly) = family_body_coeff_phased(hir, *inner, depth + 1, memo)?;
+            Some((p, bounded_poly_mul(&scalar_poly(hir, s)?, &poly)?))
         }
         Expr::Mul(a, b) if is_scalar(*a) && is_op(*b) => {
-            let (p, poly) = family_body_coeff_phased(hir, *b, depth + 1)?;
-            Some((p, poly_mul(&expr_poly(hir, *a, 0)?, &poly)))
+            let (p, poly) = family_body_coeff_phased(hir, *b, depth + 1, memo)?;
+            Some((p, bounded_poly_mul(&expr_poly(hir, *a, 0)?, &poly)?))
         }
         Expr::Mul(a, b) if is_op(*a) && is_scalar(*b) => {
-            let (p, poly) = family_body_coeff_phased(hir, *a, depth + 1)?;
-            Some((p, poly_mul(&expr_poly(hir, *b, 0)?, &poly)))
+            let (p, poly) = family_body_coeff_phased(hir, *a, depth + 1, memo)?;
+            Some((p, bounded_poly_mul(&expr_poly(hir, *b, 0)?, &poly)?))
         }
         Expr::Mul(a, b) if is_op(*a) && is_op(*b) => {
-            let (pa_c, ca) = family_body_coeff_phased(hir, *a, depth + 1)?;
-            let (pb_c, cb) = family_body_coeff_phased(hir, *b, depth + 1)?;
-            let (p_full, _) = pauli_expr_phase(hir, id, 0)?;
-            let (pa_e, _) = pauli_expr_phase(hir, *a, 0)?;
-            let (pb_e, _) = pauli_expr_phase(hir, *b, 0)?;
+            let (pa_c, ca) = family_body_coeff_phased(hir, *a, depth + 1, memo)?;
+            let (pb_c, cb) = family_body_coeff_phased(hir, *b, depth + 1, memo)?;
+            let (p_full, _) = pauli_phase(hir, id, 0, memo)?;
+            let (pa_e, _) = pauli_phase(hir, *a, 0, memo)?;
+            let (pb_e, _) = pauli_phase(hir, *b, 0, memo)?;
             // `pa_c * pb_c` already carries the phases of `a` and `b`; multiply by the
             // extra commutation/multiplication phase `p_full / (pa_e * pb_e)`.
             let inv = |ph: Phase| match ph {
@@ -1248,32 +1383,27 @@ fn family_body_coeff_phased(
                 Phase::MinusI => Phase::I,
             };
             let total_phase = pa_c * pb_c * p_full * inv(pa_e) * inv(pb_e);
-            Some((total_phase, poly_mul(&ca, &cb)))
+            Some((total_phase, bounded_poly_mul(&ca, &cb)?))
         }
         Expr::Div(a, b) if is_op(*a) && is_scalar(*b) => {
-            let (p, num) = family_body_coeff_phased(hir, *a, depth + 1)?;
-            let den = expr_poly(hir, *b, 0)?;
-            let [(mono, c)] = den.terms.as_slice() else {
-                return None;
-            };
-            if !mono.is_empty() || c.is_zero() {
-                return None;
-            }
-            let inv = c.inv().ok()?;
-            Some((
-                p,
-                poly_normalize(num.terms.into_iter().map(|(m, k)| (m, k * inv.clone()))),
-            ))
+            let (p, num) = family_body_coeff_phased(hir, *a, depth + 1, memo)?;
+            Some((p, bounded_poly_div(num, &expr_poly(hir, *b, 0)?)?))
         }
         _ => {
-            let p = pauli_expr_phase(hir, id, 0).map_or(Phase::One, |(ph, _)| ph);
+            let p = pauli_phase(hir, id, 0, memo).map_or(Phase::One, |(ph, _)| ph);
             Some((p, ParamPoly::constant(Rational::one())))
         }
     }
 }
 
-fn family_body_coeff(hir: &HirModule, id: ExprId, depth: u32) -> Option<ParamPoly> {
-    let (phase, poly) = family_body_coeff_phased(hir, id, depth)?;
+/// The phases of shared definitions are computed once for the whole body.
+fn family_body_coeff(hir: &HirModule, id: ExprId) -> Option<ParamPoly> {
+    let mut memo = PhaseMemo::default();
+    let found = family_body_coeff_phased(hir, id, 0, &mut memo);
+    if memo.cut {
+        return None;
+    }
+    let (phase, poly) = found?;
     match phase {
         weyl_canonical::Phase::One => Some(poly),
         weyl_canonical::Phase::MinusOne => Some(poly_scale(&poly, -1)),
@@ -1285,24 +1415,16 @@ fn family_body_coeff(hir: &HirModule, id: ExprId, depth: u32) -> Option<ParamPol
 pub fn coeff_poly(hir: &HirModule, term: &HamTerm) -> Option<ParamPoly> {
     let mut acc = ParamPoly::constant(Rational::from_i64(term.sign));
     for c in &term.coeffs {
-        acc = poly_mul(&acc, &scalar_poly(hir, c)?);
+        acc = bounded_poly_mul(&acc, &scalar_poly(hir, c)?)?;
     }
     for &r in &term.recip_coeffs {
-        let den = expr_poly(hir, r, 0)?;
-        let [(mono, c)] = den.terms.as_slice() else {
-            return None;
-        };
-        if !mono.is_empty() || c.is_zero() {
-            return None;
-        }
-        let inv = c.inv().ok()?;
-        acc = poly_normalize(acc.terms.into_iter().map(|(m, k)| (m, k * inv.clone())));
+        acc = bounded_poly_div(acc, &expr_poly(hir, r, 0)?)?;
     }
     if let Expr::Ref { name, .. } = &hir.exprs[term.body]
         && let Some(fam) = family(hir, name)
         && let Some(body) = define_body(hir, &fam.base).or_else(|| define_body(hir, &fam.name))
     {
-        acc = bounded_poly_mul(&acc, &family_body_coeff(hir, body, 0)?)?;
+        acc = bounded_poly_mul(&acc, &family_body_coeff(hir, body)?)?;
     }
     Some(acc)
 }
@@ -1345,29 +1467,20 @@ fn expr_poly(hir: &HirModule, id: ExprId, depth: u32) -> Option<ParamPoly> {
             &expr_poly(hir, *a, depth + 1)?,
             &expr_poly(hir, *b, depth + 1)?,
         ),
-        Expr::Add(a, b) => Some(poly_add(
+        Expr::Add(a, b) => bounded_poly_add(
             &expr_poly(hir, *a, depth + 1)?,
             &expr_poly(hir, *b, depth + 1)?,
-        )),
-        Expr::Sub(a, b) => Some(poly_add(
+            1,
+        ),
+        Expr::Sub(a, b) => bounded_poly_add(
             &expr_poly(hir, *a, depth + 1)?,
-            &poly_scale(&expr_poly(hir, *b, depth + 1)?, -1),
-        )),
-        Expr::Div(a, b) => {
-            let num = expr_poly(hir, *a, depth + 1)?;
-            let den = expr_poly(hir, *b, depth + 1)?;
-            // Exact division by a nonzero rational constant (including decimal literals `a / 10^k`).
-            let [(mono, c)] = den.terms.as_slice() else {
-                return None;
-            };
-            if !mono.is_empty() || c.is_zero() {
-                return None;
-            }
-            let inv = c.inv().ok()?;
-            Some(poly_normalize(
-                num.terms.into_iter().map(|(m, k)| (m, k * inv.clone())),
-            ))
-        }
+            &expr_poly(hir, *b, depth + 1)?,
+            -1,
+        ),
+        Expr::Div(a, b) => bounded_poly_div(
+            expr_poly(hir, *a, depth + 1)?,
+            &expr_poly(hir, *b, depth + 1)?,
+        ),
         Expr::Pow { base, exp } if *exp >= 0 => {
             try_poly_pow(expr_poly(hir, *base, depth + 1)?, *exp as u64)
         }
@@ -1394,6 +1507,47 @@ fn poly_normalize(terms: impl IntoIterator<Item = (Monomial, Rational)>) -> Para
 /// Sum of two parameter polynomials, in canonical form.
 pub fn poly_add(a: &ParamPoly, b: &ParamPoly) -> ParamPoly {
     poly_normalize(a.terms.iter().chain(&b.terms).cloned())
+}
+
+/// Whether every coefficient of `p` stays within [`MAX_POW_COEFF_BITS`] bits and `p`
+/// within [`MAX_POW_TERMS`] terms: the bounds every source-built polynomial keeps.
+fn within_source_bounds(p: &ParamPoly) -> bool {
+    p.terms.len() <= MAX_POW_TERMS
+        && p.terms
+            .iter()
+            .all(|(_, c)| c.numer().bits().max(c.denom().bits()) <= MAX_POW_COEFF_BITS)
+}
+
+/// A sum of source-built polynomials (`a ± b` as written), `None` once it passes
+/// [`MAX_POW_TERMS`] terms or a coefficient passes [`MAX_POW_COEFF_BITS`] bits.
+fn bounded_poly_add(a: &ParamPoly, b: &ParamPoly, sign: i64) -> Option<ParamPoly> {
+    if a.terms.len().saturating_add(b.terms.len()) > MAX_POW_TERMS.saturating_mul(2) {
+        return None;
+    }
+    let k = Rational::from_i64(sign);
+    let sum = poly_normalize(
+        a.terms.iter().cloned().chain(
+            b.terms
+                .iter()
+                .map(|(m, c)| (m.clone(), c.clone() * k.clone())),
+        ),
+    );
+    within_source_bounds(&sum).then_some(sum)
+}
+
+/// `num / den` for a source-built `den` that is a nonzero rational constant (including
+/// decimal literals `a / 10^k`); `None` for any other divisor, or once a coefficient of
+/// the quotient passes [`MAX_POW_COEFF_BITS`] bits.
+fn bounded_poly_div(num: ParamPoly, den: &ParamPoly) -> Option<ParamPoly> {
+    let [(mono, c)] = den.terms.as_slice() else {
+        return None;
+    };
+    if !mono.is_empty() || c.is_zero() {
+        return None;
+    }
+    let inv = c.inv().ok()?;
+    let quotient = poly_normalize(num.terms.into_iter().map(|(m, k)| (m, k * inv.clone())));
+    within_source_bounds(&quotient).then_some(quotient)
 }
 
 /// Fallible product of two parameter polynomials, returning `None` on exponent overflow.
@@ -1590,7 +1744,7 @@ pub fn delta_q_table<T: AnyonTheory>(
                 _ => None,
             }
             .or(op.as_ref().map(|o| o.supp.region));
-            let bare_weight = match pauli_expr_phase(hir, term.body, 0) {
+            let bare_weight = match pauli_expr_phase(hir, term.body) {
                 Some((weyl_canonical::Phase::MinusOne, _)) => poly_scale(&weight, -1),
                 _ => weight,
             };
@@ -2345,5 +2499,40 @@ mod tests {
             try_poly_pow(ParamPoly::constant(-Rational::one()), u64::MAX),
             Some(ParamPoly::constant(-Rational::one()))
         );
+    }
+
+    fn module(src: &str) -> crate::HirModule {
+        crate::elaborate(&parse(src, FileId(0)).syntax(), FileId(0)).module
+    }
+
+    #[test]
+    fn shared_definitions_are_substituted_once() {
+        // `a_k ≔ a_{k-1} + a_{k-1}` doubles at every step: expanded per reference it
+        // would take `2³⁰` steps; substituted once per definition it is immediate.
+        let mut src = String::from("define a0 ≔ x\n");
+        for k in 1..=30 {
+            src.push_str(&format!("define a{k} ≔ a{} + a{}\n", k - 1, k - 1));
+        }
+        let poly = super::define_poly(&module(&src), "a30").expect("a polynomial");
+        let mut two_30 = Rational::one();
+        for _ in 0..30 {
+            two_30 = two_30 * Rational::from_i64(2);
+        }
+        assert_eq!(poly, ParamPoly::linear("x", two_30));
+    }
+
+    #[test]
+    fn written_quotients_and_sums_stay_within_the_coefficient_bound() {
+        // Each `/ 2^4096` adds 4096 bits to the denominator: the fourth passes the bound.
+        let mut src = String::from("define q0 ≔ x\n");
+        for k in 1..=5 {
+            src.push_str(&format!("define q{k} ≔ q{} / 2^4096\n", k - 1));
+        }
+        let hir = module(&src);
+        assert!(super::define_poly(&hir, "q3").is_some());
+        assert!(super::define_poly(&hir, "q4").is_none());
+        // A sum keeps the bound too: each term is `2^16383`, within it; their sum is not.
+        let hir = module("define s ≔ (2^4095)^4 * 8 + (2^4095)^4 * 8\n");
+        assert!(super::define_poly(&hir, "s").is_none());
     }
 }

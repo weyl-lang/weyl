@@ -6,7 +6,9 @@ use rustc_hash::FxHashMap;
 use smol_str::SmolStr;
 use weyl_canonical::{CRational, Monomial, OperatorAlgebra, ParamWord, PauliWord, Poly, Tensor};
 
-use super::fermi::{MAX_COEFF_BITS, MAX_NF_TERMS, MAX_PARAM_POWER, Wrap, coeff_bits, param_degree};
+use super::fermi::{
+    MAX_COEFF_BITS, MAX_NF_TERMS, MAX_PARAM_POWER, Wrap, coeff_bits, param_degree, within_nf,
+};
 use crate::hir::{CompIdx, Expr, ExprId, GivenIdentity, HirModule, Item, ScalarExpr, SiteExpr};
 
 type PauliPolynomial = Poly<Tensor<ParamWord, PauliWord>>;
@@ -20,6 +22,9 @@ pub(super) struct PauliNormalForms {
     sites: FxHashMap<(SmolStr, i32), u32>,
     parameters: FxHashMap<SmolStr, u32>,
     cache: FxHashMap<ExprId, Option<Rc<PauliPolynomial>>>,
+    /// The walk reached the depth cut-off since the flag was last cleared: a result so
+    /// cut off depends on how deep it was asked for, and is not cached.
+    cut: bool,
 }
 
 /// Whether `x · y` stays within the normal-form budget: a product of monomials has at
@@ -92,10 +97,15 @@ impl PauliNormalForms {
         }
         // A definition may refer to itself through more than one alias.
         if depth > 96 {
+            self.cut = true;
             return None;
         }
+        let outer = std::mem::replace(&mut self.cut, false);
         let result = self.evaluate(module, id, depth + 1);
-        self.cache.insert(id, result.clone());
+        if !self.cut {
+            self.cache.insert(id, result.clone());
+        }
+        self.cut |= outer;
         result
     }
 
@@ -130,12 +140,14 @@ impl PauliNormalForms {
             Expr::Number(n) => PauliPolynomial::scalar(CRational::from_i64(*n)),
             Expr::Adjoint(a) => self.expression(module, *a, depth)?.adjoint(),
             Expr::Neg(a) => self.expression(module, *a, depth)?.neg(),
-            Expr::Add(a, b) => self
-                .expression(module, *a, depth)?
-                .add(self.expression(module, *b, depth)?.as_ref()),
-            Expr::Sub(a, b) => self
-                .expression(module, *a, depth)?
-                .sub(self.expression(module, *b, depth)?.as_ref()),
+            Expr::Add(a, b) => within_nf(
+                self.expression(module, *a, depth)?
+                    .add(self.expression(module, *b, depth)?.as_ref()),
+            )?,
+            Expr::Sub(a, b) => within_nf(
+                self.expression(module, *a, depth)?
+                    .sub(self.expression(module, *b, depth)?.as_ref()),
+            )?,
             Expr::Mul(a, b) => bounded_mul(
                 &*self.expression(module, *a, depth)?,
                 &*self.expression(module, *b, depth)?,
@@ -146,7 +158,7 @@ impl PauliNormalForms {
                 if denominator.as_ref() != &PauliPolynomial::scalar(constant.clone()) {
                     return None;
                 }
-                self.expression(module, *a, depth)?.scale(&constant.inv()?)
+                within_nf(self.expression(module, *a, depth)?.scale(&constant.inv()?))?
             }
             Expr::Scale(s, a) => bounded_mul(
                 &*self.coefficient(module, s, depth)?,

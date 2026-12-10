@@ -158,12 +158,12 @@ impl SirRewriter {
         // 2. Orbit origin and coefficient normal forms.
         for t in &mut rewritten {
             let (phase, word) = proof::canonical_word(t);
-            if phase != Phase::One {
-                continue;
-            }
             // `canonical_word` merges same-site factors and can drop sites; for bulk
             // templates that would change the `(y_offset, sublattice)` placement footprint
-            // that step 1 deliberately preserves, so such templates keep their factors.
+            // that step 1 deliberately preserves, so such templates keep their factors. A
+            // word whose factors multiply out to a phase other than one is not moved either:
+            // the shifted factors would drop that phase. Its coefficient and type tags are
+            // still brought to normal form below.
             let footprint_kept = t.orbit.region_class.0 != 0 || {
                 let footprint = |it: &mut dyn Iterator<Item = (i32, SmolStr)>| {
                     let mut fp: Vec<(i32, SmolStr)> = it.collect();
@@ -183,7 +183,7 @@ impl SirRewriter {
                 canon == local
             };
             let (shifted, dx) = proof::shift_to_origin(&word, t);
-            if footprint_kept && dx != 0 {
+            if phase == Phase::One && footprint_kept && dx != 0 {
                 let before = show_local(t);
                 t.local = LocalOp {
                     factors: shifted
@@ -722,6 +722,56 @@ mod tests {
         let (simple, proof) = SirRewriter::new().simplify(&sir);
         assert!(proof.verified);
         assert_eq!(normal_form(&simple), normal_form(&sir));
+    }
+
+    #[test]
+    fn a_template_with_a_sign_still_gets_normal_coefficients_and_type_tags() {
+        let parsed = parse(TORIC, FileId(0));
+        let elab = elaborate(&parsed.syntax(), FileId(0));
+        let (mut sir, _) = lower_to_sir(&elab.module);
+        // A bulk template with X Z X Z = −1 on a row of its own: the row stays (the
+        // placement footprint is kept), so its factors multiply out to the phase −1. Its
+        // coefficient carries a zero monomial.
+        let t = sir
+            .terms
+            .iter_mut()
+            .find(|t| {
+                t.orbit.region_class.0 == 0
+                    && t.tags
+                        .op_ty
+                        .as_ref()
+                        .is_some_and(|op| matches!(op.reps.pauli, GradeSet::Single(_)))
+            })
+            .expect("the toric code has a typed bulk term");
+        let name = t.name.clone();
+        let first = t.local.factors[0].clone();
+        let at = |axis| LocalFactor {
+            offset: CellOffset::new(first.offset.0[0], first.offset.0[1] + 5),
+            sublattice: first.sublattice.clone(),
+            axis,
+        };
+        t.local.factors.extend([
+            at(PauliAxis::X),
+            at(PauliAxis::Z),
+            at(PauliAxis::X),
+            at(PauliAxis::Z),
+        ]);
+        t.coeff
+            .terms
+            .push((BTreeMap::from([(SmolStr::new("y"), 1)]), Rational::zero()));
+        let (simple, proof) = SirRewriter::new().simplify(&sir);
+        assert!(proof.verified);
+        assert!(proof.rules_applied().contains(&proof::RULE_COEFF_NORMAL));
+        assert_eq!(normal_form(&simple), normal_form(&sir));
+        let out = simple.terms.iter().find(|t| t.name == name).unwrap();
+        assert_eq!(proof::canonical_word(out).0, Phase::MinusOne);
+        assert!(out.coeff.terms.iter().all(|(_, c)| !c.is_zero()));
+        let Some(GradeSet::Single(grade)) = out.tags.op_ty.as_ref().map(|op| &op.reps.pauli) else {
+            panic!("the type tag is kept");
+        };
+        let word: BTreeMap<_, _> = proof::canonical_word(out).1.into_iter().collect();
+        let tagged = grade.factors.clone();
+        assert_eq!(tagged, word);
     }
 
     #[test]

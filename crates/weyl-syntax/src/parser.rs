@@ -27,9 +27,11 @@ impl Parse {
 /// Parse a Weyl source string into a lossless CST and syntax diagnostics.
 pub fn parse(src: &str, file: FileId) -> Parse {
     let tokens = lex(src);
+    let bars = BarIndex::new(&tokens);
     let mut parser = Parser {
         file,
         tokens,
+        bars,
         pos: 0,
         builder: GreenNodeBuilder::new(),
         diagnostics: Vec::new(),
@@ -45,9 +47,277 @@ pub fn parse(src: &str, file: FileId) -> Parse {
     }
 }
 
+/// Where every `|` and `⟩` of the source stands, built once so that deciding what a `|`
+/// does costs O(1) however long its line (`pipe_opens_factor`).
+///
+/// A *level* is the top of one bracket group on one line, or the direct contents of one
+/// `⟨…⟩` span; nested groups and spans are levels of their own. The `|` and `⟩` of a level
+/// are those a `|` on it can be closed by. As in `parse_braket_body`, a `⟨` with no `⟩`
+/// after it on the line is a bare bra `⟨φ|`: its `|` closes it and is on no level.
+struct BarIndex {
+    /// Per token: its level and position there, for a `|` or `⟩` on a level.
+    place: Vec<Option<(u32, u32)>>,
+    levels: Vec<BarLevel>,
+    /// Per token: the first `|` or `⟩` at or after it on its line.
+    next_closer: Vec<Option<TokenKind>>,
+    /// Per token: whether a `⟩` occurs at or after it on its line.
+    rangle_ahead: Vec<bool>,
+    /// Per token: the first token at or after it that is not whitespace or a comment.
+    next_solid: Vec<usize>,
+}
+
+#[derive(Default)]
+struct BarLevel {
+    /// Token index and kind of each `|` and `⟩` on the level, in order.
+    items: Vec<(usize, TokenKind)>,
+    /// `bars_before[k]`: how many of `items[..k]` are `|`.
+    bars_before: Vec<u32>,
+    /// `next_rangle[k]`: the first item at or after `k` that is a `⟩` (`items.len()` if none).
+    next_rangle: Vec<u32>,
+    /// Item indices of the `|` that open no ket: a ket's `|` is followed on the level by
+    /// its `⟩`, so the rest pair off as norms or stand alone as a separator.
+    norm_bars: Vec<u32>,
+    /// `first_norm_bar[k]`: index into `norm_bars` of the first at or after item `k`.
+    first_norm_bar: Vec<u32>,
+    /// `pairs_enclose[p]`: `norm_bars[p..]` pair off in order, each pair enclosing a token.
+    pairs_enclose: Vec<bool>,
+}
+
+impl BarIndex {
+    fn new(tokens: &[LexToken<'_>]) -> Self {
+        let n = tokens.len();
+        let mut next_closer = vec![None; n + 1];
+        let mut rangle_ahead = vec![false; n + 1];
+        let mut next_solid = vec![n; n + 1];
+        // `rangle[d]`: a `⟩` lies ahead in the bracket group at depth `d` (counted from
+        // the end of the line) before that group closes; a `⟩` past the `)` that closes
+        // a group belongs to the enclosing one (`(⟨φ| x) + |0⟩`).
+        let mut rangle = vec![false];
+        for i in (0..n).rev() {
+            let kind = tokens[i].kind;
+            next_solid[i] = if matches!(kind, TokenKind::Whitespace | TokenKind::Comment) {
+                next_solid[i + 1]
+            } else {
+                i
+            };
+            match kind {
+                TokenKind::Newline => rangle = vec![false],
+                TokenKind::RParen
+                | TokenKind::RBracket
+                | TokenKind::RBracketPlus
+                | TokenKind::RBrace => rangle.push(false),
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => {
+                    // A group left open on this line hides its `⟩` from what precedes it.
+                    if rangle.len() > 1 {
+                        rangle.pop();
+                    } else {
+                        rangle[0] = false;
+                    }
+                }
+                TokenKind::RAngle => *rangle.last_mut().unwrap_or(&mut false) = true,
+                _ => {}
+            }
+            rangle_ahead[i] = rangle.last().copied().unwrap_or(false);
+            next_closer[i] = match kind {
+                TokenKind::Newline => None,
+                TokenKind::Pipe | TokenKind::RAngle => Some(kind),
+                _ => next_closer[i + 1],
+            };
+        }
+        let mut prev_solid = vec![None; n];
+        for i in 0..n {
+            prev_solid[i] = if matches!(tokens[i].kind, TokenKind::Whitespace | TokenKind::Comment)
+            {
+                i.checked_sub(1).and_then(|j| prev_solid[j])
+            } else {
+                Some(i)
+            };
+        }
+
+        /// One open bracket group: its top level on this line (created when first used)
+        /// and the `⟨` spans open in it, each with its level and whether it is a bare bra.
+        #[derive(Default)]
+        struct Frame {
+            top: Option<u32>,
+            spans: Vec<(u32, bool)>,
+        }
+        fn new_level(levels: &mut Vec<BarLevel>) -> u32 {
+            levels.push(BarLevel::default());
+            u32::try_from(levels.len() - 1).unwrap_or(u32::MAX)
+        }
+        let mut levels: Vec<BarLevel> = Vec::new();
+        let mut place = vec![None; n];
+        let mut frames = vec![Frame::default()];
+        for (i, tok) in tokens.iter().enumerate() {
+            let target = match tok.kind {
+                TokenKind::Newline => {
+                    frames.clear();
+                    frames.push(Frame::default());
+                    None
+                }
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => {
+                    frames.push(Frame::default());
+                    None
+                }
+                TokenKind::RParen
+                | TokenKind::RBracket
+                | TokenKind::RBracketPlus
+                | TokenKind::RBrace => {
+                    // A bracket closing a group opened on an earlier line ends the level.
+                    if frames.len() > 1 {
+                        frames.pop();
+                    } else {
+                        frames[0] = Frame::default();
+                    }
+                    None
+                }
+                TokenKind::LAngle => {
+                    let level = new_level(&mut levels);
+                    let bare = !rangle_ahead[i + 1];
+                    if let Some(f) = frames.last_mut() {
+                        f.spans.push((level, bare));
+                    }
+                    None
+                }
+                TokenKind::RAngle | TokenKind::Pipe => frames.last_mut().and_then(|f| {
+                    match f.spans.last().copied() {
+                        // The `|` of a bare bra closes it.
+                        Some((_, true)) => {
+                            f.spans.pop();
+                            None
+                        }
+                        // A `⟩` closes the span it ends and stands on its level.
+                        Some((level, false)) => {
+                            if tok.kind == TokenKind::RAngle {
+                                f.spans.pop();
+                            }
+                            Some(level)
+                        }
+                        None => Some(*f.top.get_or_insert_with(|| new_level(&mut levels))),
+                    }
+                }),
+                _ => None,
+            };
+            if let Some(level) = target {
+                let items = &mut levels[level as usize].items;
+                place[i] = Some((level, u32::try_from(items.len()).unwrap_or(u32::MAX)));
+                items.push((i, tok.kind));
+            }
+        }
+        let kinds: Vec<TokenKind> = tokens.iter().map(|t| t.kind).collect();
+        for level in &mut levels {
+            level.finish(&kinds, &next_solid, &prev_solid);
+        }
+        Self {
+            place,
+            levels,
+            next_closer,
+            rangle_ahead,
+            next_solid,
+        }
+    }
+
+    /// Whether a token other than whitespace or a comment lies strictly between `a` and `b`.
+    fn encloses(&self, a: usize, b: usize) -> bool {
+        self.next_solid[a + 1] < b
+    }
+}
+
+/// A token that only joins two operands, so it can neither open nor close one; `−`
+/// is also a prefix sign (`|−x|`).
+fn infix_only(kind: TokenKind) -> bool {
+    matches!(
+        kind,
+        TokenKind::Plus
+            | TokenKind::Star
+            | TokenKind::Cdot
+            | TokenKind::Slash
+            | TokenKind::Lt
+            | TokenKind::Gt
+            | TokenKind::Le
+            | TokenKind::Ge
+            | TokenKind::Eq
+            | TokenKind::Approx
+            | TokenKind::Cohomologous
+            | TokenKind::NotSimilar
+            | TokenKind::Comma
+            | TokenKind::Colon
+            | TokenKind::Semicolon
+            | TokenKind::ElemOf
+            | TokenKind::NotElemOf
+            | TokenKind::Contains
+            | TokenKind::Arrow
+            | TokenKind::BiArrow
+            | TokenKind::Mapsto
+            | TokenKind::Tensor
+            | TokenKind::DirectSum
+            | TokenKind::BoxTimes
+            | TokenKind::Cross
+            | TokenKind::Act
+    )
+}
+
+impl BarLevel {
+    fn finish(&mut self, kinds: &[TokenKind], next_solid: &[usize], prev_solid: &[Option<usize>]) {
+        let len = self.items.len();
+        let as_u32 = |x: usize| u32::try_from(x).unwrap_or(u32::MAX);
+        let mut count = 0u32;
+        self.bars_before = Vec::with_capacity(len + 1);
+        for &(_, kind) in &self.items {
+            self.bars_before.push(count);
+            count += u32::from(kind == TokenKind::Pipe);
+        }
+        self.bars_before.push(count);
+        self.next_rangle = vec![as_u32(len); len + 1];
+        for k in (0..len).rev() {
+            self.next_rangle[k] = if self.items[k].1 == TokenKind::RAngle {
+                as_u32(k)
+            } else {
+                self.next_rangle[k + 1]
+            };
+        }
+        for k in 0..len {
+            let opens_ket = self
+                .items
+                .get(k + 1)
+                .is_some_and(|&(_, kind)| kind == TokenKind::RAngle);
+            if self.items[k].1 == TokenKind::Pipe && !opens_ket {
+                self.norm_bars.push(as_u32(k));
+            }
+        }
+        let m = self.norm_bars.len();
+        self.first_norm_bar = vec![as_u32(m); len + 1];
+        let mut p = m;
+        for k in (0..len).rev() {
+            if p > 0 && self.norm_bars[p - 1] as usize == k {
+                p -= 1;
+            }
+            self.first_norm_bar[k] = as_u32(p);
+        }
+        self.pairs_enclose = vec![true; m + 2];
+        for p in (0..m).rev() {
+            self.pairs_enclose[p] = p + 1 < m
+                && {
+                    let a = self.items[self.norm_bars[p] as usize].0;
+                    let b = self.items[self.norm_bars[p + 1] as usize].0;
+                    let first = next_solid[a + 1];
+                    // A norm encloses an operand: it neither starts with an infix
+                    // operator (`2 |x| + 1 | x > 0` pairs `|x|`, not `| + 1 |`) nor ends
+                    // with one.
+                    first < b
+                        && !infix_only(kinds[first])
+                        && prev_solid[b - 1]
+                            .is_some_and(|last| !infix_only(kinds[last]) && kinds[last] != TokenKind::Minus)
+                }
+                && self.pairs_enclose[p + 2];
+        }
+    }
+}
+
 struct Parser<'a> {
     file: FileId,
     tokens: Vec<LexToken<'a>>,
+    bars: BarIndex,
     pos: usize,
     builder: GreenNodeBuilder,
     diagnostics: Vec<Diagnostic>,
@@ -113,67 +383,39 @@ impl<'a> Parser<'a> {
         None
     }
 
-    /// The `|` and `⟩` at or after `from` on the line that could close a `|` opened just
-    /// before it. Bracketed groups and `⟨…⟩` spans keep the ones inside them, and a closing
-    /// bracket of an enclosing group ends the scan.
-    fn closers_from(&self, from: usize) -> Vec<(usize, TokenKind)> {
-        let mut out = Vec::new();
-        let (mut brackets, mut angles) = (0usize, 0usize);
-        for (i, tok) in self.tokens.iter().enumerate().skip(from) {
-            match tok.kind {
-                TokenKind::Newline => break,
-                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => brackets += 1,
-                TokenKind::RParen
-                | TokenKind::RBracket
-                | TokenKind::RBracketPlus
-                | TokenKind::RBrace => {
-                    if brackets == 0 {
-                        break;
-                    }
-                    brackets -= 1;
-                }
-                TokenKind::LAngle if brackets == 0 => angles += 1,
-                TokenKind::RAngle if brackets == 0 && angles > 0 => angles -= 1,
-                TokenKind::RAngle if brackets == 0 => out.push((i, TokenKind::RAngle)),
-                TokenKind::Pipe if brackets == 0 && angles == 0 => {
-                    out.push((i, TokenKind::Pipe));
-                }
-                _ => {}
-            }
-        }
-        out
-    }
-
     /// Whether the `|` at `at`, following an operand, opens a ket `|ψ⟩` or a norm `|x|`
-    /// as a further factor. It does not when nothing closes it, when it would enclose
-    /// nothing (`x | |x| < 1`), or when the bars do not pair up: a norm takes two and a ket
-    /// one with its `⟩`, so an odd one out is a separator, and it is the first
-    /// (`x | 2 |x| < 1`). In the operator slot of a matrix element the last `|` before the
+    /// as a further factor. It does not when nothing on its level closes it, when it would
+    /// enclose nothing (`x | |x| < 1`), or when the bars do not pair up without it: a ket
+    /// takes one `|` with its `⟩` and a norm two enclosing something, so of an odd number
+    /// the separator is the first that leaves the rest paired (`x | 2 |x| < 1`, but
+    /// `2 |x| | x > 0`). In the operator slot of a matrix element the last `|` before the
     /// `⟩` closes the slot, so only an odd number of three or more leaves a pair for a norm
     /// (`⟨a| 2 |x| |b⟩`).
     fn pipe_opens_factor(&self, at: usize) -> bool {
-        let closers = self.closers_from(at + 1);
-        let Some(&(first, _)) = closers.first() else {
+        let Some(Some((level, pos))) = self.bars.place.get(at).copied() else {
             return false;
         };
-        let encloses = self.tokens[at + 1..first]
-            .iter()
-            .any(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment));
-        if !encloses {
+        let level = &self.bars.levels[level as usize];
+        let k = pos as usize + 1;
+        let Some(&(first, first_kind)) = level.items.get(k) else {
+            return false;
+        };
+        if !self.bars.encloses(at, first) {
             return false;
         }
-        let count = |closers: &[(usize, TokenKind)], kind| {
-            closers.iter().filter(|(_, k)| *k == kind).count()
-        };
         if self.braket_operator_depth == 0 {
-            let pipes = 1 + count(&closers, TokenKind::Pipe);
-            let kets = count(&closers, TokenKind::RAngle);
-            return pipes >= kets && (pipes - kets) % 2 == 0;
+            if first_kind == TokenKind::RAngle {
+                return true;
+            }
+            let p = level.first_norm_bar[k] as usize;
+            let rest = level.norm_bars.len() - p;
+            return rest % 2 == 1 || !level.pairs_enclose[p];
         }
-        let Some(slot_end) = closers.iter().position(|(_, k)| *k == TokenKind::RAngle) else {
+        let slot_end = level.next_rangle[k] as usize;
+        if slot_end >= level.items.len() {
             return false;
-        };
-        let pipes = 1 + count(&closers[..slot_end], TokenKind::Pipe);
+        }
+        let pipes = 1 + level.bars_before[slot_end] - level.bars_before[k];
         pipes >= 3 && pipes % 2 == 1
     }
 
@@ -1690,7 +1932,7 @@ impl<'a> Parser<'a> {
             if self.raw_kind() == Some(TokenKind::Pipe) {
                 self.bump(); // first `|`
                 // Look ahead on same line for a closing `⟩` (matrix element `⟨bra| op |ket⟩` or overlap `⟨bra|ket⟩`)
-                if self.has_token_before_newline(TokenKind::RAngle) {
+                if self.rangle_before_newline() {
                     self.eat_inline_trivia();
                     // Parse operator expression until second `|` or `⟩`; a leading `|` is
                     // that second `|` unless it opens a norm (`⟨a| |x| |b⟩`).
@@ -1757,31 +1999,16 @@ impl<'a> Parser<'a> {
 
     /// The first of `|` or `⟩` occurring before the next newline, if any.
     fn first_closer_on_line(&self) -> Option<TokenKind> {
-        let mut i = self.pos;
-        while i < self.tokens.len() {
-            match self.tokens[i].kind {
-                TokenKind::Pipe => return Some(TokenKind::Pipe),
-                TokenKind::RAngle => return Some(TokenKind::RAngle),
-                TokenKind::Newline => return None,
-                _ => i += 1,
-            }
-        }
-        None
+        self.bars.next_closer.get(self.pos).copied().flatten()
     }
 
-    fn has_token_before_newline(&self, target: TokenKind) -> bool {
-        let mut i = self.pos;
-        while i < self.tokens.len() {
-            let k = self.tokens[i].kind;
-            if k == target {
-                return true;
-            }
-            if k == TokenKind::Newline {
-                return false;
-            }
-            i += 1;
-        }
-        false
+    /// Whether a `⟩` occurs before the next newline.
+    fn rangle_before_newline(&self) -> bool {
+        self.bars
+            .rangle_ahead
+            .get(self.pos)
+            .copied()
+            .unwrap_or(false)
     }
 }
 
@@ -1881,6 +2108,54 @@ mod tests {
         kets.sort();
         assert_eq!(kets, ["|0⟩", "|1⟩"]);
         assert_eq!(nodes(set, SyntaxKind::JuxtaposeExpr), ["α |1⟩"]);
+        // A ket's `|` pairs with its `⟩`, so the bar after it is the separator.
+        let set = "define C ≔ { α |0⟩ | α > 0 }\n";
+        assert_eq!(nodes(set, SyntaxKind::JuxtaposeExpr), ["α |0⟩"]);
+        assert_eq!(nodes(set, SyntaxKind::BraketExpr), ["|0⟩"]);
+        assert_eq!(nodes(set, SyntaxKind::SetLiteral), ["{ α |0⟩ | α > 0 }"]);
+        // Of three bars the separator is the one that leaves the others a norm: here the last.
+        let set = "define D ≔ { 2 |x| | x > 0 }\n";
+        assert_eq!(nodes(set, SyntaxKind::JuxtaposeExpr), ["2 |x|"]);
+        assert_eq!(nodes(set, SyntaxKind::BraketExpr), ["|x|"]);
+        assert_eq!(nodes(set, SyntaxKind::SetLiteral), ["{ 2 |x| | x > 0 }"]);
+    }
+
+    #[test]
+    fn a_bare_bra_bar_closes_the_bra() {
+        // With no `⟩` after it on the line, `⟨φ|` is a bra; its bar is not a norm's.
+        let src = "define b ≔ 2 |x| ⟨φ|\n";
+        assert_eq!(nodes(src, SyntaxKind::BraketExpr).len(), 2);
+        assert_eq!(parse(src, FileId(0)).syntax().text(), src);
+    }
+
+    #[test]
+    fn a_norm_encloses_an_operand() {
+        // `| + 1 |` starts with an infix operator, so the bars pair as `|x|` and the last
+        // separates the element from the condition.
+        let src = "define S ≔ { 2 |x| + 1 | x > 0 }\n";
+        assert_eq!(nodes(src, SyntaxKind::BraketExpr), vec!["|x|".to_string()]);
+        assert_eq!(parse(src, FileId(0)).syntax().text(), src);
+    }
+
+    #[test]
+    fn a_ket_outside_the_group_leaves_the_bra_bare() {
+        // The `⟩` after `)` belongs to the enclosing group: `⟨φ|` is a bare bra and `x`
+        // stays outside it.
+        let src = "define y ≔ (⟨φ| x) + |0⟩\n";
+        let mut found = nodes(src, SyntaxKind::BraketExpr);
+        found.sort();
+        assert_eq!(found, vec!["|0⟩".to_string(), "⟨φ|".to_string()]);
+        assert_eq!(parse(src, FileId(0)).syntax().text(), src);
+    }
+
+    #[test]
+    fn deciding_bars_is_linear_in_the_line() {
+        // Each bar is decided from a table built once: a long line of norms parses without
+        // rescanning the rest of the line per bar.
+        let src = format!("define x ≔ {}1\n", "a |b| + ".repeat(50_000));
+        let parsed = parse(&src, FileId(0));
+        assert_eq!(parsed.syntax().text(), src);
+        assert_eq!(nodes(&src, SyntaxKind::JuxtaposeExpr).len(), 50_000);
     }
 
     #[test]

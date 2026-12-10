@@ -2590,7 +2590,7 @@ fn family_pauli_string(hir: &HirModule, family: &str) -> Option<PauliString> {
         if depth > 16 {
             return None;
         }
-        if let Some(found) = query::pauli_expr_phase(hir, id, 0) {
+        if let Some(found) = query::pauli_expr_phase(hir, id) {
             return Some(found);
         }
         // A reference to another family: its factors at this placement come from the core

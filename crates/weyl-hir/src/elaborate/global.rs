@@ -458,12 +458,54 @@ impl Elaborator {
         self.catalog.region_rep_y.get(&BULK).copied().unwrap_or(1)
     }
 
+    /// Every Hamiltonian under check, and both sides of every `expand … around …`, must
+    /// decompose into additive terms within the term budget (`E0301`). Later rules and
+    /// lowering skip one that does not: it is reported here, once, at its definition.
+    fn check_decomposable(&mut self, targets: &[SmolStr]) {
+        let mut names: Vec<SmolStr> = targets.to_vec();
+        for (_, item) in self.module.items.iter() {
+            let Item::Expand(decl) = item else { continue };
+            for side in [decl.target, decl.around] {
+                if let Expr::Ref { name, .. } = &self.module.exprs[side] {
+                    names.push(name.clone());
+                }
+            }
+        }
+        let mut seen = rustc_hash::FxHashSet::default();
+        for name in names {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let Err(why) = query::ham_terms(&self.module, &name) else {
+                continue;
+            };
+            let span = self
+                .module
+                .items
+                .iter()
+                .filter(|(_, item)| matches!(item, Item::Define(d) if d.name == name))
+                .filter_map(|(id, _)| self.module.spans.items.get(&id).copied())
+                .last()
+                .unwrap_or(Span::dummy());
+            self.diagnostics.push(
+                Diagnostic::error(
+                    DiagCode::E0301,
+                    format!("`{name}` cannot be decomposed into additive terms: {why}"),
+                )
+                .with_primary_label(span, "too many terms to check")
+                .with_help("write the operator with fewer distinct terms, or as a sum `Σ` over a domain"),
+            );
+        }
+    }
+
     /// Grow the support radius to cover every term of the Hamiltonians under check, so that
-    /// rows closer than `R_max` to an open end are their own region classes.
+    /// rows closer than `R_max` to an open end are their own region classes. An operator
+    /// that cannot be decomposed is reported by [`Self::check_decomposable`].
     fn settle_support_radius(&mut self, targets: &[SmolStr], span: Span) {
         let mut r = self.r_max;
         for target in targets {
-            for term in query::ham_terms(&self.module, target) {
+            let terms = query::ham_terms(&self.module, target).unwrap_or_default();
+            for term in terms {
                 if let Some(op) = super::get_op_ty(&self.module, term.body) {
                     let (dx, dy) = extents(grade_elems(&op.reps.pauli).into_iter());
                     r = r.max(dx).max(dy);
@@ -553,6 +595,7 @@ impl Elaborator {
 
     pub(super) fn run_global_rules(&mut self) {
         self.module.hamiltonian = self.hamiltonian.clone();
+        self.recheck_equilibrium_selections();
         let mut targets: Vec<SmolStr> =
             query::model_hamiltonian(&self.module).into_iter().collect();
         targets.extend(self.deferred_ham.iter().map(|(t, _)| t.clone()));
@@ -562,6 +605,7 @@ impl Elaborator {
             .first()
             .map(|(_, s)| *s)
             .unwrap_or(Span::dummy());
+        self.check_decomposable(&targets);
         if !self.catalog.families.is_empty() {
             self.settle_support_radius(&targets, span);
         }
@@ -739,7 +783,9 @@ impl Elaborator {
         if self.catalog.families.is_empty() {
             return;
         }
-        for term in query::ham_terms(&self.module, target) {
+        // An operator that cannot be decomposed is reported by `check_decomposable`.
+        let terms = query::ham_terms(&self.module, target).unwrap_or_default();
+        for term in terms {
             let insts = match query::term_instances(&self.module, &self.catalog, &term) {
                 Ok(insts) => insts,
                 Err(msg) => {
@@ -1149,7 +1195,17 @@ impl Elaborator {
         let ham = scoped.clone().unwrap_or_else(|| default_ham.clone());
         // Only a statement about the model's own Hamiltonian refines later charge checks.
         let records = ham == default_ham;
-        let terms = query::ham_terms(&self.module, &ham);
+        let terms = match query::ham_terms(&self.module, &ham) {
+            Ok(terms) => terms,
+            Err(why) => {
+                self.diagnostics.push(reject(
+                    DiagCode::E0311,
+                    format!("cannot derive the condensate of `{boundary}`: {why}"),
+                    "the Hamiltonian cannot be evaluated at the fixed point",
+                ));
+                return;
+            }
+        };
         if terms.is_empty() {
             self.diagnostics.push(
                 reject(
@@ -1212,7 +1268,7 @@ impl Elaborator {
                 let is_family = matches!(&self.module.exprs[term.body], Expr::Ref { name, .. } if self.family_by_name(name).is_some());
                 if !is_family
                     && let Some((weyl_canonical::Phase::MinusOne, _)) =
-                        query::pauli_expr_phase(&self.module, term.body, 0)
+                        query::pauli_expr_phase(&self.module, term.body)
                 {
                     p = crate::sir::ParamPoly {
                         terms: p
