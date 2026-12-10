@@ -20,12 +20,20 @@
 //! more than one prime: a rational identity that fails is caught unless every prime
 //! divides the defect. The trace identities are necessary for isospectrality, not
 //! sufficient; together with block diagonality they pin the spectrum sector by sector
-//! up to the tested power.
+//! up to the tested power. Clusters beyond the dense reference (more than 20 modes, or
+//! bosons) are checked manifold by manifold, see [`manifold`]. A separate locality
+//! criterion, [`check_sw_footprint`], rejects monomials no connected chain of
+//! perturbation terms can produce.
 
 use weyl_hir::{EffectiveHamiltonian, FermiSwModel, FermiTerm, SymmetryGenerator};
 use weyl_num::{PRIMES_63, Rational, mod_inv_u64};
 
 use crate::{OracleCounterexample, OracleDiag, Verdict};
+
+mod footprint;
+mod manifold;
+
+pub use footprint::{FootprintReport, check_sw_footprint};
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct SpectralError {
@@ -203,6 +211,8 @@ pub struct SwSpectrumReport {
     pub comparisons: u64,
     /// The most symmetry weights (`g·(S⃗²)^m`, the identity included) used in one block.
     pub weights: usize,
+    /// Seeded `H₀` manifolds the manifold-local check could not take (size caps, budget).
+    pub manifolds_skipped: usize,
 }
 
 /// Blocks above this dimension are not multiplied out.
@@ -400,6 +410,7 @@ fn single(create: Vec<u32>, annihilate: Vec<u32>) -> FermiTerm {
         im: Rational::zero(),
         create,
         annihilate,
+        bose: Vec::new(),
     }
 }
 
@@ -684,10 +695,9 @@ pub fn check_sw_spectrum(
 ) -> (Verdict, SwSpectrumReport) {
     let mut report = SwSpectrumReport::default();
     let name = effective.name.as_str();
-    if model.modes.len() > 20 {
-        let reason = format!("{} modes are beyond the dense reference", model.modes.len());
-        return (Verdict::Inconclusive { reason }, report);
-    }
+    // The dense reference holds every block of a fermion cluster up to 20 modes; beyond
+    // that, or with bosons, the check runs manifold by manifold.
+    let local = model.modes.len() > 20 || !model.bose_modes.is_empty();
     let order = effective.order as usize;
     let n_vars = model.perturbations.len();
     let mut var_perm = Vec::with_capacity(effective.vars.len());
@@ -731,11 +741,7 @@ pub fn check_sw_spectrum(
         };
         var_perm.push(pos);
     }
-    let sectors = blocks(model);
-    report.blocks = sectors.len();
-    report.largest_block = sectors.iter().map(Vec::len).max().unwrap_or(0);
     report.powers = MAX_POWER;
-    let skipped = sectors.iter().filter(|s| s.len() > MAX_BLOCK).count();
 
     // Rays x_j = r_j t:
     // - For n_vars == 1: the unit ray [1] is exact at all orders.
@@ -802,6 +808,19 @@ pub fn check_sw_spectrum(
                 .to_string();
         return (Verdict::Inconclusive { reason }, report);
     }
+    if local {
+        let with_i: Vec<(u64, u64)> = primes
+            .iter()
+            .filter_map(|&p| Some((p, imaginary_unit(p)?)))
+            .collect();
+        let verdict =
+            manifold::check_manifolds(model, effective, &var_perm, &rays, &with_i, &mut report);
+        return (verdict, report);
+    }
+    let sectors = blocks(model);
+    report.blocks = sectors.len();
+    report.largest_block = sectors.iter().map(Vec::len).max().unwrap_or(0);
+    let skipped = sectors.iter().filter(|s| s.len() > MAX_BLOCK).count();
 
     for &p in &primes {
         let Some(i_unit) = imaginary_unit(p) else {
@@ -1042,6 +1061,7 @@ mod tests {
             im: Rational::zero(),
             create: create.to_vec(),
             annihilate: annihilate.to_vec(),
+            bose: Vec::new(),
         }
     }
 
@@ -1054,6 +1074,8 @@ mod tests {
             order: 1,
             symmetry: None,
             spin: None,
+            bose_modes: Vec::new(),
+            geometry: Default::default(),
         }
     }
 
@@ -1063,6 +1085,7 @@ mod tests {
             vars: vec!["t".into()],
             order: 1,
             modes: model.modes.clone(),
+            bose_modes: Vec::new(),
             terms: vec![(vec![1], first)],
             transfers: vec![],
             reduced: None,
@@ -1181,10 +1204,13 @@ mod tests {
             order: 1,
             symmetry: None,
             spin: None,
+            bose_modes: Vec::new(),
+            geometry: Default::default(),
         };
         let wrong = EffectiveHamiltonian {
             name: "H_eff".into(),
             modes: m.modes.clone(),
+            bose_modes: Vec::new(),
             vars: m.perturbations.iter().map(|(v, _)| v.clone()).collect(),
             order: 1,
             terms: vec![(vec![0, 0, 0, 0, 1], diag)],
@@ -1209,10 +1235,13 @@ mod tests {
                 group: "𝒮".into(),
                 doublets: (0..sites as u32).map(|i| (2 * i, 2 * i + 1)).collect(),
             }),
+            bose_modes: Vec::new(),
+            geometry: Default::default(),
         };
         let eff = EffectiveHamiltonian {
             name: "H_eff".into(),
             modes: m.modes.clone(),
+            bose_modes: Vec::new(),
             vars: vec!["t".into()],
             order: 1,
             terms: vec![],
@@ -1220,5 +1249,198 @@ mod tests {
             transfers: vec![],
         };
         assert!(diagonalize_sw(&m, &eff, Rational::new_i64(1, 10).unwrap()).is_err());
+    }
+
+    fn with_bose(mut t: FermiTerm, bose: &[(u32, u16, u16)]) -> FermiTerm {
+        t.bose = bose
+            .iter()
+            .map(|&(mode, create, annihilate)| weyl_hir::BosePower {
+                mode,
+                create,
+                annihilate,
+            })
+            .collect();
+        t
+    }
+
+    fn scaled(c: (i64, i64), t: FermiTerm) -> FermiTerm {
+        FermiTerm {
+            re: Rational::new_i64(c.0, c.1).unwrap(),
+            ..t
+        }
+    }
+
+    /// Phonon-assisted hopping on a dimer, `H₀ = a†a + 3 n₂`, `V = g (c†₁ c₂ a† + h.c.)`:
+    /// second order shifts `|c₂, n⟩` by `g²(n+1)/2` and `|c₁, n⟩` by `−g² n/2`.
+    fn phonon_dimer(second: Vec<FermiTerm>) -> (FermiSwModel, EffectiveHamiltonian) {
+        let model = FermiSwModel {
+            name: "H_eff".into(),
+            modes: vec!["c_1".into(), "c_2".into()],
+            h0: vec![
+                with_bose(term(1, &[], &[]), &[(0, 1, 1)]),
+                term(3, &[1], &[1]),
+            ],
+            perturbations: vec![(
+                "g".into(),
+                vec![
+                    with_bose(term(1, &[0], &[1]), &[(0, 1, 0)]),
+                    with_bose(term(1, &[1], &[0]), &[(0, 0, 1)]),
+                ],
+            )],
+            order: 3,
+            symmetry: None,
+            spin: None,
+            bose_modes: vec!["a_1".into()],
+            geometry: Default::default(),
+        };
+        let effective = EffectiveHamiltonian {
+            name: "H_eff".into(),
+            vars: vec!["g".into()],
+            order: 2,
+            modes: model.modes.clone(),
+            bose_modes: model.bose_modes.clone(),
+            terms: vec![(vec![2], second)],
+            transfers: vec![],
+            reduced: None,
+        };
+        (model, effective)
+    }
+
+    fn phonon_dimer_second_order(n2_shift: (i64, i64)) -> Vec<FermiTerm> {
+        vec![
+            scaled((-1, 2), with_bose(term(1, &[0], &[0]), &[(0, 1, 1)])),
+            scaled((1, 2), term(1, &[0, 1], &[0, 1])),
+            scaled(n2_shift, term(1, &[1], &[1])),
+            scaled((1, 2), with_bose(term(1, &[1], &[1]), &[(0, 1, 1)])),
+        ]
+    }
+
+    #[test]
+    fn phonon_assisted_hopping_is_checked_manifold_by_manifold() {
+        let (model, good) = phonon_dimer(phonon_dimer_second_order((1, 2)));
+        let (verdict, report) = check_sw_spectrum(&model, &good);
+        assert_eq!(verdict, Verdict::Pass, "{report:?}");
+        assert!(report.blocks >= 3, "{report:?}");
+        assert_eq!(check_sw_footprint(&model, &good).0, Verdict::Pass);
+        // The zero-point shift of |c₂, 0⟩ is g²/2, not g²/3.
+        let (model, wrong) = phonon_dimer(phonon_dimer_second_order((1, 3)));
+        match check_sw_spectrum(&model, &wrong).0 {
+            Verdict::Fail(diag) => {
+                assert!(diag.message.contains("H₀ manifold"), "{}", diag.message)
+            }
+            other => panic!("expected a trace mismatch, got {other:?}"),
+        }
+        // A phonon-number-changing term does not commute with H₀.
+        let mut leaking = phonon_dimer_second_order((1, 2));
+        leaking.push(with_bose(term(1, &[1], &[1]), &[(0, 1, 0)]));
+        let (model, leaking) = phonon_dimer(leaking);
+        match check_sw_spectrum(&model, &leaking).0 {
+            Verdict::Fail(diag) => assert!(
+                diag.message.contains("does not commute with H₀"),
+                "{}",
+                diag.message
+            ),
+            other => panic!("expected a block violation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clusters_beyond_twenty_modes_use_the_local_check() {
+        // 22 modes, H₀ = n₀, V = c†₀ c₁ + c†₁ c₀: H_eff = n₀ + t² (n₀ − n₁).
+        let modes = 22;
+        let mut m = model(modes, vec![term(1, &[0], &[1]), term(1, &[1], &[0])]);
+        m.h0 = vec![term(1, &[0], &[0])];
+        let eff = |n0: i64| EffectiveHamiltonian {
+            name: "H_eff".into(),
+            vars: vec!["t".into()],
+            order: 2,
+            modes: m.modes.clone(),
+            bose_modes: Vec::new(),
+            terms: vec![(vec![2], vec![term(n0, &[0], &[0]), term(-1, &[1], &[1])])],
+            transfers: vec![],
+            reduced: None,
+        };
+        let (verdict, report) = check_sw_spectrum(&m, &eff(1));
+        assert_eq!(verdict, Verdict::Pass, "{report:?}");
+        assert!(report.blocks >= 2);
+        assert_eq!(check_sw_footprint(&m, &eff(1)).0, Verdict::Pass);
+        assert!(matches!(check_sw_spectrum(&m, &eff(2)).0, Verdict::Fail(_)));
+    }
+
+    #[test]
+    fn monomials_beyond_every_connected_chain_fail_the_footprint() {
+        // Open chain 0–1–2–3, H₀ = Σ n_i (each term reads one mode), V = Σ_bonds hopping.
+        let bonds = [(0, 1), (1, 2), (2, 3)];
+        let hop: Vec<FermiTerm> = bonds
+            .iter()
+            .flat_map(|&(a, b)| [term(1, &[a], &[b]), term(1, &[b], &[a])])
+            .collect();
+        let mut m = model(4, hop);
+        m.h0 = (0..4).map(|i| term(1, &[i], &[i])).collect();
+        let eff = |terms: Vec<(Vec<u8>, Vec<FermiTerm>)>| EffectiveHamiltonian {
+            name: "H_eff".into(),
+            vars: vec!["t".into()],
+            order: 3,
+            modes: m.modes.clone(),
+            bose_modes: Vec::new(),
+            terms,
+            transfers: vec![],
+            reduced: None,
+        };
+        // Two bonds sharing site 1 reach 0 and 2; the constant H₀ part is always allowed.
+        let near = eff(vec![
+            (vec![0], vec![term(1, &[0], &[0])]),
+            (
+                vec![2],
+                vec![term(1, &[0], &[2]), term(1, &[1, 2], &[2, 1])],
+            ),
+            (vec![3], vec![term(1, &[0], &[3])]),
+        ]);
+        let (verdict, report) = check_sw_footprint(&m, &near);
+        assert_eq!(verdict, Verdict::Pass, "{report:?}");
+        assert_eq!(report.monomials, 4);
+        assert_eq!(report.largest, 4);
+        // At t² no chain of two bonds spans 0…3.
+        let far = eff(vec![(vec![2], vec![term(1, &[0], &[3])])]);
+        match check_sw_footprint(&m, &far).0 {
+            Verdict::Fail(d) => {
+                assert!(d.message.contains("no chain of 2"), "{}", d.message);
+                assert!(d.message.contains("{c_0, c_3}"), "{}", d.message);
+            }
+            other => panic!("expected a failure, got {other:?}"),
+        }
+        // A fermion-odd perturbation breaks the commutation argument.
+        let mut odd = m.clone();
+        odd.perturbations[0].1.push(term(1, &[0], &[]));
+        assert!(matches!(
+            check_sw_footprint(&odd, &near).0,
+            Verdict::Inconclusive { .. }
+        ));
+    }
+
+    #[test]
+    fn non_diagonal_h0_dresses_by_its_connected_modes() {
+        // H₀ hops 1 ↔ 2, so ad_{H₀}^{-1} can spread anything touching 1 over {1, 2}:
+        // V = n₀ n₁ makes c†₀ c†₂ c₂ c₀ reachable at first order, but not mode 3.
+        let mut m = model(4, vec![term(1, &[0, 1], &[1, 0])]);
+        m.h0 = vec![term(1, &[1], &[2]), term(1, &[2], &[1])];
+        let eff = |t: FermiTerm| EffectiveHamiltonian {
+            name: "H_eff".into(),
+            vars: vec!["t".into()],
+            order: 1,
+            modes: m.modes.clone(),
+            bose_modes: Vec::new(),
+            terms: vec![(vec![1], vec![t])],
+            transfers: vec![],
+            reduced: None,
+        };
+        assert_eq!(
+            check_sw_footprint(&m, &eff(term(1, &[0, 2], &[2, 0]))).0,
+            Verdict::Pass
+        );
+        assert!(matches!(
+            check_sw_footprint(&m, &eff(term(1, &[0, 3], &[3, 0]))).0,
+            Verdict::Fail(_)
+        ));
     }
 }

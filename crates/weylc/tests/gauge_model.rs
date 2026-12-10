@@ -33,7 +33,12 @@ fn the_design_example_checks_as_written() {
     let session = CompileSession::from_source("quantum_double_boundary.weyl", DOUBLE);
     let checked = session.check();
     assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
-    let gauge = &checked.exact.gauge;
+    let gauge = checked
+        .hir
+        .gauge
+        .as_ref()
+        .expect("elaborated finite-group model");
+    assert!(std::sync::Arc::ptr_eq(gauge, &checked.exact.gauge.0));
     assert!(gauge.active);
     assert_eq!(gauge.defs.len(), 9);
     assert_eq!(gauge.instances, ["S₃"]);
@@ -329,10 +334,7 @@ fn solve_diagnostics() {
         "{}",
         family.description
     );
-    assert_eq!(
-        (family.orbit, family.stabilizer, family.pointwise),
-        (0, 1, true)
-    );
+    assert_eq!((family.orbit, family.stabilizer, family.kernel), (0, 1, 1));
     let text = weylc::exact::render(&checked.exact, &report);
     assert!(
         text.contains("irreducible family of dimension") && text.contains("complete and verified"),
@@ -347,7 +349,65 @@ fn solve_diagnostics() {
     let checked = session.check();
     let report = weylc::exact::execute(&checked.exact, false);
     let family = &report.solved[0].1[0].families[0];
-    assert_eq!((family.stabilizer, family.pointwise), (2, true));
+    assert_eq!((family.stabilizer, family.kernel), (2, 2));
+    assert!(family.fixed.is_empty());
+    // A generated action: conjugation (trivial on ℤ₂) and the phase a ↦ i·a, which the
+    // conjugation-only form cannot state. The group has 4 distinct elements, and only the
+    // identity fixes the family pointwise.
+    let session = CompileSession::from_source(
+        "test.weyl",
+        format!("{base}\nsolve for a such that T[a] = a modulo ⟨G, a ↦ ζ₄·a⟩ for G = ℤ₂\n"),
+    );
+    let checked = session.check();
+    assert!(!checked.has_errors(), "{:?}", checked.diagnostics);
+    let report = weylc::exact::execute(&checked.exact, false);
+    let family = &report.solved[0].1[0].families[0];
+    assert_eq!(
+        (family.stabilizer, family.kernel, family.effective),
+        (4, 1, 4)
+    );
+    // Spaces around `·` between scalars read the same as none: ζ₄ · ζ₄ is −1.
+    let session = CompileSession::from_source(
+        "test.weyl",
+        format!("{base}\nsolve for a such that T[a] = a modulo ⟨G, a ↦ ζ₄ · ζ₄ · a⟩ for G = ℤ₂\n"),
+    );
+    let checked = session.check();
+    assert!(!checked.has_errors(), "{:?}", checked.diagnostics);
+    let report = weylc::exact::execute(&checked.exact, false);
+    assert_eq!(report.solved[0].1[0].families[0].effective, 2);
+    // Point solutions under a generated action: the idempotents of D(ℤ₂) map to
+    // themselves under conjugation.
+    let session = CompileSession::from_source(
+        "test.weyl",
+        format!("{base}\nsolve for a such that a a = a modulo ⟨G⟩ for G = ℤ₂\n"),
+    );
+    let checked = session.check();
+    assert!(!checked.has_errors(), "{:?}", checked.diagnostics);
+    let report = weylc::exact::execute(&checked.exact, false);
+    let outcome = &report.solved[0].1[0];
+    assert_eq!(outcome.orbits.len(), outcome.solutions.len());
+    // E0375 for generated actions: a phase that does not preserve `a a = a`, an image
+    // that is not linear, a generator that names nothing, and roots of unity too large.
+    for (clause, reason) in [
+        ("⟨a ↦ ζ₄·a⟩", "does not preserve"),
+        ("⟨a ↦ a a⟩", "not linear"),
+        ("⟨G, M⟩", "neither"),
+        // Orders past the field cap are refused before any arithmetic: a single huge
+        // root, a product whose lcm overflows `u32`, and an lcm with the group exponent.
+        ("⟨a ↦ ζ_4294967291·a⟩", "not supported"),
+        ("⟨a ↦ ζ_65536·ζ_65537·a⟩", "not supported"),
+        ("⟨a ↦ ζ_683·a⟩", "not supported"),
+    ] {
+        let found = codes(&format!(
+            "{base}\nsolve for a such that a a = a modulo {clause} for G = ℤ₂\n"
+        ));
+        assert!(
+            found
+                .iter()
+                .any(|(c, m)| *c == DiagCode::E0375 && m.contains(reason)),
+            "{clause}: {found:?}"
+        );
+    }
     // A theorem with a parameter that is not a kind.
     let found = codes("theorem t:\n  for all G = S₃\n  claim A = A\n");
     assert!(

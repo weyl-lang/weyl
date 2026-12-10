@@ -45,28 +45,7 @@ pub struct Param {
     pub kind: Kind,
 }
 
-/// A term denoting a group element.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum GroupTerm {
-    Var(String),
-    One,
-    Mul(Box<GroupTerm>, Box<GroupTerm>),
-    Inv(Box<GroupTerm>),
-}
-
-impl GroupTerm {
-    pub fn var(name: &str) -> Self {
-        Self::Var(name.to_string())
-    }
-
-    pub fn times(self, rhs: Self) -> Self {
-        Self::Mul(Box::new(self), Box::new(rhs))
-    }
-
-    pub fn inv(self) -> Self {
-        Self::Inv(Box::new(self))
-    }
-}
+pub use weyl_topo::group::GroupTerm;
 
 /// The two sorts of ribbon terms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -390,27 +369,6 @@ impl Theorem {
 }
 
 // Rendering in the surface syntax of theorems.
-
-impl fmt::Display for GroupTerm {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Var(v) => write!(f, "{v}"),
-            Self::One => write!(f, "1"),
-            Self::Mul(a, b) => {
-                let paren = |t: &GroupTerm| matches!(t, GroupTerm::Mul(..));
-                if paren(b) {
-                    write!(f, "{a} ({b})")
-                } else {
-                    write!(f, "{a} {b}")
-                }
-            }
-            Self::Inv(a) => match a.as_ref() {
-                GroupTerm::Var(_) | GroupTerm::One => write!(f, "{a}⁻¹"),
-                _ => write!(f, "({a})⁻¹"),
-            },
-        }
-    }
-}
 
 impl fmt::Display for Term {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

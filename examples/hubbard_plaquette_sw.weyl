@@ -1,0 +1,17 @@
+model  Hubbard plaquette: Schrieffer-Wolff on a 2×2 square cluster
+
+units  U = 1
+given  Λ : open square cluster of 2×2 sites
+given  c↑, c↓ : fermion on vertices(Λ)
+given  U : energy
+given  t : small parameter
+
+define H₀ ≔ U Σ_i c↑†_i c↑_i c↓†_i c↓_i
+define V  ≔ − t Σ_⟨i,j⟩ (c↑†_i c↑_j + c↑†_j c↑_i + c↓†_i c↓_j + c↓†_j c↓_i)
+define H  ≔ H₀ + V
+
+claim  H : Hermitian
+
+expand H_eff ≔ SW of H around H₀ to O(t³)
+
+compare H_eff with exact spectrum

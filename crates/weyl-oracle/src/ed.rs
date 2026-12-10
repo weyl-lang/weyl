@@ -12,6 +12,8 @@
 //! order of perturbation theory and a few dozen steps reach the roundoff floor. All of it
 //! is generic over [`Real`]: `f64`, or double-double for high-order residuals.
 
+#[path = "lanczos_gpu.rs"]
+mod lanczos_gpu;
 use std::any::TypeId;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -359,12 +361,15 @@ fn axpy_sub<R: Real>(w: &mut [R], c: R, b: &[R]) {
         axpy_sub_slice(w, c, b);
         return;
     }
-    let parts: Vec<_> = w.chunks_mut(CHUNK).map(Mutex::new).collect();
-    WorkPool::global().parallel_for(parts.len(), &|i| {
-        let mut part = parts[i].lock().unwrap();
+    let count = w.len();
+    let output = SendMutPtr(w.as_mut_ptr());
+    WorkPool::global().parallel_for(count.div_ceil(CHUNK), &|i| {
         let start = i * CHUNK;
-        let end = start + part.len();
-        axpy_sub_slice(&mut part, c, &b[start..end]);
+        let end = (start + CHUNK).min(count);
+        // SAFETY: each parallel task owns one disjoint chunk and all tasks
+        // join before this borrow of w ends.
+        let part = unsafe { std::slice::from_raw_parts_mut(output.get().add(start), end - start) };
+        axpy_sub_slice(part, c, &b[start..end]);
     });
 }
 
@@ -854,6 +859,9 @@ fn scale<R: Real>(v: &mut [R], c: R) {
 /// A symmetric linear operator the Lanczos iteration can apply.
 pub trait LinOp<R: Real>: Sync {
     fn dim(&self) -> usize;
+    fn momentum_block(&self) -> Option<&BlockHamiltonian<'_, R>> {
+        None
+    }
     /// `H · v`.
     fn apply(&self, v: &[R]) -> Vec<R>;
 }
@@ -1122,6 +1130,7 @@ impl MomentumProjector {
 /// makes reorthogonalized double-double Lanczos affordable at `L = 12`.
 #[derive(Debug, Clone)]
 pub struct MomentumBasis {
+    gpu_basis: OnceLock<Option<(wgpu::Buffer, wgpu::Buffer)>>,
     momentum: Momentum,
     /// The smallest state of each compatible orbit.
     reps: Vec<u32>,
@@ -1206,6 +1215,7 @@ impl MomentumBasis {
             lengths.push(length as u8);
         }
         Ok(Self {
+            gpu_basis: Default::default(),
             momentum,
             reps,
             lengths,
@@ -1259,6 +1269,8 @@ impl MomentumBasis {
 
 /// The Hamiltonian of one momentum block of a sector at one parameter point.
 pub struct BlockHamiltonian<'a, R> {
+    device_matrix: OnceLock<Option<lanczos_gpu::Matrix>>,
+    standalone: OnceLock<Option<Mutex<lanczos_gpu::Krylov>>>,
     basis: &'a MomentumBasis,
     diag: Vec<R>,
     /// Off-diagonal flips grouped by equal coefficient `c`.
@@ -1298,6 +1310,8 @@ impl<'a, R: Real> BlockHamiltonian<'a, R> {
         }
         let flip_groups = group_flips(&terms.flips);
         Ok(Self {
+            device_matrix: Default::default(),
+            standalone: Default::default(),
             basis,
             diag,
             flip_groups,
@@ -1909,6 +1923,9 @@ thread_local! {
 }
 
 impl<R: Real> LinOp<R> for BlockHamiltonian<'_, R> {
+    fn momentum_block(&self) -> Option<&BlockHamiltonian<'_, R>> {
+        Some(self)
+    }
     fn dim(&self) -> usize {
         self.diag.len()
     }
@@ -1920,6 +1937,21 @@ impl<R: Real> LinOp<R> for BlockHamiltonian<'_, R> {
     /// If `v.len()` differs from `self.dim()`.
     fn apply(&self, v: &[R]) -> Vec<R> {
         assert_eq!(v.len(), self.dim(), "input length");
+        // Isolated host-vector calls also pay for both full-vector transfers.
+        if v.len() >= PAR_MIN
+            && let Some(work) = self
+                .standalone
+                .get_or_init(|| lanczos_gpu::Krylov::new(self, v, 1).map(Mutex::new))
+            && let Ok(mut work) = work.lock()
+            && let Some(y) = work.apply(v)
+        {
+            return y;
+        }
+        self.apply_cpu(v)
+    }
+}
+impl<R: Real> BlockHamiltonian<'_, R> {
+    fn apply_cpu(&self, v: &[R]) -> Vec<R> {
         let b = self.basis;
         let n = v.len();
 
@@ -2197,19 +2229,23 @@ pub(crate) fn jacobi<R: Real>(mut a: Vec<Vec<R>>) -> (Vec<R>, Vec<Vec<R>>) {
     (values, vectors)
 }
 
-/// Implicit shifted QL on the symmetric tridiagonal Ritz matrix. Accumulate only
-/// the last row of the eigenvector matrix, which determines the Lanczos residual.
-fn tridiagonal_ritz<R: Real>(alpha: &[R], beta: &[R]) -> Result<(Vec<R>, Vec<R>), String> {
+type RitzDecomposition<R> = (Vec<R>, Vec<R>, Vec<R>);
+
+/// Implicit shifted QL on the symmetric tridiagonal Ritz matrix. The last row
+/// of its eigenvectors gives the residual and the first row the starting-state weight.
+fn tridiagonal_ritz<R: Real>(alpha: &[R], beta: &[R]) -> Result<RitzDecomposition<R>, String> {
     let n = alpha.len();
     let mut last = vec![R::ZERO; n];
     last[n - 1] = R::ONE;
+    let mut first = vec![R::ZERO; n];
+    first[0] = R::ONE;
     let scale = alpha
         .iter()
         .chain(beta)
         .map(|x| x.to_f64().abs())
         .fold(0.0, f64::max);
     if scale == 0.0 || n == 1 {
-        return Ok((alpha.to_vec(), last));
+        return Ok((alpha.to_vec(), last, first));
     }
     let scale = R::from_f64(scale);
     let mut d: Vec<_> = alpha.iter().map(|&x| x / scale).collect();
@@ -2271,9 +2307,11 @@ fn tridiagonal_ritz<R: Real>(alpha: &[R], beta: &[R]) -> Result<(Vec<R>, Vec<R>)
                 shift = sin * correction;
                 d[i + 1] = g + shift;
                 g = cos * correction - b;
-                let upper = last[i + 1];
-                last[i + 1] = sin * last[i] + cos * upper;
-                last[i] = cos * last[i] - sin * upper;
+                for row in [&mut first, &mut last] {
+                    let upper = row[i + 1];
+                    row[i + 1] = sin * row[i] + cos * upper;
+                    row[i] = cos * row[i] - sin * upper;
+                }
             }
             d[l] = d[l] - shift;
             e[l] = g;
@@ -2283,7 +2321,7 @@ fn tridiagonal_ritz<R: Real>(alpha: &[R], beta: &[R]) -> Result<(Vec<R>, Vec<R>)
     for value in &mut d {
         *value = *value * scale;
     }
-    Ok((d, last))
+    Ok((d, last, first))
 }
 
 fn real_hypot<R: Real>(a: R, b: R) -> R {
@@ -2329,6 +2367,8 @@ pub struct Eigenvalue<R> {
     /// Estimated absolute error: the larger of the roundoff floor and the Ritz error bound
     /// `min(ρ, ρ²/gap)` from the residual norm `ρ` and the gap to the next Ritz value.
     pub error: f64,
+    /// Squared projection of the normalized starting vector onto the lowest Ritz level.
+    pub start_overlap: f64,
     pub residual: f64,
     pub gap: f64,
     pub iterations: usize,
@@ -2351,6 +2391,7 @@ pub fn lowest_eigenvalue<R: Real>(
 pub(crate) struct LanczosTiming {
     pub matvec: std::time::Duration,
     pub reorthogonalize: std::time::Duration,
+    pub gpu_iteration: std::time::Duration,
 }
 
 pub(crate) fn lowest_eigenvalue_timed<R: Real>(
@@ -2386,61 +2427,84 @@ pub(crate) fn lowest_eigenvalue_timed<R: Real>(
     let mut beta: Vec<R> = Vec::new();
     let mut best: Option<Eigenvalue<R>> = None;
     let limit = opts.max_iterations.min(opts.max_vectors).max(1);
-    for m in 1..=limit {
-        let tick = std::time::Instant::now();
-        let mut w = h.apply(&v);
-        timing.matvec += tick.elapsed();
-        let a = dot(&w, &v);
-        alpha.push(a);
-        basis.push(v);
-        // Project back into the sector first: the projection mixes in components along
-        // the basis, which the full reorthogonalization (twice: classical Gram–Schmidt
-        // needs the second pass) then removes.
-        if let Some(p) = projector
-            && m % opts.reproject_every.max(1) == 0
-        {
-            w = p.apply(&w);
-        }
-        let tick = std::time::Instant::now();
-        reorthogonalize(&mut w, &basis);
-        timing.reorthogonalize += tick.elapsed();
-        // Scaled Euclidean norm so large finite vectors (e.g. entries ~1e200) do not
-        // overflow `dot(&w, &w)` to infinity before taking the square root.
-        let w_max: f64 = w.iter().map(|x| x.to_f64().abs()).fold(0.0, f64::max);
-        if !w_max.is_finite() {
-            return Err("non-finite Lanczos residual vector".into());
-        }
-        let b = if w_max == 0.0 {
-            R::ZERO
+    let mut gpu = h
+        .momentum_block()
+        .filter(|_| projector.is_none())
+        .and_then(|block| lanczos_gpu::Krylov::new(block, &v, limit));
+    let initial = gpu.as_ref().map(|_| v.clone());
+    let mut m = 0;
+    while m < limit {
+        m += 1;
+        let (a, b) = if let Some(resident) = gpu.as_mut() {
+            let tick = std::time::Instant::now();
+            let Some(values) = resident.step(m, limit) else {
+                gpu = None;
+                v = initial.as_ref().unwrap().clone();
+                alpha.clear();
+                beta.clear();
+                m = 0;
+                continue;
+            };
+            timing.gpu_iteration += tick.elapsed();
+            values
         } else {
-            let s = R::from_f64(w_max);
-            let inv_s = R::ONE / s;
-            let chunks = w.len().div_ceil(CHUNK);
-            let sum_sq = par_map(chunks, w.len(), |c| {
-                let start = c * CHUNK;
-                let end = (start + CHUNK).min(w.len());
-                #[inline(always)]
-                fn scaled_norm_sq<R: Real>(slice: &[R], inv_s: R) -> R {
-                    slice.iter().fold(R::ZERO, |acc, &x| {
-                        let y = x * inv_s;
-                        acc + y * y
-                    })
-                }
-                #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-                if std::is_x86_feature_detected!("fma") {
-                    #[target_feature(enable = "fma")]
-                    unsafe fn scaled_norm_sq_fma<R: Real>(slice: &[R], inv_s: R) -> R {
-                        scaled_norm_sq(slice, inv_s)
+            let tick = std::time::Instant::now();
+            let mut w = h.apply(&v);
+            timing.matvec += tick.elapsed();
+            let a = dot(&w, &v);
+            basis.push(std::mem::take(&mut v));
+            // Project back into the sector first: the projection mixes in components along
+            // the basis, which the full reorthogonalization (twice: classical Gram–Schmidt
+            // needs the second pass) then removes.
+            if let Some(p) = projector
+                && m % opts.reproject_every.max(1) == 0
+            {
+                w = p.apply(&w);
+            }
+            let tick = std::time::Instant::now();
+            reorthogonalize(&mut w, &basis);
+            timing.reorthogonalize += tick.elapsed();
+            // Scaled Euclidean norm so large finite vectors (e.g. entries ~1e200) do not
+            // overflow `dot(&w, &w)` to infinity before taking the square root.
+            let w_max: f64 = w.iter().map(|x| x.to_f64().abs()).fold(0.0, f64::max);
+            if !w_max.is_finite() {
+                return Err("non-finite Lanczos residual vector".into());
+            }
+            let b = if w_max == 0.0 {
+                R::ZERO
+            } else {
+                let s = R::from_f64(w_max);
+                let inv_s = R::ONE / s;
+                let chunks = w.len().div_ceil(CHUNK);
+                let sum_sq = par_map(chunks, w.len(), |c| {
+                    let start = c * CHUNK;
+                    let end = (start + CHUNK).min(w.len());
+                    #[inline(always)]
+                    fn scaled_norm_sq<R: Real>(slice: &[R], inv_s: R) -> R {
+                        slice.iter().fold(R::ZERO, |acc, &x| {
+                            let y = x * inv_s;
+                            acc + y * y
+                        })
                     }
-                    // SAFETY: runtime feature check verified FMA support.
-                    return unsafe { scaled_norm_sq_fma(&w[start..end], inv_s) };
-                }
-                scaled_norm_sq(&w[start..end], inv_s)
-            })
-            .into_iter()
-            .fold(R::ZERO, |acc, x| acc + x);
-            sum_sq.sqrt() * s
+                    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+                    if std::is_x86_feature_detected!("fma") {
+                        #[target_feature(enable = "fma")]
+                        unsafe fn scaled_norm_sq_fma<R: Real>(slice: &[R], inv_s: R) -> R {
+                            scaled_norm_sq(slice, inv_s)
+                        }
+                        // SAFETY: runtime feature check verified FMA support.
+                        return unsafe { scaled_norm_sq_fma(&w[start..end], inv_s) };
+                    }
+                    scaled_norm_sq(&w[start..end], inv_s)
+                })
+                .into_iter()
+                .fold(R::ZERO, |acc, x| acc + x);
+                sum_sq.sqrt() * s
+            };
+            v = w;
+            (a, b)
         };
+        alpha.push(a);
         if !b.to_f64().is_finite() {
             return Err("non-finite Lanczos subdiagonal norm".into());
         }
@@ -2448,7 +2512,7 @@ pub(crate) fn lowest_eigenvalue_timed<R: Real>(
         if !a.to_f64().is_finite() {
             return Err("non-finite Lanczos tridiagonal matrix".into());
         }
-        let (values, last_row) = tridiagonal_ritz(&alpha, &beta)?;
+        let (values, last_row, first_row) = tridiagonal_ritz(&alpha, &beta)?;
         if values.iter().any(|x| !x.to_f64().is_finite()) {
             return Err("non-finite Lanczos Ritz value".into());
         }
@@ -2480,6 +2544,13 @@ pub(crate) fn lowest_eigenvalue_timed<R: Real>(
         let converged = residual.is_finite() && (residual <= floor || b.to_f64() <= floor);
         best = Some(Eigenvalue {
             value: theta,
+            start_overlap: values
+                .iter()
+                .zip(&first_row)
+                .filter(|(v, _)| (**v - theta).abs().to_f64() <= floor)
+                .map(|(_, weight)| weight.to_f64().powi(2))
+                .sum::<f64>()
+                .min(1.0),
             error: bound.max(floor),
             residual,
             gap,
@@ -2490,8 +2561,9 @@ pub(crate) fn lowest_eigenvalue_timed<R: Real>(
             break;
         }
         beta.push(b);
-        scale(&mut w, R::ONE / b);
-        v = w;
+        if gpu.is_none() {
+            scale(&mut v, R::ONE / b);
+        }
     }
     best.ok_or_else(|| "no Lanczos step was taken".to_string())
 }
@@ -2516,7 +2588,7 @@ mod tests {
 
     #[test]
     fn ritz_values_and_residual_weights_of_a_three_site_chain() {
-        let (values, last) = tridiagonal_ritz(&[Dd::ZERO; 3], &[Dd::ONE; 2]).unwrap();
+        let (values, last, _) = tridiagonal_ritz(&[Dd::ZERO; 3], &[Dd::ONE; 2]).unwrap();
         let mut pairs: Vec<_> = values.into_iter().zip(last).collect();
         pairs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
         let root_two = Dd::from_f64(2.0).sqrt();
@@ -2615,6 +2687,8 @@ mod tests {
             flips: Vec::new(),
         };
         let block = BlockHamiltonian {
+            device_matrix: Default::default(),
+            standalone: Default::default(),
             basis: &basis,
             diag: vec![1.0; basis.dim()],
             flip_groups: Vec::new(),

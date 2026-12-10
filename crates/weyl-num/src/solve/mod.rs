@@ -32,7 +32,7 @@ pub mod roots;
 use crate::cyclotomic::Cyclotomic;
 
 pub use groebner::{
-    GroebnerLimits, dimension, groebner_basis, standard_monomials, verify_groebner,
+    GroebnerLimits, PrimeEngine, dimension, groebner_basis, standard_monomials, verify_groebner,
 };
 pub use modular::{ModularReport, groebner_modular};
 pub use poly::{Monomial, Poly};
@@ -140,6 +140,8 @@ pub enum SolveError {
         expected: usize,
         expected_n: u32,
     },
+    #[error("the external Gröbner engine failed: {0}")]
+    Engine(String),
     #[error("internal error: {0}")]
     Internal(String),
 }
@@ -257,7 +259,9 @@ impl Search<'_> {
     /// The reduced Gröbner basis: through modular images where that yields a basis that
     /// passes the exact check, otherwise by exact arithmetic.
     fn basis(&mut self, generators: &[Poly]) -> Result<Vec<Poly>, SolveError> {
-        if let Some((basis, report)) = groebner_modular(generators, self.limits) {
+        if let Some((basis, report)) =
+            groebner_modular(generators, self.limits).map_err(SolveError::Engine)?
+        {
             self.modular.0 += 1;
             self.modular.1 = self.modular.1.max(report.primes.len());
             self.modular.2 += report.discarded.len();
@@ -1023,7 +1027,10 @@ mod tests {
         )));
         // When the Gröbner basis is out of reach the search over small supports takes
         // over and says that it is incomplete.
-        let tiny = GroebnerLimits { max_reductions: 0 };
+        let tiny = GroebnerLimits {
+            max_reductions: 0,
+            ..GroebnerLimits::default()
+        };
         let cyclic = [
             poly(1, 3, &[(1, &[1, 0, 0]), (1, &[0, 1, 0]), (1, &[0, 0, 1])]),
             poly(1, 3, &[(1, &[1, 1, 0]), (1, &[0, 1, 1]), (1, &[1, 0, 1])]),

@@ -94,6 +94,12 @@ fn lanczos_step(c: &mut Criterion) {
     group.sample_size(20);
     // The matrix-vector product of one step, vacuum sector, momentum 0, double-double.
     group.bench_function("step_L10_W2_dd", |b| b.iter(|| h.apply(&v)));
+    // Includes the two reorthogonalization passes and the host Ritz solve.
+    group.bench_function("solve_L10_W2_dd", |b| {
+        b.iter(|| {
+            weyl_oracle::ed::lowest_eigenvalue(&h, v.clone(), None, &Default::default()).unwrap()
+        })
+    });
     group.finish();
 }
 

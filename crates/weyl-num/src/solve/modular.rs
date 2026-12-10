@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use num_bigint::{BigInt, BigUint};
 use num_traits::{One, Zero};
 
-use super::groebner::{GroebnerLimits, verify_groebner};
+use super::groebner::{GroebnerLimits, PrimeEngine, verify_groebner};
 use super::poly::{Monomial, Poly};
 use crate::cyclotomic::{Cyclotomic, totient};
 use crate::fp::{is_prime_u64, mod_inv_u64};
@@ -306,6 +306,243 @@ fn inverse_vandermonde(nodes: &[u64], p: u64) -> Vec<Vec<u64>> {
     a.into_iter().map(|row| row[d..].to_vec()).collect()
 }
 
+/// The input file `msolve` reads: the variable names, the characteristic, then the
+/// polynomials separated by commas. Variables are `v0, v1, …` in the order of
+/// [`Monomial`], so `msolve`'s graded reverse lexicographic order is ours.
+fn msolve_input(generators: &[FpPoly], vars: usize, p: u64) -> String {
+    let names: Vec<String> = (0..vars).map(|i| format!("v{i}")).collect();
+    let polys: Vec<String> = generators
+        .iter()
+        .map(|g| {
+            g.0.iter()
+                .rev()
+                .map(|(m, c)| {
+                    let mut term = c.to_string();
+                    for (i, &e) in m.0.iter().enumerate() {
+                        if e > 0 {
+                            term.push_str(&format!("*v{i}^{e}"));
+                        }
+                    }
+                    term
+                })
+                .collect::<Vec<_>>()
+                .join("+")
+        })
+        .collect();
+    format!("{}\n{p}\n{}\n", names.join(","), polys.join(",\n"))
+}
+
+/// Read the reduced Gröbner basis `msolve -g 2` prints: comment lines starting with
+/// `#` (one names the variable order), then `[g1,\n g2, …]:`, coefficients in `F_p`.
+fn parse_msolve(text: &str, vars: usize, p: u64) -> Result<Vec<FpPoly>, String> {
+    let expected: Vec<String> = (0..vars).map(|i| format!("v{i}")).collect();
+    let mut body = String::new();
+    let mut order_seen = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(comment) = line.strip_prefix('#') {
+            if let Some(order) = comment.trim().strip_prefix("variable order:") {
+                let found: Vec<&str> = order.split(',').map(str::trim).collect();
+                if found != expected.iter().map(String::as_str).collect::<Vec<_>>() {
+                    return Err(format!("msolve reordered the variables: {}", order.trim()));
+                }
+                order_seen = true;
+            }
+            continue;
+        }
+        body.push_str(line);
+    }
+    if !order_seen && body != "[1]:" {
+        return Err("msolve printed no variable order".into());
+    }
+    let inner = body
+        .strip_prefix('[')
+        .and_then(|b| b.strip_suffix("]:"))
+        .ok_or_else(|| format!("unexpected msolve output `{body}`"))?;
+    let reduce = |digits: &str| -> Result<u64, String> {
+        digits
+            .parse::<u128>()
+            .map(|c| (c % u128::from(p)) as u64)
+            .map_err(|_| format!("bad msolve coefficient `{digits}`"))
+    };
+    let mut basis = Vec::new();
+    for element in inner.split(',') {
+        let element = element.trim();
+        let mut poly = FpPoly(BTreeMap::new());
+        // Signed terms: `msolve` prints residues, but a sign is read too.
+        let mut terms: Vec<(bool, String)> = Vec::new();
+        for ch in element.chars() {
+            match ch {
+                '+' | '-' => terms.push((ch == '-', String::new())),
+                c if c.is_whitespace() => {}
+                c => {
+                    if terms.is_empty() {
+                        terms.push((false, String::new()));
+                    }
+                    terms.last_mut().expect("pushed").1.push(c);
+                }
+            }
+        }
+        for (negative, term) in terms {
+            if term.is_empty() {
+                return Err(format!("empty term in msolve output `{element}`"));
+            }
+            let mut coefficient = 1u64;
+            let mut exponents = vec![0u16; vars];
+            for factor in term.split('*') {
+                if let Some(rest) = factor.strip_prefix('v') {
+                    let (index, exponent) = rest.split_once('^').unwrap_or((rest, "1"));
+                    let index: usize = index
+                        .parse()
+                        .ok()
+                        .filter(|&i| i < vars)
+                        .ok_or_else(|| format!("unknown variable `{factor}` from msolve"))?;
+                    let exponent: u16 = exponent
+                        .parse()
+                        .map_err(|_| format!("bad exponent `{factor}` from msolve"))?;
+                    exponents[index] += exponent;
+                } else {
+                    coefficient = mul(coefficient, reduce(factor)?, p);
+                }
+            }
+            if negative {
+                coefficient = (p - coefficient) % p;
+            }
+            let entry = poly.0.entry(Monomial(exponents)).or_insert(0);
+            *entry = (*entry + coefficient) % p;
+        }
+        poly.0.retain(|_, c| *c != 0);
+        if poly.0.is_empty() {
+            return Err(format!("msolve printed a zero element `{element}`"));
+        }
+        basis.push(poly.monic(p));
+    }
+    basis.sort_by(|a, b| a.leading().map(|l| l.0).cmp(&b.leading().map(|l| l.0)));
+    Ok(basis)
+}
+
+/// The reduced Gröbner basis over `F_p` computed by an external `msolve` process.
+fn groebner_msolve(
+    generators: &[FpPoly],
+    vars: usize,
+    p: u64,
+    wall_ms: u64,
+) -> Result<Vec<FpPoly>, String> {
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    if p >= 1 << 31 {
+        return Err(format!("msolve needs a characteristic below 2^31, not {p}"));
+    }
+    let generators: Vec<FpPoly> = generators
+        .iter()
+        .filter(|g| !g.0.is_empty())
+        .cloned()
+        .collect();
+    // `msolve` does not terminate on a zero generator; constants need no engine.
+    if generators.is_empty() {
+        return Ok(Vec::new());
+    }
+    if generators
+        .iter()
+        .any(|g| g.0.keys().all(|m| m.degree() == 0))
+    {
+        return Ok(vec![FpPoly(BTreeMap::from([(Monomial(vec![0; vars]), 1)]))]);
+    }
+    let program = std::env::var("WEYL_MSOLVE")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "msolve".into());
+    // A fresh directory only this user can enter: creation fails rather than reuse a path
+    // someone else prepared, so neither file can be pre-planted or swapped.
+    let dir = {
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        let mut attempt = 0u32;
+        loop {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.subsec_nanos());
+            let dir = std::env::temp_dir().join(format!(
+                "weyl-msolve-{}-{}-{nanos:08x}",
+                std::process::id(),
+                CALLS.fetch_add(1, Ordering::Relaxed)
+            ));
+            match builder.create(&dir) {
+                Ok(()) => break dir,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 16 => {
+                    attempt += 1;
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "create a private msolve directory {}: {e}",
+                        dir.display()
+                    ));
+                }
+            }
+        }
+    };
+    struct Cleanup<'a>(&'a std::path::Path);
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(self.0);
+        }
+    }
+    let _cleanup = Cleanup(&dir);
+    let input = dir.join("input");
+    let output = dir.join("output");
+    {
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&input)
+            .and_then(|mut f| f.write_all(msolve_input(&generators, vars, p).as_bytes()))
+            .map_err(|e| format!("write the msolve input {}: {e}", input.display()))?;
+    }
+    let mut child = Command::new(&program)
+        .args(["-g", "2", "-t", "1", "-f"])
+        .arg(&input)
+        .arg("-o")
+        .arg(&output)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("start msolve `{program}`: {e}"))?;
+    let deadline = Instant::now() + Duration::from_millis(wall_ms);
+    let status = loop {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|e| format!("wait for msolve: {e}"))?
+        {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("msolve did not finish within {wall_ms} ms"));
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    if !status.success() {
+        return Err(format!("msolve exited with {status}"));
+    }
+    let text = std::fs::read_to_string(&output)
+        .map_err(|e| format!("read the msolve output {}: {e}", output.display()))?;
+    parse_msolve(&text, vars, p)
+}
+
+/// Why the image at a prime gave no basis.
+enum Halt {
+    /// The reduction limit of the built-in engine.
+    Limit,
+    /// The external engine failed.
+    Engine(String),
+}
+
 /// The shape of a basis: the monomials of every element, leading one last.
 type Shape = Vec<Vec<Monomial>>;
 
@@ -319,8 +556,9 @@ fn basis_at_prime(
     generators: &[Poly],
     n: u32,
     p: u64,
+    vars: usize,
     limits: GroebnerLimits,
-) -> Result<Option<(Shape, Coordinates)>, ()> {
+) -> Result<Option<(Shape, Coordinates)>, Halt> {
     let roots = primitive_roots(n, p);
     let mut images: Vec<Vec<FpPoly>> = Vec::with_capacity(roots.len());
     for &omega in &roots {
@@ -331,7 +569,12 @@ fn basis_at_prime(
         else {
             return Ok(None);
         };
-        images.push(groebner_fp(&embedded, p, limits).ok_or(())?);
+        images.push(match limits.engine {
+            PrimeEngine::Builtin => groebner_fp(&embedded, p, limits).ok_or(Halt::Limit)?,
+            PrimeEngine::Msolve { wall_ms } => {
+                groebner_msolve(&embedded, vars, p, wall_ms).map_err(Halt::Engine)?
+            }
+        });
     }
     // All embeddings must agree on which monomials lead; the support of the lifted
     // element is the union of the supports.
@@ -379,15 +622,98 @@ fn basis_at_prime(
     Ok(Some((shape, coordinates)))
 }
 
+/// Macaulay row-space membership over the original coefficient field. Each
+/// pivot is an exact linear combination of monomial multiples of the inputs.
+fn certify_membership(candidate: &[Poly], generators: &[Poly], limit: usize) -> bool {
+    if candidate
+        .iter()
+        .all(|g| g.normal_form(generators).is_zero())
+    {
+        return true;
+    }
+    let mut pivots = BTreeMap::<Monomial, Poly>::new();
+    let reduce = |mut row: Poly, pivots: &BTreeMap<Monomial, Poly>| {
+        let one = Monomial::one(row.vars());
+        while let Some((m, c)) = row.leading() {
+            let Some(pivot) = pivots.get(m) else { break };
+            row.sub_multiple(&c.clone(), &one, pivot);
+        }
+        row
+    };
+    let vars = generators[0].vars();
+    let max_degree = candidate
+        .iter()
+        .chain(generators)
+        .map(Poly::degree)
+        .max()
+        .unwrap_or(0);
+    let mut remaining = limit;
+    // Enumerate multipliers by degree, with a total row budget. A certificate
+    // can require higher degree than the answer (inhomogeneous cancellation).
+    let mut frontier = vec![(Monomial::one(vars), 0)];
+    for degree in 0..=max_degree.saturating_add(1) {
+        for (m, _) in &frontier {
+            for g in generators {
+                if remaining == 0 {
+                    return false;
+                }
+                remaining -= 1;
+                if g.terms().any(|(term, _)| {
+                    term.0
+                        .iter()
+                        .zip(&m.0)
+                        .any(|(a, b)| a.checked_add(*b).is_none())
+                }) {
+                    continue;
+                }
+                let mut multiple = Poly::zero(g.order(), vars);
+                multiple.sub_multiple(&Cyclotomic::one(g.order()), m, g);
+                let row = reduce(multiple, &pivots);
+                if let Some((lm, _)) = row.leading() {
+                    pivots.insert(lm.clone(), row.monic());
+                }
+            }
+        }
+        if candidate
+            .iter()
+            .all(|g| reduce(g.clone(), &pivots).is_zero())
+        {
+            return true;
+        }
+        if degree == max_degree.saturating_add(1) {
+            break;
+        }
+        let mut next = Vec::new();
+        for (m, start) in frontier {
+            for i in start..vars {
+                if next.len() >= remaining / generators.len() {
+                    return false;
+                }
+                let mut product = m.clone();
+                let Some(e) = product.0[i].checked_add(1) else {
+                    return false;
+                };
+                product.0[i] = e;
+                next.push((product, i));
+            }
+        }
+        frontier = next;
+    }
+    false
+}
+
 /// The reduced Gröbner basis of the ideal generated by `generators`, computed through
 /// modular images and verified exactly. `None` if no verified basis was found within the
-/// limits; the caller then computes exactly.
+/// limits; the caller then computes exactly. `Err` if the external engine selected in
+/// `limits` failed.
 pub fn groebner_modular(
     generators: &[Poly],
     limits: GroebnerLimits,
-) -> Option<(Vec<Poly>, ModularReport)> {
+) -> Result<Option<(Vec<Poly>, ModularReport)>, String> {
     let generators: Vec<&Poly> = generators.iter().filter(|g| !g.is_zero()).collect();
-    let first = generators.first()?;
+    let Some(first) = generators.first() else {
+        return Ok(None);
+    };
     let (n, vars) = (first.order(), first.vars());
     let generators: Vec<Poly> = generators.into_iter().cloned().collect();
     let degree = totient(n);
@@ -401,6 +727,8 @@ pub fn groebner_modular(
     let mut residues: Vec<Vec<Vec<BigUint>>> = Vec::new();
     let mut modulus = BigUint::one();
     let mut previous: Option<Vec<Poly>> = None;
+    // Primes `p ≡ 1 (mod n)` below 2^31, downwards from the largest: the bound of the
+    // external engine.
     let mut p = ((1u64 << 31) / u64::from(n)) * u64::from(n) + 1;
     const MAX_PRIMES: usize = 48;
     let is_bad_prime = |prime: u64| -> bool {
@@ -417,7 +745,10 @@ pub fn groebner_modular(
         })
     };
     while report.primes.len() + report.discarded.len() < MAX_PRIMES {
-        p += u64::from(n);
+        p = match p.checked_sub(u64::from(n)) {
+            Some(next) if next > u64::from(n) => next,
+            _ => return Ok(None),
+        };
         if !is_prime_u64(p) {
             continue;
         }
@@ -425,7 +756,12 @@ pub fn groebner_modular(
             report.discarded.push(p);
             continue;
         }
-        let Some((new_shape, coordinates)) = basis_at_prime(&generators, n, p, limits).ok()? else {
+        let image = match basis_at_prime(&generators, n, p, vars, limits) {
+            Ok(image) => image,
+            Err(Halt::Limit) => return Ok(None),
+            Err(Halt::Engine(e)) => return Err(e),
+        };
+        let Some((new_shape, coordinates)) = image else {
             report.discarded.push(p);
             continue;
         };
@@ -459,7 +795,7 @@ pub fn groebner_modular(
                         shape = None;
                         previous = None;
                         // Use this prime as the new start.
-                        p -= u64::from(n);
+                        p += u64::from(n);
                     } else {
                         report.discarded.push(p);
                     }
@@ -544,17 +880,15 @@ pub fn groebner_modular(
                 // `verify_groebner` establishes ⟨generators⟩ ⊆ ⟨candidate⟩. Certify the
                 // reverse inclusion ⟨candidate⟩ ⊆ ⟨generators⟩ so an unlucky-prime strict
                 // overideal (such as `[1]` or `{x², z}`) can never be accepted.
-                let exact_match = crate::solve::groebner::groebner_basis(&generators, limits)
-                    .is_some_and(|exact| candidate.iter().all(|c| c.normal_form(&exact).is_zero()));
-                if exact_match {
-                    return Some((candidate, report));
+                if certify_membership(&candidate, &generators, limits.max_reductions) {
+                    return Ok(Some((candidate, report)));
                 }
-                return None;
+                return Ok(None);
             }
         }
         previous = Some(candidate);
     }
-    None
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -611,14 +945,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_modular_basis_is_the_exact_basis() {
-        // Rational coefficients with growth; coefficients in Q(i) and Q(ζ₃), where a
-        // single embedding per prime would lift to something else.
+    /// Rational coefficients with growth; coefficients in Q(i) and Q(ζ₃), where a single
+    /// embedding per prime would lift to something else; the unit ideal.
+    fn systems() -> Vec<Vec<Poly>> {
         let i = Cyclotomic::root(4, 1);
         let w = Cyclotomic::root(3, 1);
         let third = |n| Cyclotomic::from_rational(n, Rational::new_i64(1, 3).unwrap());
-        let systems: Vec<Vec<Poly>> = vec![
+        vec![
             // cyclic-3
             vec![
                 poly(
@@ -687,10 +1020,15 @@ mod tests {
                 poly(4, 1, &[(int(4, 1), &[1])]),
                 poly(4, 1, &[(int(4, 1), &[1]), (i.clone(), &[])]),
             ],
-        ];
-        for (k, system) in systems.iter().enumerate() {
+        ]
+    }
+
+    #[test]
+    fn the_modular_basis_is_the_exact_basis() {
+        for (k, system) in systems().iter().enumerate() {
             let exact = groebner_basis(system, GroebnerLimits::default()).unwrap();
             let (modular, report) = groebner_modular(system, GroebnerLimits::default())
+                .unwrap()
                 .unwrap_or_else(|| panic!("system {k}"));
             assert_eq!(modular, exact, "system {k}");
             assert_eq!(report.embeddings, totient(system[0].order()));
@@ -703,17 +1041,133 @@ mod tests {
 
     #[test]
     fn an_unlucky_prime_is_set_aside() {
-        // 2147483659 is the first prime the search uses for n = 1. With it as a
+        // 2^31 − 1 is the first prime the search uses for n = 1. With it as a
         // coefficient, the leading monomials of the image differ there.
-        let unlucky = 2_147_483_659i64;
+        let unlucky = 2_147_483_647i64;
         assert!(is_prime_u64(unlucky as u64));
         let system = vec![
             poly(1, 2, &[(int(1, unlucky), &[2]), (int(1, 1), &[0, 1])]),
             poly(1, 2, &[(int(1, 1), &[1, 1]), (int(1, -1), &[])]),
         ];
         let exact = groebner_basis(&system, GroebnerLimits::default()).unwrap();
-        let (modular, report) = groebner_modular(&system, GroebnerLimits::default()).unwrap();
+        let (modular, report) = groebner_modular(&system, GroebnerLimits::default())
+            .unwrap()
+            .unwrap();
         assert_eq!(modular, exact);
         assert_eq!(report.discarded, [unlucky as u64]);
+    }
+
+    fn fp(p: u64, terms: &[(u64, &[u16])], vars: usize) -> FpPoly {
+        let mut out = FpPoly(BTreeMap::new());
+        for (c, exps) in terms {
+            let mut m = vec![0u16; vars];
+            m[..exps.len()].copy_from_slice(exps);
+            out.0.insert(Monomial(m), c % p);
+        }
+        out
+    }
+
+    #[test]
+    fn msolve_text_is_read_in_our_order() {
+        // Printed by msolve 0.9.4 for `v0^2+v1*v2-3, v0*v1-v2^2+2*v0, v2^3-v0*v1*v2+5`
+        // over F_65521 with `-g 2`.
+        let p = 65521;
+        let printed = "#Reduced Groebner basis data\n#---\n#field characteristic: 65521\n\
+            #variable order:       v0, v1, v2\n\
+            #monomial order:       graded reverse lexicographical\n\
+            #length of basis:      6 elements sorted by increasing leading monomials\n#---\n\
+            [1*v0^1*v2^1+32763,\n1*v1^2+52418*v2^2+2*v1^1+32758,\n1*v0^1*v1^1+65520*v2^2+2*v0^1,\n\
+            1*v0^2+1*v1^1*v2^1+65518,\n1*v2^3+32763*v1^1+5,\n1*v1^1*v2^2+32758*v0^1+65518*v2^1]:\n";
+        let generators = [
+            fp(p, &[(1, &[2]), (1, &[0, 1, 1]), (p - 3, &[])], 3),
+            fp(p, &[(1, &[1, 1]), (p - 1, &[0, 0, 2]), (2, &[1])], 3),
+            fp(p, &[(1, &[0, 0, 3]), (p - 1, &[1, 1, 1]), (5, &[])], 3),
+        ];
+        let parsed = parse_msolve(printed, 3, p).unwrap();
+        let builtin = groebner_fp(&generators, p, GroebnerLimits::default()).unwrap();
+        assert_eq!(parsed, builtin);
+        assert_eq!(
+            parse_msolve("[1]:\n", 2, p).unwrap(),
+            [fp(p, &[(1, &[])], 2)]
+        );
+        assert!(parse_msolve("#variable order: v1, v0\n[1*v0^1]:\n", 2, p).is_err());
+        assert!(parse_msolve("[1*v7^1]:\n#variable order: v0\n", 1, p).is_err());
+        let input = msolve_input(&generators[..1], 3, p);
+        assert_eq!(input, "v0,v1,v2\n65521\n1*v0^2+1*v1^1*v2^1+65518\n");
+    }
+
+    /// `msolve` as the engine when `WEYL_MSOLVE` is set; a program that does not run then
+    /// fails the test instead of skipping it.
+    fn msolve_engine() -> Option<GroebnerLimits> {
+        std::env::var("WEYL_MSOLVE")
+            .ok()
+            .filter(|v| !v.is_empty())?;
+        Some(GroebnerLimits {
+            engine: PrimeEngine::Msolve { wall_ms: 60_000 },
+            ..GroebnerLimits::default()
+        })
+    }
+
+    #[test]
+    fn msolve_images_give_the_exact_basis() {
+        let Some(limits) = msolve_engine() else {
+            eprintln!("skipped: set WEYL_MSOLVE to an msolve binary");
+            return;
+        };
+        for (k, system) in systems().iter().enumerate() {
+            let exact = groebner_basis(system, GroebnerLimits::default()).unwrap();
+            let (builtin, builtin_report) = groebner_modular(system, GroebnerLimits::default())
+                .unwrap()
+                .unwrap();
+            let (external, report) = groebner_modular(system, limits)
+                .unwrap()
+                .unwrap_or_else(|| panic!("system {k}"));
+            assert_eq!(external, exact, "system {k}");
+            assert_eq!(builtin, exact, "system {k}");
+            assert_eq!(report, builtin_report, "the same primes, set aside alike");
+        }
+        // Image by image the two engines agree, at the first usable primes.
+        for system in systems() {
+            let (n, vars) = (system[0].order(), system[0].vars());
+            let mut p = ((1u64 << 31) / u64::from(n)) * u64::from(n) + 1;
+            let mut checked = 0;
+            while checked < 3 {
+                p -= u64::from(n);
+                if !is_prime_u64(p) {
+                    continue;
+                }
+                for omega in primitive_roots(n, p) {
+                    let Some(image) = system
+                        .iter()
+                        .map(|g| embed_poly(g, omega, p))
+                        .collect::<Option<Vec<_>>>()
+                    else {
+                        continue;
+                    };
+                    let builtin = groebner_fp(&image, p, GroebnerLimits::default()).unwrap();
+                    let external = groebner_msolve(&image, vars, p, 60_000).unwrap();
+                    assert_eq!(external, builtin, "p = {p}, ω = {omega}");
+                }
+                checked += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn a_failing_engine_is_an_error_not_a_fallback() {
+        let system = &systems()[0];
+        let image: Vec<FpPoly> = system
+            .iter()
+            .map(|g| embed_poly(g, 1, 2_147_483_647).unwrap())
+            .collect();
+        // Above the characteristic msolve accepts.
+        assert!(groebner_msolve(&image, 3, 2_147_483_659, 1000).is_err());
+        // Degenerate inputs never reach the process.
+        assert_eq!(groebner_msolve(&[], 3, 65521, 1000).unwrap(), []);
+        let unit = fp(65521, &[(4, &[])], 3);
+        assert_eq!(
+            groebner_msolve(&[unit], 3, 65521, 1000).unwrap(),
+            [fp(65521, &[(1, &[])], 3)]
+        );
     }
 }

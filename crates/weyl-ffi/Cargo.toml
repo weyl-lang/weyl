@@ -31,6 +31,8 @@ hdf5 = []
 itensor = ["dep:cxx", "dep:cxx-build"]
 
 [dependencies]
+wgpu.workspace = true
+bytemuck = "1"
 serde.workspace = true
 libloading = { version = "0.8.9", optional = true }
 serde_json.workspace = true

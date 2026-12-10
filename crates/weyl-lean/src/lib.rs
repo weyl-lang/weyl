@@ -160,12 +160,17 @@ pub fn check_theorem(
                 let translation = translate::translate_claim(theorem, claim)?;
                 let mut sandbox =
                     Sandbox::new(project, &theorem.name, translation.statement, budget);
-                let _ = sandbox.apply_tactic(&source);
-                let outcome = sandbox.check()?;
+                let outcome = match sandbox.apply_tactic(&source)? {
+                    prove::GoalState::Error(reason) => Outcome::Rejected {
+                        reason: format!("{path}: {reason}"),
+                    },
+                    prove::GoalState::Open(goals) => Outcome::Open { goals },
+                    prove::GoalState::Closed => sandbox.check()?,
+                };
                 let report = prove::ProofReport {
                     policy: format!("lean-file:{path}"),
                     outcome: outcome.clone(),
-                    tactics: vec![format!("-- external proof: {path}")],
+                    tactics: vec![source],
                     log: sandbox.log().clone(),
                 };
                 if matches!(outcome, Outcome::Proved { .. }) {

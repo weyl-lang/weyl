@@ -228,7 +228,10 @@ fn lean_agrees_with_the_kernel_on_instances() {
             .collect::<Vec<_>>(),
         [(1, 0), (0, 1)]
     );
-    assert!(comparisons.iter().all(|c| c.disagreement.is_none()));
+    assert!(
+        comparisons.iter().all(|c| c.disagreement.is_none()),
+        "{comparisons:?}"
+    );
     let theorem = library::boundary_is_the_vacuum();
     let comparisons = compare_instances(&project, &theorem, Some(&["S₃"])).unwrap();
     // A_H = Ω only for H = G... and not even then: Ω is supported on trivial flux.
@@ -609,4 +612,72 @@ fn batches_independent_files_and_preserves_failure_diagnostics() {
     let outputs = weyl_lean::prove::verify_batch(&project, &[good(3), bad]).unwrap();
     assert!(outputs[0].success);
     assert_eq!(outputs[1], direct);
+}
+
+#[test]
+fn external_tactic_proves_the_parsed_claim_or_reports_its_error() {
+    let Some(project) = lean() else { return };
+    let check = |file| {
+        let path = format!("{}/tests/{file}", env!("CARGO_MANIFEST_DIR"));
+        let source = format!(
+            "theorem external:\n  for all G : finite group\n  claim for all g, h ∈ G: F[g, h] = F[g, h]\n  by lean \"{path}\""
+        );
+        let theorem = weyl_lean::parse::parse_theorem(&source, "external").unwrap();
+        let TheoremStatus::Checked(mut claims) = check_theorem(
+            &project,
+            &theorem,
+            ProofBudget::default(),
+            None,
+            &mut |_| panic!("external proof called the proposer"),
+        )
+        .unwrap() else {
+            panic!("claim did not reach Lean")
+        };
+        assert_eq!(claims.len(), 1);
+        claims.pop().unwrap().1
+    };
+    let ClaimStatus::Proved(report) = check("external_reflexive.lean") else {
+        panic!("external proof failed")
+    };
+    assert!(
+        matches!(report.outcome, Outcome::Proved { ref axioms, .. } if axioms.is_empty()),
+        "{report:?}"
+    );
+    assert_eq!(report.log.entries.last().unwrap().tool, "lean_check");
+    let ClaimStatus::Unproved(report) = check("external_invalid.lean") else {
+        panic!("invalid tactic was accepted")
+    };
+    assert!(
+        matches!(report.outcome, Outcome::Rejected { ref reason } if reason.contains("missing_external_lemma") && reason.contains("external_invalid.lean")),
+        "{report:?}"
+    );
+}
+
+#[test]
+fn milestone_l3_kernel_checks_centralizer_duality() {
+    let Some(project) = lean() else { return };
+    let names = [
+        "WeylLib.CharacterTable.ofRepresentations",
+        "WeylLib.CentralizerCharacters.col_orth",
+        "WeylLib.CentralizerCharacters.φ_col_orth",
+        "toric_duality",
+    ]
+    .map(str::to_owned);
+    let mut source = String::from(
+        "import WeylLib.Duality\nopen WeylLib\ntheorem toric_duality (a) :\n  Ribbon.S (toricCode.toDouble.M a) = ∑ b, toricCode.toDouble.Smat b a • toricCode.toDouble.M b :=\n  toricCode.toDouble.S_M_eq_sum a\n",
+    );
+    for name in &names {
+        source.push_str(&format!("#print axioms {name}\n"));
+    }
+    let output = project.verified(&source, &names, &[]).unwrap();
+    assert!(output.success, "{output:?}");
+    for name in names {
+        let axioms = output.axioms_of(&name).unwrap();
+        assert!(
+            axioms
+                .iter()
+                .all(|ax| STANDARD_AXIOMS.contains(&ax.as_str())),
+            "{name}: {axioms:?}"
+        );
+    }
 }

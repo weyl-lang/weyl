@@ -1,6 +1,8 @@
 //! Angular (three-body) symmetry functions: exact forces and invariances.
 
-use weyl_neural_rt::{Activation, Angular, Atomic, Committee, Configuration, Descriptor, Network};
+use weyl_neural_rt::{
+    Activation, Angular, Atomic, Committee, Configuration, Descriptor, DescriptorCommittee, Network,
+};
 
 fn descriptor() -> Descriptor {
     Descriptor {
@@ -57,10 +59,10 @@ fn network(inputs: usize, salt: f64) -> Network {
     }
 }
 
-fn committee() -> Committee {
+fn committee() -> DescriptorCommittee {
     let descriptor = descriptor();
     let width = descriptor.width(2);
-    let committee = Committee {
+    let committee = DescriptorCommittee {
         name: "three-body".to_string(),
         species: vec!["A".to_string(), "B".to_string()],
         descriptor,
@@ -194,7 +196,7 @@ fn the_energy_is_invariant_under_rotations_translations_and_permutations() {
 fn models_round_trip_and_bad_angular_functions_are_rejected() {
     let committee = committee();
     let back = Committee::from_json(&committee.to_json()).unwrap();
-    assert_eq!(back, committee);
+    assert_eq!(back, Committee::Descriptor(committee.clone()));
     let mut bad = committee.clone();
     bad.descriptor.angular[0].zeta = 0.5;
     assert!(Committee::from_json(&bad.to_json()).is_err());

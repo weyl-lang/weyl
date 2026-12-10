@@ -271,6 +271,17 @@ pub trait ModularTheory {
     /// The Lagrangian algebras, each as multiplicities `K_a` over the anyons.
     fn lagrangian_algebras(&self) -> Vec<Vec<u32>>;
 
+    /// Check a proposed multiplicity vector against the Lagrangian algebras of the theory.
+    fn check_lagrangian_algebra(&self, object: &[u32]) -> Result<(), String> {
+        if self.lagrangian_algebras().iter().any(|a| a == object) {
+            Ok(())
+        } else {
+            Err(format!(
+                "{object:?} is not a Lagrangian algebra of this theory"
+            ))
+        }
+    }
+
     /// The total quantum dimension squared `Σ d_a²`.
     fn global_dim_sq(&self) -> u32 {
         (0..self.n_anyons())
@@ -348,6 +359,14 @@ impl DoubleTopoTheory {
         &self.double
     }
 
+    /// Condensation multiplicities for an untwisted subgroup boundary.
+    pub fn boundary_multiplicities(&self, subgroup: &[u32]) -> Result<Vec<u32>, String> {
+        self.double.multiplicities(
+            subgroup,
+            &weyl_topo::Cocycle::trivial(subgroup.len() as u32),
+        )
+    }
+
     fn as_root(&self, x: &weyl_num::Cyclotomic) -> Option<RootOfUnity> {
         let n = self.double.n;
         (0..n)
@@ -357,6 +376,21 @@ impl DoubleTopoTheory {
 }
 
 impl ModularTheory for DoubleTopoTheory {
+    fn check_lagrangian_algebra(&self, object: &[u32]) -> Result<(), String> {
+        self.double.check_modular_invariant(object)?;
+        let ring = weyl_rep::FusionRing::quantum_double(&self.double)?;
+        ring.check_lagrangian(&ring.object(object))?;
+        let algebras = self.double.lagrangian_algebras()?;
+        if algebras.iter().any(|a| a.multiplicities == object) {
+            Ok(())
+        } else {
+            Err(format!(
+                "{object:?} is not among the {} enumerated Lagrangian algebras",
+                algebras.len()
+            ))
+        }
+    }
+
     fn n_anyons(&self) -> usize {
         self.double.n_anyons()
     }

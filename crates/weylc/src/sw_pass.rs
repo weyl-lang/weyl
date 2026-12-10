@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use weyl_canonical::{CRational, FermiPoly, OperatorAlgebra};
 use weyl_hir::{
     EffectiveHamiltonian, FermiSwModel, NodeState, PassNode, ReducedForm, fermi_poly as to_poly,
-    fermi_terms, format_fermi_terms,
+    fermi_terms, format_fermi_terms, mixed_poly, mixed_terms,
 };
 use weyl_mcp::{OracleTelemetry, TelemetryRecord};
 use weyl_num::Rational;
@@ -297,6 +297,13 @@ pub struct SwExpandParams {
 
 pub struct SwExpandPass;
 
+fn bose_of(term: &weyl_hir::FermiTerm) -> Vec<(u32, u16, u16)> {
+    term.bose
+        .iter()
+        .map(|b| (b.mode, b.create, b.annihilate))
+        .collect()
+}
+
 /// Export scalar coefficient functions together with the operators they multiply.
 /// Reduced Hermitian bases use one real kernel per basis element. Without a
 /// reduction, real and imaginary monomial components form the operator basis.
@@ -316,6 +323,11 @@ fn coefficient_kernels(effective: &EffectiveHamiltonian, err: &Err) -> Vec<weyl_
                     source: effective.name.to_string(),
                     label,
                     modes: effective.modes.iter().map(ToString::to_string).collect(),
+                    bose_modes: effective
+                        .bose_modes
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect(),
                     terms: operator,
                 },
                 vars,
@@ -348,6 +360,7 @@ fn coefficient_kernels(effective: &EffectiveHamiltonian, err: &Err) -> Vec<weyl_
                     .map(|term| FermionMonomial {
                         create: term.create.clone(),
                         annihilate: term.annihilate.clone(),
+                        bose: bose_of(term),
                         re: term.re.clone(),
                         im: term.im.clone(),
                     })
@@ -356,7 +369,7 @@ fn coefficient_kernels(effective: &EffectiveHamiltonian, err: &Err) -> Vec<weyl_
             })
             .collect();
     }
-    type MonomialComponent = (Vec<u32>, Vec<u32>, bool);
+    type MonomialComponent = (Vec<u32>, Vec<u32>, Vec<(u32, u16, u16)>, bool);
     type Coefficients = Vec<(Vec<u32>, Rational)>;
     let mut basis: BTreeMap<MonomialComponent, Coefficients> = BTreeMap::new();
     for (exponent, terms) in &effective.terms {
@@ -364,7 +377,12 @@ fn coefficient_kernels(effective: &EffectiveHamiltonian, err: &Err) -> Vec<weyl_
             for (imaginary, coefficient) in [(false, &term.re), (true, &term.im)] {
                 if !coefficient.is_zero() {
                     basis
-                        .entry((term.create.clone(), term.annihilate.clone(), imaginary))
+                        .entry((
+                            term.create.clone(),
+                            term.annihilate.clone(),
+                            bose_of(term),
+                            imaginary,
+                        ))
                         .or_default()
                         .push((
                             exponent.iter().map(|e| u32::from(*e)).collect(),
@@ -377,23 +395,26 @@ fn coefficient_kernels(effective: &EffectiveHamiltonian, err: &Err) -> Vec<weyl_
     basis
         .into_iter()
         .enumerate()
-        .map(|(index, ((create, annihilate, imaginary), coefficients))| {
-            let (re, im) = if imaginary {
-                (Rational::zero(), Rational::from_i64(1))
-            } else {
-                (Rational::from_i64(1), Rational::zero())
-            };
-            make(
-                format!("monomial_{index}"),
-                vec![FermionMonomial {
-                    create,
-                    annihilate,
-                    re,
-                    im,
-                }],
-                coefficients,
-            )
-        })
+        .map(
+            |(index, ((create, annihilate, bose, imaginary), coefficients))| {
+                let (re, im) = if imaginary {
+                    (Rational::zero(), Rational::from_i64(1))
+                } else {
+                    (Rational::from_i64(1), Rational::zero())
+                };
+                make(
+                    format!("monomial_{index}"),
+                    vec![FermionMonomial {
+                        create,
+                        annihilate,
+                        bose,
+                        re,
+                        im,
+                    }],
+                    coefficients,
+                )
+            },
+        )
         .collect()
 }
 
@@ -416,6 +437,16 @@ impl Pass for SwExpandPass {
         };
         // A plan may stop early, never go beyond what the program's type promises.
         let order = p.order.map_or(model.order, |o| o.clamp(1, model.order));
+        let mut opts = SwOptions {
+            order,
+            ..SwOptions::default()
+        };
+        if let Some(max) = p.max_terms {
+            opts.max_terms = max;
+        }
+        if !model.bose_modes.is_empty() {
+            return run_mixed(node, cx, &model, order, &opts, t0);
+        }
         let problem = SwProblem {
             h0: to_poly(&model.h0),
             perturbations: model
@@ -424,38 +455,11 @@ impl Pass for SwExpandPass {
                 .map(|(name, terms)| (name.clone(), to_poly(terms)))
                 .collect(),
         };
-        let mut opts = SwOptions {
-            order,
-            ..SwOptions::default()
-        };
-        if let Some(max) = p.max_terms {
-            opts.max_terms = max;
-        }
         // Symmetry first: what the group allows on P₀ is fixed before expanding.
         let ground = ground_space_bound(&model);
         let result = match expand(&model, &problem, &opts) {
             Ok(r) => r,
-            Err(err) => {
-                node.state = NodeState::Failed;
-                let code = match err {
-                    SwError::NotHermitian { .. } => DiagCode::E0301,
-                    SwError::Budget { .. } => DiagCode::E0330,
-                    _ => DiagCode::E0412,
-                };
-                return PassOutcome::Failed(
-                    Diagnostic::error(
-                        code,
-                        format!("Schrieffer–Wolff expansion of `{}`: {err}", node.label),
-                    )
-                    .with_help(match err {
-                        SwError::IrrationalSpectrum { .. } => {
-                            "choose couplings of H₀ whose level differences are rational"
-                        }
-                        SwError::Budget { .. } => "lower the order or raise `max_terms`",
-                        _ => "see the premises of T-SW",
-                    }),
-                );
-            }
+            Err(err) => return sw_failure(node, &err),
         };
         let reduced = match model
             .symmetry
@@ -482,12 +486,12 @@ impl Pass for SwExpandPass {
                 );
             }
         };
-        let terms_peak = result.peak_terms;
         let effective = EffectiveHamiltonian {
             name: model.name.clone(),
             vars: result.vars.clone(),
             order,
             modes: model.modes.clone(),
+            bose_modes: Vec::new(),
             terms: result
                 .h_eff
                 .iter()
@@ -500,41 +504,121 @@ impl Pass for SwExpandPass {
                 .collect(),
             reduced,
         };
-        // The node's tag is the remainder actually left: O(order + 1) in the parameters,
-        // preserving any inherited epistemic uncertainty from the input model.
-        node.out_err = Err {
-            trunc: result.trunc(),
-            epi: node.out_err.epi.clone(),
-        };
-        if let Some(obj) = node.params.as_object_mut() {
-            obj.insert("order".into(), serde_json::json!(order));
-            obj.insert(
-                "energy_transfers".into(),
-                serde_json::json!(effective.transfers),
-            );
-        }
-        cx.effective.retain(|e| e.name != effective.name);
-        cx.tir_kernels.retain(|kernel| {
-            !matches!(kernel,
-            weyl_tir::TirKernel::OperatorSeries { operator, .. }
-                if operator.source == effective.name.as_str())
-        });
-        cx.tir_kernels
-            .extend(coefficient_kernels(&effective, &node.out_err));
-        cx.effective.push(effective);
-        node.state = NodeState::Done;
-        let mut rec = TelemetryRecord::done(
-            &cx.run_id,
-            Self::NAME,
-            &node.out_err,
-            t0.elapsed().as_millis() as u64,
+        record(node, cx, effective, result.trunc(), result.peak_terms, t0)
+    }
+}
+
+/// The expansion of a cluster with boson modes, on fermion ⊗ boson words. `H₀` must be
+/// quadratic in the bosons (`ω a†a`) for `ad_{H₀}` to have a finite rational spectrum on
+/// each monomial; the expansion reports an irrational or unbounded spectrum otherwise.
+/// The symmetry reduction and the ground-space bound read the fermion Fock space, so a
+/// mixed cluster's `H_eff` is recorded unreduced.
+fn run_mixed(
+    node: &mut PassNode,
+    cx: &mut PassCx,
+    model: &FermiSwModel,
+    order: u32,
+    opts: &SwOptions,
+    t0: Instant,
+) -> PassOutcome {
+    let problem = SwProblem {
+        h0: mixed_poly(&model.h0),
+        perturbations: model
+            .perturbations
+            .iter()
+            .map(|(name, terms)| (name.clone(), mixed_poly(terms)))
+            .collect(),
+    };
+    let result = match schrieffer_wolff(&problem, opts) {
+        Ok(r) => r,
+        Err(err) => return sw_failure(node, &err),
+    };
+    let effective = EffectiveHamiltonian {
+        name: model.name.clone(),
+        vars: result.vars.clone(),
+        order,
+        modes: model.modes.clone(),
+        bose_modes: model.bose_modes.clone(),
+        terms: result
+            .h_eff
+            .iter()
+            .map(|(e, op)| (e.clone(), mixed_terms(op)))
+            .collect(),
+        transfers: result
+            .transfers
+            .iter()
+            .map(|ts| ts.iter().map(ToString::to_string).collect())
+            .collect(),
+        reduced: None,
+    };
+    record(node, cx, effective, result.trunc(), result.peak_terms, t0)
+}
+
+fn sw_failure(node: &mut PassNode, err: &SwError) -> PassOutcome {
+    node.state = NodeState::Failed;
+    let code = match err {
+        SwError::NotHermitian { .. } => DiagCode::E0301,
+        SwError::Budget { .. } => DiagCode::E0330,
+        _ => DiagCode::E0412,
+    };
+    PassOutcome::Failed(
+        Diagnostic::error(
+            code,
+            format!("Schrieffer–Wolff expansion of `{}`: {err}", node.label),
+        )
+        .with_help(match err {
+            SwError::IrrationalSpectrum { .. } => {
+                "choose couplings of H₀ whose level differences are rational"
+            }
+            SwError::Budget { .. } => "lower the order or raise `max_terms`",
+            _ => "see the premises of T-SW",
+        }),
+    )
+}
+
+/// Record `H_eff`, its remainder and its coefficient kernels on the node and the context.
+fn record(
+    node: &mut PassNode,
+    cx: &mut PassCx,
+    effective: EffectiveHamiltonian,
+    trunc: weyl_types::Trunc,
+    terms_peak: usize,
+    t0: Instant,
+) -> PassOutcome {
+    // The node's tag is the remainder actually left: O(order + 1) in the parameters,
+    // preserving any inherited epistemic uncertainty from the input model.
+    node.out_err = Err {
+        trunc,
+        epi: node.out_err.epi.clone(),
+    };
+    if let Some(obj) = node.params.as_object_mut() {
+        obj.insert("order".into(), serde_json::json!(effective.order));
+        obj.insert(
+            "energy_transfers".into(),
+            serde_json::json!(effective.transfers),
         );
-        rec.ir.layer = "SIR".to_string();
-        rec.ir.terms_peak = terms_peak as u64;
-        rec.ir.clusters = 1;
-        PassOutcome::Done {
-            telemetry: Box::new(rec),
-        }
+    }
+    cx.effective.retain(|e| e.name != effective.name);
+    cx.tir_kernels.retain(|kernel| {
+        !matches!(kernel,
+        weyl_tir::TirKernel::OperatorSeries { operator, .. }
+            if operator.source == effective.name.as_str())
+    });
+    cx.tir_kernels
+        .extend(coefficient_kernels(&effective, &node.out_err));
+    cx.effective.push(effective);
+    node.state = NodeState::Done;
+    let mut rec = TelemetryRecord::done(
+        &cx.run_id,
+        SwExpandPass::NAME,
+        &node.out_err,
+        t0.elapsed().as_millis() as u64,
+    );
+    rec.ir.layer = "SIR".to_string();
+    rec.ir.terms_peak = terms_peak as u64;
+    rec.ir.clusters = 1;
+    PassOutcome::Done {
+        telemetry: Box::new(rec),
     }
 }
 
@@ -570,6 +654,23 @@ impl Pass for SwSpectrumOraclePass {
             };
         };
         let (verdict, report) = weyl_oracle::sw::check_sw_spectrum(model, effective);
+        // The locality criterion is independent of the trace identities: a failure of
+        // either fails the pass; an inconclusive footprint leaves the spectral verdict.
+        let (footprint, footprint_report) = weyl_oracle::sw::check_sw_footprint(model, effective);
+        let footprint_status = match &footprint {
+            Verdict::Pass => "pass",
+            Verdict::Fail(_) => "fail",
+            Verdict::Inconclusive { .. } => "inconclusive",
+        };
+        let footprint_note = match &footprint {
+            Verdict::Inconclusive { reason } => Some(format!("footprint criterion: {reason}")),
+            _ => None,
+        };
+        let verdict = match (verdict, footprint) {
+            (Verdict::Fail(d), _) => Verdict::Fail(d),
+            (_, Verdict::Fail(d)) => Verdict::Fail(d),
+            (v, _) => v,
+        };
         let numerical = if p.reference.to_lowercase().contains("exact diagonalization") {
             let result = (|| -> Result<_, String> {
                 let (_, point) = p
@@ -659,6 +760,13 @@ impl Pass for SwSpectrumOraclePass {
                 "blocks": report.blocks,
                 "largest_block": report.largest_block,
                 "symmetry_weights": report.weights,
+                "manifolds_skipped": report.manifolds_skipped,
+                "footprint": {
+                    "verdict": footprint_status,
+                    "monomials": footprint_report.monomials,
+                    "footprints": footprint_report.footprints,
+                    "largest": footprint_report.largest,
+                },
             })),
             precision: Some(format!("exact modulo {} prime(s)", report.primes)),
             size_l: None,
@@ -682,6 +790,7 @@ impl Pass for SwSpectrumOraclePass {
             Verdict::Inconclusive { reason } => rec.hints.push(reason.clone()),
             Verdict::Pass => {}
         }
+        rec.hints.extend(footprint_note);
         cx.verdicts.push((Self::NAME.to_string(), verdict.clone()));
         if let Verdict::Fail(diag) = verdict {
             node.state = NodeState::Failed;
@@ -702,7 +811,7 @@ pub fn format_effective(effective: &EffectiveHamiltonian) -> String {
         out.push_str(&format!(
             "  {} · [{}]\n",
             effective.format_monomial(exponent),
-            format_fermi_terms(terms, &effective.modes)
+            format_fermi_terms(terms, &effective.modes, &effective.bose_modes)
         ));
     }
     if let Some(r) = &effective.reduced {
@@ -740,7 +849,7 @@ pub fn format_effective(effective: &EffectiveHamiltonian) -> String {
             out.push_str(&format!(
                 "    O{} = {}{label}\n",
                 k + 1,
-                format_fermi_terms(op, &effective.modes)
+                format_fermi_terms(op, &effective.modes, &effective.bose_modes)
             ));
         }
         if let Some(g) = &r.ground_space {

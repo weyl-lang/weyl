@@ -39,7 +39,15 @@ fn neural_session_keeps_policy_fixed_and_replays_evaluator_provenance() {
         serde_json::from_str(include_str!("../../../examples/neural_configurations.json")).unwrap();
     let source =
         json!({ "neural": { "runtime": runtime, "configurations": configurations } }).to_string();
-    let mut session = McpSession::new("neural.json", &source, SessionBudget::default()).unwrap();
+    let mut session = McpSession::new(
+        "neural.json",
+        &source,
+        SessionBudget {
+            wall_minutes: 1,
+            ..SessionBudget::default()
+        },
+    )
+    .unwrap();
     let log = Shared::default();
     session.log_to(Box::new(log.clone())).unwrap();
     let graph = session.call_tool("weyl.graph.inspect", &json!({})).unwrap();
@@ -80,6 +88,13 @@ fn neural_session_keeps_policy_fixed_and_replays_evaluator_provenance() {
     assert_eq!(
         telemetry["neural"]["results"][0]["evaluation"]["provenance"]["Fallback"]["name"],
         "morse-reference"
+    );
+    // A sub-minute remainder can still run another action with the default budget.
+    action["budget"] = json!({});
+    action["plan"][0]["params"]["indices"] = json!([0]);
+    assert_eq!(
+        session.call_tool("weyl.schedule.submit", &action).unwrap()["result"]["status"],
+        "ok"
     );
     let replayed = replay(log.0.lock().unwrap().as_slice()).unwrap();
     assert_eq!(replayed[0].result, response["result"]);

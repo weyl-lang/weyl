@@ -41,7 +41,7 @@
 //! variety lies outside all pieces. With the pieces prime, the radical of the input is
 //! their intersection.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::SolveError;
 use super::factor::{factor_multivariate, factor_univariate};
@@ -500,7 +500,9 @@ impl Engine {
         if generators.iter().all(Poly::is_zero) {
             return Ok(Vec::new());
         }
-        if let Some((basis, report)) = groebner_modular(generators, self.limits) {
+        if let Some((basis, report)) =
+            groebner_modular(generators, self.limits).map_err(SolveError::Engine)?
+        {
             self.modular.0 += 1;
             self.modular.1 = self.modular.1.max(report.primes.len());
             self.modular.2 += report.discarded.len();
@@ -1043,28 +1045,184 @@ pub fn decompose(
     })
 }
 
-/// How a finite group of permutations of the unknowns acts on a list of ideals.
+/// A finite group acting linearly on the unknowns. Element `k` sends `x_i` to
+/// `Σ_j matrices[k][i][j] x_j`, so a polynomial `f` becomes `f(M_k x)`. A permutation of
+/// the unknowns is the case of permutation matrices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinearAction {
+    pub matrices: Vec<Vec<Vec<Cyclotomic>>>,
+}
+
+impl LinearAction {
+    /// `permutations[k][i]` is the unknown that `x_i` becomes under element `k`.
+    pub fn from_permutations(n: u32, vars: usize, permutations: &[Vec<usize>]) -> Self {
+        let matrices = permutations
+            .iter()
+            .map(|permutation| {
+                (0..vars)
+                    .map(|i| {
+                        (0..vars)
+                            .map(|j| {
+                                if permutation[i] == j {
+                                    Cyclotomic::one(n)
+                                } else {
+                                    Cyclotomic::zero(n)
+                                }
+                            })
+                            .collect()
+                    })
+                    .collect()
+            })
+            .collect();
+        Self { matrices }
+    }
+
+    /// The images of the unknowns under element `k`.
+    fn images(&self, n: u32, vars: usize, k: usize) -> Vec<Poly> {
+        self.matrices[k]
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .enumerate()
+                    .filter(|(_, c)| !c.is_zero())
+                    .fold(Poly::zero(n, vars), |acc, (j, c)| {
+                        acc.add(&Poly::var(n, vars, j).scale(c))
+                    })
+            })
+            .collect()
+    }
+
+    /// `table[a][b]` is the element `c` with `M_c = M_a M_b`: substituting by `a` and then
+    /// by `b` is substituting by `c`. `Err` unless the matrices are square of size
+    /// `vars`, include the identity, are closed under products and contain an inverse of
+    /// every element, so that they are a finite group. With the table, the first index of
+    /// every element's matrix: the list may repeat a matrix, and the table names each by
+    /// its first index.
+    fn table(&self, n: u32, vars: usize) -> Result<(Vec<Vec<usize>>, Vec<usize>), String> {
+        if self
+            .matrices
+            .iter()
+            .any(|m| m.len() != vars || m.iter().any(|row| row.len() != vars))
+        {
+            return Err(format!(
+                "every matrix of the action must be {vars} × {vars}"
+            ));
+        }
+        let identity = |m: &Vec<Vec<Cyclotomic>>| {
+            m.iter().enumerate().all(|(i, row)| {
+                row.iter()
+                    .enumerate()
+                    .all(|(j, c)| if i == j { c.is_one() } else { c.is_zero() })
+            })
+        };
+        if !self.matrices.iter().any(identity) {
+            return Err("the action does not contain the identity".into());
+        }
+        // Sparse rows, so that a permutation (or monomial) action multiplies in `O(vars)`,
+        // and a hash from each element to its index.
+        type Sparse = Vec<Vec<(usize, Cyclotomic)>>;
+        let sparse: Vec<Sparse> = self
+            .matrices
+            .iter()
+            .map(|m| {
+                m.iter()
+                    .map(|row| {
+                        row.iter()
+                            .enumerate()
+                            .filter(|(_, c)| !c.is_zero())
+                            .map(|(j, c)| (j, c.clone()))
+                            .collect()
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut index: HashMap<&Sparse, usize> = HashMap::new();
+        for (k, m) in sparse.iter().enumerate() {
+            index.entry(m).or_insert(k);
+        }
+        let product = |a: &Sparse, b: &Sparse| -> Sparse {
+            a.iter()
+                .map(|row| {
+                    let mut acc: BTreeMap<usize, Cyclotomic> = BTreeMap::new();
+                    for (l, x) in row {
+                        for (j, y) in &b[*l] {
+                            let slot = acc.entry(*j).or_insert_with(|| Cyclotomic::zero(n));
+                            *slot = &*slot + &(x * y);
+                        }
+                    }
+                    acc.into_iter().filter(|(_, c)| !c.is_zero()).collect()
+                })
+                .collect()
+        };
+        let identity_index = sparse
+            .iter()
+            .position(|m| {
+                m.iter()
+                    .enumerate()
+                    .all(|(i, row)| matches!(row.as_slice(), [(j, c)] if *j == i && c.is_one()))
+            })
+            .expect("checked above");
+        let mut table = vec![vec![0; sparse.len()]; sparse.len()];
+        for (a, ma) in sparse.iter().enumerate() {
+            for (b, mb) in sparse.iter().enumerate() {
+                let c = product(ma, mb);
+                table[a][b] = *index.get(&c).ok_or_else(|| {
+                    format!("the product of elements {a} and {b} is not in the action")
+                })?;
+            }
+            // A finite set closed under products is a group only if every element is
+            // invertible: a singular matrix with the identity is a monoid, not a group.
+            if !table[a].contains(&identity_index) {
+                return Err(format!("element {a} of the action has no inverse in it"));
+            }
+        }
+        let first = sparse.iter().map(|m| index[m]).collect();
+        Ok((table, first))
+    }
+}
+
+/// How a finite linear group acts on a list of ideals, and on each component.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Orbits {
     /// The orbit every ideal belongs to, numbered from zero in order of first appearance.
     pub orbit_of: Vec<usize>,
-    /// For every ideal, the indices of the permutations that map it to itself.
+    /// For every ideal, the elements that map it to itself.
     pub stabilizer: Vec<Vec<usize>>,
-    /// For every ideal, whether each permutation in its stabilizer fixes it point by
-    /// point (`x_{π(i)} − x_i` lies in the ideal for every unknown).
-    pub pointwise: Vec<bool>,
+    /// For every ideal, the elements of its stabilizer that fix it point by point
+    /// (`x_i − (M x)_i` lies in the ideal for every unknown): the kernel of the induced
+    /// action, a normal subgroup of the stabilizer.
+    pub kernel: Vec<Vec<usize>>,
+    /// For every ideal, `|stabilizer| / |kernel|` counted in distinct matrices (the list
+    /// may repeat one): the order of the group that acts faithfully on the component.
+    pub effective: Vec<usize>,
+    /// For every ideal, the fixed locus `V^g` of each element `g` of its stabilizer
+    /// outside the kernel. On a prime component these are proper closed subsets, so a
+    /// point outside all of them has stabilizer exactly the kernel and an orbit of
+    /// `|orbit| · effective` points; the points on them are the ones with larger
+    /// stabilizers. A component that is not proved prime may have `V^g` of full
+    /// dimension.
+    pub fixed: Vec<Vec<FixedLocus>>,
 }
 
-/// Sort ideals, each given by a Gröbner basis of a radical ideal, into orbits under
-/// permutations of the unknowns: `permutations[k][i]` is the unknown that `x_i` becomes.
-/// `Err` if a permutation maps an ideal to one that is not in the list.
+/// The points of a component fixed by one element of its stabilizer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FixedLocus {
+    pub element: usize,
+    /// The dimension of `V^g`; `None` if no point of the component is fixed.
+    pub dimension: Option<usize>,
+}
+
+/// Sort ideals, each given by a Gröbner basis of a radical ideal, into orbits under a
+/// finite linear group, and describe the induced action on every component. `Err` if
+/// the action is not a group or maps an ideal to one that is not in the list.
 pub fn orbits(
     n: u32,
     vars: usize,
     ideals: &[Vec<Poly>],
-    permutations: &[Vec<usize>],
+    action: &LinearAction,
     limits: GroebnerLimits,
 ) -> Result<Orbits, String> {
+    let (table, first) = action.table(n, vars)?;
     let mut engine = Engine {
         n,
         vars,
@@ -1077,34 +1235,69 @@ pub fn orbits(
     let same = |a: &[Poly], b: &[Poly]| {
         a.iter().all(|g| g.normal_form(b).is_zero()) && b.iter().all(|g| g.normal_form(a).is_zero())
     };
-    let mut image_of = vec![vec![0usize; permutations.len()]; ideals.len()];
-    let mut pointwise = vec![true; ideals.len()];
+    // An image is matched to the first equal ideal, so a repeated ideal would never be its
+    // own image: its stabilizer (and the identity in it) would come out empty.
+    for (i, a) in ideals.iter().enumerate() {
+        if let Some(j) = ideals[..i].iter().position(|b| same(a, b)) {
+            return Err(format!("ideals {j} and {i} are the same"));
+        }
+    }
+    let elements = action.matrices.len();
+    let images: Vec<Vec<Poly>> = (0..elements).map(|k| action.images(n, vars, k)).collect();
+    let mut image_of = vec![vec![0usize; elements]; ideals.len()];
     let mut stabilizer = vec![Vec::new(); ideals.len()];
+    let mut kernel = vec![Vec::new(); ideals.len()];
+    let mut fixed = vec![Vec::new(); ideals.len()];
     for (i, ideal) in ideals.iter().enumerate() {
-        for (k, permutation) in permutations.iter().enumerate() {
-            let images: Vec<Poly> = permutation
-                .iter()
-                .map(|to| Poly::var(n, vars, *to))
-                .collect();
-            let moved: Vec<Poly> = ideal.iter().map(|g| g.substitute(&images, vars)).collect();
+        for (k, images) in images.iter().enumerate() {
+            let moved: Vec<Poly> = ideal.iter().map(|g| g.substitute(images, vars)).collect();
             let moved = engine.basis(&moved).map_err(|e| e.to_string())?;
             let j = ideals
                 .iter()
                 .position(|other| same(&moved, other))
-                .ok_or_else(|| format!("permutation {k} maps ideal {i} outside the list"))?;
+                .ok_or_else(|| format!("element {k} maps ideal {i} outside the list"))?;
             image_of[i][k] = j;
-            if j == i {
-                stabilizer[i].push(k);
-                let fixed = permutation.iter().enumerate().all(|(x, to)| {
-                    Poly::var(n, vars, x)
-                        .sub(&Poly::var(n, vars, *to))
-                        .normal_form(ideal)
-                        .is_zero()
-                });
-                pointwise[i] &= fixed;
+            if j != i {
+                continue;
             }
+            stabilizer[i].push(k);
+            let displacement: Vec<Poly> = images
+                .iter()
+                .enumerate()
+                .map(|(x, image)| Poly::var(n, vars, x).sub(image))
+                .filter(|d| !d.is_zero())
+                .collect();
+            if displacement.iter().all(|d| d.normal_form(ideal).is_zero()) {
+                kernel[i].push(k);
+                continue;
+            }
+            let locus: Vec<Poly> = ideal.iter().chain(&displacement).cloned().collect();
+            let basis = engine.basis(&locus).map_err(|e| e.to_string())?;
+            fixed[i].push(FixedLocus {
+                element: k,
+                dimension: dimension(&basis, vars),
+            });
         }
     }
+    // The stabilizer and kernel are subgroups; check it rather than assume it.
+    for (i, (stab, ker)) in stabilizer.iter().zip(&kernel).enumerate() {
+        let closed = |set: &[usize]| {
+            set.iter()
+                .all(|&a| set.iter().all(|&b| set.contains(&table[a][b])))
+        };
+        if !closed(stab) || !closed(ker) {
+            return Err(format!("the stabilizer of ideal {i} is not a subgroup"));
+        }
+    }
+    // The list may repeat a matrix (conjugation by a central element is the identity, say),
+    // and the table names every matrix by its first index: count distinct transformations,
+    // not entries, or the order of the induced group depends on the multiplicities.
+    let distinct = |set: &[usize]| set.iter().map(|&k| first[k]).collect::<BTreeSet<_>>().len();
+    let effective = stabilizer
+        .iter()
+        .zip(&kernel)
+        .map(|(s, k)| distinct(s) / distinct(k))
+        .collect();
     let mut orbit_of = vec![usize::MAX; ideals.len()];
     let mut count = 0;
     for start in 0..ideals.len() {
@@ -1124,7 +1317,9 @@ pub fn orbits(
     Ok(Orbits {
         orbit_of,
         stabilizer,
-        pointwise,
+        kernel,
+        effective,
+        fixed,
     })
 }
 
@@ -1352,21 +1547,140 @@ mod tests {
                 poly(1, 3, &[(1, &[0, 1]), (-1, &[0, 0, 1])]),
             ],
         ];
-        let permutations = vec![vec![0, 1, 2], vec![1, 2, 0], vec![1, 0, 2]];
-        let found = orbits(1, 3, &ideals, &permutations, GroebnerLimits::default()).unwrap();
+        let s3: Vec<Vec<usize>> = vec![
+            vec![0, 1, 2],
+            vec![1, 2, 0],
+            vec![2, 0, 1],
+            vec![1, 0, 2],
+            vec![0, 2, 1],
+            vec![2, 1, 0],
+        ];
+        let action = LinearAction::from_permutations(1, 3, &s3);
+        let found = orbits(1, 3, &ideals, &action, GroebnerLimits::default()).unwrap();
         // The axes form one orbit; the diagonal x = y = z is alone and fixed point by point.
         assert_eq!(found.orbit_of, [0, 0, 0, 1]);
-        assert_eq!(found.stabilizer[3], [0, 1, 2]);
-        assert!(found.pointwise[3]);
+        assert_eq!(found.stabilizer[3], [0, 1, 2, 3, 4, 5]);
+        assert_eq!(found.kernel[3], found.stabilizer[3]);
+        assert_eq!(found.effective[3], 1);
         // The z-axis is mapped to itself by the swap of x and y, and fixed pointwise by it.
-        assert_eq!(found.stabilizer[2], [0, 2]);
-        assert!(found.pointwise[2]);
-        // The plane x = y is stable under the swap; the plane z = 0 is stable but moved.
+        assert_eq!(found.stabilizer[2], [0, 3]);
+        assert_eq!(found.kernel[2], [0, 3]);
+        assert!(found.fixed[2].is_empty());
+        // The plane z = 0 is stable under the swap of x and y but moved within itself;
+        // the swap fixes the line x = y in it.
         let planes = vec![vec![poly(1, 3, &[(1, &[0, 0, 1])])]];
-        let moved = orbits(1, 3, &planes, &permutations[2..], GroebnerLimits::default()).unwrap();
-        assert_eq!(moved.stabilizer[0], [0]);
-        assert!(!moved.pointwise[0]);
-        // A list that is not closed under the action is an error.
-        assert!(orbits(1, 3, &ideals[..1], &permutations, GroebnerLimits::default()).is_err());
+        let swap = LinearAction::from_permutations(1, 3, &[vec![0, 1, 2], vec![1, 0, 2]]);
+        let moved = orbits(1, 3, &planes, &swap, GroebnerLimits::default()).unwrap();
+        assert_eq!(moved.stabilizer[0], [0, 1]);
+        assert_eq!(moved.kernel[0], [0]);
+        assert_eq!(moved.effective[0], 2);
+        assert_eq!(
+            moved.fixed[0],
+            [FixedLocus {
+                element: 1,
+                dimension: Some(1)
+            }]
+        );
+        // A list that is not closed under the action is an error, and so is an action
+        // that is not a group.
+        assert!(orbits(1, 3, &ideals[..1], &action, GroebnerLimits::default()).is_err());
+        let not_a_group = LinearAction::from_permutations(1, 3, &[vec![0, 1, 2], vec![1, 2, 0]]);
+        assert!(orbits(1, 3, &ideals, &not_a_group, GroebnerLimits::default()).is_err());
+        // The identity with the zero matrix is closed under products but is a monoid.
+        let zero = Cyclotomic::zero(1);
+        let one = Cyclotomic::one(1);
+        let monoid = LinearAction {
+            matrices: vec![
+                (0..3)
+                    .map(|i| {
+                        (0..3)
+                            .map(|j| if i == j { one.clone() } else { zero.clone() })
+                            .collect()
+                    })
+                    .collect(),
+                vec![vec![zero.clone(); 3]; 3],
+            ],
+        };
+        let err = monoid.table(1, 3).map(|_| ()).unwrap_err();
+        assert!(err.contains("no inverse"), "{err}");
+    }
+
+    #[test]
+    fn a_linear_action_that_is_not_a_permutation() {
+        let c = |k: i64| Cyclotomic::from_i64(1, k);
+        // ℤ₄ by quarter turns of the plane, (x, y) ↦ (−y, x).
+        let turn = |k: usize| -> Vec<Vec<Cyclotomic>> {
+            let (cos, sin) = [(1, 0), (0, 1), (-1, 0), (0, -1)][k];
+            vec![vec![c(cos), c(-sin)], vec![c(sin), c(cos)]]
+        };
+        let action = LinearAction {
+            matrices: (0..4).map(turn).collect(),
+        };
+        let circle = vec![poly(1, 2, &[(1, &[2]), (1, &[0, 2]), (-1, &[])])];
+        let diagonal = vec![poly(1, 2, &[(1, &[1]), (-1, &[0, 1])])];
+        let anti = vec![poly(1, 2, &[(1, &[1]), (1, &[0, 1])])];
+        let found = orbits(
+            1,
+            2,
+            &[circle, diagonal, anti],
+            &action,
+            GroebnerLimits::default(),
+        )
+        .unwrap();
+        // The circle is stable and the turns act on it faithfully with no fixed point:
+        // every point has an orbit of four.
+        assert_eq!(found.orbit_of, [0, 1, 1]);
+        assert_eq!(found.stabilizer[0], [0, 1, 2, 3]);
+        assert_eq!(found.kernel[0], [0]);
+        assert_eq!(found.effective[0], 4);
+        assert!(found.fixed[0].iter().all(|f| f.dimension.is_none()));
+        // The quarter turn swaps the two diagonals; the half turn maps each to itself as
+        // −1, fixing only the origin.
+        assert_eq!(found.stabilizer[1], [0, 2]);
+        assert_eq!(found.effective[1], 2);
+        assert_eq!(
+            found.fixed[1],
+            [FixedLocus {
+                element: 2,
+                dimension: Some(0)
+            }]
+        );
+        // Over Q(i): x ↦ i x, y ↦ −i y preserves x y = 1 and moves every point.
+        let i = Cyclotomic::root(4, 1);
+        let z = Cyclotomic::zero(4);
+        let phase = |k: i64| -> Vec<Vec<Cyclotomic>> {
+            let a = Cyclotomic::root(4, k);
+            let b = Cyclotomic::root(4, -k);
+            vec![vec![a, z.clone()], vec![z.clone(), b]]
+        };
+        let action = LinearAction {
+            matrices: (0..4).map(phase).collect(),
+        };
+        assert_eq!(action.matrices[1][0][0], i);
+        let hyperbola = vec![{
+            let mut p = Poly::zero(4, 2);
+            p.add_term(Monomial(vec![1, 1]), &Cyclotomic::one(4));
+            p.add_term(Monomial(vec![0, 0]), &Cyclotomic::from_i64(4, -1));
+            p
+        }];
+        let found = orbits(4, 2, &[hyperbola], &action, GroebnerLimits::default()).unwrap();
+        assert_eq!((found.effective[0], found.kernel[0].clone()), (4, vec![0]));
+        assert!(found.fixed[0].iter().all(|f| f.dimension.is_none()));
+    }
+
+    #[test]
+    fn repeated_matrices_do_not_inflate_the_induced_order() {
+        // [I, −I, −I] on the whole line: two distinct transformations listed three times.
+        let m = |k: i64| vec![vec![Cyclotomic::from_i64(1, k)]];
+        let action = LinearAction {
+            matrices: vec![m(1), m(-1), m(-1)],
+        };
+        let found = orbits(1, 1, &[vec![]], &action, GroebnerLimits::default()).unwrap();
+        assert_eq!(found.stabilizer[0], [0, 1, 2]);
+        assert_eq!(found.kernel[0], [0]);
+        assert_eq!(found.effective[0], 2);
+        // A repeated ideal is rejected rather than given an empty stabilizer (0 / 0).
+        let err = orbits(1, 1, &[vec![], vec![]], &action, GroebnerLimits::default()).unwrap_err();
+        assert!(err.contains("the same"), "{err}");
     }
 }

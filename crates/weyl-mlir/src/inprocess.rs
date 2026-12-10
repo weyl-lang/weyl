@@ -303,8 +303,13 @@ impl Jit<'_> {
         kernel: &TirKernel,
         input: &[f64],
     ) -> Result<Vec<f64>, AotError> {
-        let reference =
-            crate::lower::lower(kernel, name).map_err(|e| AotError::Invalid(e.to_string()))?;
+        let func = self
+            .module
+            .func(name)
+            .ok_or_else(|| AotError::Invalid(format!("no function `{name}`")))?;
+        let options = crate::lower::LoweringOptions::from_function(func);
+        let reference = crate::lower::lower_with_options(&[(name, kernel)], options)
+            .map_err(|e| AotError::Invalid(e.to_string()))?;
         if !reference
             .ops
             .iter()
@@ -539,6 +544,21 @@ mod tests {
                 }
             }
         }
+        let computed = crate::lower::lower_with_options(
+            &named,
+            crate::lower::LoweringOptions {
+                matvec_order: crate::lower::MatVecOrder::RowsFirst,
+                permutation: crate::lower::PermutationStorage::Compute,
+            },
+        )
+        .unwrap();
+        let jit = compiler.jit(&computed, &[]).unwrap();
+        let (name, kernel) = &kernels[0];
+        let x = input(input_len(kernel));
+        assert_eq!(
+            jit.apply(name, kernel, &x).unwrap(),
+            interpret(&module, name, kernel, &x)
+        );
         // Argument checking: wrong buffer counts never reach the JIT.
         let jit = compiler.jit(&module, &[]).unwrap();
         // SAFETY: both calls are rejected before any native code runs.

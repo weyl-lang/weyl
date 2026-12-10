@@ -9,12 +9,42 @@ use super::poly::{Monomial, Poly};
 pub struct GroebnerLimits {
     /// Give up after this many S-polynomial reductions.
     pub max_reductions: usize,
+    /// Who computes the Gröbner basis of each modular image.
+    pub engine: PrimeEngine,
 }
 
 impl Default for GroebnerLimits {
     fn default() -> Self {
         Self {
             max_reductions: 200_000,
+            engine: PrimeEngine::Builtin,
+        }
+    }
+}
+
+/// The computation of the reduced Gröbner basis over `F_p` inside the modular route.
+/// Either way the result is a candidate: reconstruction across embeddings and primes and
+/// the exact check in `Q(ζ_n)` stay in this crate, so the engine never decides what is
+/// Exact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrimeEngine {
+    /// Buchberger's algorithm in this crate.
+    Builtin,
+    /// The external `msolve` F4 implementation, run as a separate process on an input
+    /// file (DESIGN 5.2). The program is `$WEYL_MSOLVE`, else `msolve` on the `PATH`.
+    /// A process that does not finish within `wall_ms` is killed. An engine that cannot
+    /// be run, fails, or prints what cannot be read is an error, never a silent
+    /// fallback.
+    Msolve { wall_ms: u64 },
+}
+
+impl PrimeEngine {
+    /// `Msolve` with the given limit when `WEYL_MSOLVE` is set, otherwise `Builtin`.
+    pub fn from_env(wall_ms: u64) -> Self {
+        if std::env::var_os("WEYL_MSOLVE").is_some_and(|v| !v.is_empty()) {
+            Self::Msolve { wall_ms }
+        } else {
+            Self::Builtin
         }
     }
 }

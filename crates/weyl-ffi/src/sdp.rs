@@ -195,9 +195,6 @@ struct Problem {
     g0_exact: Vec<Vec<weyl_num::Rational>>,
     /// `g[i][b]`: the coefficient matrix of variable `i` in block `b`.
     g: Vec<Blocks>,
-    /// Variables with a cost but in no block: the problem is unbounded if feasible.
-    /// The SDPA export keeps them (their matrices are zero); the solvers refuse them.
-    objective_only: Vec<String>,
     err: weyl_types::Err,
 }
 
@@ -247,15 +244,6 @@ impl Problem {
                 }
             }
         }
-        let objective_only = map
-            .inputs
-            .iter()
-            .enumerate()
-            .filter(|&(i, _)| {
-                cost[i] != 0.0 && g[i].iter().all(|block| block.iter().all(|x| *x == 0.0))
-            })
-            .map(|(_, name)| name.clone())
-            .collect();
         Ok(Self {
             names: layout.blocks.iter().map(|b| b.name.clone()).collect(),
             dims,
@@ -266,7 +254,6 @@ impl Problem {
             g0,
             g0_exact,
             g,
-            objective_only,
             err: map.err.clone(),
         })
     }
@@ -589,7 +576,13 @@ pub fn solve(kernel: &TirKernel, options: SdpOptions) -> Result<SdpSolution, Ffi
         ));
     }
     let p = Problem::from_kernel(kernel)?;
-    p.refuse_objective_only()?;
+    p.solve_with_free_cost(|p| solve_interior(p, options))
+}
+
+fn solve_interior(p: &Problem, options: SdpOptions) -> Result<SdpSolution, FfiError> {
+    if p.constrained().is_empty() {
+        return p.solve_constant("interior point (built in)");
+    }
     let tol = options.tolerance;
     let m = p.cost.len();
     let dims = p.dims.clone();
@@ -869,20 +862,46 @@ pub fn sdpa(kernel: &TirKernel) -> Result<String, FfiError> {
 }
 
 impl Problem {
-    /// Neither solver takes a variable with a cost but in no block: the built-in method
-    /// has no direction for it, and CSDP rejects an empty constraint matrix.
-    fn refuse_objective_only(&self) -> Result<(), FfiError> {
-        match self.objective_only.first() {
-            Some(name) => Err(error(format!(
-                "variable `{name}` is in the objective but in no block: the problem is unbounded or infeasible"
-            ))),
-            None => Ok(()),
+    /// A free variable with nonzero cost provides a descent ray once feasibility
+    /// is established. Solve the same blocks with a zero objective first.
+    fn solve_with_free_cost(
+        mut self,
+        solve: impl FnOnce(&Self) -> Result<SdpSolution, FfiError>,
+    ) -> Result<SdpSolution, FfiError> {
+        let Some(i) = self
+            .cost
+            .iter()
+            .enumerate()
+            .position(|(i, c)| *c != 0.0 && self.g[i].iter().flatten().all(|v| *v == 0.0))
+        else {
+            return solve(&self);
+        };
+        let n = self.cost.len();
+        let cost = std::mem::replace(&mut self.cost, vec![0.0; n]);
+        let feasible = solve(&self)?;
+        self.cost = cost;
+        let dual = feasible.blocks.into_iter().map(|b| b.dual).collect();
+        if feasible.status == SdpStatus::Optimal {
+            let mut direction = vec![0.0; n];
+            direction[i] = -self.cost[i].signum();
+            self.assemble(
+                &feasible.solver,
+                SdpStatus::Unbounded,
+                direction,
+                dual,
+                feasible.iterations,
+            )
+        } else {
+            self.assemble(
+                &feasible.solver,
+                feasible.status,
+                feasible.variables,
+                dual,
+                feasible.iterations,
+            )
         }
     }
 
-    /// The variables that appear in some block. Once [`Self::refuse_objective_only`]
-    /// passed, every other variable is idle — no cost, no constraint — and is zero in
-    /// any solution.
     fn constrained(&self) -> Vec<usize> {
         (0..self.cost.len())
             .filter(|&i| self.g[i].iter().any(|b| b.iter().any(|x| *x != 0.0)))
@@ -939,10 +958,16 @@ pub fn solve_csdp(
     csdp: &std::path::Path,
     directory: &std::path::Path,
 ) -> Result<SdpSolution, FfiError> {
+    Problem::from_kernel(kernel)?.solve_with_free_cost(|p| solve_csdp_problem(p, csdp, directory))
+}
+
+fn solve_csdp_problem(
+    p: &Problem,
+    csdp: &std::path::Path,
+    directory: &std::path::Path,
+) -> Result<SdpSolution, FfiError> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static RUN: AtomicUsize = AtomicUsize::new(0);
-    let p = Problem::from_kernel(kernel)?;
-    p.refuse_objective_only()?;
     // CSDP rejects a problem with no constraint matrix at all (mDIM = 0). With every
     // variable idle the blocks are constant: decided here, without CSDP.
     if p.constrained().is_empty() {
@@ -1259,7 +1284,6 @@ mod tests {
 
     #[test]
     fn interior_point_rejects_degenerate_input() {
-        assert!(solve(&objective_only(), SdpOptions::default()).is_err());
         let twins = kernel(
             &["x", "y"],
             ObjectiveSense::Minimize,
@@ -1321,10 +1345,12 @@ mod tests {
             solve_csdp(&unbounded(), csdp, &directory).unwrap().status,
             SdpStatus::Unbounded
         );
-        let message = solve_csdp(&objective_only(), csdp, &directory)
-            .unwrap_err()
-            .to_string();
-        assert!(message.contains("in no block"), "{message}");
+        assert_eq!(
+            solve_csdp(&objective_only(), csdp, &directory)
+                .unwrap()
+                .status,
+            SdpStatus::Unbounded
+        );
         let external = solve_csdp(&idle_variable(), csdp, &directory).unwrap();
         check_optimal("idle variable", &external, 1.0, 1e-6);
         assert_eq!(external.variables[1], 0.0);
@@ -1409,14 +1435,23 @@ mod tests {
     }
 
     #[test]
-    fn a_variable_in_no_block_is_exported_but_refused_by_the_solvers() {
+    fn a_free_cost_variable_gives_an_unbounded_ray() {
         assert_eq!(
             sdpa(&objective_only()).unwrap(),
             "* weyl SDP, minimizing orientation\n1\n1\n1\n1.0\n0 1 1 1 -1.0\n"
         );
-        let message = solve(&objective_only(), SdpOptions::default())
-            .unwrap_err()
-            .to_string();
-        assert!(message.contains("in no block"), "{message}");
+        let solution = solve(&objective_only(), SdpOptions::default()).unwrap();
+        assert_eq!(solution.status, SdpStatus::Unbounded);
+        assert_eq!(solution.variables, [-1.0]);
+        let impossible = kernel(
+            &["x"],
+            ObjectiveSense::Minimize,
+            expression(0, &[(0, 1)]),
+            vec![block("constant", 1, vec![(0, 0, expression(-1, &[]))])],
+        );
+        assert_eq!(
+            solve(&impossible, SdpOptions::default()).unwrap().status,
+            SdpStatus::PrimalInfeasible
+        );
     }
 }

@@ -25,6 +25,8 @@
 //! rules apply to it.
 
 pub mod delivery;
+pub mod equivariant;
+mod graph;
 pub mod model;
 pub mod onnx;
 pub mod reference;
@@ -37,7 +39,13 @@ pub use delivery::{
     BatchEvaluation, GateQuantity, ModelUnits, RuntimeSpec, SampleResult, SurfaceGatePolicy,
     parse_threshold, parse_threshold_with_unit,
 };
-pub use model::{Activation, Angular, Atomic, Committee, Descriptor, Network, Prediction};
+pub use equivariant::{
+    EquivariantBasis, EquivariantCommittee, EquivariantNetwork, Irrep, MessageLayer, Parity,
+    real_clebsch_gordan, real_spherical_harmonics,
+};
+pub use model::{
+    Activation, Angular, Atomic, Committee, Descriptor, DescriptorCommittee, Network, Prediction,
+};
 pub use onnx::OnnxNetwork;
 
 /// A molecular configuration: one species index and one position per atom.
@@ -65,6 +73,35 @@ impl Configuration {
 
     pub fn atoms(&self) -> usize {
         self.species.len()
+    }
+
+    /// The geometry every model evaluates and every fit accepts: one species per position,
+    /// finite coordinates and no two atoms at the same point.
+    pub fn check_geometry(&self) -> Result<(), NeuralError> {
+        self.geometry_until(Deadline(None))
+    }
+
+    fn geometry_until(&self, deadline: Deadline) -> Result<(), NeuralError> {
+        if self.species.len() != self.positions.len() {
+            return Err(NeuralError::Shape(
+                "species and positions differ in length".to_string(),
+            ));
+        }
+        if self.positions.iter().flatten().any(|x| !x.is_finite()) {
+            return Err(NeuralError::Shape("a coordinate is not finite".to_string()));
+        }
+        for i in 0..self.atoms() {
+            deadline.check()?;
+            for j in 0..i {
+                // Distinct points so close that the squared distance underflows coincide
+                // for every distance-based model too.
+                let (a, b) = (self.positions[i], self.positions[j]);
+                if (0..3).map(|k| (a[k] - b[k]) * (a[k] - b[k])).sum::<f64>() == 0.0 {
+                    return Err(NeuralError::Shape(format!("atoms {j} and {i} coincide")));
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -274,12 +311,27 @@ pub struct Tally {
     pub rejected: usize,
 }
 
+#[derive(Clone, Copy, Default)]
+struct Deadline(Option<std::time::Instant>);
+
+impl Deadline {
+    fn check(self) -> Result<(), NeuralError> {
+        if self.0.is_some_and(|t| std::time::Instant::now() >= t) {
+            Err(NeuralError::Shape(
+                "neural action deadline exhausted".into(),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+
 impl Runtime {
     /// The static grade of everything the committee returns.
     pub fn grade(&self) -> Err {
         Err::epistemic(EpiKind::from_source(
             EpiSource::NeuralPotential {
-                model: self.committee.name.clone(),
+                model: self.committee.name().to_string(),
             },
             EpiMethod::JointEnsemble,
         ))
@@ -292,7 +344,7 @@ impl Runtime {
         configuration: &Configuration,
         prediction: &Prediction,
     ) -> Option<Violation> {
-        self.violation_with_hardness(configuration, prediction)
+        self.violation_with_hardness(configuration, prediction, Deadline(None))
             .map(|(v, _)| v)
     }
 
@@ -300,10 +352,11 @@ impl Runtime {
         &self,
         configuration: &Configuration,
         prediction: &Prediction,
+        deadline: Deadline,
     ) -> Option<(Violation, bool)> {
         let ood = self
             .committee
-            .out_of_domain(configuration, self.gate.domain_margin)
+            .out_of_domain_until(configuration, self.gate.domain_margin, deadline)
             .map(
                 |(atom, component, value, low, high)| Violation::OutOfDomain {
                     atom,
@@ -487,19 +540,11 @@ impl Runtime {
         configuration: &Configuration,
         deadline: Option<std::time::Instant>,
     ) -> Result<Evaluation, NeuralError> {
-        let check_deadline = || {
-            if deadline.is_some_and(|limit| std::time::Instant::now() >= limit) {
-                Err(NeuralError::Shape(
-                    "neural action deadline exhausted".into(),
-                ))
-            } else {
-                Ok(())
-            }
-        };
-        check_deadline()?;
+        let limit = Deadline(deadline);
+        limit.check()?;
         self.gate.check()?;
-        let prediction = self.committee.predict(configuration)?;
-        check_deadline()?;
+        let prediction = self.committee.predict_until(configuration, limit)?;
+        limit.check()?;
         if !prediction.energy.is_finite()
             || !prediction.energy_variance.is_finite()
             || prediction
@@ -513,7 +558,9 @@ impl Runtime {
                 "committee produced a non-finite energy, force, or uncertainty".into(),
             ));
         }
-        let Some((reason, hard)) = self.violation_with_hardness(configuration, &prediction) else {
+        let violation = self.violation_with_hardness(configuration, &prediction, limit);
+        limit.check()?;
+        let Some((reason, hard)) = violation else {
             return Ok(Evaluation {
                 energy: prediction.energy,
                 forces: prediction.forces,
@@ -528,7 +575,7 @@ impl Runtime {
         let fallback = if hard { None } else { self.fallback.as_ref() };
         let Some(fallback) = fallback else {
             return Err(NeuralError::Rejected {
-                model: self.committee.name.clone(),
+                model: self.committee.name().to_string(),
                 reason,
             });
         };

@@ -641,3 +641,114 @@ mod tests {
         }
     }
 }
+
+/// A gapped D(G) boundary built from the twisted subgroup algebra C^μ[K].
+/// Boundary links carry its regular bimodule. The two actions at opposite
+/// ends commute by associativity, and their projective factors cancel at each vertex.
+#[derive(Debug, Clone)]
+pub struct SubgroupBoundary {
+    group: FinGroup,
+    subgroup: Vec<u32>,
+    cocycle: crate::Cocycle,
+}
+
+impl SubgroupBoundary {
+    pub fn new(
+        group: FinGroup,
+        subgroup: Vec<u32>,
+        cocycle: crate::Cocycle,
+    ) -> Result<Self, String> {
+        if !group.is_subgroup(&subgroup) || !cocycle.is_cocycle(&group.subgroup(&subgroup)) {
+            return Err("expected an embedded subgroup and a normalized 2-cocycle on it".into());
+        }
+        Ok(Self {
+            group,
+            subgroup,
+            cocycle,
+        })
+    }
+
+    /// Project onto the allowed labels of a boundary edge.
+    pub fn edge_projector(&self, edge: u32) -> QuditOp {
+        sum(
+            &self.group,
+            self.cocycle.den,
+            self.subgroup
+                .iter()
+                .map(|&h| QuditOp::delta(self.cocycle.den, edge, h)),
+        )
+    }
+
+    fn boundary_action(&self, edge: u32, x: usize, outgoing: bool) -> QuditOp {
+        let g = &self.group;
+        let n = self.cocycle.den;
+        let k = self.subgroup[x];
+        let shift = if outgoing {
+            QuditOp::left(g, n, edge, k)
+        } else {
+            QuditOp::right(g, n, edge, k)
+        };
+        let inv = self
+            .subgroup
+            .binary_search(&g.inverse(k))
+            .expect("subgroup closed under inverses") as u32;
+        let phases = self.subgroup.iter().enumerate().map(|(i, &h)| {
+            let power = if outgoing {
+                i64::from(self.cocycle.value(x as u32, i as u32))
+            } else {
+                i64::from(self.cocycle.value(i as u32, inv))
+                    - i64::from(self.cocycle.value(x as u32, inv))
+            };
+            QuditOp::delta(n, edge, h).scale(&Cyclotomic::root(n, power))
+        });
+        shift.mul(g, &sum(g, n, phases))
+    }
+
+    /// Average the vertex gauge action with twisted left multiplication by e_x
+    /// on outgoing boundary edges and right multiplication by e_x⁻¹ on incoming ones.
+    pub fn vertex_projector(&self, lattice: &GaugeLattice, v: u32) -> Result<QuditOp, String> {
+        let component = lattice
+            .vertex_boundary
+            .get(v as usize)
+            .copied()
+            .flatten()
+            .ok_or("vertex is not on a boundary")?;
+        let mut incoming = 0;
+        let mut outgoing = 0;
+        for (&(a, b), boundary) in lattice.edges.iter().zip(&lattice.edge_boundary) {
+            if *boundary == Some(component) {
+                incoming += usize::from(b == v);
+                outgoing += usize::from(a == v);
+            }
+        }
+        if (incoming, outgoing) != (1, 1) {
+            return Err("the boundary must be an oriented cycle".into());
+        }
+        let g = &self.group;
+        let n = self.cocycle.den;
+        Ok(average(g, n, &self.subgroup, |k| {
+            let x = self
+                .subgroup
+                .binary_search(&k)
+                .expect("averaging over subgroup");
+            let mut op = QuditOp::identity(n);
+            for (e, &(from, to)) in lattice.edges.iter().enumerate() {
+                for (incident, outgoing) in [(from, true), (to, false)] {
+                    if incident != v {
+                        continue;
+                    }
+                    let edge = e as u32;
+                    let factor = if lattice.edge_boundary[e] == Some(component) {
+                        self.boundary_action(edge, x, outgoing)
+                    } else if outgoing {
+                        QuditOp::left(g, n, edge, k)
+                    } else {
+                        QuditOp::right(g, n, edge, k)
+                    };
+                    op = op.mul(g, &factor);
+                }
+            }
+            op
+        }))
+    }
+}

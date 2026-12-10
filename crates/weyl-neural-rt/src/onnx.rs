@@ -75,18 +75,34 @@ impl OnnxNetwork {
 
     /// Load the model (once) and check its interface.
     pub fn check(&self) -> Result<(), NeuralError> {
-        self.with_session(|_| Ok(()))
+        self.with_session(crate::Deadline(None), |_| Ok(()))
     }
 
     #[cfg(feature = "onnx")]
     fn with_session<T>(
         &self,
+        deadline: crate::Deadline,
         run: impl FnOnce(&mut ort::session::Session) -> Result<T, NeuralError>,
     ) -> Result<T, NeuralError> {
-        let mut slot = self
-            .session
-            .lock()
-            .map_err(|_| error("a previous evaluation panicked"))?;
+        let poisoned = || error("a previous evaluation panicked");
+        let mut slot = if let Some(limit) = deadline.0 {
+            loop {
+                deadline.check()?;
+                match self.session.try_lock() {
+                    Ok(slot) => break slot,
+                    Err(std::sync::TryLockError::Poisoned(_)) => return Err(poisoned()),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        std::thread::sleep(
+                            limit
+                                .saturating_duration_since(std::time::Instant::now())
+                                .min(std::time::Duration::from_millis(1)),
+                        );
+                    }
+                }
+            }
+        } else {
+            self.session.lock().map_err(|_| poisoned())?
+        };
         if slot.is_none() {
             if self.onnx.as_os_str().is_empty() {
                 return Err(error("the network names no model file"));
@@ -106,6 +122,7 @@ impl OnnxNetwork {
     #[cfg(not(feature = "onnx"))]
     fn with_session<T>(
         &self,
+        _: crate::Deadline,
         _: impl FnOnce(&mut ()) -> Result<T, NeuralError>,
     ) -> Result<T, NeuralError> {
         let _ = &self.session;
@@ -117,6 +134,13 @@ impl OnnxNetwork {
 
     /// Every atom's energy and its gradient in the input.
     pub fn evaluate(&self, inputs: &[&[f64]]) -> Result<Vec<(f64, Vec<f64>)>, NeuralError> {
+        self.evaluate_until(inputs, crate::Deadline(None))
+    }
+    pub(super) fn evaluate_until(
+        &self,
+        inputs: &[&[f64]],
+        deadline: crate::Deadline,
+    ) -> Result<Vec<(f64, Vec<f64>)>, NeuralError> {
         let Some(width) = inputs.first().map(|x| x.len()) else {
             return Ok(Vec::new());
         };
@@ -125,7 +149,7 @@ impl OnnxNetwork {
                 "descriptors of different widths".to_string(),
             ));
         }
-        self.with_session(|session| run(session, inputs, width))
+        self.with_session(deadline, |session| run(session, inputs, width, deadline))
     }
 }
 
@@ -134,14 +158,34 @@ fn run(
     session: &mut ort::session::Session,
     inputs: &[&[f64]],
     width: usize,
+    deadline: crate::Deadline,
 ) -> Result<Vec<(f64, Vec<f64>)>, NeuralError> {
     use ort::value::Tensor;
     let n = inputs.len();
     let flat: Vec<f64> = inputs.iter().flat_map(|x| x.iter().copied()).collect();
     let tensor = Tensor::<f64>::from_array(([n, width], flat)).map_err(error)?;
-    let outputs = session
-        .run(ort::inputs!["descriptor" => tensor])
-        .map_err(error)?;
+    let options = ort::session::RunOptions::new().map_err(error)?;
+    deadline.check()?;
+    let outputs = if let Some(limit) = deadline.0 {
+        std::thread::scope(|scope| {
+            let (done, wait) = std::sync::mpsc::channel::<()>();
+            let opts = &options;
+            scope.spawn(move || {
+                if matches!(
+                    wait.recv_timeout(limit.saturating_duration_since(std::time::Instant::now())),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    let _ = opts.terminate();
+                }
+            });
+            let result = session.run_with_options(ort::inputs!["descriptor" => tensor], &options);
+            drop(done);
+            result
+        })
+    } else {
+        session.run(ort::inputs!["descriptor" => tensor])
+    }
+    .map_err(error)?;
     let (energy_shape, energy) = outputs["energy"]
         .try_extract_tensor::<f64>()
         .map_err(error)?;
@@ -161,7 +205,12 @@ fn run(
 }
 
 #[cfg(not(feature = "onnx"))]
-fn run(_: &mut (), _: &[&[f64]], _: usize) -> Result<Vec<(f64, Vec<f64>)>, NeuralError> {
+fn run(
+    _: &mut (),
+    _: &[&[f64]],
+    _: usize,
+    _: crate::Deadline,
+) -> Result<Vec<(f64, Vec<f64>)>, NeuralError> {
     unreachable!("no session exists without the `onnx` feature")
 }
 

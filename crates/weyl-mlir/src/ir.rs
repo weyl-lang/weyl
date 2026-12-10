@@ -283,14 +283,19 @@ impl Op {
             }
             fn defs(&mut self, a: &[ValueDef], b: &[ValueDef]) -> bool {
                 a.len() == b.len()
-                    && a.iter().zip(b).all(|(x, y)| x.ty == y.ty && self.pair(x.id, y.id))
+                    && a.iter()
+                        .zip(b)
+                        .all(|(x, y)| x.ty == y.ty && self.pair(x.id, y.id))
             }
         }
         fn walk(a: &Op, b: &Op, r: &mut Renaming) -> bool {
             a.name == b.name
                 && a.attrs == b.attrs
                 && a.operands.len() == b.operands.len()
-                && a.operands.iter().zip(&b.operands).all(|(x, y)| r.pair(*x, *y))
+                && a.operands
+                    .iter()
+                    .zip(&b.operands)
+                    .all(|(x, y)| r.pair(*x, *y))
                 && r.defs(&a.results, &b.results)
                 && a.regions.len() == b.regions.len()
                 && a.regions.iter().zip(&b.regions).all(|(x, y)| {

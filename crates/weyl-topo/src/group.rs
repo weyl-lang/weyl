@@ -2,6 +2,7 @@
 //! and standard constructors (`cyclic`, `direct_product`).
 
 use std::collections::BTreeSet;
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
@@ -604,5 +605,49 @@ mod tests {
         assert_eq!(s3.double_cosets(&[0], &[0]), 6);
         assert_eq!(s3.double_cosets(z2, z3), 1);
         assert!(FinGroup::from_table("bad", &[vec![0, 1], vec![1, 1]]).is_none());
+    }
+}
+
+/// A term denoting a group element.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GroupTerm {
+    Var(String),
+    One,
+    Mul(Box<GroupTerm>, Box<GroupTerm>),
+    Inv(Box<GroupTerm>),
+}
+
+impl GroupTerm {
+    pub fn var(name: &str) -> Self {
+        Self::Var(name.to_string())
+    }
+
+    pub fn times(self, rhs: Self) -> Self {
+        Self::Mul(Box::new(self), Box::new(rhs))
+    }
+
+    pub fn inv(self) -> Self {
+        Self::Inv(Box::new(self))
+    }
+}
+
+impl fmt::Display for GroupTerm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Var(v) => write!(f, "{v}"),
+            Self::One => write!(f, "1"),
+            Self::Mul(a, b) => {
+                let paren = |t: &GroupTerm| matches!(t, GroupTerm::Mul(..));
+                if paren(b) {
+                    write!(f, "{a} ({b})")
+                } else {
+                    write!(f, "{a} {b}")
+                }
+            }
+            Self::Inv(a) => match a.as_ref() {
+                GroupTerm::Var(_) | GroupTerm::One => write!(f, "{a}⁻¹"),
+                _ => write!(f, "({a})⁻¹"),
+            },
+        }
     }
 }

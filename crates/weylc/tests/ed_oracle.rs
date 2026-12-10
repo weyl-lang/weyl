@@ -93,7 +93,7 @@ fn mutated_series_is_rejected_with_its_order() {
         .series
         .iter()
         .find(|s| {
-            s.fixed.get("J") == Some(&2)
+            s.fixed.get("J").and_then(|v| v.value()) == Some(2)
                 && matches!(&s.kind, SeriesKind::DispersionPoint { momentum, .. } if momentum == "0")
         })
         .expect("Δ at J = 2");

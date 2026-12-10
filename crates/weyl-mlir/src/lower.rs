@@ -20,7 +20,7 @@ use thiserror::Error;
 use weyl_canonical::{PauliAxis, Phase};
 use weyl_tir::{Precision, TirKernel};
 
-use crate::ir::{Builder, CmpI, Module, Type, ValueId};
+use crate::ir::{Attr, Builder, CmpI, Module, Type, ValueId};
 
 #[derive(
     Debug,
@@ -67,6 +67,38 @@ pub enum PermutationStorage {
 pub struct LoweringOptions {
     pub matvec_order: MatVecOrder,
     pub permutation: PermutationStorage,
+}
+
+const ROWS_FIRST: &str = "weyl.rows_first";
+const COMPUTE_PERM: &str = "weyl.compute_permutation";
+
+impl LoweringOptions {
+    fn function_attrs(self) -> Vec<(&'static str, Attr)> {
+        let mut attrs = Vec::new();
+        if self.matvec_order == MatVecOrder::RowsFirst {
+            attrs.push((ROWS_FIRST, Attr::Unit));
+        }
+        if self.permutation == PermutationStorage::Compute {
+            attrs.push((COMPUTE_PERM, Attr::Unit));
+        }
+        attrs
+    }
+
+    #[cfg(feature = "melior")]
+    pub(crate) fn from_function(op: &crate::ir::Op) -> Self {
+        Self {
+            matvec_order: if op.attr(ROWS_FIRST).is_some() {
+                MatVecOrder::RowsFirst
+            } else {
+                MatVecOrder::TermsFirst
+            },
+            permutation: if op.attr(COMPUTE_PERM).is_some() {
+                PermutationStorage::Compute
+            } else {
+                PermutationStorage::Table
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -343,10 +375,11 @@ fn lower_into(
                     .enumerate()
                     .all(|(i, state)| *state == i as u64);
 
+            let attrs = options.function_attrs();
             if *precision == Precision::DoubleDouble && is_complex {
                 // Complex DoubleDouble MatVec:
                 // (in_re_hi, in_re_lo, in_im_hi, in_im_lo, out_re_hi, out_re_lo, out_im_hi, out_im_lo).
-                b.func(name, &vec![vector; 8], &[], &[], |b, args| {
+                b.func(name, &vec![vector; 8], &[], &attrs, |b, args| {
                     let input = [(args[0], args[1]), (args[2], args[3])];
                     let output = [(args[4], args[5]), (args[6], args[7])];
                     let zero = b.f64(0.0);
@@ -452,7 +485,7 @@ fn lower_into(
                     name,
                     &[vector.clone(), vector.clone(), vector.clone(), vector],
                     &[],
-                    &[],
+                    &attrs,
                     |b, args| {
                         let (in_hi, in_lo, out_hi, out_lo) = (args[0], args[1], args[2], args[3]);
                         let zero = b.f64(0.0);
@@ -542,7 +575,7 @@ fn lower_into(
                     name,
                     &[vector.clone(), vector.clone(), vector.clone(), vector],
                     &[],
-                    &[],
+                    &attrs,
                     |b, args| {
                         let (in_re, in_im, out_re, out_im) = (args[0], args[1], args[2], args[3]);
                         let zero = b.f64(0.0);
@@ -634,7 +667,7 @@ fn lower_into(
                 );
             } else {
                 // Real F64 MatVec: (input, output).
-                b.func(name, &[vector.clone(), vector], &[], &[], |b, args| {
+                b.func(name, &[vector.clone(), vector], &[], &attrs, |b, args| {
                     let (input, output) = (args[0], args[1]);
                     let zero = b.f64(0.0);
                     b.for_n(dim as u64, |b, i| b.store(zero, output, i));

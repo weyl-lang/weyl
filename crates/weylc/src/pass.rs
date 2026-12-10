@@ -52,6 +52,57 @@ pub enum SeriesKind {
     },
 }
 
+/// A value of a positive-integer parameter: a positive integer, or `∞`, the exact limit of
+/// the family as the parameter grows without bound.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(untagged)]
+pub enum IntegerPoint {
+    Value(i64),
+    Limit(Unbounded),
+}
+
+/// The written `∞` of an [`IntegerPoint`].
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+pub enum Unbounded {
+    #[serde(rename = "∞")]
+    Infinity,
+}
+
+impl IntegerPoint {
+    pub const INFINITY: IntegerPoint = IntegerPoint::Limit(Unbounded::Infinity);
+
+    pub fn value(self) -> Option<i64> {
+        match self {
+            IntegerPoint::Value(v) => Some(v),
+            IntegerPoint::Limit(_) => None,
+        }
+    }
+
+    /// Whether `x` is this point: equal to the value, or `∞`.
+    pub fn matches(self, x: &weyl_hir::hir::PointValue) -> bool {
+        match (self, x) {
+            (IntegerPoint::Value(v), weyl_hir::hir::PointValue::Exact(q)) => {
+                *q == Rational::from_i64(v)
+            }
+            (IntegerPoint::Limit(_), weyl_hir::hir::PointValue::Infinity) => true,
+            _ => false,
+        }
+    }
+}
+
+impl std::fmt::Display for IntegerPoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            IntegerPoint::Value(v) => write!(f, "{v}"),
+            IntegerPoint::Limit(_) => write!(f, "∞"),
+        }
+    }
+}
+
 /// A series produced by the pipeline, under the name the program gave it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NamedSeries {
@@ -60,7 +111,7 @@ pub struct NamedSeries {
     pub source: String,
     /// The values the positive-integer parameters were fixed at; empty when the series
     /// holds for all of them.
-    pub fixed: BTreeMap<String, i64>,
+    pub fixed: BTreeMap<String, IntegerPoint>,
     pub kind: SeriesKind,
     pub kernel: TirKernel,
 }
@@ -96,7 +147,7 @@ pub struct CriticalSlice {
     /// The multi-parameter series it is taken from (`Δ @ J = 1`).
     pub source: String,
     /// The integer parameters that series is fixed at.
-    pub fixed: BTreeMap<String, i64>,
+    pub fixed: BTreeMap<String, IntegerPoint>,
     /// The variable kept and extrapolated in.
     pub var: String,
     /// The values every other variable of the series is fixed at, in its variable order
@@ -428,17 +479,19 @@ pub struct ClusterEvalParams {
     #[serde(default)]
     pub alt_order: Option<u32>,
     /// Values at which the positive-integer parameters are fixed, one run each, for the
-    /// multi-parameter expansion, whose coefficients depend on them.
+    /// multi-parameter expansion, whose coefficients depend on them. `"∞"` is the exact
+    /// limit: every coefficient is reconstructed as a rational function of the parameter
+    /// from runs at large enough values, certified at further ones, and taken to infinity.
     #[serde(default = "default_integer_values")]
-    pub integer_values: Vec<i64>,
+    pub integer_values: Vec<IntegerPoint>,
 }
 
 fn default_primes() -> usize {
     4
 }
 
-fn default_integer_values() -> Vec<i64> {
-    vec![1, 2]
+fn default_integer_values() -> Vec<IntegerPoint> {
+    vec![IntegerPoint::Value(1), IntegerPoint::Value(2)]
 }
 
 /// The highest complete total order of a total-degree truncation in several variables.
@@ -498,6 +551,152 @@ fn primary_roles(hir: &HirModule) -> Option<ParamRoles> {
         integers,
         fixed: None,
     })
+}
+
+/// One series of one run of the multi-parameter expansion, before it is named in the
+/// session: its coefficients at a fixed integer value, complete through `reached`.
+#[derive(Clone)]
+struct SampledSeries {
+    name: String,
+    kind: SeriesKind,
+    terms: BTreeMap<Vec<u32>, Rational>,
+    reached: u32,
+}
+
+/// Runs beyond the minimum that every reconstructed coefficient is checked at.
+const LIMIT_CHECKS: u32 = 2;
+
+/// The integer values the `param → ∞` limit is read off, and the bounds that make the
+/// reconstruction exact: `samples_needed` values past the last resonance `J*`, then
+/// [`LIMIT_CHECKS`] more.
+fn limit_samples(
+    sir: &weyl_hir::SirModel,
+    lattice: &weyl_hir::lattice::Lattice,
+    roles: &ParamRoles,
+    param: &SmolStr,
+    alt_order: u32,
+) -> Result<(Vec<i64>, weyl_series::jlimit::FamilyBounds), String> {
+    let family = weyl_series::cluster::integer_family(sir, lattice, roles, param)
+        .map_err(|e| e.to_string())?;
+    let bounds =
+        weyl_series::jlimit::family_bounds(&family.delta_q, &family.term_energies, alt_order)
+            .map_err(|e| e.to_string())?;
+    let first = bounds.j_star.max(0) + 1;
+    let n = i64::from(bounds.samples_needed() + LIMIT_CHECKS);
+    Ok(((first..first + n).collect(), bounds))
+}
+
+/// Each series of the runs `sampled` (one per integer value, in the same order) at the
+/// parameter's `∞`: every coefficient of total order `k` is the rational function
+/// `P(J)/D_k(J)` with `deg P ≤ num_deg` interpolated through the first `num_deg + 1` runs
+/// and checked at every other one, then taken to infinity. A series whose coefficients do
+/// not all converge, or whose reconstruction fails a check, is dropped with the reason.
+fn limit_series(
+    bounds: &weyl_series::jlimit::FamilyBounds,
+    sampled: &[(i64, Vec<SampledSeries>)],
+) -> (Vec<SampledSeries>, Vec<String>) {
+    use weyl_num::interp::{Limit, interpolate_with_denominator};
+    let mut out = Vec::new();
+    let mut dropped = Vec::new();
+    // Series are joined by name over every run: a hopping table lists only the
+    // displacements with surviving terms, so one cancellation at one sampled value would
+    // shift every later position, and a hopping may first appear in a later run.
+    let mut heads: Vec<&SampledSeries> = Vec::new();
+    for s in sampled.iter().flat_map(|(_, run)| run) {
+        if !heads.iter().any(|h| h.name == s.name) {
+            heads.push(s);
+        }
+    }
+    let dispersion_of = |kind: &SeriesKind| match kind {
+        SeriesKind::Hopping { dispersion, .. } | SeriesKind::DispersionPoint { dispersion, .. } => {
+            Some(dispersion.clone())
+        }
+        SeriesKind::VacuumDensity => None,
+    };
+    'series: for head in heads {
+        let mut runs: Vec<(i64, std::borrow::Cow<'_, SampledSeries>)> = Vec::new();
+        for (j, run) in sampled {
+            if let Some(s) = run.iter().find(|s| s.name == head.name) {
+                runs.push((*j, std::borrow::Cow::Borrowed(s)));
+                continue;
+            }
+            // A hopping absent from a run whose one-particle block was computed vanished
+            // there through the order that block reached; anything else was not computed.
+            let sibling = matches!(head.kind, SeriesKind::Hopping { .. })
+                .then(|| {
+                    run.iter()
+                        .find(|s| dispersion_of(&s.kind) == dispersion_of(&head.kind))
+                })
+                .flatten();
+            let Some(sibling) = sibling else {
+                dropped.push(format!("`{}` is not computed at every run", head.name));
+                continue 'series;
+            };
+            runs.push((
+                *j,
+                std::borrow::Cow::Owned(SampledSeries {
+                    name: head.name.clone(),
+                    kind: head.kind.clone(),
+                    terms: BTreeMap::new(),
+                    reached: sibling.reached,
+                }),
+            ));
+        }
+        let reached = runs.iter().map(|(_, s)| s.reached).min().unwrap_or(0);
+        let monomials: BTreeSet<&Vec<u32>> = runs
+            .iter()
+            .flat_map(|(_, s)| s.terms.keys())
+            .filter(|m| m.iter().sum::<u32>() <= reached)
+            .collect();
+        let mut terms = BTreeMap::new();
+        for m in monomials {
+            let k: u32 = m.iter().sum();
+            let Some(ob) = bounds.orders.iter().find(|o| o.order == k) else {
+                dropped.push(format!("`{}`: no bound at order {k}", head.name));
+                continue 'series;
+            };
+            let points: Vec<(Rational, Rational)> = runs
+                .iter()
+                .map(|(j, s)| {
+                    (
+                        Rational::from_i64(*j),
+                        s.terms.get(m).cloned().unwrap_or_else(Rational::zero),
+                    )
+                })
+                .collect();
+            let f = match interpolate_with_denominator(&points, &ob.den_poly(), ob.num_deg) {
+                Ok(f) => f,
+                Err(e) => {
+                    dropped.push(format!(
+                        "`{}`: the coefficient of {m:?} is not P/D_{k} with deg P ≤ {}: {e}",
+                        head.name, ob.num_deg
+                    ));
+                    continue 'series;
+                }
+            };
+            match f.limit_at_infinity() {
+                Limit::Finite(v) => {
+                    if !v.is_zero() {
+                        terms.insert(m.clone(), v);
+                    }
+                }
+                Limit::Infinite { .. } => {
+                    dropped.push(format!(
+                        "`{}` has no limit: its coefficient of {m:?} is {f}, unbounded",
+                        head.name
+                    ));
+                    continue 'series;
+                }
+            }
+        }
+        out.push(SampledSeries {
+            name: head.name.clone(),
+            kind: head.kind.clone(),
+            terms,
+            reached,
+        });
+    }
+    (out, dropped)
 }
 
 fn pcut_failure(node: &mut PassNode, code: DiagCode, msg: String) -> PassOutcome {
@@ -618,9 +817,7 @@ impl Pass for ClusterEvalPass {
         let dir = coefficient_cache_dir();
         let (tables, cache) = cx.tables.get(&prefix.delta_q, order, dir.as_deref());
 
-        let budget_ms = p
-            .deadline_ms
-            .unwrap_or(cx.budget.wall_minutes.saturating_mul(60_000));
+        let budget_ms = p.deadline_ms.unwrap_or(u64::MAX).min(cx.budget.wall_ms());
         let deadline = t0.checked_add(std::time::Duration::from_millis(budget_ms));
         let mem_gb = p.mem_gb.unwrap_or(cx.budget.max_mem_gb);
         if mem_gb == 0 || mem_gb > cx.budget.max_mem_gb {
@@ -946,190 +1143,224 @@ impl Pass for ClusterEvalPass {
                 None => alt_trunc_order,
             };
             let mut runs = Vec::new();
-            for &value in p.integer_values.iter().filter(|_| alt_order > 0) {
-                let at: BTreeMap<SmolStr, i64> =
-                    integers.iter().map(|n| (n.clone(), value)).collect();
-                let fixed: BTreeMap<String, i64> =
-                    at.iter().map(|(n, v)| (n.to_string(), *v)).collect();
-                let label = fixed
+            let var_names: Vec<String> = vars.iter().map(SmolStr::to_string).collect();
+            let name_refs: Vec<&str> = var_names.iter().map(String::as_str).collect();
+            let err_through =
+                |reached: u32| Err::perturbative(Trunc::total_trunc(&name_refs, reached + 1));
+            for &point in p.integer_values.iter().filter(|_| alt_order > 0) {
+                let fixed: BTreeMap<String, IntegerPoint> =
+                    integers.iter().map(|n| (n.to_string(), point)).collect();
+                let point_label = fixed
                     .iter()
                     .map(|(n, v)| format!("{n} = {v}"))
                     .collect::<Vec<_>>()
                     .join(", ");
-                let roles = ParamRoles {
-                    vars: vars.clone(),
-                    zeroed: small
-                        .iter()
-                        .filter(|n| !vars.contains(n))
-                        .cloned()
-                        .collect(),
-                    integers: integers.clone(),
-                    fixed: Some(at.clone()),
-                };
-                let fail = |node: &mut PassNode, e: ClusterError| {
-                    pcut_failure(
-                        node,
-                        DiagCode::E0412,
-                        format!(
-                            "cluster evaluation of `{}` in ({}) at {label} failed: {e}",
-                            exp.name,
-                            vars.join(", ")
-                        ),
-                    )
-                };
-                let prefix = match ClusterPrefix::for_slice(
-                    &mut cx.prefixes,
-                    &exp.name,
-                    eval_sir,
-                    &cx.hir.lattice,
-                    &roles,
-                ) {
-                    Ok(prefix) => prefix,
-                    Err(e) => return fail(node, e),
-                };
-                let (tables, _) = cx.tables.get(&prefix.delta_q, alt_order, dir.as_deref());
-                let vac = match vacuum_energy_series_extending(
-                    eval_sir,
-                    &cx.hir.lattice,
-                    &roles,
-                    alt_order,
-                    tables,
-                    &eval,
-                    prefix.vacuum.take(),
-                ) {
-                    Ok(v) => {
-                        work.absorb(&v.stats);
-                        v
-                    }
-                    Err(e) => return fail(node, e),
-                };
-                let var_names: Vec<String> = vars.iter().map(SmolStr::to_string).collect();
-                let name_refs: Vec<&str> = var_names.iter().map(String::as_str).collect();
-                let err_through =
-                    |reached: u32| Err::perturbative(Trunc::total_trunc(&name_refs, reached + 1));
-                let suffix = if label.is_empty() {
+                let suffix = if point_label.is_empty() {
                     String::new()
                 } else {
-                    format!(" @ {label}")
+                    format!(" @ {point_label}")
                 };
-
-                // Order 0 of the density at this point: (E_ref − offset) / L_c.
-                let mut vac_terms = vac.terms.clone();
-                if let Some(d) = &density {
-                    let mut values: BTreeMap<SmolStr, i64> = at.clone();
-                    values.insert(d.per.clone(), i64::from(vac.strip.lc));
-                    if let Some(h) = symbol(&cx.hir.lattice.height) {
-                        values.insert(h, i64::from(vac.strip.wc));
+                // The runs this point is read off: the value itself, or for `∞` the values
+                // past every resonance the coefficients are reconstructed from.
+                let (samples, bounds) = match point {
+                    IntegerPoint::Value(v) => (vec![v], None),
+                    IntegerPoint::Limit(_) => {
+                        let [param] = integers.as_slice() else {
+                            return pcut_failure(
+                                node,
+                                DiagCode::E0412,
+                                format!(
+                                    "the `∞` limit of `{}` is taken along one positive-integer parameter; the model has {integers:?}",
+                                    exp.name
+                                ),
+                            );
+                        };
+                        let roles = ParamRoles {
+                            vars: vars.clone(),
+                            zeroed: small
+                                .iter()
+                                .filter(|n| !vars.contains(n))
+                                .cloned()
+                                .collect(),
+                            integers: integers.clone(),
+                            fixed: None,
+                        };
+                        match limit_samples(eval_sir, &cx.hir.lattice, &roles, param, alt_order) {
+                            Ok((samples, bounds)) => (samples, Some(bounds)),
+                            Err(why) => {
+                                return pcut_failure(
+                                    node,
+                                    DiagCode::E0412,
+                                    format!(
+                                        "the `{param} → ∞` limit of `{}` in ({}): {why}",
+                                        exp.name,
+                                        vars.join(", ")
+                                    ),
+                                );
+                            }
+                        }
                     }
-                    let Some(offset) = eval_poly_at(&d.offset, &values) else {
-                        return pcut_failure(
+                };
+                let mut sampled: Vec<(i64, Vec<SampledSeries>)> = Vec::new();
+                for &value in &samples {
+                    let mut out: Vec<SampledSeries> = Vec::new();
+                    let at: BTreeMap<SmolStr, i64> =
+                        integers.iter().map(|n| (n.clone(), value)).collect();
+                    let label = at
+                        .iter()
+                        .map(|(n, v)| format!("{n} = {v}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let roles = ParamRoles {
+                        vars: vars.clone(),
+                        zeroed: small
+                            .iter()
+                            .filter(|n| !vars.contains(n))
+                            .cloned()
+                            .collect(),
+                        integers: integers.clone(),
+                        fixed: Some(at.clone()),
+                    };
+                    let fail = |node: &mut PassNode, e: ClusterError| {
+                        pcut_failure(
                             node,
                             DiagCode::E0412,
                             format!(
-                                "the offset of `{}` depends on parameters other than the lattice extents and {integers:?}",
-                                d.name
+                                "cluster evaluation of `{}` in ({}) at {label} failed: {e}",
+                                exp.name,
+                                vars.join(", ")
                             ),
-                        );
+                        )
                     };
-                    let e_ref = vac.e_ref.first().map_or(0, |(_, e)| *e);
-                    let e0 = (Rational::from_i64(e_ref) + Rational::from_i64(-1) * offset)
-                        * Rational::new_i64(1, i64::from(vac.strip.lc))
-                            .expect("strip has at least one cell");
-                    vac_terms.insert(vec![0; vars.len()], e0);
-                } else {
-                    vac_terms.insert(vec![0; vars.len()], Rational::zero());
-                }
-                let vac_kernel =
-                    TirKernel::multi_series(var_names.clone(), vac_terms, err_through(vac.reached));
-                cx.tir_kernels.push(vac_kernel.clone());
-                cx.series.push(NamedSeries {
-                    name: format!("{observable}{suffix}"),
-                    source: exp.name.to_string(),
-                    fixed: fixed.clone(),
-                    kind: SeriesKind::VacuumDensity,
-                    kernel: vac_kernel,
-                });
-
-                let mut hop_reached = None;
-                if !dispersions.is_empty() {
-                    let hops = match one_particle_series_extending(
+                    let prefix = match ClusterPrefix::for_slice(
+                        &mut cx.prefixes,
+                        &exp.name,
                         eval_sir,
                         &cx.hir.lattice,
                         &roles,
-                        vac.reached,
-                        tables,
-                        &vac,
-                        &eval,
-                        prefix.hopping.take(),
                     ) {
-                        Ok(h) => {
-                            work.absorb(&h.stats);
-                            h
+                        Ok(prefix) => prefix,
+                        Err(e) => return fail(node, e),
+                    };
+                    let (tables, _) = cx.tables.get(&prefix.delta_q, alt_order, dir.as_deref());
+                    let vac = match vacuum_energy_series_extending(
+                        eval_sir,
+                        &cx.hir.lattice,
+                        &roles,
+                        alt_order,
+                        tables,
+                        &eval,
+                        prefix.vacuum.take(),
+                    ) {
+                        Ok(v) => {
+                            work.absorb(&v.stats);
+                            v
                         }
                         Err(e) => return fail(node, e),
                     };
-                    let points = weyl_hir::query::dispersion_points(&cx.hir);
-                    for d in &dispersions {
-                        for (&delta, terms) in hops.terms.iter().filter(|(d, _)| **d >= 0) {
-                            let kernel = TirKernel::multi_series(
-                                var_names.clone(),
-                                terms.clone(),
-                                err_through(hops.reached),
-                            );
-                            cx.tir_kernels.push(kernel.clone());
-                            cx.series.push(NamedSeries {
-                                name: format!("{}.t[{delta}]{suffix}", d.name),
-                                source: exp.name.to_string(),
-                                fixed: fixed.clone(),
-                                kind: SeriesKind::Hopping {
-                                    dispersion: d.name.to_string(),
-                                    delta,
-                                },
-                                kernel,
-                            });
+
+                    // Order 0 of the density at this point: (E_ref − offset) / L_c.
+                    let mut vac_terms = vac.terms.clone();
+                    if let Some(d) = &density {
+                        let mut values: BTreeMap<SmolStr, i64> = at.clone();
+                        values.insert(d.per.clone(), i64::from(vac.strip.lc));
+                        if let Some(h) = symbol(&cx.hir.lattice.height) {
+                            values.insert(h, i64::from(vac.strip.wc));
                         }
-                        for pt in points.iter().filter(|pt| pt.function == d.name) {
-                            let (terms, momentum) = match pt.momentum {
-                                weyl_hir::query::Momentum::Zero => (hops.omega_zero_terms(), "0"),
-                                weyl_hir::query::Momentum::Pi => (hops.omega_pi_terms(), "π"),
-                            };
-                            let kernel = TirKernel::multi_series(
-                                var_names.clone(),
-                                terms,
-                                err_through(hops.reached),
+                        let Some(offset) = eval_poly_at(&d.offset, &values) else {
+                            return pcut_failure(
+                                node,
+                                DiagCode::E0412,
+                                format!(
+                                    "the offset of `{}` depends on parameters other than the lattice extents and {integers:?}",
+                                    d.name
+                                ),
                             );
-                            cx.tir_kernels.push(kernel.clone());
-                            cx.series.push(NamedSeries {
-                                name: format!("{}{suffix}", pt.name),
-                                source: exp.name.to_string(),
-                                fixed: fixed.clone(),
-                                kind: SeriesKind::DispersionPoint {
-                                    dispersion: d.name.to_string(),
-                                    momentum: momentum.to_string(),
-                                },
-                                kernel,
-                            });
-                        }
+                        };
+                        let e_ref = vac.e_ref.first().map_or(0, |(_, e)| *e);
+                        let e0 = (Rational::from_i64(e_ref) + Rational::from_i64(-1) * offset)
+                            * Rational::new_i64(1, i64::from(vac.strip.lc))
+                                .expect("strip has at least one cell");
+                        vac_terms.insert(vec![0; vars.len()], e0);
+                    } else {
+                        vac_terms.insert(vec![0; vars.len()], Rational::zero());
                     }
-                    hop_reached = Some(hops.reached);
-                    if hops.reached < alt_order {
-                        alt_hints.push(format!(
+                    out.push(SampledSeries {
+                        name: format!("{observable}{suffix}"),
+                        kind: SeriesKind::VacuumDensity,
+                        terms: vac_terms,
+                        reached: vac.reached,
+                    });
+
+                    let mut hop_reached = None;
+                    if !dispersions.is_empty() {
+                        let hops = match one_particle_series_extending(
+                            eval_sir,
+                            &cx.hir.lattice,
+                            &roles,
+                            vac.reached,
+                            tables,
+                            &vac,
+                            &eval,
+                            prefix.hopping.take(),
+                        ) {
+                            Ok(h) => {
+                                work.absorb(&h.stats);
+                                h
+                            }
+                            Err(e) => return fail(node, e),
+                        };
+                        let points = weyl_hir::query::dispersion_points(&cx.hir);
+                        for d in &dispersions {
+                            for (&delta, terms) in hops.terms.iter().filter(|(d, _)| **d >= 0) {
+                                out.push(SampledSeries {
+                                    name: format!("{}.t[{delta}]{suffix}", d.name),
+                                    kind: SeriesKind::Hopping {
+                                        dispersion: d.name.to_string(),
+                                        delta,
+                                    },
+                                    terms: terms.clone(),
+                                    reached: hops.reached,
+                                });
+                            }
+                            for pt in points.iter().filter(|pt| pt.function == d.name) {
+                                let (terms, momentum) = match pt.momentum {
+                                    weyl_hir::query::Momentum::Zero => {
+                                        (hops.omega_zero_terms(), "0")
+                                    }
+                                    weyl_hir::query::Momentum::Pi => (hops.omega_pi_terms(), "π"),
+                                };
+                                out.push(SampledSeries {
+                                    name: format!("{}{suffix}", pt.name),
+                                    kind: SeriesKind::DispersionPoint {
+                                        dispersion: d.name.to_string(),
+                                        momentum: momentum.to_string(),
+                                    },
+                                    terms,
+                                    reached: hops.reached,
+                                });
+                            }
+                        }
+                        hop_reached = Some(hops.reached);
+                        if hops.reached < alt_order {
+                            alt_hints.push(format!(
                             "deadline reached: one-particle block in ({}) at {label} complete through total order {} of {alt_order}",
                             vars.join(", "),
                             hops.reached
                         ));
+                        }
+                        prefix.hopping = Some(hops);
                     }
-                    prefix.hopping = Some(hops);
-                }
-                if vac.reached < alt_order {
-                    alt_hints.push(format!(
+                    if vac.reached < alt_order {
+                        alt_hints.push(format!(
                         "deadline reached: vacuum energy in ({}) at {label} complete through total order {} of {alt_order}",
                         vars.join(", "),
                         vac.reached
                     ));
-                }
-                runs.push(serde_json::json!({
-                    "at": fixed,
+                    }
+                    runs.push(serde_json::json!({
+                    "at": at,
+                    "for": point_label,
                     "delta_q": prefix.delta_q,
                     "epsilon_0": vac.epsilon_0,
                     "requested_order": alt_order,
@@ -1138,7 +1369,47 @@ impl Pass for ClusterEvalPass {
                     "strip": { "cells": vac.strip.lc, "rows": vac.strip.wc + 1, "qubits": vac.n_qubits },
                     "vacuum_wall_ms_per_order": vac.stats.wall_ms_per_order,
                 }));
-                prefix.vacuum = Some(vac);
+                    prefix.vacuum = Some(vac);
+                    sampled.push((value, out));
+                }
+                let emitted: Vec<SampledSeries> = match &bounds {
+                    None => sampled.pop().map(|(_, out)| out).unwrap_or_default(),
+                    Some(bounds) => {
+                        let (series, dropped) = limit_series(bounds, &sampled);
+                        for why in dropped {
+                            alt_hints.push(format!("{point_label}: {why}"));
+                        }
+                        if let Some(obj) = node.params.as_object_mut() {
+                            obj.insert(
+                                "integer_limit".to_string(),
+                                serde_json::json!({
+                                    "at": point_label,
+                                    "threshold": bounds.j_star,
+                                    "samples": samples,
+                                    "orders": bounds.orders.iter().map(|o| serde_json::json!({
+                                        "order": o.order,
+                                        "denominator": o.den.iter().map(|(f, e)| format!("({f})^{e}")).collect::<Vec<_>>(),
+                                        "numerator_degree": o.num_deg,
+                                        "sequences": o.sequences,
+                                    })).collect::<Vec<_>>(),
+                                }),
+                            );
+                        }
+                        series
+                    }
+                };
+                for s in emitted {
+                    let kernel =
+                        TirKernel::multi_series(var_names.clone(), s.terms, err_through(s.reached));
+                    cx.tir_kernels.push(kernel.clone());
+                    cx.series.push(NamedSeries {
+                        name: s.name,
+                        source: exp.name.to_string(),
+                        fixed: fixed.clone(),
+                        kind: s.kind,
+                        kernel,
+                    });
+                }
             }
             if let Some(obj) = node.params.as_object_mut() {
                 obj.insert(
@@ -1600,22 +1871,27 @@ impl Pass for EdOraclePass {
         // The multi-parameter series of the compared operator, grouped by the expand item
         // and the values of the fixed parameters. The single-variable series are the
         // free-fermion oracle's.
+        // A table at an integer parameter's `∞` has no finite Hamiltonian to diagonalize;
+        // it is checked against Stage A by the slice instead.
         let mut groups: BTreeMap<(String, BTreeMap<String, i64>), Vec<&NamedSeries>> =
             BTreeMap::new();
         for s in cx.series.iter().filter(|s| {
             (p.target.is_empty() || s.source == p.target)
                 && matches!(s.kernel, TirKernel::MultiSeriesTable { .. })
         }) {
-            groups
-                .entry((s.source.clone(), s.fixed.clone()))
-                .or_default()
-                .push(s);
+            let Some(fixed) = s
+                .fixed
+                .iter()
+                .map(|(n, v)| v.value().map(|v| (n.clone(), v)))
+                .collect::<Option<BTreeMap<String, i64>>>()
+            else {
+                continue;
+            };
+            groups.entry((s.source.clone(), fixed)).or_default().push(s);
         }
         let densities = weyl_hir::query::vacuum_densities(&cx.hir);
 
-        let budget_ms = p
-            .max_wall_ms
-            .unwrap_or(cx.budget.wall_minutes.saturating_mul(60_000));
+        let budget_ms = p.max_wall_ms.unwrap_or(u64::MAX).min(cx.budget.wall_ms());
         let max_mem_bytes = u64::from(cx.budget.max_mem_gb) << 29; // half the session's memory
         let oracle = EdOracle;
         // The sectors the comparison states, and the loops they are stated with. Without a
@@ -2142,12 +2418,17 @@ impl Pass for DlogPadePass {
 
         // Stage B at a point: the table at the written integer values, sliced at the
         // written small-parameter values.
+        use weyl_hir::hir::PointValue;
         let mut values = Vec::new();
         for (name, text) in &p.at {
-            let Ok(value) = text.parse::<Rational>() else {
+            let value = if text.trim() == "∞" {
+                PointValue::Infinity
+            } else if let Ok(q) = text.parse::<Rational>() {
+                PointValue::Exact(q)
+            } else {
                 return slice_failure(
                     node,
-                    format!("`{name} = {text}` is not an exact rational value"),
+                    format!("`{name} = {text}` is neither an exact rational value nor `∞`"),
                 );
             };
             values.push((name.clone(), value));
@@ -2183,11 +2464,9 @@ impl Pass for DlogPadePass {
             );
         }
         let selected = tables.iter().find(|s| {
-            s.fixed.iter().all(|(k, v)| {
-                values
-                    .iter()
-                    .any(|(m, x)| m == k && *x == Rational::from_i64(*v))
-            })
+            s.fixed
+                .iter()
+                .all(|(k, v)| values.iter().any(|(m, x)| m == k && v.matches(x)))
         });
         let Some(input) = selected.map(|s| (*s).clone()) else {
             let computed: Vec<&str> = tables.iter().map(|s| s.name.as_str()).collect();
@@ -2207,10 +2486,19 @@ impl Pass for DlogPadePass {
         } else {
             p.var.clone()
         };
-        let small: Vec<&(String, Rational)> = values
-            .iter()
-            .filter(|(n, _)| !integer_names.contains(n))
-            .collect();
+        let mut small: Vec<(String, Rational)> = Vec::new();
+        for (n, v) in values.iter().filter(|(n, _)| !integer_names.contains(n)) {
+            let Some(v) = v.exact() else {
+                return slice_failure(
+                    node,
+                    format!(
+                        "`{n}` is not an integer parameter of `{}`; it cannot be `∞`",
+                        input.name
+                    ),
+                );
+            };
+            small.push((n.clone(), v.clone()));
+        }
         if let Some((n, _)) = small.iter().find(|(n, _)| *n == var || !vars.contains(n)) {
             return slice_failure(
                 node,

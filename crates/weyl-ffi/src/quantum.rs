@@ -12,6 +12,8 @@
 //! Qubit `i` of a circuit is site `i` of the kernel, which is bit `i` of a basis
 //! state's index; a computational-basis state is given by that bit pattern.
 
+#[path = "quantum_gpu.rs"]
+mod gpu;
 use serde::{Deserialize, Serialize};
 use weyl_canonical::PauliAxis;
 use weyl_num::DetRng;
@@ -438,7 +440,7 @@ pub struct State {
 }
 
 impl State {
-    pub fn basis(qubits: u32, bits: u64) -> Result<Self, FfiError> {
+    fn dimension(qubits: u32, bits: u64) -> Result<usize, FfiError> {
         if qubits > MAX_STATEVECTOR_QUBITS {
             return Err(failure(format!(
                 "the statevector backend holds at most {MAX_STATEVECTOR_QUBITS} qubits, not {qubits}"
@@ -450,6 +452,10 @@ impl State {
                 "basis state {bits} is outside a {qubits}-qubit register"
             )));
         }
+        Ok(dim)
+    }
+    pub fn basis(qubits: u32, bits: u64) -> Result<Self, FfiError> {
+        let dim = Self::dimension(qubits, bits)?;
         let mut re = vec![0.0; dim];
         re[bits as usize] = 1.0;
         Ok(Self {
@@ -743,46 +749,76 @@ impl QuantumJob {
         // each final state is dropped once measured.
         let mut sums = vec![0.0; observable.terms.len()];
         let mut spread = Spread::default();
-        for t in 0..trajectories {
-            let mut rng = root.derive(&format!("trajectory {t}"));
-            let mut state = State::basis(circuit.qubits, self.initial_state)?;
-            for &gate in &circuit.gates {
-                state.apply(gate);
-                if let Noise::Depolarizing { single, two, .. } = self.noise {
-                    match gate {
-                        Gate::Gphase(_) => {}
-                        Gate::Cx(a, b) => {
-                            if rng.next_f64() < two {
-                                let k = 1 + rng.gen_range(15) as u32;
-                                for (q, code) in [(a, k % 4), (b, k / 4)] {
-                                    if let Some(g) = pauli_gate(q, code) {
-                                        state.apply(g);
+        let mut gpu_trajectories = 0;
+        let batch = gpu::batch_size(circuit.qubits);
+        for first in (0..trajectories).step_by(batch) {
+            let runs: Vec<_> = (first..first.saturating_add(batch as u32).min(trajectories))
+                .map(|t| {
+                    let mut rng = root.derive(&format!("trajectory {t}"));
+                    let mut gates = Vec::with_capacity(circuit.gates.len());
+                    for &gate in &circuit.gates {
+                        gates.push(gate);
+                        if let Noise::Depolarizing { single, two, .. } = self.noise {
+                            match gate {
+                                Gate::Gphase(_) => {}
+                                Gate::Cx(a, b) => {
+                                    if rng.next_f64() < two {
+                                        let k = 1 + rng.gen_range(15) as u32;
+                                        for (q, code) in [(a, k % 4), (b, k / 4)] {
+                                            if let Some(g) = pauli_gate(q, code) {
+                                                gates.push(g);
+                                            }
+                                        }
+                                    }
+                                }
+                                Gate::H(q)
+                                | Gate::S(q)
+                                | Gate::Sdg(q)
+                                | Gate::X(q)
+                                | Gate::Y(q)
+                                | Gate::Z(q)
+                                | Gate::Rz(q, _) => {
+                                    if rng.next_f64() < single {
+                                        let code = 1 + rng.gen_range(3) as u32;
+                                        gates.push(pauli_gate(q, code).expect("non-identity"));
                                     }
                                 }
                             }
                         }
-                        Gate::H(q)
-                        | Gate::S(q)
-                        | Gate::Sdg(q)
-                        | Gate::X(q)
-                        | Gate::Y(q)
-                        | Gate::Z(q)
-                        | Gate::Rz(q, _) => {
-                            if rng.next_f64() < single {
-                                let code = 1 + rng.gen_range(3) as u32;
-                                state.apply(pauli_gate(q, code).expect("non-identity"));
-                            }
-                        }
                     }
+                    gates
+                })
+                .collect();
+            let rows = if let Some(values) =
+                gpu::trajectories(circuit.qubits, self.initial_state, &runs, &observable)
+            {
+                gpu_trajectories += runs.len() as u32;
+                values
+            } else {
+                runs.into_iter()
+                    .map(|gates| {
+                        let mut state = State::basis(circuit.qubits, self.initial_state)?;
+                        for gate in gates {
+                            state.apply(gate);
+                        }
+                        Ok(observable
+                            .terms
+                            .iter()
+                            .map(|(_, w)| state.pauli_expectation(w))
+                            .collect())
+                    })
+                    .collect::<Result<Vec<_>, FfiError>>()?
+            };
+            for expectations in rows {
+                let mut value = 0.0;
+                for ((sum, ((c, _), _)), expectation) in
+                    sums.iter_mut().zip(&observable.terms).zip(expectations)
+                {
+                    *sum += expectation;
+                    value += c * expectation;
                 }
+                spread.push(value);
             }
-            let mut value = 0.0;
-            for (sum, ((c, _), w)) in sums.iter_mut().zip(&observable.terms) {
-                let expectation = state.pauli_expectation(w);
-                *sum += expectation;
-                value += c * expectation;
-            }
-            spread.push(value);
         }
         // The exact per-term expectation of the (trajectory-averaged) final state.
         let means: Vec<f64> = sums.iter().map(|s| s / f64::from(trajectories)).collect();
@@ -826,8 +862,13 @@ impl QuantumJob {
                 )
             }
         };
+        let backend = match gpu_trajectories {
+            0 => "statevector (built in)",
+            n if n == trajectories => "statevector (GPU f64)",
+            _ => "statevector (GPU f64 and CPU)",
+        };
         Ok(QuantumResult {
-            backend: "statevector (built in)".into(),
+            backend: backend.into(),
             expectation,
             standard_error,
             sampling_half_width: half_width,
@@ -835,7 +876,7 @@ impl QuantumJob {
             trajectory_half_width,
             trotter_bound: self.trotter_bound,
             expectation_trotter_bound: 2.0 * norm * self.trotter_bound,
-            err: self.err("statevector (built in)"),
+            err: self.err(backend),
         })
     }
 }
@@ -886,9 +927,8 @@ pub fn reference_evolution(
             found: crate::kind(kernel),
         });
     };
-    let mut state = State::basis(basis.n_qubits, initial_state)?;
-    if state.re.len() != basis.dim() || basis.states.iter().enumerate().any(|(i, &s)| s != i as u64)
-    {
+    let dim = State::dimension(basis.n_qubits, initial_state)?;
+    if dim != basis.dim() || basis.states.iter().enumerate().any(|(i, &s)| s != i as u64) {
         return Err(failure("the reference evolution needs a full-basis kernel"));
     }
     let norm: f64 = terms.iter().map(|t| t.coeff.to_f64().abs()).sum();
@@ -897,6 +937,11 @@ pub fn reference_evolution(
     }
     let substeps = ((norm * time.abs()) / 0.5).ceil().max(1.0) as usize;
     let delta = time / substeps as f64;
+    kernel.validate_numerical_shape().map_err(failure)?;
+    if let Some(result) = gpu::evolution(dim, initial_state, terms, substeps, delta) {
+        return Ok(result);
+    }
+    let mut state = State::basis(basis.n_qubits, initial_state)?;
     for _ in 0..substeps {
         // ψ ← Σ_k (−i δ H)^k ψ / k!
         let mut term = state.clone();

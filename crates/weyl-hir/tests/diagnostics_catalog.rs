@@ -1615,6 +1615,21 @@ fn blind_spot_fixes_end_to_end_hir() {
         "sum binder shadowing `given a : length` must fail E0210, got {:?}",
         shadow.diagnostics
     );
+    // The second endpoint of a bond binder is bound too.
+    let partner = parse_and_elab(
+        "given Λ : open chain of 2 sites\n\
+         given σ : qubit on vertices(Λ)\n\
+         given j : length\n\
+         define H ≔ Σ_⟨i,j⟩ σᶻ_i σᶻ_j\n",
+    );
+    assert!(
+        partner
+            .diagnostics
+            .iter()
+            .any(|d| d.code == DiagCode::E0210 && d.message.contains("`j`")),
+        "bond partner shadowing `given j : length` must fail E0210, got {:?}",
+        partner.diagnostics
+    );
 
     // 4. Combinator hygiene: `gauge ℤ₂` works even when user declares `given v : real number`.
     let hygienic = parse_and_elab(

@@ -16,6 +16,34 @@ use crate::ty::{
     SyndromeError,
 };
 
+/// T-Bdy for an untwisted D(G) lattice. The operator algebra supplies the subgroup
+/// realized by the boundary terms after the declared algebra has been type checked.
+pub fn verify_double_boundary(
+    theory: &crate::traits::DoubleTopoTheory,
+    declared: &[u32],
+    microscopic_subgroup: impl FnOnce() -> Result<Vec<u32>, String>,
+) -> Result<(), (DiagCode, String)> {
+    use crate::traits::ModularTheory;
+    let algebra_error = |msg| (DiagCode::E0372, msg);
+    let boundary_error = |msg| (DiagCode::E0373, msg);
+    let wanted = theory
+        .boundary_multiplicities(declared)
+        .map_err(algebra_error)?;
+    theory
+        .check_lagrangian_algebra(&wanted)
+        .map_err(algebra_error)?;
+    let realized = microscopic_subgroup().map_err(boundary_error)?;
+    let found = theory
+        .boundary_multiplicities(&realized)
+        .map_err(boundary_error)?;
+    if found != wanted {
+        return Err(boundary_error(format!(
+            "the boundary terms realize the subgroup {realized:?}, whose algebra has multiplicities {found:?}; the declared algebra has {wanted:?}"
+        )));
+    }
+    Ok(())
+}
+
 /// Vertical layer domain of a stabilizer family on a 2D cylinder / strip.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum YDomain {

@@ -1,0 +1,18 @@
+model  Quantum Rabi model: Bloch–Siegert shifts by Schrieffer–Wolff
+
+units  ω = 1
+given  Λ : open chain of 2 sites
+given  c : fermion on vertices(Λ)
+given  a : boson on vertices(Λ)
+given  ω : energy
+given  g : small parameter
+
+define H₀ ≔ ω a†_1 a_1 + 2 c†_2 c_2 − 2 c†_1 c_1
+define V  ≔ g (c†_2 c_1 + c†_1 c_2) (a_1 + a†_1)
+define H  ≔ H₀ + V
+
+claim  H : Hermitian
+
+expand H_eff ≔ SW of H around H₀ to O(g⁵)
+
+compare H_eff with exact spectrum

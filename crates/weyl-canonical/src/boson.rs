@@ -37,6 +37,20 @@ impl BoseWord {
         Self { factors }
     }
 
+    /// The word `Π (a†_mode)^cre (a_mode)^ann` over distinct modes, in any order; factors
+    /// with `cre = ann = 0` are dropped. `None` when a mode repeats.
+    pub fn from_factors(factors: impl IntoIterator<Item = BoseFactor>) -> Option<Self> {
+        let mut factors: SmallVec<[BoseFactor; 4]> = factors
+            .into_iter()
+            .filter(|f| f.cre != 0 || f.ann != 0)
+            .collect();
+        factors.sort_unstable_by_key(|f| f.mode);
+        if factors.windows(2).any(|w| w[0].mode == w[1].mode) {
+            return None;
+        }
+        Some(Self { factors })
+    }
+
     pub fn factors(&self) -> &[BoseFactor] {
         &self.factors
     }

@@ -23,7 +23,7 @@ impl McpSession {
         let params: NeuralPlan = serde_json::from_value(action.plan[0].params.clone())
             .map_err(|error| Refusal(error.to_string()))?;
         let job = self.neural.as_ref().expect("neural session");
-        let indices: Vec<_> = if params.indices.is_empty() {
+        let mut indices: Vec<_> = if params.indices.is_empty() {
             (0..job.configurations.len()).collect()
         } else {
             params.indices
@@ -35,14 +35,10 @@ impl McpSession {
             return Err(Refusal("neural configuration index is out of range".into()));
         }
         let started = (Instant::now(), process_cpu_ms());
-        let deadline = started.0.checked_add(std::time::Duration::from_secs(
-            budget.wall_minutes.saturating_mul(60),
-        ));
-        let runtime = job
-            .runtime
-            .clone()
-            .build()
-            .map_err(|error| Refusal(error.to_string()))?;
+        let deadline = started
+            .0
+            .checked_add(std::time::Duration::from_millis(budget.wall_ms()));
+        let runtime = &job.runtime;
         let run_id = self.next_run_id();
         let mut grade = runtime.grade();
         let mut tally = Tally::default();
@@ -66,14 +62,21 @@ impl McpSession {
             Ok(())
         };
         for index in &indices {
-            let evaluation = (|| {
-                limits()?;
-                let evaluation = runtime
-                    .evaluate_until(&job.configurations[*index], deadline)
-                    .map_err(|error| error.to_string())?;
-                limits()?;
-                Ok::<_, String>(evaluation)
-            })();
+            let evaluation = match limits() {
+                Ok(()) => {
+                    let result = runtime.evaluate_until(&job.configurations[*index], deadline);
+                    limits().map(|()| result)
+                }
+                Err(error) => Err(error),
+            };
+            let evaluation = match evaluation {
+                Ok(result) => result.map_err(|error| error.to_string()),
+                Err(error) => {
+                    tally.rejected += 1;
+                    results.push(SampleResult::Rejected { error });
+                    break;
+                }
+            };
             match evaluation {
                 Ok(evaluation) => {
                     match evaluation.provenance {
@@ -89,6 +92,8 @@ impl McpSession {
                 }
             }
         }
+        let unprocessed = indices.len() - results.len();
+        indices.truncate(results.len());
         let failed = tally.rejected > 0;
         let batch = BatchEvaluation { results, tally };
         let mut telemetry = TelemetryRecord::done(
@@ -117,8 +122,11 @@ impl McpSession {
             graph.nodes[id].out_err = grade.clone();
             graph.nodes[id].params = json!({ "indices": indices });
         }
-        let result = json!({ "run_id": run_id, "status": if failed { "failed" } else { "ok" },
+        let mut result = json!({ "run_id": run_id, "status": if failed { "failed" } else { "ok" },
             "indices": indices, "neural": batch, "kernels": [] });
+        if unprocessed > 0 {
+            result["unprocessed"] = json!(unprocessed);
+        }
         self.record(action, None, result, vec![telemetry], Some(graph), started)
     }
 }

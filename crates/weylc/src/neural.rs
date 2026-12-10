@@ -122,11 +122,9 @@ impl NeuralJob {
     pub fn summary(&self) -> Value {
         let committee = &self.runtime.committee;
         json!({
-            "model": committee.name, "species": committee.species,
-            "members": committee.members.len(), "gate": self.runtime.gate,
-            "parameters": committee.members.iter().flatten()
-                .map(|network| network.parameter_count())
-                .sum::<Option<usize>>(),
+            "model": committee.name(), "species": committee.species(),
+            "members": committee.member_count(), "gate": self.runtime.gate,
+            "parameters": committee.parameter_count(),
             "configurations": self.configurations.iter().enumerate().map(|(index,c)|
                 json!({"index": index, "atoms": c.atoms(), "species": c.species})).collect::<Vec<_>>(),
             "fallback": self.runtime.fallback.as_ref().map(|command| &command.name),

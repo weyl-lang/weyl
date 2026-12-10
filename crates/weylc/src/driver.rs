@@ -179,17 +179,20 @@ impl CompileSession {
         elab_diagnostics: Vec<Diagnostic>,
     ) -> CheckOutput {
         let mut diagnostics = parsed.diagnostics.clone();
-        let exact = crate::exact::analyze(&parsed.syntax(), self.file_id);
-        // A lattice model over a group parameter lives on `Qudit<G>`; the Pauli front
-        // end has nothing to say about it, and `gauge_model` reads every statement.
-        if !exact.gauge.active
-            && !exact.string_net.active
-            && !exact.cohomology.active
-            && !exact.tensor.active
-        {
+        let gauge = crate::gauge_model::GaugeProgram(module.gauge.clone().unwrap_or_default());
+        let mut exact = crate::exact::analyze_with_gauge(
+            &parsed.syntax(),
+            self.file_id,
+            gauge,
+            module.cohomology.clone().unwrap_or_default(),
+        );
+        if !exact.string_net.active && !exact.cohomology.active && !exact.tensor.active {
             diagnostics.extend(elab_diagnostics);
         }
         diagnostics.extend(exact.diagnostics.iter().cloned());
+        exact
+            .diagnostics
+            .extend(exact.gauge.diagnostics.iter().cloned());
         diagnostics.extend(crate::sw_observables::check(&module));
         CheckOutput {
             hir: module,
@@ -237,6 +240,20 @@ impl CompileSession {
         }
         if checked.exact.string_net.active {
             return Ok(crate::string_net_model::render(&checked.exact.string_net));
+        }
+        if let Some(gauge) = &checked.hir.gauge {
+            let mut summary = weyl_hir::gauge_model::render(gauge);
+            if expand {
+                for c in &gauge.constructions {
+                    let _ = writeln!(
+                        summary,
+                        "{}
+{}",
+                        c.source, c.expansion
+                    );
+                }
+            }
+            return Ok(summary);
         }
         let max_w = checked
             .hir

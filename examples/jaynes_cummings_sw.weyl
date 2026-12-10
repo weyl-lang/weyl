@@ -1,0 +1,18 @@
+model  Jaynes–Cummings: dispersive shifts by Schrieffer–Wolff
+
+units  ω_r = 1
+given  Λ : open chain of 2 sites
+given  c : fermion on vertices(Λ)
+given  a : boson on vertices(Λ)
+given  ω_r : energy
+given  g : small parameter
+
+define H₀ ≔ ω_r a†_1 a_1 + 3 c†_2 c_2
+define V  ≔ g (c†_2 c_1 a_1 + a†_1 c†_1 c_2)
+define H  ≔ H₀ + V
+
+claim  H : Hermitian
+
+expand H_eff ≔ SW of H around H₀ to O(g⁷)
+
+compare H_eff with exact spectrum

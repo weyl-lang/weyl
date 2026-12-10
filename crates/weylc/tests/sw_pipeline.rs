@@ -10,6 +10,10 @@ use weylc::{CompileSession, PlanOverrides};
 const HUBBARD: &str = include_str!("../../../examples/hubbard_dimer_sw.weyl");
 const TWO_ORBITAL: &str = include_str!("../../../examples/two_orbital_sw.weyl");
 const STAGGERED: &str = include_str!("../../../examples/staggered_dimer_sw.weyl");
+const PLAQUETTE: &str = include_str!("../../../examples/hubbard_plaquette_sw.weyl");
+const PHONON: &str = include_str!("../../../examples/phonon_dimer_sw.weyl");
+const JAYNES_CUMMINGS: &str = include_str!("../../../examples/jaynes_cummings_sw.weyl");
+const RABI: &str = include_str!("../../../examples/rabi_sw.weyl");
 
 fn assert_exported_operator(report: &weylc::PipelineReport) {
     use std::collections::BTreeMap;
@@ -544,4 +548,230 @@ fn spin_rotation_invariance_is_decided_by_commutators() {
     // Spin rotations must name a doublet.
     let bad = HUBBARD.replace("spin rotations of (c↑, c↓)", "spin rotations of (c↑)");
     assert!(codes(&bad).contains(&DiagCode::E0520));
+}
+
+#[test]
+fn a_square_cluster_expands_over_its_bonds_and_passes_both_oracles() {
+    let session = CompileSession::from_source("hubbard_plaquette_sw.weyl", PLAQUETTE);
+    let report = session
+        .run_pipeline()
+        .expect("the plaquette compiles and runs");
+    let (model, effective) = (&report.sir.fermi[0], &report.effective[0]);
+    // 2×2 open square: four sites, four nearest-neighbour bonds, two spins per site.
+    assert_eq!(model.geometry.sites, 4);
+    assert_eq!(model.geometry.bonds.len(), 4);
+    assert_eq!(model.modes.len(), 8);
+    assert!(
+        report
+            .verdicts
+            .iter()
+            .any(|(n, v)| n == "oracle.sw_spectrum" && v.is_pass()),
+        "{:?}",
+        report.verdicts
+    );
+    let (verdict, coverage) = weyl_oracle::sw::check_sw_footprint(model, effective);
+    assert_eq!(verdict, Verdict::Pass, "{coverage:?}");
+    assert!(coverage.monomials > 0 && coverage.footprints > 0);
+
+    // A t² density correlation across all four sites: two bonds dressed by the on-site U
+    // reach three sites at most, so no expansion produces it.
+    let mut wrong = effective.clone();
+    let site_mode = |s: u32| {
+        model
+            .geometry
+            .fermion_site
+            .iter()
+            .position(|&x| x == s)
+            .unwrap() as u32
+    };
+    let ms: Vec<u32> = (0..4).map(site_mode).collect();
+    let mut far = model.perturbations[0].1[0].clone();
+    far.re = Rational::from_i64(1);
+    far.create = ms.clone();
+    far.annihilate = ms.iter().rev().copied().collect();
+    match wrong.terms.iter_mut().find(|(e, _)| e == &vec![2u8]) {
+        Some((_, terms)) => terms.push(far),
+        None => wrong.terms.push((vec![2], vec![far])),
+    }
+    match weyl_oracle::sw::check_sw_footprint(model, &wrong).0 {
+        Verdict::Fail(d) => assert!(d.message.contains("no chain of 2"), "{}", d.message),
+        other => panic!("expected a failure, got {other:?}"),
+    }
+}
+
+#[test]
+fn phonon_assisted_hopping_runs_with_boson_modes() {
+    let session = CompileSession::from_source("phonon_dimer_sw.weyl", PHONON);
+    let report = session
+        .run_pipeline()
+        .expect("the phonon dimer compiles and runs");
+    let (model, effective) = (&report.sir.fermi[0], &report.effective[0]);
+    assert_eq!(model.modes.len(), 2);
+    assert_eq!(model.bose_modes.len(), 2);
+    // Every second-order process emits and reabsorbs a phonon.
+    assert!(
+        effective
+            .terms
+            .iter()
+            .any(|(e, t)| e == &vec![2u8] && t.iter().any(|t| !t.bose.is_empty())),
+        "{effective:?}"
+    );
+    assert!(
+        report
+            .verdicts
+            .iter()
+            .any(|(n, v)| n == "oracle.sw_spectrum" && v.is_pass()),
+        "{:?}",
+        report.verdicts
+    );
+    assert_eq!(
+        weyl_oracle::sw::check_sw_footprint(model, effective).0,
+        Verdict::Pass
+    );
+}
+
+/// `⟨n_f, N| H_eff^{(k)} |n_f, N⟩` for the occupation-number state with fermion
+/// occupations `occupied` (mode indices) and `quanta[b]` bosons in mode `b`.
+fn diagonal_element(
+    effective: &weyl_hir::EffectiveHamiltonian,
+    order: u8,
+    occupied: &[u32],
+    quanta: &[u64],
+) -> Rational {
+    let mut total = Rational::zero();
+    let Some((_, terms)) = effective.terms.iter().find(|(e, _)| e == &vec![order]) else {
+        return total;
+    };
+    'term: for t in terms {
+        // Fermion part: diagonal only when it annihilates what it creates, all occupied.
+        let mut c = t.create.clone();
+        let mut a = t.annihilate.clone();
+        c.sort_unstable();
+        a.sort_unstable();
+        if c != a || c.iter().any(|m| !occupied.contains(m)) {
+            continue;
+        }
+        // c†_{i1}…c†_{ik} c_{ik}…c_{i1} = n_{i1}…n_{ik}; other orders differ by the parity
+        // of the permutation taking the reversed creators to the annihilators.
+        let reversed: Vec<u32> = t.create.iter().rev().copied().collect();
+        let positions: Vec<usize> = t
+            .annihilate
+            .iter()
+            .map(|m| reversed.iter().position(|r| r == m).unwrap())
+            .collect();
+        let inversions = (0..positions.len())
+            .flat_map(|i| (i + 1..positions.len()).map(move |j| (i, j)))
+            .filter(|&(i, j)| positions[i] > positions[j])
+            .count();
+        let mut value = Rational::from_i64(if inversions % 2 == 0 { 1 } else { -1 });
+        // Boson part: a†^k a^k |N⟩ = N!/(N−k)! |N⟩.
+        for bp in &t.bose {
+            if bp.create != bp.annihilate {
+                continue 'term;
+            }
+            let n = quanta[bp.mode as usize];
+            for j in 0..u64::from(bp.create) {
+                if j >= n {
+                    continue 'term;
+                }
+                value = &value * &Rational::from_i64((n - j) as i64);
+            }
+        }
+        total = &total + &(&value * &t.re);
+    }
+    total
+}
+
+fn mode(names: &[smol_str::SmolStr], name: &str) -> u32 {
+    names.iter().position(|n| n == name).unwrap() as u32
+}
+
+#[test]
+fn jaynes_cummings_dispersive_shifts_match_the_closed_forms() {
+    // Benchmark of Pymablock's Jaynes–Cummings tutorial, with the qubit as one particle on
+    // two levels (|↓⟩ = c_1, |↑⟩ = c_2) and Δ = ω_q − ω_r = 2. In the block {|↑, N⟩,
+    // |↓, N + 1⟩} the exact levels are ±√(Δ²/4 + g²(N + 1)) about their mean, so
+    // |↑, N⟩ shifts by f(g²(N + 1)) and |↓, M⟩ by −f(g² M), with
+    // f(x) = x/Δ − x²/Δ³ + 2x³/Δ⁵ − …: Pymablock's H̃₂, H̃₄ and the next order.
+    let report = CompileSession::from_source("jaynes_cummings_sw.weyl", JAYNES_CUMMINGS)
+        .run_pipeline()
+        .expect("the Jaynes–Cummings example compiles and runs");
+    let (model, effective) = (&report.sir.fermi[0], &report.effective[0]);
+    assert!(
+        report
+            .verdicts
+            .iter()
+            .any(|(n, v)| n == "oracle.sw_spectrum" && v.is_pass()),
+        "{:?}",
+        report.verdicts
+    );
+    assert_eq!(
+        weyl_oracle::sw::check_sw_footprint(model, effective).0,
+        Verdict::Pass
+    );
+    let (down, up) = (mode(&model.modes, "c_1"), mode(&model.modes, "c_2"));
+    let a = mode(&model.bose_modes, "a_1") as usize;
+    let f = [(2u8, 1, 2), (4, -1, 8), (6, 1, 16)];
+    for n in 0..5u64 {
+        let mut quanta = vec![0; model.bose_modes.len()];
+        quanta[a] = n;
+        for &(k, sign, den) in &f {
+            let power = u32::from(k / 2);
+            let x_up = ((n + 1) as i64).pow(power);
+            let x_down = (n as i64).pow(power);
+            assert_eq!(
+                diagonal_element(effective, k, &[up], &quanta),
+                Rational::new_i64(sign * x_up, den).unwrap(),
+                "|↑, {n}⟩ at g^{k}"
+            );
+            assert_eq!(
+                diagonal_element(effective, k, &[down], &quanta),
+                Rational::new_i64(-sign * x_down, den).unwrap(),
+                "|↓, {n}⟩ at g^{k}"
+            );
+        }
+    }
+}
+
+#[test]
+fn rabi_bloch_siegert_shifts_match_second_order_perturbation_theory() {
+    // SymPT's quantum Rabi benchmark, H = ω a†a + ω_z σ³ + g σ¹(a + a†), with ω = 1 and
+    // ω_z = 2. Second order: |↑, N⟩ shifts by g²[(N + 1)/(2ω_z − ω) + N/(2ω_z + ω)],
+    // |↓, N⟩ by −g²[(N + 1)/(2ω_z + ω) + N/(2ω_z − ω)]; their mean has the constant
+    // g²ω/(4ω_z² − ω²) = −g²ω/(ω² − 4ω_z²) of SymPT's result.
+    let report = CompileSession::from_source("rabi_sw.weyl", RABI)
+        .run_pipeline()
+        .expect("the Rabi example compiles and runs");
+    let (model, effective) = (&report.sir.fermi[0], &report.effective[0]);
+    assert!(
+        report
+            .verdicts
+            .iter()
+            .any(|(n, v)| n == "oracle.sw_spectrum" && v.is_pass()),
+        "{:?}",
+        report.verdicts
+    );
+    let (down, up) = (mode(&model.modes, "c_1"), mode(&model.modes, "c_2"));
+    let a = mode(&model.bose_modes, "a_1") as usize;
+    for n in 0..5i64 {
+        let mut quanta = vec![0; model.bose_modes.len()];
+        quanta[a] = n as u64;
+        let up_shift = &Rational::new_i64(n + 1, 3).unwrap() + &Rational::new_i64(n, 5).unwrap();
+        let down_shift =
+            &Rational::new_i64(-(n + 1), 5).unwrap() + &Rational::new_i64(-n, 3).unwrap();
+        assert_eq!(
+            diagonal_element(effective, 2, &[up], &quanta),
+            up_shift,
+            "|↑, {n}⟩"
+        );
+        assert_eq!(
+            diagonal_element(effective, 2, &[down], &quanta),
+            down_shift,
+            "|↓, {n}⟩"
+        );
+    }
+    let mean = &(&diagonal_element(effective, 2, &[up], &[0, 0])
+        + &diagonal_element(effective, 2, &[down], &[0, 0]))
+        * &Rational::new_i64(1, 2).unwrap();
+    assert_eq!(mean, Rational::new_i64(1, 15).unwrap());
 }

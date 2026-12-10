@@ -1,3 +1,5 @@
+import Mathlib.GroupTheory.SpecificGroups.Quaternion
+import Mathlib.GroupTheory.GroupAction.ConjAct
 /-
 Milestone L2, second half: the sufficiency direction of Theorem V.7
 of arXiv:2504.19512 and the modular invariance of `alt_μ`, for every abelian subgroup.
@@ -154,6 +156,9 @@ theorem twisted_vacuum : mul (twisted H β) vacuum = vacuum := by
     field_simp
   · simp [vacuum, hg]
 
+theorem twisted_consistent : Consistent (twisted H β) :=
+  ⟨twisted_idempotent H hβ, twisted_vacuum H hβ, twisted_S H hβ, twisted_T H hβ⟩
+
 end conditions
 
 section cocycle
@@ -200,6 +205,201 @@ theorem altBichar_of_cocycle (H : Subgroup G) (μ : G → G → kˣ)
   diag g _ := by simp
 
 end cocycle
+
+@[instance_reducible]
+def conjAction : MulAction (ConjAct G) (Ribbon G k) where
+  smul t A p := A (t⁻¹ • p.1, t⁻¹ • p.2)
+  one_smul A := by
+    funext ⟨g, h⟩
+    show A ((1 : ConjAct G)⁻¹ • g, (1 : ConjAct G)⁻¹ • h) = A (g, h)
+    simp
+  mul_smul s t A := by
+    funext ⟨g, h⟩
+    show A ((s * t)⁻¹ • g, (s * t)⁻¹ • h) = A (t⁻¹ • (s⁻¹ • g), t⁻¹ • (s⁻¹ • h))
+    simp [mul_inv_rev, mul_smul]
+
+def innerSetoid : Setoid (Ribbon G k) :=
+  letI := conjAction (G := G) (k := k)
+  MulAction.orbitRel (ConjAct G) (Ribbon G k)
+
+abbrev InnerEquivalent (A B : Ribbon G k) : Prop :=
+  (innerSetoid (G := G) (k := k)).r A B
+
+omit [Field k] in
+theorem innerEquivalent_iff {A B : Ribbon G k} :
+    InnerEquivalent A B ↔ ∃ t : G, ∀ g h, A (t * g * t⁻¹, t * h * t⁻¹) = B (g, h) := by
+  let _ := conjAction (G := G) (k := k)
+  change A ∈ MulAction.orbit (ConjAct G) B ↔ _
+  constructor
+  · rintro ⟨t, rfl⟩
+    refine ⟨ConjAct.ofConjAct t, fun g h => ?_⟩
+    show B (t⁻¹ • (ConjAct.ofConjAct t * g * (ConjAct.ofConjAct t)⁻¹),
+      t⁻¹ • (ConjAct.ofConjAct t * h * (ConjAct.ofConjAct t)⁻¹)) = B (g, h)
+    simp [ConjAct.smul_def, mul_assoc]
+  · rintro ⟨t, h⟩
+    refine ⟨ConjAct.toConjAct t, ?_⟩
+    funext ⟨g, x⟩
+    show B ((ConjAct.toConjAct t)⁻¹ • g, (ConjAct.toConjAct t)⁻¹ • x) = A (g, x)
+    rw [← h]
+    simp [ConjAct.smul_def, mul_assoc]
+
+def relabel (e : G ≃* G) (A : Ribbon G k) : Ribbon G k := fun p => A (e p.1, e p.2)
+
+theorem relabel_mul [Fintype G] (e : G ≃* G) (A B : Ribbon G k) :
+    mul (relabel e A) (relabel e B) = relabel e (mul A B) := by
+  funext ⟨g,h⟩
+  simp only [relabel, mul, map_mul, map_inv]
+  apply Fintype.sum_equiv e.toEquiv
+  intro x
+  rfl
+
+theorem relabel_consistent [Fintype G] [DecidableEq G] (e : G ≃* G) {A : Ribbon G k}
+    (d : Consistent A) : Consistent (relabel e A) where
+  idempotent := by rw [relabel_mul, d.idempotent]
+  vacuum_fixed := by
+    have h : relabel e (vacuum : Ribbon G k) = vacuum := by funext p; simp [relabel, vacuum]
+    rw [← h, relabel_mul, d.vacuum_fixed]
+  s_fixed := by
+    funext ⟨g,h⟩
+    simpa [S, relabel] using congrFun d.s_fixed (e g, e h)
+  t_fixed := by
+    funext ⟨g,h⟩
+    simpa [T, relabel] using congrFun d.t_fixed (e g, e h)
+
+abbrev QEight := QuaternionGroup 2
+
+private abbrev QuaternionCarriers := {s : Finset QEight //
+  1 ∈ s ∧ (∀ a ∈ s, a⁻¹ ∈ s) ∧ (∀ a ∈ s, ∀ b ∈ s, a * b ∈ s)}
+
+private noncomputable def quaternionSubgroups : Subgroup QEight ≃ QuaternionCarriers := by
+  classical
+  exact {
+    toFun := fun H => ⟨H.carrier.toFinset, by simpa using H.one_mem,
+      by simpa using fun a (ha : a ∈ H) => H.inv_mem ha,
+      by simpa using fun a (ha : a ∈ H) b (hb : b ∈ H) => H.mul_mem ha hb⟩
+    invFun := fun ⟨s, h⟩ => {
+      carrier := s
+      one_mem' := h.1
+      inv_mem' := fun ha => h.2.1 _ ha
+      mul_mem' := fun ha hb => h.2.2 _ ha _ hb }
+    left_inv := fun H => by ext g; simp
+    right_inv := fun ⟨s, h⟩ => by apply Subtype.ext; simp }
+
+set_option maxRecDepth 8192 in
+theorem quaternion_subgroup_count : Nat.card (Subgroup QEight) = 6 := by
+  rw [Nat.card_congr quaternionSubgroups, Nat.card_eq_fintype_card]
+  decide +kernel
+
+private theorem quaternion_conj_mem (H : Subgroup QEight) (t g : QEight) :
+    t * g * t⁻¹ ∈ H ↔ g ∈ H := by
+  have conj : ∀ t g : QEight, t * g * t⁻¹ = g ∨ t * g * t⁻¹ = g⁻¹ := by decide +kernel
+  rcases conj t g with eq | eq <;> simp [eq]
+
+open scoped Classical in
+theorem quaternion_boundary_injective (H K : Subgroup QEight) :
+    InnerEquivalent (boundary (k := ℂ) H) (boundary K) ↔ H = K := by
+  constructor
+  · intro he
+    obtain ⟨t, eq⟩ := innerEquivalent_iff.mp he
+    ext g
+    have h := eq g 1
+    simp only [mul_one, mul_inv_cancel, boundary, Subgroup.one_mem, and_true,
+      quaternion_conj_mem] at h
+    by_cases hg : g ∈ H <;> by_cases kg : g ∈ K <;>
+      simp_all [card_ne_zero (k := ℂ), Ne.symm (card_ne_zero (k := ℂ) K)]
+  · rintro rfl
+    exact innerSetoid.refl _
+
+def quaternionSign (g h : QEight) : ℤ := if g * h = h * g then 1 else -1
+
+def quaternionPhase : QEight → ℤˣ
+  | .a i | .xa i => if i.val < 2 then 1 else -1
+
+def quaternionCoboundary (g h : QEight) : ℤˣ :=
+  quaternionPhase g * quaternionPhase h / quaternionPhase (g * h)
+
+theorem quaternionCoboundary_alt : ∀ g h : QEight,
+    ((quaternionCoboundary g h / quaternionCoboundary h g : ℤˣ) : ℤ) = quaternionSign g h := by
+  decide +kernel
+
+private theorem quaternionSign_laws :
+    (∀ a b c, quaternionSign (a * b) c = quaternionSign a c * quaternionSign b c) ∧
+    (∀ a b c, quaternionSign a (b * c) = quaternionSign a b * quaternionSign a c) ∧
+    (∀ a b, quaternionSign a b ≠ 0) ∧ (∀ a, quaternionSign a a = 1) := by
+  decide +kernel
+
+theorem quaternionSign_alt [CharZero k] :
+    AltBichar (⊤ : Subgroup QEight) (fun g h => (quaternionSign g h : k)) where
+  mul_left a _ b _ c _ := by exact_mod_cast quaternionSign_laws.1 a b c
+  mul_right a _ b _ c _ := by exact_mod_cast quaternionSign_laws.2.1 a b c
+  ne_zero a _ b _ := by exact_mod_cast quaternionSign_laws.2.2.1 a b
+  diag a _ := by exact_mod_cast quaternionSign_laws.2.2.2 a
+
+open scoped Classical in
+noncomputable def quaternionBoundary : Ribbon QEight ℂ := twisted ⊤ (fun g h => quaternionSign g h)
+
+open scoped Classical in
+theorem quaternionBoundary_consistent : Consistent quaternionBoundary :=
+  twisted_consistent _ quaternionSign_alt
+
+open scoped Classical in
+theorem quaternionBoundary_extra (H : Subgroup QEight) :
+    ¬ InnerEquivalent (boundary (k := ℂ) H) quaternionBoundary := by
+  intro he
+  obtain ⟨t, eq⟩ := innerEquivalent_iff.mp he
+  let i : QEight := QuaternionGroup.a 1
+  let j : QEight := QuaternionGroup.xa 0
+  have sign : quaternionSign i j = -1 := by decide
+  have rhs : quaternionBoundary (i,j) = -(8 : ℂ)⁻¹ := by
+    change (if _ then (quaternionSign i j : ℂ) * _ else 0) = _
+    simp [Subgroup.mem_top, sign, QuaternionGroup.card]
+  have positive (g h : QEight) : 0 ≤ (boundary (k := ℂ) H (g,h)).re := by
+    unfold boundary
+    split
+    · rw [← Complex.ofReal_natCast, ← Complex.ofReal_inv, Complex.ofReal_re]
+      positivity
+    · simp
+  have bad := positive (t * i * t⁻¹) (t * j * t⁻¹)
+  rw [eq, rhs] at bad
+  norm_num at bad
+
+abbrev InnerClasses (G k : Type*) [Group G] [Fintype G] [DecidableEq G] [Field k] :=
+  Quotient (Setoid.comap (Subtype.val : {A : Ribbon G k // Consistent A} → Ribbon G k) innerSetoid)
+
+open scoped Classical in
+noncomputable def quaternionClasses : Option (Subgroup QEight) → InnerClasses QEight ℂ
+  | none => Quotient.mk _ ⟨quaternionBoundary, quaternionBoundary_consistent⟩
+  | some H => Quotient.mk _ ⟨boundary H, boundary_consistent H⟩
+
+open scoped Classical in
+theorem quaternionClasses_injective : Function.Injective quaternionClasses := by
+  intro x y h
+  cases x with
+  | none =>
+    cases y with
+    | none => rfl
+    | some K =>
+      have e : InnerEquivalent quaternionBoundary (boundary K) :=
+        Quotient.exact (s := Setoid.comap Subtype.val innerSetoid) (a := ⟨_, quaternionBoundary_consistent⟩)
+          (b := ⟨_, boundary_consistent K⟩) h
+      exact (quaternionBoundary_extra K (innerSetoid.symm e)).elim
+  | some H =>
+    cases y with
+    | none =>
+      exact (quaternionBoundary_extra H
+        (Quotient.exact (s := Setoid.comap Subtype.val innerSetoid) h)).elim
+    | some K =>
+      exact congrArg some ((quaternion_boundary_injective H K).mp
+        (Quotient.exact (s := Setoid.comap Subtype.val innerSetoid) h))
+
+theorem quaternion_no_six_label_classification : IsEmpty (InnerClasses QEight ℂ ≃ Fin 6) := by
+  constructor
+  intro e
+  letI : Fintype (Subgroup QEight) := Fintype.ofEquiv QuaternionCarriers quaternionSubgroups.symm
+  have bound := Fintype.card_le_of_injective (e ∘ quaternionClasses)
+    (e.injective.comp quaternionClasses_injective)
+  rw [Fintype.card_option, ← Nat.card_eq_fintype_card, quaternion_subgroup_count, Fintype.card_fin] at bound
+  omega
 
 end Ribbon
 

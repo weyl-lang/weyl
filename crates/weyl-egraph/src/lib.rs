@@ -83,7 +83,7 @@ impl SirRewriter {
 
         // 1. Local operator words: equality saturation per template.
         let mut rewritten: Vec<TermTemplate> = Vec::with_capacity(model.terms.len());
-        for t in &model.terms {
+        let saturate = |t: &TermTemplate| {
             let mut graph = EGraph::new();
             let factors: Vec<Factor> = t
                 .local
@@ -96,63 +96,71 @@ impl SirRewriter {
                 .collect();
             let root = graph.add_word(&factors);
             graph.saturate(self.limits);
-            // A product of Pauli factors is never zero; were it, leave the template to the
-            // exact layers rather than silently dropping a term.
-            let Some((phase, word)) = graph.extract(root).and_then(egraph::Extracted::word) else {
-                rewritten.push(t.clone());
-                continue;
-            };
-            // An imaginary phase has no place in a rational coefficient. For bulk templates
-            // (`region_class == 0`), cancelling factors at a different `(y_offset, sublattice)`
-            // would expand the open-strip placement rows (e.g. sublattice `u` ends at W-1
-            // while `h` exists through W). Boundary templates sit on a single fixed row.
-            let placement_footprint = |fs: &[Factor]| -> Vec<(i32, SmolStr)> {
-                if t.orbit.region_class.0 != 0 {
-                    return Vec::new();
+            (factors, graph, root)
+        };
+        for batch in model.terms.chunks(64) {
+            let graphs: Vec<_> = batch.iter().map(saturate).collect();
+            let roots: Vec<_> = graphs.iter().map(|(_, g, root)| (g, *root)).collect();
+            let results = EGraph::extract_batch(&roots);
+            for ((t, (factors, graph, _)), result) in batch.iter().zip(graphs).zip(results) {
+                // A product of Pauli factors is never zero; were it, leave the template to the
+                // exact layers rather than silently dropping a term.
+                let Some((phase, word)) = result.and_then(egraph::Extracted::word) else {
+                    rewritten.push(t.clone());
+                    continue;
+                };
+                // An imaginary phase has no place in a rational coefficient. For bulk templates
+                // (`region_class == 0`), cancelling factors at a different `(y_offset, sublattice)`
+                // would expand the open-strip placement rows (e.g. sublattice `u` ends at W-1
+                // while `h` exists through W). Boundary templates sit on a single fixed row.
+                let placement_footprint = |fs: &[Factor]| -> Vec<(i32, SmolStr)> {
+                    if t.orbit.region_class.0 != 0 {
+                        return Vec::new();
+                    }
+                    let mut fp: Vec<(i32, SmolStr)> = fs
+                        .iter()
+                        .map(|f| (f.site.0.0[1], f.site.1.clone()))
+                        .collect();
+                    fp.sort();
+                    fp.dedup();
+                    fp
+                };
+                if !phase.is_real()
+                    || word == factors
+                    || placement_footprint(&word) != placement_footprint(&factors)
+                {
+                    rewritten.push(t.clone());
+                    continue;
                 }
-                let mut fp: Vec<(i32, SmolStr)> = fs
-                    .iter()
-                    .map(|f| (f.site.0.0[1], f.site.1.clone()))
-                    .collect();
-                fp.sort();
-                fp.dedup();
-                fp
-            };
-            if !phase.is_real()
-                || word == factors
-                || placement_footprint(&word) != placement_footprint(&factors)
-            {
-                rewritten.push(t.clone());
-                continue;
+                let mut next = t.clone();
+                next.local = LocalOp {
+                    factors: word
+                        .iter()
+                        .map(|f| LocalFactor {
+                            offset: f.site.0,
+                            sublattice: f.site.1.clone(),
+                            axis: f.axis,
+                        })
+                        .collect(),
+                };
+                let before = show_local(t);
+                let mut rules: Vec<&str> = graph.applied.iter().map(|a| a.rule).collect();
+                rules.dedup();
+                for rule in rules {
+                    step(rule, &t.name, before.clone(), show_local(&next));
+                }
+                if phase == Phase::MinusOne {
+                    let folded_before = show_local(&next);
+                    next.coeff = poly_scale(&next.coeff, -1);
+                    step(
+                        proof::RULE_PHASE_FOLD,
+                        &t.name,
+                        folded_before,
+                        show_local(&next),
+                    );
+                }
+                rewritten.push(next);
             }
-            let mut next = t.clone();
-            next.local = LocalOp {
-                factors: word
-                    .iter()
-                    .map(|f| LocalFactor {
-                        offset: f.site.0,
-                        sublattice: f.site.1.clone(),
-                        axis: f.axis,
-                    })
-                    .collect(),
-            };
-            let before = show_local(t);
-            let mut rules: Vec<&str> = graph.applied.iter().map(|a| a.rule).collect();
-            rules.dedup();
-            for rule in rules {
-                step(rule, &t.name, before.clone(), show_local(&next));
-            }
-            if phase == Phase::MinusOne {
-                let folded_before = show_local(&next);
-                next.coeff = poly_scale(&next.coeff, -1);
-                step(
-                    proof::RULE_PHASE_FOLD,
-                    &t.name,
-                    folded_before,
-                    show_local(&next),
-                );
-            }
-            rewritten.push(next);
         }
 
         // 2. Orbit origin and coefficient normal forms.

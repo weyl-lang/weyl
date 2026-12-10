@@ -527,14 +527,17 @@ pub fn translate_claim(theorem: &Theorem, claim: &Claim) -> Result<Translation, 
                 ));
             }
             Kind::FusionCategory => {
-                binders.push_str(&format!(
-                    " ({0} : Type*) [WeylLib.Topo.FusionCategory {0}]",
-                    p.name
-                ));
-                table.push((
-                    format!("{} : fusion category", p.name),
-                    format!("({0} : Type*) [WeylLib.Topo.FusionCategory {0}]", p.name),
-                ));
+                let mut binder = format!("({0} : Type*) [WeylLib.Topo.FusionCategory {0}]", p.name);
+                if theorem
+                    .params
+                    .iter()
+                    .any(|q| matches!(&q.kind, Kind::LagAlg(c) if c == &p.name))
+                {
+                    binder.push_str(&format!(" [CategoryTheory.BraidedCategory {}]", p.name));
+                }
+                binders.push(' ');
+                binders.push_str(&binder);
+                table.push((format!("{} : fusion category", p.name), binder));
             }
             Kind::Topo => {
                 binders.push_str(&format!(

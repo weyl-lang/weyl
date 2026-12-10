@@ -434,4 +434,4 @@ mod tests {
 }
 
 mod higher;
-pub use higher::{GroupCohomology, NCocycle, trivializes_on_subgroup};
+pub use higher::{GroupCohomology, NCocycle, descend_associator, trivializes_on_subgroup};

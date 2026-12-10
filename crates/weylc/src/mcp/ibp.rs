@@ -41,7 +41,7 @@ impl McpSession {
         #[cfg(feature = "mlir")]
         if let Some(params) = &native {
             let resources = params.search.resources;
-            if u64::from(params.search.wall_seconds) > budget.wall_minutes.saturating_mul(60)
+            if u64::from(params.search.wall_seconds) > (budget.wall_ms() / 1000)
                 || f64::from(resources.cpu_seconds) > budget.cpu_hours * 3600.
                 || resources.memory_bytes > (u64::from(budget.max_mem_gb) << 30)
                 || resources.disk_bytes
@@ -63,9 +63,7 @@ impl McpSession {
                 return Ok(());
             }
             checked = Some(now);
-            if started.0.elapsed().as_millis()
-                >= u128::from(budget.wall_minutes.saturating_mul(60_000))
-            {
+            if started.0.elapsed().as_millis() >= u128::from(budget.wall_ms()) {
                 return Err("IBP action exhausted its wall-time budget".into());
             }
             if let (Some(before), Some(after)) = (started.1, process_cpu_ms())
@@ -142,8 +140,8 @@ impl McpSession {
                 let (result, accepted) = if let Some(mut params) = native {
                     let mut result = result;
                     let mut accepted = accepted;
-                    let remaining = Duration::from_secs(budget.wall_minutes.saturating_mul(60))
-                        .saturating_sub(started.0.elapsed());
+                    let remaining =
+                        Duration::from_millis(budget.wall_ms()).saturating_sub(started.0.elapsed());
                     let used = process_cpu_ms()
                         .zip(started.1)
                         .map_or(0, |(after, before)| after.saturating_sub(before));

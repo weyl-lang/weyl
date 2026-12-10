@@ -2,8 +2,10 @@
 //! two-pass type-guided `CST → HIR` elaboration and `HIR → SIR` lowering.
 
 pub mod arena;
+pub mod cohomology_model;
 pub mod elaborate;
 pub mod expand_model;
+pub mod gauge_model;
 pub mod hir;
 pub mod lattice;
 pub mod lower;
@@ -23,11 +25,11 @@ pub use lattice::{Extent, IndexError, Lattice, RegionClass, RegionKind, Topology
 pub use lower::{lower_sir_for_expand, lower_to_sir};
 pub use query::{DeltaQTable, HamTerm, IncrementalDb, QueryStats, Revision, TypeDb};
 pub use sir::{
-    BoundarySpec, ClusterSymmetry, CovariantCouplings, DeriveGraph, EffectiveHamiltonian,
-    FermiSwModel, FermiTerm, Geometry, GroundSpaceCouplings, LocalFactor, LocalOp, NodeId,
-    NodeState, OrbitSpec, ParamPoly, PassNode, ReducedForm, SirModel, SpinRotations,
-    SymmetryGenerator, TermTags, TermTemplate, TopoData, ValueKind, dump_sir, fermi_poly,
-    fermi_terms, format_fermi_terms,
+    BosePower, BoundarySpec, ClusterGeometry, ClusterSymmetry, CovariantCouplings, DeriveGraph,
+    EffectiveHamiltonian, FermiSwModel, FermiTerm, Geometry, GroundSpaceCouplings, LocalFactor,
+    LocalOp, MixedPoly, MixedWord, NodeId, NodeState, OrbitSpec, ParamPoly, PassNode, ReducedForm,
+    SirModel, SpinRotations, SymmetryGenerator, TermTags, TermTemplate, TopoData, ValueKind,
+    dump_sir, fermi_poly, fermi_terms, format_fermi_terms, mixed_poly, mixed_terms,
 };
 
 #[cfg(test)]
@@ -854,10 +856,14 @@ define r ≔ 1 / M");
 
     #[test]
     fn a_point_is_spelled_one_way_whatever_the_order_of_its_assignments() {
-        let q = |n, d| weyl_num::Rational::new_i64(n, d).unwrap();
+        use crate::hir::PointValue;
+        let q = |n, d| PointValue::Exact(weyl_num::Rational::new_i64(n, d).unwrap());
         let at = crate::elaborate::parse_point_clause("κ₁ = −1/100, J = 1").unwrap();
         assert_eq!(at, vec![("J".into(), q(1, 1)), ("κ₁".into(), q(-1, 100))]);
         assert_eq!(crate::hir::estimate_point_label(&at), "J = 1, κ₁ = -1/100");
+        let inf = crate::elaborate::parse_point_clause("J = ∞").unwrap();
+        assert_eq!(inf, vec![("J".into(), PointValue::Infinity)]);
+        assert_eq!(crate::hir::estimate_point_label(&inf), "J = ∞");
         // A gate naming the point in the other order finds the estimate.
         let src = format!(
             "{TORIC_BENCHMARK}\nestimate (x_c, zν) from Δ at κ₁ = 1/100, J = 1 by dlog-Padé in x\n\
@@ -875,6 +881,7 @@ define r ≔ 1 / M");
         let src = format!(
             "{TORIC_BENCHMARK}\nestimate (x_c, zν) from Δ at J = 1, κ₁ = 1/100\n         by dlog-Padé in x\n\
              estimate (x_c, zν) from Δ at J = 2 by dlog-Padé in x\n\
+             estimate (x_c, zν) from Δ at J = ∞ by dlog-Padé in x\n\
              require uncertainty of x_c at J = 1, κ₁ = 1/100 < 10⁻³\n"
         );
         let parsed = parse(&src, FileId(0));
@@ -889,7 +896,7 @@ define r ≔ 1 / M");
                 _ => None,
             })
             .collect();
-        assert_eq!(estimates.len(), 3);
+        assert_eq!(estimates.len(), 4);
         let at = estimates[1];
         assert_eq!(at.source, "Δ");
         assert_eq!(at.var, "x");
@@ -910,6 +917,10 @@ define r ≔ 1 / M");
         let origin = ty("x_c @ J = 2");
         assert!(origin.trunc.is_exact(), "{origin}");
         assert!(!origin.to_string().contains("TruncationAt"), "{origin}");
+        // The J → ∞ limit is a slice like any other: κ's are substituted formally.
+        assert_eq!(estimates[3].point_label().as_deref(), Some("J = ∞"));
+        let limit = ty("x_c @ J = ∞");
+        assert!(limit.trunc.is_exact(), "{limit}");
 
         let (_, graph) = lower_to_sir(&elab.module);
         let node = graph

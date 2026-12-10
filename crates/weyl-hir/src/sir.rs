@@ -6,7 +6,9 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
-use weyl_canonical::{CRational, FermiPoly, FermiWord, OperatorAlgebra, PauliAxis};
+use weyl_canonical::{
+    BoseFactor, BoseWord, CRational, FermiPoly, FermiWord, OperatorAlgebra, PauliAxis, Poly, Tensor,
+};
 use weyl_num::Rational;
 use weyl_types::{CellOffset, Err, Herm, OpTy, RegionClassId};
 
@@ -141,15 +143,32 @@ pub struct TopoData {
     pub excitations: Vec<(SmolStr, String)>,
 }
 
-/// One normal-ordered fermion monomial `coeff · c†_{create…} c_{annihilate…}` (both lists
-/// ascending) on the numbered modes of a [`FermiSwModel`].
+/// One normal-ordered monomial `coeff · c†_{create…} c_{annihilate…} · Π_b a_b†^{n} a_b^{m}`
+/// (fermion lists ascending, boson factors by ascending mode) on the numbered fermion and
+/// boson modes of a [`FermiSwModel`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FermiTerm {
     pub re: Rational,
     pub im: Rational,
     pub create: Vec<u32>,
     pub annihilate: Vec<u32>,
+    /// Boson factors `a_mode†^create a_mode^annihilate`, one per mode, ascending.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bose: Vec<BosePower>,
 }
+
+/// The normal-ordered boson factor `a_mode†^create a_mode^annihilate` of a [`FermiTerm`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct BosePower {
+    pub mode: u32,
+    pub create: u16,
+    pub annihilate: u16,
+}
+
+/// A monomial of fermion and boson modes: the operator algebra of a mixed cluster.
+pub type MixedWord = Tensor<FermiWord, BoseWord>;
+/// An operator on a mixed cluster.
+pub type MixedPoly = Poly<MixedWord>;
 
 /// A fermion model on a finite cluster prepared for a Schrieffer–Wolff expansion:
 /// `H = H₀ + Σ_j x_j V_j` with numeric `H₀`.
@@ -171,6 +190,24 @@ pub struct FermiSwModel {
     /// Spin rotations of `H₀` and of every `V_j`, as `(up, down)` mode pairs.
     #[serde(default)]
     pub spin: Option<SpinRotations>,
+    /// Readable name of each boson mode (`a_1`), indexed by boson mode number.
+    #[serde(default)]
+    pub bose_modes: Vec<SmolStr>,
+    /// The bonds of the cluster as pairs of 0-based site numbers, and the fermion and
+    /// boson modes of each site: the geometry the footprint criterion reads.
+    #[serde(default)]
+    pub geometry: ClusterGeometry,
+}
+
+/// Sites, bonds and the modes on each site of a finite cluster.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterGeometry {
+    pub sites: u32,
+    pub bonds: Vec<(u32, u32)>,
+    /// The site of each fermion mode.
+    pub fermion_site: Vec<u32>,
+    /// The site of each boson mode.
+    pub boson_site: Vec<u32>,
 }
 
 /// SU(2) acting on the cluster through spin doublets.
@@ -292,19 +329,70 @@ pub fn fermi_terms(poly: &FermiPoly) -> Vec<FermiTerm> {
             im: c.im.clone(),
             create: word.creators().to_vec(),
             annihilate: word.annihilators().to_vec(),
+            bose: Vec::new(),
         })
         .collect()
 }
 
-/// `t c↑†_1 c↑_2 − n↑_1 …` with the modes named; `0` for no terms.
-pub fn format_fermi_terms(terms: &[FermiTerm], modes: &[SmolStr]) -> String {
+/// The operator a list of normal-ordered fermion and boson terms denotes.
+pub fn mixed_poly(terms: &[FermiTerm]) -> MixedPoly {
+    let mut out = MixedPoly::zero();
+    for term in terms {
+        let fermi = fermi_poly(&[FermiTerm {
+            bose: Vec::new(),
+            ..term.clone()
+        }]);
+        let bose = BoseWord::from_factors(term.bose.iter().map(|b| BoseFactor {
+            mode: b.mode,
+            cre: b.create,
+            ann: b.annihilate,
+        }))
+        .expect("boson factors of a term are on distinct modes");
+        for (w, c) in fermi.terms() {
+            out = out.add(&MixedPoly::monomial(
+                Tensor(w.clone(), bose.clone()),
+                c.clone(),
+            ));
+        }
+    }
+    out
+}
+
+/// The normal-ordered terms of an operator on a mixed cluster.
+pub fn mixed_terms(poly: &MixedPoly) -> Vec<FermiTerm> {
+    poly.terms()
+        .map(|(Tensor(fermi, bose), c)| FermiTerm {
+            re: c.re.clone(),
+            im: c.im.clone(),
+            create: fermi.creators().to_vec(),
+            annihilate: fermi.annihilators().to_vec(),
+            bose: bose
+                .factors()
+                .iter()
+                .map(|f| BosePower {
+                    mode: f.mode,
+                    create: f.cre,
+                    annihilate: f.ann,
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+/// `t c↑†_1 c↑_2 − g c†_1 c_1 a†_1 …` with the fermion and boson modes named; `0` for no
+/// terms.
+pub fn format_fermi_terms(
+    terms: &[FermiTerm],
+    modes: &[SmolStr],
+    bose_modes: &[SmolStr],
+) -> String {
     if terms.is_empty() {
         return "0".to_string();
     }
     let body: Vec<String> = terms
         .iter()
         .map(|t| {
-            let op = t.format_operator(modes);
+            let op = t.format_operator(modes, bose_modes);
             match (t.format_coeff().as_str(), op.as_str()) {
                 (c, "1") => c.to_string(),
                 ("1", _) => op,
@@ -321,24 +409,45 @@ pub fn format_fermi_terms(terms: &[FermiTerm], modes: &[SmolStr]) -> String {
 }
 
 impl FermiTerm {
-    /// `c†_a c†_b c_c` with the modes named, e.g. `c↑†_1 c↑_2`.
-    pub fn format_operator(&self, modes: &[SmolStr]) -> String {
-        let name = |m: &u32, dagger: bool| {
-            let full = modes
-                .get(*m as usize)
-                .map_or_else(|| format!("c_{m}"), |n| n.to_string());
+    /// `c†_a c†_b c_c a†_b²` with the modes named, e.g. `c↑†_1 c↑_2 b†_1`.
+    pub fn format_operator(&self, modes: &[SmolStr], bose_modes: &[SmolStr]) -> String {
+        const SUP: [char; 10] = ['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'];
+        fn name(names: &[SmolStr], fallback: char, m: u32, dagger: bool) -> String {
+            let full = names
+                .get(m as usize)
+                .map_or_else(|| format!("{fallback}_{m}"), |n| n.to_string());
             match (dagger, full.split_once('_')) {
                 (true, Some((field, site))) => format!("{field}†_{site}"),
                 (true, None) => format!("{full}†"),
                 (false, _) => full,
             }
+        }
+        let power = |base: String, k: u16| {
+            if k == 1 {
+                base
+            } else {
+                let sup: String = k
+                    .to_string()
+                    .chars()
+                    .map(|d| SUP[d.to_digit(10).unwrap_or(0) as usize])
+                    .collect();
+                format!("{base}{sup}")
+            }
         };
-        let parts: Vec<String> = self
+        let mut parts: Vec<String> = self
             .create
             .iter()
-            .map(|m| name(m, true))
-            .chain(self.annihilate.iter().map(|m| name(m, false)))
+            .map(|&m| name(modes, 'c', m, true))
+            .chain(self.annihilate.iter().map(|&m| name(modes, 'c', m, false)))
             .collect();
+        for b in &self.bose {
+            if b.create > 0 {
+                parts.push(power(name(bose_modes, 'a', b.mode, true), b.create));
+            }
+            if b.annihilate > 0 {
+                parts.push(power(name(bose_modes, 'a', b.mode, false), b.annihilate));
+            }
+        }
         if parts.is_empty() {
             "1".to_string()
         } else {
@@ -363,6 +472,9 @@ pub struct EffectiveHamiltonian {
     pub vars: Vec<SmolStr>,
     pub order: u32,
     pub modes: Vec<SmolStr>,
+    /// Readable name of each boson mode, as in [`FermiSwModel::bose_modes`].
+    #[serde(default)]
+    pub bose_modes: Vec<SmolStr>,
     /// `(exponent vector, operator)` for every monomial of total degree `1..=order`.
     pub terms: Vec<(Vec<u8>, Vec<FermiTerm>)>,
     /// The energy transfers of each perturbation under `H₀`, as text.
