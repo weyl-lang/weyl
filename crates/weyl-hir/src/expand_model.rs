@@ -8,7 +8,7 @@
 //! (theorem 6); a disagreement is an internal compiler error. The user's source is never
 //! rewritten: the expansion only exists for checking and for `weylc explain --expand`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use smol_str::SmolStr;
 use weyl_syntax::{
@@ -25,6 +25,7 @@ use crate::elaborate::get_op_ty;
 use crate::elaborate::morphism::model_morphism;
 use crate::hir::{HirModule, TheoryMorphism};
 use crate::query;
+use weyl_types::modular_order::ModularOrder;
 
 /// One high-level construction of the source and what it expands to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +61,30 @@ pub struct TopoDef {
 /// Whether the tree contains a high-level construction.
 pub fn has_combinators(node: &SyntaxNode) -> bool {
     node.kind() == SyntaxKind::CombinatorExpr || node.children().iter().any(has_combinators)
+}
+
+/// A bare quantum double and an infix Deligne product also produce an order
+/// when no prefix construction appears elsewhere in the file.
+pub(crate) fn needs_expansion(root: &SyntaxNode) -> bool {
+    has_combinators(root)
+        || root
+            .children()
+            .iter()
+            .filter(|s| s.kind() == SyntaxKind::DefineStmt)
+            .any(|s| {
+                let Some((_, rhs)) = Expander::define_parts(s) else {
+                    return false;
+                };
+                let text: String = rhs.trimmed_text().split_whitespace().collect();
+                text.strip_prefix("D(")
+                    .and_then(|s| s.strip_suffix(')'))
+                    .and_then(FinGroup::named)
+                    .is_some()
+                    || rhs
+                        .descendants_tokens()
+                        .iter()
+                        .any(|t| t.kind() == TokenKind::BoxTimes)
+            })
 }
 
 /// Whether a `duality` combinator occurs anywhere under `node`.
@@ -144,8 +169,10 @@ enum Val {
     Op(OpVal),
     Matter(MatterVal),
     Topo(AbelianTheory),
+    Modular(ModularOrder),
     /// `integrate out S in M to O(…)`.
     Integrate {
+        method: &'static str,
         around: String,
         of: String,
         order: String,
@@ -176,6 +203,7 @@ pub struct Expansion {
     pub source: String,
     pub constructs: Vec<Construct>,
     pub topo_defs: Vec<TopoDef>,
+    pub modular_orders: BTreeMap<SmolStr, ModularOrder>,
     pub diagnostics: Vec<Diagnostic>,
     chunks: Vec<Chunk>,
     models: Vec<(SmolStr, ModelVal, Span)>,
@@ -200,6 +228,7 @@ struct Expander {
     field: Option<SmolStr>,
     has_topo_given: bool,
     small_params: Vec<SmolStr>,
+    mode_fields: BTreeSet<SmolStr>,
     used_names: Vec<String>,
     /// Normalised right-hand side → full left-hand name of existing family definitions.
     family_defs: BTreeMap<String, String>,
@@ -216,6 +245,7 @@ struct Expander {
     morphisms: BTreeMap<u32, TheoryMorphism>,
     matters: BTreeMap<SmolStr, MatterVal>,
     topos: BTreeMap<SmolStr, AbelianTheory>,
+    modular_orders: BTreeMap<SmolStr, ModularOrder>,
     // Generated text waiting to be placed.
     pre_lines: Vec<String>,
     post_lines: Vec<String>,
@@ -522,6 +552,15 @@ impl Expander {
                     let Some(first) = names.first().cloned() else {
                         continue;
                     };
+                    let species = lower.split(" on ").next().unwrap_or(&lower);
+                    if species.split_whitespace().any(|w| {
+                        matches!(
+                            w,
+                            "fermion" | "fermions" | "fermionic" | "boson" | "bosons" | "bosonic"
+                        )
+                    }) {
+                        self.mode_fields.extend(names.iter().cloned());
+                    }
                     if lower.contains("lattice") {
                         self.lattices.insert(first, lower.contains("torus"));
                     } else if lower.contains("boundary") || lower.contains("termination") {
@@ -675,9 +714,15 @@ impl Expander {
                         if m.sign < 0 { "− " } else { "" },
                         m.coeff.join(" ")
                     ),
+                    Val::Modular(t) => format!("{} with {} anyons", t.description(), t.rank()),
                     Val::Topo(t) => format!("topological order {} with {} anyons", t.name, t.dim()),
-                    Val::Integrate { around, of, order } => {
-                        format!("pCUT of {of} around {around} to {order}")
+                    Val::Integrate {
+                        method,
+                        around,
+                        of,
+                        order,
+                    } => {
+                        format!("{method} of {of} around {around} to {order}")
                     }
                     Val::Core(t) => t.clone(),
                     Val::Failed => "⟨rejected⟩".to_string(),
@@ -736,6 +781,20 @@ impl Expander {
                 if let Some(theory) = parse_double(&text) {
                     return Val::Topo(theory);
                 }
+                let compact: String = text.split_whitespace().collect();
+                if let Some(g) = compact
+                    .strip_prefix("D(")
+                    .and_then(|t| t.strip_suffix(')'))
+                    .and_then(FinGroup::named)
+                {
+                    return match ModularOrder::double(g) {
+                        Ok(t) => Val::Modular(t),
+                        Err(e) => {
+                            self.error(node.span(self.file), "Double", e);
+                            Val::Failed
+                        }
+                    };
+                }
                 let children = node.children();
                 let Some((last, scalars)) = children.split_last() else {
                     return Val::Core(text);
@@ -764,6 +823,8 @@ impl Expander {
                     Val::Op(o.clone())
                 } else if let Some(m) = self.matters.get(&name) {
                     Val::Matter(m.clone())
+                } else if let Some(t) = self.modular_orders.get(&name) {
+                    Val::Modular(t.clone())
                 } else if let Some(t) = self.topos.get(&name) {
                     Val::Topo(t.clone())
                 } else {
@@ -846,6 +907,9 @@ impl Expander {
             },
             TokenKind::BoxTimes => match (l, r) {
                 (Val::Topo(a), Val::Topo(b)) => Val::Topo(a.deligne(&b)),
+                (Val::Modular(a), Val::Modular(b)) => self.deligne(a, b, span),
+                (Val::Topo(a), Val::Modular(b)) => self.deligne(ModularOrder::Abelian(a), b, span),
+                (Val::Modular(a), Val::Topo(b)) => self.deligne(a, ModularOrder::Abelian(b), span),
                 (Val::Model(a), Val::Model(b)) => self.stack_models(a, b, span),
                 _ => {
                     self.error(
@@ -1063,6 +1127,13 @@ impl Expander {
                 for next in vals {
                     acc = match (acc, next) {
                         (Val::Topo(a), Val::Topo(b)) => Val::Topo(a.deligne(&b)),
+                        (Val::Modular(a), Val::Modular(b)) => self.deligne(a, b, span),
+                        (Val::Topo(a), Val::Modular(b)) => {
+                            self.deligne(ModularOrder::Abelian(a), b, span)
+                        }
+                        (Val::Modular(a), Val::Topo(b)) => {
+                            self.deligne(a, ModularOrder::Abelian(b), span)
+                        }
                         (Val::Model(a), Val::Model(b)) => self.stack_models(a, b, span),
                         (Val::Failed, _) | (_, Val::Failed) => Val::Failed,
                         _ => {
@@ -1084,7 +1155,23 @@ impl Expander {
                     return Val::Failed;
                 };
                 let algebra = parse_anyon_set(&set.trimmed_text());
-                match self.eval(theory) {
+                let order = match self.eval(theory) {
+                    Val::Topo(t) if !set.trimmed_text().trim_start().starts_with('{') => {
+                        Val::Modular(ModularOrder::Abelian(t))
+                    }
+                    other => other,
+                };
+                match order {
+                    Val::Modular(t) => match t.condense(&set.trimmed_text()) {
+                        Ok(result) => Val::Modular(result),
+                        Err(e) => {
+                            self.diagnostics.push(
+                                Diagnostic::error(DiagCode::E0360, e)
+                                    .with_primary_label(span, "condensation"),
+                            );
+                            Val::Failed
+                        }
+                    },
                     Val::Topo(t) => match t.condense(&algebra) {
                         Ok(result) => Val::Topo(result),
                         Err(e) => {
@@ -1122,7 +1209,13 @@ impl Expander {
                     );
                     return Val::Failed;
                 };
+                let method = if self.uses_mode_field(of) || self.uses_mode_field(around) {
+                    "SW"
+                } else {
+                    "pCUT"
+                };
                 Val::Integrate {
+                    method,
                     around: around.trimmed_text(),
                     of: of.trimmed_text(),
                     order: order.trimmed_text(),
@@ -1133,6 +1226,41 @@ impl Expander {
                 Val::Failed
             }
         }
+    }
+
+    fn deligne(&mut self, a: ModularOrder, b: ModularOrder, span: Span) -> Val {
+        match a.deligne(b) {
+            Ok(t) => Val::Modular(t),
+            Err(e) => {
+                self.error(span, "Stack", e);
+                Val::Failed
+            }
+        }
+    }
+
+    fn uses_mode_field(&self, operand: &SyntaxNode) -> bool {
+        let mut pending = vec![operand.clone()];
+        let mut visited = BTreeSet::new();
+        while let Some(node) = pending.pop() {
+            let name = node.trimmed_text();
+            if self.mode_fields.contains(name.as_str()) {
+                return true;
+            }
+            if let Some(def) = self.core_defs.get(name.as_str()) {
+                if visited.insert(name) {
+                    pending.push(def.clone());
+                }
+                continue;
+            }
+            for part in node.significant_children() {
+                match part {
+                    SyntaxElement::Node(child) => pending.push(child),
+                    SyntaxElement::Token(t) if self.mode_fields.contains(t.text()) => return true,
+                    _ => {}
+                }
+            }
+        }
+        false
     }
 
     fn eval_gauge(&mut self, operands: &[SyntaxNode], span: Span) -> Val {
@@ -1146,7 +1274,7 @@ impl Expander {
                 span,
                 "Gauge",
                 format!(
-                    "gauging `{group_text}` needs `Qudit⟨{group_text}⟩` on edges; the lattice algebras of Phase 1 are qubits, so only ℤ₂ can be gauged"
+                    "gauging `{group_text}` needs an oriented square lattice for `Qudit⟨{group_text}⟩` on edges"
                 ),
             );
             return Val::Failed;
@@ -2141,6 +2269,16 @@ impl Expander {
                 );
                 self.matters.insert(name, m);
             }
+            Val::Modular(t) => {
+                let desc = t.description();
+                self.replace_stmt(stmt, &format!("-- {lhs} : topological order {desc}"));
+                self.topo_defs.push(TopoDef {
+                    name: name.clone(),
+                    description: desc,
+                    anyons: (0..t.rank()).map(|a| SmolStr::new(t.label(a))).collect(),
+                });
+                self.modular_orders.insert(name, t);
+            }
             Val::Topo(t) => {
                 let anyons: Vec<SmolStr> = t
                     .anyons()
@@ -2163,10 +2301,15 @@ impl Expander {
                 });
                 self.topos.insert(name, t);
             }
-            Val::Integrate { around, of, order } => {
+            Val::Integrate {
+                method,
+                around,
+                of,
+                order,
+            } => {
                 self.replace_stmt(
                     stmt,
-                    &format!("expand {lhs} ≔ pCUT of {of} around {around} to {order}"),
+                    &format!("expand {lhs} ≔ {method} of {of} around {around} to {order}"),
                 );
             }
             Val::Core(_) | Val::Failed => {
@@ -2348,6 +2491,7 @@ impl Expander {
             source: self.out,
             constructs: self.constructs,
             topo_defs: self.topo_defs,
+            modular_orders: self.modular_orders,
             diagnostics: self.diagnostics,
             chunks: self.chunks,
             models: self.model_order,
@@ -2372,6 +2516,7 @@ pub fn expand(root: &SyntaxNode, file: FileId) -> Expansion {
         field: None,
         has_topo_given: false,
         small_params: Vec::new(),
+        mode_fields: BTreeSet::new(),
         used_names: Vec::new(),
         family_defs: BTreeMap::new(),
         models: BTreeMap::new(),
@@ -2385,6 +2530,7 @@ pub fn expand(root: &SyntaxNode, file: FileId) -> Expansion {
         morphisms: BTreeMap::new(),
         matters: BTreeMap::new(),
         topos: BTreeMap::new(),
+        modular_orders: BTreeMap::new(),
         pre_lines: Vec::new(),
         post_lines: Vec::new(),
         excitation_map: Vec::new(),
@@ -2551,6 +2697,7 @@ impl Expansion {
         hir.models = infos;
         hir.constructs = self.constructs.clone();
         hir.topo_defs = self.topo_defs.clone();
+        hir.modular_orders = self.modular_orders.clone();
         hir.expanded_source = Some(self.source.clone());
     }
 }

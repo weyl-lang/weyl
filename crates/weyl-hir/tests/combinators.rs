@@ -179,7 +179,7 @@ fn premises_of_the_rules_are_enforced() {
     reject(
         "define G ≔ gauge ℤ₃ in (paramagnet on vertices(Λ))",
         DiagCode::E0101,
-        "only ℤ₂",
+        "oriented square lattice",
     );
     reject("define G ≔ gauge ℤ₂ in bulk", DiagCode::E0101, "ℤ₂");
     reject(
@@ -445,4 +445,33 @@ claim  Hdd = 2 Σ_i P_i + 2 x Σ_i σˣ_{{d_i}} − Σ_i σˣ_{{d_i}}
 define Hd ≔ dual of (Σ_i P_i + x Σ_i σᶻ_{h_i}) under B",
         "outside the bond algebra",
     );
+}
+
+#[test]
+fn finite_double_constructions_and_mode_elimination() {
+    let res = run(
+        "model finite group boundary\ngiven G : finite group = S₃\ngiven K : subgroup of G\ngiven Λ : oriented square lattice on a half-plane, ∂Λ : boundary of Λ at y = 0\ndefine matter ≔ paramagnet on vertices(Λ)\ndefine bulk ≔ gauge G in matter\ndefine pair ≔ stack(bulk, bulk)\ndefine A ≔ 𝒜(K)\ndefine R ≔ boundary terms of bulk at ∂Λ condensing A\ndefine H ≔ bulk − R\nclaim all terms of H commute\n",
+    );
+    assert!(res.diagnostics.is_empty(), "{:?}", res.diagnostics);
+    assert_eq!(res.module.modular_orders["pair"].rank(), 64);
+    let gauge = res.module.gauge.unwrap();
+    assert_eq!(gauge.constructions.len(), 2);
+    assert!(gauge.claims.iter().all(|(_, r)| r.verified.len() == 1));
+
+    let res = run(
+        "model stacked doubles\ndefine C ≔ D(S₃)\ndefine Pair ≔ stack(C, C)\ndefine Vacuum ≔ condense 𝒜(S₃) in C\n",
+    );
+    assert!(res.diagnostics.is_empty(), "{:?}", res.diagnostics);
+    let pair = &res.module.modular_orders["Pair"];
+    assert_eq!(pair.rank(), 64);
+    assert_eq!(pair.fusion(0, 9, 9), 1);
+    assert_eq!(res.module.modular_orders["Vacuum"].rank(), 1);
+
+    let source = include_str!("../../../examples/phonon_dimer_sw.weyl").replace(
+        "expand H_eff ≔ SW of H around H₀",
+        "define H_eff ≔ integrate out H₀ in H",
+    );
+    let res = run(&source);
+    assert!(res.diagnostics.is_empty(), "{:?}", res.diagnostics);
+    assert_eq!(res.module.sw_models.len(), 1);
 }

@@ -45,6 +45,47 @@ pub struct ElaborateResult {
     pub diagnostics: Vec<Diagnostic>,
 }
 
+fn modular_module(
+    root: &SyntaxNode,
+    orders: &BTreeMap<String, weyl_types::modular_order::ModularOrder>,
+    has_model: impl Fn(&str) -> bool,
+) -> HirModule {
+    let model_title = root
+        .children()
+        .iter()
+        .find(|s| s.kind() == SyntaxKind::ModelStmt)
+        .map(|s| {
+            s.trimmed_text()
+                .trim_start_matches("model")
+                .trim()
+                .to_owned()
+        });
+    let mut module = HirModule {
+        model_title,
+        modular_orders: orders
+            .iter()
+            .map(|(n, t)| (n.as_str().into(), t.clone()))
+            .collect(),
+        ..Default::default()
+    };
+    for stmt in root
+        .children()
+        .iter()
+        .filter(|s| s.kind() == SyntaxKind::DefineStmt)
+    {
+        let nodes = stmt.children();
+        if let [lhs, rhs] = nodes.as_slice() {
+            let name = lhs.trimmed_text();
+            if has_model(name.as_str())
+                && let Some(map) = morphism::model_morphism(rhs)
+            {
+                module.morphisms.insert(name.as_str().into(), map.map);
+            }
+        }
+    }
+    module
+}
+
 /// Run the two-pass CST → HIR elaborator and static type checker.
 pub fn elaborate(root: &SyntaxNode, file: FileId) -> ElaborateResult {
     elaborate_with_scaling_proofs(root, file, |_, _| false)
@@ -57,7 +98,55 @@ pub fn elaborate_with_scaling_proofs(
     file: FileId,
     verify: fn(&str, &str) -> bool,
 ) -> ElaborateResult {
-    if !crate::expand_model::has_combinators(root) {
+    let cohomology = crate::cohomology_model::analyze(root, file);
+    if cohomology.active {
+        let module = modular_module(root, &cohomology.orders, |n| {
+            cohomology.gauged_models.contains_key(n)
+        });
+        return ElaborateResult {
+            diagnostics: cohomology.diagnostics.clone(),
+            module: HirModule {
+                cohomology: Some(cohomology),
+                ..module
+            },
+        };
+    }
+    let gauge = crate::gauge_model::elaborate(root, file);
+    if gauge.active {
+        let module = modular_module(root, &gauge.orders, |n| gauge.model_types.contains_key(n));
+        return ElaborateResult {
+            diagnostics: gauge.diagnostics.clone(),
+            module: HirModule {
+                types: crate::hir::TypeTable {
+                    named_types: gauge
+                        .model_types
+                        .iter()
+                        .map(|(name, ty)| {
+                            (name.as_str().into(), Typed::exact(Ty::model(ty.clone())))
+                        })
+                        .collect(),
+                    ..Default::default()
+                },
+                constructs: gauge.constructions.clone(),
+                gauge: Some(std::sync::Arc::new(gauge)),
+                ..module
+            },
+        };
+    }
+    let mut result = elaborate_hamiltonian(root, file, verify);
+    if !gauge.diagnostics.is_empty() {
+        result.diagnostics.extend(gauge.diagnostics.iter().cloned());
+        result.module.gauge = Some(std::sync::Arc::new(gauge));
+    }
+    result
+}
+
+fn elaborate_hamiltonian(
+    root: &SyntaxNode,
+    file: FileId,
+    verify: fn(&str, &str) -> bool,
+) -> ElaborateResult {
+    if !crate::expand_model::needs_expansion(root) {
         return elaborate_core(root, file, verify, Vec::new(), BTreeMap::new());
     }
     // High-level constructions are derived forms: expand them to core terms,
@@ -461,9 +550,17 @@ impl Elaborator {
 
     /// The declared fermion fields, in declaration order.
     fn fermion_fields(&self) -> Vec<SmolStr> {
+        self.fields_of(fermi::Species::Fermion)
+    }
+
+    fn boson_fields(&self) -> Vec<SmolStr> {
+        self.fields_of(fermi::Species::Boson)
+    }
+
+    fn fields_of(&self, species: fermi::Species) -> Vec<SmolStr> {
         self.mode_fields
             .iter()
-            .filter(|(_, s)| *s == fermi::Species::Fermion)
+            .filter(|(_, s)| *s == species)
             .map(|(f, _)| f.clone())
             .collect()
     }
@@ -3050,33 +3147,44 @@ impl Elaborator {
                 let (b, d) = parse_big_op_subscript(cleaned.trim());
                 binder = b;
                 domain = d;
-                if let Some(sym) = self.module.symbols.get(&binder)
-                    && let Item::Given(g) = &self.module.items[sym.item]
-                    && matches!(
-                        g.identity,
-                        GivenIdentity::Physical { .. }
-                            | GivenIdentity::PositiveInteger
-                            | GivenIdentity::Integer
-                            | GivenIdentity::RealNumber
-                            | GivenIdentity::SmallParameter
-                    )
-                {
-                    self.diagnostics.push(
-                        Diagnostic::error(
-                            DiagCode::E0210,
-                            format!("bound index `{binder}` shadows declared parameter `{binder}`"),
+                // Both endpoints of a bond binder are bound indices.
+                let partner = match &domain {
+                    Some(DomainExpr::Bonds { partner }) => Some(partner.clone()),
+                    _ => None,
+                };
+                for bound in std::iter::once(&binder).chain(partner.as_ref()) {
+                    if let Some(sym) = self.module.symbols.get(bound)
+                        && let Item::Given(g) = &self.module.items[sym.item]
+                        && matches!(
+                            g.identity,
+                            GivenIdentity::Physical { .. }
+                                | GivenIdentity::PositiveInteger
+                                | GivenIdentity::Integer
+                                | GivenIdentity::RealNumber
+                                | GivenIdentity::SmallParameter
                         )
-                        .with_primary_label(
-                            span,
-                            format!("index `{binder}` collides with declared scalar `{binder}`"),
-                        )
-                        .with_help(
-                            "use a fresh index variable that does not shadow a `given` parameter",
-                        ),
-                    );
+                    {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                DiagCode::E0210,
+                                format!("bound index `{bound}` shadows declared parameter `{bound}`"),
+                            )
+                            .with_primary_label(
+                                span,
+                                format!("index `{bound}` collides with declared scalar `{bound}`"),
+                            )
+                            .with_help(
+                                "use a fresh index variable that does not shadow a `given` parameter",
+                            ),
+                        );
+                    }
                 }
                 self.bound_indices.push(binder.clone());
                 self.big_op_binders.push(binder.clone());
+                if let Some(DomainExpr::Bonds { partner }) = &domain {
+                    self.bound_indices.push(partner.clone());
+                    self.big_op_binders.push(partner.clone());
+                }
             } else {
                 body_node = Some(child);
             }
@@ -4511,12 +4619,13 @@ impl Elaborator {
     /// table's total-order truncation with every small parameter fixed at zero substituted
     /// formally, and a truncation source for each one fixed at a nonzero value, whose
     /// missing orders the slice cannot see. Checks that every name is an integer parameter
-    /// at a positive integer or a small parameter of the table other than `var`.
+    /// at a positive integer or at `∞` (the exact large-parameter limit of its family), or a
+    /// small parameter of the table other than `var` at an exact value.
     fn estimate_point_err(
         &self,
         source: &str,
         var: &str,
-        at: &[(SmolStr, Rational)],
+        at: &[(SmolStr, crate::hir::PointValue)],
     ) -> Result<Err, String> {
         // The expansion of `source` itself, else the one multivariate expansion of the
         // program that derived observables such as `Δ ≔ ω(0)` of `H_eff` come from.
@@ -4568,12 +4677,20 @@ impl Elaborator {
             }
             let sym = self.module.symbols.get(name);
             if sym.is_some_and(|s| s.is_integer_param) {
+                let Some(value) = value.exact() else {
+                    continue;
+                };
                 if !value.is_integer() || *value <= Rational::zero() {
                     return Err(format!(
                         "`{name}` is a positive integer parameter, got {value}"
                     ));
                 }
             } else if sym.is_some_and(|s| s.is_small_param) {
+                let Some(value) = value.exact() else {
+                    return Err(format!(
+                        "`{name}` is a small parameter; only an integer parameter can be taken to `∞`"
+                    ));
+                };
                 if multi.vars.index_of(name).is_none() {
                     return Err(format!(
                         "`{name}` is not a variable of the multivariate expansion of `{source}`"
@@ -4695,6 +4812,21 @@ fn split_define_lhs(node: &SyntaxNode) -> (SmolStr, Option<SmolStr>, SmolStr) {
 
 /// The binder and, when written, its domain.
 fn parse_big_op_subscript(s: &str) -> (SmolStr, Option<DomainExpr>) {
+    let bond = s
+        .strip_prefix('⟨')
+        .and_then(|r| r.strip_suffix('⟩'))
+        .or_else(|| s.strip_prefix('<').and_then(|r| r.strip_suffix('>')));
+    if let Some((i, j)) = bond.and_then(|inner| inner.split_once(','))
+        && !i.trim().is_empty()
+        && !j.trim().is_empty()
+    {
+        return (
+            SmolStr::new(i.trim()),
+            Some(DomainExpr::Bonds {
+                partner: SmolStr::new(j.trim()),
+            }),
+        );
+    }
     if let Some((lhs, rhs)) = s.split_once('∋').or_else(|| s.split_once("\\ni")) {
         return (
             SmolStr::new(lhs.trim()),
@@ -4868,7 +5000,9 @@ fn extract_estimate_targets(stmt: &SyntaxNode) -> Vec<SmolStr> {
 
 /// The `at J = 1, κ₁ = 1/100` clause of an `estimate`, between `at` and `by`/`in`: names
 /// with exact values as written. Empty without the clause.
-pub(crate) fn parse_estimate_at(text: &str) -> Result<Vec<(SmolStr, Rational)>, String> {
+pub(crate) fn parse_estimate_at(
+    text: &str,
+) -> Result<Vec<(SmolStr, crate::hir::PointValue)>, String> {
     let tokens = weyl_syntax::lex(text);
     let Some(from) = tokens.iter().position(|t| t.kind == TokenKind::KwFrom) else {
         return Ok(Vec::new());
@@ -4887,8 +5021,10 @@ pub(crate) fn parse_estimate_at(text: &str) -> Result<Vec<(SmolStr, Rational)>, 
     parse_point_clause(&text[start..end])
 }
 
-/// `J = 1, κ₁ = 1/100`: names with exact values.
-pub(crate) fn parse_point_clause(clause: &str) -> Result<Vec<(SmolStr, Rational)>, String> {
+/// `J = 1, κ₁ = 1/100`: names with exact values, or `J = ∞` for a limit.
+pub(crate) fn parse_point_clause(
+    clause: &str,
+) -> Result<Vec<(SmolStr, crate::hir::PointValue)>, String> {
     let mut at = Vec::new();
     for part in clause.split(',') {
         let part = part.trim();
@@ -4903,10 +5039,16 @@ pub(crate) fn parse_point_clause(clause: &str) -> Result<Vec<(SmolStr, Rational)
             return Err(format!("expected `name = value`, got `{part}`"));
         }
         // `−` is the canonical minus; the number parser reads the ASCII one.
-        let value = value
-            .replace('\u{2212}', "-")
-            .parse::<Rational>()
-            .map_err(|_| format!("`{value}` is not an exact number"))?;
+        let value = if value == "∞" {
+            crate::hir::PointValue::Infinity
+        } else {
+            crate::hir::PointValue::Exact(
+                value
+                    .replace('\u{2212}', "-")
+                    .parse::<Rational>()
+                    .map_err(|_| format!("`{value}` is not an exact number or `∞`"))?,
+            )
+        };
         at.push((SmolStr::new(name), value));
     }
     if at.is_empty() {

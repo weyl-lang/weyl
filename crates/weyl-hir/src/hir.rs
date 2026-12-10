@@ -335,6 +335,9 @@ pub(crate) fn part_amplitude(coeff: &Rational, imaginary: bool) -> CRational {
 /// Complete typed HIR module.
 #[derive(Debug, Default, Clone)]
 pub struct HirModule {
+    /// Finite-group operators, claims and their normal-form checks.
+    pub gauge: Option<std::sync::Arc<crate::gauge_model::GaugeProgram>>,
+    pub cohomology: Option<crate::cohomology_model::CohomologyProgram>,
     pub model_title: Option<String>,
     /// The Hamiltonian a `claim … : Hermitian` declared, if any.
     pub hamiltonian: Option<SmolStr>,
@@ -362,6 +365,8 @@ pub struct HirModule {
     pub constructs: Vec<crate::expand_model::Construct>,
     /// Topological orders defined by `condense … in …` and `⊠`.
     pub topo_defs: Vec<crate::expand_model::TopoDef>,
+    pub modular_orders:
+        std::collections::BTreeMap<SmolStr, weyl_types::modular_order::ModularOrder>,
     /// The core program the constructions expand to, when the source uses any.
     pub expanded_source: Option<String>,
     /// Lattice geometry produced by structure expansion.
@@ -756,7 +761,33 @@ pub struct EstimateDecl {
     /// exact values of the small parameters fixed in it, as written. Empty for an estimate
     /// from the Stage A series itself.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub at: Vec<(SmolStr, weyl_num::Rational)>,
+    pub at: Vec<(SmolStr, PointValue)>,
+}
+
+/// The value a parameter is fixed at in an `at` clause: an exact number, or `∞` for the
+/// exact limit of a positive-integer parameter of `H₀`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PointValue {
+    Exact(weyl_num::Rational),
+    Infinity,
+}
+
+impl PointValue {
+    pub fn exact(&self) -> Option<&weyl_num::Rational> {
+        match self {
+            PointValue::Exact(v) => Some(v),
+            PointValue::Infinity => None,
+        }
+    }
+}
+
+impl std::fmt::Display for PointValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PointValue::Exact(v) => write!(f, "{v}"),
+            PointValue::Infinity => write!(f, "∞"),
+        }
+    }
 }
 
 impl EstimateDecl {
@@ -780,7 +811,7 @@ impl EstimateDecl {
 
 /// `J = 1, κ₁ = 1/100`: the written `at` clause with canonical exact values. Estimates
 /// taken at a point are named `x_c @ J = 1, κ₁ = 1/100`.
-pub fn estimate_point_label(at: &[(SmolStr, weyl_num::Rational)]) -> String {
+pub fn estimate_point_label(at: &[(SmolStr, PointValue)]) -> String {
     at.iter()
         .map(|(n, v)| format!("{n} = {v}"))
         .collect::<Vec<_>>()
@@ -836,8 +867,17 @@ pub enum DomainExpr {
     Edges(SmolStr),
     Plaquettes(SmolStr),
     Cells(SmolStr),
-    IncidentEdges { vertex: SmolStr },
-    BoundaryEdges { plaquette: SmolStr },
+    IncidentEdges {
+        vertex: SmolStr,
+    },
+    BoundaryEdges {
+        plaquette: SmolStr,
+    },
+    /// `Σ_{⟨i,j⟩}`: the nearest-neighbour bonds of a finite cluster, each once, with the
+    /// binder at one end and `partner` at the other.
+    Bonds {
+        partner: SmolStr,
+    },
     Named(SmolStr),
 }
 

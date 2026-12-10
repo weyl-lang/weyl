@@ -6,8 +6,6 @@
 //! `∫ ∂/∂k_i · v / Π D_j^{a_j} = 0` for every loop momentum `k_i`, every momentum `v`
 //! and every seed `a`. Integrals of scaleless sectors vanish in dimensional
 //! regularization and are dropped, by Lee's criterion on the Symanzik polynomials.
-//! Sector symmetries are not used, so masters related by a relabeling of loop momenta
-//! all stay masters.
 
 use crate::{AffineMap, TirKernel};
 use serde::{Deserialize, Serialize};
@@ -402,13 +400,7 @@ impl<'a> Generator<'a> {
         })
     }
 
-    /// Lee's criterion: the sector is scaleless when `Σ_j κ_j x_j ∂_j G = G` has a
-    /// constant solution for `G = U + F`, that is when one κ meets `κ · α = 1` on the
-    /// exponent α of every monomial of `G`.
-    fn is_zero_sector(&mut self, sector: &[bool]) -> bool {
-        if let Some(known) = self.zero.get(sector) {
-            return *known;
-        }
+    fn sector_polynomial(&self, sector: &[bool]) -> Poly {
         let loops = self.family.loops.len();
         let externals = self.family.externals.len();
         let n = sector.len();
@@ -439,46 +431,60 @@ impl<'a> Generator<'a> {
             poly_add(&mut j_poly, &x(j), &constant);
         }
         let u = poly_det(&m);
-        let zero = if u.is_empty() {
-            // A loop momentum the sector does not constrain: ∫ d^d k of a constant.
-            true
-        } else {
-            // F = U J − Qᵀ adj(M) Q, with Q_a · Q_b through the external products.
-            let mut f = poly_mul(&u, &j_poly);
-            for a in 0..loops {
-                for b in 0..loops {
-                    // adj(M)[a][b] = (−1)^{a+b} det(M without row b, column a).
-                    let minor: Vec<Vec<Poly>> = (0..loops)
-                        .filter(|&r| r != b)
-                        .map(|r| {
-                            (0..loops)
-                                .filter(|&c| c != a)
-                                .map(|c| m[r][c].clone())
-                                .collect()
-                        })
-                        .collect();
-                    let cofactor = poly_det(&minor);
-                    if cofactor.is_empty() {
-                        continue;
-                    }
-                    let mut qq = Poly::new();
-                    for e in 0..externals {
-                        for g in 0..externals {
-                            if !self.gram[e][g].is_zero() {
-                                poly_add(&mut qq, &poly_mul(&q[a][e], &q[b][g]), &self.gram[e][g]);
-                            }
+        if u.is_empty() {
+            return u;
+        }
+        // F = U J − Qᵀ adj(M) Q, with Q_a · Q_b through the external products.
+        let mut f = poly_mul(&u, &j_poly);
+        for a in 0..loops {
+            for b in 0..loops {
+                // adj(M)[a][b] = (−1)^{a+b} det(M without row b, column a).
+                let minor: Vec<Vec<Poly>> = (0..loops)
+                    .filter(|&r| r != b)
+                    .map(|r| {
+                        (0..loops)
+                            .filter(|&c| c != a)
+                            .map(|c| m[r][c].clone())
+                            .collect()
+                    })
+                    .collect();
+                let cofactor = poly_det(&minor);
+                if cofactor.is_empty() {
+                    continue;
+                }
+                let mut qq = Poly::new();
+                for e in 0..externals {
+                    for g in 0..externals {
+                        if !self.gram[e][g].is_zero() {
+                            poly_add(&mut qq, &poly_mul(&q[a][e], &q[b][g]), &self.gram[e][g]);
                         }
                     }
-                    let sign = if (a + b) % 2 == 0 {
-                        -Rational::one()
-                    } else {
-                        Rational::one()
-                    };
-                    poly_add(&mut f, &poly_mul(&cofactor, &qq), &sign);
                 }
+                let sign = if (a + b) % 2 == 0 {
+                    -Rational::one()
+                } else {
+                    Rational::one()
+                };
+                poly_add(&mut f, &poly_mul(&cofactor, &qq), &sign);
             }
-            let mut g = u;
-            poly_add(&mut g, &f, &Rational::one());
+        }
+        let mut g = u;
+        poly_add(&mut g, &f, &Rational::one());
+        g
+    }
+
+    /// Lee's criterion: the sector is scaleless when `Σ_j κ_j x_j ∂_j G = G` has a
+    /// constant solution for `G = U + F`, that is when one κ meets `κ · α = 1` on the
+    /// exponent α of every monomial of `G`.
+    fn is_zero_sector(&mut self, sector: &[bool]) -> bool {
+        if let Some(known) = self.zero.get(sector) {
+            return *known;
+        }
+        let g = self.sector_polynomial(sector);
+        let zero = if g.is_empty() {
+            true
+        } else {
+            let n = sector.len();
             let active: Vec<usize> = (0..n).filter(|&j| sector[j]).collect();
             solvable_against_ones(
                 g.keys()
@@ -583,6 +589,79 @@ impl<'a> Generator<'a> {
         });
         row
     }
+}
+
+fn projected_terms<'a>(poly: &'a Poly, axes: &[usize]) -> Vec<(&'a Rational, Vec<u32>)> {
+    let mut terms: Vec<_> = poly
+        .iter()
+        .map(|(powers, coefficient)| (coefficient, axes.iter().map(|&j| powers[j]).collect()))
+        .collect();
+    terms.sort_unstable();
+    terms
+}
+
+struct SymmetryClass {
+    column: usize,
+    axes: Vec<usize>,
+    polynomial: std::rc::Rc<Poly>,
+}
+
+impl SymmetryClass {
+    fn matches(&self, poly: &Poly, axes: &mut [usize], powers: &[i64], depth: usize) -> bool {
+        if projected_terms(&self.polynomial, &self.axes[..depth])
+            != projected_terms(poly, &axes[..depth])
+        {
+            return false;
+        }
+        if depth == axes.len() {
+            return true;
+        }
+        let power = powers[axes[depth]];
+        for j in depth..axes.len() {
+            if powers[axes[j]] != power {
+                continue;
+            }
+            axes.swap(j, depth);
+            let matched = self.matches(poly, axes, powers, depth + 1);
+            axes.swap(j, depth);
+            if matched {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn symmetry_relations(generator: &Generator<'_>, integrals: &[Vec<i64>]) -> Vec<SparseRow> {
+    let mut polynomials = BTreeMap::new();
+    let mut classes: BTreeMap<Vec<i64>, Vec<SymmetryClass>> = BTreeMap::new();
+    let mut rows = Vec::new();
+    for (column, powers) in integrals.iter().enumerate().rev() {
+        let support: Vec<_> = powers.iter().map(|&a| a != 0).collect();
+        let poly = polynomials
+            .entry(support.clone())
+            .or_insert_with(|| std::rc::Rc::new(generator.sector_polynomial(&support)));
+        let mut axes: Vec<_> = (0..powers.len()).filter(|&j| support[j]).collect();
+        axes.sort_by_key(|&j| powers[j]);
+        let signature = axes.iter().map(|&j| powers[j]).collect();
+        let candidates = classes.entry(signature).or_default();
+        if let Some(class) = candidates
+            .iter()
+            .find(|c| c.matches(poly, &mut axes, powers, 0))
+        {
+            rows.push(SparseRow::from([
+                (column, Rational::one()),
+                (class.column, -Rational::one()),
+            ]));
+        } else {
+            candidates.push(SymmetryClass {
+                column,
+                axes,
+                polynomial: poly.clone(),
+            });
+        }
+    }
+    rows
 }
 
 /// The inverse of a square rational matrix, `None` when singular.
@@ -743,10 +822,11 @@ impl IbpFamily {
         integrals.sort_by_key(|e| std::cmp::Reverse(complexity(e)));
         let column: BTreeMap<&Vec<i64>, usize> =
             integrals.iter().enumerate().map(|(i, e)| (e, i)).collect();
-        let relations: Vec<SparseRow> = rows
+        let mut relations: Vec<SparseRow> = rows
             .iter()
             .map(|row| row.iter().map(|(e, c)| (column[e], c.clone())).collect())
             .collect();
+        relations.extend(symmetry_relations(&generator, &integrals));
         let mut point = self.point.clone();
         for (p, q, value) in &self.kinematics {
             point.insert(format!("{p}·{q}"), value.clone());
@@ -1000,7 +1080,7 @@ mod tests {
     }
 
     #[test]
-    fn the_equal_mass_bubble_keeps_its_three_masters_and_seeds_agree() {
+    fn the_equal_mass_bubble_merges_shifted_tadpoles_and_seeds_agree() {
         let m2 = q(1, 3);
         let make = |dots| {
             family(
@@ -1018,19 +1098,24 @@ mod tests {
         let (masters, small) = reduce(&make(2));
         let mut sorted = masters.clone();
         sorted.sort();
-        assert_eq!(sorted, ["I(0,1)", "I(1,0)", "I(1,1)"]);
+        assert_eq!(sorted, ["I(0,1)", "I(1,1)"]);
         let (_, large) = reduce(&make(3));
         for name in ["I(2,1)", "I(1,2)", "I(2,2)", "I(2,0)", "I(1,-1)"] {
             assert_eq!(small[name], large[name], "{name}");
         }
-        // The tadpoles reduce alike: I(2,0) = −(d − 2)/(2m²) I(1,0).
+        assert_eq!(small["I(1,0)"], small["I(0,1)"]);
+        assert_eq!(small["I(1,-1)"], small["I(-1,1)"]);
+        let mut unequal = make(2);
+        unequal.propagators[1].mass_term = q(2, 3);
+        let (masters, _) = reduce(&unequal);
+        assert_eq!(masters.len(), 3);
         let d = &make(2).point["d"];
         let expected = &(&(d - &Rational::from_i64(2))
             * &(&m2 * &Rational::from_i64(2)).inv().unwrap())
             * &(-Rational::one());
         assert_eq!(
             small["I(2,0)"],
-            BTreeMap::from([("I(1,0)".to_string(), expected)])
+            BTreeMap::from([("I(0,1)".to_string(), expected)])
         );
     }
 

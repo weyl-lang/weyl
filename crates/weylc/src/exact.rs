@@ -6,7 +6,7 @@
 //! * the group of `Ribbon(G)` must be declared (`E0370`);
 //! * a `solve` equation may contain exact quantities only, and an unknown may occur
 //!   nowhere but in `solve` (`E0374`);
-//! * with `modulo K`, every equation set must be invariant under the action of `K`,
+//! * with `modulo K` or `modulo ⟨…⟩`, every equation set must be invariant under the action,
 //!   checked by bounded exhaustion on the statement's instances (`E0375`).
 //!
 //! [`execute`] is the dynamic half and runs as part of `run`: it solves on each instance,
@@ -19,7 +19,8 @@ use weyl_lean::ir::{Prop, Term, Theorem};
 use weyl_lean::parse::{ParseError, Scope, parse_equations, parse_theorem};
 use weyl_lean::{eval, library};
 use weyl_num::Cyclotomic;
-use weyl_num::solve::{Component, GroebnerLimits, Poly, solve};
+use weyl_num::solve::decompose::LinearAction;
+use weyl_num::solve::{Component, GroebnerLimits, Poly, PrimeEngine, solve};
 use weyl_syntax::{DiagCode, Diagnostic, FileId, Span, SyntaxKind, SyntaxNode};
 use weyl_topo::boundary::constructed_boundaries;
 use weyl_topo::{FinGroup, RibbonElement};
@@ -30,12 +31,57 @@ pub struct SolveStmt {
     pub unknown: String,
     pub group: String,
     pub equations: Vec<Prop>,
-    /// `modulo K`: the group or subgroup parameter acting on the solutions.
-    pub modulo: Option<String>,
+    /// `modulo K` or `modulo ⟨…⟩`: the finite group acting on the solutions.
+    pub modulo: Option<Modulo>,
     /// The finite groups to solve on.
     pub instances: Vec<String>,
     pub span: Span,
 }
+
+/// The action named by a `modulo` clause.
+///
+/// `modulo K` acts by conjugation with the elements of the group or of a subgroup
+/// parameter `K`. `modulo ⟨g₁, …, g_r⟩` acts by the finite linear group the generators
+/// generate on the coefficients of the unknown; a generator is a group or subgroup name
+/// (conjugation by its elements) or a linear map `a ↦ c·t` of the unknown `a`, where `t`
+/// is a ribbon term linear in `a` (`S[a]`, `T[a]`, `a A[K]`, …) and the optional scalar
+/// `c` is a root of unity (`ζₙ`, `ζₙ^k`, `i`, `−`).
+#[derive(Debug, Clone)]
+pub struct Modulo {
+    /// The clause as written, after `modulo`.
+    pub text: String,
+    /// Whether the clause is the bare `modulo K`: then the acting elements are the
+    /// elements of `K`, one each, rather than the distinct transformations.
+    pub bare: bool,
+    pub generators: Vec<Generator>,
+}
+
+impl std::fmt::Display for Modulo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+/// One generator of a `modulo` action.
+#[derive(Debug, Clone)]
+pub enum Generator {
+    /// Conjugation by every element of the group or of a subgroup parameter.
+    Conjugation(String),
+    /// `a ↦ e^{2πi·num/den} · image`, `image` a ribbon term linear in the unknown.
+    Linear {
+        num: i64,
+        den: u32,
+        image: Term,
+        text: String,
+    },
+}
+
+/// The largest finite group a `modulo ⟨…⟩` clause may generate.
+const MAX_ACTION: usize = 1024;
+
+/// The largest `n` of the field `Q(ζ_n)` a statement is solved over. Checked before any
+/// field element is built: `Φ_n` alone takes `n + 1` coefficients.
+const MAX_FIELD: u32 = 1024;
 
 /// The exact-layer content of a program.
 #[derive(Debug, Clone, Default)]
@@ -139,6 +185,25 @@ fn with_kinds(raw: &str, declared: &[String], program: &ExactProgram) -> String 
 
 /// The static analysis of the exact-layer statements of a parsed program.
 pub fn analyze(root: &SyntaxNode, file: FileId) -> ExactProgram {
+    let gauge = weyl_hir::gauge_model::elaborate(root, file);
+    let mut program = analyze_with_gauge(
+        root,
+        file,
+        crate::gauge_model::GaugeProgram(std::sync::Arc::new(gauge)),
+        crate::cohomology_model::analyze(root, file),
+    );
+    program
+        .diagnostics
+        .extend(program.gauge.diagnostics.iter().cloned());
+    program
+}
+
+pub(crate) fn analyze_with_gauge(
+    root: &SyntaxNode,
+    file: FileId,
+    gauge: crate::gauge_model::GaugeProgram,
+    cohomology: crate::cohomology_model::CohomologyProgram,
+) -> ExactProgram {
     let tensor = crate::tensor_model::analyze(root, file);
     if tensor.active {
         return ExactProgram {
@@ -148,7 +213,6 @@ pub fn analyze(root: &SyntaxNode, file: FileId) -> ExactProgram {
             ..Default::default()
         };
     }
-    let cohomology = crate::cohomology_model::analyze(root, file);
     if cohomology.active {
         return ExactProgram {
             diagnostics: cohomology.diagnostics.clone(),
@@ -195,7 +259,7 @@ pub fn analyze(root: &SyntaxNode, file: FileId) -> ExactProgram {
                     .filter(|n| !n.is_empty())
                     .collect();
                 let kind = kind.trim();
-                if kind == "finite group" {
+                if kind.split_once('=').map_or(kind, |(ty, _)| ty.trim()) == "finite group" {
                     out.groups.extend(names);
                 } else if let Some(of) = kind.strip_prefix("subgroup of ") {
                     out.subgroups
@@ -256,9 +320,7 @@ pub fn analyze(root: &SyntaxNode, file: FileId) -> ExactProgram {
         }
     }
 
-    out.gauge = crate::gauge_model::analyze(root, file, &out.groups, &out.subgroups);
-    out.diagnostics
-        .extend(out.gauge.diagnostics.iter().cloned());
+    out.gauge = gauge;
     if out.gauge.active {
         out.pure = true;
     }
@@ -351,9 +413,9 @@ pub fn analyze(root: &SyntaxNode, file: FileId) -> ExactProgram {
                 } else if let Some((_, names)) = check_instances.iter().find(|(g, _)| *g == group) {
                     instances = names.clone();
                 }
-                let mut modulo = None;
+                let mut modulo_text = None;
                 if let Some((equations, by)) = body.clone().split_once(" modulo ") {
-                    modulo = Some(by.trim().to_string());
+                    modulo_text = Some(by.trim().to_string());
                     body = equations.to_string();
                 }
                 let scope = Scope {
@@ -391,17 +453,14 @@ pub fn analyze(root: &SyntaxNode, file: FileId) -> ExactProgram {
                     ));
                     continue;
                 }
-                if let Some(k) = &modulo
-                    && *k != group
-                    && !scope.subgroups.contains(k)
-                {
-                    out.diagnostics.push(error(
-                        DiagCode::E0375,
-                        span,
-                        format!("`{k}` in `modulo {k}` is neither `{group}` nor a declared subgroup of it"),
-                    ));
-                    continue;
-                }
+                let modulo = match modulo_text.map(|t| parse_modulo(&t, &unknown, &scope)) {
+                    None => None,
+                    Some(Ok(m)) => Some(m),
+                    Some(Err(message)) => {
+                        out.diagnostics.push(error(DiagCode::E0375, span, message));
+                        continue;
+                    }
+                };
                 if let Some(bad) = instances.iter().find(|n| library::instance(n).is_none()) {
                     out.diagnostics.push(error(
                         DiagCode::E0002,
@@ -482,10 +541,21 @@ impl Symbolic<'_> {
         }
     }
 
-    fn constant(&self, element: &RibbonElement) -> PolyRibbon {
+    /// A closed element as constant polynomials over `Q(ζ_n)`, `n` possibly larger than
+    /// the field the element was computed in (a `modulo` generator's root of unity).
+    fn constant(&self, element: &RibbonElement) -> Result<PolyRibbon, String> {
         element
             .terms()
-            .map(|(g, h, c)| ((g, h), Poly::constant(self.n, self.vars(), c.clone())))
+            .map(|(g, h, c)| {
+                let c = if c.order() == self.n {
+                    c.clone()
+                } else {
+                    c.embed(self.n)
+                        .or_else(|| c.restrict(self.n))
+                        .ok_or_else(|| format!("a coefficient does not lie in Q(ζ_{})", self.n))?
+                };
+                Ok(((g, h), Poly::constant(self.n, self.vars(), c)))
+            })
             .collect()
     }
 
@@ -507,7 +577,7 @@ impl Symbolic<'_> {
             }
             Term::Boundary(_) | Term::Vacuum | Term::Sum(_) => self.constant(
                 &eval::closed_element(t, self.group, &self.stmt.group, self.subgroups)?,
-            ),
+            )?,
             Term::S(a) => self
                 .term(a)?
                 .into_iter()
@@ -550,17 +620,376 @@ impl Symbolic<'_> {
     }
 }
 
-/// The elements a `modulo` clause acts with, for each choice of the subgroup parameters.
-fn acting(stmt: &SolveStmt, group: &FinGroup, subgroups: &[(String, Vec<u32>)]) -> Vec<u32> {
-    match &stmt.modulo {
-        None => vec![0],
-        Some(k) if *k == stmt.group => (0..group.order).collect(),
-        Some(k) => subgroups
-            .iter()
-            .find(|(n, _)| n == k)
-            .map(|(_, e)| e.clone())
-            .unwrap_or_else(|| vec![0]),
+/// Parse the clause after `modulo`: a group or subgroup name, or `⟨g₁, …, g_r⟩`.
+fn parse_modulo(text: &str, unknown: &str, scope: &Scope) -> Result<Modulo, String> {
+    let named = |name: &str| -> Result<Generator, String> {
+        if name == scope.group || scope.subgroups.iter().any(|s| s == name) {
+            Ok(Generator::Conjugation(name.to_string()))
+        } else {
+            Err(format!(
+                "`{name}` in `modulo {text}` is neither `{}` nor a declared subgroup of it",
+                scope.group
+            ))
+        }
+    };
+    let Some(inner) = text
+        .strip_prefix('⟨')
+        .and_then(|rest| rest.strip_suffix('⟩'))
+    else {
+        return Ok(Modulo {
+            text: text.to_string(),
+            bare: true,
+            generators: vec![named(text)?],
+        });
+    };
+    // Split on the commas outside brackets.
+    let (mut parts, mut depth, mut start) = (Vec::new(), 0i32, 0);
+    for (at, c) in inner.char_indices() {
+        match c {
+            '(' | '[' | '{' | '⟨' => depth += 1,
+            ')' | ']' | '}' | '⟩' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(&inner[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
     }
+    parts.push(&inner[start..]);
+    let mut generators = Vec::new();
+    for part in parts.iter().map(|p| p.trim()) {
+        if part.is_empty() {
+            return Err(format!("an empty generator in `modulo {text}`"));
+        }
+        let Some((lhs, rhs)) = part.split_once('↦') else {
+            generators.push(named(part)?);
+            continue;
+        };
+        if lhs.trim() != unknown {
+            return Err(format!(
+                "the generator `{part}` must map the unknown: write `{unknown} ↦ …`"
+            ));
+        }
+        let (num, den, rest) =
+            scalar_prefix(rhs.trim()).map_err(|e| format!("in the generator `{part}`: {e}"))?;
+        let image = weyl_lean::parse::parse_term(rest, scope)
+            .map_err(|e| format!("in the generator `{part}`: {e}"))?;
+        generators.push(Generator::Linear {
+            num,
+            den,
+            image,
+            text: part.to_string(),
+        });
+    }
+    Ok(Modulo {
+        text: text.to_string(),
+        bare: false,
+        generators,
+    })
+}
+
+/// The root of unity `e^{2πi·num/den}` a generator's image starts with (`−`, `i`, `ζₙ`,
+/// `ζₙ^k`, `ζₙᵏ`, or a product of those, each followed by `·`, `*` or a space), reduced,
+/// and the rest of the image. `(0, 1, text)` when there is none. The reduced order may not
+/// exceed [`MAX_FIELD`].
+fn scalar_prefix(text: &str) -> Result<(i64, u32, &str), String> {
+    let unreadable = || "cannot read the root of unity".to_string();
+    /// Leading digits from `set` (the ten digit characters in order), as a number.
+    fn digits<'t>(text: &'t str, set: &str) -> (Option<u32>, &'t str) {
+        let (mut out, mut end) = (None::<u32>, 0);
+        for (at, c) in text.char_indices() {
+            let Some(d) = set.chars().position(|s| s == c) else {
+                break;
+            };
+            out = out
+                .unwrap_or(0)
+                .checked_mul(10)
+                .and_then(|v| v.checked_add(d as u32));
+            if out.is_none() {
+                return (None, text);
+            }
+            end = at + c.len_utf8();
+        }
+        (out, &text[end..])
+    }
+    fn ascii(text: &str) -> (Option<u32>, &str) {
+        digits(text, "0123456789")
+    }
+    let (mut num, mut den, mut rest) = (0i64, 1u32, text);
+    loop {
+        let (factor, after) = if let Some(after) = rest.strip_prefix(['−', '-']) {
+            ((1, 2), after)
+        } else if let Some(after) = rest.strip_prefix('ζ') {
+            let (n, after) = match after.strip_prefix('_') {
+                Some(a) => ascii(a),
+                None => digits(after, "₀₁₂₃₄₅₆₇₈₉"),
+            };
+            let n = n.filter(|&n| n > 0).ok_or_else(unreadable)?;
+            let (k, after) = match after.strip_prefix('^') {
+                Some(a) => {
+                    let (sign, a) = match a.strip_prefix(['−', '-']) {
+                        Some(a) => (-1, a),
+                        None => (1, a),
+                    };
+                    let (k, a) = ascii(a);
+                    (sign * i64::from(k.ok_or_else(unreadable)?), a)
+                }
+                None => match digits(after, "⁰¹²³⁴⁵⁶⁷⁸⁹") {
+                    (Some(k), a) => (i64::from(k), a),
+                    (None, a) => (1, a),
+                },
+            };
+            ((k, n), after)
+        } else if let Some(after) = rest.strip_prefix('i')
+            && after.starts_with(['·', '*', ' '])
+        {
+            ((1, 4), after)
+        } else {
+            break;
+        };
+        // `ζ₄·a`, `ζ₄ · a` and `ζ₄ a` alike.
+        let after = after.trim_start();
+        let rest_after = after.strip_prefix(['·', '*']).unwrap_or(after).trim_start();
+        // num/den + k/m, reduced modulo 1.
+        let (k, m) = factor;
+        let l = u64::from(den / gcd(den, m)) * u64::from(m);
+        let l = u32::try_from(l)
+            .ok()
+            .filter(|&l| l <= MAX_FIELD)
+            .ok_or_else(|| {
+                format!("roots of unity of order above {MAX_FIELD} are not supported")
+            })?;
+        let total = (num * i64::from(l / den) + k * i64::from(l / m)).rem_euclid(i64::from(l));
+        let g = gcd(total.unsigned_abs() as u32, l).max(1);
+        (num, den) = (total / i64::from(g), l / g);
+        if total == 0 {
+            (num, den) = (0, 1);
+        }
+        rest = rest_after;
+    }
+    Ok((num, den, rest))
+}
+
+fn gcd(a: u32, b: u32) -> u32 {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+
+/// The field `Q(ζ_n)` a statement is solved over on `group`: the exponent of the group,
+/// enlarged by the roots of unity of the `modulo` generators, at most [`MAX_FIELD`].
+fn field(stmt: &SolveStmt, group: &FinGroup) -> Result<u32, String> {
+    let too_large = || {
+        format!(
+            "solving over Q(ζ_n) with n above {MAX_FIELD} is not supported (the group \
+             exponent and the roots of unity of `modulo` take their lcm)"
+        )
+    };
+    let mut n = group.exponent();
+    if n > MAX_FIELD {
+        return Err(too_large());
+    }
+    for generator in stmt.modulo.iter().flat_map(|m| &m.generators) {
+        if let Generator::Linear { den, .. } = generator {
+            n = u32::try_from(u64::from(n / gcd(n, *den)) * u64::from(*den))
+                .ok()
+                .filter(|&l| l <= MAX_FIELD)
+                .ok_or_else(too_large)?;
+        }
+    }
+    Ok(n)
+}
+
+/// A matrix on the unknowns, row by row: row `i` is the image of `x_i` as a sparse
+/// combination `Σ c_j x_j`, sorted by `j`, with no zero entries.
+type Sparse = Vec<Vec<(usize, Cyclotomic)>>;
+
+fn identity(n: u32, vars: usize) -> Sparse {
+    (0..vars).map(|i| vec![(i, Cyclotomic::one(n))]).collect()
+}
+
+/// `a · b`: substituting `b` into `a`, the action of `b` after `a` on a polynomial.
+fn compose(a: &Sparse, b: &Sparse, n: u32) -> Sparse {
+    a.iter()
+        .map(|row| {
+            let mut out: BTreeMap<usize, Cyclotomic> = BTreeMap::new();
+            for (k, c) in row {
+                for (j, d) in &b[*k] {
+                    let entry = out.entry(*j).or_insert_with(|| Cyclotomic::zero(n));
+                    *entry = &*entry + &(c * d);
+                }
+            }
+            out.into_iter().filter(|(_, c)| !c.is_zero()).collect()
+        })
+        .collect()
+}
+
+/// `M p`: where a point goes. If `f(M x)` lies in the span of the equations for every
+/// equation `f`, `M p` solves them whenever `p` does.
+fn apply(m: &Sparse, point: &[Cyclotomic], n: u32) -> Vec<Cyclotomic> {
+    m.iter()
+        .map(|row| {
+            row.iter()
+                .fold(Cyclotomic::zero(n), |acc, (j, c)| &acc + &(c * &point[*j]))
+        })
+        .collect()
+}
+
+fn dense(m: &Sparse, n: u32, vars: usize) -> Vec<Vec<Cyclotomic>> {
+    m.iter()
+        .map(|row| {
+            let mut out = vec![Cyclotomic::zero(n); vars];
+            for (j, c) in row {
+                out[*j] = c.clone();
+            }
+            out
+        })
+        .collect()
+}
+
+/// The generators of the `modulo` action as matrices, each with how it is named in a
+/// diagnostic. A conjugation generator stands for one matrix per element.
+fn generator_matrices(symbolic: &Symbolic) -> Result<Vec<(String, Sparse)>, String> {
+    let (group, n, vars) = (symbolic.group, symbolic.n, symbolic.vars());
+    let order = group.order;
+    let Some(modulo) = &symbolic.stmt.modulo else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for generator in &modulo.generators {
+        match generator {
+            Generator::Conjugation(name) => {
+                let elements: Vec<u32> = if *name == symbolic.stmt.group {
+                    (0..order).collect()
+                } else {
+                    symbolic
+                        .subgroups
+                        .iter()
+                        .find(|(s, _)| s == name)
+                        .map(|(_, e)| e.clone())
+                        .ok_or_else(|| format!("no choice of the subgroup `{name}`"))?
+                };
+                for x in elements {
+                    let matrix = (0..vars as u32)
+                        .map(|i| {
+                            let j = group.conjugate(i / order, x) * order
+                                + group.conjugate(i % order, x);
+                            vec![(j as usize, Cyclotomic::one(n))]
+                        })
+                        .collect();
+                    out.push((format!("conjugation by element {x} of `{name}`"), matrix));
+                }
+            }
+            Generator::Linear {
+                num,
+                den,
+                image,
+                text,
+            } => {
+                let scalar = Cyclotomic::root_of_unity(n, *num, *den)
+                    .expect("the field contains the generator's root of unity");
+                let unknown = &symbolic.stmt.unknown;
+                let mut matrix: Sparse = vec![Vec::new(); vars];
+                for ((g, h), p) in symbolic.term(image)? {
+                    let row = &mut matrix[(g * order + h) as usize];
+                    for (monomial, c) in p.terms() {
+                        let j = (monomial.degree() == 1)
+                            .then(|| monomial.0.iter().position(|&e| e == 1))
+                            .flatten()
+                            .ok_or_else(|| {
+                                format!("the generator `{text}` is not linear in `{unknown}`")
+                            })?;
+                        row.push((j, &scalar * c));
+                    }
+                    row.sort_by_key(|(j, _)| *j);
+                }
+                out.push((format!("the generator `{text}`"), matrix));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The acting matrices of a `modulo` clause, for one choice of the subgroup parameters:
+/// for `modulo K` the elements of `K`, one matrix each (repeats included); for
+/// `modulo ⟨…⟩` the finite group the generators generate, each element once. Without a
+/// clause, the identity.
+fn action(symbolic: &Symbolic) -> Result<Vec<Sparse>, String> {
+    let (n, vars) = (symbolic.n, symbolic.vars());
+    let generators = generator_matrices(symbolic)?;
+    let Some(modulo) = &symbolic.stmt.modulo else {
+        return Ok(vec![identity(n, vars)]);
+    };
+    if modulo.bare {
+        return Ok(generators.into_iter().map(|(_, m)| m).collect());
+    }
+    let one = identity(n, vars);
+    let mut seen = std::collections::HashSet::from([one.clone()]);
+    let (mut elements, mut next) = (vec![one.clone()], 0);
+    while next < elements.len() {
+        for (_, g) in &generators {
+            let product = compose(&elements[next], g, n);
+            if seen.insert(product.clone()) {
+                if elements.len() == MAX_ACTION {
+                    return Err(format!(
+                        "`modulo {modulo}` generates more than {MAX_ACTION} transformations of the unknowns"
+                    ));
+                }
+                elements.push(product);
+            }
+        }
+        next += 1;
+    }
+    // A finite set closed under the generators is a group once each generator has a
+    // power that is the identity.
+    for (name, g) in &generators {
+        let mut power = g.clone();
+        let mut k = 1;
+        while power != one {
+            if k > elements.len() {
+                return Err(format!("{name} is not invertible"));
+            }
+            power = compose(&power, g, n);
+            k += 1;
+        }
+    }
+    Ok(elements)
+}
+
+/// The linear span of polynomials, in row echelon form by insertion order: each row is
+/// monic and has no term at an earlier row's leading monomial.
+struct LinearSpan(Vec<Poly>);
+
+impl LinearSpan {
+    fn reduce(&self, p: &Poly) -> Poly {
+        let mut p = p.clone();
+        for row in &self.0 {
+            let (lead, _) = row.leading().expect("rows are nonzero");
+            let c = p.coefficient(lead);
+            if !c.is_zero() {
+                p = p.sub(&row.scale(&c));
+            }
+        }
+        p
+    }
+
+    fn insert(&mut self, p: &Poly) {
+        let p = self.reduce(p);
+        if !p.is_zero() {
+            self.0.push(p.monic());
+        }
+    }
+}
+
+/// `f(M x)`.
+fn substitute(f: &Poly, m: &Sparse, n: u32, vars: usize) -> Poly {
+    let images: Vec<Poly> = m
+        .iter()
+        .map(|row| {
+            row.iter().fold(Poly::zero(n, vars), |acc, (j, c)| {
+                acc.add(&Poly::var(n, vars, *j).scale(c))
+            })
+        })
+        .collect();
+    f.substitute(&images, vars)
 }
 
 /// Every assignment of the subgroup parameters the equations mention.
@@ -584,7 +1013,14 @@ fn subgroup_choices(
         .iter()
         .filter(|(name, of)| {
             *of == stmt.group
-                && (stmt.modulo.as_ref() == Some(name)
+                && (stmt
+                    .modulo
+                    .iter()
+                    .flat_map(|m| &m.generators)
+                    .any(|g| match g {
+                        Generator::Conjugation(k) => k == name,
+                        Generator::Linear { image, .. } => uses(image, name),
+                    })
                     || stmt
                         .equations
                         .iter()
@@ -609,7 +1045,9 @@ fn subgroup_choices(
     out
 }
 
-/// T-Solve: conjugation by every acting element maps the equation set to itself.
+/// T-Solve: every generator of the `modulo` action maps each equation into the linear
+/// span of the equations, so the action preserves the ideal and permutes the solutions;
+/// and the generators generate a finite group of invertible maps.
 fn check_invariance(
     stmt: &SolveStmt,
     declared: &[(String, String)],
@@ -620,30 +1058,24 @@ fn check_invariance(
         let symbolic = Symbolic {
             stmt,
             group,
-            n: group.exponent(),
+            n: field(stmt, group)?,
             subgroups: &subgroups,
         };
+        let (n, vars) = (symbolic.n, symbolic.vars());
         let equations = symbolic.equations()?;
-        let normal: Vec<Poly> = equations.iter().map(Poly::monic).collect();
-        let order = group.order;
-        let vars = symbolic.vars();
-        for x in acting(stmt, group, &subgroups) {
-            let images: Vec<Poly> = (0..order * order)
-                .map(|i| {
-                    let (g, h) = (group.conjugate(i / order, x), group.conjugate(i % order, x));
-                    Poly::var(symbolic.n, vars, (g * order + h) as usize)
-                })
-                .collect();
-            for e in &normal {
-                let moved = e.substitute(&images, vars).monic();
-                if !normal.contains(&moved) {
-                    return Err(format!(
-                        "conjugation by element {x} of `{}` does not preserve the equations",
-                        stmt.modulo.as_deref().unwrap_or("")
-                    ));
-                }
+        let mut span = LinearSpan(Vec::new());
+        for e in &equations {
+            span.insert(e);
+        }
+        for (name, m) in generator_matrices(&symbolic)? {
+            if equations
+                .iter()
+                .any(|e| !span.reduce(&substitute(e, &m, n, vars)).is_zero())
+            {
+                return Err(format!("{name} does not preserve the equations"));
             }
         }
+        action(&symbolic)?;
     }
     Ok(())
 }
@@ -685,8 +1117,16 @@ pub struct FamilySummary {
     pub orbit: usize,
     /// How many of the acting elements map the component to itself.
     pub stabilizer: usize,
-    /// Whether those elements fix every point of the component.
-    pub pointwise: bool,
+    /// How many of those fix every point of the component: the kernel of the induced
+    /// action.
+    pub kernel: usize,
+    /// The order of the group the stabilizer induces on the component, counted in distinct
+    /// transformations of the unknowns.
+    pub effective: usize,
+    /// The dimension of the points fixed by each stabilizing element outside the kernel
+    /// (`None`: no point of the component is fixed). Off these loci a point has
+    /// stabilizer exactly the kernel.
+    pub fixed: Vec<Option<usize>>,
 }
 
 fn describe(component: &Component) -> Option<(usize, String, &[Poly])> {
@@ -752,9 +1192,13 @@ pub fn solve_on(
 ) -> Result<Vec<SolveOutcome>, String> {
     let group = library::instance(instance)
         .ok_or_else(|| format!("`{instance}` is not a known finite group"))?;
-    let n = group.exponent();
+    let n = field(stmt, &group)?;
     let order = group.order;
     let constructed = constructed_boundaries(&group)?;
+    let clause = stmt
+        .modulo
+        .as_ref()
+        .map_or(String::new(), |m| m.text.clone());
     let mut outcomes = Vec::new();
     for subgroups in subgroup_choices(stmt, declared_subgroups, &group) {
         let symbolic = Symbolic {
@@ -766,33 +1210,41 @@ pub fn solve_on(
         let equations = symbolic.equations()?;
         let unknowns = symbolic.vars();
         let raw = solve(n, unknowns, &equations, limits).map_err(|e| e.to_string())?;
-        let mut solutions = Vec::new();
-        for component in &raw.components {
-            if let Component::Point(point) = component {
+        let points: Vec<&[Cyclotomic]> = raw
+            .components
+            .iter()
+            .filter_map(|c| match c {
+                Component::Point(point) => Some(&point[..]),
+                _ => None,
+            })
+            .collect();
+        let solutions: Vec<RibbonElement> = points
+            .iter()
+            .map(|point| {
                 let mut element = RibbonElement::zero(n);
                 for (i, c) in point.iter().enumerate() {
                     element.add_term(i as u32 / order, i as u32 % order, c);
                 }
-                solutions.push(element);
-            }
-        }
-        let by = acting(stmt, &group, &subgroups);
-        let mut orbit_of: Vec<Option<usize>> = vec![None; solutions.len()];
+                element
+            })
+            .collect();
+        let by = action(&symbolic)?;
+        let mut orbit_of: Vec<Option<usize>> = vec![None; points.len()];
         let mut orbits: Vec<Vec<usize>> = Vec::new();
-        for i in 0..solutions.len() {
+        for i in 0..points.len() {
             if orbit_of[i].is_some() {
                 continue;
             }
-            // The acting elements form a group, so one pass over them gives the orbit.
+            // The acting matrices form a group, so one pass over them gives the orbit.
             let mut orbit = Vec::new();
-            for &x in &by {
-                let moved = solutions[i].conjugated(&group, x);
-                let j = solutions.iter().position(|s| *s == moved).ok_or_else(|| {
-                    format!(
-                        "the solutions are not closed under `modulo {}`",
-                        stmt.modulo.as_deref().unwrap_or("")
-                    )
-                })?;
+            for m in &by {
+                let moved = apply(m, points[i], n);
+                let j = points
+                    .iter()
+                    .position(|p| **p == moved[..])
+                    .ok_or_else(|| {
+                        format!("the solutions are not closed under `modulo {clause}`")
+                    })?;
                 if orbit_of[j].is_none() {
                     orbit_of[j] = Some(orbits.len());
                     orbit.push(j);
@@ -801,54 +1253,54 @@ pub fn solve_on(
             orbit.sort_unstable();
             orbits.push(orbit);
         }
-        // The action on the unknowns: the coefficient of (g, h) moves to (g^x, h^x).
         let described: Vec<(usize, String, &[Poly])> =
             raw.components.iter().filter_map(describe).collect();
         let mut families = Vec::new();
         if !described.is_empty() {
-            let permutations: Vec<Vec<usize>> = by
-                .iter()
-                .map(|&x| {
-                    (0..unknowns as u32)
-                        .map(|i| {
-                            (group.conjugate(i / order, x) * order + group.conjugate(i % order, x))
-                                as usize
-                        })
-                        .collect()
-                })
-                .collect();
             let ideals: Vec<Vec<Poly>> = described
                 .iter()
                 .map(|(_, _, ideal)| ideal.to_vec())
                 .collect();
-            let action =
-                weyl_num::solve::decompose::orbits(n, unknowns, &ideals, &permutations, limits)
-                    .map_err(|e| {
-                        format!(
-                            "the components are not closed under `modulo {}`: {e}",
-                            stmt.modulo.as_deref().unwrap_or("")
-                        )
-                    })?;
+            let linear = LinearAction {
+                matrices: by.iter().map(|m| dense(m, n, unknowns)).collect(),
+            };
+            let action = weyl_num::solve::decompose::orbits(n, unknowns, &ideals, &linear, limits)
+                .map_err(|e| {
+                    format!("the components are not closed under `modulo {clause}`: {e}")
+                })?;
             for (i, (dimension, description, _)) in described.iter().enumerate() {
                 families.push(FamilySummary {
                     description: description.clone(),
                     dimension: *dimension,
                     orbit: action.orbit_of[i],
                     stabilizer: action.stabilizer[i].len(),
-                    pointwise: action.pointwise[i],
+                    kernel: action.kernel[i].len(),
+                    effective: action.effective[i],
+                    fixed: action.fixed[i].iter().map(|f| f.dimension).collect(),
                 });
             }
         }
+        // The constructed boundaries live in Q(ζ_exponent), a subfield of Q(ζ_n).
+        let lifted: Vec<(&Vec<u32>, &Vec<u32>, RibbonElement)> = constructed
+            .iter()
+            .filter_map(|(subgroup, class, element)| {
+                let mut out = RibbonElement::zero(n);
+                for (g, h, c) in element.terms() {
+                    out.add_term(g, h, &c.embed(n)?);
+                }
+                Some((subgroup, class, out))
+            })
+            .collect();
         let known = orbits
             .iter()
             .map(|orbit| {
-                constructed.iter().find_map(|(subgroup, class, element)| {
+                lifted.iter().find_map(|(subgroup, class, element)| {
                     // Any conjugate of the constructed element may be the one in the orbit.
                     let hit = (0..order).any(|x| {
                         let moved = element.conjugated(&group, x);
                         orbit.iter().any(|i| solutions[*i] == moved)
                     });
-                    hit.then(|| (subgroup.clone(), class.clone()))
+                    hit.then(|| ((*subgroup).clone(), (*class).clone()))
                 })
             })
             .collect();
@@ -1049,7 +1501,12 @@ pub fn execute(program: &ExactProgram, lean: bool) -> ExactReport {
                 stmt,
                 &program.subgroups,
                 instance,
-                GroebnerLimits::default(),
+                GroebnerLimits {
+                    // `WEYL_MSOLVE` selects the external F4 engine for the modular
+                    // images; the exact check stays here either way.
+                    engine: PrimeEngine::from_env(600_000),
+                    ..GroebnerLimits::default()
+                },
             ) {
                 Ok(found) => {
                     for outcome in &found {
@@ -1333,17 +1790,26 @@ pub fn render(program: &ExactProgram, report: &ExactReport) -> String {
                 "acting element"
             };
             for family in &o.families {
+                let induced = if family.effective == 1 {
+                    "each fixing it point by point".to_string()
+                } else {
+                    let loci: Vec<String> = family
+                        .fixed
+                        .iter()
+                        .map(|d| d.map_or_else(|| "none".to_string(), |d| format!("dim {d}")))
+                        .collect();
+                    format!(
+                        "{} fixing it point by point; the rest act as a group of order {}, \
+                         with fixed points {}",
+                        family.kernel,
+                        family.effective,
+                        loci.join(", ")
+                    )
+                };
                 let _ = writeln!(
                     out,
-                    "    component (orbit {}): {}; mapped to itself by {} {acting}, {}",
-                    family.orbit,
-                    family.description,
-                    family.stabilizer,
-                    if family.pointwise {
-                        "each fixing it point by point"
-                    } else {
-                        "not all fixing it point by point"
-                    }
+                    "    component (orbit {}): {}; mapped to itself by {} {acting}, {induced}",
+                    family.orbit, family.description, family.stabilizer,
                 );
             }
             for note in &o.notes {

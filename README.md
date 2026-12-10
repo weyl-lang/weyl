@@ -65,9 +65,16 @@ Version 0.1.0 is a preview. These workflows run end to end and are covered by te
   complex coefficients, adjoints, projector identities and commutators. Fermion, boson
   and Majorana Hermiticity and (anti)commutator claims are decided by exact normal
   ordering (`examples/holstein_majorana_algebra.weyl`).
-- **Schrieffer–Wolff expansions** on finite fermion clusters, to any order, in several
-  small parameters, with non-equidistant spectra (`examples/hubbard_dimer_sw.weyl`,
-  `examples/two_orbital_sw.weyl`).
+- **Schrieffer–Wolff expansions** on finite clusters of fermions and bosons (chains and
+  open square, triangular or honeycomb clusters with bond sums `Σ_⟨i,j⟩`, up to 64 modes
+  of each kind), to any order, in several small parameters, with non-equidistant spectra
+  (`examples/hubbard_dimer_sw.weyl`, `examples/two_orbital_sw.weyl`,
+  `examples/hubbard_plaquette_sw.weyl`, `examples/phonon_dimer_sw.weyl`). The dispersive
+  Jaynes–Cummings (`examples/jaynes_cummings_sw.weyl`, to g⁶) and Rabi
+  (`examples/rabi_sw.weyl`) models reproduce the published closed-form shifts. Beyond the
+  dense reference (20 fermion modes, or any boson) the spectrum oracle checks `H₀`
+  manifold by manifold, and a footprint criterion rejects any monomial that no connected
+  chain of perturbation terms can produce.
 - **Symmetry actions.** A symmetry group declared by its action on modes is closed to a
   finite group (`weyl-rep`); `invariant under 𝒢` is decided exactly, with the breaking
   part reported by irrep, and `H_eff` is reported as reduced coefficients on the
@@ -266,7 +273,10 @@ never denominators act as irreducible numerators. Seeds lie in the `sectors`
 The point must give `d`. Integrals are named `I(a1,…,an)` and ordered most
 complex first, so the default plan keeps the simplest integrals as masters.
 Scaleless sectors are detected by Lee's criterion and their integrals dropped.
-Sector symmetries are not applied, so equivalent sectors keep separate masters.
+The generator equates integrals when a permutation of Feynman parameters matches
+their powers and the exact Symanzik polynomials at the recorded point. Both
+integral labels remain available in the reduction map. Each top sector may
+contain up to 24 distinct propagators for exhaustive subsector enumeration.
 Integrals beyond the seeds that the relations cannot fix also remain as masters.
 
 `weylc mcp examples/tadpole_ibp.json --log ibp-session.jsonl` opens an IBP

@@ -152,6 +152,98 @@ fn fixed_kappa_slices_extrapolate_with_their_labels() {
     }
 }
 
+/// Order of the `J → ∞` run; `WEYL_TEST_J_LIMIT_ORDER` raises it.
+fn limit_order() -> u32 {
+    std::env::var("WEYL_TEST_J_LIMIT_ORDER")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(3)
+}
+
+#[test]
+fn the_j_limit_is_exact_and_is_stage_a() {
+    // At `J = ∞` the boundary's κ couplings decouple: every coefficient, reconstructed as
+    // an exact rational function of J and taken to infinity, leaves no κ monomial, and the
+    // slice is the Stage A series with its exact critical point.
+    let n = limit_order();
+    let mut plan = weylc::PlanOverrides::new();
+    plan.insert(
+        "cluster.eval".into(),
+        serde_json::json!({ "order": n, "alt_order": n, "integer_values": [1, "∞"] }),
+    );
+    plan.insert("oracle.ed".into(), serde_json::json!({ "size_l": 6 }));
+    let extra = "estimate (x_c, zν) from Δ at J = ∞ by dlog-Padé in x\n\
+                 estimate (x_c, zν) from Δ at J = ∞, κ₁ = 1/100 by dlog-Padé in x\n";
+    let report =
+        CompileSession::from_source("toric_boundary_j_limit.weyl", format!("{TORIC}\n{extra}"))
+            .run_pipeline_with(&plan, weyl_mcp::SessionBudget::default())
+            .unwrap();
+    let table = report
+        .series
+        .iter()
+        .find(|s| s.name == "Δ @ J = ∞")
+        .unwrap_or_else(|| {
+            let have: Vec<&str> = report.series.iter().map(|s| s.name.as_str()).collect();
+            panic!("no `Δ @ J = ∞`; have {have:?}")
+        });
+    assert_eq!(table.fixed.get("J"), Some(&weylc::IntegerPoint::INFINITY));
+    let weyl_tir::TirKernel::MultiSeriesTable { vars, terms, err } = &table.kernel else {
+        panic!("not a table: {:?}", table.kernel)
+    };
+    assert_eq!(
+        *err,
+        weyl_types::Err::perturbative(Trunc::total_trunc(
+            &vars.iter().map(String::as_str).collect::<Vec<_>>(),
+            n + 1
+        ))
+    );
+    let x = vars.iter().position(|v| v == "x").expect("x is a variable");
+    // At finite J the κ couplings do enter: the limit is not vacuous.
+    let at_one = report
+        .series
+        .iter()
+        .find(|s| s.name == "Δ @ J = 1")
+        .expect("Δ @ J = 1");
+    let weyl_tir::TirKernel::MultiSeriesTable { terms: finite, .. } = &at_one.kernel else {
+        panic!("not a table")
+    };
+    assert!(
+        finite
+            .iter()
+            .any(|(m, _)| m.iter().enumerate().any(|(i, e)| i != x && *e > 0)),
+        "no κ monomial at J = 1"
+    );
+    let limit = report
+        .graph
+        .nodes
+        .iter()
+        .find_map(|(_, node)| node.params.get("integer_limit"))
+        .expect("the reconstruction is reported");
+    eprintln!("{limit}");
+    for (m, c) in terms {
+        assert!(
+            m.iter().enumerate().all(|(i, e)| i == x || *e == 0),
+            "κ monomial {m:?} survives at J = ∞ with {c}"
+        );
+    }
+    for point in ["J = ∞", "J = ∞, κ₁ = 1/100"] {
+        let c = report
+            .critical
+            .iter()
+            .find(|c| c.point == point)
+            .unwrap_or_else(|| panic!("no slice at {point}"));
+        assert_eq!(c.source, "Δ @ J = ∞");
+        let x_c = report
+            .estimates
+            .iter()
+            .find(|e| e.name == format!("x_c @ {point}"))
+            .expect("x_c");
+        assert_eq!(x_c.agreed_rational.as_deref(), Some("1"), "{point}");
+    }
+    let origin = report.critical.iter().find(|c| c.point == "J = ∞").unwrap();
+    assert_eq!(origin.stage_a_orders, Some(n as usize + 1));
+}
+
 #[test]
 fn the_family_spread_does_not_satisfy_an_uncertainty_gate() {
     // The spread is a diagnostic: it cannot satisfy the gate, however small it is.

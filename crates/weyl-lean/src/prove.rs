@@ -239,8 +239,8 @@ impl Sandbox {
     fn script(&self, tactics: &[String]) -> String {
         let mut body = String::new();
         for t in tactics {
-            for (i, line) in t.lines().enumerate() {
-                body.push_str(if i == 0 { "  " } else { "    " });
+            for line in t.lines() {
+                body.push_str("  ");
                 body.push_str(line);
                 body.push('\n');
             }

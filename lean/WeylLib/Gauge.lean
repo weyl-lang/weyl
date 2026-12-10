@@ -105,27 +105,17 @@ def prodOut {M : Type*} [Monoid M] (Λ : Lattice V E P) (v : V) (f : E → M) : 
 def prodInto {M : Type*} [Monoid M] (Λ : Lattice V E P) (v : V) (f : E → M) : M :=
   ((Λ.into v).map f).prod
 
-theorem commute_list_prod {M : Type*} [Monoid M] (xs : List M) (b : M)
-    (h : ∀ x ∈ xs, Commute x b) : Commute xs.prod b := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih =>
-    rw [List.prod_cons]
-    exact (h x (by simp)).mul_left (ih fun y hy => h y (by simp [hy]))
-
 /-- A product over the edges at a vertex commutes with whatever every factor commutes with. -/
 theorem commute_prodOut {M : Type*} [Monoid M] (Λ : Lattice V E P) (v : V) (f : E → M) (b : M)
     (h : ∀ e, Commute (f e) b) : Commute (prodOut Λ v f) b := by
-  unfold prodOut
-  apply commute_list_prod
+  apply Commute.list_prod_left
   intro x hx
   obtain ⟨e, _, rfl⟩ := List.mem_map.mp hx
   exact h e
 
 theorem commute_prodInto {M : Type*} [Monoid M] (Λ : Lattice V E P) (v : V) (f : E → M) (b : M)
     (h : ∀ e, Commute (f e) b) : Commute (prodInto Λ v f) b := by
-  unfold prodInto
-  apply commute_list_prod
+  apply Commute.list_prod_left
   intro x hx
   obtain ⟨e, _, rfl⟩ := List.mem_map.mp hx
   exact h e
@@ -356,19 +346,6 @@ section pull
 
 variable [CommRing R]
 
-/-- The operator that pulls a state back along a map of configurations. -/
-def pull (f : (E → G) → (E → G)) : Op E G R where
-  toFun ψ := fun c => ψ (f c)
-  map_add' _ _ := rfl
-  map_smul' _ _ := rfl
-
-@[simp] theorem pull_apply (f : (E → G) → (E → G)) (ψ : (E → G) → R) (c : E → G) :
-    pull f ψ c = ψ (f c) := rfl
-
-theorem pull_mul (f f' : (E → G) → (E → G)) : (pull f * pull f' : Op E G R) = pull (f' ∘ f) := rfl
-
-theorem pull_id : (pull id : Op E G R) = 1 := rfl
-
 /-- The projector onto the configurations that satisfy `S`. -/
 def diagLin (S : (E → G) → Prop) [DecidablePred S] : Op E G R where
   toFun ψ := fun c => if S c then ψ c else 0
@@ -390,10 +367,10 @@ theorem diagLin_commute (S T : (E → G) → Prop) [DecidablePred S] [DecidableP
   by_cases h1 : S c <;> by_cases h2 : T c <;> simp [h1, h2]
 
 /-- A pull-back commutes with the projector onto a set of configurations the map preserves. -/
-theorem pull_commute_diagLin (f : (E → G) → (E → G)) (S : (E → G) → Prop) [DecidablePred S]
-    (h : ∀ c, S (f c) ↔ S c) : Commute (pull (R := R) f) (diagLin S) := by
+theorem funLeft_commute_diagLin (f : (E → G) → (E → G)) (S : (E → G) → Prop) [DecidablePred S]
+    (h : ∀ c, S (f c) ↔ S c) : Commute (LinearMap.funLeft R R f) (diagLin S) := by
   refine LinearMap.ext fun ψ => funext fun c => ?_
-  simp only [mul_apply_eq_comp, diagLin_apply, pull_apply]
+  simp only [mul_apply_eq_comp, diagLin_apply, LinearMap.funLeft_apply]
   by_cases h1 : S c <;> simp [h1, h]
 
 end pull
@@ -403,11 +380,11 @@ section linear
 variable [DecidableEq E] [Group G] [Fintype G] [DecidableEq G] [CommRing R]
 
 theorem leftLin_eq (l : E) (g : G) :
-    (∑ h : G, ketbraLin (R := R) l (g * h) h) = pull (upd l (g⁻¹ * ·)) :=
+    (∑ h : G, ketbraLin (R := R) l (g * h) h) = LinearMap.funLeft R R (upd l (g⁻¹ * ·)) :=
   LinearMap.ext fun ψ => funext fun c => sum_ketbraLin_left_apply l g ψ c
 
 theorem rightLin_eq (l : E) (g : G) :
-    (∑ h : G, ketbraLin (R := R) l (h * g⁻¹) h) = pull (upd l (· * g)) :=
+    (∑ h : G, ketbraLin (R := R) l (h * g⁻¹) h) = LinearMap.funLeft R R (upd l (· * g)) :=
   LinearMap.ext fun ψ => funext fun c => sum_ketbraLin_right_apply l g ψ c
 
 theorem diagLin_eq (l : E) (K : Subgroup G) [DecidablePred (· ∈ K)] :
@@ -415,21 +392,22 @@ theorem diagLin_eq (l : E) (K : Subgroup G) [DecidablePred (· ∈ K)] :
   LinearMap.ext fun ψ => funext fun c => sum_ketbraLin_diag_apply l K ψ c
 
 omit [Group G] [Fintype G] [DecidableEq G] in
-theorem prod_pull_upd (m : G → G) : ∀ es : List E,
-    (es.map fun e => (pull (upd e m) : Op E G R)).prod = pull (updList m es)
+theorem prod_funLeft_upd (m : G → G) : ∀ es : List E,
+    (es.map fun e => (LinearMap.funLeft R R (upd e m) : Op E G R)).prod =
+      LinearMap.funLeft R R (updList m es)
   | [] => rfl
   | e :: es => by
-    rw [List.map_cons, List.prod_cons, prod_pull_upd m es, pull_mul]
-    rfl
+    rw [List.map_cons, List.prod_cons, prod_funLeft_upd m es]
+    exact (LinearMap.funLeft_comp R R _ _).symm
 
 /-- `A_v^g` pulls a state back along the gauge transformation of configurations. -/
 theorem vertexLin_eq (Λ : Lattice V E P) {v : V} (hv : Λ.SimpleAt v) (g : G) :
     prodOut Λ v (fun e => ∑ h : G, ketbraLin (R := R) e (g * h) h) *
         prodInto Λ v (fun e => ∑ h : G, ketbraLin (R := R) e (h * g⁻¹) h) =
-      pull (gauge Λ v g) := by
+      LinearMap.funLeft R R (gauge Λ v g) := by
   unfold prodOut prodInto
   simp only [leftLin_eq, rightLin_eq]
-  rw [prod_pull_upd, prod_pull_upd, pull_mul]
+  rw [prod_funLeft_upd, prod_funLeft_upd, Module.End.mul_eq_comp, ← LinearMap.funLeft_comp]
   congr 1
   funext c e
   simp only [Function.comp_apply, updList_apply _ _ hv.2, updList_apply _ _ hv.1, gauge]
@@ -486,25 +464,23 @@ def vertexOp (Λ : Lattice V E P) (v : V) (g : G) : Matrix (E → G) (E → G) R
 
 /-- `B_p`: the projector onto trivial holonomy around the plaquette `p`. -/
 def holProj (Λ : Lattice V E P) (p : P) : Matrix (E → G) (E → G) R :=
-  fun c' c => if c' = c ∧ holonomy c (Λ.bdy p) = 1 then 1 else 0
+  Matrix.diagonal fun c => if holonomy c (Λ.bdy p) = 1 then 1 else 0
 
 /-- The matrix `holProj` acts on states as `holProjLin`. -/
 theorem toLin_holProj (Λ : Lattice V E P) (p : P) :
     Matrix.toLinAlgEquiv' (holProj (R := R) (G := G) Λ p) = holProjLin Λ p := by
   refine LinearMap.ext fun ψ => funext fun c' => ?_
-  simp only [Matrix.toLinAlgEquiv'_apply, Matrix.mulVec, dotProduct, holProj, holProjLin, diagLin_apply]
-  rw [Finset.sum_eq_single c']
-  · by_cases h : holonomy c' (Λ.bdy p) = 1 <;> simp [h]
-  · intro c _ hne
-    simp [hne.symm]
-  · simp
+  simp only [Matrix.toLinAlgEquiv'_apply, holProj, Matrix.mulVec_diagonal, holProjLin, diagLin_apply]
+  split_ifs <;> simp
 
 theorem toLin_left (e : E) (g : G) :
-    Matrix.toLinAlgEquiv' (∑ h : G, ketbra (R := R) e (g * h) h) = pull (upd e (g⁻¹ * ·)) := by
+    Matrix.toLinAlgEquiv' (∑ h : G, ketbra (R := R) e (g * h) h) =
+      LinearMap.funLeft R R (upd e (g⁻¹ * ·)) := by
   simp only [map_sum, toLin_ketbra, leftLin_eq]
 
 theorem toLin_right (e : E) (g : G) :
-    Matrix.toLinAlgEquiv' (∑ h : G, ketbra (R := R) e (h * g⁻¹) h) = pull (upd e (· * g)) := by
+    Matrix.toLinAlgEquiv' (∑ h : G, ketbra (R := R) e (h * g⁻¹) h) =
+      LinearMap.funLeft R R (upd e (· * g)) := by
   simp only [map_sum, toLin_ketbra, rightLin_eq]
 
 theorem toLin_diag (l : E) (K : Subgroup G) [DecidablePred (· ∈ K)] :
@@ -514,7 +490,7 @@ theorem toLin_diag (l : E) (K : Subgroup G) [DecidablePred (· ∈ K)] :
 
 /-- The matrix `A_v^g` pulls states back along the gauge transformation of configurations. -/
 theorem toLin_vertexOp (Λ : Lattice V E P) {v : V} (hv : Λ.SimpleAt v) (g : G) :
-    Matrix.toLinAlgEquiv' (vertexOp (R := R) Λ v g) = pull (gauge Λ v g) := by
+    Matrix.toLinAlgEquiv' (vertexOp (R := R) Λ v g) = LinearMap.funLeft R R (gauge Λ v g) := by
   rw [← vertexLin_eq Λ hv g]
   unfold vertexOp prodOut prodInto
   simp only [map_mul, map_list_prod, List.map_map, Function.comp_def, map_sum, toLin_ketbra]
@@ -529,7 +505,7 @@ omit [Fintype E] [DecidableEq E] in
 /-- A product over a list commutes with whatever each of its factors commutes with. -/
 theorem commute_map_prod {M : Type*} [Monoid M] (es : List E) (f : E → M) (b : M)
     (h : ∀ e ∈ es, Commute (f e) b) : Commute (es.map f).prod b := by
-  apply commute_list_prod
+  apply Commute.list_prod_left
   intro x hx
   obtain ⟨e, he, rfl⟩ := List.mem_map.mp hx
   exact h e he
@@ -554,8 +530,9 @@ theorem left_commute_left {e e' : E} (h : e ≠ e') (g g' : G) :
     Commute (∑ h : G, ketbra (R := R) e (g * h) h) (∑ h : G, ketbra (R := R) e' (g' * h) h) := by
   apply commute_of_toLin
   rw [toLin_left, toLin_left]
-  show pull _ * pull _ = pull _ * pull _
-  rw [pull_mul, pull_mul]
+  show LinearMap.funLeft R R _ * LinearMap.funLeft R R _ =
+    LinearMap.funLeft R R _ * LinearMap.funLeft R R _
+  rw [Module.End.mul_eq_comp, Module.End.mul_eq_comp, ← LinearMap.funLeft_comp, ← LinearMap.funLeft_comp]
   congr 1
   funext c
   exact upd_comm_of_ne h.symm _ _ c
@@ -565,8 +542,9 @@ theorem right_commute_right {e e' : E} (h : e ≠ e') (g g' : G) :
     Commute (∑ h : G, ketbra (R := R) e (h * g⁻¹) h) (∑ h : G, ketbra (R := R) e' (h * g'⁻¹) h) := by
   apply commute_of_toLin
   rw [toLin_right, toLin_right]
-  show pull _ * pull _ = pull _ * pull _
-  rw [pull_mul, pull_mul]
+  show LinearMap.funLeft R R _ * LinearMap.funLeft R R _ =
+    LinearMap.funLeft R R _ * LinearMap.funLeft R R _
+  rw [Module.End.mul_eq_comp, Module.End.mul_eq_comp, ← LinearMap.funLeft_comp, ← LinearMap.funLeft_comp]
   congr 1
   funext c
   exact upd_comm_of_ne h.symm _ _ c
@@ -576,8 +554,9 @@ theorem left_commute_right (e e' : E) (g g' : G) :
     Commute (∑ h : G, ketbra (R := R) e (g * h) h) (∑ h : G, ketbra (R := R) e' (h * g'⁻¹) h) := by
   apply commute_of_toLin
   rw [toLin_left, toLin_right]
-  show pull _ * pull _ = pull _ * pull _
-  rw [pull_mul, pull_mul]
+  show LinearMap.funLeft R R _ * LinearMap.funLeft R R _ =
+    LinearMap.funLeft R R _ * LinearMap.funLeft R R _
+  rw [Module.End.mul_eq_comp, Module.End.mul_eq_comp, ← LinearMap.funLeft_comp, ← LinearMap.funLeft_comp]
   congr 1
   funext c
   by_cases h : e = e'
@@ -608,14 +587,15 @@ theorem vertexOp_commute_holProj (Λ : Lattice V E P) {v : V} {p : P} (hv : Λ.S
     (hp : Λ.ClosedAt v p) (g : G) : Commute (vertexOp (R := R) Λ v g) (holProj Λ p) := by
   apply commute_of_toLin
   rw [toLin_vertexOp Λ hv, toLin_holProj]
-  exact pull_commute_diagLin _ _ fun c => holonomy_gauge_eq_one_iff Λ hp g c
+  exact funLeft_commute_diagLin _ _ fun c => holonomy_gauge_eq_one_iff Λ hp g c
 
 /-- **(b)** The projectors onto trivial holonomy around two plaquettes commute. -/
 theorem holProj_commute (Λ : Lattice V E P) (p q : P) :
     Commute (holProj (R := R) (G := G) Λ p) (holProj Λ q) := by
-  apply commute_of_toLin
-  rw [toLin_holProj, toLin_holProj]
-  exact diagLin_commute _ _
+  simp only [Commute, SemiconjBy, holProj, Matrix.diagonal_mul_diagonal]
+  congr 1
+  funext c
+  exact mul_comm _ _
 
 /-- **(d)** The projector onto trivial holonomy commutes with "the label of `l` is in `K`". -/
 theorem holProj_commute_diag (Λ : Lattice V E P) (p : P) (K : Subgroup G) [DecidablePred (· ∈ K)]
@@ -644,11 +624,11 @@ theorem vertexOp_commute_diag (Λ : Lattice V E P) (K : Subgroup G) [DecidablePr
   · have hne : e ≠ l := fun x => h.1 (x ▸ he)
     apply commute_of_toLin
     rw [toLin_left, toLin_diag]
-    exact pull_commute_diagLin _ _ fun c => by simp [upd_apply, hne.symm]
+    exact funLeft_commute_diagLin _ _ fun c => by simp [upd_apply, hne.symm]
   · have hne : e ≠ l := fun x => h.2 (x ▸ he)
     apply commute_of_toLin
     rw [toLin_right, toLin_diag]
-    exact pull_commute_diagLin _ _ fun c => by simp [upd_apply, hne.symm]
+    exact funLeft_commute_diagLin _ _ fun c => by simp [upd_apply, hne.symm]
 
 /-- **(f)** A gauge transformation by an element of `K` commutes with "the label of `l` is
 in `K`", wherever `l` is. -/
@@ -662,7 +642,8 @@ theorem vertexOp_commute_diag_mem (Λ : Lattice V E P) (K : Subgroup G) [Decidab
 theorem vertexOp_mul (Λ : Lattice V E P) {v : V} (hv : Λ.SimpleAt v) (g h : G) :
     vertexOp (R := R) Λ v g * vertexOp Λ v h = vertexOp Λ v (g * h) := by
   apply eq_of_toLin
-  rw [map_mul, toLin_vertexOp Λ hv, toLin_vertexOp Λ hv, toLin_vertexOp Λ hv, pull_mul]
+  rw [map_mul, toLin_vertexOp Λ hv, toLin_vertexOp Λ hv, toLin_vertexOp Λ hv,
+    Module.End.mul_eq_comp, ← LinearMap.funLeft_comp]
   congr 1
   funext c e
   simp only [Function.comp_apply, gauge]
@@ -673,9 +654,11 @@ theorem vertexOp_one (Λ : Lattice V E P) {v : V} (hv : Λ.SimpleAt v) :
     vertexOp (R := R) Λ v (1 : G) = (1 : R) • (1 : Matrix (E → G) (E → G) R) := by
   rw [one_smul]
   apply eq_of_toLin
-  rw [toLin_vertexOp Λ hv, map_one, ← pull_id]
+  rw [toLin_vertexOp Λ hv, map_one]
+  refine LinearMap.ext fun ψ => funext fun c => ?_
+  simp only [LinearMap.funLeft_apply, one_apply_eq_self]
   congr 1
-  funext c e
+  funext e
   simp [gauge]
 
 /-- **(e)** `A_v^g` is invertible, with inverse `A_v^{g⁻¹}`. -/
@@ -690,7 +673,7 @@ theorem vertexOp_transpose (Λ : Lattice V E P) {v : V} (hv : Λ.SimpleAt v) (g 
       vertexOp (R := R) Λ v x c' c = if c = gauge Λ v x c' then 1 else 0 := by
     intro x c' c
     have h := congrArg (fun T => T (Pi.single c (1 : R)) c') (toLin_vertexOp (R := R) Λ hv x)
-    simp only [Matrix.toLinAlgEquiv'_apply, Matrix.mulVec_single_one, pull_apply] at h
+    simp only [Matrix.toLinAlgEquiv'_apply, Matrix.mulVec_single_one, LinearMap.funLeft_apply] at h
     rw [Matrix.col_apply] at h
     rw [h, Pi.single_apply]
     simp [eq_comm]

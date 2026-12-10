@@ -328,7 +328,10 @@ fn models_are_files_and_bad_input_is_refused() {
         Err(NeuralError::Format(_))
     ));
     let mut broken = committee.clone();
-    let Atomic::Dense(network) = &mut broken.members[0][0] else {
+    let Committee::Descriptor(ref mut desc) = broken else {
+        unreachable!("trained committee is descriptor-based")
+    };
+    let Atomic::Dense(network) = &mut desc.members[0][0] else {
         unreachable!("trained networks are dense")
     };
     network.weights[0].pop();
@@ -337,7 +340,10 @@ fn models_are_files_and_bad_input_is_refused() {
         Err(NeuralError::Format(_))
     ));
     let mut empty = committee.clone();
-    empty.members.clear();
+    let Committee::Descriptor(ref mut desc) = empty else {
+        unreachable!("trained committee is descriptor-based")
+    };
+    desc.members.clear();
     assert!(empty.check().is_err());
     assert!(Configuration::new(vec![0], vec![[0.0; 3], [1.0; 3]]).is_err());
     assert!(Configuration::new(vec![0], vec![[f64::NAN, 0.0, 0.0]]).is_err());

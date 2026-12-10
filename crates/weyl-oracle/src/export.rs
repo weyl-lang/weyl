@@ -388,49 +388,58 @@ pub fn export_claim(claim: &EdClaim) -> Result<Vec<Value>, String> {
             ));
         }
         let setup = ray_setup(claim, &model, ray)?;
-        // One block per sector, with every momentum the protocol wants of it.
-        let mut blocks: Vec<Block<'_>> = Vec::new();
-        for (reference, momentum, sector) in &setup.wanted {
-            match blocks.iter_mut().find(|b| b.reference == reference) {
-                Some(b) => b.momenta.push(*momentum),
-                None => blocks.push(Block {
-                    reference,
-                    sector,
-                    momenta: vec![*momentum],
-                    expected: None,
-                }),
-            }
-        }
-        let points: Vec<Point> = claim
-            .t_values
-            .iter()
-            .map(|t| Point {
-                t: Some(t.clone()),
-                at: point(claim, ray, t),
-            })
-            .collect();
-        let mut extra = Map::new();
-        extra.insert(
-            "vars".to_string(),
-            json!(claim.vars.iter().map(SmolStr::as_str).collect::<Vec<_>>()),
-        );
-        extra.insert(
-            "ray".to_string(),
-            json!(ray.iter().map(ToString::to_string).collect::<Vec<_>>()),
-        );
-        docs.push(document(
-            DocumentContext {
-                model: &model,
-                model_name: &claim.sir.name,
-                l: claim.size_l,
-                w: claim.height_w,
-                red: &setup.red,
-                z_loops: &claim.z_loops,
-            },
-            &blocks,
-            &points,
-            extra,
-        )?);
+        docs.push(claim_document(claim, &model, ray, &setup)?);
     }
     Ok(docs)
+}
+
+pub(crate) fn claim_document(
+    claim: &EdClaim,
+    model: &MicroModel,
+    ray: &[Rational],
+    setup: &crate::protocol::RaySetup,
+) -> Result<Value, String> {
+    // One block per sector, with every momentum the protocol wants of it.
+    let mut blocks: Vec<Block<'_>> = Vec::new();
+    for (reference, momentum, sector) in &setup.wanted {
+        match blocks.iter_mut().find(|b| b.reference == reference) {
+            Some(b) => b.momenta.push(*momentum),
+            None => blocks.push(Block {
+                reference,
+                sector,
+                momenta: vec![*momentum],
+                expected: None,
+            }),
+        }
+    }
+    let points: Vec<Point> = claim
+        .t_values
+        .iter()
+        .map(|t| Point {
+            t: Some(t.clone()),
+            at: point(claim, ray, t),
+        })
+        .collect();
+    let mut extra = Map::new();
+    extra.insert(
+        "vars".to_string(),
+        json!(claim.vars.iter().map(SmolStr::as_str).collect::<Vec<_>>()),
+    );
+    extra.insert(
+        "ray".to_string(),
+        json!(ray.iter().map(ToString::to_string).collect::<Vec<_>>()),
+    );
+    document(
+        DocumentContext {
+            model,
+            model_name: &claim.sir.name,
+            l: claim.size_l,
+            w: claim.height_w,
+            red: &setup.red,
+            z_loops: &claim.z_loops,
+        },
+        &blocks,
+        &points,
+        extra,
+    )
 }

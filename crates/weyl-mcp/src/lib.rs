@@ -24,11 +24,21 @@ pub const TELEMETRY_SCHEMA: &str = "weyl.telemetry/v1";
 pub struct SessionBudget {
     pub cpu_hours: f64,
     pub wall_minutes: u64,
+    /// Exact remaining wall time of an admitted action.
+    #[serde(skip)]
+    pub action_wall_ms: Option<u64>,
     pub max_mem_gb: u32,
     pub max_actions: u32,
     /// Disk the session may occupy with caches and spilled chunks.
     #[serde(default = "default_disk_gb")]
     pub max_disk_gb: u32,
+}
+
+impl SessionBudget {
+    pub fn wall_ms(&self) -> u64 {
+        self.action_wall_ms
+            .unwrap_or_else(|| self.wall_minutes.saturating_mul(60_000))
+    }
 }
 
 fn default_disk_gb() -> u32 {
@@ -40,6 +50,7 @@ impl Default for SessionBudget {
         Self {
             cpu_hours: 1.0,
             wall_minutes: 15,
+            action_wall_ms: None,
             max_mem_gb: 16,
             max_actions: 64,
             max_disk_gb: default_disk_gb(),

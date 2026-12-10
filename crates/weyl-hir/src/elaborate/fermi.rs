@@ -2192,48 +2192,215 @@ fn para_charged(poly: &SymFermi) -> Option<u32> {
 // Concrete clusters: the fermion model handed to a Schrieffer–Wolff expansion
 // ---------------------------------------------------------------------------------------
 
-/// A finite chain on which sums and site shifts are evaluated.
+/// The geometry of a finite cluster.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClusterKind {
+    Chain,
+    Square,
+    Triangular,
+    /// Two sites per unit cell: `A` and `B`.
+    Honeycomb,
+}
+
+/// A finite cluster on which sums, bond sums and (on a chain) site shifts are evaluated:
+/// a chain or ring, or an `Lx × Ly` patch of the square, triangular or honeycomb lattice,
+/// open or periodic in each direction. Sites are numbered `1..=n_sites` row by row
+/// (`1 + x + Lx·y`; on the honeycomb lattice `1 + 2(x + Lx·y) + s`, `s = 0` for `A`).
 struct Cluster {
+    kind: ClusterKind,
+    dims: (i64, i64),
+    periodic: (bool, bool),
     n_sites: i64,
-    periodic: bool,
+    /// Fermion fields, in declaration order: mode `site0·|species| + s`.
     species: Vec<SmolStr>,
+    /// Boson fields, in declaration order: boson mode `site0·|bosons| + b`.
+    bosons: Vec<SmolStr>,
+    /// Nearest-neighbour bonds `(i, j)`, `i < j`, 1-based, each once.
+    bonds: Vec<(i64, i64)>,
+}
+
+/// `Lx × Ly` (or `Lx x Ly`) in a description, if written.
+fn grid_dims(lower: &str) -> Option<(i64, i64)> {
+    let chars: Vec<char> = lower.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_ascii_digit() {
+            let start = i;
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+            let a: String = chars[start..i].iter().collect();
+            let mut j = i;
+            while j < chars.len() && chars[j] == ' ' {
+                j += 1;
+            }
+            if j < chars.len() && (chars[j] == '×' || chars[j] == 'x' || chars[j] == '*') {
+                j += 1;
+                while j < chars.len() && chars[j] == ' ' {
+                    j += 1;
+                }
+                let start = j;
+                while j < chars.len() && chars[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > start {
+                    let b: String = chars[start..j].iter().collect();
+                    return Some((a.parse().ok()?, b.parse().ok()?));
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
 }
 
 impl Cluster {
-    /// `open chain of 4 sites`, `ring of 6 sites`, `dimer`, ….
-    fn from_description(desc: &str, species: &[SmolStr]) -> Option<Self> {
+    /// `open chain of 4 sites`, `ring of 6 sites`, `dimer`, `open square cluster of 2×2
+    /// sites`, `periodic triangular cluster of 3×3 sites`, `honeycomb cluster of 2×1
+    /// cells`, `square cylinder of 4×2 sites` (periodic along x), ….
+    fn from_description(desc: &str, species: &[SmolStr], bosons: &[SmolStr]) -> Option<Self> {
         let lower = desc.to_lowercase();
         let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).collect();
-        let counted = words
-            .windows(2)
-            .find(|w| w[1] == "sites" || w[1] == "site")
-            .and_then(|w| w[0].parse::<i64>().ok());
-        let named = [("dimer", 2), ("trimer", 3), ("tetramer", 4)]
-            .into_iter()
-            .find(|(word, _)| words.contains(word))
-            .map(|(_, n)| n);
-        let n_sites = counted.or(named).filter(|n| *n >= 1)?;
-        Some(Self {
+        let has = |w: &str| words.contains(&w);
+        let kind = if has("honeycomb") || has("graphene") {
+            ClusterKind::Honeycomb
+        } else if has("triangular") {
+            ClusterKind::Triangular
+        } else if has("square") {
+            ClusterKind::Square
+        } else {
+            ClusterKind::Chain
+        };
+        let periodic_both = has("periodic") || has("torus") || has("ring");
+        let (dims, periodic) = match kind {
+            ClusterKind::Chain => {
+                let counted = words
+                    .windows(2)
+                    .find(|w| w[1] == "sites" || w[1] == "site")
+                    .and_then(|w| w[0].parse::<i64>().ok());
+                let named = [("dimer", 2), ("trimer", 3), ("tetramer", 4)]
+                    .into_iter()
+                    .find(|(word, _)| has(word))
+                    .map(|(_, n)| n);
+                let n = counted.or(named).filter(|n| *n >= 1)?;
+                ((n, 1), (periodic_both, false))
+            }
+            _ => {
+                let (lx, ly) = grid_dims(&lower).filter(|(a, b)| *a >= 1 && *b >= 1)?;
+                let cylinder = has("cylinder");
+                ((lx, ly), (periodic_both || cylinder, periodic_both))
+            }
+        };
+        let per_cell = if kind == ClusterKind::Honeycomb { 2 } else { 1 };
+        let n_sites = dims.0.checked_mul(dims.1)?.checked_mul(per_cell)?;
+        let mut cluster = Self {
+            kind,
+            dims,
+            periodic,
             n_sites,
-            periodic: words.contains(&"ring") || words.contains(&"periodic"),
             species: species.to_vec(),
+            bosons: bosons.to_vec(),
+            bonds: Vec::new(),
+        };
+        if n_sites <= MAX_CLUSTER_MODES {
+            cluster.bonds = cluster.make_bonds();
+        }
+        Some(cluster)
+    }
+
+    fn is_chain(&self) -> bool {
+        self.kind == ClusterKind::Chain
+    }
+
+    /// The 1-based site of cell `(x, y)`, sublattice `s`, with the periodic directions
+    /// wrapped; `None` across an open edge.
+    fn cell_site(&self, x: i64, y: i64, s: i64) -> Option<i64> {
+        let (lx, ly) = self.dims;
+        let wrap = |v: i64, l: i64, periodic: bool| {
+            if periodic {
+                Some(v.rem_euclid(l))
+            } else {
+                (0..l).contains(&v).then_some(v)
+            }
+        };
+        let x = wrap(x, lx, self.periodic.0)?;
+        let y = wrap(y, ly, self.periodic.1)?;
+        Some(match self.kind {
+            ClusterKind::Honeycomb => 1 + 2 * (x + lx * y) + s,
+            _ => 1 + x + lx * y,
         })
     }
 
-    /// The mode of `species` at the 1-based site `site`; `None` outside an open chain.
+    /// Nearest-neighbour bonds, each unordered pair once (a periodic direction of length
+    /// one or two adds no self-bond and no repeat).
+    fn make_bonds(&self) -> Vec<(i64, i64)> {
+        let (lx, ly) = self.dims;
+        let mut bonds = std::collections::BTreeSet::new();
+        let mut add = |a: Option<i64>, b: Option<i64>| {
+            if let (Some(a), Some(b)) = (a, b)
+                && a != b
+            {
+                bonds.insert((a.min(b), a.max(b)));
+            }
+        };
+        for y in 0..ly {
+            for x in 0..lx {
+                match self.kind {
+                    ClusterKind::Chain | ClusterKind::Square => {
+                        add(self.cell_site(x, y, 0), self.cell_site(x + 1, y, 0));
+                        if self.kind == ClusterKind::Square {
+                            add(self.cell_site(x, y, 0), self.cell_site(x, y + 1, 0));
+                        }
+                    }
+                    ClusterKind::Triangular => {
+                        let here = self.cell_site(x, y, 0);
+                        add(here, self.cell_site(x + 1, y, 0));
+                        add(here, self.cell_site(x, y + 1, 0));
+                        add(here, self.cell_site(x - 1, y + 1, 0));
+                    }
+                    ClusterKind::Honeycomb => {
+                        let a = self.cell_site(x, y, 0);
+                        add(a, self.cell_site(x, y, 1));
+                        add(a, self.cell_site(x - 1, y, 1));
+                        add(a, self.cell_site(x, y - 1, 1));
+                    }
+                }
+            }
+        }
+        bonds.into_iter().collect()
+    }
+
+    /// The 0-based position of `site` (1-based), wrapping a ring; `None` outside an open
+    /// chain or beyond a two-dimensional cluster.
+    fn site0(&self, site: i64) -> Option<i64> {
+        if self.is_chain() && self.periodic.0 {
+            Some(((i128::from(site) - 1).rem_euclid(i128::from(self.n_sites))) as i64)
+        } else if (1..=self.n_sites).contains(&site) {
+            Some(site - 1)
+        } else {
+            None
+        }
+    }
+
+    /// The fermion mode of `species` at the 1-based site `site`.
     fn mode(&self, species: &SmolStr, site: i64) -> Option<u32> {
         let s = self.species.iter().position(|x| x == species)? as i64;
-        let site0 = if self.periodic {
-            ((i128::from(site) - 1).rem_euclid(i128::from(self.n_sites))) as i64
-        } else if (1..=self.n_sites).contains(&site) {
-            site - 1
-        } else {
-            return None;
-        };
         u32::try_from(
-            site0
+            self.site0(site)?
                 .checked_mul(i64::try_from(self.species.len()).ok()?)?
                 .checked_add(s)?,
+        )
+        .ok()
+    }
+
+    /// The boson mode of `field` at the 1-based site `site`.
+    fn boson_mode(&self, field: &SmolStr, site: i64) -> Option<u32> {
+        let b = self.bosons.iter().position(|x| x == field)? as i64;
+        u32::try_from(
+            self.site0(site)?
+                .checked_mul(i64::try_from(self.bosons.len()).ok()?)?
+                .checked_add(b)?,
         )
         .ok()
     }
@@ -2241,7 +2408,8 @@ impl Cluster {
     /// Refuse a cluster with more than [`MAX_CLUSTER_MODES`] modes before anything is
     /// allocated per mode.
     fn check_modes(&self) -> Result<(), String> {
-        let modes = i128::from(self.n_sites) * self.species.len().max(1) as i128;
+        let per_site = (self.species.len() + self.bosons.len()).max(1) as i128;
+        let modes = i128::from(self.n_sites) * per_site;
         if modes > i128::from(MAX_CLUSTER_MODES) {
             return Err(format!(
                 "the cluster has {modes} modes, beyond the {MAX_CLUSTER_MODES} an exact check allocates"
@@ -2251,23 +2419,69 @@ impl Cluster {
     }
 
     fn mode_names(&self) -> Vec<SmolStr> {
-        (1..=self.n_sites)
+        Self::names(self.n_sites, &self.species)
+    }
+
+    fn boson_names(&self) -> Vec<SmolStr> {
+        Self::names(self.n_sites, &self.bosons)
+    }
+
+    fn names(n_sites: i64, fields: &[SmolStr]) -> Vec<SmolStr> {
+        (1..=n_sites)
             .flat_map(|site| {
-                self.species
+                fields
                     .iter()
                     .map(move |s| SmolStr::new(format!("{s}_{site}")))
             })
             .collect()
     }
+
+    /// Sites, bonds and the site of every mode, 0-based, for the SIR.
+    fn geometry(&self) -> crate::sir::ClusterGeometry {
+        let site_of = |fields: usize| -> Vec<u32> {
+            (0..self.n_sites as u32)
+                .flat_map(|site| std::iter::repeat_n(site, fields))
+                .collect()
+        };
+        crate::sir::ClusterGeometry {
+            sites: self.n_sites as u32,
+            bonds: self
+                .bonds
+                .iter()
+                .map(|&(a, b)| ((a - 1) as u32, (b - 1) as u32))
+                .collect(),
+            fermion_site: site_of(self.species.len()),
+            boson_site: site_of(self.bosons.len()),
+        }
+    }
 }
 
-fn terms_of(poly: &SymFermi) -> Vec<crate::sir::FermiTerm> {
+/// The normal-ordered fermion and boson terms of a cluster operator; `Err` when a term
+/// carries a spin or parafermion factor, which a cluster model has no mode for.
+fn terms_of(poly: &SymFermi) -> Result<Vec<crate::sir::FermiTerm>, String> {
     poly.terms()
-        .map(|(Tensor(_, Tensor(word, _)), c)| crate::sir::FermiTerm {
-            re: c.re.clone(),
-            im: c.im.clone(),
-            create: word.creators().to_vec(),
-            annihilate: word.annihilators().to_vec(),
+        .map(|(Tensor(_, Tensor(word, Tensor(bose, rest))), c)| {
+            if *rest != <Tensor<SpinWord, ParaWord> as Monomial>::identity() {
+                return Err(
+                    "a cluster expansion takes fermion and boson modes only, not spins or parafermions"
+                        .to_string(),
+                );
+            }
+            Ok(crate::sir::FermiTerm {
+                re: c.re.clone(),
+                im: c.im.clone(),
+                create: word.creators().to_vec(),
+                annihilate: word.annihilators().to_vec(),
+                bose: bose
+                    .factors()
+                    .iter()
+                    .map(|f| crate::sir::BosePower {
+                        mode: f.mode,
+                        create: f.cre,
+                        annihilate: f.ann,
+                    })
+                    .collect(),
+            })
         })
         .collect()
 }
@@ -2350,13 +2564,30 @@ impl Elaborator {
             Expr::Gen {
                 generator, site, ..
             } => {
-                if !cluster.species.contains(generator) {
-                    return Err(format!("`{generator}` is not a fermion field"));
+                if let SiteExpr::Indexed { delta, var, .. } = site
+                    && *delta != 0
+                    && !cluster.is_chain()
+                {
+                    return Err(format!(
+                        "a site shift `{var}{delta:+}` has no meaning on a two-dimensional cluster; sum over its bonds with `Σ_⟨i,j⟩`"
+                    ));
                 }
-                match cluster.mode(generator, self.cluster_site(site, env)?) {
-                    Some(mode) => fermi(FermiWord::annihilate(mode)),
-                    // Beyond the end of an open chain there is no mode: the term is absent.
-                    None => SymFermi::zero(),
+                let at = self.cluster_site(site, env)?;
+                if cluster.species.contains(generator) {
+                    match cluster.mode(generator, at) {
+                        Some(mode) => fermi(FermiWord::annihilate(mode)),
+                        // Beyond the end of an open chain there is no mode: the term is absent.
+                        None if cluster.is_chain() => SymFermi::zero(),
+                        None => return Err(format!("site {at} is not on the cluster")),
+                    }
+                } else if cluster.bosons.contains(generator) {
+                    match cluster.boson_mode(generator, at) {
+                        Some(mode) => bose(BoseWord::power(mode, 0, 1)),
+                        None if cluster.is_chain() => SymFermi::zero(),
+                        None => return Err(format!("site {at} is not on the cluster")),
+                    }
+                } else {
+                    return Err(format!("`{generator}` is not a fermion or boson field"));
                 }
             }
             Expr::Number(n) => scalar(CRational::from_i64(*n)),
@@ -2411,6 +2642,22 @@ impl Elaborator {
                 domain,
                 body,
             } => {
+                if let crate::DomainExpr::Bonds { partner } = domain {
+                    if cluster.bonds.len() as i64 > MAX_CLUSTER_SUM_TERMS {
+                        return Err(format!(
+                            "a sum over the bonds exceeds {MAX_CLUSTER_SUM_TERMS} terms"
+                        ));
+                    }
+                    let mut total = SymFermi::zero();
+                    for &(a, b) in &cluster.bonds {
+                        env.push((binder.clone(), a));
+                        env.push((partner.clone(), b));
+                        let term = self.cluster_nf(*body, env, cluster, table, d);
+                        env.truncate(env.len() - 2);
+                        total = within_nf(total.add(&term?)).ok_or(OVER_BUDGET)?;
+                    }
+                    return Ok(total);
+                }
                 let sites: Vec<i64> = match domain {
                     // An implicit index runs over the vertices only when every field
                     // lives on them.
@@ -2505,8 +2752,9 @@ impl Elaborator {
     /// `expand X ≔ SW of H around H₀ to O(…)`: check the premises of the expansion
     /// (`T-SW`) and build the cluster model it runs on.
     ///
-    /// Premises: the lattice is a finite chain; `H₀` and `H − H₀` are Hermitian and of
-    /// even fermion parity; the couplings of `H₀` are numbers (after `units`), so that
+    /// Premises: the lattice is a finite cluster (chain, ring, or a patch of the square,
+    /// triangular or honeycomb lattice) of at most 64 fermion and 64 boson modes; `H₀`
+    /// and `H − H₀` are Hermitian and of even fermion parity; the couplings of `H₀` are numbers (after `units`), so that
     /// the energy denominators are rational; every term of `H − H₀` is linear in exactly
     /// one real parameter.
     pub(super) fn build_sw_model(
@@ -2534,23 +2782,21 @@ impl Elaborator {
             ));
             return;
         };
-        let n_modes = usize::try_from(cluster.n_sites)
-            .ok()
-            .and_then(|n| n.checked_mul(cluster.species.len()))
-            .unwrap_or(usize::MAX);
-        if cluster.species.is_empty() || n_modes > 16 {
+        // Fermion configurations are 64-bit words in the expansion's ground-space bound and
+        // in the oracle; boson modes are numbered the same way.
+        let count = |fields: usize| i128::from(cluster.n_sites) * fields as i128;
+        let (n_fermi, n_bose) = (count(cluster.species.len()), count(cluster.bosons.len()));
+        if n_fermi + n_bose == 0 || n_fermi > 64 || n_bose > 64 {
             self.diagnostics.push(fail(
                 DiagCode::E0412,
                 format!(
-                    "the cluster has {} fermion modes; the expansion supports 1 to 16",
-                    i128::from(cluster.n_sites) * cluster.species.len() as i128
+                    "the cluster has {n_fermi} fermion and {n_bose} boson modes; the expansion supports 1 to 64 of each"
                 ),
                 "cluster size out of range",
                 "",
             ));
             return;
         }
-
         let mut table = ModeTable::default();
         let eval = |id: ExprId, table: &mut ModeTable| {
             self.cluster_nf(id, &mut Vec::new(), &cluster, table, 0)
@@ -2561,13 +2807,14 @@ impl Elaborator {
                 self.diagnostics.push(fail(
                     DiagCode::E0412,
                     format!("the Hamiltonian cannot be written on the cluster: {msg}"),
-                    "not a fermion polynomial",
+                    "not a fermion and boson polynomial",
                     "",
                 ));
                 return;
             }
         };
         let v = h.sub(&h0);
+        let mixed = !cluster.bosons.is_empty();
 
         for (label, op) in [
             ("the unperturbed Hamiltonian", &h0),
@@ -2689,7 +2936,18 @@ impl Elaborator {
         // so H_eff can be reduced onto the operators of those characters.
         let mut symmetry = None;
         let mut broken = Vec::new();
-        for raw in &self.symmetry_actions {
+        if mixed && !self.symmetry_actions.is_empty() {
+            self.diagnostics.push(
+                Diagnostic::warning(
+                    DiagCode::E0520,
+                    format!(
+                        "`{name}`: the cluster has boson modes; the symmetry reduction acts on fermion modes only, so H_eff is left unreduced"
+                    ),
+                )
+                .with_primary_label(span, "no symmetry reduction on a mixed cluster"),
+            );
+        }
+        for raw in self.symmetry_actions.iter().filter(|_| !mixed) {
             let (group, data) = match self.resolve_action(raw, &cluster) {
                 Ok(x) => x,
                 Err(_) => continue, // reported by the invariance claim, if any
@@ -2729,7 +2987,7 @@ impl Elaborator {
         }
         // Spin rotations commuting with H₀ and every V_j bound the couplings on P₀ further.
         let mut spin = None;
-        for (group, _, _) in &self.spin_rotations {
+        for (group, _, _) in self.spin_rotations.iter().filter(|_| !mixed) {
             let Some(Ok(doublets)) = self.spin_doublets(group, &cluster) else {
                 continue;
             };
@@ -2745,17 +3003,35 @@ impl Elaborator {
                 break;
             }
         }
+        let terms = terms_of(&h0).and_then(|h0| {
+            let perturbations = perturbations
+                .iter()
+                .map(|(n, op)| Ok((n.clone(), terms_of(op)?)))
+                .collect::<Result<Vec<_>, String>>()?;
+            Ok((h0, perturbations))
+        });
+        let (h0, perturbations) = match terms {
+            Ok(t) => t,
+            Err(msg) => {
+                self.diagnostics.push(fail(
+                    DiagCode::E0412,
+                    format!("`{name}`: {msg}"),
+                    "not a fermion and boson polynomial",
+                    "",
+                ));
+                return;
+            }
+        };
         self.module.sw_models.push(crate::sir::FermiSwModel {
             symmetry,
             spin,
             name: name.clone(),
             modes: cluster.mode_names(),
-            h0: terms_of(&h0),
-            perturbations: perturbations
-                .into_iter()
-                .map(|(n, op)| (n, terms_of(&op)))
-                .collect(),
+            h0,
+            perturbations,
             order,
+            bose_modes: cluster.boson_names(),
+            geometry: cluster.geometry(),
         });
     }
 
@@ -2820,15 +3096,18 @@ impl Elaborator {
                 _ => None,
             })
             .flat_map(|(g, description)| {
-                let cluster = Cluster::from_description(description, &[]);
-                let shape = if !description_may_close(description) {
-                    Shape::Chain(cluster.map(|c| c.n_sites))
-                } else {
-                    match cluster {
-                        Some(c) if c.periodic => Shape::Ring(Some(c.n_sites)),
+                let cluster = Cluster::from_description(description, &[], &[]);
+                let shape = match cluster {
+                    // Sites of a two-dimensional patch keep no order along a chain.
+                    Some(c) if !c.is_chain() => Shape::Cluster(c.n_sites),
+                    cluster if !description_may_close(description) => {
+                        Shape::Chain(cluster.map(|c| c.n_sites))
+                    }
+                    cluster => match cluster {
+                        Some(c) if c.periodic.0 => Shape::Ring(Some(c.n_sites)),
                         Some(c) => Shape::Cluster(c.n_sites),
                         None => Shape::MayClose,
-                    }
+                    },
                 };
                 g.names.iter().map(move |name| (name.clone(), shape))
             })
@@ -2890,7 +3169,7 @@ impl Elaborator {
             },
             _ => None,
         })?;
-        Cluster::from_description(&description, &self.fermion_fields())
+        Cluster::from_description(&description, &self.fermion_fields(), &self.boson_fields())
     }
 
     /// A declared action put on the cluster: the group it generates, and the same data
@@ -3030,7 +3309,7 @@ impl Elaborator {
                     span,
                     format!(
                         "[S, H] = {}",
-                        crate::sir::format_fermi_terms(&crate::sir::fermi_terms(&commutator), &names)
+                        crate::sir::format_fermi_terms(&crate::sir::fermi_terms(&commutator), &names, &[])
                     ),
                 )
                 .with_reasoning(
@@ -3082,8 +3361,9 @@ impl Elaborator {
             .ok()?;
         let pieces = split_by_params(&op)?;
         let names = cluster.mode_names();
-        let show =
-            |p: &FermiPoly| crate::sir::format_fermi_terms(&crate::sir::fermi_terms(p), &names);
+        let show = |p: &FermiPoly| {
+            crate::sir::format_fermi_terms(&crate::sir::fermi_terms(p), &names, &[])
+        };
         for (piece, params) in pieces.iter().zip(param_labels(&op, &table)) {
             let Some(v) = weyl_rep::violation(&group, piece) else {
                 continue;

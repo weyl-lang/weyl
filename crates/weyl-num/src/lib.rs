@@ -5,8 +5,10 @@
 pub mod bounds;
 pub mod cyclotomic;
 pub mod dd;
+pub mod device;
 pub mod field;
 pub mod fp;
+pub mod interp;
 pub mod linear;
 pub mod rational;
 pub mod seed;

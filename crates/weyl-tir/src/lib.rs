@@ -65,14 +65,21 @@ pub struct FermionOperator {
     pub source: String,
     pub label: String,
     pub modes: Vec<String>,
+    /// Boson modes of a mixed cluster, indexed by boson mode number.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bose_modes: Vec<String>,
     /// Normal-ordered monomials. Lists follow written operator order.
     pub terms: Vec<FermionMonomial>,
 }
 
+/// `(re + i·im) c†_{create…} c_{annihilate…} Π (a†_mode)^cre (a_mode)^ann`, boson factors
+/// `(mode, cre, ann)` by ascending mode after the fermions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FermionMonomial {
     pub create: Vec<u32>,
     pub annihilate: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bose: Vec<(u32, u16, u16)>,
     pub re: Rational,
     pub im: Rational,
 }
@@ -149,9 +156,12 @@ impl TirKernel {
                 {
                     return Err("a basis state exceeds the declared qubit count".into());
                 }
-                let unique: std::collections::BTreeSet<_> = basis.states.iter().collect();
-                if unique.len() != basis.states.len() {
-                    return Err("basis states must be distinct".into());
+                // Full computational bases and ordered sectors are already unique.
+                if !basis.states.windows(2).all(|pair| pair[0] < pair[1]) {
+                    let unique: std::collections::BTreeSet<_> = basis.states.iter().collect();
+                    if unique.len() != basis.states.len() {
+                        return Err("basis states must be distinct".into());
+                    }
                 }
                 if terms
                     .iter()

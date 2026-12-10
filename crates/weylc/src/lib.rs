@@ -25,9 +25,9 @@ pub mod tensor_model;
 pub use driver::{CheckOutput, CompileSession, PipelineReport, PlanOverrides};
 pub use pass::{
     ClusterEvalParams, ClusterEvalPass, DlogPadeParams, DlogPadePass, EdOracleParams, EdOraclePass,
-    Estimate, FallbackParams, FreeFermionOraclePass, HeuristicScheduler, NamedSeries, OracleParams,
-    Pass, PassCx, PassDescriptor, PassOutcome, PcutCoeffsParams, PcutCoeffsPass, SeriesKind,
-    UncertaintyGateParams, parse_threshold,
+    Estimate, FallbackParams, FreeFermionOraclePass, HeuristicScheduler, IntegerPoint, NamedSeries,
+    OracleParams, Pass, PassCx, PassDescriptor, PassOutcome, PcutCoeffsParams, PcutCoeffsPass,
+    SeriesKind, UncertaintyGateParams, parse_threshold,
 };
 
 #[cfg(test)]

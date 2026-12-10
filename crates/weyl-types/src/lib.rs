@@ -6,6 +6,7 @@ pub mod combinators;
 pub mod err;
 pub mod fiber;
 pub mod irrep;
+pub mod modular_order;
 pub mod reps;
 pub mod rules;
 pub mod traits;

@@ -14,6 +14,10 @@ weyl-num = { path = "../weyl-num" }
 weyl-topo = { path = "../weyl-topo" }
 weyl-types = { path = "../weyl-types" }
 
+wgpu.workspace = true
+pollster.workspace = true
+bytemuck = "1"
+
 [dev-dependencies]
 proptest.workspace = true
 weyl-syntax = { path = "../weyl-syntax" }

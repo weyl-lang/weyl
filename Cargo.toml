@@ -51,6 +51,8 @@ edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
+wgpu = { version = "30.0.2", default-features = false, features = ["std", "vulkan", "metal", "dx12", "wgsl"] }
+pollster = "0.4"
 # Phase 1 active dependencies (locked to concrete versions)
 anyhow = "1.0.104"
 clap = { version = "4.6.7", features = ["derive"] }
@@ -70,7 +72,6 @@ unicode-ident = "1.0.27"
 # Phase 2/3 deferred dependencies (kept grouped and disabled in M0):
 # --- Middle-end & E-Graph ---
 egg = { version = "0.11", default-features = false, features = ["deterministic"] }
-# egglog = "0.5"
 # rayon = "1.10"
 memmap2 = "0.9"
 # blake3 = { version = "1.8", features = ["rayon", "serde"] }

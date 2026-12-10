@@ -53,7 +53,7 @@ impl McpSession {
             .validate()
             .map_err(|e| Refusal(e.to_string()))?;
         let resources = params.search.resources;
-        if u64::from(params.search.wall_seconds) > budget.wall_minutes.saturating_mul(60)
+        if u64::from(params.search.wall_seconds) > (budget.wall_ms() / 1000)
             || f64::from(resources.cpu_seconds) > budget.cpu_hours * 3600.
             || resources.memory_bytes > (u64::from(budget.max_mem_gb) << 30)
             || resources.disk_bytes
@@ -66,7 +66,7 @@ impl McpSession {
         let started = (Instant::now(), process_cpu_ms());
         let kernels = self.numerical.as_ref().expect("numerical session").clone();
         let run_id = self.next_run_id();
-        let remaining = Duration::from_secs(budget.wall_minutes.saturating_mul(60));
+        let remaining = Duration::from_millis(budget.wall_ms());
         let native = match self.run_native(&run_id, &kernels, &params, saved, remaining) {
             Ok(result) => result,
             Err(error) => json!({"error":error.to_string()}),

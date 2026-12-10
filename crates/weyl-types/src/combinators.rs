@@ -520,9 +520,8 @@ pub fn rule_couple(
     })
 }
 
-/// `Gauge`: gauge the on-site abelian symmetry `N` of a two-dimensional paramagnet. The
-/// result has qubits (`Qudit⟨N⟩`) on edges, Gauss stars and flux plaquettes, the dual
-/// 1-form symmetry, and topological order `D(N)` at the fixed point.
+/// Gauge the on-site finite symmetry of a two-dimensional paramagnet. The edge
+/// qudits carry vertex and plaquette projectors with fixed-point order `D(G)`.
 pub fn rule_gauge(
     matter: &ModelTy,
     group: &str,
@@ -547,7 +546,7 @@ pub fn rule_gauge(
         return Err(rule_error(
             span,
             "Gauge",
-            "only a trivial paramagnet (trivial anomaly class) can be gauged in Phase 1"
+            "gauging a paramagnet requires a source with trivial intrinsic topological order"
                 .to_string(),
         ));
     }
@@ -555,8 +554,14 @@ pub fn rule_gauge(
         lattice: matter.lattice.clone(),
         alg: matter.alg,
         algebra: SmolStr::new(format!("Qudit⟨{group}⟩ on edges({})", matter.lattice)),
-        // G/N is trivial; what remains is the dual 1-form symmetry N̂.
-        symmetry: Some(SmolStr::new(format!("{group}^(1)"))),
+        // Electric Wilson lines fuse as Rep(G). For abelian G they form the dual group.
+        symmetry: Some(
+            if weyl_topo::FinGroup::named(group).is_some_and(|g| g.is_abelian()) {
+                SmolStr::new(format!("{group}^(1)"))
+            } else {
+                SmolStr::new(format!("Rep({group})"))
+            },
+        ),
         topo: Some(TopoIndex {
             theory: SmolStr::new(format!("D({group})")),
             fixed_point: Vec::new(),

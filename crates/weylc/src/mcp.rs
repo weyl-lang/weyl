@@ -55,11 +55,17 @@ impl std::fmt::Display for Refusal {
     }
 }
 
+struct NeuralSession {
+    runtime: weyl_neural_rt::Runtime,
+    configurations: Vec<weyl_neural_rt::Configuration>,
+    summary: Value,
+}
+
 pub struct McpSession {
     compile: CompileSession,
     source: String,
     ibp: Option<weyl_tir::ibp::IbpSystem>,
-    neural: Option<crate::neural::NeuralJob>,
+    neural: Option<NeuralSession>,
     numerical: Option<Vec<weyl_tir::TirKernel>>,
     ibp_reports: std::collections::BTreeMap<String, Value>,
     source_name: String,
@@ -341,10 +347,19 @@ impl McpSession {
                     job.apply_weyl_gates(&gates)
                         .map_err(|error| bad_input(error.to_string()))?;
                 }
-                job.runtime
-                    .check()
+                let summary = job.summary();
+                let runtime = job
+                    .runtime
+                    .build()
                     .map_err(|error| bad_input(error.to_string()))?;
-                (None, Some(job))
+                (
+                    None,
+                    Some(NeuralSession {
+                        runtime,
+                        configurations: job.configurations,
+                        summary,
+                    }),
+                )
             } else {
                 let system = crate::ibp::system_from_json(value)
                     .map_err(|error| bad_input(format!("IBP input: {error:#}")))?;
@@ -373,17 +388,12 @@ impl McpSession {
             });
         }
         if let Some(job) = &neural {
-            let runtime = job
-                .runtime
-                .clone()
-                .build()
-                .map_err(|error| bad_input(error.to_string()))?;
             base_graph = DeriveGraph::default();
             base_graph.add_node(weyl_hir::PassNode {
                 pass: "neural.evaluate".into(),
-                label: job.runtime.committee.name.as_str().into(),
+                label: job.runtime.committee.name().into(),
                 params: json!({}),
-                out_err: runtime.grade(),
+                out_err: job.runtime.grade(),
                 state: Default::default(),
             });
         }
@@ -502,11 +512,14 @@ impl McpSession {
                 self.budget.max_actions
             )));
         }
-        let wall_left = self.wall_ms_left() / 60_000;
-        let wall = action.budget.wall_minutes.unwrap_or(wall_left);
+        let wall_left = self.wall_ms_left();
+        let wall = action
+            .budget
+            .wall_minutes
+            .map_or(wall_left, |m| m.saturating_mul(60_000));
         if wall > wall_left {
             return Err(Refusal(format!(
-                "the action asks for {wall} wall-clock minutes; {wall_left} are left"
+                "the action asks for {wall} wall-clock milliseconds; {wall_left} are left"
             )));
         }
         let cpu_left = self.cpu_ms_left() as f64 / 3_600_000.0;
@@ -534,7 +547,8 @@ impl McpSession {
         }
         Ok(SessionBudget {
             cpu_hours: cpu,
-            wall_minutes: wall,
+            wall_minutes: wall.div_ceil(60_000),
+            action_wall_ms: Some(wall),
             max_mem_gb: mem,
             max_actions: self.budget.max_actions - self.actions_used,
             max_disk_gb: self.budget.max_disk_gb,
@@ -641,7 +655,7 @@ impl McpSession {
                 let params: crate::aot::NativeSchedule =
                     serde_json::from_value(step.params.clone())
                         .map_err(|e| Refusal(e.to_string()))?;
-                if u64::from(params.search.wall_seconds) > budget.wall_minutes.saturating_mul(60) {
+                if u64::from(params.search.wall_seconds) > (budget.wall_ms() / 1000) {
                     return Err(Refusal(
                         "native search exceeds the action's wall-time budget".into(),
                     ));
@@ -690,8 +704,8 @@ impl McpSession {
         #[cfg(feature = "mlir")]
         let (result, saved_native) = if let (Some(mut params), Ok(report)) = (native, &outcome) {
             let mut result = result;
-            let remaining = Duration::from_secs(budget.wall_minutes.saturating_mul(60))
-                .saturating_sub(started.0.elapsed());
+            let remaining =
+                Duration::from_millis(budget.wall_ms()).saturating_sub(started.0.elapsed());
             let cpu_ms = match (started.1, process_cpu_ms()) {
                 (Some(before), Some(after)) => after.saturating_sub(before),
                 _ => {
@@ -943,7 +957,7 @@ impl McpSession {
                     doc["ibp"] = json!(system);
                 }
                 if let Some(job) = &self.neural {
-                    doc["neural"] = job.summary();
+                    doc["neural"] = job.summary.clone();
                 }
                 Ok(doc)
             }
@@ -965,7 +979,7 @@ impl McpSession {
                     },
                     "nodes": records,
                     "kernels": run.map(|r| r.result["kernels"].clone()).or_else(|| self.numerical.as_ref().map(|k| json!(numerical_kernels(k)))),
-                    "neural": self.neural.as_ref().map(|job| job.summary()),
+                    "neural": self.neural.as_ref().map(|job| &job.summary),
                     "ibp": self.ibp.as_ref().map(|system| json!({
                         "integrals": system.integrals, "relations": system.relations.len(),
                         "nonzeros": system.relations.iter().map(|r| r.len()).sum::<usize>(),

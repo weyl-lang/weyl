@@ -29,7 +29,7 @@ pub enum Activation {
 }
 
 impl Activation {
-    fn sigmoid(x: f64) -> f64 {
+    pub(crate) fn sigmoid(x: f64) -> f64 {
         if x >= 0.0 {
             1.0 / (1.0 + (-x).exp())
         } else {
@@ -38,14 +38,14 @@ impl Activation {
         }
     }
 
-    fn value(self, x: f64) -> f64 {
+    pub(crate) fn value(self, x: f64) -> f64 {
         match self {
             Activation::Tanh => x.tanh(),
             Activation::Silu => x * Self::sigmoid(x),
         }
     }
 
-    fn derivative(self, x: f64) -> f64 {
+    pub(crate) fn derivative(self, x: f64) -> f64 {
         match self {
             Activation::Tanh => {
                 let e = (-2.0 * x.abs()).exp();
@@ -95,31 +95,51 @@ impl Network {
     }
 
     /// The pre-activations of every layer.
-    fn forward(&self, input: &[f64]) -> Vec<Vec<f64>> {
+    fn forward(
+        &self,
+        input: &[f64],
+        deadline: crate::Deadline,
+    ) -> Result<Vec<Vec<f64>>, NeuralError> {
         let mut pre = Vec::with_capacity(self.weights.len());
         let mut current = input.to_vec();
         for (l, (w, b)) in self.weights.iter().zip(&self.biases).enumerate() {
             let z: Vec<f64> = w
                 .iter()
                 .zip(b)
-                .map(|(row, bias)| row.iter().zip(&current).map(|(x, y)| x * y).sum::<f64>() + bias)
-                .collect();
+                .map(|(row, bias)| {
+                    deadline.check()?;
+                    Ok(row.iter().zip(&current).map(|(x, y)| x * y).sum::<f64>() + bias)
+                })
+                .collect::<Result<_, NeuralError>>()?;
             if l + 1 < self.weights.len() {
                 current = z.iter().map(|x| self.activation.value(*x)).collect();
             }
             pre.push(z);
         }
-        pre
+        Ok(pre)
     }
 
     pub fn value(&self, input: &[f64]) -> f64 {
-        self.forward(input).last().expect("at least one layer")[0]
+        self.forward(input, crate::Deadline(None))
+            .expect("unlimited computation")
+            .last()
+            .expect("at least one layer")[0]
     }
 
     /// The value, its gradient in the input, and (if asked) in the parameters, in the
     /// order of [`Self::parameters`].
     pub fn gradients(&self, input: &[f64], parameters: bool) -> (f64, Vec<f64>, Vec<f64>) {
-        let pre = self.forward(input);
+        self.gradients_until(input, parameters, crate::Deadline(None))
+            .expect("unlimited computation")
+    }
+
+    pub(super) fn gradients_until(
+        &self,
+        input: &[f64],
+        parameters: bool,
+        deadline: crate::Deadline,
+    ) -> Result<(f64, Vec<f64>, Vec<f64>), NeuralError> {
+        let pre = self.forward(input, deadline)?;
         let layers = self.weights.len();
         // δ_l = ∂y/∂z_l, from the output back.
         let mut delta = vec![1.0];
@@ -129,6 +149,7 @@ impl Network {
             let width = self.weights[l][0].len();
             let mut back = vec![0.0; width];
             for (row, d) in self.weights[l].iter().zip(&delta) {
+                deadline.check()?;
                 for (acc, w) in back.iter_mut().zip(row) {
                     *acc += w * d;
                 }
@@ -159,7 +180,7 @@ impl Network {
                 params.extend(by_layer[l].iter().copied());
             }
         }
-        (pre[layers - 1][0], delta, params)
+        Ok((pre[layers - 1][0], delta, params))
     }
 
     /// Every weight row by row, then the biases, layer after layer.
@@ -201,15 +222,29 @@ impl Atomic {
 
     /// Every atom's energy and its gradient in the (scaled) descriptor.
     pub fn evaluate(&self, inputs: &[&[f64]]) -> Result<Vec<(f64, Vec<f64>)>, NeuralError> {
+        self.evaluate_until(inputs, crate::Deadline(None))
+    }
+    fn evaluate_until(
+        &self,
+        inputs: &[&[f64]],
+        deadline: crate::Deadline,
+    ) -> Result<Vec<(f64, Vec<f64>)>, NeuralError> {
         match self {
-            Atomic::Dense(network) => Ok(inputs
+            Atomic::Dense(network)
+                if let Some(values) = crate::graph::dense_batch(network, inputs, deadline) =>
+            {
+                deadline.check()?;
+                Ok(values)
+            }
+            Atomic::Dense(network) => inputs
                 .iter()
                 .map(|x| {
-                    let (value, gradient, _) = network.gradients(x, false);
-                    (value, gradient)
+                    deadline.check()?;
+                    let (value, gradient, _) = network.gradients_until(x, false, deadline)?;
+                    Ok((value, gradient))
                 })
-                .collect()),
-            Atomic::Onnx(network) => network.evaluate(inputs),
+                .collect(),
+            Atomic::Onnx(network) => network.evaluate_until(inputs, deadline),
         }
     }
 
@@ -258,6 +293,9 @@ pub struct Descriptor {
     pub angular: Vec<Angular>,
 }
 
+#[path = "descriptor_gpu.rs"]
+mod descriptor_gpu;
+use descriptor_gpu::DescriptorBatch;
 impl Descriptor {
     /// The cosine cutoff and its derivative.
     fn cut(&self, r: f64) -> (f64, f64) {
@@ -373,9 +411,31 @@ impl Descriptor {
 
     /// The descriptor of every atom.
     pub fn of(&self, configuration: &Configuration, species: usize) -> Vec<Vec<f64>> {
+        self.of_until(configuration, species, crate::Deadline(None))
+            .expect("unlimited computation")
+    }
+    fn of_until(
+        &self,
+        configuration: &Configuration,
+        species: usize,
+        deadline: crate::Deadline,
+    ) -> Result<Vec<Vec<f64>>, NeuralError> {
+        if let Some(batch) = DescriptorBatch::new(self, configuration, species, false, deadline) {
+            deadline.check()?;
+            return Ok(batch.values);
+        }
+        self.cpu_values(configuration, species, deadline)
+    }
+    fn cpu_values(
+        &self,
+        configuration: &Configuration,
+        species: usize,
+        deadline: crate::Deadline,
+    ) -> Result<Vec<Vec<f64>>, NeuralError> {
         let k = self.radial.len();
         let mut out = vec![vec![0.0; self.width(species)]; configuration.atoms()];
         for i in 0..configuration.atoms() {
+            deadline.check()?;
             for j in 0..configuration.atoms() {
                 if i == j {
                     continue;
@@ -390,6 +450,7 @@ impl Descriptor {
             }
             let near = self.neighbours(configuration, i);
             for (n, &j) in near.iter().enumerate() {
+                deadline.check()?;
                 for &l in &near[n + 1..] {
                     let x = [
                         &configuration.positions[i],
@@ -410,7 +471,7 @@ impl Descriptor {
                 }
             }
         }
-        out
+        Ok(out)
     }
 
     /// Add `−∂(Σ_c w_c G_i[c])/∂x` to `forces`: the force from atom `i`'s energy, given
@@ -422,7 +483,8 @@ impl Descriptor {
         i: usize,
         weights: &[f64],
         forces: &mut [[f64; 3]],
-    ) {
+        deadline: crate::Deadline,
+    ) -> Result<(), NeuralError> {
         let k = self.radial.len();
         for j in 0..configuration.atoms() {
             if i == j {
@@ -447,10 +509,11 @@ impl Descriptor {
             }
         }
         if self.angular.is_empty() {
-            return;
+            return Ok(());
         }
         let near = self.neighbours(configuration, i);
         for (n, &j) in near.iter().enumerate() {
+            deadline.check()?;
             for &l in &near[n + 1..] {
                 let x = [
                     &configuration.positions[i],
@@ -477,6 +540,7 @@ impl Descriptor {
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -488,9 +552,11 @@ fn distance(a: &[f64; 3], b: &[f64; 3]) -> f64 {
         .sqrt()
 }
 
-/// A committee: several independently fitted models of the same shape.
+/// A committee of descriptor-based atomic networks: several independently fitted models of
+/// the same shape.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Committee {
+#[serde(deny_unknown_fields)]
+pub struct DescriptorCommittee {
     pub name: String,
     /// The names of the species; a configuration refers to them by index.
     pub species: Vec<String>,
@@ -500,6 +566,115 @@ pub struct Committee {
     pub ranges: Vec<Vec<(f64, f64)>>,
     /// For every member: one network per central species.
     pub members: Vec<Vec<Atomic>>,
+}
+
+/// A committee of neural potentials: either Behler–Parrinello symmetry-function networks
+/// or $O(3)$-equivariant message-passing networks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Committee {
+    Descriptor(DescriptorCommittee),
+    Equivariant(crate::equivariant::EquivariantCommittee),
+}
+
+impl From<DescriptorCommittee> for Committee {
+    fn from(c: DescriptorCommittee) -> Self {
+        Self::Descriptor(c)
+    }
+}
+
+impl From<crate::equivariant::EquivariantCommittee> for Committee {
+    fn from(c: crate::equivariant::EquivariantCommittee) -> Self {
+        Self::Equivariant(c)
+    }
+}
+
+impl Committee {
+    pub fn name(&self) -> &str {
+        match self {
+            Committee::Descriptor(c) => &c.name,
+            Committee::Equivariant(c) => &c.name,
+        }
+    }
+
+    pub fn species(&self) -> &[String] {
+        match self {
+            Committee::Descriptor(c) => &c.species,
+            Committee::Equivariant(c) => &c.species,
+        }
+    }
+
+    pub fn member_count(&self) -> usize {
+        match self {
+            Committee::Descriptor(c) => c.members.len(),
+            Committee::Equivariant(c) => c.members.len(),
+        }
+    }
+
+    pub fn parameter_count(&self) -> Option<usize> {
+        match self {
+            Committee::Descriptor(c) => c
+                .members
+                .iter()
+                .flatten()
+                .map(Atomic::parameter_count)
+                .sum(),
+            Committee::Equivariant(c) => Some(c.parameter_count()),
+        }
+    }
+
+    pub fn check(&self) -> Result<(), NeuralError> {
+        match self {
+            Committee::Descriptor(c) => c.check(),
+            Committee::Equivariant(c) => c.check(),
+        }
+    }
+
+    pub fn from_json(text: &str) -> Result<Self, NeuralError> {
+        let committee: Self =
+            serde_json::from_str(text).map_err(|e| NeuralError::Format(e.to_string()))?;
+        committee.check()?;
+        Ok(committee)
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).expect("a committee serializes")
+    }
+
+    pub fn out_of_domain(
+        &self,
+        configuration: &Configuration,
+        margin: f64,
+    ) -> Option<(usize, usize, f64, f64, f64)> {
+        self.out_of_domain_until(configuration, margin, crate::Deadline(None))
+    }
+
+    pub(super) fn out_of_domain_until(
+        &self,
+        configuration: &Configuration,
+        margin: f64,
+        deadline: crate::Deadline,
+    ) -> Option<(usize, usize, f64, f64, f64)> {
+        match self {
+            Committee::Descriptor(c) => c.out_of_domain_until(configuration, margin, deadline),
+            Committee::Equivariant(c) => c.out_of_domain_until(configuration, margin, deadline),
+        }
+    }
+
+    pub fn predict(&self, configuration: &Configuration) -> Result<Prediction, NeuralError> {
+        self.predict_until(configuration, crate::Deadline(None))
+    }
+
+    pub(super) fn predict_until(
+        &self,
+        configuration: &Configuration,
+        deadline: crate::Deadline,
+    ) -> Result<Prediction, NeuralError> {
+        match self {
+            Committee::Descriptor(c) => c.predict_until(configuration, deadline),
+            Committee::Equivariant(c) => c.predict_until(configuration, deadline),
+        }
+    }
 }
 
 /// What a committee says about a configuration.
@@ -515,7 +690,7 @@ pub struct Prediction {
     pub members: Vec<f64>,
 }
 
-impl Committee {
+impl DescriptorCommittee {
     pub fn check(&self) -> Result<(), NeuralError> {
         let width = self.descriptor.width(self.species.len());
         let bad = |why: String| Err(NeuralError::Format(why));
@@ -577,12 +752,12 @@ impl Committee {
         serde_json::to_string(self).expect("a committee serializes")
     }
 
-    fn validate(&self, configuration: &Configuration) -> Result<(), NeuralError> {
-        if configuration.species.len() != configuration.positions.len() {
-            return Err(NeuralError::Shape(
-                "species and positions differ in length".to_string(),
-            ));
-        }
+    fn validate(
+        &self,
+        configuration: &Configuration,
+        deadline: crate::Deadline,
+    ) -> Result<(), NeuralError> {
+        configuration.geometry_until(deadline)?;
         if let Some(s) = configuration
             .species
             .iter()
@@ -593,21 +768,6 @@ impl Committee {
                 self.name,
                 self.species.len()
             )));
-        }
-        if configuration
-            .positions
-            .iter()
-            .flatten()
-            .any(|x| !x.is_finite())
-        {
-            return Err(NeuralError::Shape("a coordinate is not finite".to_string()));
-        }
-        for i in 0..configuration.atoms() {
-            for j in 0..i {
-                if distance(&configuration.positions[i], &configuration.positions[j]) == 0.0 {
-                    return Err(NeuralError::Shape(format!("atoms {j} and {i} coincide")));
-                }
-            }
         }
         Ok(())
     }
@@ -637,8 +797,20 @@ impl Committee {
         configuration: &Configuration,
         margin: f64,
     ) -> Option<(usize, usize, f64, f64, f64)> {
-        self.validate(configuration).ok()?;
-        let descriptors = self.descriptor.of(configuration, self.species.len());
+        self.out_of_domain_until(configuration, margin, crate::Deadline(None))
+    }
+
+    pub(super) fn out_of_domain_until(
+        &self,
+        configuration: &Configuration,
+        margin: f64,
+        deadline: crate::Deadline,
+    ) -> Option<(usize, usize, f64, f64, f64)> {
+        self.validate(configuration, deadline).ok()?;
+        let descriptors = self
+            .descriptor
+            .of_until(configuration, self.species.len(), deadline)
+            .ok()?;
         for (atom, descriptor) in descriptors.iter().enumerate() {
             for (component, (x, (lo, hi))) in descriptor
                 .iter()
@@ -660,6 +832,8 @@ impl Committee {
         member: &[Atomic],
         configuration: &Configuration,
         descriptors: &[Vec<f64>],
+        batch: Option<&DescriptorBatch>,
+        deadline: crate::Deadline,
     ) -> Result<(f64, Vec<[f64; 3]>), NeuralError> {
         let atoms = configuration.atoms();
         let species = self.species.len();
@@ -679,29 +853,64 @@ impl Committee {
                 .map(|&i| self.scaled(s, &descriptors[i]))
                 .collect();
             let inputs: Vec<&[f64]> = scaled.iter().map(|(x, _)| x.as_slice()).collect();
-            let values = network.evaluate(&inputs)?;
+            let values = network.evaluate_until(&inputs, deadline)?;
             for ((&i, (_, factors)), (value, gradient)) in at.iter().zip(scaled).zip(values) {
                 outputs[i] = Some((value, gradient, factors));
             }
         }
         for (i, output) in outputs.into_iter().enumerate() {
+            deadline.check()?;
             let (value, gradient, factors) = output.expect("every atom has a species");
             energy += value;
             let weights: Vec<f64> = gradient.iter().zip(&factors).map(|(g, f)| g * f).collect();
-            self.descriptor
-                .backward(configuration, species, i, &weights, &mut forces);
+            if let Some(batch) = batch {
+                batch.backward(i, &weights, &mut forces);
+            } else {
+                self.descriptor.backward(
+                    configuration,
+                    species,
+                    i,
+                    &weights,
+                    &mut forces,
+                    deadline,
+                )?;
+            }
         }
         Ok((energy, forces))
     }
 
     /// The committee's mean energy and forces with the variance over its members.
     pub fn predict(&self, configuration: &Configuration) -> Result<Prediction, NeuralError> {
-        self.validate(configuration)?;
-        let descriptors = self.descriptor.of(configuration, self.species.len());
+        self.predict_until(configuration, crate::Deadline(None))
+    }
+
+    pub(super) fn predict_until(
+        &self,
+        configuration: &Configuration,
+        deadline: crate::Deadline,
+    ) -> Result<Prediction, NeuralError> {
+        self.validate(configuration, deadline)?;
+        let batch = DescriptorBatch::new(
+            &self.descriptor,
+            configuration,
+            self.species.len(),
+            true,
+            deadline,
+        );
+        deadline.check()?;
+        let cpu;
+        let descriptors = if let Some(b) = &batch {
+            &b.values
+        } else {
+            cpu = self
+                .descriptor
+                .cpu_values(configuration, self.species.len(), deadline)?;
+            &cpu
+        };
         let results: Vec<(f64, Vec<[f64; 3]>)> = self
             .members
             .iter()
-            .map(|m| self.member(m, configuration, &descriptors))
+            .map(|m| self.member(m, configuration, descriptors, batch.as_ref(), deadline))
             .collect::<Result<_, _>>()?;
         let count = results.len() as f64;
         let energy = results.iter().map(|r| r.0).sum::<f64>() / count;

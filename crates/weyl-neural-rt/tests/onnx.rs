@@ -8,7 +8,7 @@ use ort::memory::Allocator;
 use ort::session::builder::SessionBuilder;
 use ort::value::{Outlet, Shape, SymbolicDimensions, Tensor, TensorElementType, ValueType};
 use weyl_neural_rt::{
-    Angular, Atomic, Committee, Configuration, Descriptor, NeuralError, OnnxNetwork,
+    Angular, Atomic, Configuration, Descriptor, DescriptorCommittee, NeuralError, OnnxNetwork,
 };
 
 fn float64(shape: &[i64]) -> ValueType {
@@ -109,7 +109,7 @@ fn onnx_committees_predict_exact_forces() {
     };
     let width = descriptor.width(1);
     let w: Vec<f64> = (0..width).map(|c| 0.3 + 0.2 * c as f64).collect();
-    let committee = Committee {
+    let committee = DescriptorCommittee {
         name: "onnx".to_string(),
         species: vec!["X".to_string()],
         descriptor,

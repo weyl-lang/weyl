@@ -567,6 +567,8 @@ pub struct EdWork {
     /// Subsets of lanczos_us.
     pub matvec_us: u64,
     pub reorthogonalization_us: u64,
+    /// Resident GPU iteration, including scalar readback.
+    pub gpu_iteration_us: u64,
     pub comparison_us: u64,
 }
 
@@ -703,7 +705,7 @@ pub struct ExternalEnergies {
     /// The ray direction, one exact rational per expansion variable.
     pub ray: Vec<String>,
     /// The exported model the eigenvalues belong to, restricted to [`MODEL_KEYS`]
-    /// (`null` in the oracle's own record of its eigenvalues).
+    /// when only the identifying fields are retained.
     #[serde(default)]
     pub model: serde_json::Value,
     pub blocks: Vec<ExternalBlock>,
@@ -737,13 +739,13 @@ pub struct ExternalEnergy {
     /// Bound on the eigenvalue error the solver states (its eigen-residual norm).
     pub error: f64,
     /// Weight of the reference state in the solver's lowest level; required of an
-    /// external solver, `None` in the oracle's own record.
+    /// external solver or the internal reference-state Lanczos solve.
     #[serde(default)]
     pub reference_overlap: Option<f64>,
 }
 
-/// `(value, error)` of each block at each `t`, as `[block][t]`.
-type EnergyTable = Vec<Vec<(f64, f64)>>;
+/// Value, error and reference weight of each block at each sampling point.
+type EnergyTable = Vec<Vec<(f64, f64, Option<f64>)>>;
 
 /// The external eigenvalues of one ray as `[block][t]`, after checking that every block is
 /// the sector the oracle prepared.
@@ -879,7 +881,11 @@ fn external_energies(
                 ));
             }
             // The value is an f64: its own rounding is part of its error.
-            column.push((e.value, e.error + 0.5 * f64::EPSILON * e.value.abs()));
+            column.push((
+                e.value,
+                e.error + 0.5 * f64::EPSILON * e.value.abs(),
+                e.reference_overlap,
+            ));
         }
         // At every t the level must be the one issuing from the reference state: at the
         // smallest it names the sector's level, at the others a crossing would hand the
@@ -908,6 +914,48 @@ fn external_energies(
     Ok((doc.solver.clone(), table))
 }
 
+/// Two independent Krylov spaces: the random start locates the sector ground
+/// level, the reference start measures its spectral weight (including degeneracy).
+fn reference_ground_level<R: Real>(
+    h: &impl LinOp<R>,
+    reference: &[R],
+    opts: &LanczosOpts,
+    timing: &mut LanczosTiming,
+) -> Result<Eigenvalue<R>, String> {
+    let solve = |start, timing: &mut LanczosTiming| {
+        let e = lowest_eigenvalue_timed(h, start, None, opts, timing)?;
+        if e.converged {
+            Ok(e)
+        } else {
+            Err(format!(
+                "did not converge in {} steps (residual {:.1e}, gap {:.1e})",
+                e.iterations, e.residual, e.gap
+            ))
+        }
+    };
+    let mut rng = weyl_num::DetRng::from_u64(0x4544);
+    let independent = (0..h.dim())
+        .map(|_| R::from_f64(rng.next_f64() - 0.5))
+        .collect();
+    let ground = solve(independent, timing)?;
+    let mut e = solve(reference.to_vec(), timing)?;
+    if (e.value - ground.value).abs().to_f64() > e.error + ground.error {
+        return Err(format!(
+            "the reference level {:.12e} differs from the sector ground level {:.12e}",
+            e.value.to_f64(),
+            ground.value.to_f64()
+        ));
+    }
+    if e.start_overlap < MIN_REFERENCE_OVERLAP {
+        return Err(format!(
+            "reference-state weight {} is below {MIN_REFERENCE_OVERLAP} in the lowest level",
+            e.start_overlap
+        ));
+    }
+    e.iterations = e.iterations.max(ground.iterations);
+    Ok(e)
+}
+
 /// The eigenvalues of one ray, `[block][t]` in the order of `setup.wanted`, as an
 /// [`ExternalEnergies`] document.
 fn energies_document<R: Real>(
@@ -916,7 +964,8 @@ fn energies_document<R: Real>(
     ray: &[Rational],
     setup: &RaySetup,
     sectors: &[SectorReport],
-    energies: &[Vec<(R, f64)>],
+    energies: &[Vec<(R, f64, Option<f64>)>],
+    model: serde_json::Value,
 ) -> ExternalEnergies {
     // `sectors` holds this ray's labels, one per block of `setup.wanted`.
     let blocks = setup
@@ -948,7 +997,7 @@ fn energies_document<R: Real>(
                 energies: column
                     .iter()
                     .zip(&claim.t_values)
-                    .map(|(&(value, error), t)| {
+                    .map(|(&(value, error, reference_overlap), t)| {
                         let value = value.to_f64();
                         // Rounding a double-double to f64 costs up to half an ulp.
                         let rounding = if R::BYTES > 8 {
@@ -960,7 +1009,7 @@ fn energies_document<R: Real>(
                             t: t.to_string(),
                             value,
                             error: error + rounding,
-                            reference_overlap: None,
+                            reference_overlap,
                         }
                     })
                     .collect(),
@@ -971,7 +1020,7 @@ fn energies_document<R: Real>(
         schema: ENERGIES_SCHEMA.to_string(),
         solver: solver.to_string(),
         ray: ray.iter().map(ToString::to_string).collect(),
-        model: serde_json::Value::Null,
+        model,
         blocks,
     }
 }
@@ -1180,7 +1229,7 @@ fn run<R: Real>(
 
         work.preparation_us += preparing.elapsed().as_micros() as u64;
         // Energies `[sector][t]` with their error estimates.
-        let mut energies: Vec<Vec<(R, f64)>> = vec![Vec::new(); prepared.len()];
+        let mut energies: Vec<Vec<(R, f64, Option<f64>)>> = vec![Vec::new(); prepared.len()];
         if let Some(external) = external {
             let blocks: Vec<_> = setup
                 .wanted
@@ -1194,7 +1243,7 @@ fn run<R: Real>(
                     for (slot, column) in energies.iter_mut().zip(table) {
                         *slot = column
                             .into_iter()
-                            .map(|(value, error)| (R::from_f64(value), error))
+                            .map(|(value, error, overlap)| (R::from_f64(value), error, overlap))
                             .collect();
                     }
                 }
@@ -1208,7 +1257,7 @@ fn run<R: Real>(
                         work.energy_hits += 1;
                         report.lanczos_iterations_max =
                             report.lanczos_iterations_max.max(e.iterations);
-                        energies[i].push((e.value, e.error));
+                        energies[i].push((e.value, e.error, Some(e.start_overlap)));
                         continue;
                     }
                     if over_budget() {
@@ -1246,24 +1295,18 @@ fn run<R: Real>(
                     let tick = Instant::now();
                     let mut timing = LanczosTiming::default();
                     work.solves += 1;
-                    let result =
-                        lowest_eigenvalue_timed(&h, start.clone(), None, &opts, &mut timing);
+                    let result = reference_ground_level(&h, start, &opts, &mut timing);
+                    work.gpu_iteration_us += timing.gpu_iteration.as_micros() as u64;
                     work.matvec_us += timing.matvec.as_micros() as u64;
                     work.reorthogonalization_us += timing.reorthogonalize.as_micros() as u64;
                     work.lanczos_us += tick.elapsed().as_micros() as u64;
                     let e = match result {
                         Ok(e) => e,
-                        Err(e) => return inconclusive(format!("Lanczos: {e}")),
+                        Err(e) => return inconclusive(format!("Lanczos at t = {t}: {e}")),
                     };
-                    if !e.converged {
-                        return inconclusive(format!(
-                            "Lanczos did not converge in {} steps at t = {t} (residual {:.1e}, gap {:.1e})",
-                            e.iterations, e.residual, e.gap
-                        ));
-                    }
                     report.lanczos_iterations_max = report.lanczos_iterations_max.max(e.iterations);
                     block.points.insert(at.clone(), e);
-                    energies[i].push((e.value, e.error));
+                    energies[i].push((e.value, e.error, Some(e.start_overlap)));
                 }
             }
         }
@@ -1276,6 +1319,10 @@ fn run<R: Real>(
             &setup,
             &ray_sectors,
             &energies,
+            match crate::export::claim_document(claim, &model, ray, &setup) {
+                Ok(doc) => doc,
+                Err(err) => return inconclusive(err),
+            },
         ));
 
         for obs in &claim.observables {
@@ -1328,7 +1375,7 @@ fn run<R: Real>(
             let mut residuals = Vec::new();
             for (ti, t) in claim.t_values.iter().enumerate() {
                 let at = point(claim, ray, t);
-                let (e_vac, err_vac) = energies[sector_of(true, Momentum::Zero)][ti];
+                let (e_vac, err_vac, _) = energies[sector_of(true, Momentum::Zero)][ti];
                 let (exact, err) = match &obs.quantity {
                     EdQuantity::VacuumDensity { offset } => {
                         let offset = match eval_poly(offset, &at) {
@@ -1344,7 +1391,7 @@ fn run<R: Real>(
                         )
                     }
                     EdQuantity::Gap { momentum } => {
-                        let (e_p, err_p) = energies[sector_of(false, *momentum)][ti];
+                        let (e_p, err_p, _) = energies[sector_of(false, *momentum)][ti];
                         (e_p - e_vac, err_p + err_vac)
                     }
                 };
@@ -1458,6 +1505,30 @@ mod tests {
             .iter()
             .map(|t| (t.to_f64(), f(t.to_f64()), 1e-28))
             .collect()
+    }
+
+    #[test]
+    fn reference_weight_is_measured_in_the_sector_ground_level() {
+        struct Doublet;
+        impl LinOp<f64> for Doublet {
+            fn dim(&self) -> usize {
+                3
+            }
+            fn apply(&self, x: &[f64]) -> Vec<f64> {
+                vec![0.0, 0.0, x[2]]
+            }
+        }
+        let solve = |reference: &[f64]| {
+            reference_ground_level(
+                &Doublet,
+                reference,
+                &LanczosOpts::default(),
+                &mut LanczosTiming::default(),
+            )
+        };
+        assert!(solve(&[0.0, 0.0, 1.0]).unwrap_err().contains("differs"));
+        let e = solve(&[1.0, 1.0, 1.0]).unwrap();
+        assert!((e.start_overlap - 2.0 / 3.0).abs() < 1e-12);
     }
 
     #[test]

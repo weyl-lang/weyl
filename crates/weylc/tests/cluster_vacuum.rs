@@ -11,7 +11,9 @@ use weyl_hir::{ParamPoly, SirModel};
 use weyl_num::Rational;
 use weyl_oracle::{FreeFermionOracle, Verdict};
 use weyl_series::PcutExpansion;
-use weyl_series::cluster::{ClusterError, ParamRoles, one_particle_series, vacuum_energy_series};
+use weyl_series::cluster::{
+    ClusterError, ParamRoles, integer_family, one_particle_series, vacuum_energy_series,
+};
 use weyl_tir::TirKernel;
 use weylc::CompileSession;
 
@@ -232,6 +234,44 @@ fn rejects_perturbation_depending_on_integer_parameter() {
     };
     let tables = PcutExpansion::with_order(&[-2, 0, 2], 2);
     let e = vacuum_energy_series(&sir, &lattice, &roles(), 2, &tables, None).unwrap_err();
+    assert!(matches!(e, ClusterError::ParameterDependence(_)), "{e}");
+}
+
+/// `(J − 1)(J − 2)(J − 3)`: zero at the three sample points, so only the symbolic
+/// coefficient tells it from nothing.
+fn vanishing_at_samples(extra: &[(&str, u32)]) -> Vec<(BTreeMap<SmolStr, u32>, Rational)> {
+    [(3, 1), (2, -6), (1, 11), (0, -6)]
+        .iter()
+        .map(|&(k, c)| {
+            let mut vars = extra.to_vec();
+            if k > 0 {
+                vars.push(("J", k));
+            }
+            mono(&vars, c)
+        })
+        .collect()
+}
+
+#[test]
+fn integer_family_reads_the_symbolic_coefficients() {
+    let (sir, lattice) = toric_sir();
+    assert!(integer_family(&sir, &lattice, &roles(), "J").is_ok());
+    // An H₀ weight that agrees with the affine one at J = 1, 2, 3 but is cubic.
+    let mut cubic = sir.clone();
+    let h0 = cubic
+        .terms
+        .iter_mut()
+        .find(|t| t.tags.is_unperturbed && t.coeff.terms.iter().any(|(m, _)| m.contains_key("J")))
+        .unwrap();
+    h0.coeff.terms.extend(vanishing_at_samples(&[]));
+    let e = integer_family(&cubic, &lattice, &roles(), "J").unwrap_err();
+    assert!(matches!(e, ClusterError::Coefficient { .. }), "{e}");
+    // A perturbation amplitude that depends on J only away from the samples.
+    let mut dependent = sir;
+    x_term(&mut dependent)
+        .terms
+        .extend(vanishing_at_samples(&[("x", 1)]));
+    let e = integer_family(&dependent, &lattice, &roles(), "J").unwrap_err();
     assert!(matches!(e, ClusterError::ParameterDependence(_)), "{e}");
 }
 

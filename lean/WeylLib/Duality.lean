@@ -1,3 +1,5 @@
+import Mathlib.Analysis.Complex.Basic
+import Mathlib.RepresentationTheory.Character
 /-
 Milestone L3: the duality between anyon-creating and anyon-probing
 ribbon operators of the quantum double `D(G)` (arXiv:2504.19512, Section IV.2,
@@ -27,8 +29,8 @@ the pairs `(g, h)` with `g ∈ C`, `h ∈ Z(g)`. The quantum dimension is
 properties of the irreducible characters of `D(G)` (simultaneous conjugation invariance,
 support on commuting pairs, `χ(z⁻¹) = conj χ(z)`, and column orthogonality), and the duality
 is proved from these alone. `CentralizerCharacters` then *constructs* such a family from
-irreducible characters of the centralizers `Z(r_C)`, assuming for them only the classical
-column orthogonality `Σ_R χ_R(w) conj χ_R(w') = #{z ∈ Z : z w z⁻¹ = w'}`.
+ordinary character tables of the centralizers `Z(r_C)`. Column orthogonality follows by
+inverting the weighted character table and counting conjugations.
 -/
 import Mathlib.Algebra.Star.BigOperators
 import WeylLib.Ribbon
@@ -238,11 +240,158 @@ end DoubleCharacters
 
 /-! ### From the characters of the centralizers to the characters of `D(G)` -/
 
+section CharacterTable
+
+variable {K : Type*} [Field K] [CharZero K] {H I : Type*} [Group H] [Fintype H]
+    [Fintype I] [DecidableEq I] (χ : I → H → K)
+    (conjInv : ∀ i t g, χ i (t * g * t⁻¹) = χ i g)
+    (rowOrth : ∀ i j, (Nat.card H : K)⁻¹ * ∑ g, χ i g * χ j g⁻¹ = if i = j then 1 else 0)
+    (cls : H → I) (rep : I → H)
+    (classOf : ∀ g, IsConj (rep (cls g)) g)
+
+include conjInv rowOrth classOf in
+theorem character_columns (x y : I) :
+    ((#{g : H | cls g = x} : K) / Nat.card H) *
+      ∑ i, χ i (rep x)⁻¹ * χ i (rep y) =
+        if x = y then 1 else 0 := by
+  classical
+  let weight (c : I) : K := (#{g : H | cls g = c} : K) / Nat.card H
+  let T : Matrix I I K := fun i c => χ i (rep c)
+  let U : Matrix I I K := fun c i => weight c * χ i (rep c)⁻¹
+  have rows : T * U = 1 := by
+    ext i j
+    have row := rowOrth i j
+    rw [Matrix.mul_apply, Matrix.one_apply]
+    refine Eq.trans ?_ (row.trans (by split_ifs <;> rfl))
+    rw [← Finset.sum_fiberwise Finset.univ cls,
+      Finset.mul_sum]
+    refine Finset.sum_congr rfl fun c _ => ?_
+    have fiber : ∀ g ∈ Finset.univ.filter (fun g => cls g = c),
+        χ i g * χ j g⁻¹ =
+          χ i (rep c) * χ j (rep c)⁻¹ := by
+      intro g hg
+      obtain ⟨t, ht⟩ := isConj_iff.mp (classOf g)
+      rw [(Finset.mem_filter.mp hg).2] at ht
+      rw [← ht]
+      simp [mul_inv_rev, ← mul_assoc, conjInv]
+    rw [Finset.sum_congr rfl fiber, Finset.sum_const, nsmul_eq_mul]
+    dsimp [T, U, weight]
+    ring
+  have columns : U * T = 1 := mul_eq_one_comm.mp rows
+  have col := congrArg (fun m : Matrix I I K => m x y) columns
+  change (U * T) x y = (1 : Matrix I I K) x y at col
+  rw [Matrix.mul_apply] at col
+  simpa [Matrix.mul_apply, Matrix.one_apply, T, U, weight, mul_assoc, ← Finset.mul_sum] using col
+
+private theorem transporter_conj [DecidableEq H] (a b u : H) :
+    #{t : H | t * a * t⁻¹ = u * b * u⁻¹} = #{t : H | t * a * t⁻¹ = b} := by
+  apply Finset.card_nbij' (fun t => u⁻¹ * t) (fun t => u * t)
+  · intro t ht
+    simp only [Finset.coe_filter, Set.mem_ofPred_eq, Finset.mem_univ, true_and] at ht ⊢
+    simpa [mul_inv_rev, mul_assoc] using congrArg (fun z => u⁻¹ * z * u) ht
+  · intro t ht
+    simp only [Finset.coe_filter, Set.mem_ofPred_eq, Finset.mem_univ, true_and] at ht ⊢
+    simpa [mul_inv_rev, mul_assoc] using congrArg (fun z => u * z * u⁻¹) ht
+  · intro t _
+    simp
+  · intro t _
+    simp
+
+omit [Fintype I] in
+include classOf in
+private theorem class_card_mul_transport [DecidableEq H]
+    (complete : ∀ a b, IsConj a b → cls a = cls b) (a b : H) :
+    #{g : H | cls g = cls b} * #{t : H | t * a * t⁻¹ = b} =
+      if cls a = cls b then Fintype.card H else 0 := by
+  classical
+  have fiber (g : H) : #{t : H | t * a * t⁻¹ = g} =
+      if cls g = cls b then #{t : H | t * a * t⁻¹ = b}
+      else #{t : H | t * a * t⁻¹ = g} := by
+    split_ifs with e
+    · obtain ⟨u, hu⟩ := isConj_iff.mp (((classOf b).symm.trans (e ▸ classOf g)))
+      rw [← hu, transporter_conj]
+    · rfl
+  have count := Finset.sum_fiberwise (Finset.univ : Finset H)
+    (fun t => t * a * t⁻¹) (fun t => if cls (t * a * t⁻¹) = cls b then (1 : Nat) else 0)
+  have step (g : H) :
+      (∑ t ∈ Finset.univ.filter (fun t => t * a * t⁻¹ = g),
+        if cls (t * a * t⁻¹) = cls b then 1 else 0 : Nat) =
+        if cls g = cls b then #{t : H | t * a * t⁻¹ = b} else 0 := by
+    rw [Finset.sum_congr rfl (g := fun _ => if cls g = cls b then (1 : Nat) else 0)
+      (fun t ht => by rw [(Finset.mem_filter.mp ht).2]), Finset.sum_const, fiber]
+    split_ifs <;> simp_all
+  have invariant (t : H) : cls (t * a * t⁻¹) = cls a :=
+    (complete _ _ (isConj_iff.mpr ⟨t, rfl⟩)).symm
+  simp_rw [step] at count
+  simpa [invariant, Finset.sum_ite, Finset.sum_const, nsmul_eq_mul] using count
+
+include conjInv rowOrth classOf in
+theorem character_column_transport [DecidableEq H]
+    (complete : ∀ a b, IsConj a b → cls a = cls b) (a b : H) :
+    ∑ i, χ i b⁻¹ * χ i a =
+      (#{t : H | t * a * t⁻¹ = b} : K) := by
+  classical
+  have col := character_columns χ conjInv rowOrth cls rep classOf (cls b) (cls a)
+  have char_at (g : H) (i : I) : χ i g = χ i (rep (cls g)) ∧
+      χ i g⁻¹ = χ i (rep (cls g))⁻¹ := by
+    obtain ⟨t, ht⟩ := isConj_iff.mp (classOf g)
+    constructor <;> conv_lhs => rw [← ht]
+    all_goals simp [mul_inv_rev, ← mul_assoc, conjInv]
+  simp_rw [(char_at a _).1, (char_at b _).2]
+  have pos : 0 < #{g : H | cls g = cls b} := Finset.card_pos.mpr ⟨b, by simp⟩
+  have hn : (#{g : H | cls g = cls b} : K) ≠ 0 := by exact_mod_cast pos.ne'
+  have hg : (Nat.card H : K) ≠ 0 := by exact_mod_cast Nat.card_pos.ne'
+  apply mul_left_cancel₀ (div_ne_zero hn hg)
+  rw [col]
+  have hc := congrArg (Nat.cast : Nat → K) (class_card_mul_transport cls rep classOf complete a b)
+  rw [div_mul_eq_mul_div, eq_div_iff hg]
+  push_cast at hc
+  by_cases e : cls a = cls b
+  · simpa [e, Nat.card_eq_fintype_card] using hc.symm
+  · simpa [e, Ne.symm e] using hc.symm
+
+end CharacterTable
+
+open scoped Classical in
+structure CharacterTable (H I K : Type*) [Group H] [Fintype H] [Fintype I] [Field K]
+    (χ : I → H → K) where
+  cls : H → I
+  rep : I → H
+  classOf : ∀ g, IsConj (rep (cls g)) g
+  complete : ∀ a b, IsConj a b → cls a = cls b
+  rowOrth : ∀ i j, (Nat.card H : K)⁻¹ * ∑ g, χ i g * χ j g⁻¹ = if i = j then 1 else 0
+
+noncomputable def CharacterTable.ofRepresentations {K H I : Type*} [Field K] [IsAlgClosed K]
+    [CharZero K] [Group H] [Fintype H] [Fintype I] {V : I → Type*}
+    [∀ i, AddCommGroup (V i)] [∀ i, Module K (V i)]
+    (ρ : ∀ i, Representation K H (V i)) [∀ i, (ρ i).IsIrreducible]
+    (distinct : ∀ i j, Nonempty ((ρ i).Equiv (ρ j)) → i = j)
+    (cls : H → I) (rep : I → H) (classOf : ∀ g, IsConj (rep (cls g)) g)
+    (complete : ∀ a b, IsConj a b → cls a = cls b) :
+    CharacterTable H I K (fun i => (ρ i).character) where
+  cls := cls
+  rep := rep
+  classOf := classOf
+  complete := complete
+  rowOrth i j := by
+    classical
+    let : Invertible (Nat.card H : K) := invertibleOfNonzero (by exact_mod_cast Nat.card_pos.ne')
+    rw [Representation.char_orthonormal]
+    by_cases e : i = j
+    · subst j
+      have h : Nonempty ((ρ i).Equiv (ρ i)) := ⟨Representation.Equiv.refl _⟩
+      simp [h]
+    · have h : ¬ Nonempty ((ρ j).Equiv (ρ i)) := fun he => e (distinct j i he).symm
+      simp only [h, e, ↓reduceIte]
+
+private instance centralizerMem (g : G) : DecidablePred (· ∈ Subgroup.centralizer {g}) :=
+  fun t => decidable_of_iff (t * g = g * t) Subgroup.mem_centralizer_singleton_iff.symm
+
 /-- Irreducible characters of the centralizers of class representatives, as the data of the
 anyons of `D(G)`: `C` indexes the conjugacy classes, `rep c` is the representative `r_C`,
 `R c` indexes the irreducible representations of `Z(r_C)`, and `χ c r` is the character,
-extended by zero outside `Z(r_C)`. The only representation-theoretic hypothesis is the
-second (column) orthogonality relation of each centralizer. -/
+extended by zero outside `Z(r_C)`. The ordinary character table supplies representatives and
+orthonormal rows for each centralizer. -/
 structure CentralizerCharacters (G : Type*) [Group G] [Fintype G] [DecidableEq G]
     (k : Type*) [Field k] [StarRing k] (C : Type*) [Fintype C] (R : C → Type*)
     [∀ c, Fintype (R c)] where
@@ -260,11 +409,8 @@ structure CentralizerCharacters (G : Type*) [Group G] [Fintype G] [DecidableEq G
   class_fn : ∀ c r z w, Commute (rep c) z → χ c r (z * w * z⁻¹) = χ c r w
   /-- `χ(w⁻¹) = conj χ(w)`. -/
   inv_star : ∀ c r w, χ c r w⁻¹ = star (χ c r w)
-  /-- Column orthogonality in `Z(rep c)`: `Σ_R χ_R(w) conj χ_R(w')` is the number of
-  `z ∈ Z(rep c)` with `z w z⁻¹ = w'`, that is `|Z(rep c)| / |class of w|` if `w`, `w'` are
-  conjugate in `Z(rep c)` and zero otherwise. -/
-  col_orth : ∀ c w w', Commute (rep c) w → Commute (rep c) w' →
-    ∑ r, χ c r w * star (χ c r w') = (#{z : G | rep c * z = z * rep c ∧ z * w * z⁻¹ = w'} : k)
+  table : ∀ c, CharacterTable (Subgroup.centralizer {rep c}) (R c) k
+    (fun r w => χ c r w)
 
 namespace CentralizerCharacters
 
@@ -350,6 +496,35 @@ theorem φ_inv_star (a : Σ c, R c) (g h : G) : X.φ a g h⁻¹ = star (X.φ a g
     congr 1
     group
   · rw [X.φ_of_not _ g h e, X.φ_of_not _ g h⁻¹ e, star_zero]
+
+theorem col_orth [CharZero k] (c : C) (w w' : G) (hw : Commute (X.rep c) w)
+    (hw' : Commute (X.rep c) w') :
+    ∑ r, X.χ c r w * star (X.χ c r w') =
+      (#{z : G | X.rep c * z = z * X.rep c ∧ z * w * z⁻¹ = w'} : k) := by
+  classical
+  let H := Subgroup.centralizer {X.rep c}
+  let a : H := ⟨w, Subgroup.mem_centralizer_singleton_iff.mpr hw.symm⟩
+  let b : H := ⟨w', Subgroup.mem_centralizer_singleton_iff.mpr hw'.symm⟩
+  let T := X.table c
+  have col := character_column_transport (fun r (z : H) => X.χ c r z)
+    (fun r t z => X.class_fn c r t z (Subgroup.mem_centralizer_singleton_iff.mp t.property).symm)
+    T.rowOrth T.cls T.rep T.classOf T.complete a b
+  simp_rw [← X.inv_star]
+  calc ∑ r, X.χ c r w * X.χ c r w'⁻¹ = _ := (Finset.sum_congr rfl fun _ _ => mul_comm _ _).trans col
+       _ = _ := by
+         congr 1
+         apply Finset.card_bij (fun (z : H) _ => (z : G))
+         · intro z hz
+           exact Finset.mem_filter.mpr ⟨Finset.mem_univ _, (Subgroup.mem_centralizer_singleton_iff.mp z.property).symm.eq,
+             congrArg Subtype.val (Finset.mem_filter.mp hz).2⟩
+         · intro _ _ _ _ eq
+           exact Subtype.ext eq
+         · intro z hz
+           obtain ⟨comm, conj⟩ := (Finset.mem_filter.mp hz).2
+           exact ⟨⟨z, Subgroup.mem_centralizer_singleton_iff.mpr (Eq.symm comm)⟩,
+             Finset.mem_filter.mpr ⟨Finset.mem_univ _, Subtype.ext conj⟩, rfl⟩
+
+variable [CharZero k]
 
 /-- Column orthogonality in a centralizer, with no hypothesis on the second argument. -/
 theorem col_orth' (c : C) (w w' : G) (hw : Commute (X.rep c) w) :
@@ -493,15 +668,99 @@ def toricCode : CentralizerCharacters (Multiplicative (ZMod 2)) ℚ (Multiplicat
     intro c r z w _
     rw [mul_comm z w, mul_inv_cancel_right]
   inv_star := by decide
-  col_orth := by
-    have key : ∀ c w w' : Multiplicative (ZMod 2),
-        ∑ r : Multiplicative (ZMod 2),
-          (if r = 1 ∨ w = 1 then (1 : ℤ) else -1) * (if r = 1 ∨ w' = 1 then (1 : ℤ) else -1) =
-        (#{z : Multiplicative (ZMod 2) | id c * z = z * id c ∧ z * w * z⁻¹ = w'} : ℤ) := by
-      decide
-    intro c w w' _ _
-    have e := congrArg (Int.cast : ℤ → ℚ) (key c w w')
-    push_cast at e
-    simpa using e
+  table c := {
+    cls := fun w => w.val
+    rep := fun w => ⟨w, Subgroup.mem_centralizer_singleton_iff.mpr (Commute.all _ _)⟩
+    classOf := fun _ => IsConj.refl _
+    complete := fun _ _ h => congrArg Subtype.val (isConj_iff_eq.mp h)
+    rowOrth := by
+      intro i j
+      let H := Multiplicative (ZMod 2)
+      let e : Subgroup.centralizer {id c} ≃ H := {
+        toFun := Subtype.val
+        invFun := fun g => ⟨g, Subgroup.mem_centralizer_singleton_iff.mpr (Commute.all _ _)⟩
+        left_inv := fun _ => rfl
+        right_inv := fun _ => rfl
+      }
+      have key : ∀ i j : H, ∑ g : H,
+          (if i = 1 ∨ g = 1 then (1 : ℤ) else -1) * (if j = 1 ∨ g⁻¹ = 1 then 1 else -1) =
+          if i = j then 2 else 0 := by decide
+      have eq := congrArg (Int.cast : ℤ → ℚ) (key i j)
+      push_cast at eq
+      rw [Nat.card_congr e, show Nat.card H = 2 by rw [Nat.card_eq_fintype_card]; decide,
+        ← e.symm.sum_comp]
+      change (2 : ℚ)⁻¹ * (∑ g : H, (if i = 1 ∨ g = 1 then 1 else -1) *
+        (if j = 1 ∨ g⁻¹ = 1 then 1 else -1)) = _
+      by_cases h : i = j <;> simp_all
+  }
+
+section RepresentationIndices
+
+variable {H V W U : Type*} [Group H]
+    [AddCommGroup V] [Module ℂ V] [FiniteDimensional ℂ V]
+    [AddCommGroup W] [Module ℂ W] [FiniteDimensional ℂ W]
+    [AddCommGroup U] [Module ℂ U] [FiniteDimensional ℂ U]
+
+theorem character_direct_sum (ρ : Representation ℂ H V) (σ : Representation ℂ H W) :
+    (ρ.prod σ).character = ρ.character + σ.character :=
+  funext fun g => LinearMap.trace_prodMap' (ρ g) (σ g)
+
+theorem character_tensor_distrib (ρ : Representation ℂ H V) (σ : Representation ℂ H W)
+    (τ : Representation ℂ H U) :
+    (ρ.tprod (σ.prod τ)).character = ((ρ.tprod σ).prod (ρ.tprod τ)).character := by
+  simp [character_direct_sum, mul_add]
+
+variable {B : Type*} [Ring B] [Algebra ℂ B]
+
+noncomputable def operatorTensor (f : V →ₗ[ℂ] B) (h : W →ₗ[ℂ] B) :
+    TensorProduct ℂ V W →ₗ[ℂ] B := (LinearMap.mul' ℂ B).comp (TensorProduct.map f h)
+
+theorem operatorTensor_equivariant (act : H →* (B ≃ₐ[ℂ] B))
+    (ρ : Representation ℂ H V) (σ : Representation ℂ H W) (f : V →ₗ[ℂ] B) (h : W →ₗ[ℂ] B)
+    (hf : ∀ g v, f (ρ g v) = act g (f v)) (hh : ∀ g w, h (σ g w) = act g (h w))
+    (g : H) (z : TensorProduct ℂ V W) :
+    operatorTensor f h ((ρ.tprod σ) g z) = act g (operatorTensor f h z) := by
+  induction z using TensorProduct.induction_on with
+  | zero => simp
+  | tmul v w => simp [operatorTensor, hf, hh]
+  | add _ _ hv hw => simp only [map_add, hv, hw]
+
+open scoped Pointwise in
+theorem operatorTensor_range (f : V →ₗ[ℂ] B) (h : W →ₗ[ℂ] B) :
+    LinearMap.range (operatorTensor f h) = LinearMap.range f * LinearMap.range h := by
+  apply le_antisymm
+  · rintro _ ⟨z, rfl⟩
+    induction z using TensorProduct.induction_on with
+    | zero => simp
+    | tmul v w =>
+      exact Submodule.mul_mem_mul (LinearMap.mem_range_self f v) (LinearMap.mem_range_self h w)
+    | add _ _ hv hw => simpa only [map_add] using Submodule.add_mem _ hv hw
+  · apply Submodule.mul_le.mpr
+    rintro _ ⟨v, rfl⟩ _ ⟨w, rfl⟩
+    exact ⟨TensorProduct.tmul ℂ v w, rfl⟩
+
+end RepresentationIndices
+
+theorem selection_of_character_sum_zero {H V W : Type*} [Group H] [Fintype H]
+    [AddCommGroup V] [Module ℂ V] [FiniteDimensional ℂ V]
+    [AddCommGroup W] [Module ℂ W] [FiniteDimensional ℂ W]
+    (ρ : Representation ℂ H V) (σ : Representation ℂ H W)
+    (h : ∑ g, σ.character g * ρ.character g⁻¹ = 0)
+    (f : Representation.IntertwiningMap ρ σ) : f = 0 := by
+  let : Invertible (Nat.card H : ℂ) := invertibleOfNonzero (by exact_mod_cast Nat.card_pos.ne')
+  have eq := Representation.card_inv_mul_sum_char_mul_char_eq_finrank ρ σ
+  rw [h, mul_zero] at eq
+  exact (finrank_zero_iff_forall_zero.mp (by exact_mod_cast eq.symm)) f
+
+theorem selection_matrix_element {H V W U : Type*} [Group H] [Fintype H]
+    [AddCommGroup V] [Module ℂ V] [FiniteDimensional ℂ V]
+    [AddCommGroup W] [Module ℂ W] [FiniteDimensional ℂ W]
+    [AddCommGroup U] [Module ℂ U] [FiniteDimensional ℂ U]
+    (ket : Representation ℂ H V) (op : Representation ℂ H W) (out : Representation ℂ H U)
+    (h : ∑ g, out.character g * (op.character g⁻¹ * ket.character g⁻¹) = 0)
+    (action : Representation.IntertwiningMap (Representation.tprod op ket) out)
+    (bra : U →ₗ[ℂ] ℂ) (O : W) (ψ : V) : bra (action (TensorProduct.tmul ℂ O ψ)) = 0 := by
+  rw [selection_of_character_sum_zero _ out (by simpa [Representation.char_tensor] using h) action]
+  simp
 
 end WeylLib

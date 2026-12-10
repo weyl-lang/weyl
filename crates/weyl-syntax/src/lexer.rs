@@ -355,8 +355,9 @@ pub fn lex(src: &str) -> Vec<LexToken<'_>> {
             continue;
         }
 
-        // 10b. Vulgar fractions (`spin-½`, `spin-³⁄₂` is spelled with digits) are numbers.
-        if matches!(first, '½' | '⅓' | '⅔' | '¼' | '¾' | '⅕' | '⅙' | '⅛') {
+        // 10b. Vulgar fractions (`spin-½`, `spin-³⁄₂` is spelled with digits) are numbers, and
+        // so is `∞`, the limit point of a positive-integer parameter (`at J = ∞`).
+        if matches!(first, '∞' | '½' | '⅓' | '⅔' | '¼' | '¾' | '⅕' | '⅙' | '⅛') {
             pos += first.len_utf8();
             tokens.push(LexToken {
                 kind: TokenKind::Number,
@@ -369,7 +370,12 @@ pub fn lex(src: &str) -> Vec<LexToken<'_>> {
 
         // 11. Identifiers & keywords
         if is_weyl_ident_start(first) {
-            pos += first.len_utf8();
+            // Proper name of the group-cohomology fixed point in the surface grammar.
+            if src[start..].starts_with("Levin–Gu") {
+                pos += "Levin–Gu".len();
+            } else {
+                pos += first.len_utf8();
+            }
             while pos < len {
                 let c = src[pos..].chars().next().unwrap();
                 if is_weyl_ident_continue(c) {

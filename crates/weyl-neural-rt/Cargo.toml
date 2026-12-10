@@ -5,11 +5,14 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+wgpu.workspace = true
+bytemuck = "1"
 serde.workspace = true
 # Model files must reproduce predictions bit for bit.
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 thiserror.workspace = true
 weyl-num = { path = "../weyl-num" }
+weyl-rep = { path = "../weyl-rep" }
 weyl-types = { path = "../weyl-types" }
 ort = { workspace = true, optional = true }
 

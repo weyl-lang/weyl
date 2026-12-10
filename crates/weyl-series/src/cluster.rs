@@ -1764,6 +1764,152 @@ pub fn delta_q_values(
     Ok(out.into_iter().collect())
 }
 
+/// The `ΔQ` of a model as physical energies affine in one positive-integer parameter of
+/// `H₀`, for the `J → ∞` reconstruction ([`crate::jlimit`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntegerFamily {
+    pub param: SmolStr,
+    /// Every `ΔQ` a single perturbation operator can cause, as `a + b·param`.
+    pub delta_q: Vec<crate::jlimit::LinForm>,
+    /// The excitation energy `2w_t` of every `H₀` term the perturbation can toggle.
+    pub term_energies: Vec<crate::jlimit::LinForm>,
+}
+
+/// Read [`IntegerFamily`] off the strip instantiated at `param = 1, 2, 3` (the other
+/// integers at `roles.fixed`). Everything but the `H₀` weights must be the same at the three
+/// points (so the amplitudes do not depend on `param`), and every weight the perturbation
+/// can excite must be affine in `param`: the SIR coefficients are polynomials affine in each
+/// integer parameter, and the third point checks it.
+pub fn integer_family(
+    sir: &SirModel,
+    lattice: &Lattice,
+    roles: &ParamRoles,
+    param: &str,
+) -> Result<IntegerFamily, ClusterError> {
+    use crate::jlimit::LinForm;
+    if !roles.integers.iter().any(|p| p == param) {
+        return Err(ClusterError::Unsupported(format!(
+            "`{param}` is not a positive-integer parameter of the model"
+        )));
+    }
+    // The three-point checks below only sample: a coefficient `(param − 1)(param − 2)(param − 3)`
+    // agrees with a constant there. Affinity in `param`, and the perturbation's independence
+    // of it, are therefore read off the symbolic coefficients first.
+    for t in &sir.terms {
+        for (mono, _) in &t.coeff.terms {
+            if mono.keys().any(|v| roles.zeroed.contains(v)) {
+                continue;
+            }
+            let degree = mono.get(param).copied().unwrap_or(0);
+            if degree == 0 {
+                continue;
+            }
+            if mono.keys().any(|v| roles.vars.contains(v)) {
+                return Err(ClusterError::ParameterDependence(format!(
+                    "the perturbation coefficient of `{}` contains `{param}`; the `{param} → ∞` limit needs the perturbation independent of it",
+                    t.name
+                )));
+            }
+            if degree > 1 {
+                return Err(ClusterError::Coefficient {
+                    template: t.name.clone(),
+                    reason: format!("the unperturbed weight is not affine in `{param}`"),
+                });
+            }
+        }
+    }
+    let size = StripSize::for_order(sir, roles, 2);
+    let mut at = roles.fixed.clone().unwrap_or_default();
+    for p in &roles.integers {
+        at.entry(p.clone()).or_insert(1);
+    }
+    let mut points = Vec::new();
+    for j in 1..=3i64 {
+        at.insert(SmolStr::new(param), j);
+        let mut r = roles.clone();
+        r.fixed = Some(at.clone());
+        let strip = StripModel::instantiate(sir, lattice, &r, &at, size)?;
+        let (dyn_, _) = Dynamics::new(&strip, roles.vars.len())?;
+        points.push((strip, dyn_));
+    }
+    let (s1, d1) = &points[0];
+    let dep = |what: &str| {
+        ClusterError::ParameterDependence(format!(
+            "{what} changes with `{param}`; the `{param} → ∞` limit needs the perturbation independent of it"
+        ))
+    };
+    for (s, d) in &points[1..] {
+        if s.v != s1.v {
+            return Err(dep("a perturbation coefficient"));
+        }
+        if s.h0.len() != s1.h0.len()
+            || s.h0
+                .iter()
+                .zip(&s1.h0)
+                .any(|(a, b)| a.phase != b.phase || a.word != b.word)
+            || d.terms.len() != d1.terms.len()
+        {
+            return Err(dep("an unperturbed term"));
+        }
+    }
+    let touched: Vec<bool> = (0..d1.terms.len())
+        .map(|t| d1.ops.iter().any(|op| op.affected.contains(&t)))
+        .collect();
+    let mut energy = vec![LinForm::ZERO; d1.terms.len()];
+    let mut term_energies = Vec::new();
+    for (t, &hit) in touched.iter().enumerate() {
+        if !hit {
+            continue;
+        }
+        let e: Vec<i64> = points
+            .iter()
+            .map(|(_, d)| d.epsilon_0 * d.terms[t].cost)
+            .collect();
+        let b = e[1] - e[0];
+        if e[2] - e[1] != b {
+            return Err(ClusterError::Coefficient {
+                template: s1.h0_templates[d1.terms[t].term_index].clone(),
+                reason: format!("the unperturbed weight is not affine in `{param}`"),
+            });
+        }
+        let f = LinForm::new(e[0] - b, b);
+        if f.sign_large() <= 0 {
+            return Err(ClusterError::Coefficient {
+                template: s1.h0_templates[d1.terms[t].term_index].clone(),
+                reason: format!("the unperturbed weight turns non-positive for large `{param}`"),
+            });
+        }
+        energy[t] = f;
+        term_energies.push(f);
+    }
+    let mut out = std::collections::BTreeSet::new();
+    for op in &d1.ops {
+        let mut sums = vec![LinForm::ZERO];
+        for &t in &op.affected {
+            let c = energy[t];
+            sums = sums
+                .iter()
+                .flat_map(|s| {
+                    [
+                        LinForm::new(s.a + c.a, s.b + c.b),
+                        LinForm::new(s.a - c.a, s.b - c.b),
+                    ]
+                })
+                .collect();
+            sums.sort_unstable();
+            sums.dedup();
+        }
+        out.extend(sums);
+    }
+    term_energies.sort_unstable();
+    term_energies.dedup();
+    Ok(IntegerFamily {
+        param: SmolStr::new(param),
+        delta_q: out.into_iter().collect(),
+        term_energies,
+    })
+}
+
 /// One order's exactly reconstructed matrix elements: `values[target · n_mono + monomial]`
 /// is the coefficient of that monomial in the element to that target.
 struct OrderOutput {

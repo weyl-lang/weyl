@@ -105,7 +105,7 @@ impl Fixture {
         let report = CompileSession::from_source("toric_boundary.weyl", TORIC)
             .run_pipeline_with(&plan, weyl_mcp::SessionBudget::default())
             .unwrap();
-        let at_j2 = |s: &&weylc::NamedSeries| s.fixed.get("J") == Some(&2);
+        let at_j2 = |s: &&weylc::NamedSeries| s.fixed.get("J").and_then(|v| v.value()) == Some(2);
         let gap = report
             .series
             .iter()
@@ -520,15 +520,7 @@ fn the_oracles_own_eigenvalues_round_trip_through_the_external_protocol() {
         report.energies[0].blocks[0].dimension, report.energies[1].blocks[0].dimension,
         "the rays reduce differently"
     );
-    // The oracle's record names neither the model nor reference overlaps; an external
-    // solver must give both.
-    let bare = report.energies.clone();
-    assert!(bare.iter().all(|d| d.model.is_null()));
-    assert!(
-        reason(&EdOracle.check_external(&claim, &bare, &budget()).0)
-            .contains("is not the exported one")
-    );
-    let docs = as_external(&claim, &bare);
+    let docs = report.energies.clone();
     let (both, both_report) = EdOracle.check_external(&claim, &docs, &budget());
     assert_eq!(both, Verdict::Pass);
     assert_eq!(both_report.unwrap().sectors, report.sectors);
@@ -548,7 +540,7 @@ fn the_oracles_own_eigenvalues_round_trip_through_the_external_protocol() {
     if let Claim::ExactDiagonalization(request) = &mut claim {
         request.rays.truncate(1);
     }
-    let energies = as_external(&claim, &report.energies[..1]).remove(0);
+    let energies = report.energies[0].clone();
     assert_eq!(energies.schema, weyl_oracle::protocol::ENERGIES_SCHEMA);
     assert_eq!(energies.blocks.len(), 3);
     for block in &energies.blocks {
@@ -637,30 +629,6 @@ fn the_oracles_own_eigenvalues_round_trip_through_the_external_protocol() {
     let mut wrong = energies.clone();
     wrong.blocks[2].energies[2].reference_overlap = Some(f64::NAN);
     assert!(check(wrong).contains("outside [0, 1]"));
-}
-
-/// The oracle's own eigenvalues dressed as an external solver must hand them back: with
-/// the exported model of each ray and a reference overlap for every eigenvalue. The
-/// overlap stated, 1, is a stand-in: only its presence and range are checked here, and the
-/// QuSpin test exercises the real value.
-fn as_external(claim: &Claim, docs: &[ExternalEnergies]) -> Vec<ExternalEnergies> {
-    let exported = EdOracle.export_external(claim).unwrap();
-    assert_eq!(exported.len(), docs.len());
-    docs.iter()
-        .zip(&exported)
-        .map(|(doc, model)| {
-            let mut doc = doc.clone();
-            doc.model = weyl_oracle::protocol::MODEL_KEYS
-                .iter()
-                .map(|&k| (k.to_string(), model[k].clone()))
-                .collect::<serde_json::Map<_, _>>()
-                .into();
-            for e in doc.blocks.iter_mut().flat_map(|b| &mut b.energies) {
-                e.reference_overlap = Some(1.0);
-            }
-            doc
-        })
-        .collect()
 }
 
 fn claim_rays(claim: &Claim) -> usize {
