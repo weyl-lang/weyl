@@ -108,8 +108,10 @@ implemented with a *Draft* badge.
 
 ## Install
 
-Prebuilt `weylc` for Linux (x86_64, aarch64; static), macOS (Apple silicon, Intel) and
-Windows (x86_64):
+Prebuilt `weylc` is available for GNU/Linux (x86_64 and aarch64), macOS (Apple
+silicon and Intel) and Windows (x86_64). Linux binaries dynamically link against
+glibc, BLAS and LAPACK. On Debian or Ubuntu, install the runtime libraries with
+`sudo apt install libblas3 liblapack3` before running the installer.
 
 ```console
 $ curl -fsSL https://www.weyl-lang.org/install.sh | sh        # macOS, Linux
@@ -158,11 +160,41 @@ Set `WEYL_LAPACK_LIB_DIR` for libraries outside the default search path.
 
 Run `weylc help` for the full list.
 
-`weylc run FILE --order N` limits both cluster and SW expansions. Add `--json` for a
-single object with `ok`, `exact`, `pipeline` and `diagnostics`. The exact stage includes
-its own status, rendered output and diagnostics. The pipeline includes computed series,
-effective operators, observables, spectral errors, verdicts and telemetry. Failure in
-either stage gives a nonzero exit status.
+`weylc run FILE --order N` limits both cluster and SW expansions. If a comparison
+requests a higher order than the expansion reached, agreement on the computed prefix
+gives `Inconclusive`. A discrepancy in that prefix still fails the comparison.
+
+| Exit code | JSON `status` | Meaning |
+|---|---|---|
+| 0 | `completed` | Execution finished and all requested comparisons passed |
+| 1 | `failed` | Compilation, execution or a comparison failed |
+| 2 | `pending` or `inconclusive` | Work remains or a requested comparison was undecided |
+
+Use `--json` to read `ok`, `status`, `verification`, `pending`, `exact`, `pipeline`
+and `diagnostics`. Only `completed` sets `ok` to true. A run without comparisons can
+complete with `verification` set to `not_requested`. The pipeline retains partial
+series, effective operators, observables, spectral errors, verdicts and telemetry.
+
+For pCUT, each declared vacuum density uses its own energy offset. With no density
+declaration the reported series is `(E₀(x) − E₀(0)) / L`, with zero constant term.
+The free-fermion comparison uses the same energy reference. Each dispersion has
+its own hopping coefficients and its own reconstruction of ω(π).
+
+In finite-cylinder comparisons, the vacuum has `k = 0`. Use `k` in the one-particle
+sector for all evaluated momenta, or specify `k = 0` or `k = π` to select one.
+π requires an even circumference. Wilson-loop eigenvalues must be +1 or −1.
+An unavailable sector or invalid eigenvalue gives `Inconclusive`.
+
+The ED residual test samples n independent directions and their pairwise midpoints,
+giving n(n+1)/2 rays for n parameters. These directions separate homogeneous quadratic
+polynomials in exact arithmetic. A numerical `Pass` reports agreement on the sampled
+rays. Higher-degree errors can vanish on all of them. For additional directions,
+set `oracle.ed` parameter `rays` to the full list of rational vectors to use.
+
+`spin_exchange` extracts the pair coefficients from single-spin transitions and
+checks the squared norm of the remaining operator exactly on the singly occupied
+subspace. It counts spectator spin configurations analytically, so memory scales
+with distinct local transitions and site pairs.
 
 With the `mlir` build feature, compile numerical kernels to a shared library:
 

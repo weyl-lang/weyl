@@ -703,6 +703,7 @@ impl Pass for SwSpectrumOraclePass {
             (_, Verdict::Fail(d)) => Verdict::Fail(d),
             (v, _) => v,
         };
+        let verdict = crate::pass::comparison_verdict(verdict, p.order, effective.order);
         let numerical = if p.reference.to_lowercase().contains("exact diagonalization") {
             let result = (|| -> Result<_, String> {
                 let (_, point) = p

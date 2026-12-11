@@ -34,14 +34,14 @@ fn every_scheduler_publishes_the_same_results() {
         vec![
             vec![
                 step("cluster.eval", json!({ "order": 6, "alt_order": 4 })),
-                step("oracle.ed", json!({ "size_l": 3 })),
+                step("oracle.ed", json!({ "size_l": 3, "order": 4 })),
             ],
             vec![
                 step(
                     "cluster.eval",
                     json!({ "order": 6, "alt_order": 4, "primes": 6, "shard": "by_cluster_length" }),
                 ),
-                step("oracle.ed", json!({ "size_l": 7 })),
+                step("oracle.ed", json!({ "size_l": 7, "order": 4 })),
             ],
         ],
     );
@@ -146,7 +146,7 @@ fn the_design_action_runs_and_its_statements_about_the_model_are_checked() {
         ])
     };
     let result = submit(&mut session, plan(json!([-2, 0, 2]), 2, 8));
-    assert_eq!(result["status"], "completed", "{result}");
+    assert_eq!(result["status"], "inconclusive", "{result}");
     let ff = result["verdicts"]
         .as_array()
         .unwrap()

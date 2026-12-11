@@ -8,11 +8,9 @@ define H_dw ≔ LevinWen(Vec_ℤ₂^ω, Λ)
 define H_spt ≔ SPT(ℤ₂, ω)
 -- The bulk symmetry is on-site; the edge action derived from ω is CZX (up to on-site Z).
 define U_edge ≔ EdgeSymmetry(ω, 4)
-define ψ ≔ trivialization of ω on K
 
 claim ω ~ ω
 claim boundary K admissible for D^ω(ℤ₂)
-claim ∂Λ condenses (K, ψ)
 claim H_dw : Hermitian
 claim all terms of H_dw commute
 claim dim ground space of H_dw = 4

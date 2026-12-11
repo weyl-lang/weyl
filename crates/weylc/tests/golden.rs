@@ -145,14 +145,18 @@ fn golden_session_replays_byte_for_byte() {
 
     let results = check(&stem);
     assert_eq!(results.len(), 3);
-    // Both schedules were accepted by both oracles and published the same series.
     for r in &results[..2] {
-        assert_eq!(r["status"], "completed");
+        assert_eq!(r["status"], "inconclusive");
         let verdicts = r["verdicts"].as_array().unwrap();
         assert_eq!(verdicts.len(), 2, "{verdicts:?}");
+        assert_eq!(verdicts[0]["oracle"], "oracle.free_fermion");
+        assert_eq!(verdicts[0]["verdict"], "pass");
+        assert_eq!(verdicts[1]["oracle"], "oracle.ed");
+        assert_eq!(verdicts[1]["verdict"], "inconclusive");
+        let reason = verdicts[1]["reason"].as_str().unwrap();
         assert!(
-            verdicts.iter().all(|v| v["verdict"] == "pass"),
-            "{verdicts:?}"
+            reason.contains("order 10") && reason.contains("order 4"),
+            "{reason}"
         );
     }
     assert_eq!(results[0]["series"], results[1]["series"]);

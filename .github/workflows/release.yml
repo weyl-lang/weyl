@@ -26,9 +26,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # musl: one static binary that runs on any Linux, including old cluster glibc.
-          - { target: x86_64-unknown-linux-musl, os: ubuntu-24.04, archive: tar.gz }
-          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm, archive: tar.gz }
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-24.04, archive: tar.gz }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm, archive: tar.gz }
           - { target: aarch64-apple-darwin, os: macos-15, archive: tar.gz }
           - { target: x86_64-apple-darwin, os: macos-15, archive: tar.gz, cross: true }
           - { target: x86_64-pc-windows-msvc, os: windows-2025, archive: zip }
@@ -55,9 +54,9 @@ jobs:
           rustup default stable
           rustup target add ${{ matrix.target }}
 
-      - name: Install musl tools
-        if: contains(matrix.target, 'musl')
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+      - name: Install BLAS and LAPACK
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libblas-dev liblapack-dev
 
       - name: Build weylc
         shell: bash

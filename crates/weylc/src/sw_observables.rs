@@ -9,14 +9,16 @@ use weyl_hir::{
 use weyl_num::Rational as Q;
 use weyl_syntax::{DiagCode, Diagnostic};
 
-type SparseColumns = Vec<BTreeMap<usize, Q>>;
+type Transitions = BTreeMap<u64, BTreeMap<u64, Q>>;
 
 fn q(n: i64) -> Q {
     Q::from_i64(n)
 }
 
-fn occupation(spin: usize, sites: usize) -> u64 {
-    (0..sites).map(|i| 1 << (2 * i + ((spin >> i) & 1))).sum()
+const UP: u64 = 0x5555_5555_5555_5555;
+
+fn opposite(bits: u64) -> u64 {
+    ((bits & UP) << 1) | ((bits >> 1) & UP)
 }
 
 fn act(term: &FermiTerm, mut state: u64) -> Option<(u64, i64)> {
@@ -40,73 +42,88 @@ fn act(term: &FermiTerm, mut state: u64) -> Option<(u64, i64)> {
     Some((state, sign))
 }
 
-fn project(terms: &[FermiTerm], sites: usize) -> Result<SparseColumns, String> {
-    let states: Vec<u64> = (0..1 << sites).map(|s| occupation(s, sites)).collect();
-    let indices: BTreeMap<_, _> = states.iter().copied().zip(0..).collect();
-    let mut columns = Vec::with_capacity(states.len());
-    for state in &states {
-        let mut images: BTreeMap<u64, Q> = BTreeMap::new();
-        for term in terms {
-            if !term.im.is_zero() {
-                return Err("unexpected imaginary exchange coefficient".into());
-            }
-            if let Some((image, sign)) = act(term, *state) {
-                let value = images.entry(image).or_insert_with(Q::zero);
-                *value = value.clone() + q(sign) * term.re.clone();
-            }
-        }
-        let mut column = BTreeMap::new();
-        for (image, value) in images.into_iter().filter(|(_, v)| !v.is_zero()) {
-            if let Some(&row) = indices.get(&image) {
-                column.insert(row, value);
-            } else {
-                return Err("effective Hamiltonian leaves the singly occupied subspace".into());
-            }
-        }
-        columns.push(column);
-    }
-    Ok(columns)
+fn accumulate(map: &mut Transitions, change: u64, required: u64, value: Q) {
+    let entry = map
+        .entry(change)
+        .or_default()
+        .entry(required)
+        .or_insert_with(Q::zero);
+    *entry = &*entry + &value;
 }
 
-fn exchanges(columns: &SparseColumns, sites: usize) -> Result<Vec<Q>, String> {
-    let pairs: Vec<(usize, usize)> = (0..sites)
-        .flat_map(|i| (i + 1..sites).map(move |j| (i, j)))
-        .collect();
-    // Each single-spin-flip matrix element is J_ij / 2.
-    let half_couplings: Vec<Q> = pairs
-        .iter()
-        .map(|(i, j)| {
-            columns[1 << j]
-                .get(&(1 << i))
-                .cloned()
-                .unwrap_or_else(Q::zero)
-        })
-        .collect();
-    let active: Vec<_> = pairs
-        .iter()
-        .zip(&half_couplings)
-        .filter(|(_, half)| !half.is_zero())
-        .map(|(&(i, j), half)| ((1usize << i) | (1usize << j), half))
-        .collect();
-    for (state, column) in columns.iter().enumerate() {
-        let mut expected = BTreeMap::new();
-        let mut diagonal = Q::zero();
-        for &(mask, half) in &active {
-            if (state & mask).count_ones() == 1 {
-                diagonal = diagonal - half.clone();
-                expected.insert(state ^ mask, half.clone());
+fn project(terms: &[FermiTerm], sites: usize) -> Result<Transitions, String> {
+    let mut map = Transitions::new();
+    let polarized = UP >> (64 - 2 * sites);
+    for term in terms {
+        if !term.im.is_zero() {
+            return Err("unexpected imaginary exchange coefficient".into());
+        }
+        let mask = |modes: &[u32]| modes.iter().fold(0u64, |bits, m| bits | (1u64 << m));
+        let removed = mask(&term.annihilate);
+        let added = mask(&term.create);
+        let required = removed | opposite(added & !removed);
+        if required & opposite(required) != 0 {
+            continue;
+        }
+        let state = required | (polarized & !opposite(required));
+        if let Some((image, sign)) = act(term, state) {
+            accumulate(&mut map, image ^ state, required, q(sign) * term.re.clone());
+        }
+    }
+    Ok(map)
+}
+
+fn squared_norm(entries: &BTreeMap<u64, Q>, sites: usize) -> Q {
+    let mut norm = Q::zero();
+    for (&a, x) in entries {
+        if x.is_zero() {
+            continue;
+        }
+        for (&b, y) in entries.range(..=a) {
+            if opposite(a) & b != 0 || y.is_zero() {
+                continue;
             }
+            let free = sites - (a | b).count_ones() as usize;
+            let weight = (if a == b { 1i64 } else { 2 }) << free;
+            norm = norm + (x * y) * q(weight);
         }
-        if !diagonal.is_zero() {
-            expected.insert(state, diagonal);
+    }
+    norm
+}
+
+fn exchanges(mut map: Transitions, sites: usize) -> Result<Vec<Q>, String> {
+    let mut couplings = Vec::new();
+    for i in 0..sites {
+        for j in i + 1..sites {
+            let antiparallel = (1u64 << (2 * i)) | (2u64 << (2 * j));
+            let change = antiparallel | opposite(antiparallel);
+            let state = UP ^ (3u64 << (2 * j));
+            let half = map
+                .get(&change)
+                .into_iter()
+                .flat_map(|entries| entries.iter())
+                .filter(|(required, _)| **required & state == **required)
+                .fold(Q::zero(), |sum, (_, value)| &sum + value);
+            if !half.is_zero() {
+                for spins in [antiparallel, opposite(antiparallel)] {
+                    accumulate(&mut map, change, spins, -half.clone());
+                    accumulate(&mut map, 0, spins, half.clone());
+                }
+            }
+            couplings.push(q(2) * half);
         }
-        if expected != *column {
+    }
+    for (change, entries) in map {
+        if !squared_norm(&entries, sites).is_zero() {
+            if opposite(change) != change {
+                return Err("effective Hamiltonian leaves the singly occupied subspace".into());
+            }
             return Err(
                 "projected operator is not the extracted sum of J_ij (S_i.S_j - 1/4)".into(),
             );
         }
     }
-    Ok(half_couplings.into_iter().map(|half| q(2) * half).collect())
+    Ok(couplings)
 }
 
 fn diagnostic(message: impl Into<String>) -> Diagnostic {
@@ -136,12 +153,14 @@ fn request(hir: &HirModule, args: &[ExprId]) -> Result<(String, usize, usize, u8
     };
     let (i, j, order) = (integer(args[1])?, integer(args[2])?, integer(args[3])?);
     let sites = model.modes.len() / 2;
-    if model.spin.as_ref().is_none_or(|s| {
-        s.doublets
-            != (0..sites as u32)
-                .map(|i| (2 * i, 2 * i + 1))
-                .collect::<Vec<_>>()
-    }) {
+    if !(2..=32).contains(&sites)
+        || model.spin.as_ref().is_none_or(|s| {
+            s.doublets
+                != (0..sites as u32)
+                    .map(|i| (2 * i, 2 * i + 1))
+                    .collect::<Vec<_>>()
+        })
+    {
         return Err(
             "spin_exchange requires one declared spin doublet per site in site order".into(),
         );
@@ -238,8 +257,9 @@ impl Evaluator<'_> {
                         .iter()
                         .find(|(e, _)| e == &[order])
                         .map_or(&[][..], |(_, t)| t.as_slice());
-                    let columns = project(terms, sites)?;
-                    self.cache.insert(key.clone(), exchanges(&columns, sites)?);
+                    let transitions = project(terms, sites)?;
+                    self.cache
+                        .insert(key.clone(), exchanges(transitions, sites)?);
                 }
                 let index = (0..sites)
                     .flat_map(|a| (a + 1..sites).map(move |b| (a, b)))

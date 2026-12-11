@@ -143,6 +143,47 @@ impl Cyclotomic {
         &self.coeffs
     }
 
+    pub fn is_positive_real(&self) -> bool {
+        if let Some(value) = self.as_rational() {
+            return value > Rational::zero();
+        }
+        if self.conj() != *self {
+            return false;
+        }
+        let two = Rational::from_i64(2);
+        let square = Rational::from_u64(u64::from(self.n).pow(2));
+        let mut lower = &two - &(&Rational::from_i64(40) / &square);
+        let mut upper = &two - &(&Rational::from_i64(16) / &square);
+        let slope_bound = self
+            .coeffs
+            .iter()
+            .enumerate()
+            .fold(Rational::zero(), |sum, (k, c)| {
+                &sum + &(&c.abs() * &Rational::from_u64((k as u64).pow(2)))
+            });
+        loop {
+            let x = &(&lower + &upper) / &two;
+            let mut value = Rational::zero();
+            let (mut previous, mut current) = (x.clone(), two.clone());
+            for c in &self.coeffs {
+                value = &value + &(c * &current);
+                (previous, current) = (current.clone(), &(&x * &current) - &previous);
+            }
+            if value.abs() > &slope_bound * &(&upper - &x) {
+                return value > Rational::zero();
+            }
+            let (mut prev, mut sine) = (Rational::zero(), Rational::one());
+            for _ in 1..self.n {
+                (prev, sine) = (sine.clone(), &(&x * &sine) - &prev);
+            }
+            match sine.cmp(&Rational::zero()) {
+                std::cmp::Ordering::Greater => lower = x,
+                std::cmp::Ordering::Less => upper = x,
+                std::cmp::Ordering::Equal => return value > Rational::zero(),
+            }
+        }
+    }
+
     pub fn is_zero(&self) -> bool {
         self.coeffs.iter().all(Rational::is_zero)
     }

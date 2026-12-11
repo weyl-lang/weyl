@@ -21,14 +21,14 @@ pub struct CohomologyProgram {
 #[derive(Default)]
 pub(crate) struct Context {
     cocycles: BTreeMap<String, (FinGroup, GroupCohomology, NCocycle)>,
-    doubles: BTreeMap<String, Arc<TwistedQuantumDouble>>,
+    boundary_actions: BTreeMap<String, Vec<BoundaryAction>>,
     pub(crate) orders: BTreeMap<String, ModularOrder>,
     gauged_models: BTreeMap<String, Arc<StringNet>>,
     model_sites: BTreeMap<String, String>,
     vertex_models: BTreeMap<String, VertexModel>,
     boundary_terms: BTreeMap<String, Arc<weyl_topo::gauge::SubgroupBoundary>>,
     boundaries: BTreeMap<String, String>,
-    surfaces: std::collections::BTreeSet<String>,
+    surfaces: BTreeMap<String, String>,
     edge_cocycles: BTreeMap<String, (FinGroup, NCocycle)>,
     spts: BTreeMap<String, SptModel>,
     lattices: BTreeMap<String, (u32, u32)>,
@@ -42,6 +42,12 @@ pub(crate) struct Context {
     gsds: BTreeMap<String, Cyclotomic>,
     output: String,
 }
+struct BoundaryAction {
+    bulk: String,
+    subgroup: Vec<u32>,
+    phases: NCocycle,
+}
+
 #[derive(Clone)]
 struct VertexModel {
     site: String,
@@ -95,15 +101,24 @@ impl Context {
                 None => Err("invalid torus extents".into()),
             }
         } else if let Some(rest) = body.strip_prefix("boundaryof") {
-            let lattice = rest.split("at").next().unwrap_or(rest);
-            if !self.surfaces.contains(lattice) && !self.lattices.contains_key(lattice) {
-                Err(format!("unknown lattice {lattice}"))
+            let lattice = rest.split_once("at").map_or(rest, |(site, _)| site);
+            if self.lattices.contains_key(lattice) {
+                Err(format!("closed torus {lattice} has no physical boundary"))
             } else {
+                let geometry = self
+                    .surfaces
+                    .get(lattice)
+                    .ok_or_else(|| format!("unknown lattice {lattice}"))?;
+                if geometry != "onahalf-plane" {
+                    return Err(format!(
+                        "a physical boundary requires a half-plane lattice, got {lattice}"
+                    ));
+                }
                 self.boundaries.insert(name.into(), lattice.into());
                 Ok(())
             }
-        } else if body.starts_with("orientedsquarelattice") {
-            self.surfaces.insert(name.into());
+        } else if let Some(geometry) = body.strip_prefix("orientedsquarelattice") {
+            self.surfaces.insert(name.into(), geometry.into());
             Ok(())
         } else if let Some(g) = body.strip_prefix("finitegroup=") {
             self.group(g).map(|g| {
@@ -180,10 +195,9 @@ impl Context {
             || self.algebras.contains_key(name)
             || self.boundary_terms.contains_key(name)
             || self.boundaries.contains_key(name)
-            || self.surfaces.contains(name)
+            || self.surfaces.contains_key(name)
             || self.orders.contains_key(name)
             || self.cocycles.contains_key(name)
-            || self.doubles.contains_key(name)
             || self.spts.contains_key(name)
             || self.gsds.contains_key(name)
             || self.groups.contains_key(name)
@@ -196,8 +210,7 @@ impl Context {
     fn bind_double(&mut self, name: &str, d: TwistedQuantumDouble) {
         let d = Arc::new(d);
         self.orders
-            .insert(name.to_owned(), ModularOrder::Twisted(d.clone()));
-        self.doubles.insert(name.to_owned(), d);
+            .insert(name.to_owned(), ModularOrder::Twisted(d));
     }
 
     pub(crate) fn order(&self, node: &SyntaxNode) -> Result<ModularOrder, String> {
@@ -319,7 +332,7 @@ impl Context {
             ("Levin-GuSPTonvertices(", true),
         ] {
             if let Some(site) = expr.strip_prefix(prefix).and_then(|s| s.strip_suffix(')')) {
-                if !self.surfaces.contains(site) && !self.lattices.contains_key(site) {
+                if !self.surfaces.contains_key(site) && !self.lattices.contains_key(site) {
                     return Err(format!("unknown lattice {site}"));
                 }
                 return Ok(Some(VertexModel {
@@ -459,7 +472,21 @@ impl Context {
         let theory = DoubleTopoTheory::new(d.group.clone()).map_err(|e| e.message)?;
         let object = theory.inner().multiplicities(&k, &cocycle)?;
         theory.check_lagrangian_algebra(&object)?;
-        let terms = weyl_topo::gauge::SubgroupBoundary::new(d.group.clone(), k, cocycle)?;
+        let action = NCocycle {
+            degree: 2,
+            order: cocycle.order,
+            den: cocycle.den,
+            values: cocycle.values.clone(),
+        };
+        let terms = weyl_topo::gauge::SubgroupBoundary::new(d.group.clone(), k.clone(), cocycle)?;
+        self.boundary_actions
+            .entry(boundary.into())
+            .or_default()
+            .push(BoundaryAction {
+                bulk: bulk.into(),
+                subgroup: k,
+                phases: action,
+            });
         self.boundary_terms.insert(name.into(), Arc::new(terms));
         writeln!(self.output,"{name}: twisted subgroup vertex averages and edge projectors at {boundary}, condensation multiplicities {object:?}").unwrap();
         Ok(())
@@ -652,27 +679,55 @@ impl Context {
                 };
             }
             if let Some((boundary, pair)) = text.split_once("condenses") {
-                let lattice = boundary.strip_prefix('∂').ok_or("expected ∂Λ")?;
-                if !self.lattices.contains_key(lattice) {
-                    return Err("unknown boundary lattice".into());
+                if let Some(lattice) = boundary.strip_prefix('∂')
+                    && self.lattices.contains_key(lattice)
+                {
+                    return Err(format!("closed torus {lattice} has no physical boundary"));
                 }
-                let (k, psi) = pair
+                let actions = self.boundary_actions.get(boundary).ok_or(
+                    "condensation requires boundary terms on a declared physical boundary",
+                )?;
+                let [
+                    BoundaryAction {
+                        bulk,
+                        subgroup,
+                        phases: action,
+                    },
+                ] = actions.as_slice()
+                else {
+                    return Err("ambiguous boundary Hamiltonian".into());
+                };
+                let Some(ModularOrder::Twisted(d)) = self.orders.get(bulk) else {
+                    return Err("unknown boundary bulk".into());
+                };
+                let pair = pair
                     .strip_prefix('(')
                     .and_then(|s| s.strip_suffix(')'))
-                    .and_then(|s| s.split_once(','))
                     .ok_or("expected (K,ψ)")?;
-                if self.doubles.len() != 1 {
-                    return Err("condensation requires one declared D^ω(G)".into());
-                }
-                let d = self.doubles.values().next().unwrap();
+                let args = arguments(pair);
+                let &[k, psi] = args.as_slice() else {
+                    return Err("expected (K,ψ)".into());
+                };
                 let k = self.subgroup(k, &d.group)?;
+                if &k != subgroup {
+                    return Err("claimed subgroup differs from the boundary terms".into());
+                }
                 let zero = NCocycle::trivial(k.len() as u32, 2);
                 let psi = if psi == "0" {
                     &zero
+                } else if let Some((g, _, w)) = self.cocycles.get(psi) {
+                    if g.mul != d.group.subgroup(&k).mul {
+                        return Err("boundary cocycle belongs to another group".into());
+                    }
+                    w
                 } else {
                     self.witnesses.get(psi).ok_or("unknown boundary witness")?
                 };
-                return d.check_boundary(&k, Some(psi));
+                d.check_boundary(&k, Some(psi))?;
+                if !action.same_phases(psi) {
+                    return Err("claimed phases differ from the boundary terms".into());
+                }
+                return Ok(());
             }
             if let Some(ham) = text
                 .strip_prefix("[U_g,")

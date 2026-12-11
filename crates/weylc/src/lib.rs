@@ -50,7 +50,10 @@ mod tests {
             "cluster.eval".into(),
             serde_json::json!({ "order": 6, "alt_order": 5 }),
         );
-        plan.insert("oracle.ed".into(), serde_json::json!({ "size_l": 8 }));
+        plan.insert(
+            "oracle.ed".into(),
+            serde_json::json!({ "size_l": 8, "order": 5 }),
+        );
         let report = session
             .run_pipeline_with(&plan, weyl_mcp::SessionBudget::default())
             .expect("benchmark should compile and run cleanly");

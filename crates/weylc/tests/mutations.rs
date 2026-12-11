@@ -50,6 +50,7 @@ fn layer4(
     let mut e0 = vs.per_cell.clone();
     e0[0] = FreeFermionOracle::exact_e0_coeff(0);
     let mut claims = vec![Claim::FreeFermionGroundEnergy {
+        reference_shift: Rational::zero(),
         observable: "e₀".into(),
         series: series(e0),
     }];

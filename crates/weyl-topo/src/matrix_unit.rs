@@ -187,12 +187,11 @@ impl MatrixUnitOp {
         let idle = u32::try_from(total_sites - self.sites.len()).expect("site count fits u32");
         &diagonal * &Cyclotomic::from_i64(self.n, self.dim.into()).pow(idle)
     }
-    /// A metric must be real, nonsingular, and have one entry per local state.
     fn is_valid_metric(&self, metric: &[Cyclotomic]) -> bool {
         metric.len() == self.dim as usize
             && metric
                 .iter()
-                .all(|c| c.order() == self.n && !c.is_zero() && c.conj() == *c)
+                .all(|c| c.order() == self.n && c.is_positive_real())
     }
     /// `(η_I, η_J)` for the matrix unit `|I⟩⟨J|`, with `η = ⊗_s diag(metric)`.
     fn metric_weights(metric: &[Cyclotomic], term: &[(u32, u32)]) -> (Cyclotomic, Cyclotomic) {
@@ -216,15 +215,14 @@ impl MatrixUnitOp {
     }
     /// The first matrix unit |I⟩⟨J| violating `weight(I) B_IJ = conj(B_JI) weight(J)`,
     /// with configurations spelled on `sites`, a sorted superset of the support, so
-    /// that the callback always sees whole configurations. Weights must be real and
-    /// nonzero; a stored entry whose transpose is absent is a defect in both directions.
+    /// that the callback always sees whole configurations.
     pub fn config_metric_defect(
         &self,
         sites: &[u32],
         weight: impl Fn(&[u32]) -> Cyclotomic,
     ) -> Option<Key> {
         let entries = self.entries_on(sites);
-        let valid = |w: &Cyclotomic| w.order() == self.n && !w.is_zero() && w.conj() == *w;
+        let valid = |w: &Cyclotomic| w.order() == self.n && w.is_positive_real();
         entries
             .iter()
             .find(|(term, coefficient)| {
@@ -465,6 +463,8 @@ mod tests {
         assert!(!f.is_hermitian());
         assert!(f.is_metric_hermitian(&metric));
         assert!(f.is_metric_unitary(&metric));
+        let negative = metric.iter().map(|x| -x).collect::<Vec<_>>();
+        assert!(!f.is_metric_unitary(&negative));
         assert_eq!(f.mul(&f), f.identity_like());
         let second = MatrixUnitOp::from_terms(10, 2, vec![5], f.terms.clone());
         assert!(f.tensor_product(&second).is_metric_hermitian(&metric));

@@ -808,7 +808,7 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
                     if json {
                         println!(
                             "{}",
-                            serde_json::json!({"ok": exact_ok, "exact": exact, "pipeline": null, "diagnostics": diagnostics(&checked.diagnostics)})
+                            serde_json::json!({"ok": exact_ok, "status": if exact_ok { "completed" } else { "failed" }, "verification": if exact_ok { "pass" } else { "failed" }, "pending": [], "exact": exact, "pipeline": null, "diagnostics": diagnostics(&checked.diagnostics)})
                         );
                     }
                     return Ok(if exact_ok {
@@ -825,11 +825,24 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
             }
             match session.run_pipeline_with(&plan, budget) {
                 Ok(report) => {
+                    let status = if exact_ok { report.status() } else { "failed" };
+                    let ok = status == "completed";
                     if json {
+                        let verification = match (exact_ok, exact.is_some(), report.verification())
+                        {
+                            (false, _, _) => "failed",
+                            (true, true, "not_requested") => "pass",
+                            (_, _, result) => result,
+                        };
                         let pipeline = serde_json::to_value(&report)?;
                         println!(
                             "{}",
-                            serde_json::json!({"ok": exact_ok, "exact": exact, "pipeline": pipeline, "diagnostics": diagnostics(&checked.diagnostics)})
+                            serde_json::json!({
+                                "ok": ok, "status": status, "verification": verification,
+                                "pending": report.pending().collect::<Vec<_>>(),
+                                "exact": exact, "pipeline": pipeline,
+                                "diagnostics": diagnostics(&checked.diagnostics)
+                            })
                         );
                     } else {
                         println!("model: {}", report.sir.name);
@@ -900,6 +913,11 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
                             );
                         }
                         for (oracle, verdict) in &report.verdicts {
+                            if oracle == "oracle.ed" && verdict.is_pass() {
+                                println!(
+                                    "ED agreement covers finite-size residuals on the sampled parameter rays."
+                                );
+                            }
                             if oracle == "oracle.sw_spectrum" && verdict.is_pass() {
                                 println!(
                                     "SW checks cover modular trace identities and splitting moments on the sampled parameter rays and H₀ manifolds."
@@ -924,14 +942,19 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
                                 println!("  observed remainder order: {order:.3}");
                             }
                         }
-                        for rec in report.telemetry.iter().filter(|r| r.status == "needs_more") {
+                        for rec in report.pending() {
                             for hint in &rec.hints {
                                 println!("pending [{}]: {hint}", rec.node);
                             }
                         }
+                        if !ok {
+                            println!("run status: {status}");
+                        }
                     }
-                    Ok(if exact_ok {
+                    Ok(if ok {
                         ExitCode::SUCCESS
+                    } else if exact_ok {
+                        ExitCode::from(2)
                     } else {
                         ExitCode::FAILURE
                     })
@@ -944,7 +967,7 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
                         }
                         println!(
                             "{}",
-                            serde_json::json!({"ok": false, "exact": exact, "pipeline": null, "diagnostics": all})
+                            serde_json::json!({"ok": false, "status": "failed", "verification": "failed", "pending": [], "exact": exact, "pipeline": null, "diagnostics": all})
                         );
                     } else {
                         eprint!("{}", session.render_diagnostics(&diags));

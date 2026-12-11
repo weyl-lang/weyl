@@ -8,21 +8,6 @@
 //! F^{s,a'_(i-1),b_i}_{a_i}[a_(i-1),a'_i]; see [`StringNet::loop_block`]. All of this
 //! depends on the face length only, so one [`PlaquetteBlocks`] serves every hexagon.
 //!
-//! **Vertex frames.** The three faces at a vertex read it as three cyclic rotations
-//! ρ(a, b; c) = (b, c̄; ā). As morphisms Ψ^{ab}_c = r(a, b; c) Ψ^{bc̄}_ā with
-//! r(a, b; c) = F^{a b c̄}_1[c, ā] (bend c up with the coevaluation, reassociate, and
-//! close a with the normalized evaluation). [`StringNet::new`] checks r ρ³ = 1, so the
-//! factors relating a face frame to one canonical frame per vertex are well defined.
-//! They are trivial for untwisted Vec_G and essential for twisted Vec_G^ω with
-//! non-self-dual labels, where face-local blocks are idempotent yet fail to commute
-//! without them.
-//!
-//! **Loop values.** A closed s-loop evaluates to d_s = 1 / F^{s s̄ s}_s[1,1], which is
-//! fixed by the gauge rather than chosen: −1 for the double semion and ζ₃^{−s} for
-//! Vec_ℤ₃^ω. Weighting by any other character projects each face onto a nontrivial
-//! flux; the product of all faces on a closed surface then exposes the mismatch as
-//! a phase ε_s^{#faces}, so the error shows only on some tori (2×2 for ℤ₃^ω, odd face
-//! counts for semions).
 use std::collections::{BTreeMap, BTreeSet};
 
 use weyl_canonical::OperatorAlgebra;
@@ -52,6 +37,7 @@ pub struct StringNet {
     pub category: FusionData,
     /// The clockwise loop values d_s, giving B_p = Σ_s d_s B_p^s / Σ_s d_s d_s̄.
     pub dimensions: Vec<Cyclotomic>,
+    bends: Vec<Cyclotomic>,
     pub metric: VertexMetric,
 }
 
@@ -179,27 +165,27 @@ impl Face {
 }
 
 impl StringNet {
-    /// A string net over multiplicity-free fusion data. The loop values are read off the
-    /// associator, d_a = 1 / F^{aāa}_a[1,1] (the value of a clockwise a-loop in this
-    /// gauge), and must form a character of the fusion ring with D² = Σ_a d_a d_ā ≠ 0.
-    /// They are positive only in a symmetric unitary gauge: the double semion has
-    /// d = −1, and Vec_ℤ₃^ω has the phases d_a = ζ₃^{−a}, for which Σ_a d_a² vanishes.
-    /// Vertex rotations must have order three. The configuration metric is trivial;
-    /// see [`Self::with_metric`].
     pub fn new(category: FusionData) -> Result<Self, String> {
         let (n, size) = (category.n, category.simples());
         if category.has_multiplicities() {
             return Err("string-net edges require multiplicity-free fusion data".into());
         }
         let unit = (0, 0, 0);
-        let dimensions = (0..size)
-            .map(|a| {
-                category
-                    .f(a, category.dual(a), a, a, unit, unit)
-                    .inv()
-                    .ok_or_else(|| format!("{} has no nondegenerate evaluation", category.names[a]))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut dimensions = Vec::with_capacity(size);
+        let mut bends = Vec::with_capacity(size);
+        for a in 0..size {
+            let dual = category.dual(a);
+            let zigzag = category.f(a, dual, a, a, unit, unit);
+            let dimension = if category.product(a, dual) == [0] {
+                Cyclotomic::one(n)
+            } else {
+                zigzag.inv().ok_or_else(|| {
+                    format!("{} has no nondegenerate evaluation", category.names[a])
+                })?
+            };
+            bends.push(&zigzag * &dimension);
+            dimensions.push(dimension);
+        }
         for a in 0..size {
             for b in 0..size {
                 let sum = (0..size)
@@ -219,6 +205,7 @@ impl StringNet {
             },
             category,
             dimensions,
+            bends,
         };
         for v in net.vertices() {
             let once = net.rotate(v);
@@ -303,11 +290,10 @@ impl StringNet {
         [b, self.dual(c), self.dual(a)]
     }
 
-    /// r(a, b; c) = F^{a b c̄}_1[c, ā], with Ψ^{ab}_c = r · Ψ^{ρ(a, b; c)}.
     fn rotation(&self, [a, b, c]: [u32; 3]) -> Cyclotomic {
         let [a, b, c] = [a, b, c].map(|x| x as usize);
         let (cd, ad) = (self.category.dual(c), self.category.dual(a));
-        self.category.f(a, b, cd, 0, (c, 0, 0), (ad, 0, 0))
+        &self.bends[a] * &self.category.f(a, b, cd, 0, (c, 0, 0), (ad, 0, 0))
     }
 
     /// κ with Ψ_canonical = κ Ψ_face for a vertex `k` rotations from its canonical frame.
@@ -324,7 +310,15 @@ impl StringNet {
     pub(crate) fn frame(&self, face: &Face, inner: &[u32], outer: &[u32]) -> Cyclotomic {
         Self::triples(inner, outer)
             .zip(&face.rotations)
-            .fold(self.one(), |acc, (v, &k)| &acc * &self.frame_factor(v, k))
+            .zip(&face.boundary)
+            .fold(self.one(), |acc, ((v, &k), &(_, forward))| {
+                let value = &acc * &self.frame_factor(v, k);
+                if forward {
+                    value
+                } else {
+                    &value * &self.bends[v[2] as usize]
+                }
+            })
     }
 
     /// Fusion-rule projector at an oriented vertex. The local cyclic order is read
@@ -369,8 +363,29 @@ impl StringNet {
         ))
     }
 
-    fn allowed(&self, inner: &[u32], outer: &[u32]) -> bool {
-        Self::triples(inner, outer).all(|v| self.admits(v))
+    fn inner_states(&self, outer: &[u32]) -> Vec<Configuration> {
+        let mut states = Vec::new();
+        for start in 0..self.simples() {
+            let mut paths = vec![Vec::new()];
+            for &b in outer {
+                paths = paths
+                    .into_iter()
+                    .flat_map(|path| {
+                        let a = path.last().copied().unwrap_or(start);
+                        self.category
+                            .product(a as usize, b as usize)
+                            .iter()
+                            .map(move |&c| {
+                                let mut next = path.clone();
+                                next.push(c as u32);
+                                next
+                            })
+                    })
+                    .collect();
+            }
+            states.extend(paths.into_iter().filter(|p| p.last() == Some(&start)));
+        }
+        states
     }
 
     /// The exponent Σ k of the configuration norm (see [`VertexMetric`]).
@@ -388,10 +403,7 @@ impl StringNet {
     /// nontrivial 3-cocycle, is used as given.
     pub fn loop_block(&self, outer: &[u32], s: usize) -> MatrixUnitOp {
         let len = outer.len();
-        let states: Vec<_> = configurations(self.simples(), len)
-            .into_iter()
-            .filter(|a| self.allowed(a, outer))
-            .collect();
+        let states = self.inner_states(outer);
         let mut terms = Vec::new();
         for input in &states {
             for output in &states {
@@ -427,6 +439,18 @@ impl StringNet {
     /// B_p = Σ_s d_s B^s / Σ_s d_s d_s̄ for a face of length `len`, sector by sector, with
     /// exact checks of idempotency and of Hermiticity in the configuration metric.
     pub fn plaquette_blocks(&self, len: usize) -> Result<PlaquetteBlocks, String> {
+        if self.metric.base.order() != self.category.n || !self.metric.base.is_positive_real() {
+            return Err(
+                "vertex metric requires a positive real base in the coefficient field".into(),
+            );
+        }
+        let exponent = |v| self.metric.exponents.get(&v).copied().unwrap_or(0);
+        if self
+            .vertices()
+            .any(|v| exponent(v) != exponent(self.rotate(v)))
+        {
+            return Err("vertex metric depends on the face frame".into());
+        }
         let n = self.category.n;
         let inverse = (0..self.category.simples())
             .fold(Cyclotomic::zero(n), |a, s| {
@@ -664,9 +688,12 @@ impl StringNet {
             .checked_mul(ly)
             .and_then(|x| x.checked_mul(3))
             .ok_or("torus is too large")?;
+        let pointed = (0..self.category.simples())
+            .all(|a| self.category.product(a, self.category.dual(a)) == [0]);
+        let trace_exponent = if pointed { 2 * (edges / 3) + 1 } else { edges };
         if edges > 24
             || u64::from(self.simples())
-                .checked_pow(edges)
+                .checked_pow(trace_exponent)
                 .is_none_or(|n| n > 2_000_000)
         {
             return Err("finite torus exceeds the two-million-configuration budget".into());
@@ -779,16 +806,35 @@ mod tests {
     }
 
     #[test]
-    fn loop_values_are_read_off_the_associator() {
+    fn mixed_twist_on_klein_four_matches_the_double() {
+        let z2 = FinGroup::cyclic(2);
+        let group = FinGroup::direct_product(&z2, &z2);
+        let omega = crate::GroupCohomology::compute(&group, 3)
+            .unwrap()
+            .generator(1)
+            .unwrap();
+        let net = StringNet::new(FusionData::vec_group_twisted(&group, &omega).unwrap()).unwrap();
+        let double = crate::TwistedQuantumDouble::new(group, omega).unwrap();
+        assert_eq!(double.n_anyons(), 16);
+        assert_eq!(
+            net.verify_torus(2, 2).unwrap().ground_state_degeneracy,
+            Cyclotomic::from_i64(net.category.n, double.n_anyons() as i64)
+        );
+    }
+
+    #[test]
+    fn spherical_dimensions_and_vertex_norms() {
         let phi = &Cyclotomic::root(10, 1) + &Cyclotomic::root(10, -1);
         assert_eq!(
             StringNet::fibonacci().dimensions,
             [Cyclotomic::one(10), phi]
         );
         let semion = StringNet::new(FusionData::semion()).unwrap();
-        assert_eq!(semion.dimensions[1], -&semion.dimensions[0]);
-        let zeta = |k| Cyclotomic::root(3, k);
-        assert_eq!(twisted_cyclic(3).dimensions, [zeta(0), zeta(-1), zeta(1)]);
+        assert_eq!(
+            semion.dimensions,
+            vec![Cyclotomic::one(semion.category.n); 2]
+        );
+        assert_eq!(twisted_cyclic(3).dimensions, vec![Cyclotomic::one(3); 3]);
         let unmetrized = StringNet::new(FusionData::fibonacci()).unwrap();
         assert!(
             unmetrized

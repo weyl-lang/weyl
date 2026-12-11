@@ -161,7 +161,7 @@ fn quick_plan(graph: &str) -> Value {
         "graph": graph,
         "plan": [
             { "node": "cluster.eval", "params": { "order": 4, "alt_order": 2 } },
-            { "node": "oracle.ed", "params": { "size_l": 4 } }
+            { "node": "oracle.ed", "params": { "size_l": 4, "order": 2 } }
         ],
         "rationale": "smoke run",
         "budget": { "wall_minutes": 5 }

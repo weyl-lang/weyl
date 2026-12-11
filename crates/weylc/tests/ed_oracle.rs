@@ -12,13 +12,17 @@ fn plan(alt_order: u32, size_l: u32) -> weylc::PlanOverrides {
         "cluster.eval".into(),
         serde_json::json!({ "order": 6, "alt_order": alt_order }),
     );
-    plan.insert("oracle.ed".into(), serde_json::json!({ "size_l": size_l }));
+    plan.insert(
+        "oracle.ed".into(),
+        serde_json::json!({ "size_l": size_l, "order": alt_order }),
+    );
     plan
 }
 
 #[test]
 fn stage_b_series_agree_with_exact_diagonalization() {
-    let report = CompileSession::from_source("toric_boundary.weyl", TORIC)
+    let source = TORIC.replace("define Δ", "define ε(k) ≔ one-particle dispersion of H_eff\ndefine shifted ≔ E_bulk + L\ndefine other ≔ (⟨vac| H_eff |vac⟩ − shifted) / L\ndefine Δ");
+    let report = CompileSession::from_source("toric_boundary.weyl", source)
         .run_pipeline_with(&plan(5, 8), weyl_mcp::SessionBudget::default())
         .unwrap();
     let (_, verdict) = report
@@ -36,9 +40,18 @@ fn stage_b_series_agree_with_exact_diagonalization() {
     assert_eq!(*verdict, Verdict::Pass, "{:?}", rec.hints);
     assert_eq!(oracle.size_l, Some(8));
     assert_eq!(oracle.precision.as_deref(), Some("double-double"));
-    // Two values of J, two rays, three observables each (e₀, Δ and ω(π)).
     let comparisons = oracle.comparisons.as_ref().unwrap().as_array().unwrap();
-    assert_eq!(comparisons.len(), 12);
+    assert_eq!(comparisons.len(), 60);
+    assert!(
+        comparisons
+            .iter()
+            .any(|c| c["observable"].as_str().unwrap().starts_with("ε(π)"))
+    );
+    assert!(
+        comparisons
+            .iter()
+            .any(|c| c["observable"].as_str().unwrap().starts_with("other"))
+    );
     for c in comparisons {
         assert_eq!(c["status"], "pass", "{c}");
     }
@@ -205,6 +218,12 @@ fn the_benchmark_as_written_passes_both_oracles() {
 #[test]
 fn a_misstated_sector_is_not_compared() {
     for (from, to, needle) in [
+        (
+            "vacuum sector (k = 0",
+            "vacuum sector (k = π",
+            "requested k = π",
+        ),
+        ("W_e^top = +1", "W_e^top = 0", "requires eigenvalue"),
         (
             "vacuum sector (k = 0, W_e^top = +1)",
             "vacuum sector (k = 0, W_e^top = −1)",
