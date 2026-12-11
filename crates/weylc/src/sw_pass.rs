@@ -759,7 +759,8 @@ impl Pass for SwSpectrumOraclePass {
             sectors: Some(serde_json::json!({
                 "blocks": report.blocks,
                 "largest_block": report.largest_block,
-                "symmetry_weights": report.weights,
+                "block_coverage": report.coverage,
+                "scope": "modular trace identities and H₀ manifold splitting moments",
                 "manifolds_skipped": report.manifolds_skipped,
                 "footprint": {
                     "verdict": footprint_status,

@@ -192,10 +192,15 @@ fn cdiv(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
 }
 
 /// All complex roots of a real polynomial (Durand–Kerner, then Newton polishing).
-fn roots(p: &[f64]) -> Vec<(f64, f64)> {
+fn roots(p: &[f64]) -> Result<Vec<(f64, f64)>, String> {
     let n = p.len().saturating_sub(1);
     if n == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
+    }
+    if p[0] == 0.0 {
+        let mut z = roots(&p[1..])?;
+        z.push((0., 0.));
+        return Ok(z);
     }
     let lead = p[n];
     let monic: Vec<f64> = p.iter().map(|c| c / lead).collect();
@@ -207,6 +212,7 @@ fn roots(p: &[f64]) -> Vec<(f64, f64)> {
             (0.5 * radius * a.cos(), 0.5 * radius * a.sin())
         })
         .collect();
+    let mut converged = false;
     for _ in 0..2000 {
         let mut moved = 0.0f64;
         for i in 0..n {
@@ -219,11 +225,19 @@ fn roots(p: &[f64]) -> Vec<(f64, f64)> {
             }
             let step = cdiv(eval_f64(&monic, z[i]), den);
             z[i] = (z[i].0 - step.0, z[i].1 - step.1);
-            moved = moved.max(step.0.hypot(step.1));
+            let relative = step.0.hypot(step.1) / (1.0 + z[i].0.hypot(z[i].1));
+            if !relative.is_finite() {
+                return Err("non-finite polynomial root iteration".into());
+            }
+            moved = moved.max(relative);
         }
-        if moved < 1e-15 * radius {
+        if moved <= 32.0 * f64::EPSILON * n as f64 {
+            converged = true;
             break;
         }
+    }
+    if !converged {
+        return Err("polynomial root iteration did not converge".into());
     }
     let dp = derivative(&monic);
     for r in &mut z {
@@ -235,8 +249,18 @@ fn roots(p: &[f64]) -> Vec<(f64, f64)> {
             let step = cdiv(eval_f64(&monic, *r), d);
             *r = (r.0 - step.0, r.1 - step.1);
         }
+        let value = eval_f64(p, *r);
+        let scale = p
+            .iter()
+            .rev()
+            .fold(0.0, |a, c| a * r.0.hypot(r.1) + c.abs());
+        let residual = value.0.hypot(value.1) / scale;
+        if !scale.is_finite() || !residual.is_finite() || residual > 64.0 * n as f64 * f64::EPSILON
+        {
+            return Err("polynomial root failed the normalized residual check".into());
+        }
     }
-    z
+    Ok(z)
 }
 
 // =============================================================================
@@ -383,8 +407,8 @@ impl From<String> for Unusable {
 /// physical pole is the smallest positive real pole; it must have a positive residue.
 fn physical_pole(p: &Poly, q: &Poly) -> Result<(f64, f64), Unusable> {
     let (pf, qf) = (to_f64(p), to_f64(q));
-    let poles = roots(&qf);
-    let zeros = roots(&pf);
+    let poles = roots(&qf)?;
+    let zeros = roots(&pf)?;
     let pole = poles
         .iter()
         .filter(|z| z.0 > 0.0 && z.1.abs() <= REAL_TOLERANCE * z.0.hypot(z.1))
@@ -416,7 +440,7 @@ fn physical_pole(p: &Poly, q: &Poly) -> Result<(f64, f64), Unusable> {
     let q_mult = gcd(&q_poly, &derivative_poly(&q_poly));
     if degree(&q_mult).is_some_and(|d| d >= 1) {
         let mf: Vec<f64> = q_mult.iter().map(Rational::to_f64).collect();
-        if roots(&mf)
+        if roots(&mf)?
             .iter()
             .any(|z| (z.0 - pole).hypot(z.1) <= DEFECT_TOLERANCE * pole)
         {
@@ -766,7 +790,11 @@ mod tests {
     #[test]
     fn roots_of_a_cubic() {
         // (x − 1)(x − 2)(x + 3) = x³ − 7x + 6
-        let mut r: Vec<f64> = roots(&[6.0, -7.0, 0.0, 1.0]).iter().map(|z| z.0).collect();
+        let mut r: Vec<f64> = roots(&[6.0, -7.0, 0.0, 1.0])
+            .unwrap()
+            .iter()
+            .map(|z| z.0)
+            .collect();
         r.sort_by(f64::total_cmp);
         for (got, want) in r.iter().zip([-3.0, 1.0, 2.0]) {
             assert!((got - want).abs() < 1e-10, "{got} vs {want}");

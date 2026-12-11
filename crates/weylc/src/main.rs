@@ -322,6 +322,16 @@ enum Commands {
     },
 }
 
+fn expansion_plan(order: Option<u32>) -> weylc::PlanOverrides {
+    let mut plan = weylc::PlanOverrides::new();
+    if let Some(order) = order {
+        for pass in ["cluster.eval", "sw.expand"] {
+            plan.insert(pass.into(), serde_json::json!({ "order": order }));
+        }
+    }
+    plan
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match run_cli(cli) {
@@ -646,10 +656,7 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         Commands::DumpIr { emit, order, file } => {
             let session = CompileSession::from_file(&file)?;
-            let mut plan = weylc::PlanOverrides::new();
-            if let Some(order) = order {
-                plan.insert("cluster.eval".into(), serde_json::json!({ "order": order }));
-            }
+            let plan = expansion_plan(order);
             let run = || session.run_pipeline_with(&plan, weyl_mcp::SessionBudget::default());
             match emit {
                 EmitIr::Cst => {
@@ -771,24 +778,42 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
             // Exact-layer statements (`solve`, `theorem`) run first; a program made of
             // them alone has no perturbative pipeline to run.
             let checked = session.check();
+            let mut exact = None;
+            let mut exact_ok = true;
+            let diagnostics = |ds: &[weyl_syntax::Diagnostic]| {
+                ds.iter()
+                    .map(|d| d.to_json(&session.sources))
+                    .collect::<Vec<_>>()
+            };
             if !checked.has_errors() && !checked.exact.is_empty() {
                 let report = weylc::exact::execute(&checked.exact, true);
-                print!("{}", weylc::exact::render(&checked.exact, &report));
-                if !report.diagnostics.is_empty() {
-                    eprint!("{}", session.render_diagnostics(&report.diagnostics));
+                exact_ok = report.ok();
+                let output = weylc::exact::render(&checked.exact, &report);
+                if json {
+                    exact = Some(serde_json::json!({
+                        "ok": exact_ok, "output": output, "diagnostics": diagnostics(&report.diagnostics)
+                    }));
+                } else {
+                    print!("{output}");
+                    if !report.diagnostics.is_empty() {
+                        eprint!("{}", session.render_diagnostics(&report.diagnostics));
+                    }
                 }
                 if checked.exact.pure {
-                    return Ok(if report.ok() {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::json!({"ok": exact_ok, "exact": exact, "pipeline": null, "diagnostics": []})
+                        );
+                    }
+                    return Ok(if exact_ok {
                         ExitCode::SUCCESS
                     } else {
                         ExitCode::FAILURE
                     });
                 }
             }
-            let mut plan = weylc::PlanOverrides::new();
-            if let Some(order) = order {
-                plan.insert("cluster.eval".into(), serde_json::json!({ "order": order }));
-            }
+            let plan = expansion_plan(order);
             let mut budget = weyl_mcp::SessionBudget::default();
             if let Some(m) = wall_minutes {
                 budget.wall_minutes = m;
@@ -796,7 +821,11 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
             match session.run_pipeline_with(&plan, budget) {
                 Ok(report) => {
                     if json {
-                        println!("{}", serde_json::to_string_pretty(&report.telemetry)?);
+                        let pipeline = serde_json::to_value(&report)?;
+                        println!(
+                            "{}",
+                            serde_json::json!({"ok": exact_ok, "exact": exact, "pipeline": pipeline, "diagnostics": []})
+                        );
                     } else {
                         println!("model: {}", report.sir.name);
                         println!(
@@ -866,6 +895,11 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
                             );
                         }
                         for (oracle, verdict) in &report.verdicts {
+                            if oracle == "oracle.sw_spectrum" && verdict.is_pass() {
+                                println!(
+                                    "SW checks cover modular trace identities and splitting moments on the sampled parameter rays and H₀ manifolds."
+                                );
+                            }
                             println!("verdict [{oracle}]: {verdict:?}");
                         }
                         for (name, value) in &report.observables {
@@ -890,11 +924,18 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
                             }
                         }
                     }
-                    Ok(ExitCode::SUCCESS)
+                    Ok(if exact_ok {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    })
                 }
                 Err(diags) => {
                     if json {
-                        println!("{}", session.render_diagnostics_json(&diags));
+                        println!(
+                            "{}",
+                            serde_json::json!({"ok": false, "exact": exact, "pipeline": null, "diagnostics": diagnostics(&diags)})
+                        );
                     } else {
                         eprint!("{}", session.render_diagnostics(&diags));
                     }

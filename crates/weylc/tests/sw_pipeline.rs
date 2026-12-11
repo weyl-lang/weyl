@@ -175,6 +175,23 @@ compare H_eff with exact diagonalization at t = 1/20
 
 #[test]
 fn spin_coefficient_requests_respect_the_computed_order() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_weylc"))
+        .args([
+            "run",
+            "--json",
+            "--order",
+            "2",
+            "../../examples/hubbard_dimer_sw.weyl",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let run: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(run["pipeline"]["effective"][0]["order"], 2);
     let source = format!("{HUBBARD}\ndefine J4 ≔ spin_exchange(H_eff, 1, 2, 4)\n");
     let session = CompileSession::from_source("exchange.weyl", &source);
     let mut plan = PlanOverrides::new();
@@ -414,7 +431,25 @@ fn the_oracle_rejects_a_tampered_effective_hamiltonian() {
     let (verdict, coverage) = weyl_oracle::sw::check_sw_spectrum(model, good);
     assert!(verdict.is_pass());
     // The traces are also weighted by the elements of 𝒢 and by S⃗², irrep by irrep.
-    assert!(coverage.weights > 8, "{coverage:?}");
+    assert_eq!(coverage.coverage.len(), coverage.blocks);
+    assert!(
+        coverage
+            .coverage
+            .iter()
+            .all(|b| b.weights > 0 && b.spin_sectors > 0)
+    );
+    assert!(
+        coverage
+            .coverage
+            .iter()
+            .any(|b| b.spin_sectors == 2 && b.weights >= 4)
+    );
+    assert!(
+        coverage
+            .coverage
+            .iter()
+            .any(|b| b.spin_sectors == 1 && b.weights == 8)
+    );
 
     // 1. One fourth-order coefficient off by one.
     let mut wrong = good.clone();
