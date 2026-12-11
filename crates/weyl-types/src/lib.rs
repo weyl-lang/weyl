@@ -36,7 +36,7 @@ pub use fiber::{
     Quantity, Reciprocity, ResponsePart, Slot, SpinGroup, SpinGroupElem, SpinGroupError, TensorTy,
 };
 pub use irrep::{
-    LatticeHarmonic, RepTy, check_irrep_claim, expectation_forbidden, matrix_element_forbidden,
+    LatticeHarmonic, RepTy, check_irrep_claim,
 };
 pub use reps::{AlgFactors, Exchange, ParitySet, Reps};
 pub use rules::{
@@ -44,7 +44,7 @@ pub use rules::{
     check_pcut, check_require_epistemic, check_require_trunc, check_scalar_add, check_strict_add,
     check_symmetry_invariance, check_transcendental_arg, synth_add, synth_add_in_units, synth_comm,
     synth_comm_in, synth_fermion_gen, synth_gen, synth_mode_gen, synth_mul, synth_mul_in,
-    synth_scale, synth_select_braket, synth_select_expectation, synth_select_expectation_with_herm,
+    synth_scale, synth_select_expectation, synth_select_expectation_with_herm,
 };
 pub use traits::{
     AbelianTopoTheory, AlgebraFamily, ChargeTheory, DoubleTopoTheory, GenSpec, GradingGroup,
