@@ -192,6 +192,14 @@ fn spin_coefficient_requests_respect_the_computed_order() {
     );
     let run: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(run["pipeline"]["effective"][0]["order"], 2);
+    let requested = HUBBARD.replace("compare H_eff with", "compare H_eff through order 10 with");
+    let report = CompileSession::from_source("order.weyl", requested)
+        .run_pipeline()
+        .unwrap();
+    assert_eq!(report.status(), "inconclusive");
+    assert!(
+        matches!(&report.verdicts[0].1, Verdict::Inconclusive { reason } if reason.contains("order 10") && reason.contains("order 4"))
+    );
     let source = format!("{HUBBARD}\ndefine J4 ≔ spin_exchange(H_eff, 1, 2, 4)\n");
     let session = CompileSession::from_source("exchange.weyl", &source);
     let mut plan = PlanOverrides::new();

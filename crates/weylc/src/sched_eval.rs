@@ -138,7 +138,10 @@ impl Policy for HeuristicPolicy {
                 "cluster.eval",
                 json!({ "order": order, "alt_order": alt_order }),
             ),
-            step("oracle.ed", json!({ "size_l": size_l + bump })),
+            step(
+                "oracle.ed",
+                json!({ "order": alt_order, "size_l": size_l + bump }),
+            ),
         ])
     }
 }
@@ -192,7 +195,7 @@ impl Policy for RandomPolicy {
                     "primes": primes, "shard": shard, "threads": threads,
                 }),
             ),
-            step("oracle.ed", json!({ "size_l": size_l })),
+            step("oracle.ed", json!({ "order": alt_order, "size_l": size_l })),
         ])
     }
 }

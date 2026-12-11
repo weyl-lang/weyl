@@ -115,6 +115,32 @@ pub struct PipelineReport {
     pub spectral_errors: Vec<weyl_oracle::sw::SpectralError>,
 }
 
+impl PipelineReport {
+    pub fn pending(&self) -> impl Iterator<Item = &TelemetryRecord> {
+        self.telemetry.iter().filter(|r| r.status == "needs_more")
+    }
+
+    pub fn status(&self) -> &'static str {
+        if self.pending().next().is_some() {
+            "pending"
+        } else if self.verdicts.iter().any(|(_, v)| !v.is_pass()) {
+            "inconclusive"
+        } else {
+            "completed"
+        }
+    }
+
+    pub fn verification(&self) -> &'static str {
+        if self.verdicts.is_empty() {
+            "not_requested"
+        } else if self.verdicts.iter().all(|(_, v)| v.is_pass()) {
+            "pass"
+        } else {
+            "inconclusive"
+        }
+    }
+}
+
 /// Pass parameters that replace the defaults of every derive-graph node running that pass,
 /// keyed by pass name (`"cluster.eval" → {"order": 8}`). This is the whole parameter space
 /// a schedule may touch.

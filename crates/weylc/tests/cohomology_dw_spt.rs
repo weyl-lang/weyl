@@ -63,6 +63,7 @@ fn fourth_cohomology_and_zero_classes() {
 #[test]
 fn invalid_claims_are_not_silently_accepted() {
     for claim in [
+        "claim ∂Λ condenses (K, 0)",
         "claim [U_g, unknown] = 0",
         "claim g ↦ U_g : representation of ℤ₃",
         "claim dim ground space of H_dw = 5",
@@ -120,7 +121,7 @@ fn gauged_bulk_keeps_the_response_twist_and_edge_obstruction() {
 
 #[test]
 fn subgroup_cocycle_enters_the_microscopic_boundary_action() {
-    let src = "model projective boundary\ngiven G : finite group = ℤ₂ × ℤ₂\ngiven Λ : oriented square lattice on a half-plane, ∂Λ : boundary of Λ at y = 0\ndefine μ ≔ generator 1 of H²(G,U(1))\ndefine P ≔ paramagnet on vertices(Λ)\ndefine B ≔ gauge G in P\ndefine Bulk ≔ B\ndefine A ≔ 𝒜(G,μ)\ndefine R ≔ boundary terms of Bulk at ∂Λ condensing A\n";
+    let src = "model projective boundary\ngiven G : finite group = ℤ₂ × ℤ₂\ngiven Λ : oriented square lattice on a half-plane, ∂Λ : boundary of Λ at y = 0\ndefine μ ≔ generator 1 of H²(G,U(1))\ndefine P ≔ paramagnet on vertices(Λ)\ndefine B ≔ gauge G in P\ndefine Bulk ≔ B\ndefine A ≔ 𝒜(G,μ)\ndefine R ≔ boundary terms of Bulk at ∂Λ condensing A\nclaim ∂Λ condenses (G, μ)\n";
     let checked = CompileSession::from_source("boundary.weyl", src).check();
     assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
     assert_eq!(
@@ -128,6 +129,17 @@ fn subgroup_cocycle_enters_the_microscopic_boundary_action() {
         Some("projective boundary")
     );
     assert!(checked.hir.morphisms.contains_key("B"));
+    let mismatched = CompileSession::from_source(
+        "boundary.weyl",
+        src.replace("condenses (G, μ)", "condenses (G, 0)"),
+    )
+    .check();
+    assert!(
+        mismatched
+            .diagnostics
+            .iter()
+            .any(|d| d.code == DiagCode::E0372 && d.message.contains("phases"))
+    );
     let data = checked.hir.cohomology.unwrap();
     let boundary = &data.boundary_terms["R"];
     let lattice = weyl_topo::GaugeLattice::cylinder(3, 1);

@@ -438,7 +438,9 @@ fn pipeline_toric_boundary_to_order_14() {
 
 #[test]
 fn pipeline_gauge_example_has_independent_series() {
-    let report = run_to_order("toric_gauge_combinators.weyl", GAUGE, 8);
+    let source = format!("{GAUGE}\ncompare H_eff with free fermions at κ₁ = κ₂ = 0\n");
+    let report = run_to_order("toric_gauge_combinators.weyl", &source, 8);
+    assert_eq!(report.verification(), "pass");
     let (coeffs, err) = series_of(&report);
     assert_eq!(coeffs[0], Rational::zero());
     assert!(err.contains('9'), "err tag {err}");

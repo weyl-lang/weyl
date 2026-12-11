@@ -240,7 +240,7 @@ fn result_document(run_id: &str, outcome: &Result<PipelineReport, Vec<Diagnostic
         Ok(report) => {
             let mut doc = json!({
                 "run_id": run_id,
-                "status": "completed",
+                "status": report.status(),
                 "nodes": nodes_json(&report.graph),
                 "kernels": numerical_kernels(&report.tir_kernels),
                 "series": report.series.iter().map(|s| json!({
@@ -264,8 +264,7 @@ fn result_document(run_id: &str, outcome: &Result<PipelineReport, Vec<Diagnostic
                     doc["oracle"] = json!(oracle);
                     doc
                 }).collect::<Vec<_>>(),
-                "pending": report.telemetry.iter()
-                    .filter(|r| r.status == "needs_more")
+                "pending": report.pending()
                     .map(|r| json!({ "node": r.node, "hints": r.hints }))
                     .collect::<Vec<_>>(),
             });

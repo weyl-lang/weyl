@@ -160,6 +160,7 @@ impl Default for Budget {
 pub enum Claim {
     /// Stage A exact rational check against the closed-form 1D TFIM free-fermion solution.
     FreeFermionGroundEnergy {
+        reference_shift: Rational,
         observable: String,
         series: TirKernel,
     },
@@ -282,8 +283,21 @@ impl Oracle for FreeFermionOracle {
         type Exact = Box<dyn Fn(u32) -> Rational>;
         let (observable, delta, series, exact): (&String, Option<i32>, &TirKernel, Exact) =
             match claim {
-                Claim::FreeFermionGroundEnergy { observable, series } => {
-                    (observable, None, series, Box::new(Self::exact_e0_coeff))
+                Claim::FreeFermionGroundEnergy {
+                    observable,
+                    series,
+                    reference_shift,
+                } => {
+                    let shift = reference_shift.clone();
+                    (
+                        observable,
+                        None,
+                        series,
+                        Box::new(move |k| {
+                            let value = Self::exact_e0_coeff(k);
+                            if k == 0 { value + shift.clone() } else { value }
+                        }),
+                    )
                 }
                 Claim::FreeFermionHopping {
                     observable,
@@ -521,6 +535,7 @@ mod tests {
             err: Err::perturbative(Trunc::box_trunc(&[("x", 7)])),
         };
         let claim = Claim::FreeFermionGroundEnergy {
+            reference_shift: Rational::zero(),
             observable: "e0".into(),
             series: good,
         };
@@ -540,6 +555,7 @@ mod tests {
             err: Err::perturbative(Trunc::box_trunc(&[("x", 5)])),
         };
         let bad_claim = Claim::FreeFermionGroundEnergy {
+            reference_shift: Rational::zero(),
             observable: "e0".into(),
             series: bad,
         };

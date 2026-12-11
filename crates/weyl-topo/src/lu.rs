@@ -308,6 +308,20 @@ mod tests {
             }],
         };
         let metric = [Cyclotomic::one(4), Cyclotomic::from_i64(4, 4)];
+        let boost = MatrixUnitOp::identity(4, 2)
+            .scale(&Cyclotomic::from_i64(4, 5))
+            .add(&x(0).scale(&metric[1]))
+            .scale(&Cyclotomic::from_i64(4, 3).inv().unwrap());
+        let indefinite = [Cyclotomic::one(4), Cyclotomic::from_i64(4, -1)];
+        let pseudo = LuCircuit {
+            layers: vec![LuLayer {
+                gates: vec![LuGate {
+                    sites: vec![0],
+                    op: boost,
+                }],
+            }],
+        };
+        assert!(pseudo.verify(Some(&indefinite)).is_err());
         assert!(circuit.verify(None).is_err());
         circuit.verify(Some(&metric)).unwrap();
         circuit

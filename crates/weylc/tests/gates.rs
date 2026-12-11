@@ -9,7 +9,10 @@ fn run(
     extra: &str,
     fallback: serde_json::Value,
 ) -> Result<weylc::PipelineReport, Vec<weyl_syntax::Diagnostic>> {
-    let source = format!("{TORIC}\n{extra}\n");
+    let (stage_a, _) = TORIC
+        .split_once("compare H_eff through total order")
+        .unwrap();
+    let source = format!("{stage_a}\n{extra}\n");
     let mut plan = PlanOverrides::new();
     // Stage A only, to order 4: the gate logic is what is under test.
     plan.insert(
@@ -147,6 +150,7 @@ fn comparison_without_an_oracle_stays_undecided() {
         .iter()
         .find(|(name, _)| name == "oracle.check")
         .expect("the comparison was scheduled");
+    assert_eq!(report.status(), "inconclusive");
     assert!(
         matches!(verdict, weyl_oracle::Verdict::Inconclusive { reason } if reason.contains("no oracle"))
     );
