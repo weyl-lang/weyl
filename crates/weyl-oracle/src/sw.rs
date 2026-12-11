@@ -200,6 +200,14 @@ pub fn diagonalize_sw(
     })
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct BlockCoverage {
+    pub first_state: u64,
+    pub dimension: usize,
+    pub weights: usize,
+    pub spin_sectors: usize,
+}
+
 /// What the check covered, for telemetry.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SwSpectrumReport {
@@ -209,8 +217,7 @@ pub struct SwSpectrumReport {
     pub rays: usize,
     pub primes: usize,
     pub comparisons: u64,
-    /// The most symmetry weights (`g·(S⃗²)^m`, the identity included) used in one block.
-    pub weights: usize,
+    pub coverage: Vec<BlockCoverage>,
     /// Seeded `H₀` manifolds the manifold-local check could not take (size caps, budget).
     pub manifolds_skipped: usize,
 }
@@ -513,26 +520,41 @@ fn weights(
     v: &[Matrix],
     p: u64,
     i_unit: u64,
-) -> Vec<(String, Matrix)> {
+    incomplete: &mut std::collections::BTreeSet<&'static str>,
+) -> (Vec<(String, Matrix)>, usize) {
     let n = states.len();
     let identity: Matrix = (0..n * n).map(|i| u64::from(i % (n + 1) == 0)).collect();
     let mut elements: Vec<(String, Matrix)> = vec![("1".into(), identity)];
+    if model.spin.is_none() && model.symmetry.is_none() {
+        return (elements, 0);
+    }
     if n > MAX_WEIGHTED_BLOCK {
-        return elements;
+        incomplete.insert("symmetry block exceeds the dimension limit for weighted traces");
+        return (elements, 0);
     }
     let gens: Vec<(String, Matrix)> = model
         .symmetry
         .iter()
         .flat_map(|sym| &sym.generators)
-        .filter_map(|g| FockAction::new(g, model.modes.len(), p, i_unit))
-        .filter_map(|g| Some((g.name.clone(), dense(states, |s| g.image(s, p))?)))
+        .filter_map(|g| {
+            let matrix = FockAction::new(g, model.modes.len(), p, i_unit)
+                .and_then(|a| Some((a.name.clone(), dense(states, |s| a.image(s, p))?)));
+            if matrix.is_none() {
+                incomplete.insert("a symmetry generator could not be represented on the block");
+            }
+            matrix
+        })
         .collect();
     let mut frontier = 0;
-    while frontier < elements.len() && elements.len() < MAX_ELEMENTS {
+    'closure: while frontier < elements.len() {
         let (word, m) = elements[frontier].clone();
         for (name, g) in &gens {
             let prod = matmul(g, &m, n, p);
-            if !elements.iter().any(|(_, e)| *e == prod) && elements.len() < MAX_ELEMENTS {
+            if !elements.iter().any(|(_, e)| *e == prod) {
+                if elements.len() == MAX_ELEMENTS {
+                    incomplete.insert("symmetry group closure exceeds the element limit");
+                    break 'closure;
+                }
                 let word = if word == "1" {
                     name.clone()
                 } else {
@@ -550,19 +572,34 @@ fn weights(
     };
     elements.retain(|(_, g)| commutes_with_h(g));
     let Some(spin) = &model.spin else {
-        return elements;
+        return (elements, 0);
     };
     let Some(c2) = dense(states, |s| casimir_image(&spin.doublets, s, p)) else {
-        return elements;
+        incomplete.insert("total spin leaves the block");
+        return (elements, 0);
     };
     // A term breaking SU(2) (a staggered or transverse field, spin–orbit coupling) does
     // not conserve the total spin, and `Tr (S⃗²)^m H^k` is then no invariant.
     if !commutes_with_h(&c2) {
-        return elements;
+        incomplete.insert("total spin is not conserved");
+        return (elements, 0);
     }
     let mut out = elements.clone();
     let mut power = c2.clone();
-    for m in 1..=spin.doublets.len().div_ceil(2).min(3) {
+    let mut spins = std::collections::BTreeSet::new();
+    for &state in states {
+        let mut up = 0usize;
+        let mut down = 0usize;
+        for &(u, d) in &spin.doublets {
+            match ((state >> u) & 1, (state >> d) & 1) {
+                (1, 0) => up += 1,
+                (0, 1) => down += 1,
+                _ => {}
+            }
+        }
+        spins.extend((up.abs_diff(down)..=up + down).step_by(2));
+    }
+    for m in 1..spins.len() {
         let label = if m == 1 {
             "S⃗²".to_string()
         } else {
@@ -578,7 +615,7 @@ fn weights(
         }
         power = matmul(&power, &c2, n, p);
     }
-    out
+    (out, spins.len())
 }
 
 /// `Tr(A B)` without forming the product.
@@ -686,6 +723,122 @@ fn fail(
         ],
         counterexample: Some(Box::new(counterexample)),
     })
+}
+
+struct SplittingCheck<'a> {
+    name: &'a str,
+    ray: &'a [u64],
+    p: u64,
+}
+
+impl SplittingCheck<'_> {
+    fn compare(
+        &self,
+        a: &[Matrix],
+        b: &[Matrix],
+        n: usize,
+        report: &mut SwSpectrumReport,
+    ) -> Option<Verdict> {
+        if a == b {
+            return None;
+        }
+        let start = a.iter().zip(b).position(|(x, y)| {
+            x != y
+                || x.iter()
+                    .enumerate()
+                    .any(|(i, &v)| v != if i % (n + 1) == 0 { x[0] } else { 0 })
+        })?;
+        let (a, b) = (&a[start..], &b[start..]);
+        let (mut left, mut right) = (a.to_vec(), b.to_vec());
+        let p = self.p;
+        for power in 1..=n {
+            for (degree, (x, y)) in left.iter().zip(&right).enumerate() {
+                let lhs = manifold::trace(x, n, p);
+                let rhs = manifold::trace(y, n, p);
+                report.comparisons += 1;
+                if lhs != rhs {
+                    let order = (start + degree) as u32;
+                    return Some(fail(
+                        self.name,
+                        format!(
+                            "H₀ manifold of dimension {n}: splitting differs at order {order} in moment {power} after removing the common scalar terms below order {start}"
+                        ),
+                        Some(order),
+                        OracleCounterexample::SwTraceMismatch {
+                            weight_word: format!("splitting from order {start}"),
+                            power: power as u32,
+                            order,
+                            block_dim: n,
+                            ray: self.ray.to_vec(),
+                            prime: p,
+                            bare_trace_mod_p: lhs,
+                            dressed_trace_mod_p: rhs,
+                        },
+                    ));
+                }
+            }
+            if power < n {
+                left = manifold::series_mul(&left, a, n, a.len() - 1, p);
+                right = manifold::series_mul(&right, b, n, b.len() - 1, p);
+            }
+        }
+        None
+    }
+
+    fn dense(
+        &self,
+        h0: &Matrix,
+        v: &Matrix,
+        dressed: &[Matrix],
+        n: usize,
+        report: &mut SwSpectrumReport,
+    ) -> Option<Verdict> {
+        let p = self.p;
+        let mut spaces = std::collections::BTreeMap::<u64, Vec<usize>>::new();
+        for i in 0..n {
+            spaces.entry(h0[i * n + i]).or_default().push(i);
+        }
+        for (e, indices) in spaces {
+            let d = indices.len();
+            let mut perm = indices.clone();
+            perm.extend((0..n).filter(|i| h0[i * n + i] != e));
+            let inv: Vec<_> = perm[d..]
+                .iter()
+                .map(|&i| mod_inv_u64(add(e, p - h0[i * n + i], p), p).expect("distinct energies"))
+                .collect();
+            let restricted: Vec<Matrix> = dressed
+                .iter()
+                .map(|m| {
+                    indices
+                        .iter()
+                        .flat_map(|&i| indices.iter().map(move |&j| m[i * n + j]))
+                        .collect()
+                })
+                .collect();
+            let identity_e = (0..d * d)
+                .map(|i| if i % (d + 1) == 0 { e } else { 0 })
+                .collect();
+            let bloch =
+                manifold::bloch_series(d, identity_e, &inv, dressed.len() - 1, p, |columns| {
+                    columns
+                        .iter()
+                        .map(|col| {
+                            let mut out = vec![0; n];
+                            for (&j, &x) in perm.iter().zip(col).filter(|(_, x)| **x != 0) {
+                                for (slot, &i) in out.iter_mut().zip(&perm) {
+                                    *slot = add(*slot, mul(v[i * n + j], x, p), p);
+                                }
+                            }
+                            out
+                        })
+                        .collect()
+                });
+            if let Some(failure) = self.compare(&bloch, &restricted, d, report) {
+                return Some(failure);
+            }
+        }
+        None
+    }
 }
 
 /// Check `effective` against the microscopic `model`.
@@ -815,18 +968,40 @@ pub fn check_sw_spectrum(
             .collect();
         let verdict =
             manifold::check_manifolds(model, effective, &var_perm, &rays, &with_i, &mut report);
+        if verdict.is_pass() && (model.spin.is_some() || model.symmetry.is_some()) {
+            return (
+                Verdict::Inconclusive {
+                    reason: "the local manifold calculation checks unweighted spectra only".into(),
+                },
+                report,
+            );
+        }
         return (verdict, report);
     }
     let sectors = blocks(model);
     report.blocks = sectors.len();
+    report.coverage = sectors
+        .iter()
+        .map(|s| BlockCoverage {
+            first_state: s[0],
+            dimension: s.len(),
+            ..Default::default()
+        })
+        .collect();
     report.largest_block = sectors.iter().map(Vec::len).max().unwrap_or(0);
     let skipped = sectors.iter().filter(|s| s.len() > MAX_BLOCK).count();
 
+    let mut incomplete = std::collections::BTreeSet::new();
     for &p in &primes {
         let Some(i_unit) = imaginary_unit(p) else {
+            incomplete.insert("no imaginary unit for a selected prime");
             continue;
         };
-        for states in sectors.iter().filter(|s| s.len() <= MAX_BLOCK) {
+        for (block, states) in sectors
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.len() <= MAX_BLOCK)
+        {
             let n = states.len();
             let build = |terms: &[FermiTerm]| block_matrix(terms, states, p, i_unit);
             let h0 = match build(&model.h0) {
@@ -891,8 +1066,13 @@ pub fn check_sw_spectrum(
                     }
                 }
             }
-            let weights = weights(model, states, &h0, &v, p, i_unit);
-            report.weights = report.weights.max(weights.len());
+            let (weights, spin_sectors) =
+                weights(model, states, &h0, &v, p, i_unit, &mut incomplete);
+            let coverage = &mut report.coverage[block];
+            if coverage.weights == 0 || weights.len() < coverage.weights {
+                coverage.weights = weights.len();
+                coverage.spin_sectors = spin_sectors;
+            }
             let mut eff: Vec<(&Vec<u8>, Matrix)> = Vec::new();
             for (exponent, terms) in &effective.terms {
                 let degree: u32 = exponent.iter().map(|k| u32::from(*k)).sum();
@@ -979,6 +1159,23 @@ pub fn check_sw_spectrum(
                         *slot = add(*slot, mul(*x, weight, p), p);
                     }
                 }
+                if h0
+                    .iter()
+                    .enumerate()
+                    .all(|(i, x)| i % (n + 1) == 0 || *x == 0)
+                {
+                    if let Some(failure) = (SplittingCheck { name, ray, p }).dense(
+                        &h0,
+                        &bare[1],
+                        &dressed,
+                        n,
+                        &mut report,
+                    ) {
+                        return (failure, report);
+                    }
+                } else {
+                    incomplete.insert("non-diagonal H₀ prevents the manifold splitting check");
+                }
                 let series_mul = |a: &[Matrix], b: &[Matrix]| -> Vec<Matrix> {
                     let mut out = vec![zero.clone(); order + 1];
                     for (i, x) in a.iter().enumerate() {
@@ -1041,6 +1238,14 @@ pub fn check_sw_spectrum(
             }
         }
     }
+    if !incomplete.is_empty() {
+        return (
+            Verdict::Inconclusive {
+                reason: incomplete.into_iter().collect::<Vec<_>>().join("; "),
+            },
+            report,
+        );
+    }
     if skipped > 0 {
         let reason = format!(
             "{skipped} symmetry block(s) exceed dimension {MAX_BLOCK} and were not checked; the others agree"
@@ -1098,6 +1303,10 @@ mod tests {
         // exchange P) is at −1, the antibonding one (odd) at +1.
         let hop = vec![term(-1, &[0], &[1]), term(-1, &[1], &[0])];
         let mut m = model(2, hop.clone());
+        assert!(matches!(
+            check_sw_spectrum(&m, &effective(&m, vec![])).0,
+            Verdict::Fail(_)
+        ));
         let flipped: Vec<FermiTerm> = hop
             .iter()
             .map(|t| term(1, &t.create, &t.annihilate))
@@ -1118,7 +1327,7 @@ mod tests {
         });
         let (verdict, report) = check_sw_spectrum(&m, &effective(&m, hop));
         assert!(verdict.is_pass(), "{verdict:?}");
-        assert_eq!(report.weights, 2);
+        assert!(report.coverage.iter().any(|b| b.weights == 2));
         match check_sw_spectrum(&m, &effective(&m, flipped)).0 {
             Verdict::Fail(d) => assert!(d.message.contains("Tr P·H^1"), "{}", d.message),
             other => panic!("expected a failure, got {other:?}"),
@@ -1180,7 +1389,7 @@ mod tests {
         });
         let (verdict, report) = check_sw_spectrum(&m, &effective(&m, heisenberg));
         assert!(verdict.is_pass(), "{verdict:?}");
-        assert_eq!(report.weights, 2);
+        assert!(report.coverage.iter().any(|b| b.weights == 2));
         match check_sw_spectrum(&m, &effective(&m, ising)).0 {
             Verdict::Fail(d) => assert!(d.message.contains("Tr S⃗²·H^1"), "{}", d.message),
             other => panic!("expected a failure, got {other:?}"),

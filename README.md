@@ -40,7 +40,11 @@ verdict [oracle.sw_spectrum]: Pass
 ```
 
 `H_eff` has the type "Hermitian operator, correct up to O(t⁵)". The final comparison is
-made by an oracle that shares no code with the expansion.
+made by an oracle that shares no code with the expansion. A SW `Pass` reports agreement
+of modular trace identities and splitting moments on the sampled parameter rays and
+energy manifolds. The oracle reconstructs a Bloch Hamiltonian on each manifold, removes
+the shared scalar terms and compares moments through the dimension of that manifold.
+Repeated degeneracy after the first splitting can still hide higher-order differences.
 
 Documentation: <https://www.weyl-lang.org>
 
@@ -85,8 +89,9 @@ Version 0.1.0 is a preview. These workflows run end to end and are covered by te
   SU(2), decided by commutators with the total spin, and refines that count by spin
   multiplet. A perturbation that transforms by a one-dimensional representation grades
   the expansion by character; orders whose character does not occur on `P₀` are reported
-  as vanishing there (`examples/staggered_dimer_sw.weyl`). The spectrum oracle compares
-  `H` and `H_eff` irrep by irrep and multiplet by multiplet.
+  as vanishing there (`examples/staggered_dimer_sw.weyl`). The dense spectrum oracle
+  compares traces weighted by group elements and powers of total spin squared.
+  Incomplete symmetry coverage yields `Inconclusive` unless a comparison fails.
 - **Symmetry claims.** One-particle dispersions and exact band splittings are derived from
   quadratic momentum-space fermion Hamiltonians, using declared conservation laws to form
   the blocks. Point-group irreps of Brillouin-zone functions, nodal lines, and spin-group
@@ -148,6 +153,12 @@ The default build is pure Rust. Optional pieces need more:
 | `weylc mcp`, `weylc replay` | Serve the scheduling sandbox to an LLM; replay a recorded session |
 
 Run `weylc help` for the full list.
+
+`weylc run FILE --order N` limits both cluster and SW expansions. Add `--json` for a
+single object with `ok`, `exact`, `pipeline` and `diagnostics`. The exact stage includes
+its own status, rendered output and diagnostics. The pipeline includes computed series,
+effective operators, observables, spectral errors, verdicts and telemetry. Failure in
+either stage gives a nonzero exit status.
 
 With the `mlir` build feature, compile numerical kernels to a shared library:
 

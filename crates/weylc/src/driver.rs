@@ -91,11 +91,15 @@ impl CheckOutput {
 }
 
 /// Output of executing the full M0 compilation & scheduling pipeline.
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize)]
 pub struct PipelineReport {
+    #[serde(skip)]
     pub hir: HirModule,
+    #[serde(skip)]
     pub sir: SirModel,
+    #[serde(skip)]
     pub graph: DeriveGraph,
+    #[serde(skip)]
     pub tir_kernels: Vec<TirKernel>,
     /// Every computed series under the name the program gave it.
     pub series: Vec<NamedSeries>,

@@ -212,7 +212,13 @@ fn coefficient(t: &FermiTerm, p: u64, i_unit: u64) -> Option<u64> {
     ))
 }
 
-fn series_mul(a: &[Matrix], b: &[Matrix], n: usize, order: usize, p: u64) -> Vec<Matrix> {
+pub(super) fn series_mul(
+    a: &[Matrix],
+    b: &[Matrix],
+    n: usize,
+    order: usize,
+    p: u64,
+) -> Vec<Matrix> {
     let mut out = vec![vec![0u64; n * n]; order + 1];
     for (i, x) in a.iter().enumerate() {
         for (j, y) in b.iter().enumerate().take(order + 1 - i) {
@@ -225,7 +231,57 @@ fn series_mul(a: &[Matrix], b: &[Matrix], n: usize, order: usize, p: u64) -> Vec
     out
 }
 
-fn trace(m: &Matrix, n: usize, p: u64) -> u64 {
+pub(super) fn bloch_series(
+    nd: usize,
+    identity_e: Matrix,
+    inv: &[u64],
+    order: usize,
+    p: u64,
+    apply_v: impl Fn(&[Vec<u64>]) -> Vec<Vec<u64>>,
+) -> Vec<Matrix> {
+    let n_w = nd + inv.len();
+    let mut omegas: Vec<Vec<Vec<u64>>> = vec![
+        (0..nd)
+            .map(|c| (0..n_w).map(|r| u64::from(r == c)).collect())
+            .collect(),
+    ];
+    let mut bloch: Vec<Matrix> = vec![identity_e];
+    for n in 1..=order {
+        let mut x = apply_v(&omegas[n - 1]);
+        let h: Matrix = (0..nd * nd).map(|i| x[i % nd][i / nd]).collect();
+        bloch.push(h);
+        if n == order {
+            break;
+        }
+        for a in 1..n {
+            let hb = &bloch[n - a];
+            for (col, xc) in x.iter_mut().enumerate() {
+                for k in 0..nd {
+                    let coeff = hb[k * nd + col];
+                    if coeff == 0 {
+                        continue;
+                    }
+                    for (slot, &o) in xc.iter_mut().zip(&omegas[a][k]) {
+                        if o != 0 {
+                            *slot = add(*slot, p - mul(o, coeff, p), p);
+                        }
+                    }
+                }
+            }
+        }
+        for xc in &mut x {
+            xc[..nd].fill(0);
+            for (slot, y) in xc[nd..].iter_mut().zip(inv) {
+                *slot = mul(*slot, *y, p);
+            }
+        }
+        omegas.push(x);
+    }
+
+    bloch
+}
+
+pub(super) fn trace(m: &Matrix, n: usize, p: u64) -> u64 {
     (0..n).fold(0, |t, i| add(t, m[i * n + i], p))
 }
 
@@ -388,43 +444,7 @@ fn check_one(
                 })
                 .collect()
         };
-        let mut omegas: Vec<Vec<Vec<u64>>> = vec![
-            (0..nd)
-                .map(|c| (0..n_w).map(|r| u64::from(r == c)).collect())
-                .collect(),
-        ];
-        let mut bloch: Vec<Matrix> = vec![identity_e.clone()];
-        for n in 1..=order {
-            let mut x = apply_v(&omegas[n - 1]);
-            let h: Matrix = (0..nd * nd).map(|i| x[i % nd][i / nd]).collect();
-            bloch.push(h);
-            if n == order {
-                break;
-            }
-            for a in 1..n {
-                let hb = &bloch[n - a];
-                for (col, xc) in x.iter_mut().enumerate() {
-                    for k in 0..nd {
-                        let coeff = hb[k * nd + col];
-                        if coeff == 0 {
-                            continue;
-                        }
-                        for (slot, &o) in xc.iter_mut().zip(&omegas[a][k]) {
-                            if o != 0 {
-                                *slot = add(*slot, p - mul(o, coeff, p), p);
-                            }
-                        }
-                    }
-                }
-            }
-            for xc in &mut x {
-                xc[..nd].fill(0);
-                for (slot, y) in xc[nd..].iter_mut().zip(&inv) {
-                    *slot = mul(*slot, *y, p);
-                }
-            }
-            omegas.push(x);
-        }
+        let bloch = bloch_series(nd, identity_e.clone(), &inv, order, p, apply_v);
         let mut dressed = vec![vec![0u64; nd * nd]; order + 1];
         dressed[0] = identity_e.clone();
         for (degree, exponent, m) in &eff {
@@ -440,6 +460,11 @@ fn check_one(
             for (slot, x) in dressed[*degree].iter_mut().zip(m) {
                 *slot = add(*slot, mul(*x, weight, p), p);
             }
+        }
+        if let Some(verdict) =
+            (super::SplittingCheck { name, ray, p }).compare(&bloch, &dressed, nd, report)
+        {
+            return Outcome::Fail(verdict);
         }
         let (mut pb, mut pd) = (bloch.clone(), dressed.clone());
         for power in 1..=MAX_POWER.min(nd as u32 + 1) {
