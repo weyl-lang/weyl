@@ -46,6 +46,70 @@ fn run(extra: &str) -> weylc::PipelineReport {
 }
 
 #[test]
+fn primary_point_carries_the_missing_orders_from_energy_to_estimate() {
+    let source = TORIC.split("compare H_eff").next().unwrap().replace(
+        "at κ₁ = κ₂ = 0,  to total order 10 in (x, κ₁, κ₂) otherwise",
+        "at J = 2, κ₁ = 1/100, κ₂ = 0",
+    );
+    let session = CompileSession::from_source(
+        "point.weyl",
+        format!("{source}\ncompare H_eff with free fermions at κ₁ = κ₂ = 0\n"),
+    );
+    let mut plan = weylc::PlanOverrides::new();
+    plan.insert("cluster.eval".into(), serde_json::json!({"order_limit": 3}));
+    let report = session
+        .run_pipeline_with(&plan, Default::default())
+        .unwrap();
+    assert_eq!(report.status(), "completed", "{:?}", report.telemetry);
+    assert!(
+        report
+            .verdicts
+            .iter()
+            .any(|(name, v)| name == "oracle.free_fermion" && v.is_pass())
+    );
+    assert!(!report.hir.types.named_types["Δ"].err.epi.is_exact());
+    let density = report.series.iter().find(|s| s.name == "e₀").unwrap();
+    let weyl_tir::TirKernel::SeriesTable { coeffs, err, .. } = &density.kernel else {
+        panic!()
+    };
+    assert_eq!(
+        coeffs[0],
+        weyl_num::Rational::new_i64(-40001, 40000).unwrap()
+    );
+    assert_eq!(err.trunc, Trunc::total_trunc(&["x", "κ₁"], 4));
+    let slice = density.slice.as_ref().unwrap();
+    assert_eq!(slice.point, "J = 2, κ₁ = 1/100");
+    assert_eq!(slice.coefficient_errors.len(), 4);
+    for (i, e) in slice.coefficient_errors.iter().enumerate() {
+        assert_eq!(e.trunc, Trunc::box_trunc(&[("κ₁", 4 - i as u32)]));
+        assert!(!e.epi.is_exact());
+    }
+    let estimate = report
+        .estimates
+        .iter()
+        .find(|e| e.name == "x_c @ J = 2, κ₁ = 1/100")
+        .unwrap();
+    assert_eq!(estimate.err.trunc, Trunc::box_trunc(&[("κ₁", 4)]));
+    assert!(estimate.err.to_string().contains("TruncationAt(κ₁^4)"));
+    assert!(estimate.err.to_string().contains("PadeSpread"));
+    assert!(estimate.certified_bound.is_none());
+    let required = CompileSession::from_source(
+        "uncertainty.weyl",
+        format!("{source}\nrequire uncertainty of Δ < 10⁻³\n"),
+    );
+    let diagnostics = required
+        .run_pipeline_with(&plan, Default::default())
+        .unwrap_err();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.message.contains("TruncationAt(κ₁^4)")
+                && d.message.contains("certified error bound")),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
 fn fixed_kappa_slices_extrapolate_with_their_labels() {
     let n = alt_order();
     let mut extra = String::new();

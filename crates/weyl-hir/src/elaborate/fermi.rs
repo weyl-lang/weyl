@@ -2207,6 +2207,7 @@ enum ClusterKind {
 /// open or periodic in each direction. Sites are numbered `1..=n_sites` row by row
 /// (`1 + x + Lx·y`; on the honeycomb lattice `1 + 2(x + Lx·y) + s`, `s = 0` for `A`).
 struct Cluster {
+    host: SmolStr,
     kind: ClusterKind,
     dims: (i64, i64),
     periodic: (bool, bool),
@@ -2295,6 +2296,7 @@ impl Cluster {
         let per_cell = if kind == ClusterKind::Honeycomb { 2 } else { 1 };
         let n_sites = dims.0.checked_mul(dims.1)?.checked_mul(per_cell)?;
         let mut cluster = Self {
+            host: SmolStr::default(),
             kind,
             dims,
             periodic,
@@ -2573,17 +2575,22 @@ impl Elaborator {
                     ));
                 }
                 let at = self.cluster_site(site, env)?;
+                let boundary = cluster.is_chain()
+                    && matches!(site,
+                    SiteExpr::Indexed { var, delta, .. } if *delta != 0 &&
+                    env.iter().rev().find(|(v, _)| v == var)
+                        .is_some_and(|(_, i)| (1..=cluster.n_sites).contains(i)));
                 if cluster.species.contains(generator) {
                     match cluster.mode(generator, at) {
                         Some(mode) => fermi(FermiWord::annihilate(mode)),
                         // Beyond the end of an open chain there is no mode: the term is absent.
-                        None if cluster.is_chain() => SymFermi::zero(),
+                        None if boundary => SymFermi::zero(),
                         None => return Err(format!("site {at} is not on the cluster")),
                     }
                 } else if cluster.bosons.contains(generator) {
                     match cluster.boson_mode(generator, at) {
                         Some(mode) => bose(BoseWord::power(mode, 0, 1)),
-                        None if cluster.is_chain() => SymFermi::zero(),
+                        None if boundary => SymFermi::zero(),
                         None => return Err(format!("site {at} is not on the cluster")),
                     }
                 } else {
@@ -2659,11 +2666,8 @@ impl Elaborator {
                     return Ok(total);
                 }
                 let sites: Vec<i64> = match domain {
-                    // An implicit index runs over the vertices only when every field
-                    // lives on them.
                     crate::DomainExpr::Named(name)
-                        if (name == binder && !self.sites_wrap().off_vertex)
-                            || super::site_lattice(name) == self.geom.name.as_str() =>
+                        if name == binder || super::site_lattice(name) == cluster.host.as_str() =>
                     {
                         if cluster.n_sites > MAX_CLUSTER_SUM_TERMS {
                             return Err(format!(
@@ -2773,14 +2777,17 @@ impl Elaborator {
             }
             d
         };
-        let Some(cluster) = self.cluster() else {
-            self.diagnostics.push(fail(
-                DiagCode::E0412,
-                "a Schrieffer–Wolff expansion runs on a finite cluster, and the lattice declares none".into(),
-                "no cluster to expand on",
-                "declare one, e.g. `given Λ : open chain of 2 sites` or `given Λ : ring of 4 sites`",
-            ));
-            return;
+        let cluster = match self.cluster(&[target, around]) {
+            Ok(c) => c,
+            Err(reason) => {
+                self.diagnostics.push(fail(
+                    DiagCode::E0412,
+                    reason,
+                    "invalid SW cluster",
+                    "use fields on one finite lattice, e.g. `given Λ : open chain of 2 sites`",
+                ));
+                return;
+            }
         };
         // Fermion configurations are 64-bit words in the expansion's ground-space bound and
         // in the oracle; boson modes are numbered the same way.
@@ -2913,12 +2920,7 @@ impl Elaborator {
                 return;
             }
         }
-        let min_rem_degree = trunc
-            .generators
-            .iter()
-            .map(|g| g.total_degree())
-            .min()
-            .unwrap_or(3);
+        let min_rem_degree = trunc.minimum_degree().unwrap_or(3);
         if min_rem_degree <= 1 {
             self.diagnostics.push(fail(
                 DiagCode::E0412,
@@ -3160,16 +3162,64 @@ impl Elaborator {
         }
     }
 
-    /// The finite cluster the lattice declares, if it is one.
-    fn cluster(&self) -> Option<Cluster> {
-        let description = self.module.items.iter().find_map(|(_, item)| match item {
-            crate::hir::Item::Given(g) => match &g.identity {
-                crate::hir::GivenIdentity::Lattice { description } => Some(description.clone()),
-                _ => None,
-            },
-            _ => None,
-        })?;
-        Cluster::from_description(&description, &self.fermion_fields(), &self.boson_fields())
+    fn cluster(&self, roots: &[ExprId]) -> Result<Cluster, String> {
+        use crate::hir::{GivenIdentity as G, Item};
+        let mut hosts = HashMap::new();
+        let mut lattices = HashMap::new();
+        for (_, item) in self.module.items.iter() {
+            let Item::Given(g) = item else { continue };
+            for name in &g.names {
+                match &g.identity {
+                    G::Lattice { description } => {
+                        lattices.insert(name.as_str(), description);
+                    }
+                    G::FermionField { on_sites } | G::BosonField { on_sites } => {
+                        hosts.insert(name.as_str(), super::site_lattice(on_sites.trim()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut selected = None;
+        for (field, _) in &self.mode_fields {
+            let Some(&host) = hosts.get(field.as_str()) else {
+                continue;
+            };
+            if selected == Some(host) {
+                continue;
+            }
+            let mut memo = HashMap::new();
+            if roots
+                .iter()
+                .any(|&id| self.mentions(id, &|f, _| f == field.as_str(), &mut memo, 0))
+            {
+                if let Some(first) = selected {
+                    return Err(format!(
+                        "SW requires one lattice, but the Hamiltonian uses fields on both {first} and {host}"
+                    ));
+                }
+                selected = Some(host);
+            }
+        }
+        let host = selected.ok_or("no fermion or boson field identifies a finite cluster")?;
+        let description = lattices
+            .get(host)
+            .ok_or_else(|| format!("no lattice declared for field domain {host}"))?;
+        let fields = |species| {
+            self.mode_fields
+                .iter()
+                .filter(|(f, s)| *s == species && hosts.get(f.as_str()) == Some(&host))
+                .map(|(f, _)| f.clone())
+                .collect::<Vec<_>>()
+        };
+        let mut cluster = Cluster::from_description(
+            description,
+            &fields(Species::Fermion),
+            &fields(Species::Boson),
+        )
+        .ok_or_else(|| format!("lattice {host} does not declare a finite cluster"))?;
+        cluster.host = host.into();
+        Ok(cluster)
     }
 
     /// A declared action put on the cluster: the group it generates, and the same data
@@ -3185,10 +3235,9 @@ impl Elaborator {
         ),
         String,
     > {
-        let (group, gens) =
-            raw.on_cluster(&self.fermion_fields(), cluster.n_sites, |f, site| {
-                cluster.mode(f, site)
-            })?;
+        let (group, gens) = raw.on_cluster(&cluster.species, cluster.n_sites, |f, site| {
+            cluster.mode(f, site)
+        })?;
         let data = crate::sir::ClusterSymmetry {
             group: raw.group.clone(),
             generators: gens
@@ -3240,7 +3289,7 @@ impl Elaborator {
         span: weyl_syntax::Span,
     ) -> Option<bool> {
         use weyl_syntax::{DiagCode, Diagnostic};
-        let cluster = self.cluster()?;
+        let cluster = self.cluster(&[target]).ok()?;
         let doublets = match self.spin_doublets(sym_name, &cluster)? {
             Ok(d) => d,
             Err(err) => {
@@ -3338,7 +3387,7 @@ impl Elaborator {
             .iter()
             .find(|a| a.group == sym_name)?
             .clone();
-        let cluster = self.cluster()?;
+        let cluster = self.cluster(&[target]).ok()?;
         let (group, _) = match cluster
             .check_modes()
             .and_then(|()| self.resolve_action(&raw, &cluster))

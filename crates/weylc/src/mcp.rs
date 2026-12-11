@@ -247,6 +247,7 @@ fn result_document(run_id: &str, outcome: &Result<PipelineReport, Vec<Diagnostic
                     "name": s.name,
                     "source": s.source,
                     "at": s.fixed,
+                    "slice": s.slice,
                     "series": s.kernel.format_series(),
                 })).collect::<Vec<_>>(),
                 "estimates": report.estimates.iter().map(|e| json!({

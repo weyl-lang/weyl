@@ -163,6 +163,47 @@ Run `weylc help` for the full list.
 `weylc run FILE --order N` limits both cluster and SW expansions. If a comparison
 requests a higher order than the expansion reached, agreement on the computed prefix
 gives `Inconclusive`. A discrepancy in that prefix still fails the comparison.
+For `require H_eff known to O(t⁵)`, the compiler checks the declaration and the
+runner checks the computed result. With `--order 2`, the remainder is `O(t³)`.
+The run reports `pending` and exits with code 2. The `gate.truncation` node in
+the JSON graph records the declared, required and computed remainders.
+For a multivariate total-degree remainder, the JSON field `total` gives the
+first unknown degree across the variables in `vars`. For example, a series
+through total order 10 has `total: 11` and an empty `generators` array.
+
+You can evaluate a pCUT series at fixed rational couplings directly in the
+expansion. For example, in the toric boundary model you can write
+
+```weyl
+expand H_eff ≔ pCUT of H around H₀
+       to O(x⁶) at J = 2, κ₁ = 1/100, κ₂ = 0
+       in the sector where every conserved A_v, B_p equals +1
+```
+
+Weyl keeps the reference Hamiltonian H₀, computes through total degree 5 in
+`(x, κ₁)`, then substitutes `κ₁ = 1/100` using exact rational arithmetic.
+The coefficient of `xⁱ` carries a remainder of order `κ₁^(6−i)`, including
+when its computed value is zero. With several nonzero couplings this is their
+joint total degree. Unspecified small parameters other than x are zero.
+If the model has positive integer parameters, set them together or let the
+runner report separate series at the configured values (by default 1 and 2).
+The pCUT conserved stabilizer sector has eigenvalue +1.
+
+Read the point and the coefficient errors in `pipeline.series[].slice` in
+JSON output. Array index i refers to the coefficient of `xⁱ`. Estimates from
+these series retain the fixed-coupling uncertainty alongside the Padé spread.
+An explicit free-fermion comparison at zero checks a separate reference series.
+The missing orders describe the asymptotic error. A numerical threshold in
+`require uncertainty of …` needs a certified bound.
+
+SW selects the finite lattice from the fields in the Hamiltonian and its
+unperturbed part. Both must use the same lattice. On an open chain, a shifted
+summation index such as `i+1` omits a hopping term across the boundary.
+An explicit site outside the chain is an error. SW computes the full
+block-diagonal operator. Running an SW expansion with a named sector projection
+reports an unsupported projection. The text report lists fermion
+and boson mode counts separately and shows both the effective Hamiltonian and
+its observables. Use `--hide-effective` or `--hide-observables` to shorten it.
 
 | Exit code | JSON `status` | Meaning |
 |---|---|---|
