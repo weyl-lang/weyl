@@ -149,16 +149,10 @@ impl Elaborator {
             &decl.primary_trunc,
             span,
         );
-        let sector = decl.sector.as_deref().map(|clause| {
-            let mut words = clause.split_whitespace().skip(1).peekable();
-            if words.peek() == Some(&"the") {
-                words.next();
-            }
-            if words.peek() == Some(&"sector") {
-                words.next();
-            }
-            words.collect::<Vec<_>>().join(" ").into()
-        });
+        let sector = match &decl.sector {
+            Some(crate::hir::ExpansionSector::Named(name)) => Some(name.clone()),
+            _ => None,
+        };
         let map = TheoryMorphism::SchriefferWolff {
             target: decl.target,
             around: decl.around,

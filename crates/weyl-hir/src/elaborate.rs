@@ -21,9 +21,9 @@ use weyl_types::{
 
 use crate::hir::{
     BoundaryTermination, CheckDecl, ClaimDecl, ClaimKind, CompIdx, CompareDecl, DefineDecl,
-    DomainExpr, EstimateDecl, ExpandDecl, ExpansionMethod, Expr, ExprId, GivenDecl, GivenIdentity,
-    HirModule, Item, ItemId, RequireDecl, RequireKind, ScalarExpr, SiteExpr, SolveDecl, SymbolInfo,
-    TheoremDecl, TheoryMorphism, UnitsDecl,
+    DomainExpr, EstimateDecl, ExpandDecl, ExpansionMethod, ExpansionSector, Expr, ExprId,
+    GivenDecl, GivenIdentity, HirModule, Item, ItemId, RequireDecl, RequireKind, ScalarExpr,
+    SiteExpr, SolveDecl, SymbolInfo, TheoremDecl, TheoryMorphism, UnitsDecl,
 };
 
 mod action;
@@ -548,23 +548,6 @@ impl Elaborator {
             .map(|(_, s)| *s)
     }
 
-    /// The declared fermion fields, in declaration order.
-    fn fermion_fields(&self) -> Vec<SmolStr> {
-        self.fields_of(fermi::Species::Fermion)
-    }
-
-    fn boson_fields(&self) -> Vec<SmolStr> {
-        self.fields_of(fermi::Species::Boson)
-    }
-
-    fn fields_of(&self, species: fermi::Species) -> Vec<SmolStr> {
-        self.mode_fields
-            .iter()
-            .filter(|(_, s)| *s == species)
-            .map(|(f, _)| f.clone())
-            .collect()
-    }
-
     fn run(&mut self, root: &SyntaxNode) {
         let stmts: Vec<SyntaxNode> = root.children();
 
@@ -636,6 +619,9 @@ impl Elaborator {
                             target: placeholder,
                             around: placeholder,
                             primary_trunc: Trunc::exact(),
+                            zeroed: Vec::new(),
+                            point: Vec::new(),
+                            integers: Default::default(),
                             alt_trunc: None,
                             sector: None,
                         }),
@@ -1167,10 +1153,9 @@ impl Elaborator {
                 },
             )
         } else if lower.contains("majorana") || boson {
-            let on_sites = SmolStr::new(
-                type_desc
-                    .split_once(" on ")
-                    .map_or("vertices(Λ)", |(_, s)| s.trim()),
+            let on_sites = type_desc.split_once(" on ").map_or_else(
+                || self.declared_lattice().map(|l| SmolStr::new(format!("vertices({l})"))).unwrap_or_default(),
+                |(_, s)| SmolStr::new(s.trim()),
             );
             let identity = if boson {
                 GivenIdentity::BosonField { on_sites }
@@ -2837,7 +2822,7 @@ impl Elaborator {
                 if name == "spin_exchange" && *n >= 0 && trunc.vars.len() == 1 =>
             {
                 let order = weyl_types::ExponentVector([*n as u32].into_iter().collect());
-                !trunc.generators.iter().any(|g| g.divides(&order))
+                !trunc.contains(&order)
             }
             _ => false,
         };
@@ -4278,6 +4263,7 @@ impl Elaborator {
         let mut target_id = self.alloc_expr(Expr::Number(0), span);
         let mut around_id = self.alloc_expr(Expr::Number(0), span);
         let mut truncs: Vec<Trunc> = Vec::new();
+        let mut point = None;
         let mut sector = None;
 
         // In prefix form the first operand is the method. In suffix form it is the target.
@@ -4320,7 +4306,28 @@ impl Elaborator {
                     }
                 }
                 SyntaxKind::ExpandSpec => {
-                    let spec_text = child.trimmed_text();
+                    let spec_text = uncommented(&child);
+                    if let Some(at) = weyl_syntax::lex(&spec_text)
+                        .iter()
+                        .find(|t| t.kind == TokenKind::KwAt)
+                    {
+                        if !truncs.is_empty() {
+                            self.diagnostics.push(
+                                Diagnostic::error(
+                                    DiagCode::E0412,
+                                    "only the primary pCUT expansion accepts an expansion point",
+                                )
+                                .with_primary_label(span, "unsupported expansion point"),
+                            );
+                            return;
+                        }
+                        point = Some(
+                            spec_text[at.end()..]
+                                .trim()
+                                .trim_end_matches(',')
+                                .to_string(),
+                        );
+                    }
                     match try_parse_expand_spec_trunc(&spec_text) {
                         Some(t) => truncs.push(t),
                         None => {
@@ -4338,7 +4345,7 @@ impl Elaborator {
                     }
                 }
                 SyntaxKind::SectorClause => {
-                    sector = Some(child.trimmed_text());
+                    sector = Some(uncommented(&child).trim().to_string());
                 }
                 _ => {}
             }
@@ -4389,6 +4396,120 @@ impl Elaborator {
                 return;
             }
         };
+        let mut zeroed: Vec<SmolStr> = self
+            .module
+            .items
+            .iter()
+            .filter_map(|(_, item)| match item {
+                Item::Given(g)
+                    if method == ExpansionMethod::Pcut
+                        && matches!(g.identity, GivenIdentity::SmallParameter) =>
+                {
+                    Some(&g.names)
+                }
+                _ => None,
+            })
+            .flatten()
+            .filter(|v| primary_trunc.vars.index_of(v).is_none())
+            .cloned()
+            .collect();
+        let mut fixed = Vec::new();
+        let mut integers = std::collections::BTreeMap::new();
+        if let Some(point) = point {
+            let parse = || -> Result<_, String> {
+                if method != ExpansionMethod::Pcut || primary_trunc.vars.len() != 1 {
+                    return Err("an expansion point needs a single-variable pCUT series".into());
+                }
+                let mut seen = std::collections::BTreeSet::new();
+                let mut fixed = Vec::new();
+                let mut integers = std::collections::BTreeMap::new();
+                for part in point.split(',') {
+                    let (names, raw) = part
+                        .rsplit_once('=')
+                        .ok_or("expected parameter = rational value")?;
+                    let value = raw
+                        .trim()
+                        .replace('−', "-")
+                        .parse::<Rational>()
+                        .map_err(|_| format!("expected an exact rational value, got {raw}"))?;
+                    for name in names.split('=').map(str::trim) {
+                        if !seen.insert(name) {
+                            return Err(format!("{name} is fixed twice"));
+                        }
+                        if zeroed.iter().any(|n| n == name) {
+                            if !value.is_zero() {
+                                fixed.push((SmolStr::new(name), value.clone()));
+                            }
+                        } else if self
+                            .module
+                            .symbols
+                            .get(name)
+                            .is_some_and(|s| s.is_integer_param)
+                        {
+                            let v = value
+                                .to_string()
+                                .parse::<i64>()
+                                .ok()
+                                .filter(|v| *v > 0)
+                                .ok_or_else(|| format!("{name} requires a positive integer"))?;
+                            integers.insert(SmolStr::new(name), v);
+                        } else {
+                            return Err(format!("expected an auxiliary parameter, got {name}"));
+                        }
+                    }
+                }
+                if !integers.is_empty()
+                    && self.module.items.iter().any(|(_, item)| {
+                        matches!(item,
+                    Item::Given(g) if matches!(g.identity, GivenIdentity::PositiveInteger) &&
+                        g.names.iter().any(|n| !integers.contains_key(n)))
+                    })
+                {
+                    return Err("specify all positive integer parameters together".into());
+                }
+                fixed.sort_by(|a, b| a.0.cmp(&b.0));
+                Ok((fixed, integers))
+            };
+            match parse() {
+                Ok(parsed) => (fixed, integers) = parsed,
+                Err(why) => {
+                    self.diagnostics.push(
+                        Diagnostic::error(DiagCode::E0412, why)
+                            .with_primary_label(span, "invalid pCUT expansion point"),
+                    );
+                    return;
+                }
+            }
+            zeroed.retain(|v| !fixed.iter().any(|(n, _)| n == v));
+        }
+        let sector = if let Some(clause) = sector {
+            let normalized = clause.split_whitespace().collect::<Vec<_>>().join(" ");
+            let body = normalized
+                .strip_prefix("in the sector ")
+                .or_else(|| normalized.strip_prefix("in sector "));
+            if let (ExpansionMethod::Sw, Some(name)) = (method, body)
+                && name.split_whitespace().count() == 1
+            {
+                Some(ExpansionSector::Named(name.into()))
+            } else if method == ExpansionMethod::Pcut
+                && let Some((names, value)) = body
+                    .and_then(|s| s.strip_prefix("where every conserved "))
+                    .and_then(|s| s.split_once(" equals "))
+                && matches!(value, "+1" | "1")
+                && names.split(',').all(|s| !s.trim().is_empty())
+            {
+                Some(ExpansionSector::ConservedPlus(
+                    names.split(',').map(|n| SmolStr::new(n.trim())).collect(),
+                ))
+            } else {
+                self.diagnostics.push(Diagnostic::error(DiagCode::E0320,
+                        format!("unsupported sector `{clause}`: pCUT requires conserved stabilizers with eigenvalue +1"))
+                        .with_primary_label(span, "unsupported sector selection"));
+                return;
+            }
+        } else {
+            None
+        };
         if method == ExpansionMethod::Pcut {
             let mut h0_terms = Vec::new();
             self.collect_pcut_terms(around_id, &mut h0_terms);
@@ -4403,6 +4524,9 @@ impl Elaborator {
             target: target_id,
             around: around_id,
             primary_trunc,
+            zeroed,
+            point: fixed,
+            integers,
             alt_trunc,
             sector,
         };
@@ -4417,7 +4541,18 @@ impl Elaborator {
             self.elaborate_sw_morphism(&decl, &target.err, span)
         } else {
             let mut err = target.err.clone();
-            err.trunc = err.trunc.join(&decl.primary_trunc);
+            let names: Vec<_> = decl.point.iter().map(|(n, _)| n.as_str()).collect();
+            let remainder = if names.is_empty() {
+                Err::perturbative(decl.primary_trunc.clone())
+            } else {
+                Err::sliced_total(
+                    Some(&decl.primary_trunc.vars.vars[0]),
+                    &names,
+                    decl.primary_trunc.total_order().unwrap_or(0),
+                )
+            };
+            err.trunc = err.trunc.join(&remainder.trunc);
+            err.epi = err.epi.join(&remainder.epi);
             err
         };
         self.module
@@ -4685,22 +4820,8 @@ impl Elaborator {
                  an `at` clause needs one expansion with a total-order truncation in several variables"
             ));
         };
-        let order = multi
-            .generators
-            .iter()
-            .map(|g| g.total_degree())
-            .min()
-            .unwrap_or(0);
-        let mut slice = Err {
-            trunc: multi.clone(),
-            epi: self
-                .module
-                .types
-                .named_types
-                .get(source)
-                .map(|t| t.err.epi.clone())
-                .unwrap_or_default(),
-        };
+        let order = multi.minimum_degree().unwrap_or(0);
+        let mut fixed = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
         for (name, value) in at {
             if !seen.insert(name.clone()) {
@@ -4732,16 +4853,8 @@ impl Elaborator {
                         "`{name}` is not a variable of the multivariate expansion of `{source}`"
                     ));
                 }
-                if value.is_zero() {
-                    slice.trunc = slice.trunc.substitute_zero(name);
-                } else {
-                    slice.epi = slice.epi.join(&EpiKind::from_source(
-                        EpiSource::TruncationAt {
-                            var: name.clone(),
-                            order,
-                        },
-                        EpiMethod::ConservativeBound,
-                    ));
+                if !value.is_zero() {
+                    fixed.push(name.as_str());
                 }
             } else {
                 return Err(format!(
@@ -4749,13 +4862,12 @@ impl Elaborator {
                 ));
             }
         }
-        // Small parameters not written are zero: the formal substitution.
-        for v in multi.vars.vars.iter() {
-            if v != var && !seen.contains(v) {
-                slice.trunc = slice.trunc.substitute_zero(v);
-            }
+        if multi.vars.index_of(var).is_none() {
+            return Err(format!(
+                "`{var}` is not a variable of the multivariate expansion of `{source}`"
+            ));
         }
-        Ok(slice)
+        Ok(Err::sliced_total(Some(var), &fixed, order))
     }
 
     fn elaborate_compare(&mut self, stmt: &SyntaxNode, item_id: ItemId) {

@@ -49,7 +49,7 @@ fn assert_exported_operator(report: &weylc::PipelineReport) {
                     .map(ToString::to_string)
                     .collect::<Vec<_>>()
             );
-            assert!(!err.trunc.generators.is_empty());
+            assert!(!err.trunc.is_exact());
             for (exponent, coefficient) in terms {
                 for term in &operator.terms {
                     let key = (
@@ -204,6 +204,20 @@ fn spin_coefficient_requests_respect_the_computed_order() {
     let session = CompileSession::from_source("exchange.weyl", &source);
     let mut plan = PlanOverrides::new();
     plan.insert("sw.expand".into(), serde_json::json!({"order": 2}));
+    let required = CompileSession::from_source(
+        "precision.weyl",
+        format!("{HUBBARD}\nrequire H_eff known to O(t⁵)\n"),
+    );
+    let limited = required
+        .run_pipeline_with(&plan, weyl_mcp::SessionBudget::default())
+        .unwrap();
+    assert_eq!(limited.status(), "pending");
+    assert!(
+        limited
+            .pending()
+            .any(|r| r.node == "gate.truncation" && r.hints[0].contains("O(t^3)"))
+    );
+    assert_eq!(required.run_pipeline().unwrap().status(), "completed");
     let errors = session
         .run_pipeline_with(&plan, weyl_mcp::SessionBudget::default())
         .unwrap_err();
@@ -656,7 +670,18 @@ fn a_square_cluster_expands_over_its_bonds_and_passes_both_oracles() {
 
 #[test]
 fn phonon_assisted_hopping_runs_with_boson_modes() {
-    let session = CompileSession::from_source("phonon_dimer_sw.weyl", PHONON);
+    let source = PHONON.replace(
+        "given  Λ :",
+        "given  M : open chain of 4 sites\ngiven  b : boson on vertices(M)\ngiven  Λ :",
+    );
+    let session = CompileSession::from_source("phonon_dimer_sw.weyl", &source);
+    for invalid in [
+        source.replace("3 c†_2 c_2", "3 c†_2 c_2 + c†_3 c_3"),
+        source.replace("3 c†_2 c_2", "3 c†_2 c_2 + a†_3 a_3"),
+        source.replace("3 c†_2 c_2", "3 c†_2 c_2 + b†_1 b_1"),
+    ] {
+        assert!(codes(&invalid).contains(&DiagCode::E0412));
+    }
     let report = session
         .run_pipeline()
         .expect("the phonon dimer compiles and runs");

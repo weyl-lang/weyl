@@ -435,6 +435,20 @@ impl Pass for SwExpandPass {
                 format!("no fermion cluster model for `{}` in the SIR", node.label),
             ));
         };
+        if let Some(weyl_hir::hir::ExpansionSector::Named(sector)) =
+            cx.hir.items.iter().find_map(|(_, item)| match item {
+                weyl_hir::Item::Expand(e) if e.name == node.label => e.sector.as_ref(),
+                _ => None,
+            })
+        {
+            node.state = NodeState::Failed;
+            return PassOutcome::Failed(Diagnostic::error(
+                DiagCode::E0320,
+                format!(
+                    "SW computes the full block-diagonal operator and cannot project onto sector {sector}"
+                ),
+            ));
+        }
         // A plan may stop early, never go beyond what the program's type promises.
         let order = p.order.map_or(model.order, |o| o.clamp(1, model.order));
         if cx.deadline.is_some_and(|d| Instant::now() >= d) {

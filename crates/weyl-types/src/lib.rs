@@ -35,9 +35,7 @@ pub use err::{
 pub use fiber::{
     Quantity, Reciprocity, ResponsePart, Slot, SpinGroup, SpinGroupElem, SpinGroupError, TensorTy,
 };
-pub use irrep::{
-    LatticeHarmonic, RepTy, check_irrep_claim,
-};
+pub use irrep::{LatticeHarmonic, RepTy, check_irrep_claim};
 pub use reps::{AlgFactors, Exchange, ParitySet, Reps};
 pub use rules::{
     PcutTermInfo, ScalarClass, SymmetrySpec, UnitContext, check_div_operand, check_hermitian_local,
@@ -158,7 +156,18 @@ mod tests {
         // Distributivity: a ∧ (b ∨ c) = (a ∧ b) ∨ (a ∧ c)
         assert_eq!(a.meet(&b.join(&c)), a.meet(&b).join(&a.meet(&c)));
 
-        // Substitution κ = 0 on Total{(x, κ₁, κ₂): 11} -> Box{x: 11}
+        let fields = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"];
+        let high = Trunc::total_trunc(&fields, 21);
+        let low = high.derivative("a");
+        assert_eq!(low.minimum_degree(), Some(20));
+        assert_eq!(low.join(&high), low);
+        assert_eq!(low.meet(&high), high);
+        assert_eq!(low.mul_ideal(&high).total_order(), Some(41));
+        assert!(high.contains(&ExponentVector::from_slice(&[2; 12])));
+        assert_eq!(
+            high.substitute_zero("l"),
+            Trunc::total_trunc(&fields[..11], 21)
+        );
         let stage_b = Trunc::total_trunc(&["x", "κ₁", "κ₂"], 11);
         let projected = stage_b.substitute_zero("κ₁").substitute_zero("κ₂");
         assert_eq!(projected, Trunc::box_trunc(&[("x", 11)]));

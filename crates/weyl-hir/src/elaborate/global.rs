@@ -625,7 +625,7 @@ impl Elaborator {
         for (target, _, span) in &conserves {
             wanted.push((target.clone(), *span));
         }
-        let mut sectors: Vec<(SmolStr, String, Span)> = Vec::new();
+        let mut sectors = Vec::new();
         for (id, item) in self.module.items.iter() {
             let Item::Expand(decl) = item else { continue };
             let Expr::Ref { name, .. } = &self.module.exprs[decl.target] else {
@@ -639,7 +639,7 @@ impl Elaborator {
                 .copied()
                 .unwrap_or(Span::dummy());
             wanted.push((name.clone(), span));
-            if let Some(sector) = &decl.sector {
+            if let Some(crate::hir::ExpansionSector::ConservedPlus(sector)) = &decl.sector {
                 sectors.push((name.clone(), sector.clone(), span));
             }
         }
@@ -744,15 +744,7 @@ impl Elaborator {
         // `in the sector where every conserved S₁, S₂ equals +1` must name known stabilizers;
         // which of their rows are constrained follows Cons(H) automatically.
         for (target, sector, span) in sectors {
-            let Some(rest) = sector.split_once("conserved").map(|(_, r)| r) else {
-                continue;
-            };
-            let list = rest.split("equals").next().unwrap_or(rest);
-            for name in list.split(',') {
-                let name: String = name.split_whitespace().collect();
-                if name.is_empty() {
-                    continue;
-                }
+            for name in sector {
                 let known = computed
                     .get(&target)
                     .is_some_and(|c| c.entries.iter().any(|e| e.family == name))

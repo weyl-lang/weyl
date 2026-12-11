@@ -425,7 +425,14 @@ fn assert_stage_a(report: &weylc::PipelineReport, order: u32) {
 
 #[test]
 fn pipeline_toric_boundary_stage_a_to_order_8() {
-    assert_stage_a(&run_to_order("toric_boundary.weyl", TORIC, 8), 8);
+    let source = format!("{TORIC}\nrequire Δ known to O(x¹¹)\n");
+    let report = run_to_order("toric_boundary.weyl", &source, 8);
+    assert_stage_a(&report, 8);
+    assert!(
+        report
+            .pending()
+            .any(|r| r.node == "gate.truncation" && r.hints[0].contains("O(x^9)"))
+    );
 }
 
 /// Nightly: the full O(x¹⁵) Stage A run, every coefficient of the

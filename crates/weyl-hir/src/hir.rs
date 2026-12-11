@@ -721,7 +721,6 @@ pub struct RequireDecl {
 /// The two gate forms of `require`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RequireKind {
-    /// `require Δ known to O(x¹¹)`: decided statically on the truncation lattice.
     Known {
         target: SmolStr,
         trunc: Trunc,
@@ -753,14 +752,23 @@ impl std::fmt::Display for ExpansionMethod {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExpansionSector {
+    ConservedPlus(Vec<SmolStr>),
+    Named(SmolStr),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExpandDecl {
     pub name: SmolStr,
     pub method: ExpansionMethod,
     pub target: ExprId,
     pub around: ExprId,
     pub primary_trunc: Trunc,
+    pub zeroed: Vec<SmolStr>,
+    pub point: Vec<(SmolStr, Rational)>,
+    pub integers: std::collections::BTreeMap<SmolStr, i64>,
     pub alt_trunc: Option<Trunc>,
-    pub sector: Option<String>,
+    pub sector: Option<ExpansionSector>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

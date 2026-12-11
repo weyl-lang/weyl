@@ -117,6 +117,15 @@ pub struct NamedSeries {
     pub fixed: BTreeMap<String, IntegerPoint>,
     pub kind: SeriesKind,
     pub kernel: TirKernel,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slice: Option<SeriesSlice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SeriesSlice {
+    pub point: String,
+    pub at: Vec<(String, Rational)>,
+    pub coefficient_errors: Vec<Err>,
 }
 
 /// An extrapolated number with what is known about its error.
@@ -158,6 +167,7 @@ pub struct CriticalSlice {
     pub at: Vec<(String, Rational)>,
     /// The coefficients of `var⁰ … var^{N−1}`.
     pub coeffs: Vec<Rational>,
+    pub coefficient_errors: Vec<Err>,
     /// The error tag of the slice. Its truncation is the table's total-order ideal with
     /// every variable fixed at zero formally substituted away: `Box{var: N}` at the origin
     /// (the formal substitution, exact through `var^{N−1}`), but a total-order ideal still
@@ -505,12 +515,7 @@ fn default_integer_values() -> Vec<IntegerPoint> {
 /// The highest complete total order of a total-degree truncation in several variables.
 fn total_order(trunc: &Trunc) -> Option<(Vec<SmolStr>, u32)> {
     let vars = trunc.vars.vars.clone();
-    let first = trunc.generators.first()?.total_degree();
-    if vars.len() < 2 || first == 0 || trunc.generators.iter().any(|g| g.total_degree() != first) {
-        return None;
-    }
-    let names: Vec<&str> = vars.iter().map(SmolStr::as_str).collect();
-    (*trunc == Trunc::total_trunc(&names, first)).then_some((vars, first - 1))
+    (vars.len() >= 2).then_some((vars, trunc.total_order()?.checked_sub(1)?))
 }
 
 /// Directory for persisted pCUT coefficient tables: `$WEYL_CACHE_DIR`, else
@@ -527,37 +532,41 @@ pub fn coefficient_cache_dir() -> Option<std::path::PathBuf> {
 /// The expansion variable and the highest complete order of a single-variable truncation
 /// `O(x^N)`.
 fn single_var_order(trunc: &Trunc) -> Option<(SmolStr, u32)> {
-    match (trunc.vars.vars.as_slice(), trunc.generators.as_slice()) {
-        ([var], [generator]) => {
-            let n = *generator.0.first()?;
-            (n >= 1).then(|| (var.clone(), n - 1))
-        }
-        _ => None,
-    }
+    let [var] = trunc.vars.vars.as_slice() else {
+        return None;
+    };
+    Some((var.clone(), trunc.total_order()?.checked_sub(1)?))
 }
 
 /// The roles of the parameters in the program's first single-variable expansion: that
 /// variable expands, the other small parameters are zero, the integers stay symbolic.
 fn primary_roles(hir: &HirModule) -> Option<ParamRoles> {
-    let var = hir.items.iter().find_map(|(_, item)| match item {
-        Item::Expand(e) => single_var_order(&e.primary_trunc).map(|(var, _)| var),
+    let (var, zeroed, fixed) = hir.items.iter().find_map(|(_, item)| match item {
+        Item::Expand(e) if e.method == weyl_hir::hir::ExpansionMethod::Pcut => {
+            single_var_order(&e.primary_trunc).map(|(var, _)| {
+                let mut zeroed = e.zeroed.clone();
+                zeroed.extend(e.point.iter().map(|(v, _)| v.clone()));
+                (
+                    var,
+                    zeroed,
+                    (!e.integers.is_empty()).then(|| e.integers.clone()),
+                )
+            })
+        }
         _ => None,
     })?;
-    let mut small: Vec<SmolStr> = Vec::new();
     let mut integers: Vec<SmolStr> = Vec::new();
     for (_, item) in hir.items.iter() {
         let Item::Given(g) = item else { continue };
-        match g.identity {
-            GivenIdentity::SmallParameter => small.extend(g.names.iter().cloned()),
-            GivenIdentity::PositiveInteger => integers.extend(g.names.iter().cloned()),
-            _ => {}
+        if matches!(g.identity, GivenIdentity::PositiveInteger) {
+            integers.extend(g.names.iter().cloned());
         }
     }
     Some(ParamRoles {
-        zeroed: small.iter().filter(|n| **n != var).cloned().collect(),
+        zeroed,
         vars: vec![var],
         integers,
-        fixed: None,
+        fixed,
     })
 }
 
@@ -765,6 +774,18 @@ fn density_constant(
 /// `cluster.eval`: the vacuum-energy series of the expansion named by the node, computed from
 /// the model's own SIR by linked-cluster evaluation on a periodic strip and reconstructed
 /// exactly from a-priori prime plans.
+fn slice_errors(var: &str, at: &[(String, Rational)], first: u32) -> (Err, Vec<Err>) {
+    let names: Vec<_> = at
+        .iter()
+        .filter(|(_, v)| !v.is_zero())
+        .map(|(n, _)| n.as_str())
+        .collect();
+    let errors = (0..first)
+        .map(|i| Err::sliced_total(None, &names, first - i))
+        .collect();
+    (Err::sliced_total(Some(var), &names, first), errors)
+}
+
 pub struct ClusterEvalPass;
 
 impl Pass for ClusterEvalPass {
@@ -824,7 +845,7 @@ impl Pass for ClusterEvalPass {
             vars: vec![var.clone()],
             zeroed: small.iter().filter(|n| **n != var).cloned().collect(),
             integers: integers.clone(),
-            fixed: None,
+            fixed: (!exp.integers.is_empty()).then(|| exp.integers.clone()),
         };
 
         // Use `cx.sir` for the primary (first) expansion (preserving any e-graph rewrites
@@ -839,26 +860,6 @@ impl Pass for ClusterEvalPass {
             None
         };
         let eval_sir = dedicated_sir.as_ref().unwrap_or(&cx.sir);
-
-        // The selection rule is read off the instantiated strip.
-        let prefix = match ClusterPrefix::for_slice(
-            &mut cx.prefixes,
-            &exp.name,
-            eval_sir,
-            &cx.hir.lattice,
-            &roles,
-        ) {
-            Ok(prefix) => prefix,
-            Err(e) => {
-                return pcut_failure(
-                    node,
-                    DiagCode::E0412,
-                    format!("cluster evaluation of `{}` failed: {e}", exp.name),
-                );
-            }
-        };
-        let dir = coefficient_cache_dir();
-        let (tables, cache) = cx.tables.get(&prefix.delta_q, order, dir.as_deref());
 
         let deadline = p
             .deadline_ms
@@ -887,45 +888,6 @@ impl Pass for ClusterEvalPass {
         };
         // Work of every evaluation of this node, for the telemetry.
         let mut work = weyl_series::cluster::EvalStats::default();
-        let series = match vacuum_energy_series_extending(
-            eval_sir,
-            &cx.hir.lattice,
-            &roles,
-            order,
-            tables,
-            &eval,
-            prefix.vacuum.take(),
-        ) {
-            Ok(s) => s,
-            Err(e) => {
-                let code = match e {
-                    ClusterError::Stabilizer(_) => DiagCode::E0413,
-                    _ => DiagCode::E0412,
-                };
-                return pcut_failure(
-                    node,
-                    code,
-                    format!("cluster evaluation of `{}` failed: {e}", exp.name),
-                );
-            }
-        };
-        work.absorb(&series.stats);
-        if let Some(k) = series.primes_per_order[1..]
-            .iter()
-            .position(|&n| n < p.primes)
-        {
-            return pcut_failure(
-                node,
-                DiagCode::E0412,
-                format!(
-                    "order {} was reconstructed from {} primes, fewer than the required {}",
-                    k + 1,
-                    series.primes_per_order[k + 1],
-                    p.primes
-                ),
-            );
-        }
-
         let mut densities: Vec<_> = weyl_hir::query::vacuum_densities(&cx.hir)
             .into_iter()
             .filter(|d| d.operator == exp.name)
@@ -934,168 +896,247 @@ impl Pass for ClusterEvalPass {
         if densities.is_empty() {
             densities.push((format!("(E₀({var}) − E₀(0)) / L of {}", exp.name), None));
         }
-        let err = Err::perturbative(Trunc::box_trunc(&[(var.as_str(), series.reached + 1)]));
-        node.out_err = err.clone();
-        if let Some(obj) = node.params.as_object_mut() {
-            obj.insert(
-                "observables".to_string(),
-                serde_json::json!(densities.iter().map(|(name, _)| name).collect::<Vec<_>>()),
-            );
-            obj.insert(
-                "zeroed".to_string(),
-                serde_json::json!(roles.zeroed.iter().map(SmolStr::as_str).collect::<Vec<_>>()),
-            );
-            obj.insert(
-                "independent_of".to_string(),
-                serde_json::json!(
-                    roles
-                        .integers
-                        .iter()
-                        .map(SmolStr::as_str)
-                        .collect::<Vec<_>>()
-                ),
-            );
-            obj.insert("requested_order".to_string(), serde_json::json!(order));
-            obj.insert(
-                "reached_order".to_string(),
-                serde_json::json!(series.reached),
-            );
-            obj.insert(
-                "strip".to_string(),
-                serde_json::json!({
-                    "cells": series.strip.lc,
-                    "rows": series.strip.wc + 1,
-                    "qubits": series.n_qubits,
-                    "perturbation_ops": series.n_ops,
-                }),
-            );
-            obj.insert("epsilon_0".to_string(), serde_json::json!(series.epsilon_0));
-            obj.insert(
-                "primes_per_order".to_string(),
-                serde_json::json!(series.primes_per_order),
-            );
-            obj.insert(
-                "denominators".to_string(),
-                serde_json::json!(series.denominators),
-            );
-            obj.insert("coefficient_tables".to_string(), serde_json::json!(cache));
-            obj.insert(
-                "wall_ms_per_order".to_string(),
-                serde_json::json!(series.stats.wall_ms_per_order),
-            );
-        }
-        for (name, density) in &densities {
-            let mut coeffs = series.per_cell.clone();
-            let reference_shift = if let Some(d) = density {
-                coeffs[0] = match density_constant(d, &series, &cx.hir.lattice) {
-                    Ok(value) => value,
-                    Err(e) => return pcut_failure(node, DiagCode::E0412, e),
-                };
-                let mut at = BTreeMap::from([(d.per.clone(), i64::from(series.strip.lc))]);
-                if let Some(Extent::Symbol(h)) = &cx.hir.lattice.height {
-                    at.insert(h.clone(), i64::from(series.strip.wc));
-                }
-                at.extend(roles.integers.iter().cloned().map(|n| (n, 0)));
-                let offset = eval_poly_at(&d.offset, &at).unwrap();
-                -offset / Rational::from_i64(i64::from(series.strip.lc))
-            } else {
-                coeffs[0] = Rational::zero();
-                Rational::one()
-            };
-            let kernel = TirKernel::SeriesTable {
-                var: var.to_string(),
-                coeffs,
-                err: err.clone(),
-            };
-            cx.tir_kernels.push(kernel.clone());
-            cx.series.push(NamedSeries {
-                name: name.clone(),
-                source: exp.name.to_string(),
-                fixed: BTreeMap::new(),
-                kind: SeriesKind::VacuumDensity {
-                    density: density.as_ref().map(|d| d.name.to_string()),
-                    reference_shift,
-                },
-                kernel,
-            });
-        }
-
-        // One-particle block, when the program defines a dispersion of this operator.
         let mut hopping_reached = None;
         let dispersions: Vec<_> = weyl_hir::query::dispersions(&cx.hir)
             .into_iter()
             .filter(|d| d.operator == exp.name)
             .collect();
-        if !dispersions.is_empty() {
-            let hops = match one_particle_series_extending(
+
+        let dir = coefficient_cache_dir();
+        let shifted = !exp.point.is_empty();
+        let origin_requested = cx.hir.items.iter().any(|(_, item)| {
+            matches!(item,
+            Item::Compare(c) if c.target == exp.name && c.free_fermion_point.as_ref()
+                .is_some_and(|names| exp.point.iter().all(|(n,_)| names.contains(n))))
+        });
+        let mut reached = order;
+        if !shifted || origin_requested {
+            let start = cx.series.len();
+            let fixed: BTreeMap<_, _> = exp
+                .integers
+                .iter()
+                .map(|(n, v)| (n.to_string(), IntegerPoint::Value(*v)))
+                .collect();
+            // The selection rule is read off the instantiated strip.
+            let prefix = match ClusterPrefix::for_slice(
+                &mut cx.prefixes,
+                &exp.name,
                 eval_sir,
                 &cx.hir.lattice,
                 &roles,
-                series.reached,
-                tables,
-                &series,
-                &eval,
-                prefix.hopping.take(),
             ) {
-                Ok(h) => {
-                    work.absorb(&h.stats);
-                    h
-                }
+                Ok(prefix) => prefix,
                 Err(e) => {
                     return pcut_failure(
                         node,
                         DiagCode::E0412,
-                        format!(
-                            "one-particle block of `{}` (needed by `{}`) failed: {e}",
-                            exp.name, dispersions[0].name
-                        ),
+                        format!("cluster evaluation of `{}` failed: {e}", exp.name),
                     );
                 }
             };
-            let hop_err = Err::perturbative(Trunc::box_trunc(&[(var.as_str(), hops.reached + 1)]));
-            let table = |coeffs: Vec<Rational>| TirKernel::SeriesTable {
-                var: var.to_string(),
-                coeffs,
-                err: hop_err.clone(),
-            };
-            let points = weyl_hir::query::dispersion_points(&cx.hir);
-            for d in &dispersions {
-                // t_δ = t_{−δ} was verified by the evaluator; one series per |δ|.
-                for (&delta, coeffs) in hops.hops.iter().filter(|(d, _)| **d >= 0) {
-                    let kernel = table(coeffs.clone());
-                    cx.tir_kernels.push(kernel.clone());
-                    cx.series.push(NamedSeries {
-                        name: format!("{}.t[{delta}]", d.name),
-                        source: exp.name.to_string(),
-                        fixed: BTreeMap::new(),
-                        kind: SeriesKind::Hopping {
-                            dispersion: d.name.to_string(),
-                            delta,
-                        },
-                        kernel,
-                    });
-                }
-                for pt in points.iter().filter(|pt| pt.function == d.name) {
-                    let (coeffs, momentum) = match pt.momentum {
-                        weyl_hir::query::Momentum::Zero => (hops.omega_zero(), "0"),
-                        weyl_hir::query::Momentum::Pi => (hops.omega_pi(), "π"),
+
+            let (tables, cache) = cx.tables.get(&prefix.delta_q, order, dir.as_deref());
+
+            let series = match vacuum_energy_series_extending(
+                eval_sir,
+                &cx.hir.lattice,
+                &roles,
+                order,
+                tables,
+                &eval,
+                prefix.vacuum.take(),
+            ) {
+                Ok(s) => s,
+                Err(e) => {
+                    let code = match e {
+                        ClusterError::Stabilizer(_) => DiagCode::E0413,
+                        _ => DiagCode::E0412,
                     };
-                    let kernel = table(coeffs);
-                    cx.tir_kernels.push(kernel.clone());
-                    cx.series.push(NamedSeries {
-                        name: pt.name.to_string(),
-                        source: exp.name.to_string(),
-                        fixed: BTreeMap::new(),
-                        kind: SeriesKind::DispersionPoint {
-                            dispersion: d.name.to_string(),
-                            momentum: momentum.to_string(),
-                        },
-                        kernel,
-                    });
+                    return pcut_failure(
+                        node,
+                        code,
+                        format!("cluster evaluation of `{}` failed: {e}", exp.name),
+                    );
                 }
+            };
+            work.absorb(&series.stats);
+            if let Some(k) = series.primes_per_order[1..]
+                .iter()
+                .position(|&n| n < p.primes)
+            {
+                return pcut_failure(
+                    node,
+                    DiagCode::E0412,
+                    format!(
+                        "order {} was reconstructed from {} primes, fewer than the required {}",
+                        k + 1,
+                        series.primes_per_order[k + 1],
+                        p.primes
+                    ),
+                );
             }
+
+            let err = Err::perturbative(Trunc::box_trunc(&[(var.as_str(), series.reached + 1)]));
+            node.out_err = err.clone();
             if let Some(obj) = node.params.as_object_mut() {
                 obj.insert(
+                    "observables".to_string(),
+                    serde_json::json!(densities.iter().map(|(name, _)| name).collect::<Vec<_>>()),
+                );
+                obj.insert(
+                    "zeroed".to_string(),
+                    serde_json::json!(roles.zeroed.iter().map(SmolStr::as_str).collect::<Vec<_>>()),
+                );
+                obj.insert(
+                    "independent_of".to_string(),
+                    serde_json::json!(
+                        roles
+                            .integers
+                            .iter()
+                            .map(SmolStr::as_str)
+                            .collect::<Vec<_>>()
+                    ),
+                );
+                obj.insert("requested_order".to_string(), serde_json::json!(order));
+                obj.insert(
+                    "reached_order".to_string(),
+                    serde_json::json!(series.reached),
+                );
+                obj.insert(
+                    "strip".to_string(),
+                    serde_json::json!({
+                        "cells": series.strip.lc,
+                        "rows": series.strip.wc + 1,
+                        "qubits": series.n_qubits,
+                        "perturbation_ops": series.n_ops,
+                    }),
+                );
+                obj.insert("epsilon_0".to_string(), serde_json::json!(series.epsilon_0));
+                obj.insert(
+                    "primes_per_order".to_string(),
+                    serde_json::json!(series.primes_per_order),
+                );
+                obj.insert(
+                    "denominators".to_string(),
+                    serde_json::json!(series.denominators),
+                );
+                obj.insert("coefficient_tables".to_string(), serde_json::json!(cache));
+                obj.insert(
+                    "wall_ms_per_order".to_string(),
+                    serde_json::json!(series.stats.wall_ms_per_order),
+                );
+            }
+            for (name, density) in &densities {
+                let mut coeffs = series.per_cell.clone();
+                let reference_shift = if let Some(d) = density {
+                    coeffs[0] = match density_constant(d, &series, &cx.hir.lattice) {
+                        Ok(value) => value,
+                        Err(e) => return pcut_failure(node, DiagCode::E0412, e),
+                    };
+                    let mut at = BTreeMap::from([(d.per.clone(), i64::from(series.strip.lc))]);
+                    if let Some(Extent::Symbol(h)) = &cx.hir.lattice.height {
+                        at.insert(h.clone(), i64::from(series.strip.wc));
+                    }
+                    at.extend(roles.integers.iter().cloned().map(|n| (n, 0)));
+                    let offset = eval_poly_at(&d.offset, &at).unwrap();
+                    -offset / Rational::from_i64(i64::from(series.strip.lc))
+                } else {
+                    coeffs[0] = Rational::zero();
+                    Rational::one()
+                };
+                let kernel = TirKernel::SeriesTable {
+                    var: var.to_string(),
+                    coeffs,
+                    err: err.clone(),
+                };
+                cx.tir_kernels.push(kernel.clone());
+                cx.series.push(NamedSeries {
+                    slice: None,
+                    name: name.clone(),
+                    source: exp.name.to_string(),
+                    fixed: fixed.clone(),
+                    kind: SeriesKind::VacuumDensity {
+                        density: density.as_ref().map(|d| d.name.to_string()),
+                        reference_shift,
+                    },
+                    kernel,
+                });
+            }
+
+            // One-particle block, when the program defines a dispersion of this operator.
+            if !dispersions.is_empty() {
+                let hops = match one_particle_series_extending(
+                    eval_sir,
+                    &cx.hir.lattice,
+                    &roles,
+                    series.reached,
+                    tables,
+                    &series,
+                    &eval,
+                    prefix.hopping.take(),
+                ) {
+                    Ok(h) => {
+                        work.absorb(&h.stats);
+                        h
+                    }
+                    Err(e) => {
+                        return pcut_failure(
+                            node,
+                            DiagCode::E0412,
+                            format!(
+                                "one-particle block of `{}` (needed by `{}`) failed: {e}",
+                                exp.name, dispersions[0].name
+                            ),
+                        );
+                    }
+                };
+                let hop_err =
+                    Err::perturbative(Trunc::box_trunc(&[(var.as_str(), hops.reached + 1)]));
+                let table = |coeffs: Vec<Rational>| TirKernel::SeriesTable {
+                    var: var.to_string(),
+                    coeffs,
+                    err: hop_err.clone(),
+                };
+                let points = weyl_hir::query::dispersion_points(&cx.hir);
+                for d in &dispersions {
+                    // t_δ = t_{−δ} was verified by the evaluator; one series per |δ|.
+                    for (&delta, coeffs) in hops.hops.iter().filter(|(d, _)| **d >= 0) {
+                        let kernel = table(coeffs.clone());
+                        cx.tir_kernels.push(kernel.clone());
+                        cx.series.push(NamedSeries {
+                            slice: None,
+                            name: format!("{}.t[{delta}]", d.name),
+                            source: exp.name.to_string(),
+                            fixed: fixed.clone(),
+                            kind: SeriesKind::Hopping {
+                                dispersion: d.name.to_string(),
+                                delta,
+                            },
+                            kernel,
+                        });
+                    }
+                    for pt in points.iter().filter(|pt| pt.function == d.name) {
+                        let (coeffs, momentum) = match pt.momentum {
+                            weyl_hir::query::Momentum::Zero => (hops.omega_zero(), "0"),
+                            weyl_hir::query::Momentum::Pi => (hops.omega_pi(), "π"),
+                        };
+                        let kernel = table(coeffs);
+                        cx.tir_kernels.push(kernel.clone());
+                        cx.series.push(NamedSeries {
+                            slice: None,
+                            name: pt.name.to_string(),
+                            source: exp.name.to_string(),
+                            fixed: fixed.clone(),
+                            kind: SeriesKind::DispersionPoint {
+                                dispersion: d.name.to_string(),
+                                momentum: momentum.to_string(),
+                            },
+                            kernel,
+                        });
+                    }
+                }
+                if let Some(obj) = node.params.as_object_mut() {
+                    obj.insert(
                     "one_particle".to_string(),
                     serde_json::json!({
                         "band": hops.band.as_str(),
@@ -1107,21 +1148,30 @@ impl Pass for ClusterEvalPass {
                         "wall_ms_per_order": hops.stats.wall_ms_per_order,
                     }),
                 );
+                }
+                // The effective operator as a whole is known only as far as its weakest block.
+                if hops.reached < series.reached {
+                    node.out_err = hop_err;
+                }
+                hopping_reached = Some(hops.reached);
+                prefix.hopping = Some(hops);
             }
-            // The effective operator as a whole is known only as far as its weakest block.
-            if hops.reached < series.reached {
-                node.out_err = hop_err;
-            }
-            hopping_reached = Some(hops.reached);
-            prefix.hopping = Some(hops);
-        }
 
-        // The multi-parameter expansion (`to total order N in (…) otherwise`), at each fixed
-        // value of the integer parameters: its coefficients depend on them through the
-        // selection rule.
-        let reached = series.reached;
-        prefix.vacuum = Some(series);
+            if !fixed.is_empty()
+                && let Some(params) = node.params.as_object_mut()
+            {
+                params.remove("independent_of");
+            }
+            reached = series.reached;
+            prefix.vacuum = Some(series);
+            if shifted {
+                for s in &mut cx.series[start..] {
+                    s.name.push_str(" @ origin");
+                }
+            }
+        }
         let mut alt_hints = Vec::new();
+        let mut jobs = Vec::new();
         if let Some(alt) = &exp.alt_trunc {
             let Some((vars, alt_trunc_order)) = total_order(alt) else {
                 return pcut_failure(
@@ -1157,15 +1207,56 @@ impl Pass for ClusterEvalPass {
                 Some(req) => req,
                 None => alt_trunc_order,
             };
+            if alt_order > 0 {
+                jobs.push((
+                    vars,
+                    alt_order.min(p.order_limit.unwrap_or(u32::MAX)),
+                    false,
+                ));
+            }
+        }
+        if shifted {
+            let mut vars = vec![var.clone()];
+            vars.extend(exp.point.iter().map(|(n, _)| n.clone()));
+            vars.sort();
+            jobs.push((vars, order, true));
+        }
+        for (vars, alt_order, slice) in jobs {
             let mut runs = Vec::new();
             let var_names: Vec<String> = vars.iter().map(SmolStr::to_string).collect();
-            let alt_order = alt_order.min(p.order_limit.unwrap_or(u32::MAX));
             let name_refs: Vec<&str> = var_names.iter().map(String::as_str).collect();
             let err_through =
                 |reached: u32| Err::perturbative(Trunc::total_trunc(&name_refs, reached + 1));
-            for &point in p.integer_values.iter().filter(|_| alt_order > 0) {
-                let fixed: BTreeMap<String, IntegerPoint> =
-                    integers.iter().map(|n| (n.to_string(), point)).collect();
+            let points = if integers.is_empty() || (slice && !exp.integers.is_empty()) {
+                vec![IntegerPoint::Value(1)]
+            } else {
+                p.integer_values.clone()
+            };
+            if slice && points.is_empty() {
+                return pcut_failure(
+                    node,
+                    DiagCode::E0412,
+                    "a nonzero expansion point needs integer parameter values".into(),
+                );
+            }
+            for point in points {
+                let fixed: BTreeMap<String, IntegerPoint> = integers
+                    .iter()
+                    .map(|n| {
+                        (
+                            n.to_string(),
+                            if slice {
+                                exp.integers
+                                    .get(n)
+                                    .copied()
+                                    .map(IntegerPoint::Value)
+                                    .unwrap_or(point)
+                            } else {
+                                point
+                            },
+                        )
+                    })
+                    .collect();
                 let point_label = fixed
                     .iter()
                     .map(|(n, v)| format!("{n} = {v}"))
@@ -1220,8 +1311,10 @@ impl Pass for ClusterEvalPass {
                 let mut sampled: Vec<(i64, Vec<SampledSeries>)> = Vec::new();
                 for &value in &samples {
                     let mut out: Vec<SampledSeries> = Vec::new();
-                    let at: BTreeMap<SmolStr, i64> =
-                        integers.iter().map(|n| (n.clone(), value)).collect();
+                    let at: BTreeMap<SmolStr, i64> = integers
+                        .iter()
+                        .map(|n| (n.clone(), fixed[n.as_str()].value().unwrap_or(value)))
+                        .collect();
                     let label = at
                         .iter()
                         .map(|(n, v)| format!("{n} = {v}"))
@@ -1403,10 +1496,51 @@ impl Pass for ClusterEvalPass {
                     }
                 };
                 for s in emitted {
+                    if slice {
+                        let at: Vec<_> = exp
+                            .point
+                            .iter()
+                            .map(|(n, v)| (n.to_string(), v.clone()))
+                            .collect();
+                        let first = s.reached + 1;
+                        let terms: Vec<_> = s.terms.into_iter().collect();
+                        let coeffs = match total_order_slice(&var_names, &terms, &var, &at, first) {
+                            Ok(c) => c,
+                            Err(e) => return pcut_failure(node, DiagCode::E0412, e.to_string()),
+                        };
+                        let (err, coefficient_errors) = slice_errors(&var, &at, first);
+                        let label = fixed
+                            .iter()
+                            .map(|(n, v)| format!("{n} = {v}"))
+                            .chain(at.iter().map(|(n, v)| format!("{n} = {v}")))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let kernel = TirKernel::SeriesTable {
+                            var: var.to_string(),
+                            coeffs,
+                            err,
+                        };
+                        cx.tir_kernels.push(kernel.clone());
+                        cx.series.push(NamedSeries {
+                            name: s.name.strip_suffix(&suffix).unwrap_or(&s.name).to_string(),
+                            source: exp.name.to_string(),
+                            fixed: fixed.clone(),
+                            kind: s.kind,
+                            kernel,
+                            slice: Some(SeriesSlice {
+                                point: label,
+                                at,
+                                coefficient_errors,
+                            }),
+                        });
+                        reached = reached.min(s.reached);
+                        continue;
+                    }
                     let kernel =
                         TirKernel::multi_series(var_names.clone(), s.terms, err_through(s.reached));
                     cx.tir_kernels.push(kernel.clone());
                     cx.series.push(NamedSeries {
+                        slice: None,
                         name: s.name,
                         source: exp.name.to_string(),
                         fixed: fixed.clone(),
@@ -1417,7 +1551,12 @@ impl Pass for ClusterEvalPass {
             }
             if let Some(obj) = node.params.as_object_mut() {
                 obj.insert(
-                    "multi_parameter".to_string(),
+                    if slice {
+                        "primary_table"
+                    } else {
+                        "multi_parameter"
+                    }
+                    .to_string(),
                     serde_json::json!({
                         "vars": vars.iter().map(SmolStr::as_str).collect::<Vec<_>>(),
                         "runs": runs,
@@ -1426,11 +1565,21 @@ impl Pass for ClusterEvalPass {
             }
         }
 
+        if shifted {
+            let names: Vec<_> = exp.point.iter().map(|(n, _)| n.as_str()).collect();
+            node.out_err = Err::sliced_total(Some(&var), &names, reached + 1);
+            node.params["requested_order"] = serde_json::json!(order);
+            node.params["reached_order"] = serde_json::json!(reached);
+            node.params["zeroed"] = serde_json::json!(exp.zeroed);
+            if let Some(params) = node.params.as_object_mut() {
+                params.remove("independent_of");
+            }
+        }
         node.state = NodeState::Done;
         let mut rec = TelemetryRecord::done(
             &cx.run_id,
             Self::NAME,
-            &err,
+            &node.out_err,
             t0.elapsed().as_millis() as u64,
         );
         rec.ir = IrStats {
@@ -1545,7 +1694,7 @@ impl Pass for FreeFermionOraclePass {
             .iter()
             .filter(|s| p.target.is_empty() || s.source == p.target)
             // The closed form is the κ₁ = κ₂ = 0 model, which holds for every J.
-            .filter(|s| s.fixed.is_empty() && matches!(s.kernel, TirKernel::SeriesTable { .. }))
+            .filter(|s| s.slice.is_none() && matches!(s.kernel, TirKernel::SeriesTable { .. }))
             .filter_map(|s| match &s.kind {
                 SeriesKind::VacuumDensity {
                     reference_shift, ..
@@ -1562,6 +1711,25 @@ impl Pass for FreeFermionOraclePass {
                 SeriesKind::DispersionPoint { .. } => None,
             })
             .collect();
+        if claims.is_empty()
+            && cx
+                .series
+                .iter()
+                .any(|s| s.source == p.target && s.slice.is_some())
+        {
+            let reason = format!(
+                "the free-fermion comparison of {} requires an explicit zero point for the auxiliary couplings",
+                p.target
+            );
+            cx.verdicts.push((
+                Self::NAME.into(),
+                Verdict::Inconclusive {
+                    reason: reason.clone(),
+                },
+            ));
+            node.state = NodeState::Done;
+            return PassOutcome::NeedsMore { hint: reason };
+        }
         if claims.is_empty() {
             node.state = NodeState::Failed;
             return PassOutcome::Failed(Diagnostic::error(
@@ -2509,9 +2677,22 @@ impl Pass for DlogPadePass {
                 hint: format!("dlog-Padé estimate from `{source}` not produced: {why}"),
             }
         };
-        let stage_a = cx.series.iter().find(|s| s.name == source).cloned();
+        let stage_a = cx
+            .series
+            .iter()
+            .find(|s| {
+                s.name == source
+                    && s.slice.is_none()
+                    && matches!(s.kernel, TirKernel::SeriesTable { .. })
+            })
+            .cloned();
         // The extrapolation source is always kept, spread or no spread.
-        let epi = node.out_err.epi.clone();
+        let pade = EpiKind::from_source(
+            EpiSource::PadeSpread {
+                family: "dlog-Padé".into(),
+            },
+            EpiMethod::JointEnsemble,
+        );
         let finish = |node: &mut PassNode, cx: &PassCx, hints: Vec<String>| {
             let out_err = node.out_err.clone();
             node.state = NodeState::Done;
@@ -2529,51 +2710,65 @@ impl Pass for DlogPadePass {
         };
 
         let Some(point) = p.point.clone().filter(|_| !p.at.is_empty()) else {
-            // Stage A: the series in `var` itself.
-            let Some(input) = &stage_a else {
-                return pending(
-                    node,
-                    "no series of that name was computed (it must be a dispersion at a fixed momentum, such as ω(0))".to_string(),
-                );
-            };
-            let TirKernel::SeriesTable { var, coeffs, err } = &input.kernel else {
-                return pending(node, "the source is not a series".to_string());
-            };
-            if !p.var.is_empty() && p.var != *var {
-                return pending(
-                    node,
-                    format!("the series is in `{var}`, not in `{}`", p.var),
-                );
-            }
-            let est = match dlog_pade(coeffs) {
-                Ok(est) => est,
-                Err(e @ PadeError::TooShort { .. }) => return pending(node, e.to_string()),
-                Err(e) => {
-                    node.state = NodeState::Failed;
-                    return PassOutcome::Failed(Diagnostic::error(
-                        DiagCode::E0330,
-                        format!("dlog-Padé estimate from `{source}` failed: {e}"),
-                    ));
-                }
-            };
-            // As in the static type: the extrapolated variable is projected out of the input
-            // truncation (its remainder is now the extrapolation's, carried by the spread),
-            // and the truncation in any other variable stays.
-            let out_err = Err {
-                trunc: err.trunc.extrapolate_var(var),
-                epi,
-            };
-            push_estimates(cx, &p.targets, None, &est, &out_err);
-            let hints = est
-                .rejected
+            let inputs: Vec<_> = cx
+                .series
                 .iter()
-                .take(4)
-                .map(|r| format!("[{}/{}] rejected: {}", r.l, r.m, r.reason))
+                .filter(|s| s.name == source && matches!(s.kernel, TirKernel::SeriesTable { .. }))
+                .cloned()
                 .collect();
-            if let Some(obj) = node.params.as_object_mut() {
-                obj.extend(family_summary(&est));
+            if inputs.is_empty() {
+                return pending(node, "no series of that name was computed (it must be a dispersion at a fixed momentum, such as ω(0))".into());
             }
-            node.out_err = out_err;
+            let mut hints = Vec::new();
+            let mut failures = Vec::new();
+            let mut combined = Err::exact();
+            for input in inputs {
+                let TirKernel::SeriesTable { var, coeffs, err } = &input.kernel else {
+                    unreachable!()
+                };
+                if !p.var.is_empty() && p.var != *var {
+                    return pending(
+                        node,
+                        format!("the series is in `{var}`, not in `{}`", p.var),
+                    );
+                }
+                let point = input.slice.as_ref().map(|s| s.point.as_str());
+                let out_err = Err {
+                    trunc: err.trunc.extrapolate_var(var),
+                    epi: err.epi.join(&pade),
+                };
+                combined.trunc = combined.trunc.join(&out_err.trunc);
+                combined.epi = combined.epi.join(&out_err.epi);
+                let est = match dlog_pade(coeffs) {
+                    Ok(est) => est,
+                    Err(e) if point.is_some() || matches!(e, PadeError::TooShort { .. }) => {
+                        failures.push(format!("{} {e}", point.unwrap_or_default()));
+                        continue;
+                    }
+                    Err(e) => {
+                        return slice_failure(
+                            node,
+                            format!("dlog-Padé estimate from `{source}` failed: {e}"),
+                        );
+                    }
+                };
+                push_estimates(cx, &p.targets, point, &est, &out_err);
+                hints.extend(
+                    est.rejected
+                        .iter()
+                        .take(4)
+                        .map(|r| format!("[{}/{}] rejected: {}", r.l, r.m, r.reason)),
+                );
+                if let Some(label) = point {
+                    node.params["points"][label] = serde_json::json!(family_summary(&est));
+                } else if let Some(obj) = node.params.as_object_mut() {
+                    obj.extend(family_summary(&est));
+                }
+            }
+            node.out_err = combined;
+            if !failures.is_empty() {
+                return pending(node, failures.join(", "));
+            }
             return finish(node, cx, hints);
         };
 
@@ -2599,7 +2794,7 @@ impl Pass for DlogPadePass {
             .series
             .iter()
             .filter(|s| {
-                s.name.starts_with(&prefix)
+                (s.name.starts_with(&prefix) || s.name == source)
                     && matches!(s.kernel, TirKernel::MultiSeriesTable { .. })
             })
             .collect();
@@ -2703,33 +2898,12 @@ impl Pass for DlogPadePass {
             Ok(c) => c,
             Err(e) => return slice_failure(node, format!("slice of `{}`: {e}", input.name)),
         };
-        // A variable fixed at zero is the formal substitution and leaves the truncation;
-        // one fixed at a nonzero value keeps its part of the total-order remainder, which
-        // the slice's coefficients lack, and is named as a truncation source.
-        let mut slice_err = err.clone();
-        for (n, v) in &at {
-            if v.is_zero() {
-                slice_err.trunc = slice_err.trunc.substitute_zero(n);
-            } else {
-                slice_err.epi = slice_err.epi.join(&EpiKind::from_source(
-                    EpiSource::TruncationAt {
-                        var: SmolStr::new(n),
-                        order: first_unknown,
-                    },
-                    EpiMethod::ConservativeBound,
-                ));
-            }
-        }
+        let (slice_err, coefficient_errors) = slice_errors(&var, &at, first_unknown);
         // Built from the table actually computed: the static tag of the node assumed the
         // order declared in the program, which a schedule may lower.
         let estimate_err = Err {
             trunc: slice_err.trunc.extrapolate_var(&var),
-            epi: slice_err.epi.join(&EpiKind::from_source(
-                EpiSource::PadeSpread {
-                    family: "dlog-Padé".to_string(),
-                },
-                EpiMethod::JointEnsemble,
-            )),
+            epi: slice_err.epi.join(&pade),
         };
         // At the origin the slice is the formal substitution κ = 0 and must be the Stage A
         // series, order by order and exactly: the boundary decouples from the bulk there
@@ -2761,6 +2935,7 @@ impl Pass for DlogPadePass {
             at,
             coeffs,
             err: slice_err,
+            coefficient_errors,
             estimate_err: estimate_err.clone(),
             stage_a_orders,
             outcome: Err(String::new()),
@@ -2986,28 +3161,53 @@ fn power_of_ten(text: &str) -> Option<f64> {
 #[derive(Debug, Clone, PartialEq)]
 enum UncertaintyEvidence {
     /// An independently justified bound on the error.
-    Certified { bound: f64, source: String },
+    Certified {
+        bound: f64,
+        source: String,
+    },
     /// Only the spread of the approximant family is known: a diagnostic, not a bound.
-    SpreadOnly { spread: f64, family_size: usize },
+    SpreadOnly {
+        spread: f64,
+        family_size: usize,
+    },
+    Formal(String),
 }
 
 /// The evidence about the uncertainty of `target`, or `None` without an estimate of it.
 /// Agreement of the approximant family, exact rational agreement included, never counts
 /// as a certified bound.
 fn runtime_uncertainty(cx: &PassCx, target: &str) -> Option<UncertaintyEvidence> {
-    cx.estimates
-        .iter()
-        .find(|e| e.name == target)
-        .map(|e| match &e.certified_bound {
-            Some(b) => UncertaintyEvidence::Certified {
-                bound: b.bound.abs(),
-                source: b.source.clone(),
-            },
-            None => UncertaintyEvidence::SpreadOnly {
-                spread: e.spread.abs(),
-                family_size: e.family_size,
-            },
-        })
+    let estimates = cx.estimates.iter().filter(|e| {
+        e.name == target
+            || e.name
+                .strip_prefix(target)
+                .is_some_and(|s| s.starts_with(" @ "))
+    });
+    if let Some(e) = estimates
+        .clone()
+        .filter(|e| e.certified_bound.is_none())
+        .max_by(|a, b| a.spread.total_cmp(&b.spread))
+    {
+        return Some(UncertaintyEvidence::SpreadOnly {
+            spread: e.spread.abs(),
+            family_size: e.family_size,
+        });
+    }
+    if let Some(b) = estimates
+        .filter_map(|e| e.certified_bound.as_ref())
+        .max_by(|a, b| a.bound.abs().total_cmp(&b.bound.abs()))
+    {
+        return Some(UncertaintyEvidence::Certified {
+            bound: b.bound.abs(),
+            source: b.source.clone(),
+        });
+    }
+    cx.series.iter().find_map(|s| match &s.kernel {
+        TirKernel::SeriesTable { err, .. } if s.slice.is_some() && (s.name == target || s.source == target ||
+            matches!(&s.kind, SeriesKind::Hopping { dispersion, .. } if dispersion == target)) =>
+                Some(UncertaintyEvidence::Formal(err.to_string())),
+        _ => None,
+    })
 }
 
 /// Whether `evidence` satisfies `require uncertainty of target < threshold`: `Ok` with
@@ -3020,6 +3220,12 @@ fn judge_uncertainty(
 ) -> Result<(f64, String), (String, String)> {
     let requirement = format!("`require uncertainty of {target} < {threshold_text}`");
     match evidence {
+        UncertaintyEvidence::Formal(tag) => Err((
+            tag.clone(),
+            format!(
+                "{requirement} requires a certified error bound, the computed series carries {tag}"
+            ),
+        )),
         UncertaintyEvidence::Certified { bound, source } if *bound < threshold => {
             Ok((*bound, source.clone()))
         }
@@ -3417,6 +3623,7 @@ impl HeuristicScheduler {
                 continue;
             }
             match graph.nodes[id].pass.as_str() {
+                "gate.truncation" => continue,
                 GATE_UNCERTAINTY => self.run_uncertainty_gate(graph, id, &node_ids, cx)?,
                 // A fallback runs only from its gate, which also settles its state.
                 GATE_FALLBACK => {}
@@ -3426,7 +3633,74 @@ impl HeuristicScheduler {
                 }
             }
         }
+        self.check_truncations(graph, cx);
         Ok(())
+    }
+
+    fn check_truncations(&self, graph: &mut DeriveGraph, cx: &mut PassCx) {
+        let gates: Vec<_> = graph
+            .nodes
+            .iter()
+            .filter_map(|(id, node)| (node.pass == "gate.truncation").then_some(id))
+            .collect();
+        let requirements = cx.hir.items.iter().filter_map(|(_, item)| match item {
+            Item::Require(req) => match &req.kind {
+                weyl_hir::hir::RequireKind::Known { target, trunc } => Some((target, trunc)),
+                _ => None,
+            },
+            _ => None,
+        });
+        for (id, (target, required)) in gates.into_iter().zip(requirements) {
+            let actual = cx
+                .series
+                .iter()
+                .find_map(|s| match &s.kernel {
+                    TirKernel::SeriesTable { err, .. } if s.name == target.as_str() ||
+                        matches!(&s.kind, SeriesKind::Hopping { dispersion, .. } if dispersion == target.as_str()) => {
+                        Some(err.clone())
+                    }
+                    _ => None,
+                })
+                .or_else(|| {
+                    graph.nodes.iter().find_map(|(_, node)| {
+                        (node.label == *target
+                            && matches!(node.pass.as_str(), "sw.expand" | "cluster.eval")
+                            && node.state == NodeState::Done)
+                            .then(|| node.out_err.clone())
+                    })
+                })
+                .or_else(|| {
+                    cx.hir
+                        .types
+                        .named_types
+                        .get(target)
+                        .filter(|t| t.err.is_exact())
+                        .map(|t| t.err.clone())
+                });
+            let gate = &mut graph.nodes[id];
+            let attained = actual
+                .as_ref()
+                .is_some_and(|err| err.epi.is_exact() && err.trunc.leq(required));
+            let computed = actual
+                .as_ref()
+                .map_or_else(|| "unavailable".to_string(), |err| err.trunc.to_string());
+            if let Some(err) = actual {
+                gate.out_err = err;
+            }
+            gate.params["computed"] = serde_json::json!(computed);
+            let mut rec = TelemetryRecord::done(&cx.run_id, "gate.truncation", &gate.out_err, 0);
+            if attained {
+                gate.state = NodeState::Done;
+            } else {
+                gate.state = NodeState::Pending;
+                rec.status = "needs_more".into();
+                rec.hints.push(format!(
+                    "require {target} known to {required} (declared {}, computed {computed})",
+                    gate.params["declared"].as_str().unwrap_or_default()
+                ));
+            }
+            cx.telemetry.push(rec);
+        }
     }
 
     /// A runtime threshold gate. It holds only on a certified error bound below the
@@ -3474,6 +3748,7 @@ impl HeuristicScheduler {
                 let (bound, spread) = match &evidence {
                     UncertaintyEvidence::Certified { bound, .. } => (Some(*bound), None),
                     UncertaintyEvidence::SpreadOnly { spread, .. } => (None, Some(*spread)),
+                    UncertaintyEvidence::Formal(_) => (None, None),
                 };
                 obj.insert("certified_bound".to_string(), serde_json::json!(bound));
                 obj.insert("approximant_spread".to_string(), serde_json::json!(spread));

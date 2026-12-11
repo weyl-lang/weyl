@@ -1439,10 +1439,7 @@ fn series_order(series: &TirKernel) -> u32 {
         TirKernel::MultiSeriesTable { terms, err, .. }
         | TirKernel::OperatorSeries { terms, err, .. } => err
             .trunc
-            .generators
-            .iter()
-            .map(|g| g.total_degree())
-            .min()
+            .minimum_degree()
             .map(|d| d.saturating_sub(1))
             .unwrap_or_else(|| {
                 terms

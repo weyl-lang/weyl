@@ -1,6 +1,5 @@
 //! Tripartite error lattice `Err = Trunc × EpiKind`.
 //!
-//! `Trunc` represents a remainder monomial ideal via its unique minimal Dickson antichain basis.
 
 use std::fmt;
 
@@ -101,7 +100,7 @@ impl ExponentVector {
     }
 }
 
-/// Truncation remainder monomial ideal $I$ represented by its unique minimal Dickson antichain.
+/// Truncation remainder monomial ideal $I$.
 ///
 /// Order: $I \le J \iff I \subseteq J$.
 /// - `Exact` = zero ideal $\emptyset$ (bottom element $\bot$).
@@ -110,7 +109,8 @@ impl ExponentVector {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct Trunc {
     pub vars: VarSet,
-    pub generators: Vec<ExponentVector>,
+    generators: Vec<ExponentVector>,
+    total: Option<u32>,
 }
 
 impl<'de> Deserialize<'de> for Trunc {
@@ -119,6 +119,7 @@ impl<'de> Deserialize<'de> for Trunc {
         struct RawTrunc {
             vars: VarSet,
             generators: Vec<ExponentVector>,
+            total: Option<u32>,
         }
         let raw = RawTrunc::deserialize(deserializer)?;
         if !raw.vars.vars.windows(2).all(|w| w[0] < w[1]) {
@@ -133,6 +134,12 @@ impl<'de> Deserialize<'de> for Trunc {
                 bad.0.len()
             )));
         }
+        if let Some(order) = raw.total {
+            if order == 0 || n < 2 || !raw.generators.is_empty() {
+                return Err(serde::de::Error::custom("invalid total-degree ideal"));
+            }
+            return Ok(Self::power(raw.vars, order));
+        }
         Ok(Self::from_generators(raw.vars, raw.generators))
     }
 }
@@ -142,6 +149,7 @@ impl Trunc {
     pub fn exact() -> Self {
         Self {
             vars: VarSet::empty(),
+            total: None,
             generators: Vec::new(),
         }
     }
@@ -150,6 +158,7 @@ impl Trunc {
     pub fn unit() -> Self {
         Self {
             vars: VarSet::empty(),
+            total: None,
             generators: vec![ExponentVector::zero(0)],
         }
     }
@@ -188,18 +197,50 @@ impl Trunc {
             return Self::unit();
         }
         let vars = VarSet::new(var_names.iter().map(|v| SmolStr::new(*v)).collect());
-        let k = vars.len();
-        let mut gens = Vec::new();
-        let mut cur = vec![0u32; k];
-        enumerate_compositions(k, 0, order, &mut cur, &mut gens);
-        // All compositions are distinct monomials of the same total degree `order`, so
-        // none divides another; skip O(N^2) `dickson_reduce`.
-        gens.sort();
-        canonicalize_varset(vars, gens)
+        Self::power(vars, order)
+    }
+
+    fn power(vars: VarSet, order: u32) -> Self {
+        if order == 0 {
+            return Self::unit();
+        }
+        match vars.vars.as_slice() {
+            [] => Self::exact(),
+            [v] => Self::box_trunc(&[(v, order)]),
+            _ => Self {
+                vars,
+                generators: Vec::new(),
+                total: Some(order),
+            },
+        }
+    }
+
+    pub fn minimum_degree(&self) -> Option<u32> {
+        self.total.or_else(|| {
+            self.generators
+                .iter()
+                .map(ExponentVector::total_degree)
+                .min()
+        })
+    }
+
+    pub fn total_order(&self) -> Option<u32> {
+        if self.vars.len() == 1 {
+            self.minimum_degree()
+        } else {
+            self.total
+        }
+    }
+
+    pub fn contains(&self, mono: &ExponentVector) -> bool {
+        match self.total {
+            Some(n) => mono.total_degree() >= n,
+            None => self.generators.iter().any(|g| g.divides(mono)),
+        }
     }
 
     pub fn is_exact(&self) -> bool {
-        self.generators.is_empty()
+        self.generators.is_empty() && self.total.is_none()
     }
 
     /// Embed this ideal into a superset [`VarSet`].
@@ -214,7 +255,14 @@ impl Trunc {
                     .expect("target must be a superset VarSet")
             })
             .collect();
-        self.generators
+        let mut expanded = Vec::new();
+        let basis = if let Some(n) = self.total {
+            enumerate_compositions(map.len(), 0, n, &mut vec![0; map.len()], &mut expanded);
+            &expanded
+        } else {
+            &self.generators
+        };
+        basis
             .iter()
             .map(|g| {
                 let mut out = ExponentVector::zero(target.len());
@@ -228,11 +276,53 @@ impl Trunc {
 
     /// Ideal inclusion $I \subseteq J$: every generator of `self` is divisible by some generator of `other`.
     pub fn leq(&self, other: &Self) -> bool {
-        if self.generators.is_empty() {
+        if let Some(n) = other.total_order() {
+            let indices: Vec<_> = self
+                .vars
+                .vars
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| other.vars.index_of(v).map(|_| i))
+                .collect();
+            if let Some(m) = self.total {
+                return indices.len() == self.vars.len() && m >= n;
+            }
+            return self
+                .generators
+                .iter()
+                .all(|g| indices.iter().map(|&i| u64::from(g.0[i])).sum::<u64>() >= u64::from(n));
+        }
+        if self.is_exact() || other.is_unit() {
             return true;
         }
-        if other.generators.is_empty() {
+        if other.is_exact() {
             return false;
+        }
+        if let Some(n) = self.total {
+            let mut upper = ExponentVector::zero(other.vars.len());
+            for v in &self.vars.vars {
+                let Some(i) = other.vars.index_of(v) else {
+                    return false;
+                };
+                upper.0[i] = n;
+            }
+            let mut boxes = vec![upper];
+            while let Some(bound) = boxes.pop() {
+                if bound.total_degree() < n {
+                    continue;
+                }
+                let Some(g) = other.generators.iter().find(|g| g.divides(&bound)) else {
+                    return false;
+                };
+                for (i, &e) in g.0.iter().enumerate() {
+                    if e > 0 {
+                        let mut smaller = bound.clone();
+                        smaller.0[i] = e - 1;
+                        boxes.push(smaller);
+                    }
+                }
+            }
+            return true;
         }
         let unified = self.vars.union(&other.vars);
         let a = self.embed(&unified);
@@ -242,6 +332,12 @@ impl Trunc {
 
     /// Ideal sum $I + J$ (least upper bound / join in the distributive lattice).
     pub fn join(&self, other: &Self) -> Self {
+        if self.leq(other) {
+            return other.clone();
+        }
+        if other.leq(self) {
+            return self.clone();
+        }
         let unified = self.vars.union(&other.vars);
         let mut gens = self.embed(&unified);
         gens.extend(other.embed(&unified));
@@ -250,8 +346,11 @@ impl Trunc {
 
     /// Ideal intersection $I \cap J$ (greatest lower bound / meet in the distributive lattice).
     pub fn meet(&self, other: &Self) -> Self {
-        if self.generators.is_empty() || other.generators.is_empty() {
-            return Self::exact();
+        if self.leq(other) {
+            return self.clone();
+        }
+        if other.leq(self) {
+            return other.clone();
         }
         let unified = self.vars.union(&other.vars);
         let a = self.embed(&unified);
@@ -267,7 +366,21 @@ impl Trunc {
 
     /// Ideal product $I \cdot J$.
     pub fn mul_ideal(&self, other: &Self) -> Self {
-        if self.generators.is_empty() || other.generators.is_empty() {
+        if self.is_unit() {
+            return other.clone();
+        }
+        if other.is_unit() {
+            return self.clone();
+        }
+        if self.vars == other.vars
+            && let (Some(a), Some(b)) = (self.total, other.total)
+        {
+            return Self::power(
+                self.vars.clone(),
+                a.checked_add(b).expect("truncation exponent overflow"),
+            );
+        }
+        if self.is_exact() || other.is_exact() {
             return Self::exact();
         }
         let unified = self.vars.union(&other.vars);
@@ -285,11 +398,35 @@ impl Trunc {
     /// Shift truncation remainder downward by a divisor's valuation:
     /// dividing `O(x^n)` by a quantity of valuation `x^k` yields `O(x^{n-k})` (saturating at 0).
     pub fn div_by_valuation(&self, val: &Valuation) -> Self {
-        if self.generators.is_empty()
-            || val.has_constant_term()
-            || val.support_ideal.generators.is_empty()
-        {
+        if self.is_exact() || val.has_constant_term() || val.support_ideal.is_exact() {
             return self.clone();
+        }
+        if let Some(n) = self.total {
+            let divisor = &val.support_ideal;
+            let indices: Vec<_> = divisor
+                .vars
+                .vars
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| self.vars.index_of(v).map(|_| i))
+                .collect();
+            let shift = if indices.is_empty() {
+                0
+            } else {
+                divisor.total.unwrap_or_else(|| {
+                    divisor
+                        .generators
+                        .iter()
+                        .map(|g| {
+                            indices
+                                .iter()
+                                .fold(0u32, |sum, &i| sum.saturating_add(g.0[i]))
+                        })
+                        .max()
+                        .unwrap_or(0)
+                })
+            };
+            return Self::power(self.vars.clone(), n.saturating_sub(shift));
         }
         let unified = self.vars.union(&val.support_ideal.vars);
         let a = self.embed(&unified);
@@ -313,6 +450,9 @@ impl Trunc {
         let Some(idx) = self.vars.index_of(var) else {
             return self.clone();
         };
+        if let Some(n) = self.total {
+            return Self::power(self.vars.clone(), n - 1);
+        }
         let mut gens = Vec::new();
         for g in &self.generators {
             if g.0[idx] > 0 {
@@ -333,6 +473,9 @@ impl Trunc {
         };
         let mut new_vars = self.vars.vars.clone();
         new_vars.remove(idx);
+        if let Some(n) = self.total {
+            return Self::power(VarSet { vars: new_vars }, n);
+        }
         let mut gens = Vec::new();
         for g in &self.generators {
             if g.0[idx] == 0 {
@@ -367,8 +510,11 @@ impl Default for Trunc {
 
 impl fmt::Display for Trunc {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.generators.is_empty() {
+        if self.is_exact() {
             return write!(f, "exact");
+        }
+        if let Some(n) = self.total {
+            return write!(f, "O(({})^{n})", self.vars.vars.join(", "));
         }
         write!(f, "O(")?;
         for (i, g) in self.generators.iter().enumerate() {
@@ -423,8 +569,24 @@ fn canonicalize_varset(vars: VarSet, gens: Vec<ExponentVector>) -> Trunc {
         .filter(|&i| gens.iter().any(|g| g.0[i] > 0))
         .collect();
     if keep.len() == vars.len() {
+        if vars.len() > 1
+            && let Some(n) = gens.first().map(ExponentVector::total_degree)
+            && gens.iter().all(|g| g.total_degree() == n)
+        {
+            let mut count = 1u128;
+            for i in 1..vars.len() as u128 {
+                count = count * (u128::from(n) + i) / i;
+                if count > gens.len() as u128 {
+                    break;
+                }
+            }
+            if count == gens.len() as u128 {
+                return Trunc::power(vars, n);
+            }
+        }
         return Trunc {
             vars,
+            total: None,
             generators: gens,
         };
     }
@@ -435,10 +597,7 @@ fn canonicalize_varset(vars: VarSet, gens: Vec<ExponentVector>) -> Trunc {
         .into_iter()
         .map(|g| ExponentVector(keep.iter().map(|&i| g.0[i]).collect()))
         .collect();
-    Trunc {
-        vars: new_vars,
-        generators: dickson_reduce(new_gens),
-    }
+    Trunc::from_generators(new_vars, new_gens)
 }
 
 fn enumerate_compositions(
@@ -586,6 +745,21 @@ impl Err {
             trunc,
             epi: EpiKind::exact(),
         }
+    }
+
+    pub fn sliced_total(keep: Option<&str>, fixed: &[&str], first_unknown: u32) -> Self {
+        let vars: Vec<_> = keep.into_iter().chain(fixed.iter().copied()).collect();
+        let mut err = Self::perturbative(Trunc::total_trunc(&vars, first_unknown));
+        for &name in fixed {
+            err.epi = err.epi.join(&EpiKind::from_source(
+                EpiSource::TruncationAt {
+                    var: name.into(),
+                    order: first_unknown,
+                },
+                EpiMethod::ConservativeBound,
+            ));
+        }
+        err
     }
 
     pub fn epistemic(epi: EpiKind) -> Self {

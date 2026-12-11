@@ -294,7 +294,7 @@ impl<'a> KirMachine<'a> {
                 })
                 .collect(),
         );
-        trunc.generators.iter().any(|g| g.divides(&mono))
+        trunc.contains(&mono)
     }
 
     /// Execute one operator.

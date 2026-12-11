@@ -196,6 +196,18 @@ enum Commands {
     /// Execute the full compilation, scheduling, and oracle verification pipeline.
     Run {
         file: PathBuf,
+        #[arg(
+            long,
+            conflicts_with = "json",
+            help = "Omit effective Hamiltonians from the text report"
+        )]
+        hide_effective: bool,
+        #[arg(
+            long,
+            conflicts_with = "json",
+            help = "Omit extracted coefficients from the text report"
+        )]
+        hide_observables: bool,
         #[arg(long)]
         json: bool,
         /// Stop every expansion at this order (default: the order the program asks for).
@@ -772,6 +784,8 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         Commands::Run {
             file,
+            hide_effective,
+            hide_observables,
             json,
             order,
             wall_minutes,
@@ -853,13 +867,42 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
                         );
                         for s in &report.series {
                             if let Some(text) = s.kernel.format_series() {
-                                println!("{} = {text}", s.name);
+                                if let Some(slice) = &s.slice {
+                                    println!("{} @ {} = {text}", s.name, slice.point);
+                                    let orders = slice
+                                        .coefficient_errors
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(i, e)| format!("{i} → {}", e.trunc))
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    println!("  coefficient remainders by degree: {orders}");
+                                } else {
+                                    if !s.fixed.is_empty()
+                                        && matches!(
+                                            s.kernel,
+                                            weyl_tir::TirKernel::SeriesTable { .. }
+                                        )
+                                    {
+                                        let label = s
+                                            .fixed
+                                            .iter()
+                                            .map(|(n, v)| format!("{n} = {v}"))
+                                            .collect::<Vec<_>>()
+                                            .join(", ");
+                                        println!("{} @ {label} = {text}", s.name);
+                                    } else {
+                                        println!("{} = {text}", s.name);
+                                    }
+                                }
                             }
                         }
                         for f in &report.sir.fermi {
                             println!(
-                                "fermion cluster: {} mode(s), perturbation in ({})",
+                                "cluster [{}]: {} fermion mode(s), {} boson mode(s), perturbation in ({})",
+                                f.name,
                                 f.modes.len(),
+                                f.bose_modes.len(),
                                 f.perturbations
                                     .iter()
                                     .map(|(v, _)| v.as_str())
@@ -868,7 +911,7 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
                             );
                         }
                         for eff in &report.effective {
-                            if !report.observables.is_empty() {
+                            if hide_effective {
                                 continue;
                             }
                             println!("{} = H₀ + … through total order {}:", eff.name, eff.order);
@@ -913,6 +956,14 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
                             );
                         }
                         for (oracle, verdict) in &report.verdicts {
+                            if oracle == "oracle.free_fermion"
+                                && verdict.is_pass()
+                                && report.series.iter().any(|s| s.slice.is_some())
+                            {
+                                println!(
+                                    "The free-fermion comparison covers the zero-coupling reference only."
+                                );
+                            }
                             if oracle == "oracle.ed" && verdict.is_pass() {
                                 println!(
                                     "ED agreement covers finite-size residuals on the sampled parameter rays."
@@ -925,7 +976,8 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
                             }
                             println!("verdict [{oracle}]: {verdict:?}");
                         }
-                        for (name, value) in &report.observables {
+                        for (name, value) in report.observables.iter().filter(|_| !hide_observables)
+                        {
                             println!("{name} = {value} (exact coefficient)");
                         }
                         for error in &report.spectral_errors {

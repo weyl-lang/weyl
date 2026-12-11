@@ -89,6 +89,20 @@ claim V : Hermitian, local
     }
 
     #[test]
+    fn toric_expansion_respects_the_point_and_stabilizer_sector() {
+        let shifted = TORIC_BENCHMARK.replacen("at κ₁ = κ₂ = 0", "at κ₁ = 1, κ₂ = 0", 1);
+        let parsed = parse(&shifted, FileId(0));
+        let result = elaborate(&parsed.syntax(), FileId(0));
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        assert!(!result.module.types.named_types["H_eff"].err.epi.is_exact());
+        assert!(
+            codes(&format!("{shifted}\nrequire H_eff known to O(x²)")).contains(&DiagCode::E0331)
+        );
+        let excited = TORIC_BENCHMARK.replace("equals +1", "equals −1");
+        assert!(codes(&excited).contains(&DiagCode::E0320));
+    }
+
+    #[test]
     fn continuous_real_j_in_pcut_triggers_e0412() {
         let src = r#"
 model bad pcut coupling

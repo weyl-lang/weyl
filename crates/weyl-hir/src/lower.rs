@@ -181,6 +181,9 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
                         "trunc": exp.primary_trunc.to_string(),
                         "alt_trunc": exp.alt_trunc.as_ref().map(ToString::to_string),
                         "sector": exp.sector,
+                        "zeroed": exp.zeroed,
+                        "point": exp.point,
+                        "integers": exp.integers,
                     }),
                     out_err,
                     state: NodeState::Pending,
@@ -243,13 +246,15 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
             }
             Item::Require(req) => match &req.kind {
                 crate::hir::RequireKind::Known { target, trunc } => {
-                    // Decided statically by the type checker; recorded so the gate is visible.
                     let gate = graph.add_node(PassNode {
                         pass: SmolStr::new("gate.truncation"),
                         label: SmolStr::new(format!("require_{target}")),
-                        params: json!({ "target": target, "required": trunc.to_string() }),
+                        params: json!({
+                            "target": target, "required": trunc.to_string(),
+                            "declared": hir.types.named_types.get(target).map(|t| t.err.trunc.to_string())
+                        }),
                         out_err: Err::exact(),
-                        state: NodeState::Done,
+                        state: NodeState::Pending,
                     });
                     let src = produced_by.get(target).copied().unwrap_or(model_node);
                     graph.add_edge(src, gate, ValueKind::Verdict);
