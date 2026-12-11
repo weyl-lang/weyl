@@ -8,7 +8,6 @@ use weyl_syntax::{DiagCode, Diagnostic, Span};
 use weyl_topo::AnyonTheory;
 
 use crate::err::{Err, Trunc, Valuation, ValueInfo, add_err, mul_err};
-use crate::irrep::RepTy;
 use crate::reps::{Exchange, Reps};
 use crate::traits::{AbelianTopoTheory, GradingGroup, PauliGrading};
 use crate::ty::{
@@ -1084,38 +1083,6 @@ pub fn synth_select_expectation_with_herm(
         return true;
     }
     false
-}
-
-/// `T-Select` for general matrix elements `⟨f | O | i⟩`: returns `true` when trivial irrep
-/// is absent from `ρ_f* ⊗ ρ_O ⊗ ρ_i` or conserved charge / parity selection forbids the transition.
-/// `op_hermitian` decides the `𝒯` rule of a same-state bracket, which forbids only the
-/// imaginary part of a non-Hermitian `⟨O⟩`.
-pub fn synth_select_braket(
-    bra: Option<&RepTy>,
-    op: Option<&RepTy>,
-    ket: Option<&RepTy>,
-    op_strict: &StrictIndices,
-    op_charge_trivial: bool,
-    op_hermitian: bool,
-    same_state_eq_sym: Option<&SymmetrySpec>,
-) -> bool {
-    if let Some(sym) = same_state_eq_sym {
-        let op_invariant = op.is_none_or(RepTy::contains_trivial);
-        return synth_select_expectation_with_herm(
-            op_strict,
-            op_charge_trivial,
-            op_invariant,
-            op_hermitian,
-            sym,
-        );
-    }
-    if !op_charge_trivial && bra.is_some() && bra == ket {
-        return true;
-    }
-    match (bra, op, ket) {
-        (Some(b), Some(o), Some(k)) => crate::irrep::matrix_element_forbidden(b, o, k),
-        _ => false,
-    }
 }
 
 /// Static truncation check for `require <expr> known to O(...)` (`E0331`).

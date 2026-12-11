@@ -1,15 +1,12 @@
-//! `Irrep<G>`: representations of a point group as a type index, and the selection
-//! rules that follow from them.
+//! `Irrep<G>`: representations of a point group as a type index.
 //!
 //! A [`RepTy`] is the multiset of irreducible representations a quantity transforms in
 //! ("the multiplicity set"). Products decompose through the character table,
 //! which is computed and verified exactly in `weyl-topo`; nothing here is a lookup of
 //! published tables.
 //!
-//! * `⟨f| O |i⟩` is forbidden when the trivial representation is absent from
-//!   `ρ_f* ⊗ ρ_O ⊗ ρ_i` ([`matrix_element_forbidden`]).
-//! * A function on the Brillouin zone is a [`LatticeHarmonic`]; the type checker
-//!   computes which irreps it contains and where symmetry forces it to vanish.
+//! A function on the Brillouin zone is a [`LatticeHarmonic`]; the type checker
+//! computes which irreps it contains and where symmetry forces it to vanish.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -140,18 +137,6 @@ impl fmt::Display for RepTy {
             self.group.name
         )
     }
-}
-
-/// `T-Select` for `⟨f| O |i⟩`: `true` when symmetry forces the matrix element to vanish,
-/// i.e. `ρ_f* ⊗ ρ_O ⊗ ρ_i` does not contain the trivial representation.
-pub fn matrix_element_forbidden(bra: &RepTy, op: &RepTy, ket: &RepTy) -> bool {
-    !bra.dual().tensor(op).tensor(ket).contains_trivial()
-}
-
-/// `T-Select` for `⟨O⟩` in a symmetric state: forbidden unless `ρ_O` contains the
-/// trivial representation.
-pub fn expectation_forbidden(op: &RepTy) -> bool {
-    !op.contains_trivial()
 }
 
 /// `claim X : ρ of G` against the representation the type checker computed for `X`
@@ -432,63 +417,19 @@ mod tests {
     }
 
     #[test]
-    fn braket_selection_uses_the_tensor_product_not_labels() {
-        use crate::rules::synth_select_braket;
-        use crate::ty::StrictIndices;
-        let g = Arc::new(PointGroup::named("4/mmm").unwrap());
-        let rep = |label: &str| RepTy::irrep(&g, label).unwrap();
-        let strict = StrictIndices::default();
-        let sel = |b: &RepTy, o: &RepTy, k: &RepTy| {
-            synth_select_braket(Some(b), Some(o), Some(k), &strict, true, true, None)
-        };
-        // B1g ⊗ B1g ∋ A1g: the label is not "A1g", but the element may be nonzero.
-        assert!(!sel(&rep("B1g"), &rep("A1g"), &rep("B1g")));
-        assert!(!sel(&rep("A1g"), &rep("B1g"), &rep("B1g")));
-        // Eg ⊗ Eg ⊇ A1g ⊕ A2g ⊕ B1g ⊕ B2g: an A2g operator connects Eg to Eg.
-        assert!(!sel(&rep("Eg"), &rep("A2g"), &rep("Eg")));
-        assert!(sel(&rep("A1g"), &rep("A2g"), &rep("B1g")));
-        // A reducible operator is allowed as soon as one part is.
-        let mixed = rep("A2g").direct_sum(&rep("B1g"));
-        assert!(!sel(&rep("A1g"), &mixed, &rep("B1g")));
-    }
-
-    #[test]
-    fn dipole_selection_rules_of_d4h_and_oh() {
+    fn vector_representations_decompose_through_characters() {
         let g = Arc::new(PointGroup::named("4/mmm").unwrap());
         let rep = |label: &str| RepTy::irrep(&g, label).unwrap();
         let dipole = RepTy::polar_vector(&g);
         assert_eq!(dipole.to_string(), "A2u ⊕ Eu of 4/mmm");
-        // Laporte: g ↔ g is dipole forbidden, g ↔ u may be allowed.
-        assert!(matrix_element_forbidden(&rep("A1g"), &dipole, &rep("B1g")));
-        assert!(matrix_element_forbidden(&rep("Eg"), &dipole, &rep("Eg")));
-        assert!(!matrix_element_forbidden(&rep("A1g"), &dipole, &rep("Eu")));
-        assert!(!matrix_element_forbidden(&rep("A1g"), &dipole, &rep("A2u")));
-        // A1g → B1u needs an operator containing B1u, which a vector does not.
-        assert!(matrix_element_forbidden(&rep("A1g"), &dipole, &rep("B1u")));
-        // Magnetic dipole (axial) connects states of equal parity.
-        let magnetic = RepTy::axial_vector(&g);
-        assert!(!matrix_element_forbidden(
-            &rep("A1g"),
-            &magnetic,
-            &rep("A2g")
-        ));
-        assert!(matrix_element_forbidden(
-            &rep("A1g"),
-            &magnetic,
-            &rep("A2u")
-        ));
-        // Expectation values: only the invariant part of an operator survives.
-        assert!(expectation_forbidden(&dipole));
-        assert!(!expectation_forbidden(&rep("Eg").tensor(&rep("Eg"))));
-
-        // Oh: d-orbitals split as Eg ⊕ T2g; d → d is dipole forbidden, T2g → T1u allowed.
+        assert!(!dipole.contains_trivial());
+        assert!(rep("Eg").tensor(&rep("Eg")).contains_trivial());
+        assert!(!rep("B1g").dual().tensor(&dipole).contains(&rep("A1g")));
+        assert!(rep("A1g").dual().tensor(&dipole).contains(&rep("Eu")));
         let oh = Arc::new(PointGroup::named("m-3m").unwrap());
-        let r = |label: &str| RepTy::irrep(&oh, label).unwrap();
         let x = RepTy::polar_vector(&oh);
         assert_eq!(x.tensor(&x).to_string(), "A1g ⊕ Eg ⊕ T1g ⊕ T2g of m-3m");
-        assert!(matrix_element_forbidden(&r("Eg"), &x, &r("T2g")));
-        assert!(!matrix_element_forbidden(&r("T2g"), &x, &r("T1u")));
-        assert_eq!(r("T2g").dimension(), 3);
+        assert_eq!(RepTy::irrep(&oh, "T2g").unwrap().dimension(), 3);
     }
 
     #[test]
