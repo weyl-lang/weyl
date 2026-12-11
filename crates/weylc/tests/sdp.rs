@@ -113,11 +113,7 @@ fn sdp_cli_solves_the_spectral_epigraph() {
         assert_eq!(value["status"], "optimal");
         assert_eq!(
             value["solver"],
-            if solver.is_some() {
-                "csdp"
-            } else {
-                "interior point (built in)"
-            }
+            if solver.is_some() { "csdp" } else { "clarabel" }
         );
         assert!((value["objective"].as_f64().unwrap() - 1.0).abs() < 1e-6);
         assert_eq!(value["blocks"][0]["name"], "spectral_bound");

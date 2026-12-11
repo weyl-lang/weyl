@@ -12,9 +12,7 @@ default = []
 # C++ in process, through `cxx`: Eigen's self-adjoint eigensolver. Needs a C++17 compiler
 # and Eigen's headers (`WEYL_EIGEN_INCLUDE`, default `/usr/include/eigen3`).
 eigen = ["dep:cxx", "dep:cxx-build"]
-# A Fortran library through the C ABI: LAPACK's `dsyev`. Needs liblapack
-# (`WEYL_LAPACK_LIB_DIR`: extra link directories, `:`-separated).
-lapack = []
+lapack = ["dep:lax"]
 # The `weyl` Python module (PyO3), exchanging vectors as NumPy arrays without copies.
 # Needs the Python development files; NumPy at run time.
 python = ["dep:pyo3", "dep:numpy", "native"]
@@ -22,15 +20,17 @@ native = ["dep:libloading"]
 # ARPACK's implicitly restarted Lanczos (`dsaupd`/`dseupd`) through the Fortran ABI.
 # Needs libarpack (`WEYL_ARPACK_LIB_DIR`: extra link directories, `:`-separated).
 arpack = []
-# HDF5 export through the C API. Needs libhdf5 1.10 or later (`WEYL_HDF5_LIB_DIR`;
-# default: the Debian serial build's directory when it exists).
-hdf5 = []
+hdf5 = ["dep:hdf5-metno"]
 # ITensor v3 (C++) in process through `cxx`: DMRG ground states. Needs a C++17 compiler
 # and a built ITensor tree (`WEYL_ITENSOR_DIR`, holding `itensor/all.h` and
 # `lib/libitensor.a`), with LAPACK and BLAS.
 itensor = ["dep:cxx", "dep:cxx-build"]
 
 [dependencies]
+clarabel = { version = "0.11", features = ["sdp", "blas-src", "lapack-src"] }
+lax = { version = "0.18", optional = true }
+hdf5-metno = { version = "0.15", optional = true }
+tempfile.workspace = true
 wgpu.workspace = true
 bytemuck = "1"
 serde.workspace = true

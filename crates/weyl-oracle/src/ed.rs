@@ -14,10 +14,10 @@
 
 #[path = "lanczos_gpu.rs"]
 mod lanczos_gpu;
+use rayon::prelude::*;
 use std::any::TypeId;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 
 use smol_str::SmolStr;
 use weyl_num::Rational;
@@ -35,214 +35,11 @@ const PAR_MIN: usize = 1 << 17;
 /// Below this many elements a `Dd` loop runs on the calling thread.
 const PAR_MIN_DD: usize = 4096;
 
-#[derive(Copy, Clone)]
-struct ErasedJob {
-    ptr: *const (),
-    call: unsafe fn(*const (), usize),
-    n_tasks: usize,
-}
-
-// SAFETY: `ErasedJob` is only executed while the caller of `WorkPool::parallel_for` is
-// blocked waiting for all workers to finish, and `F: Sync`.
-unsafe impl Send for ErasedJob {}
-unsafe impl Sync for ErasedJob {}
-
-struct PoolShared {
-    /// Lock-free job slot written by the caller before releasing `epoch` and read by workers
-    /// after acquiring `epoch`.
-    active_job: std::cell::UnsafeCell<Option<ErasedJob>>,
-    sleep_lock: Mutex<u64>,
-    wake: Condvar,
-    epoch: AtomicU64,
-    next_task: AtomicUsize,
-    done_workers: AtomicUsize,
-    worker_panic: Mutex<Option<Box<dyn std::any::Any + Send>>>,
-    done_lock: Mutex<()>,
-    done_cvar: Condvar,
-    num_bg: usize,
-}
-
-// SAFETY: `active_job` is written only under `WorkPool::run_lock` before `epoch.store(Release)`
-// and read only by workers after `epoch.load(Acquire)` and before `done_workers.fetch_add(AcqRel)`.
-unsafe impl Sync for PoolShared {}
-
-/// Persistent worker pool with lock-free atomic job handoff for sub-millisecond kernels.
-struct WorkPool {
-    run_lock: Mutex<()>,
-    shared: std::sync::Arc<PoolShared>,
-}
-
-impl WorkPool {
-    fn global() -> &'static Self {
-        static POOL: OnceLock<WorkPool> = OnceLock::new();
-        POOL.get_or_init(|| {
-            // Cap at 8 threads to avoid AVX-512 hyperthread port contention on 8-core CPUs.
-            let total = std::thread::available_parallelism()
-                .map_or(1, |w| w.get())
-                .min(8);
-            Self::with_num_bg(total.saturating_sub(1))
-        })
-    }
-
-    fn with_num_bg(num_bg: usize) -> Self {
-        let shared = std::sync::Arc::new(PoolShared {
-            active_job: std::cell::UnsafeCell::new(None),
-            sleep_lock: Mutex::new(0),
-            wake: Condvar::new(),
-            epoch: AtomicU64::new(0),
-            next_task: AtomicUsize::new(0),
-            done_workers: AtomicUsize::new(0),
-            worker_panic: Mutex::new(None),
-            done_lock: Mutex::new(()),
-            done_cvar: Condvar::new(),
-            num_bg,
-        });
-        for _ in 0..num_bg {
-            let s = std::sync::Arc::clone(&shared);
-            std::thread::Builder::new()
-                .name("weyl-ed-worker".into())
-                .spawn(move || {
-                    let mut seen_gen = 0u64;
-                    loop {
-                        let mut spins = 0u32;
-                        let mut cur = s.epoch.load(Ordering::Acquire);
-                        while cur == seen_gen && spins < 8192 {
-                            std::hint::spin_loop();
-                            spins += 1;
-                            cur = s.epoch.load(Ordering::Acquire);
-                        }
-                        if cur == seen_gen {
-                            let mut guard = s.sleep_lock.lock().unwrap();
-                            while s.epoch.load(Ordering::Acquire) == seen_gen {
-                                guard = s.wake.wait(guard).unwrap();
-                            }
-                            cur = s.epoch.load(Ordering::Acquire);
-                        }
-                        seen_gen = cur;
-                        // SAFETY: `epoch.load(Acquire)` synchronizes with caller's write.
-                        let job = unsafe { *s.active_job.get() };
-                        if let Some(job) = job {
-                            let outcome =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    loop {
-                                        let idx = s.next_task.fetch_add(1, Ordering::Relaxed);
-                                        if idx >= job.n_tasks {
-                                            break;
-                                        }
-                                        // SAFETY: `job.ptr` stays valid until every worker has
-                                        // finished, including when another worker panics.
-                                        unsafe { (job.call)(job.ptr, idx) };
-                                    }
-                                }));
-                            if let Err(payload) = outcome {
-                                // Do not issue new work after a panic. Workers already in
-                                // `job.call` are still joined before the caller returns.
-                                s.next_task.store(job.n_tasks, Ordering::Relaxed);
-                                let mut slot = s.worker_panic.lock().unwrap();
-                                if slot.is_none() {
-                                    *slot = Some(payload);
-                                }
-                            }
-                        }
-                        let finished = s.done_workers.fetch_add(1, Ordering::AcqRel) + 1;
-                        if finished == s.num_bg {
-                            let _g = s.done_lock.lock().unwrap();
-                            s.done_cvar.notify_one();
-                        }
-                    }
-                })
-                .expect("spawn ED worker thread");
-        }
-        Self {
-            run_lock: Mutex::new(()),
-            shared,
-        }
-    }
-
-    fn num_threads(&self) -> usize {
-        self.shared.num_bg + 1
-    }
-
-    fn parallel_for<F: Fn(usize) + Sync>(&self, n_tasks: usize, f: &F) {
-        if n_tasks <= 1 || self.shared.num_bg == 0 {
-            for i in 0..n_tasks {
-                f(i);
-            }
-            return;
-        }
-        unsafe fn trampoline<F: Fn(usize) + Sync>(ptr: *const (), idx: usize) {
-            // SAFETY: `ptr` points to `f: &F` which stays alive until all workers finish.
-            unsafe { (&*(ptr as *const F))(idx) };
-        }
-        let panic_payload = {
-            let _run_guard = self.run_lock.lock().unwrap();
-            let s = &self.shared;
-            s.next_task.store(0, Ordering::Relaxed);
-            s.done_workers.store(0, Ordering::Relaxed);
-            let next_gen = s.epoch.load(Ordering::Relaxed) + 1;
-            // SAFETY: no worker is running (previous `parallel_for` waited for `done_workers == num_bg`).
-            unsafe {
-                *s.active_job.get() = Some(ErasedJob {
-                    ptr: (f as *const F).cast(),
-                    call: trampoline::<F>,
-                    n_tasks,
-                });
-            }
-            // Release `active_job` to spinning workers immediately without locking first.
-            s.epoch.store(next_gen, Ordering::Release);
-            {
-                let mut guard = s.sleep_lock.lock().unwrap();
-                *guard = next_gen;
-                s.wake.notify_all();
-            }
-            // Calling thread participates as worker 0. A panic is caught so the raw
-            // closure and output pointers cannot outlive this stack frame while workers run.
-            let caller_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                loop {
-                    let idx = s.next_task.fetch_add(1, Ordering::Relaxed);
-                    if idx >= n_tasks {
-                        break;
-                    }
-                    f(idx);
-                }
-            }))
-            .err();
-            if caller_panic.is_some() {
-                s.next_task.store(n_tasks, Ordering::Relaxed);
-            }
-            let mut spins = 0u32;
-            while s.done_workers.load(Ordering::Acquire) < s.num_bg {
-                if spins < 8192 {
-                    std::hint::spin_loop();
-                    spins += 1;
-                } else {
-                    let mut g = s.done_lock.lock().unwrap();
-                    while s.done_workers.load(Ordering::Acquire) < s.num_bg {
-                        g = s.done_cvar.wait(g).unwrap();
-                    }
-                }
-            }
-            // SAFETY: all workers finished (`done_workers == num_bg`), including after panics.
-            unsafe { *s.active_job.get() = None };
-            let worker_panic = s.worker_panic.lock().unwrap().take();
-            caller_panic.or(worker_panic)
-        };
-        // `_run_guard` has been released normally, so propagating the panic does not
-        // poison the pool against subsequent independent calls.
-        if let Some(payload) = panic_payload {
-            std::panic::resume_unwind(payload);
-        }
-    }
-}
-
 fn workers_for(len: usize) -> usize {
     if len < PAR_MIN {
         return 1;
     }
-    WorkPool::global()
-        .num_threads()
-        .min(len.div_ceil(CHUNK))
-        .max(1)
+    rayon::current_num_threads().min(8).min(len.div_ceil(CHUNK))
 }
 
 /// Run `f` on every chunk index `0..n` and return the results in chunk order. `len` is the
@@ -256,14 +53,7 @@ fn par_map<T: Send + Sync>(n: usize, len: usize, f: impl Fn(usize) -> T + Sync) 
 
 /// Each result has one writer; collecting by chunk index preserves reduction order.
 fn pooled_map<T: Send + Sync>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    let slots: Vec<_> = (0..n).map(|_| OnceLock::new()).collect();
-    WorkPool::global().parallel_for(n, &|i| {
-        slots[i].get_or_init(|| f(i));
-    });
-    slots
-        .into_iter()
-        .map(|slot| slot.into_inner().expect("completed chunk"))
-        .collect()
+    (0..n).into_par_iter().map(&f).collect()
 }
 
 /// Overwrite `out[i] = f(i, out[i])` for every `i`, in place.
@@ -275,17 +65,10 @@ fn par_update<T: Send>(out: &mut [T], f: impl Fn(usize, &T) -> T + Sync) {
         }
         return;
     }
-    let piece = out.len().div_ceil(workers);
-    let f = &f;
-    std::thread::scope(|scope| {
-        for (k, part) in out.chunks_mut(piece).enumerate() {
-            scope.spawn(move || {
-                for (i, x) in part.iter_mut().enumerate() {
-                    *x = f(k * piece + i, x);
-                }
-            });
-        }
-    });
+    out.par_iter_mut()
+        .with_min_len(CHUNK)
+        .enumerate()
+        .for_each(|(i, x)| *x = f(i, x));
 }
 
 /// A new vector with `out[i] = f(i)`.
@@ -361,16 +144,9 @@ fn axpy_sub<R: Real>(w: &mut [R], c: R, b: &[R]) {
         axpy_sub_slice(w, c, b);
         return;
     }
-    let count = w.len();
-    let output = SendMutPtr(w.as_mut_ptr());
-    WorkPool::global().parallel_for(count.div_ceil(CHUNK), &|i| {
-        let start = i * CHUNK;
-        let end = (start + CHUNK).min(count);
-        // SAFETY: each parallel task owns one disjoint chunk and all tasks
-        // join before this borrow of w ends.
-        let part = unsafe { std::slice::from_raw_parts_mut(output.get().add(start), end - start) };
-        axpy_sub_slice(part, c, &b[start..end]);
-    });
+    w.par_chunks_mut(CHUNK)
+        .zip_eq(b.par_chunks(CHUNK))
+        .for_each(|(part, rhs)| axpy_sub_slice(part, c, rhs));
 }
 
 #[inline(always)]
@@ -849,11 +625,8 @@ fn scale<R: Real>(v: &mut [R], c: R) {
         return;
     }
     let piece = v.len().div_ceil(workers);
-    std::thread::scope(|scope| {
-        for part in v.chunks_mut(piece) {
-            scope.spawn(move || scale_slice(part, c));
-        }
-    });
+    v.par_chunks_mut(piece)
+        .for_each(|part| scale_slice(part, c));
 }
 
 /// A symmetric linear operator the Lanczos iteration can apply.
@@ -1025,13 +798,9 @@ impl<R: Real> LinOp<R> for SectorHamiltonian<R> {
             return out;
         }
         let piece = v.len().div_ceil(workers);
-        std::thread::scope(|scope| {
-            for (k, part) in out.chunks_mut(piece).enumerate() {
-                let diag = &self.diag;
-                let groups = &groups;
-                scope.spawn(move || sector_apply_slice(part, k * piece, diag, groups, v));
-            }
-        });
+        out.par_chunks_mut(piece)
+            .enumerate()
+            .for_each(|(k, part)| sector_apply_slice(part, k * piece, &self.diag, &groups, v));
         out
     }
 }
@@ -1897,20 +1666,6 @@ mod avx512_dd {
     }
 }
 
-#[derive(Copy, Clone)]
-struct SendMutPtr<T>(*mut T);
-unsafe impl<T: Send> Send for SendMutPtr<T> {}
-unsafe impl<T: Send> Sync for SendMutPtr<T> {}
-
-impl<T> SendMutPtr<T> {
-    /// Whole-value accessor, so closures capture the `Sync` wrapper rather than the bare
-    /// `*mut T` field (edition-2024 closures capture disjoint fields).
-    #[inline(always)]
-    fn get(self) -> *mut T {
-        self.0
-    }
-}
-
 #[derive(Default)]
 struct SoaScratch {
     v_hi: Vec<f64>,
@@ -2000,7 +1755,7 @@ impl<R: Real> BlockHamiltonian<'_, R> {
                 v_lo.set_len(n);
             }
 
-            let mut out_dd = Vec::<Dd>::with_capacity(n);
+            let mut out_dd = vec![Dd::ZERO; n];
             let ctx = BlockApply {
                 b,
                 diag: diag_dd,
@@ -2010,35 +1765,21 @@ impl<R: Real> BlockHamiltonian<'_, R> {
                 v: v_dd,
                 v_scaled: (v_hi.as_slice(), v_lo.as_slice()),
             };
-            if n < PAR_MIN_DD {
-                unsafe {
-                    let out_slice = std::slice::from_raw_parts_mut(out_dd.as_mut_ptr(), n);
-                    if b.momentum == Momentum::Zero {
-                        avx512_dd::block_apply_zero(out_slice, 0, ctx);
-                    } else {
-                        avx512_dd::block_apply_pi(out_slice, 0, ctx);
-                    }
-                    out_dd.set_len(n);
+            let apply = |part: &mut [Dd], start| unsafe {
+                if b.momentum == Momentum::Zero {
+                    avx512_dd::block_apply_zero(part, start, ctx);
+                } else {
+                    avx512_dd::block_apply_pi(part, start, ctx);
                 }
+            };
+            if n < PAR_MIN_DD {
+                apply(&mut out_dd, 0);
             } else {
                 const TILE: usize = 512;
-                let n_tiles = n.div_ceil(TILE);
-                let out_ptr = SendMutPtr(out_dd.as_mut_ptr());
-                WorkPool::global().parallel_for(n_tiles, &|t| {
-                    let start = t * TILE;
-                    let len = (n - start).min(TILE);
-                    // SAFETY: tiles `[start..start+len)` are valid and pairwise disjoint across `t`.
-                    unsafe {
-                        let part = std::slice::from_raw_parts_mut(out_ptr.get().add(start), len);
-                        if b.momentum == Momentum::Zero {
-                            avx512_dd::block_apply_zero(part, start, ctx);
-                        } else {
-                            avx512_dd::block_apply_pi(part, start, ctx);
-                        }
-                    }
-                });
-                // SAFETY: every tile `0..n_tiles` initialized its disjoint slice covering `0..n`.
-                unsafe { out_dd.set_len(n) };
+                out_dd
+                    .par_chunks_mut(TILE)
+                    .enumerate()
+                    .for_each(|(i, part)| apply(part, i * TILE));
             }
             DD_SOA_SCRATCH.with(|cell| {
                 let mut sc = cell.borrow_mut();
@@ -2126,19 +1867,15 @@ impl<R: Real> BlockHamiltonian<'_, R> {
             return out;
         }
         let piece = n.div_ceil(workers);
-        std::thread::scope(|scope| {
-            let run_part = &run_part;
-            for (k, part) in out.chunks_mut(piece).enumerate() {
-                scope.spawn(move || run_part(part, k * piece));
-            }
-        });
+        out.par_chunks_mut(piece)
+            .enumerate()
+            .for_each(|(k, part)| run_part(part, k * piece));
         out
     }
 }
 
-/// Lowest eigenpair of a small dense symmetric matrix by cyclic Jacobi rotations:
-/// `(eigenvalues ascending, eigenvectors as columns in the same order)`.
-pub(crate) fn jacobi<R: Real>(mut a: Vec<Vec<R>>) -> (Vec<R>, Vec<Vec<R>>) {
+pub(crate) type JacobiResult<R> = (Vec<R>, Vec<Vec<R>>, f64);
+pub(crate) fn jacobi<R: Real>(mut a: Vec<Vec<R>>) -> Result<JacobiResult<R>, String> {
     let n = a.len();
     let mut v: Vec<Vec<R>> = (0..n)
         .map(|i| {
@@ -2152,18 +1889,11 @@ pub(crate) fn jacobi<R: Real>(mut a: Vec<Vec<R>>) -> (Vec<R>, Vec<Vec<R>>) {
         .flatten()
         .map(|x| x.to_f64().abs())
         .fold(0.0, f64::max);
-    if raw_scale == 0.0 || !raw_scale.is_finite() {
-        let mut order: Vec<usize> = (0..n).collect();
-        order.sort_by(|&i, &j| {
-            a[i][i]
-                .partial_cmp(&a[j][j])
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        let values = order.iter().map(|&i| a[i][i]).collect();
-        let vectors = (0..n)
-            .map(|r| order.iter().map(|&i| v[r][i]).collect())
-            .collect();
-        return (values, vectors);
+    if !raw_scale.is_finite() {
+        return Err("nonfinite Jacobi matrix".into());
+    }
+    if raw_scale == 0.0 {
+        return Ok((vec![R::ZERO; n], v, 0.0));
     }
     // Rescale entries into [-1, 1] by direct division so subnormal scales (e.g. 2^-1074)
     // do not overflow `1 / raw_scale` to infinity.
@@ -2173,13 +1903,22 @@ pub(crate) fn jacobi<R: Real>(mut a: Vec<Vec<R>>) -> (Vec<R>, Vec<Vec<R>>) {
             *x = *x / scale_r;
         }
     }
-    for _sweep in 0..64 {
-        let off: f64 = (0..n)
-            .flat_map(|i| (0..i).map(move |j| (i, j)))
-            .map(|(i, j)| a[i][j].to_f64().abs())
-            .fold(0.0, f64::max);
-        if off <= R::EPSILON {
+    let mut residual = 0.;
+    for sweep in 0..=64 {
+        let off = a
+            .iter()
+            .enumerate()
+            .flat_map(|(i, row)| row[..i].iter())
+            .map(|x| x.to_f64().powi(2))
+            .sum::<f64>();
+        residual = (2. * off).sqrt() * raw_scale;
+        if off.sqrt() <= R::EPSILON * n as f64 {
             break;
+        }
+        if sweep == 64 {
+            return Err(format!(
+                "Jacobi did not converge after 64 sweeps (off-diagonal Frobenius norm {residual:.3e})"
+            ));
         }
         for p in 0..n {
             for q in p + 1..n {
@@ -2226,7 +1965,7 @@ pub(crate) fn jacobi<R: Real>(mut a: Vec<Vec<R>>) -> (Vec<R>, Vec<Vec<R>>) {
     let vectors = (0..n)
         .map(|r| order.iter().map(|&i| v[r][i]).collect())
         .collect();
-    (values, vectors)
+    Ok((values, vectors, residual))
 }
 
 type RitzDecomposition<R> = (Vec<R>, Vec<R>, Vec<R>);
@@ -2576,12 +2315,12 @@ mod tests {
     #[test]
     fn jacobi_diagonalizes_a_small_matrix() {
         // [[2, 1], [1, 2]] has eigenvalues 1 and 3.
-        let (values, vectors) = jacobi(vec![vec![2.0f64, 1.0], vec![1.0, 2.0]]);
+        let (values, vectors, _) = jacobi(vec![vec![2.0f64, 1.0], vec![1.0, 2.0]]).unwrap();
         assert!((values[0] - 1.0).abs() < 1e-14);
         assert!((values[1] - 3.0).abs() < 1e-14);
         assert!((vectors[0][0] + vectors[1][0]).abs() < 1e-14);
         let d = |x: f64| Dd::from_f64(x);
-        let (values, _) = jacobi(vec![vec![d(2.0), d(1.0)], vec![d(1.0), d(2.0)]]);
+        let (values, _, _) = jacobi(vec![vec![d(2.0), d(1.0)], vec![d(1.0), d(2.0)]]).unwrap();
         assert!((values[0] - d(1.0)).to_f64().abs() < 1e-30);
         assert!((values[1] - d(3.0)).to_f64().abs() < 1e-30);
     }
@@ -2637,44 +2376,12 @@ mod tests {
     }
 
     #[test]
-    fn work_pool_joins_and_recovers_after_panics() {
-        use std::sync::LazyLock;
-        use std::sync::atomic::AtomicBool;
-
-        static POOL: LazyLock<WorkPool> = LazyLock::new(|| WorkPool::with_num_bg(1));
-        let pool = &*POOL;
-        let caller = std::thread::current().id();
-
-        let caller_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            pool.parallel_for(64, &|_| {
-                if std::thread::current().id() == caller {
-                    panic!("caller panic");
-                }
-            });
-        }));
-        assert!(caller_panic.is_err());
-
-        let barrier = std::sync::Barrier::new(2);
-        let first_caller_task = AtomicBool::new(true);
-        let worker_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            pool.parallel_for(64, &|_| {
-                if std::thread::current().id() == caller {
-                    if first_caller_task.swap(false, Ordering::Relaxed) {
-                        barrier.wait();
-                    }
-                } else {
-                    barrier.wait();
-                    panic!("worker panic");
-                }
-            });
-        }));
-        assert!(worker_panic.is_err());
-
-        let sum = AtomicUsize::new(0);
-        pool.parallel_for(64, &|i| {
-            sum.fetch_add(i, Ordering::Relaxed);
-        });
-        assert_eq!(sum.into_inner(), 64 * 63 / 2);
+    fn parallel_reductions_preserve_chunk_order() {
+        let values = (0..PAR_MIN + 13)
+            .map(|i| (i % 37) as f64 / 37.)
+            .collect::<Vec<_>>();
+        let expected = values.chunks(CHUNK).map(|v| dot_slice(v, v)).sum::<f64>();
+        assert_eq!(dot(&values, &values), expected);
     }
 
     #[test]

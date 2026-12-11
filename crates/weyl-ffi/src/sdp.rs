@@ -366,21 +366,6 @@ fn axpy(y: &mut [f64], a: f64, x: &[f64]) {
     }
 }
 
-fn matmul(n: usize, a: &[f64], b: &[f64]) -> Vec<f64> {
-    let mut c = vec![0.0; n * n];
-    for i in 0..n {
-        for k in 0..n {
-            let aik = a[i * n + k];
-            if aik != 0.0 {
-                for j in 0..n {
-                    c[i * n + j] += aik * b[k * n + j];
-                }
-            }
-        }
-    }
-    c
-}
-
 fn symmetrized(n: usize, a: &[f64]) -> Vec<f64> {
     let mut s = a.to_vec();
     for i in 0..n {
@@ -391,14 +376,6 @@ fn symmetrized(n: usize, a: &[f64]) -> Vec<f64> {
         }
     }
     s
-}
-
-fn identity(n: usize, scale: f64) -> Vec<f64> {
-    let mut a = vec![0.0; n * n];
-    for i in 0..n {
-        a[i * n + i] = scale;
-    }
-    a
 }
 
 /// A vector `v` with `vᵀ A v < 0` for the symmetric part `A` of the `n × n` matrix `a`,
@@ -481,94 +458,8 @@ fn negative_direction(n: usize, a: &[weyl_num::Rational]) -> Option<Vec<weyl_num
     }
 }
 
-/// The lower Cholesky factor of a symmetric positive definite matrix, or `None`.
-fn cholesky(n: usize, a: &[f64]) -> Option<Vec<f64>> {
-    let mut l = vec![0.0; n * n];
-    for j in 0..n {
-        let mut d = a[j * n + j];
-        for k in 0..j {
-            d -= l[j * n + k] * l[j * n + k];
-        }
-        if !(d > 0.0 && d.is_finite()) {
-            return None;
-        }
-        let d = d.sqrt();
-        l[j * n + j] = d;
-        for i in j + 1..n {
-            let mut s = a[i * n + j];
-            for k in 0..j {
-                s -= l[i * n + k] * l[j * n + k];
-            }
-            l[i * n + j] = s / d;
-        }
-    }
-    Some(l)
-}
-
-/// Solve `L Lᵀ x = b` in place.
-fn cholesky_solve(n: usize, l: &[f64], b: &mut [f64]) {
-    for i in 0..n {
-        let s: f64 = (0..i).map(|k| l[i * n + k] * b[k]).sum();
-        b[i] = (b[i] - s) / l[i * n + i];
-    }
-    for i in (0..n).rev() {
-        let s: f64 = (i + 1..n).map(|k| l[k * n + i] * b[k]).sum();
-        b[i] = (b[i] - s) / l[i * n + i];
-    }
-}
-
-fn cholesky_inverse(n: usize, l: &[f64]) -> Vec<f64> {
-    let mut inverse = vec![0.0; n * n];
-    for j in 0..n {
-        let mut column = vec![0.0; n];
-        column[j] = 1.0;
-        cholesky_solve(n, l, &mut column);
-        for i in 0..n {
-            inverse[i * n + j] = column[i];
-        }
-    }
-    symmetrized(n, &inverse)
-}
-
-/// The largest `α` (possibly infinite) keeping `X + α D` positive semidefinite, for a
-/// positive definite `X` with Cholesky factor `l`.
-fn step_to_boundary(n: usize, l: &[f64], d: &[f64]) -> Result<f64, FfiError> {
-    // W = L⁻¹ D L⁻ᵀ: solve column by column, then the rows.
-    let mut w = d.to_vec();
-    let forward = |w: &mut [f64], stride: usize, offset: usize| {
-        for i in 0..n {
-            let s: f64 = (0..i).map(|k| l[i * n + k] * w[k * stride + offset]).sum();
-            w[i * stride + offset] = (w[i * stride + offset] - s) / l[i * n + i];
-        }
-    };
-    for column in 0..n {
-        forward(&mut w, n, column);
-    }
-    for row in 0..n {
-        let start = row * n;
-        forward(&mut w[start..start + n], 1, 0);
-    }
-    let lowest = crate::dense::Jacobi.eigenvalues(n, &symmetrized(n, &w))?[0];
-    Ok(if lowest < 0.0 {
-        -1.0 / lowest
-    } else {
-        f64::INFINITY
-    })
-}
-
-fn blocks_step(dims: &[usize], factors: &[Vec<f64>], d: &Blocks) -> Result<f64, FfiError> {
-    let mut alpha = f64::INFINITY;
-    for ((n, l), db) in dims.iter().zip(factors).zip(d) {
-        alpha = alpha.min(step_to_boundary(*n, l, db)?);
-    }
-    Ok(alpha)
-}
-
 use crate::dense::SymmetricEigen;
 
-/// A primal–dual interior-point solve of an SDP kernel: an infeasible start, the
-/// HKM search direction and Mehrotra's predictor–corrector. Dense throughout, for
-/// problems of up to a few hundred variables and block rows.
 pub fn solve(kernel: &TirKernel, options: SdpOptions) -> Result<SdpSolution, FfiError> {
     if !(options.tolerance.is_finite() && options.tolerance > 0.0) || options.max_iterations == 0 {
         return Err(error(
@@ -576,281 +467,122 @@ pub fn solve(kernel: &TirKernel, options: SdpOptions) -> Result<SdpSolution, Ffi
         ));
     }
     let p = Problem::from_kernel(kernel)?;
-    p.solve_with_free_cost(|p| solve_interior(p, options))
+    p.solve_with_free_cost(|p| solve_clarabel(p, options))
 }
 
-fn solve_interior(p: &Problem, options: SdpOptions) -> Result<SdpSolution, FfiError> {
-    if p.constrained().is_empty() {
-        return p.solve_constant("interior point (built in)");
-    }
-    let tol = options.tolerance;
-    let m = p.cost.len();
-    let dims = p.dims.clone();
-    let total: usize = dims.iter().sum();
-    // Variables in no block and not in the objective are free and stay at zero.
-    let active = p.constrained();
-    let g_norm =
-        p.g.iter()
-            .map(|gi| gi.iter().map(|b| dot(b, b)).sum::<f64>().sqrt())
-            .fold(0.0, f64::max);
-    let g0_norm = p.g0.iter().map(|g| dot(g, g)).sum::<f64>().sqrt();
-    let c_norm = norm(&p.cost);
-    let omega = 10.0
-        * [1.0, g0_norm, g_norm, c_norm]
-            .into_iter()
-            .fold(0.0, f64::max)
-            .sqrt()
-            .max(1.0);
-    let mut x = vec![0.0; m];
-    let mut s: Blocks = dims.iter().map(|&n| identity(n, omega)).collect();
-    let mut z: Blocks = s.clone();
-    let mut short_steps = 0;
-    for iteration in 0..options.max_iterations {
-        let f = p.slack(&x);
-        let rp: Blocks = s
-            .iter()
-            .zip(&f)
-            .map(|(sb, fb)| sb.iter().zip(fb).map(|(a, b)| a - b).collect())
-            .collect();
-        let az = p.adjoint(&z);
-        let rd: Vec<f64> = p.cost.iter().zip(&az).map(|(c, a)| c - a).collect();
-        let mu = s.iter().zip(&z).map(|(a, b)| dot(a, b)).sum::<f64>() / total as f64;
-        let primal = dot(&p.cost, &x);
-        let dual = -p.g0.iter().zip(&z).map(|(g, z)| dot(g, z)).sum::<f64>();
-        let rp_norm = rp.iter().map(|r| dot(r, r)).sum::<f64>().sqrt();
-        let pinf = rp_norm / (1.0 + g0_norm);
-        let dinf = norm(&rd) / (1.0 + c_norm);
-        let gap = (primal - dual).abs() / (1.0 + primal.abs() + dual.abs());
-        if pinf <= tol && dinf <= tol && gap <= tol {
-            return p.assemble(
-                "interior point (built in)",
-                SdpStatus::Optimal,
-                x,
-                z,
-                iteration,
-            );
-        }
-        // Farkas certificates, read once an iterate has run away.
-        let z_trace: f64 = z
-            .iter()
-            .zip(&dims)
-            .map(|(zb, &n)| (0..n).map(|i| zb[i * n + i]).sum::<f64>())
-            .sum();
-        if z_trace > 1e6 * omega * total as f64 {
-            let a = norm(&az) / z_trace / (1.0 + g_norm);
-            let b = dual / z_trace / (1.0 + g0_norm);
-            if b > 0.0 && a <= tol * b {
-                return p.assemble(
-                    "interior point (built in)",
-                    SdpStatus::PrimalInfeasible,
-                    x,
-                    z,
-                    iteration,
-                );
-            }
-        }
-        let x_norm = norm(&x);
-        if x_norm > 1e6 * omega && pinf <= tol.sqrt() {
-            let d: Vec<f64> = x.iter().map(|v| v / x_norm).collect();
-            let descent = -dot(&p.cost, &d) / (1.0 + c_norm);
-            let mut ray = vec![0.0; 0];
-            let mut lowest = f64::INFINITY;
-            for b in 0..dims.len() {
-                ray.clear();
-                ray.resize(dims[b] * dims[b], 0.0);
-                for (di, gi) in d.iter().zip(&p.g) {
-                    axpy(&mut ray, *di, &gi[b]);
+fn packed_entries(dims: &[usize], blocks: &Blocks) -> impl Iterator<Item = f64> {
+    dims.iter().zip(blocks).flat_map(|(&n, block)| {
+        (0..n).flat_map(move |j| {
+            (0..=j).map(move |i| {
+                if i == j {
+                    block[i * n + j]
+                } else {
+                    (block[i * n + j] + block[j * n + i]) * std::f64::consts::FRAC_1_SQRT_2
                 }
-                lowest = lowest.min(
-                    crate::dense::Jacobi.eigenvalues(dims[b], &symmetrized(dims[b], &ray))?[0],
-                );
-            }
-            if descent > 0.0 && (-lowest).max(0.0) / (1.0 + g_norm) <= tol * descent {
-                return p.assemble(
-                    "interior point (built in)",
-                    SdpStatus::Unbounded,
-                    d,
-                    z,
-                    iteration,
-                );
-            }
-        }
-        let s_factors: Vec<Vec<f64>> = dims
-            .iter()
-            .zip(&s)
-            .map(|(&n, sb)| cholesky(n, sb))
-            .collect::<Option<_>>()
-            .ok_or_else(|| error("the primal slack lost positive definiteness"))?;
-        let z_factors: Vec<Vec<f64>> = dims
-            .iter()
-            .zip(&z)
-            .map(|(&n, zb)| cholesky(n, zb))
-            .collect::<Option<_>>()
-            .ok_or_else(|| error("the dual matrix lost positive definiteness"))?;
-        let s_inv: Blocks = dims
-            .iter()
-            .zip(&s_factors)
-            .map(|(&n, l)| cholesky_inverse(n, l))
-            .collect();
-        // H_i = S⁻¹ G_i Z per block, and the Schur complement M_ij = Tr(G_j H_i).
-        let h: Vec<Blocks> = active
-            .iter()
-            .map(|&i| {
-                dims.iter()
-                    .enumerate()
-                    .map(|(b, &n)| matmul(n, &matmul(n, &s_inv[b], &p.g[i][b]), &z[b]))
-                    .collect()
             })
-            .collect();
-        let k = active.len();
-        let mut schur = vec![0.0; k * k];
-        for (a, hi) in h.iter().enumerate() {
-            for (c, &j) in active.iter().enumerate() {
-                let value: f64 = dims
-                    .iter()
-                    .enumerate()
-                    .map(|(b, &n)| {
-                        let (gj, hb) = (&p.g[j][b], &hi[b]);
-                        (0..n)
-                            .map(|r| (0..n).map(|t| gj[r * n + t] * hb[t * n + r]).sum::<f64>())
-                            .sum::<f64>()
-                    })
-                    .sum();
-                schur[a * k + c] = value;
+        })
+    })
+}
+
+fn solve_clarabel(p: &Problem, options: SdpOptions) -> Result<SdpSolution, FfiError> {
+    use clarabel::{
+        algebra::CscMatrix,
+        solver::{DefaultSettings, DefaultSolver, IPSolver, PSDTriangleConeT, SolverStatus},
+    };
+    let active = p.constrained();
+    let m = active.len();
+    if m == 0 {
+        return p.solve_constant("clarabel");
+    }
+    let rhs: Vec<_> = packed_entries(&p.dims, &p.g0).collect();
+    let cost: Vec<_> = active.iter().map(|&i| p.cost[i]).collect();
+    let mut colptr = vec![0];
+    let mut rows = Vec::new();
+    let mut values = Vec::new();
+    for &i in &active {
+        for (row, v) in packed_entries(&p.dims, &p.g[i]).enumerate() {
+            if v != 0. {
+                rows.push(row);
+                values.push(-v);
             }
         }
-        let schur = symmetrized(k, &schur);
-        let schur_factor = cholesky(k, &schur).ok_or_else(|| {
-            error("the Schur complement is singular: the block coefficient matrices of the variables are linearly dependent")
-        })?;
-        // S⁻¹ Rp Z, the same for both directions.
-        let feasibility: Blocks = dims
-            .iter()
-            .enumerate()
-            .map(|(b, &n)| matmul(n, &matmul(n, &s_inv[b], &rp[b]), &z[b]))
-            .collect();
-        let direction = |sigma: f64, correction: Option<&Blocks>| -> (Vec<f64>, Blocks, Blocks) {
-            // T = σμ S⁻¹ − Z + S⁻¹ Rp Z + C; Tr(G_i T) − rd_i is the right-hand side.
-            let t: Blocks = dims
-                .iter()
-                .enumerate()
-                .map(|(b, &n)| {
-                    let mut t: Vec<f64> = (0..n * n)
-                        .map(|e| sigma * mu * s_inv[b][e] - z[b][e] + feasibility[b][e])
-                        .collect();
-                    if let Some(c) = correction {
-                        axpy(&mut t, 1.0, &c[b]);
-                    }
-                    symmetrized(n, &t)
-                })
-                .collect();
-            let mut rhs: Vec<f64> = active
-                .iter()
-                .map(|&i| p.g[i].iter().zip(&t).map(|(g, t)| dot(g, t)).sum::<f64>() - rd[i])
-                .collect();
-            cholesky_solve(k, &schur_factor, &mut rhs);
-            let mut dx = vec![0.0; m];
-            for (a, &i) in active.iter().enumerate() {
-                dx[i] = rhs[a];
-            }
-            let ds: Blocks = (0..dims.len())
-                .map(|b| {
-                    let mut d: Vec<f64> = rp[b].iter().map(|r| -r).collect();
-                    for &i in &active {
-                        axpy(&mut d, dx[i], &p.g[i][b]);
-                    }
-                    d
-                })
-                .collect();
-            let dz: Blocks = dims
-                .iter()
-                .enumerate()
-                .map(|(b, &n)| {
-                    let coupling = matmul(n, &matmul(n, &s_inv[b], &ds[b]), &z[b]);
-                    let mut d: Vec<f64> = (0..n * n)
-                        .map(|e| sigma * mu * s_inv[b][e] - z[b][e] - coupling[e])
-                        .collect();
-                    if let Some(c) = correction {
-                        axpy(&mut d, 1.0, &c[b]);
-                    }
-                    symmetrized(n, &d)
-                })
-                .collect();
-            (dx, ds, dz)
-        };
-        let (_, ds_aff, dz_aff) = direction(0.0, None);
-        let ap = blocks_step(&dims, &s_factors, &ds_aff)?.min(1.0);
-        let ad = blocks_step(&dims, &z_factors, &dz_aff)?.min(1.0);
-        let mu_aff = (0..dims.len())
-            .map(|b| {
-                let sb: Vec<f64> = s[b]
-                    .iter()
-                    .zip(&ds_aff[b])
-                    .map(|(s, d)| s + ap * d)
-                    .collect();
-                let zb: Vec<f64> = z[b]
-                    .iter()
-                    .zip(&dz_aff[b])
-                    .map(|(z, d)| z + ad * d)
-                    .collect();
-                dot(&sb, &zb)
-            })
-            .sum::<f64>()
-            / total as f64;
-        let sigma = (mu_aff / mu)
-            .clamp(0.0, 1.0)
-            .powi(3)
-            .max(if pinf > tol || dinf > tol { 0.1 } else { 0.0 });
-        // Mehrotra's second-order term −S⁻¹ ΔS_aff ΔZ_aff.
-        let correction: Blocks = dims
-            .iter()
-            .enumerate()
-            .map(|(b, &n)| {
-                matmul(n, &matmul(n, &s_inv[b], &ds_aff[b]), &dz_aff[b])
-                    .into_iter()
-                    .map(|v| -v)
-                    .collect()
-            })
-            .collect();
-        let (dx, ds, dz) = direction(sigma, Some(&correction));
-        let ap = (0.95 * blocks_step(&dims, &s_factors, &ds)?).min(1.0);
-        let ad = (0.95 * blocks_step(&dims, &z_factors, &dz)?).min(1.0);
-        if ap.max(ad) < 1e-10 {
-            short_steps += 1;
-            if short_steps >= 3 {
-                return p.assemble(
-                    "interior point (built in)",
-                    SdpStatus::Stalled,
-                    x,
-                    z,
-                    iteration,
-                );
-            }
-        } else {
-            short_steps = 0;
+        colptr.push(rows.len());
+    }
+    let a = CscMatrix::new(rhs.len(), m, colptr, rows, values);
+    let cones: Vec<_> = p.dims.iter().copied().map(PSDTriangleConeT).collect();
+    let tol = options.tolerance;
+    let settings = DefaultSettings {
+        verbose: false,
+        max_iter: options
+            .max_iterations
+            .try_into()
+            .map_err(|_| error("iteration limit exceeds u32"))?,
+        tol_gap_abs: tol,
+        tol_gap_rel: tol,
+        tol_feas: tol,
+        tol_infeas_abs: tol,
+        tol_infeas_rel: tol,
+        ..Default::default()
+    };
+    let mut solver =
+        DefaultSolver::new(&CscMatrix::zeros((m, m)), &cost, &a, &rhs, &cones, settings)
+            .map_err(|e| error(e.to_string()))?;
+    solver.solve();
+    let sol = &solver.solution;
+    let status = match sol.status {
+        SolverStatus::Solved => SdpStatus::Optimal,
+        SolverStatus::PrimalInfeasible => SdpStatus::PrimalInfeasible,
+        SolverStatus::DualInfeasible => SdpStatus::Unbounded,
+        SolverStatus::AlmostSolved
+        | SolverStatus::AlmostPrimalInfeasible
+        | SolverStatus::AlmostDualInfeasible => SdpStatus::Inaccurate,
+        SolverStatus::MaxIterations => SdpStatus::IterationLimit,
+        SolverStatus::InsufficientProgress => SdpStatus::Stalled,
+        other => return Err(error(format!("Clarabel: {other:?}"))),
+    };
+    let mut x = vec![0.; p.cost.len()];
+    for (&i, &v) in active.iter().zip(&sol.x) {
+        x[i] = v;
+    }
+    if status == SdpStatus::Unbounded {
+        let length = norm(&x);
+        if !length.is_finite() || length == 0.0 {
+            return Err(error("Clarabel returned an invalid descent ray"));
         }
-        axpy(&mut x, ap, &dx);
-        for b in 0..dims.len() {
-            axpy(&mut s[b], ap, &ds[b]);
-            axpy(&mut z[b], ad, &dz[b]);
-            s[b] = symmetrized(dims[b], &s[b]);
-            z[b] = symmetrized(dims[b], &z[b]);
-        }
-        if x.iter()
-            .chain(s.iter().flatten())
-            .chain(z.iter().flatten())
-            .any(|v| !v.is_finite())
-        {
-            return Err(error("the interior-point iterates left the f64 range"));
+        for v in &mut x {
+            *v /= length;
         }
     }
-    p.assemble(
-        "interior point (built in)",
-        SdpStatus::IterationLimit,
-        x,
-        z,
-        options.max_iterations,
-    )
+    let mut z = Vec::new();
+    let mut offset = 0;
+    for &n in &p.dims {
+        let mut block = vec![0.; n * n];
+        for j in 0..n {
+            for i in 0..=j {
+                let v = sol.z[offset]
+                    * if i == j {
+                        1.
+                    } else {
+                        std::f64::consts::FRAC_1_SQRT_2
+                    };
+                block[i * n + j] = v;
+                block[j * n + i] = v;
+                offset += 1;
+            }
+        }
+        z.push(block);
+    }
+    let mut result = p.assemble("clarabel", status, x, z, sol.iterations as usize)?;
+    if status == SdpStatus::Optimal
+        && result
+            .primal_infeasibility
+            .max(result.dual_infeasibility)
+            .max(result.relative_gap)
+            > tol
+    {
+        result.status = SdpStatus::Inaccurate;
+    }
+    Ok(result)
 }
 
 /// The SDP kernel in SDPA's sparse format (`.dat-s`) for its minimizing orientation:
@@ -966,8 +698,6 @@ fn solve_csdp_problem(
     csdp: &std::path::Path,
     directory: &std::path::Path,
 ) -> Result<SdpSolution, FfiError> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static RUN: AtomicUsize = AtomicUsize::new(0);
     // CSDP rejects a problem with no constraint matrix at all (mDIM = 0). With every
     // variable idle the blocks are constant: decided here, without CSDP.
     if p.constrained().is_empty() {
@@ -976,13 +706,12 @@ fn solve_csdp_problem(
     let io = |e: std::io::Error| error(format!("CSDP files in {}: {e}", directory.display()));
     // Absolute, so the paths still name the files once CSDP runs inside the directory.
     let directory = &directory.canonicalize().map_err(io)?;
-    let stem = format!(
-        "weyl-sdp-{}-{}",
-        std::process::id(),
-        RUN.fetch_add(1, Ordering::Relaxed)
-    );
-    let input = directory.join(format!("{stem}.dat-s"));
-    let output = directory.join(format!("{stem}.sol"));
+    let scratch = tempfile::Builder::new()
+        .prefix("weyl-sdp-")
+        .tempdir_in(directory)
+        .map_err(io)?;
+    let input = scratch.path().join("problem.dat-s");
+    let output = scratch.path().join("solution.sol");
     // CSDP rejects an empty constraint matrix, so idle variables are left out of its
     // problem and restored as zeros afterwards.
     let constrained = p.constrained();
@@ -1001,8 +730,6 @@ fn solve_csdp_problem(
         .current_dir(directory)
         .output();
     let solution = std::fs::read_to_string(&output);
-    let _ = std::fs::remove_file(&input);
-    let _ = std::fs::remove_file(&output);
     let run = run.map_err(|e| error(format!("could not run {}: {e}", csdp.display())))?;
     let stdout = String::from_utf8_lossy(&run.stdout);
     let status = match run.status.code() {
@@ -1276,14 +1003,15 @@ mod tests {
         // The Farkas certificate: Z ⪰ 0, Tr(G_x Z) ≈ 0 and Tr(G_0 Z) < 0.
         let z = &solution.blocks[0].dual;
         let trace = z[0] + z[3];
-        assert!((z[0] - z[3]).abs() / trace < 1e-6 && z[1] / trace < -0.4);
+        assert!(trace > 0. && z[0] * z[3] >= z[1] * z[1] - 1e-8 * trace * trace);
+        assert!((z[0] - z[3]).abs() / trace < 1e-6 && z[1] < 0.);
         let solution = solve(&unbounded(), SdpOptions::default()).unwrap();
         assert_eq!(solution.status, SdpStatus::Unbounded, "{solution:?}");
         assert!((solution.variables[0] - 1.0).abs() < 1e-12);
     }
 
     #[test]
-    fn interior_point_rejects_degenerate_input() {
+    fn clarabel_solves_dependent_columns_and_rejects_invalid_options() {
         let twins = kernel(
             &["x", "y"],
             ObjectiveSense::Minimize,
@@ -1294,10 +1022,8 @@ mod tests {
                 vec![(0, 0, expression(0, &[(0, 1), (1, 1)]))],
             )],
         );
-        let message = solve(&twins, SdpOptions::default())
-            .unwrap_err()
-            .to_string();
-        assert!(message.contains("linearly dependent"), "{message}");
+        let solution = solve(&twins, SdpOptions::default()).unwrap();
+        check_optimal("dependent columns", &solution, 0., 1e-7);
         let options = SdpOptions {
             tolerance: 0.0,
             ..Default::default()

@@ -735,10 +735,27 @@ pub enum RequireKind {
     Raw,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExpansionMethod {
+    #[serde(rename = "pCUT")]
+    Pcut,
+    #[serde(rename = "SW")]
+    Sw,
+}
+
+impl std::fmt::Display for ExpansionMethod {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Pcut => "pCUT",
+            Self::Sw => "SW",
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExpandDecl {
     pub name: SmolStr,
-    pub method: SmolStr,
+    pub method: ExpansionMethod,
     pub target: ExprId,
     pub around: ExprId,
     pub primary_trunc: Trunc,
@@ -821,6 +838,8 @@ pub fn estimate_point_label(at: &[(SmolStr, PointValue)]) -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompareDecl {
     pub target: SmolStr,
+    pub order: Option<u32>,
+    pub free_fermion_point: Option<Vec<SmolStr>>,
     pub reference: String,
     pub raw: String,
 }

@@ -260,6 +260,7 @@ pub struct PassCx {
     pub verdicts: Vec<(String, Verdict)>,
     pub telemetry: Vec<TelemetryRecord>,
     pub budget: SessionBudget,
+    pub(crate) deadline: Option<Instant>,
     /// Effective Hamiltonians produced by `sw.expand`.
     pub effective: Vec<weyl_hir::EffectiveHamiltonian>,
     pub observables: BTreeMap<String, Rational>,
@@ -282,6 +283,8 @@ impl PassCx {
             critical: Vec::new(),
             verdicts: Vec::new(),
             telemetry: Vec::new(),
+            deadline: Instant::now()
+                .checked_add(std::time::Duration::from_millis(budget.wall_ms())),
             budget,
             effective: Vec::new(),
             observables: BTreeMap::new(),
@@ -456,6 +459,8 @@ pub struct ClusterEvalParams {
     /// Highest order to evaluate; defaults to the order below the expansion's truncation.
     #[serde(default)]
     pub order: Option<u32>,
+    #[serde(default)]
+    pub order_limit: Option<u32>,
     /// Number of reconstruction primes every order uses at least. The a-priori bound of
     /// each order may require more and is never undercut; fewer than 4 is raised to 4.
     #[serde(default = "default_primes")]
@@ -765,6 +770,7 @@ impl Pass for ClusterEvalPass {
             Some(req) => req,
             None => trunc_order,
         };
+        let order = order.min(p.order_limit.unwrap_or(u32::MAX));
 
         // Every other small parameter is set to zero; positive integers must drop out.
         let mut small: Vec<SmolStr> = Vec::new();
@@ -817,8 +823,12 @@ impl Pass for ClusterEvalPass {
         let dir = coefficient_cache_dir();
         let (tables, cache) = cx.tables.get(&prefix.delta_q, order, dir.as_deref());
 
-        let budget_ms = p.deadline_ms.unwrap_or(u64::MAX).min(cx.budget.wall_ms());
-        let deadline = t0.checked_add(std::time::Duration::from_millis(budget_ms));
+        let deadline = p
+            .deadline_ms
+            .and_then(|ms| t0.checked_add(std::time::Duration::from_millis(ms)))
+            .into_iter()
+            .chain(cx.deadline)
+            .min();
         let mem_gb = p.mem_gb.unwrap_or(cx.budget.max_mem_gb);
         if mem_gb == 0 || mem_gb > cx.budget.max_mem_gb {
             return pcut_failure(
@@ -1144,6 +1154,7 @@ impl Pass for ClusterEvalPass {
             };
             let mut runs = Vec::new();
             let var_names: Vec<String> = vars.iter().map(SmolStr::to_string).collect();
+            let alt_order = alt_order.min(p.order_limit.unwrap_or(u32::MAX));
             let name_refs: Vec<&str> = var_names.iter().map(String::as_str).collect();
             let err_through =
                 |reached: u32| Err::perturbative(Trunc::total_trunc(&name_refs, reached + 1));
@@ -1477,6 +1488,24 @@ fn through_order(kernel: &TirKernel, order: Option<u32>) -> TirKernel {
             coeffs: coeffs.iter().take(order as usize + 1).cloned().collect(),
             err: err.clone(),
         },
+        (TirKernel::MultiSeriesTable { vars, terms, err }, Some(order))
+            if total_order(&err.trunc).is_some_and(|(_, n)| n > order) =>
+        {
+            let mut err = err.clone();
+            err.trunc = Trunc::total_trunc(
+                &vars.iter().map(String::as_str).collect::<Vec<_>>(),
+                order + 1,
+            );
+            TirKernel::MultiSeriesTable {
+                vars: vars.clone(),
+                terms: terms
+                    .iter()
+                    .filter(|(e, _)| e.iter().sum::<u32>() <= order)
+                    .cloned()
+                    .collect(),
+                err,
+            }
+        }
         _ => kernel.clone(),
     }
 }
@@ -1613,6 +1642,8 @@ impl Pass for FreeFermionOraclePass {
 /// Parameters of the ED comparison. Unset fields come from the `compare` statement.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct EdOracleParams {
+    #[serde(default)]
+    pub order: Option<u32>,
     #[serde(default)]
     pub target: String,
     #[serde(default)]
@@ -1891,7 +1922,12 @@ impl Pass for EdOraclePass {
         }
         let densities = weyl_hir::query::vacuum_densities(&cx.hir);
 
-        let budget_ms = p.max_wall_ms.unwrap_or(u64::MAX).min(cx.budget.wall_ms());
+        let budget_ms =
+            p.max_wall_ms
+                .unwrap_or(u64::MAX)
+                .min(cx.deadline.map_or(u64::MAX, |end| {
+                    end.saturating_duration_since(t0).as_millis() as u64
+                }));
         let max_mem_bytes = u64::from(cx.budget.max_mem_gb) << 29; // half the session's memory
         let oracle = EdOracle;
         // The sectors the comparison states, and the loops they are stated with. Without a
@@ -2019,6 +2055,11 @@ impl Pass for EdOraclePass {
                                 err,
                             ),
                         });
+                    }
+                }
+                if p.order.is_some() {
+                    for obs in &mut observables {
+                        obs.series = through_order(&obs.series, p.order);
                     }
                 }
                 let rays = match &p.rays {
@@ -2332,6 +2373,18 @@ impl Pass for DlogPadePass {
 
     fn run(&self, node: &mut PassNode, cx: &mut PassCx, p: &Self::Params) -> PassOutcome {
         let t0 = Instant::now();
+        if (!p.method.is_empty() && p.method != "dlog-Padé")
+            || p.targets.is_empty()
+            || p.targets
+                .iter()
+                .any(|t| !matches!(t.as_str(), "x_c" | "zν"))
+        {
+            return pcut_failure(
+                node,
+                DiagCode::E0101,
+                "expected a dlog-Padé estimate of x_c or zν".into(),
+            );
+        }
         let source = if p.source.is_empty() {
             node.label.to_string()
         } else {
@@ -2397,12 +2450,7 @@ impl Pass for DlogPadePass {
                 trunc: err.trunc.extrapolate_var(var),
                 epi,
             };
-            let names: Vec<String> = node
-                .label
-                .split(',')
-                .map(|n| n.trim().to_string())
-                .collect();
-            push_estimates(cx, &names, &est, &out_err);
+            push_estimates(cx, &p.targets, None, &est, &out_err);
             let hints = est
                 .rejected
                 .iter()
@@ -2565,11 +2613,7 @@ impl Pass for DlogPadePass {
             trunc: slice_err.trunc.extrapolate_var(&var),
             epi: slice_err.epi.join(&EpiKind::from_source(
                 EpiSource::PadeSpread {
-                    family: if p.method.is_empty() {
-                        "dlog-Padé".to_string()
-                    } else {
-                        p.method.clone()
-                    },
+                    family: "dlog-Padé".to_string(),
                 },
                 EpiMethod::JointEnsemble,
             )),
@@ -2626,8 +2670,7 @@ impl Pass for DlogPadePass {
                 ));
             }
         };
-        let names: Vec<String> = p.targets.iter().map(|t| format!("{t} @ {point}")).collect();
-        push_estimates(cx, &names, &est, &estimate_err);
+        push_estimates(cx, &p.targets, Some(&point), &est, &estimate_err);
         let hints = est
             .rejected
             .iter()
@@ -2661,23 +2704,29 @@ fn slice_failure(node: &mut PassNode, why: String) -> PassOutcome {
     ))
 }
 
-/// Push `(x_c, zν)` (the targets, in that order) from `est`.
-fn push_estimates(cx: &mut PassCx, names: &[String], est: &DlogPade, err: &Err) {
-    let values = [
-        (
-            est.x_c,
-            est.x_c_spread,
-            est.agreed_rational.as_ref().map(|e| e.0.to_string()),
-        ),
-        (
-            est.z_nu,
-            est.z_nu_spread,
-            est.agreed_rational.as_ref().map(|e| e.1.to_string()),
-        ),
-    ];
-    for (name, (value, spread, agreed_rational)) in names.iter().zip(values) {
+fn push_estimates(
+    cx: &mut PassCx,
+    targets: &[String],
+    point: Option<&str>,
+    est: &DlogPade,
+    err: &Err,
+) {
+    for target in targets {
+        let (value, spread, agreed_rational) = match target.as_str() {
+            "x_c" => (
+                est.x_c,
+                est.x_c_spread,
+                est.agreed_rational.as_ref().map(|e| e.0.to_string()),
+            ),
+            "zν" => (
+                est.z_nu,
+                est.z_nu_spread,
+                est.agreed_rational.as_ref().map(|e| e.1.to_string()),
+            ),
+            _ => unreachable!(),
+        };
         cx.estimates.push(Estimate {
-            name: name.clone(),
+            name: point.map_or_else(|| target.clone(), |p| format!("{target} @ {p}")),
             value,
             spread,
             agreed_rational,
@@ -3418,7 +3467,13 @@ impl HeuristicScheduler {
             let Some(current) = current else {
                 continue;
             };
-            let next = current as u32 + fp.step.max(1);
+            let limit = node.params["order_limit"]
+                .as_u64()
+                .unwrap_or(u64::from(u32::MAX));
+            if current >= limit {
+                continue;
+            }
+            let next = (current + u64::from(fp.step.max(1))).min(limit) as u32;
             // The Stage B tables are extended with the Stage A series: a fixed-point
             // estimate would otherwise be rederived from the same slice.
             let alt_next = node.params["alt_order"]

@@ -398,6 +398,18 @@ fn a_plan_may_lower_the_order_but_not_raise_it() {
     };
     assert_eq!(run(2).effective[0].order, 2);
     assert_eq!(run(9).effective[0].order, 4);
+    let budget = weyl_mcp::SessionBudget {
+        wall_minutes: 0,
+        ..Default::default()
+    };
+    let errors = session
+        .run_pipeline_with(&PlanOverrides::new(), budget)
+        .unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|d| d.message.contains("deadline reached"))
+    );
 }
 
 #[test]

@@ -2970,16 +2970,14 @@ pub fn save_cache_file(
         fs::create_dir_all(parent)?;
     }
     let bytes = encode_cache(allowed_delta_q, tables);
-    let pid = std::process::id();
-    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("pcut_cache");
-    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
-    fs::write(&tmp_path, &bytes)?;
-    fs::rename(&tmp_path, path)?;
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(&bytes)?;
+    tmp.persist(path).map_err(|e| e.error)?;
     Ok(())
 }
 

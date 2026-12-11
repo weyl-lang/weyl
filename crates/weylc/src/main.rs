@@ -182,7 +182,7 @@ enum Commands {
         #[arg(long, value_enum)]
         emit: EmitIr,
         /// Stop every expansion at this order (for the stages that run the pipeline).
-        #[arg(long)]
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
         order: Option<u32>,
         file: PathBuf,
     },
@@ -199,7 +199,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
         /// Stop every expansion at this order (default: the order the program asks for).
-        #[arg(long)]
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
         order: Option<u32>,
         /// Wall-clock budget in minutes; series stop at their last complete order.
         #[arg(long)]
@@ -325,9 +325,11 @@ enum Commands {
 fn expansion_plan(order: Option<u32>) -> weylc::PlanOverrides {
     let mut plan = weylc::PlanOverrides::new();
     if let Some(order) = order {
-        for pass in ["cluster.eval", "sw.expand"] {
-            plan.insert(pass.into(), serde_json::json!({ "order": order }));
-        }
+        plan.insert(
+            "cluster.eval".into(),
+            serde_json::json!({"order_limit":order}),
+        );
+        plan.insert("sw.expand".into(), serde_json::json!({"order":order}));
     }
     plan
 }
@@ -785,6 +787,9 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
                     .map(|d| d.to_json(&session.sources))
                     .collect::<Vec<_>>()
             };
+            if !json && !checked.has_errors() && !checked.diagnostics.is_empty() {
+                eprint!("{}", session.render_diagnostics(&checked.diagnostics));
+            }
             if !checked.has_errors() && !checked.exact.is_empty() {
                 let report = weylc::exact::execute(&checked.exact, true);
                 exact_ok = report.ok();
@@ -803,7 +808,7 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
                     if json {
                         println!(
                             "{}",
-                            serde_json::json!({"ok": exact_ok, "exact": exact, "pipeline": null, "diagnostics": []})
+                            serde_json::json!({"ok": exact_ok, "exact": exact, "pipeline": null, "diagnostics": diagnostics(&checked.diagnostics)})
                         );
                     }
                     return Ok(if exact_ok {
@@ -824,7 +829,7 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
                         let pipeline = serde_json::to_value(&report)?;
                         println!(
                             "{}",
-                            serde_json::json!({"ok": exact_ok, "exact": exact, "pipeline": pipeline, "diagnostics": []})
+                            serde_json::json!({"ok": exact_ok, "exact": exact, "pipeline": pipeline, "diagnostics": diagnostics(&checked.diagnostics)})
                         );
                     } else {
                         println!("model: {}", report.sir.name);
@@ -907,12 +912,13 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
                         }
                         for error in &report.spectral_errors {
                             println!(
-                                "ED [{}] at {} = {}: max spectral error {:.6e} ({} low-energy levels)",
+                                "ED [{}] at {} = {}: max spectral error {:.6e} ({} low-energy levels), Jacobi residual {:.3e}",
                                 error.target,
                                 error.parameter,
                                 error.value,
                                 error.max_error,
-                                error.levels
+                                error.levels,
+                                error.solver_residual
                             );
                             if let Some(order) = error.observed_order {
                                 println!("  observed remainder order: {order:.3}");
@@ -932,9 +938,13 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
                 }
                 Err(diags) => {
                     if json {
+                        let mut all = diagnostics(&diags);
+                        if !checked.has_errors() {
+                            all.extend(diagnostics(&checked.diagnostics));
+                        }
                         println!(
                             "{}",
-                            serde_json::json!({"ok": false, "exact": exact, "pipeline": null, "diagnostics": diagnostics(&diags)})
+                            serde_json::json!({"ok": false, "exact": exact, "pipeline": null, "diagnostics": all})
                         );
                     } else {
                         eprint!("{}", session.render_diagnostics(&diags));

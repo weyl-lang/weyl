@@ -72,7 +72,8 @@ unicode-ident = "1.0.27"
 # Phase 2/3 deferred dependencies (kept grouped and disabled in M0):
 # --- Middle-end & E-Graph ---
 egg = { version = "0.11", default-features = false, features = ["deterministic"] }
-# rayon = "1.10"
+rayon = "1.12"
+tempfile = "3.27"
 memmap2 = "0.9"
 # blake3 = { version = "1.8", features = ["rayon", "serde"] }
 # --- Numerical & JIT ---
@@ -95,7 +96,6 @@ melior = "0.30"
 # cxx = { version = "1.0", features = ["c++17"] }
 # cxx-build = "1.0"
 # ndarray = { version = "0.16", features = ["rayon", "serde"] }
-# hdf5 = { version = "0.8", features = ["static"] }
 # ONNX Runtime, loaded at run time (ORT_DYLIB_PATH or the system library).
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-23"] }
 # --- Testing & Benchmarking ---

@@ -80,6 +80,7 @@ pub struct SwProblem<W: Monomial> {
 /// Limits of one expansion.
 #[derive(Debug, Clone)]
 pub struct SwOptions {
+    pub deadline: Option<std::time::Instant>,
     /// Highest total degree in the parameters that is kept.
     pub order: u32,
     /// Largest number of distinct energy transfers a perturbation may have.
@@ -91,6 +92,7 @@ pub struct SwOptions {
 impl Default for SwOptions {
     fn default() -> Self {
         Self {
+            deadline: None,
             order: 2,
             max_transfers: 256,
             max_terms: 2_000_000,
@@ -101,8 +103,11 @@ impl Default for SwOptions {
 /// Why an expansion could not be carried out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SwError {
+    Deadline,
     /// `H₀` or a perturbation is not Hermitian.
-    NotHermitian { what: String },
+    NotHermitian {
+        what: String,
+    },
     /// A perturbation commutes with nothing useful: there is no parameter to expand in.
     NoPerturbation,
     /// The energy transfers of a perturbation are not all rational, so the energy
@@ -113,14 +118,24 @@ pub enum SwError {
         rational_roots: usize,
     },
     /// The Krylov space of a perturbation under `ad_{H₀}` did not close.
-    TooManyTransfers { parameter: SmolStr, limit: usize },
+    TooManyTransfers {
+        parameter: SmolStr,
+        limit: usize,
+    },
     /// An intermediate operator outgrew [`SwOptions::max_terms`].
-    Budget { order: u32, terms: usize },
+    Budget {
+        order: u32,
+        terms: usize,
+    },
     /// `H₀` is not invariant under the group of the frame.
-    NotInvariant { what: String },
+    NotInvariant {
+        what: String,
+    },
     /// A perturbation does not transform by a one-dimensional representation of the group
     /// of the frame.
-    NotCovariant { what: String },
+    NotCovariant {
+        what: String,
+    },
     /// A built-in consistency check failed; the result must not be used.
     Internal(String),
 }
@@ -128,6 +143,7 @@ pub enum SwError {
 impl fmt::Display for SwError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Deadline => write!(f, "deadline reached before the first SW order completed"),
             Self::NotHermitian { what } => write!(f, "{what} is not Hermitian"),
             Self::NoPerturbation => write!(f, "no perturbation was given"),
             Self::IrrationalSpectrum {
@@ -399,7 +415,15 @@ pub fn spectral_decompose<W: Monomial>(
     parameter: &SmolStr,
     max_transfers: usize,
 ) -> Result<Spectral<W>, SwError> {
-    decompose_in(&FullFrame, &Vec::new(), h0, v, parameter, max_transfers)
+    decompose_in(
+        &FullFrame,
+        &Vec::new(),
+        h0,
+        v,
+        parameter,
+        max_transfers,
+        None,
+    )
 }
 
 /// [`spectral_decompose`] of a seed transforming by `chi`: `ad_{H₀}` acts on seeds since
@@ -411,6 +435,7 @@ fn decompose_in<W: Monomial, Fr: Frame<W>>(
     v: &Poly<W>,
     parameter: &SmolStr,
     max_transfers: usize,
+    deadline: Option<std::time::Instant>,
 ) -> Result<Spectral<W>, SwError> {
     let ad = |x: &Poly<W>| frame.reduce(h0.commutator(x), chi);
     if v.is_zero() {
@@ -421,6 +446,9 @@ fn decompose_in<W: Monomial, Fr: Frame<W>>(
     let mut krylov: Vec<Poly<W>> = vec![v.clone()];
     let mut echelon: Vec<(W, Poly<W>, Vec<CRational>)> = Vec::new();
     let minimal: Vec<CRational> = loop {
+        if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
+            return Err(SwError::Deadline);
+        }
         let k = krylov.len() - 1;
         let mut rest = krylov[k].clone();
         let mut combo = vec![CRational::zero(); k + 1];
@@ -914,10 +942,21 @@ pub fn schrieffer_wolff_in<W: Monomial, Fr: Frame<W>>(
         })
     };
 
-    for n in 1..=opts.order {
+    let expired = || {
+        opts.deadline
+            .is_some_and(|d| std::time::Instant::now() >= d)
+    };
+    let mut order = 0;
+    'degrees: for n in 1..=opts.order {
+        if expired() {
+            break;
+        }
         let mut solved: Vec<(Exponent, Poly<W>, Poly<W>, Character)> = Vec::new();
         let mut nested: Vec<(usize, Exponent, Poly<W>)> = Vec::new();
         for e in exponents(n_vars, n) {
+            if expired() {
+                break 'degrees;
+            }
             // Everything at order x^e transforms by χ^e.
             let chi = grade(&e);
             // ad_S (V) without the unknown S_e, which only enters through [S_e, H₀].
@@ -936,6 +975,9 @@ pub fn schrieffer_wolff_in<W: Monomial, Fr: Frame<W>>(
             }
             let mut factorial = Rational::one();
             for k in 2..=n as usize {
+                if expired() {
+                    break 'degrees;
+                }
                 factorial = &factorial * &Rational::from_i64(k as i64);
                 let mut ck = Poly::zero();
                 for (a, s_a) in &s_full {
@@ -965,6 +1007,9 @@ pub fn schrieffer_wolff_in<W: Monomial, Fr: Frame<W>>(
         }
         // Solve [H₀, S_e] = od(W_e) for every exponent of this degree, then publish.
         for (e, w, c1, chi) in solved {
+            if expired() {
+                break 'degrees;
+            }
             let label = names.get(&e).cloned().unwrap_or_else(|| {
                 let parts: Vec<String> = problem
                     .perturbations
@@ -975,7 +1020,18 @@ pub fn schrieffer_wolff_in<W: Monomial, Fr: Frame<W>>(
                     .collect();
                 SmolStr::new(parts.join("·"))
             });
-            let parts = decompose_in(frame, &chi, &problem.h0, &w, &label, opts.max_transfers)?;
+            let parts = match decompose_in(
+                frame,
+                &chi,
+                &problem.h0,
+                &w,
+                &label,
+                opts.max_transfers,
+                opts.deadline,
+            ) {
+                Err(SwError::Deadline) => break 'degrees,
+                result => result?,
+            };
             if n == 1
                 && let Some(j) = e.iter().position(|k| *k == 1)
             {
@@ -1006,6 +1062,14 @@ pub fn schrieffer_wolff_in<W: Monomial, Fr: Frame<W>>(
                 s.insert(e, s_e);
             }
         }
+        order = n;
+    }
+    if order < opts.order {
+        if order == 0 {
+            return Err(SwError::Deadline);
+        }
+        s_full.retain(|e, _| degree_of(e) <= order);
+        h_eff.retain(|e, _| degree_of(e) <= order);
     }
 
     let generator = s_full;
@@ -1036,7 +1100,7 @@ pub fn schrieffer_wolff_in<W: Monomial, Fr: Frame<W>>(
             .iter()
             .map(|(n, _)| n.clone())
             .collect(),
-        order: opts.order,
+        order,
         h_eff,
         generator,
         transfers,

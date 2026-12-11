@@ -423,33 +423,15 @@ mod tests {
         }
     }
 
-    /// A fresh directory under the system temporary directory, removed on drop.
-    struct Scratch(PathBuf);
-
-    impl Scratch {
-        fn new(tag: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("weyl-mlir-{tag}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
     /// Link `driver` (C source) against the object of `module`, run it, and return the
     /// 64-bit patterns it prints, one hexadecimal word per line.
     fn run_native(tools: &Toolchain, module: &Module, driver: &str, tag: &str) -> Vec<u64> {
-        let scratch = Scratch::new(tag);
-        let object = scratch.0.join("kernel.o");
+        let scratch = tempfile::Builder::new().prefix(tag).tempdir().unwrap();
+        let object = scratch.path().join("kernel.o");
         tools.object(module, &object).unwrap();
-        let source = scratch.0.join("driver.c");
+        let source = scratch.path().join("driver.c");
         std::fs::write(&source, driver).unwrap();
-        let exe = scratch.0.join("driver");
+        let exe = scratch.path().join("driver");
         let status = Command::new(&tools.clang)
             .args([
                 source.as_os_str(),
@@ -631,8 +613,8 @@ mod tests {
         assert_eq!(run_native(&tools, &module, &driver, "series"), expected);
 
         // A shared library exports the function.
-        let scratch = Scratch::new("shared");
-        let lib = scratch.0.join("libe0.so");
+        let scratch = tempfile::tempdir().unwrap();
+        let lib = scratch.path().join("libe0.so");
         tools.shared_library(&module, &lib).unwrap();
         assert!(std::fs::metadata(&lib).unwrap().len() > 0);
     }

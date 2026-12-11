@@ -17,9 +17,9 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use weyl_mcp::sha256::sha256_hex;
 
@@ -145,8 +145,6 @@ pub struct LeanProject {
     // Lazily resolved `lean` binary and `LEAN_PATH` / `LEAN_SRC_PATH` from `lake env`.
     lean_env: Arc<Mutex<Option<Option<LeanEnv>>>>,
 }
-
-static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 impl LeanProject {
     /// The project at `WEYL_LEAN_DIR`; else `lean/` beside the `bin/` that holds the
@@ -386,15 +384,12 @@ impl LeanProject {
             return;
         };
         if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let temp = path.with_extension(format!(
-            "{}.{}.tmp",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        if std::fs::write(&temp, bytes).is_err() || std::fs::rename(&temp, &path).is_err() {
-            let _ = std::fs::remove_file(&temp);
+            let _ = std::fs::create_dir_all(parent)
+                .and_then(|_| tempfile::NamedTempFile::new_in(parent))
+                .and_then(|mut file| {
+                    file.write_all(&bytes)?;
+                    file.persist(&path).map_err(|e| e.error)
+                });
         }
     }
 
@@ -511,14 +506,19 @@ impl LeanProject {
     pub fn run(&self, source: &str) -> Result<LeanOutput, String> {
         let generated = self.dir.join("Generated");
         std::fs::create_dir_all(&generated).map_err(|e| e.to_string())?;
-        let stem = format!(
-            "Check_{}_{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        );
-        let relative = format!("Generated/{stem}.lean");
-        let path = self.dir.join(&relative);
-        std::fs::write(&path, source).map_err(|e| e.to_string())?;
+        let mut file = tempfile::Builder::new()
+            .prefix("Check_")
+            .suffix(".lean")
+            .tempfile_in(&generated)
+            .map_err(|e| e.to_string())?;
+        file.write_all(source.as_bytes())
+            .map_err(|e| e.to_string())?;
+        let name = file
+            .path()
+            .file_name()
+            .expect("generated Lean file")
+            .to_string_lossy();
+        let relative = format!("Generated/{name}");
         let output = if let Some(env) = self.resolve_lean_env() {
             let mut cmd = Command::new(&env.lean_bin);
             cmd.arg(&relative)
@@ -534,7 +534,6 @@ impl LeanProject {
                 .current_dir(&self.dir)
                 .output()
         };
-        let _ = std::fs::remove_file(&path);
         let output = output.map_err(|e| format!("could not start `lean`/`lake`: {e}"))?;
         let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
         text.push_str(&String::from_utf8_lossy(&output.stderr));
@@ -656,14 +655,11 @@ mod tests {
 
     #[test]
     fn unsuccessful_and_unaudited_outputs_are_never_saved() {
-        let dir = std::env::temp_dir().join(format!(
-            "weyl-cache-refusal-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
         std::fs::create_dir_all(dir.join("WeylLib")).unwrap();
         std::fs::write(dir.join("lean-toolchain"), "test").unwrap();
-        let project = LeanProject::at(&dir);
+        let project = LeanProject::at(dir);
         for (success, report) in [
             (false, "'x' does not depend on any axioms"),
             (true, ""),
@@ -695,23 +691,19 @@ mod tests {
             }
             assert_eq!(calls.get(), 2);
         }
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn cache_fingerprint_ignores_unimported_modules() {
-        let dir = std::env::temp_dir().join(format!(
-            "weyl-lean-closure-test-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
         std::fs::create_dir_all(dir.join("WeylLib")).unwrap();
         std::fs::write(dir.join("lean-toolchain"), "test-toolchain").unwrap();
         std::fs::write(dir.join("WeylLib/Dep.lean"), "-- dep").unwrap();
         std::fs::write(dir.join("WeylLib/Target.lean"), "import WeylLib.Dep\n").unwrap();
         std::fs::write(dir.join("WeylLib/Unrelated.lean"), "-- v1").unwrap();
 
-        let project = LeanProject::at(&dir);
+        let project = LeanProject::at(dir);
         let src = "import WeylLib.Target\ntheorem t : True := .intro\n";
         let key_before = project.cache_key(src, "goals").unwrap();
 
@@ -724,21 +716,16 @@ mod tests {
         std::fs::write(dir.join("WeylLib/Dep.lean"), "-- dep changed").unwrap();
         let key_after_dep = project.cache_key(src, "goals").unwrap();
         assert_ne!(key_before, key_after_dep);
-
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn cached_output_skips_runner_and_invalidates_on_source_and_library_changes() {
-        let dir = std::env::temp_dir().join(format!(
-            "weyl-cache-test-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
         std::fs::create_dir_all(dir.join("WeylLib")).unwrap();
         std::fs::write(dir.join("lean-toolchain"), "test-toolchain").unwrap();
         std::fs::write(dir.join("WeylLib/Test.lean"), "-- original").unwrap();
-        let project = LeanProject::at(&dir);
+        let project = LeanProject::at(dir);
         let calls = std::cell::Cell::new(0);
         let expected = LeanOutput {
             success: true,
@@ -793,7 +780,6 @@ mod tests {
             run("theorem test : True := by trivial");
             assert_eq!(calls.get(), 5 + i);
         }
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -131,13 +131,17 @@ $ weylc check examples/toric_boundary.weyl
 ok: `examples/toric_boundary.weyl` passed all static checks
 ```
 
-The default build is pure Rust. Optional pieces need more:
+The default build links BLAS and LAPACK for Clarabel. Install the development
+libraries before building (`libblas-dev liblapack-dev` on Debian or Ubuntu).
+Set `WEYL_LAPACK_LIB_DIR` for libraries outside the default search path.
 
 | Feature | Requirement |
 | --- | --- |
 | `weylc theorem`, `weylc diagram --lean` | Lean 4 via `elan`; run `lake exe cache get && lake build` in `~/.weyl/lean` (or `lean/` of a checkout; override with `WEYL_LEAN_DIR`) |
 | `weylc export-ed` cross-check script | Python 3 with NumPy and SciPy |
-| `weyl-ffi` features `eigen`, `lapack`, `python` | Eigen headers and a C++17 compiler; libclang and LAPACK; Python development files |
+| `weyl-ffi` feature `eigen` | Eigen headers and a C++17 compiler |
+| `weyl-ffi` feature `hdf5` | HDF5 development libraries discoverable by `hdf5-metno` |
+| `weyl-ffi` feature `python` | Python development files |
 | `weylc --features mlir` native compilation | `mlir-opt`, `mlir-translate`, and `clang` |
 
 ## Using `weylc`
@@ -367,8 +371,7 @@ minimizes `t` subject to `[[t, 1], [1, t]]` and `[t]` being PSD, with optimum
 path.
 
 `weylc sdp problem.json -o blocks.json --solve solution.json` also solves the
-problem. The built-in solver is a dense primal–dual interior-point method (infeasible
-start, HKM direction, Mehrotra predictor–corrector). `--csdp csdp` hands the problem
+problem. The default solver is Clarabel. `--csdp csdp` hands the problem
 to CSDP as an SDPA sparse file instead (`weyl_ffi::sdp::sdpa` writes that file). The
 solution records the status, objective and dual bound, relative gap, primal and dual
 infeasibilities, the variables, and every block's slack `F(x)`, slack spectrum and

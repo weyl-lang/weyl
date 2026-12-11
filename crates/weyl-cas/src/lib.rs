@@ -82,11 +82,10 @@ mod tests {
 
     #[test]
     fn finish_streaming_keeps_output_on_disk_and_matches_in_memory() {
-        let dir = std::env::temp_dir().join(format!("weyl-cas-stream-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = tempfile::tempdir().unwrap();
         let budget = MemBudget { max_bytes: 2048 };
         let spill = SpillDir {
-            path: Some(dir.clone()),
+            path: Some(dir.path().to_owned()),
         };
         let p0 = PrimeId(0);
         let mut sink_stream = SortingSink::<Fp>::new(1, &budget, &spill);
@@ -121,8 +120,7 @@ mod tests {
         assert_eq!(cb_records, vec_stream.to_records());
 
         // Spill file was cleaned up when `sorted_stream` was dropped.
-        let remaining = std::fs::read_dir(&dir).map(|it| it.count()).unwrap_or(0);
+        let remaining = std::fs::read_dir(dir.path()).unwrap().count();
         assert_eq!(remaining, 0);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

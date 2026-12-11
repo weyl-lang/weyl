@@ -21,9 +21,9 @@ use weyl_types::{
 
 use crate::hir::{
     BoundaryTermination, CheckDecl, ClaimDecl, ClaimKind, CompIdx, CompareDecl, DefineDecl,
-    DomainExpr, EstimateDecl, ExpandDecl, Expr, ExprId, GivenDecl, GivenIdentity, HirModule, Item,
-    ItemId, RequireDecl, RequireKind, ScalarExpr, SiteExpr, SolveDecl, SymbolInfo, TheoremDecl,
-    TheoryMorphism, UnitsDecl,
+    DomainExpr, EstimateDecl, ExpandDecl, ExpansionMethod, Expr, ExprId, GivenDecl, GivenIdentity,
+    HirModule, Item, ItemId, RequireDecl, RequireKind, ScalarExpr, SiteExpr, SolveDecl, SymbolInfo,
+    TheoremDecl, TheoryMorphism, UnitsDecl,
 };
 
 mod action;
@@ -632,7 +632,7 @@ impl Elaborator {
                     let id = self.alloc_item(
                         Item::Expand(ExpandDecl {
                             name: name.clone(),
-                            method: SmolStr::new("pCUT"),
+                            method: ExpansionMethod::Pcut,
                             target: placeholder,
                             around: placeholder,
                             primary_trunc: Trunc::exact(),
@@ -697,6 +697,8 @@ impl Elaborator {
                 SyntaxKind::CompareStmt => {
                     let id = self.alloc_item(
                         Item::Compare(CompareDecl {
+                            order: None,
+                            free_fermion_point: None,
                             target: SmolStr::new(""),
                             reference: String::new(),
                             raw: stmt.trimmed_text(),
@@ -4373,8 +4375,21 @@ impl Elaborator {
             .unwrap_or_else(|| Trunc::box_trunc(&[("x", 15)]));
         let alt_trunc = truncs.get(1).cloned();
 
-        // Run T-Pcut check when method is pCUT
-        if method.eq_ignore_ascii_case("pCUT") {
+        let method = match method.to_lowercase().as_str() {
+            "pcut" => ExpansionMethod::Pcut,
+            "sw" | "schrieffer-wolff" | "schrieffer–wolff" => ExpansionMethod::Sw,
+            _ => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        DiagCode::E0101,
+                        format!("unknown expansion method `{method}`; expected pCUT or SW"),
+                    )
+                    .with_primary_label(span, "unknown expansion method"),
+                );
+                return;
+            }
+        };
+        if method == ExpansionMethod::Pcut {
             let mut h0_terms = Vec::new();
             self.collect_pcut_terms(around_id, &mut h0_terms);
             if let Err(diags) = check_pcut(&self.module.interner, &h0_terms, span) {
@@ -4398,7 +4413,7 @@ impl Elaborator {
             .cloned()
             .unwrap_or_else(|| Typed::exact(Ty::Scalar(ScalarTy::Real)));
         self.module.morphisms.remove(&decl.name);
-        let err = if is_sw_method(&decl.method) {
+        let err = if decl.method == ExpansionMethod::Sw {
             self.elaborate_sw_morphism(&decl, &target.err, span)
         } else {
             let mut err = target.err.clone();
@@ -4527,17 +4542,38 @@ impl Elaborator {
     }
 
     fn elaborate_estimate(&mut self, stmt: &SyntaxNode, item_id: ItemId) {
-        let text = stmt.trimmed_text();
+        let text = uncommented(stmt);
         let targets = extract_estimate_targets(stmt);
         let source = extract_word_after(&text, "from").unwrap_or_else(|| SmolStr::new("Δ"));
         let var = extract_word_after(&text, "in").unwrap_or_else(|| SmolStr::new("x"));
-        let method = if text.contains("dlog-Padé") {
-            "dlog-Padé".to_string()
-        } else {
-            extract_word_after(&text, "by")
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| "extrapolation".to_string())
-        };
+        let method = extract_word_after(&text, "by")
+            .unwrap_or_default()
+            .to_string();
+        if method != "dlog-Padé" {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    DiagCode::E0101,
+                    format!("unsupported estimate method `{method}`; expected dlog-Padé"),
+                )
+                .with_primary_label(stmt.span(self.file), "invalid estimate method"),
+            );
+            return;
+        }
+        if targets.is_empty()
+            || targets
+                .iter()
+                .enumerate()
+                .any(|(i, n)| !matches!(n.as_str(), "x_c" | "zν") || targets[..i].contains(n))
+        {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    DiagCode::E0101,
+                    "dlog-Padé estimates x_c and zν; specify each requested quantity once",
+                )
+                .with_primary_label(stmt.span(self.file), "invalid estimate targets"),
+            );
+            return;
+        }
 
         if self
             .module
@@ -4723,20 +4759,106 @@ impl Elaborator {
     }
 
     fn elaborate_compare(&mut self, stmt: &SyntaxNode, item_id: ItemId) {
-        let text = stmt.trimmed_text();
-        let target = extract_word_after(&text, "compare").unwrap_or_else(|| SmolStr::new("H_eff"));
-        let reference = if let Some((_, rhs)) = text.split_once("with") {
-            let first_line = rhs.trim().lines().next().unwrap_or("");
-            first_line
-                .split_once("--")
-                .map_or(first_line, |(before, _)| before)
-                .trim()
-                .to_string()
+        let text = uncommented(stmt);
+        let target = extract_word_after(&text, "compare").unwrap_or_default();
+        let Some(with) = weyl_syntax::lex(&text)
+            .into_iter()
+            .find(|token| token.kind == TokenKind::KwWith)
+        else {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    DiagCode::E0101,
+                    "expected `compare <target> with <reference>`",
+                )
+                .with_primary_label(stmt.span(self.file), "missing reference"),
+            );
+            return;
+        };
+        let lhs = &text[..with.start];
+        let reference = text[with.end()..]
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let fail = |why: String| {
+            Diagnostic::error(DiagCode::E0101, why)
+                .with_primary_label(stmt.span(self.file), "invalid comparison")
+        };
+        let words = lhs.split_whitespace().skip(2).collect::<Vec<_>>();
+        let order = match words.as_slice() {
+            [] => None,
+            ["through", "total", "order", n] | ["through", "order", n] => match n.parse() {
+                Ok(n) if n > 0 => Some(n),
+                _ => {
+                    self.diagnostics
+                        .push(fail(format!("invalid comparison order `{n}`")));
+                    return;
+                }
+            },
+            _ => {
+                self.diagnostics.push(fail(format!(
+                    "unexpected comparison clause `{}`",
+                    words.join(" ")
+                )));
+                return;
+            }
+        };
+        let free_fermion_point = if reference.to_lowercase().starts_with("free fermion") {
+            let mut names = Vec::new();
+            let fields = reference.split_whitespace().collect::<Vec<_>>();
+            match fields.as_slice() {
+                [_, kind] if matches!(kind.to_lowercase().as_str(), "fermions" | "fermion") => (),
+                [_, kind, "at", point @ ..]
+                    if !point.is_empty()
+                        && matches!(kind.to_lowercase().as_str(), "fermions" | "fermion") =>
+                {
+                    for part in point.join(" ").split(',') {
+                        let Some((vars, value)) = part.rsplit_once('=') else {
+                            self.diagnostics.push(fail(
+                                "expected a free-fermion point such as κ₁ = κ₂ = 0".into(),
+                            ));
+                            return;
+                        };
+                        if !value.trim().parse::<Rational>().is_ok_and(|v| v.is_zero()) {
+                            self.diagnostics.push(fail(
+                                "the free-fermion solution requires zero auxiliary couplings"
+                                    .into(),
+                            ));
+                            return;
+                        }
+                        for var in vars.split('=').map(str::trim) {
+                            let small = self.module.items.iter().any(|(_,item)| {
+                                matches!(item, Item::Given(g) if matches!(g.identity, GivenIdentity::SmallParameter)
+                                    && g.names.iter().any(|n| n == var))
+                            });
+                            let kept = self.module.items.iter().any(|(_, item)| {
+                                matches!(item, Item::Expand(e) if e.name == target
+                                    && e.primary_trunc.vars.index_of(var).is_some())
+                            });
+                            if !small || kept || names.iter().any(|n: &SmolStr| n == var) {
+                                self.diagnostics.push(fail(format!(
+                                    "expected a distinct auxiliary small parameter, got `{var}`"
+                                )));
+                                return;
+                            }
+                            names.push(SmolStr::new(var));
+                        }
+                    }
+                }
+                _ => {
+                    self.diagnostics.push(fail(format!(
+                        "unsupported free-fermion reference `{reference}`"
+                    )));
+                    return;
+                }
+            }
+            Some(names)
         } else {
-            String::new()
+            None
         };
         self.module.items[item_id] = Item::Compare(CompareDecl {
             target,
+            order,
+            free_fermion_point,
             reference,
             raw: text,
         });
@@ -4907,12 +5029,6 @@ fn parse_site_expr(s: &str) -> SiteExpr {
         }
     }
     SiteExpr::Var(SmolStr::new(trimmed))
-}
-
-/// Whether an `expand` method names the Schrieffer–Wolff transformation.
-pub(crate) fn is_sw_method(method: &str) -> bool {
-    let m = method.to_lowercase();
-    m == "sw" || m.contains("schrieffer")
 }
 
 /// `site` reduced to its representative on a ring of `period` sites numbered

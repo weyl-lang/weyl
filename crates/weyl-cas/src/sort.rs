@@ -18,7 +18,6 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::marker::PhantomData;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use weyl_num::{Field, Fp, PrimeId};
 
@@ -336,22 +335,18 @@ fn sort_and_merge<F: WireCoeff>(
     }
 }
 
-/// A spilled run; the file is removed when the run is dropped.
-#[derive(Debug)]
-struct SpillFile {
-    path: PathBuf,
-}
-
-impl Drop for SpillFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
+fn create_spill(dir: &std::path::Path) -> io::Result<(File, tempfile::TempPath)> {
+    std::fs::create_dir_all(dir)?;
+    let file = tempfile::Builder::new()
+        .prefix("weyl-cas-")
+        .tempfile_in(dir)?;
+    Ok(file.into_parts())
 }
 
 #[derive(Debug)]
 enum Run {
     Mem(Vec<u8>),
-    File(SpillFile),
+    File(tempfile::TempPath),
 }
 
 /// Map a finished spill file read-only. `None` when the platform or filesystem cannot map
@@ -488,11 +483,11 @@ impl<'a> Cursor<&'a [u8]> {
     }
 }
 
-fn file_src<D>(file: &SpillFile) -> io::Result<Src<D>> {
-    Ok(match map_spill(&file.path)? {
+fn file_src<D>(file: &std::path::Path) -> io::Result<Src<D>> {
+    Ok(match map_spill(file)? {
         Some(map) => Src::Mapped(map),
         None => Src::File {
-            reader: BufReader::with_capacity(1 << 16, File::open(&file.path)?),
+            reader: BufReader::with_capacity(1 << 16, File::open(file)?),
             record: Vec::new(),
         },
     })
@@ -640,8 +635,6 @@ pub struct SortStats {
     /// Intermediate merge passes (more than [`FAN_IN`] runs).
     pub merge_passes: u64,
 }
-
-static SINK_ID: AtomicU64 = AtomicU64::new(0);
 
 #[inline(always)]
 fn mono_eq_fast(a: &[u8], b: &[u8]) -> bool {
@@ -807,8 +800,6 @@ pub struct SortingSink<F: WireCoeff> {
     run_budget: usize,
     threads: usize,
     spill: Option<PathBuf>,
-    id: u64,
-    next_file: u64,
     runs: Vec<Run>,
     mem_run_bytes: usize,
     error: Option<CasError>,
@@ -874,8 +865,6 @@ impl<F: WireCoeff> SortingSink<F> {
             run_budget: budget.max_bytes.saturating_sub(buffer_bytes),
             threads: std::thread::available_parallelism().map_or(1, |n| n.get()),
             spill: spill.path.clone(),
-            id: SINK_ID.fetch_add(1, Ordering::Relaxed),
-            next_file: 0,
             runs: Vec::new(),
             mem_run_bytes: 0,
             error: None,
@@ -1199,22 +1188,9 @@ impl<F: WireCoeff> SortingSink<F> {
         out
     }
 
-    fn spill_path(&mut self, dir: &std::path::Path) -> PathBuf {
-        let name = format!(
-            "weyl-cas-{}-{}-{}.run",
-            std::process::id(),
-            self.id,
-            self.next_file
-        );
-        self.next_file += 1;
-        dir.join(name)
-    }
-
     fn spill_bytes(&mut self, dir: &std::path::Path, bytes: &[u8]) -> Result<Run, CasError> {
-        std::fs::create_dir_all(dir)?;
-        let path = self.spill_path(dir);
-        let file = SpillFile { path };
-        File::create(&file.path)?.write_all(bytes)?;
+        let (mut writer, file) = create_spill(dir)?;
+        writer.write_all(bytes)?;
         self.stats.spilled_runs += 1;
         self.stats.spilled_bytes += bytes.len() as u64;
         Ok(Run::File(file))
@@ -1260,11 +1236,8 @@ impl<F: WireCoeff> SortingSink<F> {
         let mut ctx = self.ctx.clone();
         match self.spill.clone() {
             Some(dir) => {
-                std::fs::create_dir_all(&dir)?;
-                let file = SpillFile {
-                    path: self.spill_path(&dir),
-                };
-                let mut writer = BufWriter::with_capacity(1 << 16, File::create(&file.path)?);
+                let (output, file) = create_spill(&dir)?;
+                let mut writer = BufWriter::with_capacity(1 << 16, output);
                 let mut record = Vec::new();
                 let mut bytes = 0u64;
                 merge_runs::<F>(runs, &mut ctx, &mut |flag, coeff, mono, _| {
@@ -1481,11 +1454,8 @@ impl<F: WireCoeff> SortingSink<F> {
             let runs = std::mem::take(&mut self.runs);
             let merged = match self.spill.clone() {
                 Some(dir) => {
-                    std::fs::create_dir_all(&dir)?;
-                    let file = SpillFile {
-                        path: self.spill_path(&dir),
-                    };
-                    let mut writer = BufWriter::with_capacity(1 << 16, File::create(&file.path)?);
+                    let (output, file) = create_spill(&dir)?;
+                    let mut writer = BufWriter::with_capacity(1 << 16, output);
                     let mut record = Vec::new();
                     let mut bytes = 0u64;
                     merge_runs::<F>(&runs, &mut ctx, &mut |flag, coeff, mono, _| {
@@ -1678,7 +1648,7 @@ mod tests {
         let mut buf = Vec::new();
         write_record(&mut buf, 0, &[7], b"ab");
         write_record(&mut buf, 1, &[9], b"c");
-        let path = std::env::temp_dir().join(format!("weyl-sort-map-{}", std::process::id()));
+        let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
         std::fs::write(&path, &buf).unwrap();
         let map = map_spill(&path)
             .unwrap()
@@ -1700,6 +1670,5 @@ mod tests {
         drop(cursor);
         std::fs::write(&path, b"").unwrap();
         assert!(map_spill(&path).unwrap().is_none());
-        let _ = std::fs::remove_file(&path);
     }
 }

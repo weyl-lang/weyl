@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+tempfile.workspace = true
 serde.workspace = true
 weyl-cas = { path = "../weyl-cas" }
 weyl-hir = { path = "../weyl-hir" }

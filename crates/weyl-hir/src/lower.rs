@@ -144,7 +144,10 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
                     .unwrap_or_else(|| Err::perturbative(exp.primary_trunc.clone()));
                 // A Schrieffer–Wolff expansion runs on the fermion cluster model the
                 // elaborator built; it has no pCUT coefficient table and no cluster sum.
-                if let Some(model) = hir.sw_models.iter().find(|m| m.name == exp.name) {
+                if exp.method == crate::hir::ExpansionMethod::Sw {
+                    let Some(model) = hir.sw_models.iter().find(|m| m.name == exp.name) else {
+                        continue;
+                    };
                     let sw_node = graph.add_node(PassNode {
                         pass: SmolStr::new("sw.expand"),
                         label: exp.name.clone(),
@@ -206,10 +209,10 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
                 let mut params = json!({
                     "source": est.source,
                     "method": est.method,
+                    "targets": est.targets,
                     "var": est.var,
                 });
                 if let Some(point) = est.point_label() {
-                    params["targets"] = json!(est.targets);
                     params["point"] = json!(point);
                     params["at"] = json!(
                         est.at
@@ -285,10 +288,16 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
                 crate::hir::RequireKind::Raw => {}
             },
             Item::Compare(cmp) => {
-                let pass_name = if hir.sw_models.iter().any(|m| m.name == cmp.target) {
-                    "oracle.sw_spectrum"
-                } else if cmp.reference.to_lowercase().contains("free fermion") {
+                let pass_name = if cmp.free_fermion_point.is_some() {
                     "oracle.free_fermion"
+                } else if hir.sw_models.iter().any(|m| m.name == cmp.target)
+                    && (cmp.reference.eq_ignore_ascii_case("exact spectrum")
+                        || cmp
+                            .reference
+                            .to_lowercase()
+                            .starts_with("exact diagonalization"))
+                {
+                    "oracle.sw_spectrum"
                 } else if cmp
                     .reference
                     .to_lowercase()
@@ -305,6 +314,8 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
                         "target": cmp.target,
                         "reference": cmp.reference,
                         "raw": cmp.raw,
+                        "order": cmp.order,
+                        "zero_couplings": cmp.free_fermion_point,
                     }),
                     out_err: Err::exact(),
                     state: NodeState::Pending,
