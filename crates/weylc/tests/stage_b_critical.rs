@@ -37,7 +37,7 @@ fn run(extra: &str) -> weylc::PipelineReport {
     let mut plan = weylc::PlanOverrides::new();
     plan.insert(
         "cluster.eval".into(),
-        serde_json::json!({ "order": n, "alt_order": n }),
+        serde_json::json!({ "order_limit": n }),
     );
     plan.insert("oracle.ed".into(), serde_json::json!({ "size_l": 6 }));
     CompileSession::from_source("toric_boundary_stage_b.weyl", format!("{TORIC}\n{extra}"))
@@ -52,7 +52,7 @@ fn fixed_kappa_slices_extrapolate_with_their_labels() {
     for j in [1, 2] {
         for p in points(j) {
             extra.push_str(&format!(
-                "estimate (x_c, zν) from Δ at {p} by dlog-Padé in x\n"
+                "estimate (zν, x_c) from Δ at {p} by dlog-Padé in x\n"
             ));
         }
     }
@@ -96,6 +96,7 @@ fn fixed_kappa_slices_extrapolate_with_their_labels() {
                 );
             }
             let est = c.outcome.as_ref().expect("an estimate");
+            assert_eq!((x_c.value, z_nu.value), (est.x_c, est.z_nu));
             eprintln!(
                 "{p}: x_c = {:.6} ± {:.1e}, zν = {:.4} ± {:.1e} ({} approximants, {} rejected); {}",
                 est.x_c,

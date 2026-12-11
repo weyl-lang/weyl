@@ -429,9 +429,7 @@ fn groebner_msolve(
     wall_ms: u64,
 ) -> Result<Vec<FpPoly>, String> {
     use std::process::{Command, Stdio};
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
-    static CALLS: AtomicU64 = AtomicU64::new(0);
     if p >= 1 << 31 {
         return Err(format!("msolve needs a characteristic below 2^31, not {p}"));
     }
@@ -456,41 +454,17 @@ fn groebner_msolve(
         .unwrap_or_else(|| "msolve".into());
     // A fresh directory only this user can enter: creation fails rather than reuse a path
     // someone else prepared, so neither file can be pre-planted or swapped.
-    let dir = {
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        let mut attempt = 0u32;
-        loop {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.subsec_nanos());
-            let dir = std::env::temp_dir().join(format!(
-                "weyl-msolve-{}-{}-{nanos:08x}",
-                std::process::id(),
-                CALLS.fetch_add(1, Ordering::Relaxed)
-            ));
-            match builder.create(&dir) {
-                Ok(()) => break dir,
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 16 => {
-                    attempt += 1;
-                }
-                Err(e) => {
-                    return Err(format!(
-                        "create a private msolve directory {}: {e}",
-                        dir.display()
-                    ));
-                }
-            }
-        }
-    };
-    struct Cleanup<'a>(&'a std::path::Path);
-    impl Drop for Cleanup<'_> {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(self.0);
-        }
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("weyl-msolve-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
     }
-    let _cleanup = Cleanup(&dir);
+    let scratch = builder
+        .tempdir()
+        .map_err(|e| format!("create a private msolve directory: {e}"))?;
+    let dir = scratch.path();
     let input = dir.join("input");
     let output = dir.join("output");
     {

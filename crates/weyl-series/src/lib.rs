@@ -481,15 +481,14 @@ mod tests {
 
     #[test]
     fn disk_cache_roundtrip_is_byte_identical() {
-        let dir = std::env::temp_dir().join(format!("weyl_pcut_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let first = PcutExpansion::load_or_compute(&dir, &[2, 0, -2], 6).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
+        let first = PcutExpansion::load_or_compute(dir, &[2, 0, -2], 6).unwrap();
         let path = dir.join(cache_key(&[-2, 0, 2], 6));
         let bytes_on_disk = std::fs::read(&path).unwrap();
         assert_eq!(bytes_on_disk, first.encode());
-        let second = PcutExpansion::load_or_compute(&dir, &[-2, 0, 2], 6).unwrap();
+        let second = PcutExpansion::load_or_compute(dir, &[-2, 0, 2], 6).unwrap();
         assert_eq!(second.tables(), first.tables());
         assert_eq!(second.encode(), bytes_on_disk);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

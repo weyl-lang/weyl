@@ -2,19 +2,13 @@
 //!
 //! A multi-parameter series is compared with exact diagonalization along rays through the
 //! origin, `(x, κ₁, κ₂) = t · (α, β₁, β₂)`. Along a ray the series is a polynomial in `t`
-//! known through total order `n`, so the difference to the exact finite-size value must
-//! vanish as `t^r`, with `r` the first omitted order that does not vanish. The oracle fits
-//! the slope of `log |residual|` against `log t` and compares it with `r`:
+//! known through total order `n`. The expected residual is `O(t^(n+1))`. Its fitted
+//! log–log slope can exceed `n+1` if the leading coefficient vanishes on the ray.
 //!
-//! - Only residuals more than ten times above the estimated numerical error enter the fit.
-//! - The fit uses the points of smallest `t`; larger ones are dropped while the slope is
-//!   still bent by higher orders.
-//! - A slope within 0.3 of `r`, or above it (the first omitted coefficient happens to
-//!   vanish on this ray), passes. A slope more than 0.3 below `r` means a known order is
-//!   wrong, and fails; the bad order is reported only when the slope sits within 0.3 of an
-//!   integer no larger than `n`.
-//! - Linked clusters that wrap around the ring enter at order `L`, so the comparison is
-//!   conclusive only for `r < L`.
+//! The target order must be below the wrap order. Only residuals exceeding ten times
+//! the numerical error enter the fit. Stable same-sign windows and extrapolations of
+//! the signed residual divided by `t^(n+1)` distinguish competing orders from a
+//! mismatch. Failure requires a stable three-point slope at or below `n+0.5`.
 //!
 //! A pass states agreement of a finite-size numerical value with the series. It proves
 //! nothing about the symbolic derivation and never upgrades an error tag.
@@ -119,7 +113,7 @@ pub struct RayOutcome {
     pub ray: Vec<String>,
     /// Highest order of the series.
     pub known_order: u32,
-    /// First omitted order expected not to vanish.
+    /// Target slope `known_order + 1`.
     pub expected_slope: f64,
     pub fitted_slope: Option<f64>,
     /// The `t` window of the fit.
@@ -179,21 +173,6 @@ fn slope(points: &[(f64, f64)]) -> f64 {
     (n * sxy - sx * sy) / (n * sxx - sx * sx)
 }
 
-/// The first order above `n` not excluded by a parity pattern of the known coefficients:
-/// if every known odd (or every known even, positive) order vanishes, so will the next.
-fn first_omitted_order(coeffs: &[Rational]) -> u32 {
-    let n = coeffs.len() as u32 - 1;
-    let vanishes = |parity: u32| {
-        let mut orders = (1..=n).filter(|k| k % 2 == parity).peekable();
-        // At least two known orders of that parity, all zero.
-        orders.peek().is_some()
-            && (1..=n).filter(|k| k % 2 == parity).count() >= 2
-            && orders.all(|k| coeffs[k as usize].is_zero())
-    };
-    let next = n + 1;
-    if vanishes(next % 2) { next + 1 } else { next }
-}
-
 /// Judge one observable on one ray from its residuals `(t, residual, error)`, ascending.
 fn judge(
     observable: &str,
@@ -203,7 +182,7 @@ fn judge(
     residuals: Vec<(f64, f64, f64)>,
 ) -> RayOutcome {
     let known_order = coeffs.len() as u32 - 1;
-    let r = first_omitted_order(coeffs);
+    let r = known_order + 1;
     let mut out = RayOutcome {
         observable: observable.to_string(),
         ray: ray.iter().map(ToString::to_string).collect(),
@@ -242,9 +221,12 @@ fn judge(
     let abs = |pts: &[(f64, f64)]| -> Vec<(f64, f64)> {
         pts.iter().map(|&(t, res)| (t, res.abs())).collect()
     };
+    let head = &usable[..3];
+    let local = |p: (f64, f64), q: (f64, f64)| (q.1.abs() / p.1.abs()).ln() / (q.0 / p.0).ln();
+    let clean = same_sign(head) && (local(head[0], head[1]) - local(head[1], head[2])).abs() <= 0.5;
     // Largest window of smallest t, free of sign changes, whose slope matches.
     for len in (3..=usable.len()).rev() {
-        if !same_sign(&usable[..len]) {
+        if !clean || !same_sign(&usable[..len]) {
             continue;
         }
         let s = slope(&abs(&usable[..len]));
@@ -256,11 +238,10 @@ fn judge(
             return out;
         }
     }
-    let head = &usable[..3];
     let s = slope(&abs(head));
     out.fitted_slope = Some(s);
     out.window = Some((usable[0].0, usable[2].0));
-    if same_sign(head) && s > expected {
+    if clean && s > expected {
         out.status = RayStatus::Pass;
         out.note = format!(
             "slope {s:.2} exceeds {r}: the order-{r} coefficient is negligible on this ray, and no known order is contradicted"
@@ -271,11 +252,11 @@ fn judge(
     // for `ω(π)`, and a plain slope means nothing). If the known orders are right,
     // g(t) = residual / t^r is analytic at 0 and its linear extrapolations to t = 0 from
     // successive pairs of points agree; a wrong order m < r makes g grow like t^(m−r), and
-    // the extrapolations grow with it by the ratio of successive t at least. The window
-    // must be wide (t_3 >= 1.5 t_0) for that growth to show.
+    // the extrapolations grow with it by the ratio of successive t at least.
     if usable.len() >= 4
+        && (s < expected || !same_sign(&usable[..4]))
         && usable[..4].windows(2).all(|w| w[0].0 < w[1].0)
-        && usable[3].0 >= 1.5 * usable[0].0
+        && usable[..4].windows(3).all(|w| w[2].0 >= 1.5 * w[0].0)
     {
         let g: Vec<(f64, f64)> = usable[..4]
             .iter()
@@ -294,8 +275,8 @@ fn judge(
             let scale = lo.abs().max(hi.abs());
             if scale > 0.0 && hi - lo <= 0.3 * scale {
                 let a = extrapolated[0];
-                out.fitted_slope = Some(expected);
                 out.window = Some((g[0].0, g[3].0));
+                out.fitted_slope = Some(slope(&abs(&usable[..4])));
                 out.status = RayStatus::Pass;
                 out.note = format!(
                     "orders {r} and {} compete in the window; residual / t^{r} extrapolates to a finite {a:.3e} at t = 0 from every pair of the four smallest t",
@@ -307,24 +288,9 @@ fn judge(
     }
     // A failure needs a clean power law below the expected one: one sign, and the same
     // local slope on both halves of the window.
-    let local = |p: (f64, f64), q: (f64, f64)| (q.1.abs() / p.1.abs()).ln() / (q.0 / p.0).ln();
-    let clean = same_sign(head) && (local(head[0], head[1]) - local(head[1], head[2])).abs() <= 0.5;
-    let min_valid_slope = f64::from(known_order + 1) - 0.5;
-    if !clean {
+    if !clean || s > expected - 0.5 {
         out.note = format!(
             "the residual is not a power law in the window (apparent slope {s:.2}): higher orders are not under control on this ray"
-        );
-        return out;
-    }
-    // A series known through `known_order` is mathematically valid whenever its remainder
-    // decays at least as fast as `t^(known_order + 1)`, even if the parity heuristic
-    // predicted a higher order `r = known_order + 2`.
-    if s >= min_valid_slope {
-        out.status = RayStatus::Pass;
-        out.note = format!(
-            "residual decays with slope {s:.2} >= {} (valid O(t^{}) remainder)",
-            known_order + 1,
-            known_order + 1
         );
         return out;
     }
@@ -1532,21 +1498,19 @@ mod tests {
     }
 
     #[test]
-    fn omitted_order_respects_parity_patterns() {
-        let z = Rational::zero;
-        // 1 + x² + x⁴: odd orders vanish, so after order 4 the next is 6.
-        assert_eq!(
-            first_omitted_order(&[q(1, 1), z(), q(1, 1), z(), q(1, 1)]),
-            6
+    fn residual_order_requires_stable_scaling() {
+        let coeffs = [q(1, 1), q(0, 1), q(1, 1), q(0, 1), q(1, 1)];
+        let ray = [q(1, 1)];
+        let valid = judge("e", &ray, &coeffs, 6, residuals(|t| t.powi(5)));
+        assert_eq!(valid.status, RayStatus::Pass);
+        let cancellation = judge(
+            "e",
+            &ray,
+            &coeffs,
+            12,
+            residuals(|t| t.powi(4) * (1.0 - 101.0 * t)),
         );
-        // After order 5 of the same series the next is 6 as well.
-        assert_eq!(
-            first_omitted_order(&[q(1, 1), z(), q(1, 1), z(), q(1, 1), z()]),
-            6
-        );
-        assert_eq!(first_omitted_order(&[q(1, 1), q(1, 1), q(1, 1)]), 3);
-        // One vanishing odd order is not a pattern.
-        assert_eq!(first_omitted_order(&[q(1, 1), z(), q(1, 1)]), 3);
+        assert_eq!(cancellation.status, RayStatus::Inconclusive);
     }
 
     #[test]

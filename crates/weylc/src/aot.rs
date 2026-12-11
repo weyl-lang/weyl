@@ -1,7 +1,6 @@
 //! Budgeted search over native compiler plans using caller-supplied workloads.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail, ensure};
@@ -132,14 +131,6 @@ pub struct OptimizationReport {
     pub usage: Option<SearchUsage>,
 }
 
-static NEXT: AtomicU64 = AtomicU64::new(0);
-struct SearchDir(PathBuf);
-impl Drop for SearchDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 /// Compile and measure candidates, retaining the best completed artifact.
 /// The workload is fixed across candidates, and floating-point fast math is disabled.
 #[cfg(test)]
@@ -173,18 +164,9 @@ fn optimize_with_checkpoint(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let dir = loop {
-        let path = parent.join(format!(
-            ".weyl-search-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        match std::fs::create_dir(&path) {
-            Ok(()) => break SearchDir(path),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e.into()),
-        }
-    };
+    let dir = tempfile::Builder::new()
+        .prefix(".weyl-search-")
+        .tempdir_in(parent)?;
     for (name, kernel) in kernels {
         kernel
             .validate_numerical_shape()
@@ -233,7 +215,7 @@ fn optimize_with_checkpoint(
             break;
         }
         let start = Instant::now();
-        let path = dir.0.join(format!("candidate-{candidate}.so"));
+        let path = dir.path().join(format!("candidate-{candidate}.so"));
         let artifact = match compile(
             &tools,
             kernels,
@@ -361,9 +343,9 @@ fn optimize_with_checkpoint(
                 "report": { "selected": params.candidates[*selected], "selected_candidate": selected,
                     "measurements": measurements, "failures": failures, "budget_exhausted": false, "usage": null }
             });
-            let temporary = path.with_extension("pending");
-            std::fs::write(&temporary, serde_json::to_vec(&completed)?)?;
-            std::fs::rename(temporary, path)?;
+            let mut temporary = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(parent))?;
+            serde_json::to_writer(&mut temporary, &completed)?;
+            temporary.persist(path)?;
         }
     }
     let Some((_, selected_candidate, artifact)) = best else {
@@ -529,17 +511,12 @@ mod tests {
     use weyl_num::Rational;
     use weyl_tir::{PauliTerm, Precision, SectorBasis};
 
-    /// A fresh directory beside the test binary, inside the build directory; removed
-    /// when dropped. A leftover from an interrupted run is replaced.
-    fn test_dir(name: &str) -> SearchDir {
+    fn test_dir(name: &str) -> tempfile::TempDir {
         let exe = std::env::current_exe().unwrap();
-        let path = exe
-            .parent()
+        tempfile::Builder::new()
+            .prefix(&format!("weyl-{name}-test-"))
+            .tempdir_in(exe.parent().unwrap())
             .unwrap()
-            .join(format!("weyl-{name}-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir(&path).unwrap();
-        SearchDir(path)
     }
 
     #[test]
@@ -583,7 +560,7 @@ mod tests {
                 OptimizationPass::Mem2reg,
             ],
         };
-        let output = dir.0.join("selected.so");
+        let output = dir.path().join("selected.so");
         let report = optimize(
             &tools,
             &kernels,
@@ -610,7 +587,7 @@ mod tests {
         let replayed = compile(
             &tools,
             &kernels,
-            &dir.0.join("reused.so"),
+            &dir.path().join("reused.so"),
             ArtifactKind::Shared,
             report.selected,
         )
@@ -651,7 +628,7 @@ mod tests {
         let artifact = compile(
             &tools,
             &kernels,
-            &dir.0.join("cdd.so"),
+            &dir.path().join("cdd.so"),
             ArtifactKind::Shared,
             CompileOptions::default(),
         )

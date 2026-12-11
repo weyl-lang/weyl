@@ -4,7 +4,6 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -13,7 +12,7 @@ use weyl_mlir::aot::Toolchain;
 use weyl_mlir::artifact::{ArtifactKind, CompileOptions, compile};
 use weyl_tir::TirKernel;
 
-use super::{NEXT, OptimizationReport, OptimizeParams, SearchDir, SearchResources, SearchUsage};
+use super::{OptimizationReport, OptimizeParams, SearchResources, SearchUsage};
 
 #[derive(Serialize, Deserialize)]
 enum Mode {
@@ -315,24 +314,16 @@ fn supervise(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let parent = std::fs::canonicalize(parent)?;
-    let staging = loop {
-        let path = parent.join(format!(
-            ".weyl-worker-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        match std::fs::create_dir(&path) {
-            Ok(()) => break SearchDir(path),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e.into()),
-        }
-    };
-    let job_path = staging.0.join("job.json");
-    let checkpoint = staging.0.join("completed.json");
-    let job_output = staging.0.join("kernels.so");
+    let scratch = tempfile::Builder::new()
+        .prefix(".weyl-worker-")
+        .tempdir_in(&parent)?;
+    let staging = scratch.path();
+    let job_path = staging.join("job.json");
+    let checkpoint = staging.join("completed.json");
+    let job_output = staging.join("kernels.so");
     let paths = ArtifactPaths {
-        header: staging.0.join("kernels.so.h"),
-        manifest: staging.0.join("kernels.so.json"),
+        header: staging.join("kernels.so.h"),
+        manifest: staging.join("kernels.so.json"),
         binary: job_output.clone(),
     };
     let job = Job {
@@ -350,14 +341,14 @@ fn supervise(
     };
     serde_json::to_writer(File::create(&job_path)?, &job)?;
     ensure!(
-        disk_bytes(&staging.0)? < resources.disk_bytes,
+        disk_bytes(staging)? < resources.disk_bytes,
         "native input exceeds the disk budget"
     );
-    let result_path = staging.0.join("result.json");
-    let errors_path = staging.0.join("errors.txt");
+    let result_path = staging.join("result.json");
+    let errors_path = staging.join("errors.txt");
     let mut command = Command::new(executable);
     command
-        .env("TMPDIR", &staging.0)
+        .env("TMPDIR", staging)
         .arg("__native-search")
         .arg(&job_path)
         .stdin(Stdio::null())
@@ -376,7 +367,7 @@ fn supervise(
         let (cpu_ms, resident) = group_usage(process.0.id())?;
         usage.cpu_ms = usage.cpu_ms.max(cpu_ms);
         usage.peak_resident_bytes = usage.peak_resident_bytes.max(resident);
-        usage.peak_disk_bytes = usage.peak_disk_bytes.max(disk_bytes(&staging.0)?);
+        usage.peak_disk_bytes = usage.peak_disk_bytes.max(disk_bytes(staging)?);
         usage.wall_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
         for (exceeded, resource) in [
             (usage.wall_ms >= wall_ms, "wall-time"),

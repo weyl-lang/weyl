@@ -437,15 +437,19 @@ impl Pass for SwExpandPass {
         };
         // A plan may stop early, never go beyond what the program's type promises.
         let order = p.order.map_or(model.order, |o| o.clamp(1, model.order));
+        if cx.deadline.is_some_and(|d| Instant::now() >= d) {
+            return sw_failure(node, &SwError::Deadline);
+        }
         let mut opts = SwOptions {
             order,
+            deadline: cx.deadline,
             ..SwOptions::default()
         };
         if let Some(max) = p.max_terms {
             opts.max_terms = max;
         }
         if !model.bose_modes.is_empty() {
-            return run_mixed(node, cx, &model, order, &opts, t0);
+            return run_mixed(node, cx, &model, &opts, t0);
         }
         let problem = SwProblem {
             h0: to_poly(&model.h0),
@@ -489,7 +493,7 @@ impl Pass for SwExpandPass {
         let effective = EffectiveHamiltonian {
             name: model.name.clone(),
             vars: result.vars.clone(),
-            order,
+            order: result.order,
             modes: model.modes.clone(),
             bose_modes: Vec::new(),
             terms: result
@@ -517,7 +521,6 @@ fn run_mixed(
     node: &mut PassNode,
     cx: &mut PassCx,
     model: &FermiSwModel,
-    order: u32,
     opts: &SwOptions,
     t0: Instant,
 ) -> PassOutcome {
@@ -536,7 +539,7 @@ fn run_mixed(
     let effective = EffectiveHamiltonian {
         name: model.name.clone(),
         vars: result.vars.clone(),
-        order,
+        order: result.order,
         modes: model.modes.clone(),
         bose_modes: model.bose_modes.clone(),
         terms: result
@@ -558,7 +561,7 @@ fn sw_failure(node: &mut PassNode, err: &SwError) -> PassOutcome {
     node.state = NodeState::Failed;
     let code = match err {
         SwError::NotHermitian { .. } => DiagCode::E0301,
-        SwError::Budget { .. } => DiagCode::E0330,
+        SwError::Deadline | SwError::Budget { .. } => DiagCode::E0330,
         _ => DiagCode::E0412,
     };
     PassOutcome::Failed(
@@ -571,6 +574,7 @@ fn sw_failure(node: &mut PassNode, err: &SwError) -> PassOutcome {
                 "choose couplings of H₀ whose level differences are rational"
             }
             SwError::Budget { .. } => "lower the order or raise `max_terms`",
+            SwError::Deadline => "increase --wall-minutes or lower the requested order",
             _ => "see the premises of T-SW",
         }),
     )
@@ -626,6 +630,8 @@ fn record(
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct SwOracleParams {
     #[serde(default)]
+    pub order: Option<u32>,
+    #[serde(default)]
     pub target: String,
     #[serde(default)]
     pub reference: String,
@@ -653,6 +659,32 @@ impl Pass for SwSpectrumOraclePass {
                 ),
             };
         };
+        if cx.deadline.is_some_and(|end| t0 >= end) {
+            let reason = format!(
+                "deadline reached after SW order {} before checking `{}`",
+                effective.order, p.target
+            );
+            cx.verdicts.push((
+                Self::NAME.into(),
+                Verdict::Inconclusive {
+                    reason: reason.clone(),
+                },
+            ));
+            node.state = NodeState::Pending;
+            return PassOutcome::NeedsMore { hint: reason };
+        }
+        let prefix;
+        let effective = if let Some(order) = p.order.filter(|&n| n < effective.order) {
+            let mut truncated = effective.clone();
+            truncated.order = order;
+            truncated
+                .terms
+                .retain(|(e, _)| e.iter().map(|&k| u32::from(k)).sum::<u32>() <= order);
+            prefix = truncated;
+            &prefix
+        } else {
+            effective
+        };
         let (verdict, report) = weyl_oracle::sw::check_sw_spectrum(model, effective);
         // The locality criterion is independent of the trace identities: a failure of
         // either fails the pass; an inconclusive footprint leaves the spectral verdict.
@@ -674,7 +706,7 @@ impl Pass for SwSpectrumOraclePass {
         let numerical = if p.reference.to_lowercase().contains("exact diagonalization") {
             let result = (|| -> Result<_, String> {
                 let (_, point) = p
-                    .raw
+                    .reference
                     .split_once(" at ")
                     .ok_or("specify exact diagonalization at parameter = rational value")?;
                 let (parameter, value) = point
@@ -727,9 +759,9 @@ impl Pass for SwSpectrumOraclePass {
                 .spectral_errors
                 .iter()
                 .rev()
-                .find(|e| e.target == error.target)
-                && previous.max_error > 0.
-                && error.max_error > 0.
+                .find(|e| e.target == error.target && e.order == error.order)
+                && previous.max_error > previous.solver_residual
+                && error.max_error > error.solver_residual
                 && previous.value.to_f64().abs() > 0.
                 && error.value.to_f64().abs() > 0.
                 && previous.value.to_f64().abs() != error.value.to_f64().abs()

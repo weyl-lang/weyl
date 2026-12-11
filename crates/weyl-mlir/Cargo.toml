@@ -12,6 +12,7 @@ default = []
 melior = ["dep:melior"]
 
 [dependencies]
+tempfile.workspace = true
 melior = { workspace = true, optional = true }
 num-bigint.workspace = true
 serde.workspace = true

@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+tempfile = { workspace = true, optional = true }
 anyhow.workspace = true
 clap.workspace = true
 schemars.workspace = true
@@ -35,7 +36,7 @@ default = ["jit"]
 # Cranelift matvec for the unreduced ED control of the pCUT pipeline.
 jit = ["dep:weyl-jit-clif"]
 # Native compilation and MLIR / LLVM IR emission.
-mlir = ["dep:weyl-mlir"]
+mlir = ["dep:weyl-mlir", "dep:tempfile"]
 # Neural potentials whose atomic networks are ONNX models.
 onnx = ["weyl-neural-rt/onnx"]
 

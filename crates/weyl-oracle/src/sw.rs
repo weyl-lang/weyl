@@ -38,10 +38,12 @@ pub use footprint::{FootprintReport, check_sw_footprint};
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct SpectralError {
     pub target: String,
+    pub order: u32,
     pub parameter: String,
     pub value: Rational,
     pub levels: usize,
     pub max_error: f64,
+    pub solver_residual: f64,
     pub observed_order: Option<f64>,
 }
 
@@ -175,8 +177,8 @@ pub fn diagonalize_sw(
     if approx.iter().flatten().any(|x| !x.is_finite()) {
         return Err("nonfinite assembled effective ED matrix".into());
     }
-    let (exact, _) = crate::ed::jacobi(exact);
-    let (approx, _) = crate::ed::jacobi(approx);
+    let (exact, _, exact_residual) = crate::ed::jacobi(exact)?;
+    let (approx, _, approx_residual) = crate::ed::jacobi(approx)?;
     if exact.iter().any(|x| !x.is_finite()) || approx.iter().any(|x| !x.is_finite()) {
         return Err("nonfinite ED eigenvalues".into());
     }
@@ -192,10 +194,12 @@ pub fn diagonalize_sw(
     }
     Ok(SpectralError {
         target: model.name.to_string(),
+        order: effective.order,
         parameter: model.perturbations[0].0.to_string(),
         value,
         levels: spins.len(),
         max_error,
+        solver_residual: exact_residual + approx_residual,
         observed_order: None,
     })
 }

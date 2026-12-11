@@ -8,7 +8,7 @@
 //!   module, for TeNPy scripts and downstream analysis;
 //! * **in** ([`dense`]): dense symmetric eigensolvers as a second implementation for
 //!   checks: Eigen through `cxx` (feature `eigen`; C++ exceptions become `Err`) and
-//!   LAPACK through `bindgen` over its Fortran ABI (feature `lapack`), next to a
+//!   LAPACK through `lax` (feature `lapack`), next to a
 //!   reference Jacobi solver written here; ARPACK's Lanczos for the lowest eigenpairs
 //!   of large sparse operators ([`arpack`], feature `arpack`) and ITensor's DMRG
 //!   through `cxx` ([`itensor`], feature `itensor`);

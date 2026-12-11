@@ -522,6 +522,24 @@ expand H_eff ≔ pCUT of H around H₀ to O(x¹⁵)
     }
 
     #[test]
+    fn reject_substitution_of_methods_and_reference_points() {
+        let source = TORIC_BENCHMARK
+            .replace("pCUT of", "pCTU of")
+            .replace("by dlog-Padé", "by Borel")
+            .replace(
+                "free fermions at κ₁ = κ₂ = 0",
+                "free fermions at κ₁ = 1/10, κ₂ = 0",
+            );
+        let errors = messages(&source);
+        assert!(
+            errors.contains("pCTU")
+                && errors.contains("Borel")
+                && errors.contains("zero auxiliary couplings"),
+            "{errors}"
+        );
+    }
+
+    #[test]
     fn benchmark_derives_condensates_and_conserved_set() {
         let parsed = parse(TORIC_BENCHMARK, FileId(0));
         let elab = elaborate(&parsed.syntax(), FileId(0));

@@ -3,7 +3,6 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 pub use weyl_tir::KernelExport;
@@ -171,48 +170,23 @@ pub struct Artifact {
     pub manifest: PathBuf,
 }
 
-static NEXT: AtomicU64 = AtomicU64::new(0);
-
-/// A uniquely named directory, created without clobbering a stale one of the same name
-/// (process ids are reused) and removed with everything in it when dropped.
 #[derive(Debug)]
-pub struct Scratch(PathBuf);
+pub struct Scratch(tempfile::TempDir);
 impl Scratch {
-    /// A new directory `{parent}/.weyl-build-{pid}-{n}`.
-    pub fn new(parent: &Path) -> Result<Self, std::io::Error> {
+    pub fn new(parent: &Path) -> std::io::Result<Self> {
         Self::with_prefix(parent, ".weyl-build")
     }
-
-    /// A new directory `{parent}/{prefix}-{pid}-{n}`, skipping names that already exist.
-    pub fn with_prefix(parent: &Path, prefix: &str) -> Result<Self, std::io::Error> {
-        loop {
-            let path = parent.join(format!(
-                "{prefix}-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            match std::fs::create_dir(&path) {
-                Ok(()) => return Ok(Self(path)),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e),
-            }
-        }
+    pub fn with_prefix(parent: &Path, prefix: &str) -> std::io::Result<Self> {
+        tempfile::Builder::new()
+            .prefix(&format!("{prefix}-"))
+            .tempdir_in(parent)
+            .map(Self)
     }
-
     pub fn path(&self) -> &Path {
-        &self.0
+        self.0.path()
     }
-
-    /// Keep the directory: it is no longer removed on drop.
     pub fn keep(self) -> PathBuf {
-        let this = std::mem::ManuallyDrop::new(self);
-        // SAFETY: `this` is never dropped, so the path is moved out exactly once.
-        unsafe { std::ptr::read(&this.0) }
-    }
-}
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        self.0.keep()
     }
 }
 
@@ -270,8 +244,8 @@ pub fn compile(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let scratch = Scratch::new(parent)?;
-    let ir = scratch.0.join("kernels.ll");
-    let shim = scratch.0.join("entry.c");
+    let ir = scratch.path().join("kernels.ll");
+    let shim = scratch.path().join("entry.c");
     let mut header = String::from(
         "/* Generated Weyl numerical interface. Buffers are caller-owned and disjoint.\n * Returns 0 on success, -1 for null, -3 for wrong length. */\n#pragma once\n#include <stddef.h>\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n",
     );
@@ -422,8 +396,8 @@ pub fn compile(
     header.push_str("#ifdef __cplusplus\n}\n#endif\n");
     std::fs::write(&ir, llvm)?;
     std::fs::write(&shim, c)?;
-    let ir_object = scratch.0.join("kernels.o");
-    let shim_object = scratch.0.join("entry.o");
+    let ir_object = scratch.path().join("kernels.o");
+    let shim_object = scratch.path().join("entry.o");
     for (source, object) in [(&ir, &ir_object), (&shim, &shim_object)] {
         let loop_flags: &[&str] = match options.loops {
             LoopOptions::Automatic => &[],
@@ -445,7 +419,7 @@ pub fn compile(
             &[],
         )?;
     }
-    let binary = scratch.0.join("artifact");
+    let binary = scratch.path().join("artifact");
     let mut link = Command::new(&tools.clang);
     link.arg(&ir_object)
         .arg(&shim_object)
@@ -477,8 +451,8 @@ pub fn compile(
     };
     let json =
         serde_json::to_vec_pretty(&manifest).map_err(|e| AotError::Invalid(e.to_string()))?;
-    let header_src = scratch.0.join("header");
-    let manifest_src = scratch.0.join("manifest");
+    let header_src = scratch.path().join("header");
+    let manifest_src = scratch.path().join("manifest");
     std::fs::write(&header_src, header)?;
     std::fs::write(&manifest_src, json)?;
     publish_artifact_files(&[
@@ -560,11 +534,12 @@ mod tests {
                     crate::aot::OptimizationPass::Mem2reg,
                 ];
             }
-            let artifact = compile(&tools, &kernels, &scratch.0.join(name), kind, options).unwrap();
+            let artifact =
+                compile(&tools, &kernels, &scratch.path().join(name), kind, options).unwrap();
             let manifest: Manifest =
                 serde_json::from_slice(&std::fs::read(&artifact.manifest).unwrap()).unwrap();
             assert_eq!(manifest.kernels[1].kernel, multi);
-            let driver = scratch.0.join("caller.c");
+            let driver = scratch.path().join("caller.c");
             std::fs::write(
                 &driver,
                 format!(
@@ -583,7 +558,7 @@ int main(void) {{
                 ),
             )
             .unwrap();
-            let exe = scratch.0.join("caller");
+            let exe = scratch.path().join("caller");
             command(
                 Command::new(&tools.clang)
                     .arg(&driver)
