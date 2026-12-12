@@ -38,11 +38,12 @@ pub use fiber::{
 pub use irrep::{LatticeHarmonic, RepTy, check_irrep_claim};
 pub use reps::{AlgFactors, Exchange, ParitySet, Reps};
 pub use rules::{
-    PcutTermInfo, ScalarClass, SymmetrySpec, UnitContext, check_div_operand, check_hermitian_local,
-    check_pcut, check_require_epistemic, check_require_trunc, check_scalar_add, check_strict_add,
-    check_symmetry_invariance, check_transcendental_arg, synth_add, synth_add_in_units, synth_comm,
-    synth_comm_in, synth_fermion_gen, synth_gen, synth_mode_gen, synth_mul, synth_mul_in,
-    synth_scale, synth_select_expectation, synth_select_expectation_with_herm,
+    OperatorClaim, PcutTermInfo, ScalarClass, SymmetrySpec, UnitContext, check_div_operand,
+    check_operator_properties, check_pcut, check_require_epistemic, check_require_trunc,
+    check_scalar_add, check_strict_add, check_symmetry_invariance, check_transcendental_arg,
+    synth_add, synth_add_in_units, synth_comm, synth_comm_in, synth_fermion_gen, synth_gen,
+    synth_mode_gen, synth_mul, synth_mul_in, synth_scale, synth_select_expectation,
+    synth_select_expectation_with_herm,
 };
 pub use traits::{
     AbelianTopoTheory, AlgebraFamily, ChargeTheory, DoubleTopoTheory, GenSpec, GradingGroup,
@@ -237,9 +238,18 @@ mod tests {
 
         // X * Z on the same site anticommute -> AntiHerm!
         let xz = synth_mul(&mut interner, &x0, &z0, Span::dummy()).unwrap();
-        let err_ham =
-            check_hermitian_local(&interner, "V", &xz, true, Some(4), Span::dummy(), None)
-                .unwrap_err();
+        let err_ham = check_operator_properties(
+            &interner,
+            "V",
+            &xz,
+            OperatorClaim {
+                hamiltonian: true,
+                ..Default::default()
+            },
+            Span::dummy(),
+            None,
+        )
+        .unwrap_err();
         assert_eq!(err_ham[0].code, DiagCode::E0301);
 
         // Multiplying by pure imaginary i restores Hermiticity!
@@ -250,8 +260,18 @@ mod tests {
             &xz,
         );
         assert!(
-            check_hermitian_local(&interner, "V", &i_xz, true, Some(4), Span::dummy(), None)
-                .is_ok()
+            check_operator_properties(
+                &interner,
+                "V",
+                &i_xz,
+                OperatorClaim {
+                    hamiltonian: true,
+                    ..Default::default()
+                },
+                Span::dummy(),
+                None
+            )
+            .is_ok()
         );
 
         // [X, Z]_+ = 0 (anticommutator is Zero)

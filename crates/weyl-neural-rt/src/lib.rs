@@ -195,6 +195,7 @@ impl Gate {
 /// Why a prediction was not trusted.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Violation {
+    SpreadUnavailable,
     EnergySpread {
         sigma_per_atom: f64,
         threshold: f64,
@@ -217,6 +218,10 @@ pub enum Violation {
 impl std::fmt::Display for Violation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Violation::SpreadUnavailable => write!(
+                f,
+                "estimating committee spread requires at least two members"
+            ),
             Violation::EnergySpread {
                 sigma_per_atom,
                 threshold,
@@ -354,6 +359,23 @@ impl Runtime {
         prediction: &Prediction,
         deadline: Deadline,
     ) -> Option<(Violation, bool)> {
+        if prediction.members.len() < 2 {
+            let gate = &self.gate;
+            let hard = (gate.hard_energy && gate.max_energy_sigma_per_atom.is_finite())
+                || (gate.hard_force && gate.max_force_sigma.is_finite())
+                || gate.hard_energy_sigma_per_atom.is_some()
+                || gate.hard_force_sigma.is_some()
+                || gate.hard_force_axis_sigma.iter().any(Option::is_some);
+            if hard
+                || gate.max_energy_sigma_per_atom.is_finite()
+                || gate.max_force_sigma.is_finite()
+                || gate.soft_energy_sigma_per_atom.is_some()
+                || gate.soft_force_sigma.is_some()
+                || gate.soft_force_axis_sigma.iter().any(Option::is_some)
+            {
+                return Some((Violation::SpreadUnavailable, hard));
+            }
+        }
         let ood = self
             .committee
             .out_of_domain_until(configuration, self.gate.domain_margin, deadline)
@@ -566,7 +588,7 @@ impl Runtime {
                 forces: prediction.forces,
                 err: self.grade(),
                 uncertainty: RuntimeUncertainty {
-                    sigma2: Some(prediction.energy_variance),
+                    sigma2: (prediction.members.len() >= 2).then_some(prediction.energy_variance),
                     ensemble: Some(prediction.members),
                 },
                 provenance: Provenance::Neural,

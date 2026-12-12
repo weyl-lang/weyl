@@ -146,7 +146,7 @@ enum Commands {
         /// Directory containing mlir-opt, mlir-translate, and clang.
         #[arg(long)]
         toolchain: Option<PathBuf>,
-        #[arg(long)]
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..), help = "Limit each expansion to this order")]
         order: Option<u32>,
         /// Optimization level, preserving floating-point operation ordering.
         #[arg(short = 'O', default_value = "2", value_parser = clap::value_parser!(u8).range(0..=3))]
@@ -543,14 +543,7 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
                 serde_json::from_slice(&std::fs::read(&file)?)?
             } else {
                 let session = CompileSession::from_file(&file)?;
-                let mut plan = weylc::PlanOverrides::new();
-                if let Some(order) = order {
-                    plan.insert("sw.expand".into(), serde_json::json!({ "order": order }));
-                    plan.insert(
-                        "cluster.eval".into(),
-                        serde_json::json!({ "order": order, "alt_order": order }),
-                    );
-                }
+                let plan = expansion_plan(order);
                 let report =
                     match session.run_pipeline_with(&plan, weyl_mcp::SessionBudget::default()) {
                         Ok(report) => report,

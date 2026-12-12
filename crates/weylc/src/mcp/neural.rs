@@ -84,7 +84,9 @@ impl McpSession {
                         Provenance::Fallback { .. } => tally.fallback += 1,
                     }
                     grade = grade.join(&evaluation.err);
-                    results.push(SampleResult::Accepted { evaluation });
+                    results.push(SampleResult::Accepted {
+                        evaluation: Box::new(evaluation),
+                    });
                 }
                 Err(error) => {
                     tally.rejected += 1;

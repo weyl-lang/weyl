@@ -9,7 +9,7 @@ define H_S ≔ J Σ_i (Sˣ_i Sˣ_{i+1} + Sʸ_i Sʸ_{i+1} + Sᶻ_i Sᶻ_{i+1}) + 
 define H_χ ≔ f Σ_i (χ†_i χ_{i+1} + χ†_{i+1} χ_i)
 define H   ≔ H_S + H_χ
 
-claim  H : Hermitian
+claim  H : Hamiltonian
 claim  [Sˣ_i, Sʸ_i] = i Sᶻ_i
 claim  [S⁺_i, S⁻_i] = 2 Sᶻ_i
 claim  [Sᶻ_i, S⁺_j] = 0

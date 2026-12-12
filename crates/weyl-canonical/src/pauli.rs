@@ -58,7 +58,28 @@ impl fmt::Display for PauliAxis {
 /// exact lexicographic ordering on `(site, axis)` for direct `memcmp` sorting in KIR.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize)]
 pub struct PauliWord {
+    #[serde(deserialize_with = "deserialize_word")]
     bytes: Vec<u8>,
+}
+
+fn deserialize_word<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+    let bytes = Vec::<u8>::deserialize(d)?;
+    let (entries, tail) = bytes.as_chunks::<4>();
+    if !tail.is_empty() {
+        return Err(serde::de::Error::custom("incomplete Pauli word entry"));
+    }
+    let mut previous = None;
+    for &entry in entries {
+        let packed = u32::from_be_bytes(entry);
+        let site = packed >> 2;
+        if packed & 3 == 0 || previous.is_some_and(|p| p >= site) {
+            return Err(serde::de::Error::custom(
+                "Pauli words require axes X, Y or Z and strictly increasing sites",
+            ));
+        }
+        previous = Some(site);
+    }
+    Ok(bytes)
 }
 
 impl PauliWord {
@@ -87,7 +108,7 @@ impl PauliWord {
     }
 
     /// Construct directly from canonical big-endian bytes produced by `GradedAlgebra::mul`.
-    pub fn from_canonical_bytes(bytes: Vec<u8>) -> Self {
+    pub(crate) fn from_canonical_bytes(bytes: Vec<u8>) -> Self {
         debug_assert_eq!(bytes.len() % 4, 0);
         Self { bytes }
     }

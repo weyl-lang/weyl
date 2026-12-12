@@ -55,14 +55,18 @@ def main() -> int:
         "graph": graph,
         "plan": [
             {"node": "cluster.eval", "params": {"order": 4, "alt_order": 2}},
-            {"node": "oracle.ed", "params": {"size_l": 4}},
+            {"node": "oracle.ed", "params": {"size_l": 4, "order": 2}},
         ],
         "rationale": "nightly replay",
         "budget": {"wall_minutes": 5},
     })
+    result = submitted["result"]
     call(4, "weyl.run.telemetry", {"run_id": submitted["run_id"]})
     proc.stdin.close()
-    return proc.wait()
+    status = proc.wait()
+    if result.get("status") != "completed":
+        raise SystemExit(f"nightly schedule did not complete: {result}")
+    return status
 
 
 if __name__ == "__main__":

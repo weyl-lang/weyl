@@ -357,7 +357,7 @@ fn superscript_to_ascii(c: char) -> char {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum SampleResult {
-    Accepted { evaluation: Evaluation },
+    Accepted { evaluation: Box<Evaluation> },
     Rejected { error: String },
 }
 
@@ -379,7 +379,9 @@ impl Runtime {
             results: results
                 .into_iter()
                 .map(|result| match result {
-                    Ok(evaluation) => SampleResult::Accepted { evaluation },
+                    Ok(evaluation) => SampleResult::Accepted {
+                        evaluation: Box::new(evaluation),
+                    },
                     Err(error) => SampleResult::Rejected {
                         error: error.to_string(),
                     },

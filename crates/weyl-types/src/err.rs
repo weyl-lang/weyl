@@ -513,11 +513,23 @@ impl fmt::Display for Trunc {
         if self.is_exact() {
             return write!(f, "exact");
         }
-        if let Some(n) = self.total {
-            return write!(f, "O(({})^{n})", self.vars.vars.join(", "));
-        }
+        let mut expanded = Vec::new();
+        let generators = if let Some(n) = self.total {
+            let mut count = 1u64;
+            for i in 1..self.vars.len() as u64 {
+                count = count * (u64::from(n) + i) / i;
+                if count > 32 {
+                    return write!(f, "O(({})^{n})", self.vars.vars.join(", "));
+                }
+            }
+            let mut powers = vec![0; self.vars.len()];
+            enumerate_compositions(powers.len(), 0, n, &mut powers, &mut expanded);
+            &expanded
+        } else {
+            &self.generators
+        };
         write!(f, "O(")?;
-        for (i, g) in self.generators.iter().enumerate() {
+        for (i, g) in generators.iter().enumerate() {
             if i > 0 {
                 write!(f, ", ")?;
             }

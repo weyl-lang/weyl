@@ -831,9 +831,13 @@ impl SuppTemplate {
     /// Maximum Manhattan cell diameter across the support template.
     pub fn diameter(&self) -> i32 {
         let mut max_d = 0;
-        for (i, (a, _)) in self.sites.iter().enumerate() {
-            for (b, _) in &self.sites[i + 1..] {
-                max_d = max_d.max(a.manhattan_dist(*b));
+        for (i, (a, left)) in self.sites.iter().enumerate() {
+            for (b, right) in &self.sites[i + 1..] {
+                let distance = match (left.parse::<i64>(), right.parse::<i64>()) {
+                    (Ok(x), Ok(y)) => i32::try_from(x.abs_diff(y)).unwrap_or(i32::MAX),
+                    _ => a.manhattan_dist(*b),
+                };
+                max_d = max_d.max(distance);
             }
         }
         max_d

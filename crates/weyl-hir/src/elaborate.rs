@@ -15,7 +15,7 @@ use weyl_types::{
     AbelianTopoTheory, AlgId, AnyonCharge, CellOffset, EpiKind, EpiMethod, EpiSource, Err,
     ErrLattice, Kind, OpTy, OpTyId, PcutTermInfo, RegionClassId, ScalarClass, ScalarTy,
     StabilizerCatalog, SymmetrySpec, Trunc, Ty, Typed, UnitContext, Valuation, ValueInfo, VarSet,
-    check_hermitian_local, check_pcut, synth_add_in_units, synth_comm_in, synth_gen, synth_mul,
+    check_operator_properties, check_pcut, synth_add_in_units, synth_comm_in, synth_gen, synth_mul,
     synth_mul_in, synth_scale,
 };
 
@@ -694,7 +694,7 @@ impl Elaborator {
                     self.stmt_item_ids.push((stmt.clone(), Some(id)));
                 }
                 SyntaxKind::UnitsStmt => {
-                    self.collect_units(&stmt.trimmed_text());
+                    self.collect_units(&stmt.trimmed_text(), stmt.span(self.file));
                     let id = self.alloc_item(
                         Item::Units(UnitsDecl {
                             raw: stmt.trimmed_text(),
@@ -2613,7 +2613,10 @@ impl Elaborator {
         if let Some(mut bt) = self.module.types.get_expr(base_id).cloned() {
             if let Some(op_id) = bt.ty.as_op() {
                 let mut op = self.module.interner.get_op(op_id).clone();
-                if exp >= 0 && exp % 2 == 0 {
+                if exp % 2 == 0 && op.herm == weyl_types::Herm::AntiHerm {
+                    op.herm = weyl_types::Herm::Herm;
+                }
+                if exp > 0 && exp % 2 == 0 {
                     if let weyl_types::GradeSet::Single(grade) = &op.reps.pauli {
                         // A Pauli string squares to a scalar; a factor off the Pauli grade
                         // (a spin, mode or parafermion generator) keeps acting on its site.
@@ -2649,12 +2652,9 @@ impl Elaborator {
                     op.reps.parity = weyl_types::ParitySet::Even;
                 }
                 if exp == 0 {
-                    // Every operator's zeroth power is the identity.
-                    op.reps.pauli =
-                        weyl_types::GradeSet::Single(weyl_types::PauliGrade::identity());
+                    op.reps = weyl_types::Reps::trivial();
                     op.supp.sites.clear();
-                    op.reps.anyon = weyl_types::ChargeSet::trivial();
-                    op.reps.parity = weyl_types::ParitySet::Even;
+                    op.herm = weyl_types::Herm::Herm;
                 }
                 // T-Idx-Pow: dimension, parities and O(3) character all follow the power.
                 if op.reps.spacetime.dim.try_scale(exp).is_some() {
@@ -2662,6 +2662,35 @@ impl Elaborator {
                 }
                 let new_op = self.module.interner.intern_op(op);
                 bt.ty = Ty::op(new_op);
+            }
+            if exp == 0 {
+                bt.err = Err::exact();
+                match bt.ty {
+                    Ty::Zero(weyl_types::ZeroOf::Op { alg, .. }) => {
+                        let identity = OpTy {
+                            alg,
+                            supp: weyl_types::SuppTemplate {
+                                region: RegionClassId(0),
+                                sites: Default::default(),
+                            },
+                            herm: weyl_types::Herm::Herm,
+                            reps: weyl_types::Reps::trivial(),
+                        };
+                        bt.ty = Ty::op(self.module.interner.intern_op(identity));
+                    }
+                    Ty::Scalar(_) | Ty::Series { .. } | Ty::Zero(_) => {
+                        bt.ty = Ty::Scalar(ScalarTy::Int)
+                    }
+                    _ => {}
+                }
+            } else if exp < 0 && !self.expr_valuation(base_id, &bt).has_constant_term() {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        DiagCode::E0530,
+                        "negative power of a quantity vanishing at the expansion point",
+                    )
+                    .with_primary_label(span, "singular inverse"),
+                );
             }
             self.module.types.set_expr(id, bt);
         }
@@ -2935,56 +2964,29 @@ impl Elaborator {
             let rhs_ty = self.module.types.get_expr(rhs).cloned();
 
             match (&lhs_ty, &rhs_ty) {
-                (
-                    Some(Typed {
-                        ty: Ty::Scalar(st),
-                        err: l_err,
-                    }),
-                    Some(rt),
-                ) if rt.ty.is_op() => {
-                    let sclass = self.scalar_class(acc, *st);
-                    let scalar_expr =
-                        expr_to_scalar(&self.module.exprs[acc], acc, *st == ScalarTy::Complex);
-                    let id = self.alloc_expr(Expr::Scale(scalar_expr, rhs), span);
-                    let scaled = synth_scale(
-                        &mut self.module.interner,
-                        sclass,
-                        &ValueInfo::with_err(l_err.clone(), Valuation::constant()),
-                        rt,
+                (Some(lt), Some(rt))
+                    if matches!(lt.ty, Ty::Scalar(_)) && rt.ty.is_op()
+                        || lt.ty.is_op() && matches!(rt.ty, Ty::Scalar(_)) =>
+                {
+                    let (scalar, st, op, ot) = if lt.ty.is_op() {
+                        (rhs, rt, acc, lt)
+                    } else {
+                        (acc, lt, rhs, rt)
+                    };
+                    let scalar_expr = expr_to_scalar(
+                        &self.module.exprs[scalar],
+                        scalar,
+                        matches!(st.ty, Ty::Scalar(ScalarTy::Complex)),
                     );
-                    // T-Idx-Mul: the coefficient's dimension, parities and O(3) character.
-                    let coeff_strict = self.strict_of(acc);
-                    let mut mul_diags = Vec::new();
-                    let scaled = self.with_strict(&scaled, |s| {
-                        strict::strict_mul(&coeff_strict, s, span, &mut mul_diags)
-                    });
-                    self.diagnostics.extend(mul_diags);
-                    self.module.types.set_expr(id, scaled);
-                    acc = id;
-                }
-                (
-                    Some(lt),
-                    Some(Typed {
-                        ty: Ty::Scalar(st),
-                        err: r_err,
-                    }),
-                ) if lt.ty.is_op() => {
-                    let sclass = self.scalar_class(rhs, *st);
-                    let scalar_expr =
-                        expr_to_scalar(&self.module.exprs[rhs], rhs, *st == ScalarTy::Complex);
-                    let id = self.alloc_expr(Expr::Scale(scalar_expr, acc), span);
-                    let scaled = synth_scale(
-                        &mut self.module.interner,
-                        sclass,
-                        &ValueInfo::with_err(r_err.clone(), Valuation::constant()),
-                        lt,
+                    let id = self.alloc_expr(Expr::Scale(scalar_expr, op), span);
+                    let scaled = self.scale_op(
+                        scalar,
+                        st,
+                        self.expr_valuation(scalar, st),
+                        ot,
+                        self.expr_valuation(op, ot),
+                        span,
                     );
-                    let coeff_strict = self.strict_of(rhs);
-                    let mut mul_diags = Vec::new();
-                    let scaled = self.with_strict(&scaled, |s| {
-                        strict::strict_mul(&coeff_strict, s, span, &mut mul_diags)
-                    });
-                    self.diagnostics.extend(mul_diags);
                     self.module.types.set_expr(id, scaled);
                     acc = id;
                 }
@@ -2995,7 +2997,13 @@ impl Elaborator {
                         Expr::Adjoint(inner) if self.module.exprs[*inner] == self.module.exprs[rhs]
                     );
                     let id = self.alloc_expr(Expr::Mul(acc, rhs), span);
-                    let mut combined = self.combine_mul(lt, rt, span);
+                    let mut combined = self.combine_mul_with_val(
+                        lt,
+                        self.expr_valuation(acc, lt),
+                        rt,
+                        self.expr_valuation(rhs, rt),
+                        span,
+                    );
                     if adjoint_pair && let Some(op_id) = combined.ty.as_op() {
                         let mut op = self.module.interner.get_op(op_id).clone();
                         op.herm = weyl_types::Herm::Herm;
@@ -3435,8 +3443,13 @@ impl Elaborator {
                     && self.expectation_is_forbidden(o, expectation_state, span)
             });
         let is_real_expectation = (!has_pipes || same_state)
-            && op.is_none_or(|o| {
-                get_op_ty(&self.module, o).is_none_or(|op_ty| op_ty.herm == weyl_types::Herm::Herm)
+            && op.is_none_or(|o| match self.module.types.get_expr(o).map(|t| &t.ty) {
+                Some(Ty::Scalar(st) | Ty::Series { base: st, .. }) => {
+                    self.scalar_class(o, *st) == ScalarClass::Real
+                }
+                Some(Ty::Zero(_)) => true,
+                _ => get_op_ty(&self.module, o)
+                    .is_some_and(|op_ty| op_ty.herm == weyl_types::Herm::Herm),
             });
         let base = if is_real_expectation {
             ScalarTy::Real
@@ -3463,32 +3476,100 @@ impl Elaborator {
 
     /// Reliable lower-bound valuation of an expression (for `mul_err` / `Div` / `log`).
     fn expr_valuation(&self, id: ExprId, typed: &Typed) -> Valuation {
-        if let Ty::Series { val, .. } = &typed.ty {
-            return val.clone();
+        self.valuation_inner(id, typed, &mut FxHashMap::default())
+    }
+
+    fn valuation_inner(
+        &self,
+        id: ExprId,
+        typed: &Typed,
+        memo: &mut FxHashMap<ExprId, Valuation>,
+    ) -> Valuation {
+        if let Some(value) = memo.get(&id) {
+            return value.clone();
         }
         if typed.ty.is_zero() && typed.err.is_exact() {
             return Valuation::zero();
         }
-        match &self.module.exprs[id] {
-            Expr::ScalarRef(name) => {
-                let is_small = self.module.symbols.get(name).is_some_and(|sym| {
-                    matches!(
-                        &self.module.items[sym.item],
-                        Item::Given(GivenDecl {
-                            identity: GivenIdentity::SmallParameter,
-                            ..
-                        })
-                    )
-                });
-                if is_small {
-                    Valuation::of_var(name, 1)
-                } else {
-                    Valuation::constant()
-                }
+        memo.insert(id, Valuation::constant());
+        let mut child = |x: ExprId| {
+            self.module
+                .types
+                .get_expr(x)
+                .map_or_else(Valuation::constant, |t| self.valuation_inner(x, t, memo))
+        };
+        let mut named = |name: &SmolStr| {
+            if self
+                .module
+                .symbols
+                .get(name)
+                .is_some_and(|sym| sym.is_small_param)
+            {
+                Valuation::of_var(name, 1)
+            } else {
+                self.define_exprs
+                    .get(name)
+                    .copied()
+                    .map_or_else(Valuation::constant, &mut child)
             }
+        };
+        let value = match &self.module.exprs[id] {
             Expr::Number(0) => Valuation::zero(),
-            _ => Valuation::constant(),
-        }
+            Expr::ScalarRef(name) | Expr::Ref { name, .. }
+                if self.define_exprs.contains_key(name)
+                    || self
+                        .module
+                        .symbols
+                        .get(name)
+                        .is_some_and(|sym| sym.is_small_param) =>
+            {
+                named(name)
+            }
+            Expr::Neg(x) | Expr::Adjoint(x) | Expr::Sum { body: x, .. } => child(*x),
+            Expr::Mul(a, b) => {
+                Valuation::from_ideal(child(*a).support_ideal.mul_ideal(&child(*b).support_ideal))
+            }
+            Expr::Scale(s, b) => {
+                let mut scalar = s;
+                while let ScalarExpr::Neg(inner) = scalar {
+                    scalar = inner;
+                }
+                let a = match scalar {
+                    ScalarExpr::Int(0) => Valuation::zero(),
+                    ScalarExpr::Expr(x) => child(*x),
+                    ScalarExpr::Var(name) => named(name),
+                    _ => Valuation::constant(),
+                };
+                Valuation::from_ideal(a.support_ideal.mul_ideal(&child(*b).support_ideal))
+            }
+            Expr::Div(a, b) => {
+                Valuation::from_ideal(child(*a).support_ideal.div_by_valuation(&child(*b)))
+            }
+            Expr::Add(a, b) | Expr::Sub(a, b) => {
+                Valuation::from_ideal(child(*a).support_ideal.join(&child(*b).support_ideal))
+            }
+            Expr::Pow { base, exp } if *exp > 0 => {
+                let mut n = *exp as u32;
+                let mut factor = child(*base).support_ideal;
+                let mut result = Valuation::constant().support_ideal;
+                while n > 0 {
+                    if n & 1 == 1 {
+                        result = result.mul_ideal(&factor);
+                    }
+                    n >>= 1;
+                    if n > 0 {
+                        factor = factor.mul_ideal(&factor);
+                    }
+                }
+                Valuation::from_ideal(result)
+            }
+            _ => match &typed.ty {
+                Ty::Series { val, .. } => val.clone(),
+                _ => Valuation::constant(),
+            },
+        };
+        memo.insert(id, value.clone());
+        value
     }
 
     fn combine_add(&mut self, lt: &Typed, rt: &Typed, span: Span) -> Typed {
@@ -3762,7 +3843,10 @@ impl Elaborator {
                     // claim displaces the one declared.
                     if subject == ClaimSubject::Named
                         && hamiltonian_ok
-                        && props.iter().any(|p| p.eq_ignore_ascii_case("Hermitian"))
+                        && props.iter().any(|p| {
+                            p.eq_ignore_ascii_case("Hermitian")
+                                || p.eq_ignore_ascii_case("Hamiltonian")
+                        })
                     {
                         self.hamiltonian = Some(target.clone());
                         self.deferred_ham.push((target.clone(), span));
@@ -3872,7 +3956,7 @@ impl Elaborator {
         props: &[SmolStr],
     ) -> ClaimSubject {
         let checked = props.iter().any(|p| {
-            ["exact", "Hermitian", "local", "invariant"]
+            ["exact", "Hermitian", "Hamiltonian", "local", "invariant"]
                 .iter()
                 .any(|q| p.eq_ignore_ascii_case(q))
         });
@@ -3936,7 +4020,8 @@ impl Elaborator {
             ClaimSubject::Expr(id) => (self.module.types.get_expr(id).cloned(), Some(id)),
         };
         let wants_exact = props.iter().any(|p| p.eq_ignore_ascii_case("exact"));
-        let wants_herm = props.iter().any(|p| p.eq_ignore_ascii_case("Hermitian"));
+        let hamiltonian = props.iter().any(|p| p.eq_ignore_ascii_case("Hamiltonian"));
+        let wants_herm = hamiltonian || props.iter().any(|p| p.eq_ignore_ascii_case("Hermitian"));
         let wants_local = props.iter().any(|p| p.eq_ignore_ascii_case("local"));
         let Some(mut typed) = typed else {
             // An expression no type was inferred for: the claim is undecided, and an
@@ -4007,15 +4092,24 @@ impl Elaborator {
                 .ty
                 .as_op()
                 .is_some_and(|op| self.module.interner.get_op(op).herm == weyl_types::Herm::Herm);
-            if let Err(diags) = check_hermitian_local(
+            let locality = typed.ty.as_op().filter(|_| wants_local).map(|op| {
+                let supp = &self.module.interner.get_op(op).supp;
+                (4, self.support_diameter(supp, body))
+            });
+            let properties = check_operator_properties(
                 &self.module.interner,
                 target,
                 &typed,
-                wants_herm,
-                wants_local.then_some(4),
+                weyl_types::OperatorClaim {
+                    hermitian: wants_herm,
+                    hamiltonian,
+                    locality,
+                },
                 span,
                 def_span,
-            ) {
+            );
+            let hermitian = hermitian && properties.is_ok();
+            if let Err(diags) = properties {
                 self.diagnostics.extend(diags);
             }
             // A ℤ_N-charged term is the parafermion analogue of odd fermion parity, and is
@@ -4027,6 +4121,7 @@ impl Elaborator {
             if let Some(body) = body {
                 let (message, label) = match self.mode_charge(body) {
                     fermi::ModeCharge::Neutral => return hermitian,
+                    _ if !wants_local && !hamiltonian => return false,
                     fermi::ModeCharge::Charged(n) => (
                         format!("`{target}` contains a ℤ_{n}-charged term"),
                         format!("nonzero ℤ_{n} charge"),
