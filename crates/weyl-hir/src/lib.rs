@@ -89,6 +89,21 @@ claim V : Hermitian, local
     }
 
     #[test]
+    fn expectation_types_follow_adjoint_parity_and_identity() {
+        use weyl_types::{ScalarTy, Ty};
+        let src = "given Λ : open chain of 6 sites\ngiven σ : qubit on vertices(Λ)\n\
+                 define A ≔ σˣ_1 σᶻ_1\ndefine B ≔ A²\ndefine C ≔ A⁰\n\
+                 define P ≔ ⟨B⟩\ndefine Q ≔ ⟨C⟩\ndefine R ≔ ⟨i⟩\n";
+        let parsed = parse(src, FileId(0));
+        let result = elaborate(&parsed.syntax(), FileId(0));
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        let types = &result.module.types.named_types;
+        assert_eq!(types["P"].ty, Ty::Scalar(ScalarTy::Real));
+        assert_eq!(types["Q"].ty, Ty::Scalar(ScalarTy::Real));
+        assert_eq!(types["R"].ty, Ty::Scalar(ScalarTy::Complex));
+    }
+
+    #[test]
     fn toric_expansion_respects_the_point_and_stabilizer_sector() {
         let shifted = TORIC_BENCHMARK.replacen("at κ₁ = κ₂ = 0", "at κ₁ = 1, κ₂ = 0", 1);
         let parsed = parse(&shifted, FileId(0));
@@ -382,6 +397,31 @@ expand H_eff ≔ pCUT of H around H₀ to O(x¹⁵)
         format!("{head}{extra}\n")
     }
 
+    #[test]
+    fn equivalent_hopping_denominators_consume_the_same_orders() {
+        let source = format!(
+            "{HUBBARD}\ndefine q ≔ t²\ndefine A ≔ H_eff / q\ndefine B ≔ H_eff / (t * t)\ndefine C ≔ H_eff / t²\n"
+        );
+        let parsed = parse(&source, FileId(0));
+        let result = elaborate(&parsed.syntax(), FileId(0));
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        for name in ["A", "B", "C"] {
+            let err = &result.module.types.named_types[name].err;
+            assert_eq!(err.trunc.total_order(), Some(3), "{name} {err}");
+        }
+    }
+
+    #[test]
+    fn local_claims_use_the_declared_boundary() {
+        let source = |geometry: &str| {
+            format!(
+                "given Λ : {geometry} of 10 sites\ngiven S : spin-1 on vertices(Λ)\nclaim Sᶻ_1 Sᶻ_10 : Hermitian, local\n"
+            )
+        };
+        assert_eq!(codes(&source("open chain")), [DiagCode::E0303]);
+        assert!(codes(&source("ring")).is_empty());
+    }
+
     /// An operator the exact cluster check cannot normalize is not decided by the coarse
     /// check that ignores the spin structure.
     #[test]
@@ -459,7 +499,7 @@ expand H_eff ≔ pCUT of H around H₀ to O(x¹⁵)
             [DiagCode::E0301]
         );
         assert_eq!(
-            codes(&with("claim c_0 : Hermitian")),
+            codes(&with("claim c_0 : Hamiltonian")),
             [DiagCode::E0301, DiagCode::E0305]
         );
         // Subscripted names nothing defines are undefined names, whatever is claimed.
@@ -799,6 +839,12 @@ given 𝒢 : symmetry group with inversion, time reversal\n";
 
     #[test]
     fn dimensions_and_units_are_checked_with_e0510() {
+        let annotated = b6("define s ≔ t + 1 / τ").replace("ℏ = 1", "ℏ = 1 -- natural units");
+        assert!(codes(&annotated).is_empty());
+        assert_eq!(
+            codes(&annotated.replace("ℏ = 1", "ℏ = 2")),
+            [DiagCode::E0101, DiagCode::E0510]
+        );
         assert!(codes(&b6("define s ≔ t + u")).is_empty());
         assert!(codes(&b6("define s ≔ t + a")).contains(&DiagCode::E0510));
         // With ℏ = 1 an inverse time is an energy.

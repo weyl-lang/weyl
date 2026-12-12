@@ -584,6 +584,7 @@ fn sw_failure(node: &mut PassNode, err: &SwError) -> PassOutcome {
             format!("Schrieffer–Wolff expansion of `{}`: {err}", node.label),
         )
         .with_help(match err {
+            SwError::OrderLimit(_) => "use a total order of at most 200",
             SwError::IrrationalSpectrum { .. } => {
                 "choose couplings of H₀ whose level differences are rational"
             }

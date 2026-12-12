@@ -103,6 +103,7 @@ impl Default for SwOptions {
 /// Why an expansion could not be carried out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SwError {
+    OrderLimit(u32),
     Deadline,
     /// `H₀` or a perturbation is not Hermitian.
     NotHermitian {
@@ -143,6 +144,10 @@ pub enum SwError {
 impl fmt::Display for SwError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::OrderLimit(order) => write!(
+                f,
+                "requested SW order {order} exceeds maximum supported order 200"
+            ),
             Self::Deadline => write!(f, "deadline reached before the first SW order completed"),
             Self::NotHermitian { what } => write!(f, "{what} is not Hermitian"),
             Self::NoPerturbation => write!(f, "no perturbation was given"),
@@ -878,10 +883,7 @@ pub fn schrieffer_wolff_in<W: Monomial, Fr: Frame<W>>(
     opts: &SwOptions,
 ) -> Result<SwResult<W>, SwError> {
     if opts.order > 200 {
-        return Err(SwError::Internal(format!(
-            "requested SW order {} exceeds maximum supported order 200",
-            opts.order
-        )));
+        return Err(SwError::OrderLimit(opts.order));
     }
     if !problem.h0.is_hermitian() {
         return Err(SwError::NotHermitian {

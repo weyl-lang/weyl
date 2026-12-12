@@ -378,8 +378,6 @@ impl DoubleTopoTheory {
 impl ModularTheory for DoubleTopoTheory {
     fn check_lagrangian_algebra(&self, object: &[u32]) -> Result<(), String> {
         self.double.check_modular_invariant(object)?;
-        let ring = weyl_rep::FusionRing::quantum_double(&self.double)?;
-        ring.check_lagrangian(&ring.object(object))?;
         let algebras = self.double.lagrangian_algebras()?;
         if algebras.iter().any(|a| a.multiplicities == object) {
             Ok(())

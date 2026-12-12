@@ -39,6 +39,10 @@ $ weylc run examples/hubbard_dimer_sw.weyl
 verdict [oracle.sw_spectrum]: Pass
 ```
 
+`claim H : Hermitian` checks self-adjointness. Use `claim H : Hamiltonian` to
+require even fermion parity and neutral parafermion charge as well. Add
+`, local` to check the spatial range on the declared lattice.
+
 `H_eff` has the type "Hermitian operator, correct up to O(t⁵)". The final comparison is
 made by an oracle that shares no code with the expansion. A SW `Pass` reports agreement
 of modular trace identities and splitting moments on the sampled parameter rays and
@@ -71,7 +75,7 @@ Version 0.1.0 is a preview. These workflows run end to end and are covered by te
   ordering (`examples/holstein_majorana_algebra.weyl`).
 - **Schrieffer–Wolff expansions** on finite clusters of fermions and bosons (chains and
   open square, triangular or honeycomb clusters with bond sums `Σ_⟨i,j⟩`, up to 64 modes
-  of each kind), to any order, in several small parameters, with non-equidistant spectra
+  of each kind), through at most order 200, in several small parameters, with non-equidistant spectra
   (`examples/hubbard_dimer_sw.weyl`, `examples/two_orbital_sw.weyl`,
   `examples/hubbard_plaquette_sw.weyl`, `examples/phonon_dimer_sw.weyl`). The dispersive
   Jaynes–Cummings (`examples/jaynes_cummings_sw.weyl`, to g⁶) and Rabi
@@ -489,7 +493,9 @@ $ weylc neural examples/neural_runtime.json examples/neural_configurations.json 
 ```
 
 The runtime file supplies a committee, its energy/force/domain thresholds, and an
-optional reference command. The radial example demonstrates delivery and gating;
+optional reference command. A spread threshold requires at least two members.
+With one member a soft threshold invokes the reference if available, while a
+hard threshold rejects the sample. The radial example demonstrates delivery and gating;
 its hand-written network parameters are not a fitted physical potential. Each
 batch entry contains either energy, forces, epistemic error information,
 uncertainty, and provenance, or a rejection. The batch also counts neural,

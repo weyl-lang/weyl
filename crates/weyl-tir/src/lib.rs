@@ -132,15 +132,24 @@ pub struct KernelExport {
 impl TirKernel {
     /// Shape invariants required by numerical execution and generated buffer access.
     pub fn validate_numerical_shape(&self) -> Result<(), String> {
-        if let Self::OperatorSeries { operator, .. } = self
-            && operator.terms.iter().any(|term| {
-                term.create
+        if let Self::OperatorSeries { operator, .. } = self {
+            for term in &operator.terms {
+                if term
+                    .create
                     .iter()
                     .chain(&term.annihilate)
                     .any(|mode| *mode as usize >= operator.modes.len())
-            })
-        {
-            return Err("a fermion operator acts outside the declared modes".into());
+                {
+                    return Err("a fermion operator acts outside the declared modes".into());
+                }
+                if term
+                    .bose
+                    .iter()
+                    .any(|&(mode, _, _)| mode as usize >= operator.bose_modes.len())
+                {
+                    return Err("a boson operator acts outside the declared modes".into());
+                }
+            }
         }
         match self {
             Self::Tensor(program) => {
@@ -201,7 +210,10 @@ impl TirKernel {
         else {
             return None;
         };
-        if point.len() != vars.len() || self.validate_numerical_shape().is_err() {
+        if point.len() != vars.len()
+            || point.iter().any(|x| !x.is_finite())
+            || self.validate_numerical_shape().is_err()
+        {
             return None;
         }
         let mut sum = 0.0;
@@ -214,7 +226,7 @@ impl TirKernel {
             }
             sum += coefficient.to_f64() * product;
         }
-        Some(sum)
+        sum.is_finite().then_some(sum)
     }
 
     /// Evaluate a `SeriesTable` at floating-point point `x` via Horner's method.
@@ -222,11 +234,14 @@ impl TirKernel {
         let Self::SeriesTable { coeffs, .. } = self else {
             return None;
         };
+        if !x.is_finite() {
+            return None;
+        }
         let mut acc = 0.0f64;
         for c in coeffs.iter().rev() {
             acc = acc * x + c.to_f64();
         }
-        Some(acc)
+        acc.is_finite().then_some(acc)
     }
 
     /// A `MultiSeriesTable` from coefficients in any order; zeros are dropped.

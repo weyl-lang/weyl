@@ -461,14 +461,22 @@ fn strict_pow(a: &StrictIndices, exp: i32) -> StrictIndices {
 
 impl Elaborator {
     /// `units ℏ = k_B = 1`: every name set to one joins the natural-unit quotient.
-    pub(super) fn collect_units(&mut self, raw: &str) {
+    pub(super) fn collect_units(&mut self, raw: &str, span: Span) {
         let body = raw.trim().strip_prefix("units").unwrap_or(raw);
         for part in body.split(',') {
             let pieces: Vec<&str> = part.split('=').map(str::trim).collect();
             let Some((value, names)) = pieces.split_last() else {
                 continue;
             };
-            if *value != "1" {
+            if *value != "1" || names.is_empty() || names.iter().any(|s| s.is_empty()) {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        DiagCode::E0101,
+                        format!("invalid natural-unit assignment `{}`", part.trim()),
+                    )
+                    .with_primary_label(span, "expected a quantity set to 1")
+                    .with_help("write `units U = 1` or `units ℏ = k_B = 1`"),
+                );
                 continue;
             }
             for name in names {

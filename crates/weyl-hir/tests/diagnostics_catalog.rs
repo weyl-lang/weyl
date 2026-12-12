@@ -374,6 +374,10 @@ fn fermion_hermiticity_and_commutators_are_decided_by_normal_form() {
     // Parity-odd terms are not Hamiltonians even when Hermitian.
     assert_eq!(
         codes("define K ≔ Σ_i (c_i + c†_i)\nclaim K : Hermitian"),
+        none
+    );
+    assert_eq!(
+        codes("define K ≔ Σ_i (c_i + c†_i)\nclaim K : Hamiltonian"),
         vec![DiagCode::E0305]
     );
 
@@ -679,7 +683,7 @@ fn spin_and_parafermion_claims_are_decided_by_normal_form() {
         mutated("D Σ_i Sᶻ_i Sᶻ_i", "D Σ_i Sᶻ²_i"),
         Vec::<DiagCode>::new()
     );
-    let local = SPIN_PARA.replace("claim  H : Hermitian", "claim  H : Hermitian, local");
+    let local = SPIN_PARA.replace("claim  H : Hamiltonian", "claim  H : Hamiltonian, local");
     assert_eq!(
         codes(&local.replace("D Σ_i Sᶻ_i Sᶻ_i", "D Σ_i Sᶻ²_i")),
         Vec::<DiagCode>::new()
@@ -749,7 +753,7 @@ fn spin_and_parafermion_claims_are_decided_by_normal_form() {
     assert!(
         !program(
             3,
-            &format!("define X ≔ {wide}\ndefine K ≔ X X\nclaim  K : Hermitian")
+            &format!("define X ≔ {wide}\ndefine K ≔ X X\nclaim  K : Hamiltonian")
         )
         .contains(&DiagCode::E0305)
     );
@@ -1265,10 +1269,12 @@ fn spin_and_parafermion_claims_are_decided_by_normal_form() {
         [DiagCode::E0340]
     );
     assert_eq!(
-        powers("define K ≔ Σ_j χ_1 − 4 χ_1\nclaim  K : Hermitian"),
+        powers("define K ≔ Σ_j χ_1 − 4 χ_1\nclaim  K : Hamiltonian"),
         Vec::<DiagCode>::new()
     );
-    assert!(powers("define K ≔ Σ_j χ_1 − 3 χ_1\nclaim  K : Hermitian").contains(&DiagCode::E0305));
+    assert!(
+        powers("define K ≔ Σ_j χ_1 − 3 χ_1\nclaim  K : Hamiltonian").contains(&DiagCode::E0305)
+    );
     // A parafermion on the open chain of a mixed program does not wrap.
     assert_eq!(
         codes(
@@ -1283,7 +1289,7 @@ fn spin_and_parafermion_claims_are_decided_by_normal_form() {
     let ring = |length: &str| {
         check(&format!(
             "model  Ring\n\ngiven  Λ : ring of {length} sites\ngiven  χ : ℤ_3 parafermion on vertices(Λ)\n\n\
-             define K ≔ Σ_i χ_{{i+1}} − Σ_i χ_i + Σ_i (χ†_{{i+1}} − χ†_i)\nclaim  K : Hermitian\n"
+             define K ≔ Σ_i χ_{{i+1}} − Σ_i χ_i + Σ_i (χ†_{{i+1}} − χ†_i)\nclaim  K : Hamiltonian\n"
         ))
     };
     assert!(ring("4").is_empty(), "{:?}", ring("4"));
@@ -1295,7 +1301,7 @@ fn spin_and_parafermion_claims_are_decided_by_normal_form() {
     assert!(charge.message.contains("cannot be shown"), "{charge:?}");
     // Dividing by a number keeps the ℤ₃ charge exact.
     assert!(
-        !program(3, "define K ≔ (σˣ_0 χ_1 χ†_1) / 2\nclaim  K : Hermitian")
+        !program(3, "define K ≔ (σˣ_0 χ_1 χ†_1) / 2\nclaim  K : Hamiltonian")
             .contains(&DiagCode::E0305)
     );
     // Two independent sums do not alias: Σ_i χ_i · Σ_j χ²_j − Σ_j χ²_j · Σ_i χ_i is undecided.
@@ -1303,7 +1309,7 @@ fn spin_and_parafermion_claims_are_decided_by_normal_form() {
         program(
             5,
             "define A ≔ Σ_i χ_i\ndefine B ≔ Σ_j χ²_j\ndefine C ≔ A B − B A\n\
-             define K ≔ C + C†\nclaim  K : Hermitian"
+             define K ≔ C + C†\nclaim  K : Hamiltonian"
         )
         .contains(&DiagCode::E0305)
     );

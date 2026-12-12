@@ -785,6 +785,79 @@ pub fn trivializes_on_subgroup(
     Ok(Some(psi))
 }
 
+/// Descend the associator of Vec_H along H → H/F with tensorator J.
+/// In this convention the pullback of the quotient associator is ω / dJ.
+pub fn descend_associator(
+    h: &FinGroup,
+    kernel: &[u32],
+    omega: &NCocycle,
+    tensorator: &NCocycle,
+) -> Result<(FinGroup, NCocycle), String> {
+    if !h.is_subgroup(kernel) || h.normalizer(kernel).len() != h.order as usize {
+        return Err("the kernel of condensation must be a normal subgroup".into());
+    }
+    if omega.degree != 3
+        || !omega.is_cocycle(h)
+        || tensorator.degree != 2
+        || !tensorator.valid(h)
+        || (0..h.order).any(|x| tensorator.value(&[x, 0]) != 0 || tensorator.value(&[0, x]) != 0)
+    {
+        return Err("expected a normalized associator and a normalized tensorator on H".into());
+    }
+    let reps = h.left_cosets(kernel);
+    let mut quotient_map = vec![0; h.order as usize];
+    for (i, &x) in reps.iter().enumerate() {
+        for &f in kernel {
+            quotient_map[h.multiply(x, f) as usize] = i as u32;
+        }
+    }
+    let table = reps
+        .iter()
+        .map(|&x| {
+            reps.iter()
+                .map(|&y| quotient_map[h.multiply(x, y) as usize])
+                .collect()
+        })
+        .collect::<Vec<Vec<_>>>();
+    let q =
+        FinGroup::from_table(format!("{}/F", h.name), &table).ok_or("invalid quotient group")?;
+    let delta = tensorator.coboundary(h);
+    let den = (omega.den / omega.den.gcd(&delta.den))
+        .checked_mul(delta.den)
+        .ok_or("associator denominator overflow")?;
+    let phase = |args: &[u32]| {
+        let a = i64::from(omega.value(args)) * i64::from(den / omega.den);
+        let b = i64::from(delta.value(args)) * i64::from(den / delta.den);
+        (a - b).rem_euclid(i64::from(den)) as u32
+    };
+    let values = tuples(q.order, 3)
+        .map(|t| {
+            phase(&[
+                reps[t[0] as usize],
+                reps[t[1] as usize],
+                reps[t[2] as usize],
+            ])
+        })
+        .collect();
+    let descended = NCocycle {
+        degree: 3,
+        order: q.order,
+        den,
+        values,
+    };
+    if !tuples(h.order, 3).all(|t| {
+        phase(&t)
+            == descended.value(&[
+                quotient_map[t[0] as usize],
+                quotient_map[t[1] as usize],
+                quotient_map[t[2] as usize],
+            ])
+    }) {
+        return Err("ω/dJ does not descend to H/F; the proposed tensorator fails coherence".into());
+    }
+    Ok((q, descended))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -970,77 +1043,4 @@ mod tests {
         assert!(h.class_of(&w).unwrap_err().contains("budget"));
         assert!(h.are_cohomologous(&w, &w).is_err());
     }
-}
-
-/// Descend the associator of Vec_H along H → H/F with tensorator J.
-/// In this convention the pullback of the quotient associator is ω / dJ.
-pub fn descend_associator(
-    h: &FinGroup,
-    kernel: &[u32],
-    omega: &NCocycle,
-    tensorator: &NCocycle,
-) -> Result<(FinGroup, NCocycle), String> {
-    if !h.is_subgroup(kernel) || h.normalizer(kernel).len() != h.order as usize {
-        return Err("the kernel of condensation must be a normal subgroup".into());
-    }
-    if omega.degree != 3
-        || !omega.is_cocycle(h)
-        || tensorator.degree != 2
-        || !tensorator.valid(h)
-        || (0..h.order).any(|x| tensorator.value(&[x, 0]) != 0 || tensorator.value(&[0, x]) != 0)
-    {
-        return Err("expected a normalized associator and a normalized tensorator on H".into());
-    }
-    let reps = h.left_cosets(kernel);
-    let mut quotient_map = vec![0; h.order as usize];
-    for (i, &x) in reps.iter().enumerate() {
-        for &f in kernel {
-            quotient_map[h.multiply(x, f) as usize] = i as u32;
-        }
-    }
-    let table = reps
-        .iter()
-        .map(|&x| {
-            reps.iter()
-                .map(|&y| quotient_map[h.multiply(x, y) as usize])
-                .collect()
-        })
-        .collect::<Vec<Vec<_>>>();
-    let q =
-        FinGroup::from_table(format!("{}/F", h.name), &table).ok_or("invalid quotient group")?;
-    let delta = tensorator.coboundary(h);
-    let den = (omega.den / omega.den.gcd(&delta.den))
-        .checked_mul(delta.den)
-        .ok_or("associator denominator overflow")?;
-    let phase = |args: &[u32]| {
-        let a = i64::from(omega.value(args)) * i64::from(den / omega.den);
-        let b = i64::from(delta.value(args)) * i64::from(den / delta.den);
-        (a - b).rem_euclid(i64::from(den)) as u32
-    };
-    let values = tuples(q.order, 3)
-        .map(|t| {
-            phase(&[
-                reps[t[0] as usize],
-                reps[t[1] as usize],
-                reps[t[2] as usize],
-            ])
-        })
-        .collect();
-    let descended = NCocycle {
-        degree: 3,
-        order: q.order,
-        den,
-        values,
-    };
-    if !tuples(h.order, 3).all(|t| {
-        phase(&t)
-            == descended.value(&[
-                quotient_map[t[0] as usize],
-                quotient_map[t[1] as usize],
-                quotient_map[t[2] as usize],
-            ])
-    }) {
-        return Err("ω/dJ does not descend to H/F; the proposed tensorator fails coherence".into());
-    }
-    Ok((q, descended))
 }

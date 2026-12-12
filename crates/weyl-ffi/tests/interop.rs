@@ -106,6 +106,8 @@ mod arpack {
     }
 }
 
+static HDF5_AND_SPAWN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(feature = "hdf5")]
 mod hdf5 {
     use super::*;
@@ -118,6 +120,7 @@ mod hdf5 {
 
     #[test]
     fn kernels_are_written_as_datasets_and_their_tir() {
+        let _guard = HDF5_AND_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
         let q = |n, d| Rational::new_i64(n, d).unwrap();
         let kernels = Kernels::new(vec![
             ising(3),
@@ -166,6 +169,7 @@ mod hdf5 {
 
     #[test]
     fn vectors_round_trip_and_mistakes_are_errors() {
+        let _guard = HDF5_AND_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
         let path = scratch("vectors");
         let spectrum = [-3.5, -1.25, 0.0, 2.0];
         write_vectors(&path, &[("spectrum", &spectrum)], &[("model", "ising")]).unwrap();
@@ -236,6 +240,7 @@ mod mps {
     }
 
     fn run(program: &str, args: &[&str], script: &str) -> Option<std::process::Output> {
+        let guard = HDF5_AND_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
         let mut child = Command::new(program)
             .args(args)
             .stdin(Stdio::piped())
@@ -243,6 +248,7 @@ mod mps {
             .stderr(Stdio::piped())
             .spawn()
             .ok()?;
+        drop(guard);
         use std::io::Write;
         child
             .stdin
@@ -435,10 +441,8 @@ mod mps {
             "{}",
             String::from_utf8_lossy(&parsed.stderr)
         );
-        let has_tenpy = Command::new(&python)
-            .args(["-c", "import tenpy"])
-            .output()
-            .is_ok_and(|o| o.status.success());
+        let has_tenpy =
+            run(&python, &["-c", "import tenpy"], "").is_some_and(|o| o.status.success());
         if !has_tenpy {
             eprintln!("skipped running: {python} has no tenpy");
             return;

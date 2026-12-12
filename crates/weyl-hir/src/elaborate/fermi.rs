@@ -2264,14 +2264,19 @@ impl Cluster {
         let lower = desc.to_lowercase();
         let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).collect();
         let has = |w: &str| words.contains(&w);
-        let kind = if has("honeycomb") || has("graphene") {
+        let kind = if has("honeycomb") || has("graphene") || has("hexagonal") {
             ClusterKind::Honeycomb
         } else if has("triangular") {
             ClusterKind::Triangular
         } else if has("square") {
             ClusterKind::Square
-        } else {
+        } else if ["chain", "ring", "dimer", "trimer", "tetramer"]
+            .iter()
+            .any(|word| has(word))
+        {
             ClusterKind::Chain
+        } else {
+            return None;
         };
         let periodic_both = has("periodic") || has("torus") || has("ring");
         let (dims, periodic) = match kind {
@@ -2313,6 +2318,58 @@ impl Cluster {
 
     fn is_chain(&self) -> bool {
         self.kind == ClusterKind::Chain
+    }
+
+    fn chain_distance(&self, x: i64, y: i64) -> i32 {
+        let mut d = x.abs_diff(y);
+        if self.periodic.0 {
+            let n = self.n_sites as u64;
+            d %= n;
+            d = d.min(n - d);
+        }
+        i32::try_from(d).unwrap_or(i32::MAX)
+    }
+
+    fn distance(&self, x: i64, y: i64) -> Result<i32, String> {
+        if self.is_chain() {
+            return Ok(self.chain_distance(x, y));
+        }
+        if self.site0(x).is_none() || self.site0(y).is_none() {
+            return Err(format!("cannot resolve sites {x} and {y} on this cluster"));
+        }
+        let honeycomb = self.kind == ClusterKind::Honeycomb;
+        let (lx, ly) = self.dims;
+        let cell = |site: i64| {
+            let index = (site - 1) / if honeycomb { 2 } else { 1 };
+            (i128::from(index % lx), i128::from(index / lx))
+        };
+        let (ax, ay) = cell(x);
+        let (bx, by) = cell(y);
+        let shifts = |n: i64, periodic: bool| {
+            let width = if periodic { i128::from(n) } else { 0 };
+            [-width, 0, width]
+        };
+        let triangular = |u: i128, v: i128| u.abs().max(v.abs()).max((u + v).abs());
+        let mut best = i128::MAX;
+        for sx in shifts(lx, self.periodic.0) {
+            for sy in shifts(ly, self.periodic.1) {
+                let (dx, dy) = (bx - ax + sx, by - ay + sy);
+                let distance = match self.kind {
+                    ClusterKind::Square => dx.abs() + dy.abs(),
+                    ClusterKind::Triangular => triangular(dx, dy),
+                    ClusterKind::Honeycomb if x % 2 == y % 2 => 2 * triangular(dx, dy),
+                    ClusterKind::Honeycomb => {
+                        let step = if x % 2 == 1 { 1 } else { -1 };
+                        1 + 2 * triangular(dx, dy)
+                            .min(triangular(dx + step, dy))
+                            .min(triangular(dx, dy + step))
+                    }
+                    ClusterKind::Chain => unreachable!(),
+                };
+                best = best.min(distance);
+            }
+        }
+        Ok(i32::try_from(best).unwrap_or(i32::MAX))
     }
 
     /// The 1-based site of cell `(x, y)`, sublattice `s`, with the periodic directions
@@ -3162,6 +3219,72 @@ impl Elaborator {
         }
     }
 
+    pub(super) fn support_diameter(
+        &self,
+        supp: &weyl_types::SuppTemplate,
+        body: Option<ExprId>,
+    ) -> Result<i32, String> {
+        use crate::hir::{GivenIdentity as G, Item};
+        if supp.sites.len() < 2 {
+            return Ok(0);
+        }
+        let mut hosts = std::collections::BTreeSet::new();
+        for (_, item) in self.module.items.iter() {
+            let Item::Given(g) = item else { continue };
+            let on_sites = match &g.identity {
+                G::FermionField { on_sites }
+                | G::BosonField { on_sites }
+                | G::MajoranaField { on_sites }
+                | G::SpinField { on_sites, .. }
+                | G::ParafermionField { on_sites, .. }
+                | G::QubitField { on_sites, .. } => on_sites,
+                _ => continue,
+            };
+            if body.is_some_and(|id| {
+                self.mentions(
+                    id,
+                    &|field, _| g.names.iter().any(|n| n == field),
+                    &mut HashMap::new(),
+                    0,
+                )
+            }) {
+                hosts.insert(super::site_lattice(on_sites.trim()));
+            }
+        }
+        if hosts.len() > 1 {
+            return Err("support spans distinct lattices without a shared distance".into());
+        }
+        let description = self.module.items.iter().find_map(|(_, item)| {
+            let Item::Given(g) = item else { return None };
+            let G::Lattice { description } = &g.identity else {
+                return None;
+            };
+            g.names
+                .iter()
+                .any(|n| hosts.contains(n.as_str()))
+                .then_some(description)
+        });
+        let Some(cluster) = description.and_then(|desc| Cluster::from_description(desc, &[], &[]))
+        else {
+            return Ok(supp.diameter());
+        };
+        let mut diameter = 0;
+        for (i, (a, left)) in supp.sites.iter().enumerate() {
+            for (b, right) in &supp.sites[i + 1..] {
+                let distance = match (left.parse::<i64>(), right.parse::<i64>()) {
+                    (Ok(x), Ok(y)) => cluster.distance(x, y)?,
+                    (Err(_), Err(_)) if left == right && cluster.is_chain() => {
+                        cluster.chain_distance(i64::from(a.0[0]), i64::from(b.0[0]))
+                    }
+                    (Err(_), Err(_)) if !cluster.is_chain() => a.manhattan_dist(*b),
+                    _ => return Err(format!("unknown relative position of {left} and {right}")),
+                };
+                diameter = diameter.max(distance);
+            }
+        }
+        Ok(diameter)
+    }
+
     fn cluster(&self, roots: &[ExprId]) -> Result<Cluster, String> {
         use crate::hir::{GivenIdentity as G, Item};
         let mut hosts = HashMap::new();
@@ -3217,7 +3340,7 @@ impl Elaborator {
             &fields(Species::Fermion),
             &fields(Species::Boson),
         )
-        .ok_or_else(|| format!("lattice {host} does not declare a finite cluster"))?;
+        .ok_or_else(|| format!("lattice {host} does not declare a finite cluster of a supported geometry: {description}"))?;
         cluster.host = host.into();
         Ok(cluster)
     }

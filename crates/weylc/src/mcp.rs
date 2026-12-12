@@ -243,13 +243,18 @@ fn result_document(run_id: &str, outcome: &Result<PipelineReport, Vec<Diagnostic
                 "status": report.status(),
                 "nodes": nodes_json(&report.graph),
                 "kernels": numerical_kernels(&report.tir_kernels),
-                "series": report.series.iter().map(|s| json!({
-                    "name": s.name,
-                    "source": s.source,
-                    "at": s.fixed,
-                    "slice": s.slice,
-                    "series": s.kernel.format_series(),
-                })).collect::<Vec<_>>(),
+                "series": report.series.iter().map(|s| {
+                    let mut series = json!({
+                        "name": s.name,
+                        "source": s.source,
+                        "at": s.fixed,
+                        "series": s.kernel.format_series(),
+                    });
+                    if let Some(slice) = &s.slice {
+                        series["slice"] = json!(slice);
+                    }
+                    series
+                }).collect::<Vec<_>>(),
                 "estimates": report.estimates.iter().map(|e| json!({
                     "name": e.name,
                     "agreed_rational": e.agreed_rational.as_ref().map(ToString::to_string),
@@ -1266,7 +1271,7 @@ pub fn replay(log: impl BufRead) -> Result<Vec<Replayed>, String> {
     // time is not rationed again. Actions and memory are.
     session.budget.wall_minutes = u64::MAX / 120_000;
     session.budget.cpu_hours = f64::MAX / 1e9;
-    let mut out = Vec::new();
+    let mut out = Vec::<Replayed>::new();
     let mut previous = String::new();
     for entry in entries {
         let expected_input = input_hash(
@@ -1276,6 +1281,12 @@ pub fn replay(log: impl BufRead) -> Result<Vec<Replayed>, String> {
             entry.candidate.as_ref(),
         );
         if expected_input != entry.input_sha256 {
+            if let Some(prior) = out.last().filter(|r| !r.matches) {
+                return Err(format!(
+                    "entry {}: the replayed result differs from the log and changes the input to entry {}",
+                    prior.seq, entry.seq
+                ));
+            }
             return Err(format!(
                 "entry {}: the input hash does not match the log's history",
                 entry.seq

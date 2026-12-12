@@ -352,19 +352,18 @@ pub fn synth_comm_in<T: AnyonTheory>(
     Ok((prod, is_zero))
 }
 
-/// `T-Ham`: check `claim H : Hermitian, local`.
-///
-/// Either claim requires even fermion parity, so it is always checked: a Hamiltonian
-/// is even, and so is a local operator on fermions, since an odd one (`c_0`) fails to
-/// commute with odd operators arbitrarily far away. `hermitian` checks the Hermiticity
-/// grade; `local_max_diam = Some(R)` checks that the support diameter is at most `R`.
-/// The other two checks run only when claimed.
-pub fn check_hermitian_local(
+#[derive(Default)]
+pub struct OperatorClaim {
+    pub hermitian: bool,
+    pub hamiltonian: bool,
+    pub locality: Option<(i32, Result<i32, String>)>,
+}
+
+pub fn check_operator_properties(
     interner: &TypeInterner,
     name: &str,
     op_typed: &Typed,
-    hermitian: bool,
-    local_max_diam: Option<i32>,
+    claim: OperatorClaim,
     claim_span: Span,
     def_span: Option<Span>,
 ) -> Result<(), Vec<Diagnostic>> {
@@ -380,7 +379,7 @@ pub fn check_hermitian_local(
     let op = interner.get_op(op_id);
     let mut diags = Vec::new();
 
-    if hermitian && op.herm != Herm::Herm {
+    if (claim.hermitian || claim.hamiltonian) && op.herm != Herm::Herm {
         let mut d = Diagnostic::error(
             DiagCode::E0301,
             format!("`{name}` is claimed Hermitian but inferred as {}", op.herm),
@@ -401,7 +400,7 @@ pub fn check_hermitian_local(
         diags.push(d);
     }
 
-    if !op.reps.parity.is_even() {
+    if (claim.hamiltonian || claim.locality.is_some()) && !op.reps.parity.is_even() {
         diags.push(
             Diagnostic::error(
                 DiagCode::E0305,
@@ -416,10 +415,19 @@ pub fn check_hermitian_local(
         );
     }
 
-    let Some(max_diam) = local_max_diam else {
+    let Some((max_diam, diameter)) = claim.locality else {
         return if diags.is_empty() { Ok(()) } else { Err(diags) };
     };
-    let diam = op.supp.diameter();
+    let diam = match diameter {
+        Ok(diam) => diam,
+        Err(reason) => {
+            diags.push(
+                Diagnostic::error(DiagCode::E0303, reason)
+                    .with_primary_label(claim_span, "locality undecided"),
+            );
+            return Err(diags);
+        }
+    };
     if diam > max_diam {
         diags.push(
             Diagnostic::error(

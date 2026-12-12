@@ -199,40 +199,50 @@ impl Kernels {
     /// A univariate series at `x`.
     pub fn eval(&self, index: usize, x: f64) -> Result<f64, FfiError> {
         let kernel = self.get(index)?;
-        kernel.eval_series_f64(x).ok_or(FfiError::Kind {
-            expected: "series",
-            found: kind(kernel),
-        })
+        if !matches!(kernel, TirKernel::SeriesTable { .. }) {
+            return Err(FfiError::Kind {
+                expected: "series",
+                found: kind(kernel),
+            });
+        }
+        self.eval_at(index, &[x])
     }
 
     /// A multivariate series at a point.
     pub fn eval_at(&self, index: usize, point: &[f64]) -> Result<f64, FfiError> {
-        match self.get(index)? {
+        let kernel = self.get(index)?;
+        let expected = match kernel {
             TirKernel::MultiSeriesTable { vars, .. } | TirKernel::OperatorSeries { vars, .. } => {
-                if point.len() != vars.len() {
-                    return Err(FfiError::Length {
-                        expected: vars.len(),
-                        found: point.len(),
-                    });
-                }
-                let kernel = self.get(index)?;
-                kernel
-                    .validate_numerical_shape()
-                    .map_err(|message| FfiError::Backend {
-                        backend: "TIR",
-                        message,
-                    })?;
-                kernel.eval_multi_series_f64(point).ok_or(FfiError::Kind {
-                    expected: "multivariate series",
-                    found: kind(kernel),
-                })
+                vars.len()
             }
-            TirKernel::SeriesTable { .. } if point.len() == 1 => self.eval(index, point[0]),
-            other => Err(FfiError::Kind {
-                expected: "multivariate series",
-                found: kind(other),
-            }),
+            TirKernel::SeriesTable { .. } => 1,
+            other => {
+                return Err(FfiError::Kind {
+                    expected: "multivariate series",
+                    found: kind(other),
+                });
+            }
+        };
+        if point.len() != expected {
+            return Err(FfiError::Length {
+                expected,
+                found: point.len(),
+            });
         }
+        kernel
+            .validate_numerical_shape()
+            .map_err(|message| FfiError::Backend {
+                backend: "TIR",
+                message,
+            })?;
+        match kernel {
+            TirKernel::SeriesTable { .. } => kernel.eval_series_f64(point[0]),
+            _ => kernel.eval_multi_series_f64(point),
+        }
+        .ok_or_else(|| FfiError::Backend {
+            backend: "TIR",
+            message: "non-finite series input or result".into(),
+        })
     }
 
     /// `H · input` for a matvec kernel.

@@ -298,7 +298,17 @@ impl SyntaxNode {
 
     /// Reconstruct source text trimmed of leading/trailing trivia.
     pub fn trimmed_text(&self) -> String {
-        self.text().trim().to_string()
+        let text = self.text();
+        if !text.contains("--") {
+            return text.trim().to_owned();
+        }
+        self.descendants_tokens()
+            .iter()
+            .filter(|token| token.kind() != TokenKind::Comment)
+            .map(|token| token.text())
+            .collect::<String>()
+            .trim()
+            .to_owned()
     }
 
     /// Iterate over all direct children (both nodes and tokens) with computed byte offsets.

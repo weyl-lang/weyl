@@ -53,6 +53,19 @@ fn serialized_runtime_delivers_gated_energy_forces_and_provenance() {
     let rejected = strict.build().unwrap().evaluate_batch(&configurations);
     assert_eq!((rejected.tally.neural, rejected.tally.rejected), (1, 1));
 
+    let mut single = spec.clone();
+    let weyl_neural_rt::Committee::Descriptor(model) = &mut single.committee else {
+        unreachable!()
+    };
+    model.members.truncate(1);
+    let evaluation = single
+        .build()
+        .unwrap()
+        .evaluate(&configurations[0])
+        .unwrap();
+    assert!(matches!(evaluation.provenance, Provenance::Fallback { .. }));
+    assert_eq!(evaluation.uncertainty.sigma2, None);
+
     let mut malformed = spec.clone();
     malformed.fallback.as_mut().unwrap().args =
         vec!["-c".into(), "print('{\"energy\":0,\"forces\":[]}')".into()];

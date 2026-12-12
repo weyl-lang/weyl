@@ -160,7 +160,7 @@ pub fn analyze(root: &SyntaxNode, file: FileId) -> StringNetProgram {
                             "declare one string-net state space",
                         ));
                     } else {
-                        space = Some((description.to_string(), span));
+                        space = Some((name.to_string(), description.to_string(), span));
                     }
                 } else {
                     out.diagnostics.push(error(
@@ -208,18 +208,23 @@ pub fn analyze(root: &SyntaxNode, file: FileId) -> StringNetProgram {
     let (
         Some((lat, lx, ly)),
         Some((cat, net)),
-        Some((space, space_span)),
+        Some((field, space, space_span)),
         Some((ham, definition, span)),
     ) = (lattice, data, space, definition)
     else {
         out.diagnostics.push(error(DiagCode::E0370,root.span(file),"declare a fusion category, honeycomb torus, StringNet edge space, and LevinWen Hamiltonian"));
         return out;
     };
-    if lat == cat || lat == ham || cat == ham {
+    if [&lat, &cat, &ham, &field]
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+        != 4
+    {
         out.diagnostics.push(error(
             DiagCode::E0370,
             span,
-            "fusion category, lattice, and Hamiltonian must have distinct names",
+            "fusion category, lattice, state space and Hamiltonian must have distinct names",
         ));
         return out;
     }
