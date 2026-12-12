@@ -2103,12 +2103,17 @@ impl Default for LanczosOpts {
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub struct Eigenvalue<R> {
     pub value: R,
-    /// Estimated absolute error: the larger of the roundoff floor and the Ritz error bound
-    /// `min(ρ, ρ²/gap)` from the residual norm `ρ` and the gap to the next Ritz value.
+    /// Estimated absolute error: the larger of the roundoff floor and the Kato–Temple
+    /// estimate `min(ρ, ρ²/gap)` from the residual norm `ρ` and [`Self::gap`]. The
+    /// residual bound `ρ` is rigorous; the quadratic one holds whenever `gap` is a true
+    /// lower bound on `λ₂ − θ₁`, which the Krylov space cannot certify by itself.
     pub error: f64,
     /// Squared projection of the normalized starting vector onto the lowest Ritz level.
     pub start_overlap: f64,
     pub residual: f64,
+    /// Lower estimate of the gap above the lowest Ritz value: `θ₂ − ρ₂ − θ₁`, the second
+    /// Ritz value lowered by its own residual norm `ρ₂` (an eigenvalue lies within `ρ₂` of
+    /// `θ₂`), rather than the raw Ritz gap, which overestimates `λ₂ − λ₁`.
     pub gap: f64,
     pub iterations: usize,
     pub converged: bool,
@@ -2262,7 +2267,7 @@ pub(crate) fn lowest_eigenvalue_timed<R: Real>(
         let theta = values[order[0]];
         let residual = (b * last_row[order[0]]).to_f64().abs();
         let gap = if m >= 2 {
-            (values[order[1]] - theta).to_f64()
+            (values[order[1]] - theta).to_f64() - (b * last_row[order[1]]).to_f64().abs()
         } else {
             f64::INFINITY
         };

@@ -22,7 +22,10 @@
 //! K_{(a,π)} = 1/|Z(a)| Σ_{z ∈ Z(a)} conj π(z) Σ_{xH : x⁻¹ax, x⁻¹zx ∈ H} β_ω(x⁻¹ax, x⁻¹zx)
 //! ```
 //!
-//! with `β_ω(h, k) = ω(h,k)/ω(k,h)`. The necessary conditions (`K_1 = 1`,
+//! with `β_ω(h, k) = ω(h,k)/ω(k,h)`, the convention that fixes which class in
+//! `H²(H, U(1))` labels an algebra: for abelian `G` and `H = G` the flux `a` condenses
+//! with the charge `z ↦ β_ω(a, z)`, and the conjugate class `ω̄` gives the conjugate
+//! charges. The necessary conditions (`K_1 = 1`,
 //! `Σ K_a d_a = |G|`, `SK = K`, `TK = K`) are checked on every enumerated algebra, but a
 //! vector `K` is accepted as a Lagrangian algebra only if it is in the enumeration: the
 //! necessary conditions alone do not characterize them.
@@ -565,6 +568,48 @@ mod tests {
                     "{name}: flux condensate"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn twisted_flux_condensate_carries_the_commutator_phase_charge() {
+        let z3 = FinGroup::cyclic(3);
+        let d = double(FinGroup::direct_product(&z3, &z3));
+        let full: Vec<u32> = (0..d.group.order).collect();
+        let twisted: Vec<_> = d
+            .lagrangian_algebras()
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.subgroup == full && !a.cocycle.is_trivial())
+            .collect();
+        assert_eq!(twisted.len(), 2);
+        for algebra in &twisted {
+            let phase = |a: u32, z: u32, sign: i64| {
+                Cyclotomic::root_of_unity(
+                    d.n,
+                    sign * i64::from(algebra.cocycle.commutator_phase(a, z)),
+                    algebra.cocycle.den,
+                )
+                .unwrap()
+            };
+            let mut conjugate_differs = false;
+            for (i, anyon) in d.anyons.iter().enumerate() {
+                let z = &d.centralizers[anyon.class];
+                let a = z.representative;
+                let matches = |sign| {
+                    z.elements
+                        .iter()
+                        .all(|&g| *z.value(anyon.irrep, g) == phase(a, g, sign))
+                };
+                assert_eq!(
+                    algebra.multiplicities[i] == 1,
+                    matches(1),
+                    "{}",
+                    d.anyon_name(i)
+                );
+                conjugate_differs |= matches(1) != matches(-1);
+            }
+            assert!(conjugate_differs);
         }
     }
 

@@ -431,6 +431,10 @@ impl GroupCohomology {
                     den: m,
                     values,
                 });
+                let generator = out.generator(0)?;
+                if !generator.is_cocycle(group) || out.class_of(&generator)? != [1] {
+                    return Err("cyclic representative is not a generator of order |G|".into());
+                }
             }
             return Ok(out);
         }
@@ -637,7 +641,8 @@ impl GroupCohomology {
                     let images = gens
                         .iter()
                         .map(|g| bar.class_of(g))
-                        .collect::<Result<_, _>>()?;
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Self::check_explicit_basis(&bar, &images, &self.invariants)?;
                     Ok(Box::new(Classifier { bar, images }))
                 })
                 .as_ref()
@@ -704,6 +709,59 @@ impl GroupCohomology {
                     .ok_or_else(inexact)
             })
             .collect()
+    }
+    /// Whether the explicit generators, of claimed orders `invariants`, form a basis of the
+    /// group computed by `bar`: each image is killed by its claimed order, the images
+    /// generate, and the orders match, so `⊕ Z_{dᵢ} → Hⁿ` is an isomorphism and every
+    /// generator is nontrivial of exactly its claimed order.
+    fn check_explicit_basis(
+        bar: &GroupCohomology,
+        images: &[Vec<u32>],
+        invariants: &[u32],
+    ) -> Result<(), String> {
+        let size = |inv: &[u32]| inv.iter().fold(BigInt::one(), |a, d| a * BigInt::from(*d));
+        if size(invariants) != size(&bar.invariants) {
+            return Err(format!(
+                "explicit generators claim invariants {invariants:?}, the bar resolution gives {:?}",
+                bar.invariants
+            ));
+        }
+        for (image, d) in images.iter().zip(invariants) {
+            if image
+                .iter()
+                .zip(&bar.invariants)
+                .any(|(x, e)| (u64::from(*x) * u64::from(*d)) % u64::from(*e) != 0)
+            {
+                return Err(format!(
+                    "an explicit generator does not have order dividing {d}"
+                ));
+            }
+        }
+        let r = bar.invariants.len();
+        if r == 0 {
+            return Ok(());
+        }
+        let k = images.len();
+        let matrix = (0..r)
+            .map(|i| {
+                (0..k + r)
+                    .map(|j| {
+                        if j < k {
+                            BigInt::from(images[j][i])
+                        } else if j - k == i {
+                            BigInt::from(bar.invariants[i])
+                        } else {
+                            BigInt::zero()
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let s = smith(matrix, k + r, vec![]);
+        if s.d.len() != r || s.d.iter().any(|d| !d.magnitude().is_one()) {
+            return Err("explicit generators do not generate the cohomology group".into());
+        }
+        Ok(())
     }
     pub fn are_cohomologous(&self, a: &NCocycle, b: &NCocycle) -> Result<bool, String> {
         Ok(self.class_of(a)? == self.class_of(b)?)
@@ -924,6 +982,12 @@ mod tests {
                 assert_eq!(h.class_of(&w), Ok(class));
             }
         }
+        let bar = GroupCohomology::compute_bar(&FinGroup::cyclic(4), 3).unwrap();
+        assert!(GroupCohomology::check_explicit_basis(&bar, &[vec![1]], &[4]).is_ok());
+        assert!(GroupCohomology::check_explicit_basis(&bar, &[vec![3]], &[4]).is_ok());
+        assert!(GroupCohomology::check_explicit_basis(&bar, &[vec![2]], &[4]).is_err());
+        assert!(GroupCohomology::check_explicit_basis(&bar, &[vec![1]], &[2]).is_err());
+        assert!(GroupCohomology::check_explicit_basis(&bar, &[vec![1], vec![0]], &[2, 2]).is_err());
         let g = FinGroup::dihedral(4);
         let h = GroupCohomology::compute(&g, 3).unwrap();
         assert_eq!(h.invariants(), [2, 2, 4]);
