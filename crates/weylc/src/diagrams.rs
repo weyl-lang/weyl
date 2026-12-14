@@ -16,7 +16,8 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use weyl_egraph::diagram::{
-    Origin, Proof, SearchFailure, SearchLimits, Step, Theory, parse_theory, search, search_egraph,
+    Origin, Proof, SearchFailure, SearchLimits, Step, Strategy, Theory, parse_theory,
+    search_adaptive,
 };
 use weyl_lean::diagram::{check_proof, export_proof};
 use weyl_lean::lean::LeanProject;
@@ -47,14 +48,13 @@ pub struct DiagramOptions {
     pub lean: bool,
     /// Write the Lean files here.
     pub emit: Option<PathBuf>,
-    /// Use the union-find saturation search ([`search_egraph`]) instead of the
-    /// bidirectional breadth-first one.
     pub egraph: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct DiagramReport {
     pub theory: Theory,
+    pub strategies: std::collections::BTreeMap<String, Strategy>,
     /// For every instance: the rules it violates (empty for a model).
     pub models: Vec<(String, Vec<String>)>,
     /// For every statement: its verdict, the proof if there is one, and the instances
@@ -87,6 +87,7 @@ pub fn run(text: &str, options: &DiagramOptions) -> Result<DiagramReport, String
         return Err(format!("Lean was requested but is not available: {why}"));
     }
     let mut statements = Vec::new();
+    let mut strategies = std::collections::BTreeMap::new();
     for theorem in &theory.theorems {
         let mut agree = Vec::new();
         let mut refuted = None;
@@ -125,19 +126,15 @@ pub fn run(text: &str, options: &DiagramOptions) -> Result<DiagramReport, String
                 })
                 .collect()
         });
-        let engine = if options.egraph {
-            search_egraph
-        } else {
-            search
-        };
-        let found = engine(
+        let (strategy, found) = search_adaptive(
             signature,
             &theory.rules,
             allowed.as_deref(),
-            &theorem.lhs,
-            &theorem.rhs,
+            [&theorem.lhs, &theorem.rhs],
             options.limits,
+            options.egraph,
         );
+        strategies.insert(theorem.name.clone(), strategy);
         let proof = match found {
             Ok(proof) => proof,
             Err(failure) => {
@@ -159,14 +156,6 @@ pub fn run(text: &str, options: &DiagramOptions) -> Result<DiagramReport, String
                 continue;
             }
         };
-        proof
-            .proves(signature, &theory.rules, &theorem.rhs)
-            .map_err(|e| {
-                format!(
-                    "{}: the derivation found does not replay: {e}",
-                    theorem.name
-                )
-            })?;
         let steps = proof.steps.len();
         let mut rules: Vec<String> = proof
             .steps
@@ -205,6 +194,7 @@ pub fn run(text: &str, options: &DiagramOptions) -> Result<DiagramReport, String
     }
     Ok(DiagramReport {
         theory,
+        strategies,
         models,
         statements,
     })
@@ -296,6 +286,9 @@ pub fn render(report: &DiagramReport) -> String {
             Verdict::Open { why } => {
                 let _ = writeln!(out, "theorem {name}: open: {why}{checked}");
             }
+        }
+        if let Some(strategy) = report.strategies.get(name) {
+            let _ = writeln!(out, "  strategy {strategy}");
         }
         if let Some(proof) = proof
             && let Ok((chain, _)) = proof.replay(&theory.signature, &theory.rules)

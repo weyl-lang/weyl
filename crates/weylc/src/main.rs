@@ -299,9 +299,10 @@ enum Commands {
         /// Let rules create material out of plain wires (e.g. `A = (η ⊗ A) ; μ`).
         #[arg(long)]
         insertions: bool,
-        /// Search with union-find saturation over whole diagrams instead of
-        /// bidirectional breadth-first search.
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Force e-graph search even when a direct binary proof is available"
+        )]
         egraph: bool,
     },
     /// Give one task to several schedulers (heuristic, random, recorded LLM sessions) and

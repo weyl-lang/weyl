@@ -2,41 +2,41 @@
 use crate::ir::{Builder, Type, ValueId};
 use weyl_tir::tensor::TensorProgram;
 
-fn coordinates(
+type Level = (u64, [i64; 3]);
+
+/// Nested `scf.for` loops, each advancing the left, right and output element offsets
+/// by its strides.
+fn nest(
     b: &mut Builder,
-    program: &TensorProgram,
-    mut flat: ValueId,
-    axes: &[usize],
-    values: &mut [ValueId],
+    levels: &[Level],
+    offsets: [ValueId; 3],
+    body: &mut dyn FnMut(&mut Builder, [ValueId; 3]),
 ) {
-    for a in axes.iter().rev() {
-        let dim = b.index(program.axes[*a].dimension as i64);
-        values[*a] = b.bin("arith.remui", flat, dim);
-        flat = b.bin("arith.divui", flat, dim);
-    }
-}
-fn index(
-    b: &mut Builder,
-    program: &TensorProgram,
-    axes: &[usize],
-    values: &[ValueId],
-    offset: usize,
-) -> ValueId {
-    let mut index = b.index(0);
-    for a in axes {
-        let dim = b.index(program.axes[*a].dimension as i64);
-        index = b.bin("arith.muli", index, dim);
-        index = b.bin("arith.addi", index, values[*a]);
-    }
-    let offset = b.index(offset as i64);
-    b.bin("arith.addi", index, offset)
+    let Some((&(trips, strides), rest)) = levels.split_first() else {
+        body(b, offsets);
+        return;
+    };
+    b.for_n(trips, |b, iv| {
+        let mut inner = offsets;
+        for x in 0..3 {
+            if strides[x] != 0 {
+                let stride = b.index(strides[x]);
+                let step = b.bin("arith.muli", iv, stride);
+                inner[x] = b.bin("arith.addi", offsets[x], step);
+            }
+        }
+        nest(b, rest, inner, body);
+    });
 }
 
 /// Lower to `name(input, output, scratch)`. Intermediate results are laid out back to
 /// back in `scratch`, which holds [`TensorProgram::scratch_len`] elements and is owned
-/// by the caller, so an invocation performs no allocation.
+/// by the caller, so an invocation performs no allocation. Each step follows the loop
+/// order of its [`weyl_tir::tensor::StepSchedule`] with the lane axis innermost, summing
+/// into the output element in the evaluator's reduction order.
 pub(crate) fn lower(b: &mut Builder, program: &TensorProgram, name: &str) {
     let shapes = program.shapes().expect("validated tensor shapes");
+    let schedules = program.schedules().expect("validated tensor shapes");
     let vector = Type::dyn_memref(Type::F64);
     b.func(
         name,
@@ -51,9 +51,9 @@ pub(crate) fn lower(b: &mut Builder, program: &TensorProgram, name: &str) {
                 offset += program.elements(&tensor.axes).unwrap();
             }
             let mut scratch_offset = 0;
-            let zero = b.index(0);
-            let cell = b.alloca(Type::F64, 1);
-            for (number, (step, shape)) in program.steps.iter().zip(&shapes).enumerate() {
+            for (number, ((step, shape), schedule)) in
+                program.steps.iter().zip(&shapes).zip(&schedules).enumerate()
+            {
                 let (output, output_offset) = if number + 1 == shapes.len() {
                     (args[1], 0)
                 } else {
@@ -61,28 +61,43 @@ pub(crate) fn lower(b: &mut Builder, program: &TensorProgram, name: &str) {
                     scratch_offset += shape.output_len;
                     (args[2], at)
                 };
-                b.for_n(shape.output_len as u64, |b, out| {
-                    let mut values = vec![zero; program.axes.len()];
-                    coordinates(b, program, out, &shape.output.axes, &mut values);
-                    let initial = b.f64(0.);
-                    b.store(initial, cell, zero);
-                    b.for_n(shape.reduction_len as u64, |b, reduced| {
-                        coordinates(b, program, reduced, &shape.reduction, &mut values);
-                        let (left, left_offset) = buffers[step.left];
-                        let (right, right_offset) = buffers[step.right];
-                        let li = index(b, program, &shape.left.axes, &values, left_offset);
-                        let ri = index(b, program, &shape.right.axes, &values, right_offset);
-                        let a = b.load(left, li);
-                        let c = b.load(right, ri);
-                        let product = b.bin("arith.mulf", a, c);
-                        let sum = b.load(cell, zero);
-                        let sum = b.bin("arith.addf", sum, product);
-                        b.store(sum, cell, zero);
+                let strides = [
+                    program.strides(&shape.left.axes),
+                    program.strides(&shape.right.axes),
+                    program.strides(&shape.output.axes),
+                ];
+                let level = |a: usize| -> Level {
+                    (
+                        program.axes[a].dimension as u64,
+                        [0, 1, 2].map(|x| strides[x][a] as i64),
+                    )
+                };
+                let outer: Vec<Level> = schedule
+                    .outer
+                    .iter()
+                    .chain(schedule.row.as_ref().map(|t| &t.axis))
+                    .map(|&a| level(a))
+                    .collect();
+                let lane: Vec<Level> = schedule.lane.iter().map(|t| level(t.axis)).collect();
+                let reduction: Vec<Level> = shape.reduction.iter().map(|&a| level(a)).collect();
+                let (left, left_offset) = buffers[step.left];
+                let (right, right_offset) = buffers[step.right];
+                let start = [left_offset, right_offset, output_offset].map(|o| b.index(o as i64));
+                nest(b, &outer, start, &mut |b, offsets| {
+                    nest(b, &lane, offsets, &mut |b, o| {
+                        let zero = b.f64(0.);
+                        b.store(zero, output, o[2]);
                     });
-                    let sum = b.load(cell, zero);
-                    let at = b.index(output_offset as i64);
-                    let at = b.bin("arith.addi", out, at);
-                    b.store(sum, output, at);
+                    nest(b, &reduction, offsets, &mut |b, offsets| {
+                        nest(b, &lane, offsets, &mut |b, o| {
+                            let a = b.load(left, o[0]);
+                            let c = b.load(right, o[1]);
+                            let product = b.bin("arith.mulf", a, c);
+                            let sum = b.load(output, o[2]);
+                            let sum = b.bin("arith.addf", sum, product);
+                            b.store(sum, output, o[2]);
+                        });
+                    });
                 });
                 buffers.push((output, output_offset));
             }

@@ -1,6 +1,6 @@
 //! `weylc diagram` on the example theory, end to end.
 
-use weyl_egraph::diagram::SearchLimits;
+use weyl_egraph::diagram::{Guidance, SearchLimits, Strategy};
 use weyl_lean::lean::LeanProject;
 use weylc::diagrams::{DiagramOptions, Verdict, render, run};
 
@@ -27,6 +27,13 @@ fn union_find_engine_agrees_and_its_chains_replay() {
     )
     .unwrap();
     assert_eq!(bfs.models, uf.models);
+    assert_eq!(bfs.strategies["four_fold"], Strategy::BinaryMerges);
+    assert_eq!(
+        bfs.strategies["unit_twice"],
+        Strategy::EGraph(Guidance::Position)
+    );
+    assert!(matches!(uf.strategies["four_fold"], Strategy::EGraph(_)));
+    assert!(!bfs.strategies.contains_key("false_unit"));
     assert_eq!(bfs.statements.len(), uf.statements.len());
     for ((name, a, _, _), (_, b, proof, _)) in bfs.statements.iter().zip(&uf.statements) {
         assert_eq!(
@@ -41,6 +48,27 @@ fn union_find_engine_agrees_and_its_chains_replay() {
                 .unwrap();
         }
     }
+}
+
+#[test]
+fn automatic_derivations_follow_the_declared_equations() {
+    let text = "
+theory Products
+object X
+generator times : X X -> X
+rule rotate : (X * times) ; times = (times * X) ; times
+rule assoc : times = times
+theorem forward : (times * X) ; times = (X * times) ; times by rotate
+theorem reverse : (X * times) ; times = (times * X) ; times by rotate
+theorem blocked : (times * X) ; times = (X * times) ; times by assoc
+theorem independent : times * times = (X * X * times) ; (times * X) by assoc
+";
+    let report = run(text, &options(false)).unwrap();
+    for name in ["forward", "reverse", "independent"] {
+        assert_eq!(report.strategies[name], Strategy::BinaryMerges);
+    }
+    assert!(matches!(report.statements[2].1, Verdict::Open { .. }));
+    assert!(report.statements[2].2.is_none());
 }
 
 #[test]

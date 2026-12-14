@@ -39,6 +39,22 @@ mod tests {
     const TORIC_BENCHMARK: &str = include_str!("../../../examples/toric_boundary.weyl");
 
     #[test]
+    fn pauli_rewrites_are_verified_without_an_expansion() {
+        let model = TORIC_BENCHMARK
+            .split_once("expand H_eff")
+            .unwrap()
+            .0
+            .replace("− x Σ_i σˣ_{d_i}", "− x Σ_i σˣ_{d_i} − x Σ_i σˣ_{d_i}");
+        let session = CompileSession::from_source("pauli.weyl", &model);
+        let (raw, _) = session.lower_sir().unwrap();
+        let report = session.run_pipeline().unwrap();
+        let proof = &report.rewrites["model"];
+        assert!(proof.verified);
+        assert!(weyl_egraph::model_cost(&report.sir) < weyl_egraph::model_cost(&raw));
+        weyl_egraph::verify_sir_equivalence(&raw, &report.sir, proof).unwrap();
+    }
+
+    #[test]
     fn full_pipeline_runs_cleanly_on_toric_benchmark() {
         let session = CompileSession::from_source("examples/toric_boundary.weyl", TORIC_BENCHMARK);
         assert_eq!(session.format(), TORIC_BENCHMARK);

@@ -829,8 +829,294 @@ fn emit_loops(
     b.seal_block(exit);
 }
 
+#[derive(Clone, Copy)]
+struct Level {
+    trips: i64,
+    strides: [i64; 3],
+}
+
+/// Base pointers of the left operand, right operand and output, each with a constant
+/// element offset folded into the memory access.
+#[derive(Clone, Copy)]
+struct Place {
+    base: [Value; 3],
+    offset: [i64; 3],
+}
+
+impl Place {
+    fn shifted(self, step: [i64; 3], times: i64) -> Self {
+        let mut offset = self.offset;
+        for x in 0..3 {
+            offset[x] += step[x] * times;
+        }
+        Self { offset, ..self }
+    }
+}
+
+/// Merges adjacent levels the three tensors traverse as one strided run, which keeps
+/// the visiting order.
+fn fused(levels: impl IntoIterator<Item = Level>) -> Vec<Level> {
+    let mut out: Vec<Level> = Vec::new();
+    for level in levels {
+        if level.trips == 1 {
+            continue;
+        }
+        if let Some(last) = out.last_mut()
+            && (0..3).all(|x| last.strides[x] == level.strides[x] * level.trips)
+        {
+            last.trips *= level.trips;
+            last.strides = level.strides;
+            continue;
+        }
+        out.push(level);
+    }
+    out
+}
+
+/// Fully unrolls the innermost levels while their combined trip count stays small.
+fn unrolled(levels: Vec<Level>) -> Vec<(Level, bool)> {
+    let mut inner = 1;
+    let mut flags = vec![false; levels.len()];
+    for (flag, level) in flags.iter_mut().zip(&levels).rev() {
+        if inner * level.trips > 8 {
+            break;
+        }
+        inner *= level.trips;
+        *flag = true;
+    }
+    levels.into_iter().zip(flags).collect()
+}
+
+type Emit<'a> = dyn FnMut(&mut TensorEmitter, &mut FunctionBuilder, Place) + 'a;
+
+struct TensorEmitter {
+    ptr: Type,
+    next: u32,
+    scalar: MemFlags,
+    vector: MemFlags,
+}
+
+impl TensorEmitter {
+    fn var(&mut self, b: &mut FunctionBuilder, ty: Type) -> Variable {
+        let v = Variable::from_u32(self.next);
+        self.next += 1;
+        b.declare_var(v, ty);
+        v
+    }
+
+    fn address(&self, b: &mut FunctionBuilder, place: Place, x: usize, extra: i64) -> (Value, i32) {
+        let bytes = (place.offset[x] + extra) * 8;
+        match i32::try_from(bytes) {
+            Ok(offset) => (place.base[x], offset),
+            Err(_) => (b.ins().iadd_imm(place.base[x], bytes), 0),
+        }
+    }
+
+    fn load(&self, b: &mut FunctionBuilder, ty: Type, place: Place, x: usize, at: i64) -> Value {
+        let (base, offset) = self.address(b, place, x, at);
+        let flags = if ty == types::F64 { self.scalar } else { self.vector };
+        b.ins().load(ty, flags, base, offset)
+    }
+
+    fn store(&self, b: &mut FunctionBuilder, value: Value, place: Place, at: i64, vector: bool) {
+        let (base, offset) = self.address(b, place, 2, at);
+        let flags = if vector { self.vector } else { self.scalar };
+        b.ins().store(flags, value, base, offset);
+    }
+
+    /// `trips` copies of `body`, each advanced by `step` elements: unrolled with constant
+    /// offsets, or a counted loop over strength-reduced pointers.
+    fn repeat(
+        &mut self,
+        b: &mut FunctionBuilder,
+        trips: i64,
+        step: [i64; 3],
+        place: Place,
+        unroll: bool,
+        body: &mut Emit,
+    ) {
+        if trips <= 0 {
+            return;
+        }
+        if trips == 1 || unroll {
+            for i in 0..trips {
+                body(self, b, place.shifted(step, i));
+            }
+            return;
+        }
+        let mut pointers = [None; 3];
+        for x in 0..3 {
+            if step[x] != 0 {
+                let v = self.var(b, self.ptr);
+                let start = match place.offset[x] {
+                    0 => place.base[x],
+                    offset => b.ins().iadd_imm(place.base[x], offset * 8),
+                };
+                b.def_var(v, start);
+                pointers[x] = Some(v);
+            }
+        }
+        let counter = self.var(b, types::I64);
+        let zero = b.ins().iconst(types::I64, 0);
+        b.def_var(counter, zero);
+        let header = b.create_block();
+        let block = b.create_block();
+        let exit = b.create_block();
+        b.ins().jump(header, &[]);
+        b.switch_to_block(header);
+        let i = b.use_var(counter);
+        let more = b.ins().icmp_imm(IntCC::SignedLessThan, i, trips);
+        b.ins().brif(more, block, &[], exit, &[]);
+        b.switch_to_block(block);
+        b.seal_block(block);
+        let mut inner = place;
+        for x in 0..3 {
+            if let Some(v) = pointers[x] {
+                inner.base[x] = b.use_var(v);
+                inner.offset[x] = 0;
+            }
+        }
+        body(self, b, inner);
+        for x in 0..3 {
+            if let Some(v) = pointers[x] {
+                let p = b.use_var(v);
+                let p = b.ins().iadd_imm(p, step[x] * 8);
+                b.def_var(v, p);
+            }
+        }
+        let i = b.use_var(counter);
+        let next = b.ins().iadd_imm(i, 1);
+        b.def_var(counter, next);
+        b.ins().jump(header, &[]);
+        b.seal_block(header);
+        b.switch_to_block(exit);
+        b.seal_block(exit);
+    }
+
+    fn nest(&mut self, b: &mut FunctionBuilder, levels: &[(Level, bool)], place: Place, body: &mut Emit) {
+        match levels.split_first() {
+            None => body(self, b, place),
+            Some((&(level, unroll), rest)) => {
+                self.repeat(b, level.trips, level.strides, place, unroll, &mut |e, b, p| {
+                    e.nest(b, rest, p, body)
+                })
+            }
+        }
+    }
+
+    /// Full blocks of `size` coordinates in a loop, then the remainder block.
+    fn blocks(
+        &mut self,
+        b: &mut FunctionBuilder,
+        place: Place,
+        dim: i64,
+        size: i64,
+        step: [i64; 3],
+        body: &mut dyn FnMut(&mut Self, &mut FunctionBuilder, Place, i64),
+    ) {
+        let stride = step.map(|s| s * size);
+        let full = dim / size;
+        self.repeat(b, full, stride, place, false, &mut |e, b, p| body(e, b, p, size));
+        if dim % size > 0 {
+            body(self, b, place.shifted(stride, full), dim % size);
+        }
+    }
+
+    /// `rows` × `lanes` output elements summed in registers over the reduction levels,
+    /// lanes paired into two-wide vectors.
+    #[allow(clippy::too_many_arguments)]
+    fn tile(
+        &mut self,
+        b: &mut FunctionBuilder,
+        place: Place,
+        rows: i64,
+        lanes: i64,
+        row: [i64; 3],
+        lane: [i64; 3],
+        reduction: &[(Level, bool)],
+    ) {
+        let groups: Vec<(i64, bool)> = (0..lanes).step_by(2).map(|j| (j, j + 1 < lanes)).collect();
+        let zero = b.ins().f64const(0.0);
+        let zeros = b.ins().splat(types::F64X2, zero);
+        let mut sums = Vec::new();
+        for _ in 0..rows {
+            let mut row_sums = Vec::new();
+            for &(_, pair) in &groups {
+                let (ty, init) = if pair { (types::F64X2, zeros) } else { (types::F64, zero) };
+                let v = self.var(b, ty);
+                b.def_var(v, init);
+                row_sums.push(v);
+            }
+            sums.push(row_sums);
+        }
+        self.nest(b, reduction, place, &mut |e, b, p| {
+            let mut operands: [Vec<Vec<Value>>; 2] = [Vec::new(), Vec::new()];
+            for (x, values) in operands.iter_mut().enumerate() {
+                let distinct = if row[x] == 0 { 1 } else { rows };
+                for r in 0..distinct {
+                    let at = r * row[x];
+                    let step = lane[x];
+                    let row_values: Vec<Value> = if step == 0 {
+                        let v = e.load(b, types::F64, p, x, at);
+                        let splat = groups
+                            .iter()
+                            .any(|g| g.1)
+                            .then(|| b.ins().splat(types::F64X2, v));
+                        groups.iter().map(|g| if g.1 { splat.unwrap() } else { v }).collect()
+                    } else {
+                        groups
+                            .iter()
+                            .map(|&(j, pair)| {
+                                let at = at + j * step;
+                                if !pair {
+                                    e.load(b, types::F64, p, x, at)
+                                } else if step == 1 {
+                                    e.load(b, types::F64X2, p, x, at)
+                                } else {
+                                    let low = e.load(b, types::F64, p, x, at);
+                                    let high = e.load(b, types::F64, p, x, at + step);
+                                    let v = b.ins().scalar_to_vector(types::F64X2, low);
+                                    b.ins().insertlane(v, high, 1)
+                                }
+                            })
+                            .collect()
+                    };
+                    values.push(row_values);
+                }
+            }
+            for (r, row_sums) in sums.iter().enumerate() {
+                for (g, &sum) in row_sums.iter().enumerate() {
+                    let left = &operands[0][if operands[0].len() == 1 { 0 } else { r }];
+                    let right = &operands[1][if operands[1].len() == 1 { 0 } else { r }];
+                    let product = b.ins().fmul(left[g], right[g]);
+                    let s = b.use_var(sum);
+                    let s = b.ins().fadd(s, product);
+                    b.def_var(sum, s);
+                }
+            }
+        });
+        for (r, row_sums) in sums.iter().enumerate() {
+            for (&(j, pair), &sum) in groups.iter().zip(row_sums) {
+                let at = r as i64 * row[2] + j * lane[2];
+                let s = b.use_var(sum);
+                if !pair {
+                    self.store(b, s, place, at, false);
+                } else if lane[2] == 1 {
+                    self.store(b, s, place, at, true);
+                } else {
+                    for k in 0..2u8 {
+                        let v = b.ins().extractlane(s, k);
+                        self.store(b, v, place, at + i64::from(k) * lane[2], false);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// JIT-compile a [`TirKernel::Tensor`] contraction program: input tensors back to back,
-/// intermediate results in the scratch buffer, the last result in the output.
+/// intermediate results in the scratch buffer, the last result in the output. Each step
+/// runs its [`weyl_tir::tensor::StepSchedule`].
 pub fn compile_tensor(kernel: &TirKernel) -> Result<CompiledBuffers, JitError> {
     kernel
         .validate_numerical_shape()
@@ -840,23 +1126,24 @@ pub fn compile_tensor(kernel: &TirKernel) -> Result<CompiledBuffers, JitError> {
     };
     let invalid = JitError::InvalidKernel;
     let shapes = program.shapes().map_err(invalid)?;
+    let schedules = program.schedules().map_err(invalid)?;
     let input_len = program.input_len().map_err(invalid)?;
     let output_len = program.output_len().map_err(invalid)?;
     let scratch_len = program.scratch_len().map_err(invalid)?;
     let dims: Vec<i64> = program.axes.iter().map(|a| a.dimension as i64).collect();
-    // Row-major strides of a tensor's axes, by axis id.
-    let strides = |axes: &[usize]| {
-        let mut s = vec![0i64; dims.len()];
-        let mut stride = 1i64;
-        for &a in axes.iter().rev() {
-            s[a] = stride;
-            stride *= dims[a];
-        }
-        s
+    let strides = |axes: &[usize]| -> Vec<i64> {
+        program.strides(axes).into_iter().map(|s| s as i64).collect()
     };
 
     let (module, mut ctx, id, ptr) = buffer_function()?;
-    let mem = MemFlags::trusted();
+    let mut vector = MemFlags::new();
+    vector.set_notrap();
+    let mut emitter = TensorEmitter {
+        ptr,
+        next: 0,
+        scalar: MemFlags::trusted(),
+        vector,
+    };
     let mut fb_ctx = FunctionBuilderContext::new();
     {
         let mut b = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
@@ -866,16 +1153,7 @@ pub fn compile_tensor(kernel: &TirKernel) -> Result<CompiledBuffers, JitError> {
         b.seal_block(entry);
         let p = b.block_params(entry).to_vec();
         let (input, output, scratch) = (p[0], p[1], p[2]);
-        let counters: Vec<Variable> = (0..dims.len())
-            .map(|a| Variable::from_u32(a as u32))
-            .collect();
-        for &v in &counters {
-            b.declare_var(v, types::I64);
-        }
-        let sum = Variable::from_u32(dims.len() as u32);
-        b.declare_var(sum, types::F64);
 
-        // Base pointer of every tensor: inputs, then step results.
         let mut bases = Vec::new();
         let mut offset = 0usize;
         for tensor in &program.inputs {
@@ -892,58 +1170,44 @@ pub fn compile_tensor(kernel: &TirKernel) -> Result<CompiledBuffers, JitError> {
             }
         }
 
-        for (si, (step, shape)) in program.steps.iter().zip(&shapes).enumerate() {
-            let (left_s, right_s, out_s) = (
+        for (si, ((step, shape), schedule)) in
+            program.steps.iter().zip(&shapes).zip(&schedules).enumerate()
+        {
+            let s = [
                 strides(&shape.left.axes),
                 strides(&shape.right.axes),
                 strides(&shape.output.axes),
-            );
-            let (left, right, out) = (
-                bases[step.left],
-                bases[step.right],
-                bases[program.inputs.len() + si],
-            );
-            let outer: Vec<(Variable, i64)> = shape
-                .output
-                .axes
-                .iter()
-                .map(|&a| (counters[a], dims[a]))
-                .collect();
-            let reduction: Vec<(Variable, i64)> = shape
-                .reduction
-                .iter()
-                .map(|&a| (counters[a], dims[a]))
-                .collect();
-            let linear = |b: &mut FunctionBuilder, axes: &[usize], s: &[i64]| {
-                let mut index = b.ins().iconst(types::I64, 0);
-                for &a in axes {
-                    let i = b.use_var(counters[a]);
-                    let term = b.ins().imul_imm(i, s[a]);
-                    index = b.ins().iadd(index, term);
-                }
-                index
+            ];
+            let level = |a: usize| Level {
+                trips: dims[a],
+                strides: [s[0][a], s[1][a], s[2][a]],
             };
-            let (left_axes, right_axes, out_axes) =
-                (&shape.left.axes, &shape.right.axes, &shape.output.axes);
-            emit_loops(&mut b, &outer, &mut |b| {
-                let zero = b.ins().f64const(0.0);
-                b.def_var(sum, zero);
-                emit_loops(b, &reduction, &mut |b| {
-                    let li = linear(b, left_axes, &left_s);
-                    let ri = linear(b, right_axes, &right_s);
-                    let la = element(b, ptr, left, li, 3);
-                    let ra = element(b, ptr, right, ri, 3);
-                    let l = b.ins().load(types::F64, mem, la, 0);
-                    let r = b.ins().load(types::F64, mem, ra, 0);
-                    let product = b.ins().fmul(l, r);
-                    let s = b.use_var(sum);
-                    let s = b.ins().fadd(s, product);
-                    b.def_var(sum, s);
-                });
-                let oi = linear(b, out_axes, &out_s);
-                let oa = element(b, ptr, out, oi, 3);
-                let s = b.use_var(sum);
-                b.ins().store(mem, s, oa, 0);
+            let outer: Vec<(Level, bool)> = fused(schedule.outer.iter().map(|&a| level(a)))
+                .into_iter()
+                .map(|l| (l, false))
+                .collect();
+            let reduction = unrolled(fused(shape.reduction.iter().map(|&a| level(a))));
+            let block = |tile: Option<weyl_tir::tensor::Tile>| {
+                tile.map_or((1, 1, [0; 3]), |t| {
+                    (dims[t.axis], t.size as i64, level(t.axis).strides)
+                })
+            };
+            let (row_dim, m, row) = block(schedule.row);
+            let (lane_dim, n, lane) = block(schedule.lane);
+            let start = Place {
+                base: [
+                    bases[step.left],
+                    bases[step.right],
+                    bases[program.inputs.len() + si],
+                ],
+                offset: [0; 3],
+            };
+            emitter.nest(&mut b, &outer, start, &mut |e, b, p| {
+                e.blocks(b, p, row_dim, m, row, &mut |e, b, p, rows| {
+                    e.blocks(b, p, lane_dim, n, lane, &mut |e, b, p, lanes| {
+                        e.tile(b, p, rows, lanes, row, lane, &reduction)
+                    })
+                })
             });
         }
         b.ins().return_(&[]);
@@ -1534,3 +1798,6 @@ mod tests {
         assert!(compiled.eval_at(&[1.0]).is_err());
     }
 }
+
+#[cfg(test)]
+mod mpo;

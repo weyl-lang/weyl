@@ -97,6 +97,8 @@ pub struct PipelineReport {
     pub hir: HirModule,
     #[serde(skip)]
     pub sir: SirModel,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub rewrites: BTreeMap<smol_str::SmolStr, weyl_egraph::EquivalenceProof>,
     #[serde(skip)]
     pub graph: DeriveGraph,
     #[serde(skip)]
@@ -390,6 +392,7 @@ impl CompileSession {
         Ok(PipelineReport {
             hir: cx.hir,
             sir: cx.sir,
+            rewrites: cx.rewrites,
             graph,
             tir_kernels: cx.tir_kernels,
             series: cx.series,

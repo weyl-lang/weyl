@@ -164,6 +164,21 @@ Set `WEYL_LAPACK_LIB_DIR` for libraries outside the default search path.
 
 Run `weylc help` for the full list.
 
+`weylc diagram examples/lagrangian_algebra.wdiag` selects and reports a proof
+strategy for each goal that survives the model checks. For repeated applications
+of one binary generator it tries to sort the input merge order directly, using
+exchanges and any permitted associativity equation in either orientation.
+All other goals use e-graph search with automatic scoring. The `--egraph`
+option skips direct binary construction.
+
+`weylc run` simplifies Pauli templates with bounded equality saturation before
+scheduling. Each Hamiltonian split is optimized once. An independent normal-form
+check must confirm equivalence, and the candidate must fit within the input's
+template and factor cost. Otherwise the input is retained. The JSON report
+records the verification result and rewrite steps under `pipeline.rewrites`,
+keyed by expansion name or `model` for a model without an expansion.
+`dump-ir --emit sir` and the independent ED oracle use the direct HIR lowering.
+
 `weylc run FILE --order N` limits both cluster and SW expansions. If a comparison
 requests a higher order than the expansion reached, agreement on the computed prefix
 gives `Inconclusive`. A discrepancy in that prefix still fails the comparison.
@@ -412,9 +427,25 @@ The dimensions file specifies the left and right MPS bonds, physical dimension,
 and left and right MPO bonds. The native input concatenates four row-major tensors:
 `left[l,w,k]`, `mpo[w,s,t,v]`, `right[r,v,q]`, and `state[k,t,q]`.
 The result is `y[l,s,r] = sum(left * mpo * right * state)` over `w,k,t,v,q`.
-The generated code first contracts the left environment with the state, then the
-MPO, then the right environment. It allocates and releases intermediate buffers
-within each call and never constructs the dense effective Hamiltonian.
+The planner tries every pairwise contraction order of the four tensors. An
+intermediate keeps only the axes still needed later, so the dense effective
+Hamiltonian is never formed. Coordinate descent over axis permutations chooses each
+intermediate's layout. Every step gets a register tiling: output elements in a
+block of rows by lanes are summed together, with lanes paired into two-wide vectors.
+An operand constant along the lane axis is broadcast, and one without the row axis
+is shared by all rows. A machine model charges loads, arithmetic, loop overhead and
+the add latency of each reduction iteration. The planner minimizes the modeled cost,
+then scratch space. Intermediates live in the caller's scratch buffer.
+
+The Cranelift JIT emits each tiling with strength-reduced pointers and unrolls short
+reductions. Adjacent loops that every tensor traverses as one strided run are
+merged. The MLIR lowering follows the same loop order with the lane axis innermost.
+Every output element is summed in the reduction order of `TensorProgram::evaluate`,
+so all backends agree bit for bit with the reference evaluator. Run
+`cargo test -p weyl-jit-clif --lib --release mpo_contraction_performance -- --ignored --nocapture`
+to time the planned program and the fixed left-environment-first order under the same
+code generator. The output also reports their errors against a direct integer
+contraction on dyadic inputs.
 
 `native.call(0, left + mpo + right + state)` evaluates the action in Python;
 `Kernels.apply` evaluates the same tensor program through the interpreter. A

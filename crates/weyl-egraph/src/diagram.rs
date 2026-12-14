@@ -25,7 +25,8 @@
 //! `MonoidalCategory` per step; in *instance mode* ([`Instance`]) a diagram is
 //! evaluated exactly in a fusion category given by its `F` and `R` symbols.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
 
 use weyl_num::Cyclotomic;
 use weyl_topo::fusion::{FusionData, FusionError, Morphism, Simple};
@@ -966,6 +967,11 @@ pub fn search(
             steps,
         }
     };
+    if limits.max_states == 0 || (limits.max_states == 1 && lhs != rhs) {
+        return Err(SearchFailure::Budget {
+            states: limits.max_states,
+        });
+    }
     if lhs == rhs {
         return Ok(finish(&seen, lhs));
     }
@@ -983,24 +989,237 @@ pub fn search(
             if seen[side].contains_key(&next) {
                 continue;
             }
+            let meets = seen[1 - side].contains_key(&next);
+            if !meets && states >= limits.max_states {
+                return Err(SearchFailure::Budget { states });
+            }
             seen[side].insert(next.clone(), Some((step, current.clone())));
-            if seen[1 - side].contains_key(&next) {
+            if meets {
                 return Ok(finish(&seen, &next));
             }
             states += 1;
-            if states > limits.max_states {
-                return Err(SearchFailure::Budget { states });
-            }
             queues[side].push_back(next);
         }
     }
 }
 
+fn binary_proof(
+    sig: &Signature,
+    rules: &[Rule],
+    allowed: Option<&[usize]>,
+    [start, goal]: [&Diagram; 2],
+    limits: SearchLimits,
+) -> Option<Proof> {
+    let node = start.layers.first()?.node;
+    let Node::Box(g) = node else { return None };
+    let op = sig.generators.get(g)?;
+    if op.dom.len() != 2
+        || op.cod.len() != 1
+        || start.dom != goal.dom
+        || start.layers.len() != goal.layers.len()
+        || start
+            .layers
+            .iter()
+            .chain(&goal.layers)
+            .any(|l| l.node != node)
+    {
+        return None;
+    }
+    let associativity = || {
+        let product = sig.node(node);
+        let left = sig
+            .compose(&sig.whisker(&[], &product, &op.cod), &product)
+            .ok()?;
+        let right = sig
+            .compose(&sig.whisker(&op.cod, &product, &[]), &product)
+            .ok()?;
+        rules.iter().enumerate().find_map(|(id, rule)| {
+            if allowed.is_some_and(|ids| !ids.contains(&id)) {
+                return None;
+            }
+            if rule.lhs == left && rule.rhs == right {
+                Some((id, false))
+            } else if rule.lhs == right && rule.rhs == left {
+                Some((id, true))
+            } else {
+                None
+            }
+        })
+    };
+    let gaps = |d: &Diagram| {
+        let mut remaining: Vec<_> = (1..d.dom.len()).collect();
+        d.layers
+            .iter()
+            .map(|layer| {
+                let i = layer.left.len();
+                (i < remaining.len()).then(|| remaining.remove(i))
+            })
+            .collect::<Option<Vec<_>>>()
+    };
+    let mut order = gaps(start)?;
+    let mut positions: Vec<_> = start.layers.iter().map(|l| l.left.len()).collect();
+    let mut steps = Vec::new();
+    let mut assoc = None;
+    for (dest, gap) in gaps(goal)?.into_iter().enumerate() {
+        let src = dest + order[dest..].iter().position(|&x| x == gap)?;
+        for at in (dest..src).rev() {
+            if steps.len() + 1 >= limits.max_states {
+                return None;
+            }
+            let (a, b) = (positions[at], positions[at + 1]);
+            if a == b || a == b + 1 {
+                let (rule, flipped) = match assoc {
+                    Some(pair) => pair,
+                    None => *assoc.insert(associativity()?),
+                };
+                steps.push(Step::Rule {
+                    rule,
+                    reversed: (a > b) ^ flipped,
+                    at,
+                    left: b,
+                });
+            } else {
+                steps.push(Step::Exchange { at });
+            }
+            let left_first = order[at] < order[at + 1];
+            positions[at] = b + usize::from(left_first);
+            positions[at + 1] = a - usize::from(!left_first);
+            order.swap(at, at + 1);
+        }
+    }
+    let proof = Proof {
+        start: start.clone(),
+        steps,
+    };
+    proof.proves(sig, rules, goal).ok()?;
+    Some(proof)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Guidance {
+    Atg,
+    Position,
+    Diameter,
+}
+
+impl Guidance {
+    fn choose(sig: &Signature, ends: [&Diagram; 2]) -> Self {
+        let both_sides = ends.iter().any(|d| {
+            d.layers.iter().any(|l| !l.left.is_empty())
+                && d.layers.iter().any(|l| !l.right.is_empty())
+        });
+        if !both_sides {
+            return Self::Position;
+        }
+        let [a, b] = ends.map(|d| Self::Atg.profile(sig, d));
+        if a.iter().zip(b).any(|(&x, y)| (x == 6) != (y == 6)) {
+            Self::Atg
+        } else {
+            Self::Diameter
+        }
+    }
+
+    fn profile(self, sig: &Signature, diagram: &Diagram) -> Vec<u8> {
+        let half_perimeter = match self {
+            Self::Atg => [0, 3, 4, 6],
+            Self::Diameter => [0, 3, 4, 5],
+            Self::Position => return Vec::new(),
+        };
+        let mut live: Vec<_> = (0..diagram.dom.len()).collect();
+        let mut visits = vec![0u8; live.len()];
+        for layer in &diagram.layers {
+            let left = layer.left.len();
+            let right = live.len() - layer.right.len();
+            for &wire in &live[..left] {
+                visits[wire] |= 1;
+            }
+            for &wire in &live[right..] {
+                visits[wire] |= 2;
+            }
+            let outputs = match layer.node {
+                Node::Box(g) => sig.generators[g].cod.len(),
+                Node::Braid { .. } => 2,
+            };
+            let first = visits.len();
+            visits.resize(first + outputs, 0);
+            live.splice(left..right, first..visits.len());
+        }
+        for mask in &mut visits {
+            *mask = half_perimeter[*mask as usize];
+        }
+        visits
+    }
+
+    fn distance(self, sig: &Signature, d: &Diagram, goal: &Diagram, target: &[u8]) -> usize {
+        if matches!(self, Self::Position) {
+            return d.layers.len().abs_diff(goal.layers.len())
+                + d.layers
+                    .iter()
+                    .zip(&goal.layers)
+                    .map(|(a, b)| {
+                        a.left.len().abs_diff(b.left.len())
+                            + a.right.len().abs_diff(b.right.len())
+                            + usize::from(a.node != b.node)
+                    })
+                    .sum::<usize>();
+        }
+        let structural = d.layers.len().abs_diff(goal.layers.len())
+            + d.layers
+                .iter()
+                .zip(&goal.layers)
+                .filter(|(a, b)| a != b)
+                .count();
+        let weights = self.profile(sig, d);
+        let geometry: usize = weights
+            .iter()
+            .zip(target)
+            .map(|(a, b)| a.abs_diff(*b) as usize)
+            .sum();
+        structural + geometry + weights.len().abs_diff(target.len()) * 6
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Strategy {
+    BinaryMerges,
+    EGraph(Guidance),
+}
+
+impl std::fmt::Display for Strategy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::BinaryMerges => "direct binary merges",
+            Self::EGraph(Guidance::Position) => "e-graph with layer displacement",
+            Self::EGraph(Guidance::Diameter) => "e-graph with strand diameter",
+            Self::EGraph(Guidance::Atg) => "e-graph with ATG half-perimeter",
+        })
+    }
+}
+
+pub fn search_adaptive(
+    signature: &Signature,
+    rules: &[Rule],
+    allowed: Option<&[usize]>,
+    ends: [&Diagram; 2],
+    limits: SearchLimits,
+    force_egraph: bool,
+) -> (Strategy, Result<Proof, SearchFailure>) {
+    if !force_egraph
+        && limits.max_states > 0
+        && let Some(proof) = binary_proof(signature, rules, allowed, ends, limits)
+    {
+        return (Strategy::BinaryMerges, Ok(proof));
+    }
+    let guidance = Guidance::choose(signature, ends);
+    let result = saturate(signature, rules, allowed, ends, limits, guidance);
+    (Strategy::EGraph(guidance), result.map(|(proof, _)| proof))
+}
+
 /// Union-find saturation search for string-diagram equivalence over DPO rewrites.
 ///
 /// Each node is a *whole* layered diagram (there is no hash-consing of subdiagrams and
-/// no congruence closure: an e-class is a set of whole diagrams proven equal). Rounds
-/// expand every newly discovered diagram by interchange (`Exchange`) and DPO subdiagram
+/// no congruence closure: an e-class is a set of whole diagrams proven equal).
+/// Expand diagrams in order of wire profile distance by interchange (`Exchange`) and DPO subdiagram
 /// replacement (`Rule`) restricted to `allowed`, merging the endpoints in a union-find
 /// and recording each merge as a justification edge. When `lhs` and `rhs` share a
 /// class, the chain is read off the justification forest and checked with
@@ -1014,14 +1233,34 @@ pub fn search_egraph(
     rhs: &Diagram,
     limits: SearchLimits,
 ) -> Result<Proof, SearchFailure> {
+    search_adaptive(signature, rules, allowed, [lhs, rhs], limits, true).1
+}
+
+fn saturate(
+    signature: &Signature,
+    rules: &[Rule],
+    allowed: Option<&[usize]>,
+    ends: [&Diagram; 2],
+    limits: SearchLimits,
+    guidance: Guidance,
+) -> Result<(Proof, usize), SearchFailure> {
+    let [lhs, rhs] = ends;
     if lhs.dom != rhs.dom || signature.codomain(lhs) != signature.codomain(rhs) {
         return Err(SearchFailure::Boundary);
     }
-    if lhs == rhs {
-        return Ok(Proof {
-            start: lhs.clone(),
-            steps: Vec::new(),
+    if limits.max_states == 0 || (limits.max_states == 1 && lhs != rhs) {
+        return Err(SearchFailure::Budget {
+            states: limits.max_states,
         });
+    }
+    if lhs == rhs {
+        return Ok((
+            Proof {
+                start: lhs.clone(),
+                steps: Vec::new(),
+            },
+            1,
+        ));
     }
     let everything: Vec<usize> = (0..rules.len()).collect();
     let allowed = allowed.unwrap_or(&everything);
@@ -1043,72 +1282,81 @@ pub fn search_egraph(
         x
     };
 
-    let mut frontier: Vec<usize> = vec![0, 1];
-    while !frontier.is_empty() {
-        let mut next_frontier = Vec::new();
-        for u in frontier {
-            let cur = diagrams[u].clone();
-            for (step, next) in neighbours(signature, rules, allowed, &cur, limits, max_layers) {
-                let v = if let Some(&existing) = id_of.get(&next) {
-                    existing
+    let mut profiles = None;
+    let mut shallow = VecDeque::from([(0, 1), (1, 0)]);
+    let mut ranked = BinaryHeap::new();
+    while let Some((u, goal)) = shallow
+        .pop_front()
+        .or_else(|| ranked.pop().map(|Reverse((_, id, goal))| (id, goal)))
+    {
+        for (step, next) in neighbours(signature, rules, allowed, &diagrams[u], limits, max_layers)
+        {
+            let v = if let Some(&existing) = id_of.get(&next) {
+                existing
+            } else {
+                if diagrams.len() >= limits.max_states {
+                    return Err(SearchFailure::Budget {
+                        states: diagrams.len(),
+                    });
+                }
+                let id = diagrams.len();
+                diagrams.push(next.clone());
+                id_of.insert(next, id);
+                parent.push(id);
+                edges.push(Vec::new());
+                if u < 2 {
+                    shallow.push_back((id, goal));
                 } else {
-                    if diagrams.len() >= limits.max_states {
-                        return Err(SearchFailure::Budget {
-                            states: diagrams.len(),
-                        });
-                    }
-                    let id = diagrams.len();
-                    diagrams.push(next.clone());
-                    id_of.insert(next, id);
-                    parent.push(id);
-                    edges.push(Vec::new());
-                    next_frontier.push(id);
-                    id
-                };
-                let ru = find(&mut parent, u);
-                let rv = find(&mut parent, v);
-                if ru != rv {
-                    parent[ru] = rv;
-                    edges[u].push((v, step));
-                    edges[v].push((u, step.inverse()));
-                    if find(&mut parent, 0) == find(&mut parent, 1) {
-                        // Extract shortest path from 0 (lhs) to 1 (rhs) in the proof forest.
-                        let mut prev: Vec<Option<(usize, Step)>> = vec![None; diagrams.len()];
-                        let mut visited = vec![false; diagrams.len()];
-                        let mut q = VecDeque::from([0usize]);
-                        visited[0] = true;
-                        while let Some(curr) = q.pop_front() {
-                            if curr == 1 {
-                                break;
-                            }
-                            for &(nb, st) in &edges[curr] {
-                                if !visited[nb] {
-                                    visited[nb] = true;
-                                    prev[nb] = Some((curr, st));
-                                    q.push_back(nb);
-                                }
+                    let targets = profiles
+                        .get_or_insert_with(|| ends.map(|d| guidance.profile(signature, d)));
+                    let score =
+                        guidance.distance(signature, &diagrams[id], ends[goal], &targets[goal]);
+                    ranked.push(Reverse((score, id, goal)));
+                }
+                id
+            };
+            let ru = find(&mut parent, u);
+            let rv = find(&mut parent, v);
+            if ru != rv {
+                parent[ru] = rv;
+                edges[u].push((v, step));
+                edges[v].push((u, step.inverse()));
+                if find(&mut parent, 0) == find(&mut parent, 1) {
+                    // Extract shortest path from 0 (lhs) to 1 (rhs) in the proof forest.
+                    let mut prev: Vec<Option<(usize, Step)>> = vec![None; diagrams.len()];
+                    let mut visited = vec![false; diagrams.len()];
+                    let mut q = VecDeque::from([0usize]);
+                    visited[0] = true;
+                    while let Some(curr) = q.pop_front() {
+                        if curr == 1 {
+                            break;
+                        }
+                        for &(nb, st) in &edges[curr] {
+                            if !visited[nb] {
+                                visited[nb] = true;
+                                prev[nb] = Some((curr, st));
+                                q.push_back(nb);
                             }
                         }
-                        let mut steps = Vec::new();
-                        let mut at = 1usize;
-                        while let Some((p, st)) = prev[at] {
-                            steps.push(st);
-                            at = p;
-                        }
-                        steps.reverse();
-                        let proof = Proof {
-                            start: lhs.clone(),
-                            steps,
-                        };
-                        return match proof.proves(signature, rules, rhs) {
-                            Ok(_) => Ok(proof),
-                            Err(error) => Err(SearchFailure::Unverified { error }),
-                        };
                     }
+                    let mut steps = Vec::new();
+                    let mut at = 1usize;
+                    while let Some((p, st)) = prev[at] {
+                        steps.push(st);
+                        at = p;
+                    }
+                    steps.reverse();
+                    let proof = Proof {
+                        start: lhs.clone(),
+                        steps,
+                    };
+                    return match proof.proves(signature, rules, rhs) {
+                        Ok(_) => Ok((proof, diagrams.len())),
+                        Err(error) => Err(SearchFailure::Unverified { error }),
+                    };
                 }
             }
         }
-        frontier = next_frontier;
     }
     Err(SearchFailure::Exhausted {
         states: diagrams.len(),
@@ -1904,6 +2152,73 @@ theorem four : ((mu * A) ; mu) * A ; mu = A * (A * mu ; mu) ; mu
 theorem two_units : (eta * eta) ; mu = eta
 theorem wrong : A * eta = eta * A
 ";
+
+    #[test]
+    fn geometric_search_preserves_the_proof_boundary() {
+        let theory = parse_theory(MONOID).unwrap();
+        let sig = &theory.signature;
+        let d = parse_diagram(sig, "(mu * A * mu) ; (mu * A) ; mu").unwrap();
+        assert_eq!(Guidance::Atg.profile(sig, &d)[2], 6);
+        let nested = parse_diagram(sig, "(((mu * A) ; mu) * A ; mu) * A ; mu").unwrap();
+        let (strategy, result) = search_adaptive(
+            sig,
+            &theory.rules,
+            Some(&[0]),
+            [&d, &nested],
+            SearchLimits::default(),
+            true,
+        );
+        assert_eq!(strategy, Strategy::EGraph(Guidance::Atg));
+        result.unwrap().proves(sig, &theory.rules, &nested).unwrap();
+        let mu = parse_diagram(sig, "mu").unwrap();
+        let a = sig.identity(&[0]);
+        let four = &theory.theorems[0];
+        let mut lhs = four.lhs.clone();
+        let mut rhs = four.rhs.clone();
+        for _ in 4..8 {
+            lhs = sig.compose(&sig.tensor(&lhs, &a), &mu).unwrap();
+            rhs = sig.compose(&sig.tensor(&a, &rhs), &mu).unwrap();
+        }
+        let prove = |allowed| {
+            search_egraph(
+                sig,
+                &theory.rules,
+                allowed,
+                &lhs,
+                &rhs,
+                SearchLimits {
+                    slack: 0,
+                    max_states: 200,
+                    ..SearchLimits::default()
+                },
+            )
+        };
+        assert!(matches!(
+            prove(Some(&[])),
+            Err(SearchFailure::Exhausted { .. })
+        ));
+        let limited = |max_states| {
+            search_adaptive(
+                sig,
+                &theory.rules,
+                Some(&[0]),
+                [&lhs, &rhs],
+                SearchLimits {
+                    max_states,
+                    ..SearchLimits::default()
+                },
+                false,
+            )
+        };
+        assert!(matches!(limited(21).1, Err(SearchFailure::Budget { .. })));
+        let (strategy, result) = limited(22);
+        assert_eq!(strategy, Strategy::BinaryMerges);
+        assert_eq!(result.unwrap().steps.len(), 21);
+        prove(Some(&[0]))
+            .unwrap()
+            .proves(sig, &theory.rules, &rhs)
+            .unwrap();
+    }
 
     #[test]
     fn layered_form_and_hypergraph() {

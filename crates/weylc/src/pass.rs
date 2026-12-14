@@ -7,7 +7,7 @@ use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use weyl_egraph::SirRewriter;
+use weyl_egraph::{EquivalenceProof, SirRewriter};
 
 use smol_str::SmolStr;
 use weyl_hir::{
@@ -265,6 +265,8 @@ pub struct PassCx {
     pub run_id: String,
     pub hir: HirModule,
     pub sir: SirModel,
+    expansion_models: BTreeMap<SmolStr, SirModel>,
+    pub rewrites: BTreeMap<SmolStr, EquivalenceProof>,
     pub tir_kernels: Vec<TirKernel>,
     pub series: Vec<NamedSeries>,
     pub estimates: Vec<Estimate>,
@@ -282,6 +284,30 @@ pub struct PassCx {
 
 impl PassCx {
     pub fn new(hir: HirModule, sir: SirModel, budget: SessionBudget) -> Self {
+        let deadline =
+            Instant::now().checked_add(std::time::Duration::from_millis(budget.wall_ms()));
+        let mut rewrites = BTreeMap::new();
+        let mut optimize = |name: &str, model: SirModel| {
+            if model.terms.is_empty() {
+                return model;
+            }
+            let (simplified, proof) = SirRewriter::new().simplify(&model);
+            rewrites.insert(SmolStr::new(name), proof);
+            simplified
+        };
+        let mut expansions = hir.items.iter().filter_map(|(_, item)| match item {
+            Item::Expand(e) => Some(e),
+            _ => None,
+        });
+        let primary = expansions.next().map_or("model", |e| e.name.as_str());
+        let sir = optimize(primary, sir);
+        let expansion_models = expansions
+            .filter(|e| e.method == weyl_hir::hir::ExpansionMethod::Pcut)
+            .map(|e| {
+                let model = weyl_hir::lower_sir_for_expand(&hir, &e.name);
+                (e.name.clone(), optimize(&e.name, model))
+            })
+            .collect();
         Self {
             tables: Default::default(),
             prefixes: Default::default(),
@@ -290,14 +316,15 @@ impl PassCx {
             run_id: "r-000001".to_string(),
             hir,
             sir,
+            rewrites,
+            expansion_models,
             tir_kernels: Vec::new(),
             series: Vec::new(),
             estimates: Vec::new(),
             critical: Vec::new(),
             verdicts: Vec::new(),
             telemetry: Vec::new(),
-            deadline: Instant::now()
-                .checked_add(std::time::Duration::from_millis(budget.wall_ms())),
+            deadline,
             budget,
             effective: Vec::new(),
             observables: BTreeMap::new(),
@@ -358,11 +385,11 @@ impl Pass for PcutCoeffsPass {
 
     fn run(&self, node: &mut PassNode, cx: &mut PassCx, p: &Self::Params) -> PassOutcome {
         let t0 = Instant::now();
-        // Canonical templates: the rewrite takes effect only with a proof the trusted
-        // normal-form checker accepted; otherwise `simplify` hands the model back unchanged.
-        let rewriter = SirRewriter::new();
-        let (simplified, proof) = rewriter.simplify(&cx.sir);
-        if let Some(obj) = node.params.as_object_mut() {
+        let name = node.label.strip_suffix("_coeffs").unwrap_or(&node.label);
+        let sir = cx.expansion_models.get(name).unwrap_or(&cx.sir);
+        if let Some(proof) = cx.rewrites.get(name)
+            && let Some(obj) = node.params.as_object_mut()
+        {
             obj.insert(
                 "rewrite_verified".to_string(),
                 serde_json::json!(proof.verified),
@@ -372,10 +399,9 @@ impl Pass for PcutCoeffsPass {
                 serde_json::json!(proof.rules_applied()),
             );
         }
-        cx.sir = simplified;
 
         // What a plan states about the model is checked, never adopted.
-        let derived = sir_delta_q(&cx.sir);
+        let derived = sir_delta_q(sir);
         if let Some(n_set) = &p.n_set
             && weyl_series::canonical_delta_q(n_set) != weyl_series::canonical_delta_q(&derived)
         {
@@ -392,8 +418,8 @@ impl Pass for PcutCoeffsPass {
             allowed_delta_q: derived,
             ..Default::default()
         };
-        match primary_roles(&cx.hir)
-            .map(|roles| weyl_series::cluster::energy_quantum(&cx.sir, &cx.hir.lattice, &roles))
+        match expansion_roles(&cx.hir, name)
+            .map(|roles| weyl_series::cluster::energy_quantum(sir, &cx.hir.lattice, &roles))
         {
             Some(Ok(eps)) => {
                 if let Some(stated) = p.energy_quantum
@@ -426,7 +452,7 @@ impl Pass for PcutCoeffsPass {
             opts.max_order,
             coefficient_cache_dir().as_deref(),
         );
-        let plan = tables.plan(&cx.sir, &opts);
+        let plan = tables.plan(sir, &opts);
         node.state = NodeState::Done;
         let mut rec = TelemetryRecord::done(
             &cx.run_id,
@@ -538,11 +564,9 @@ fn single_var_order(trunc: &Trunc) -> Option<(SmolStr, u32)> {
     Some((var.clone(), trunc.total_order()?.checked_sub(1)?))
 }
 
-/// The roles of the parameters in the program's first single-variable expansion: that
-/// variable expands, the other small parameters are zero, the integers stay symbolic.
-fn primary_roles(hir: &HirModule) -> Option<ParamRoles> {
+fn expansion_roles(hir: &HirModule, name: &str) -> Option<ParamRoles> {
     let (var, zeroed, fixed) = hir.items.iter().find_map(|(_, item)| match item {
-        Item::Expand(e) if e.method == weyl_hir::hir::ExpansionMethod::Pcut => {
+        Item::Expand(e) if e.name == name && e.method == weyl_hir::hir::ExpansionMethod::Pcut => {
             single_var_order(&e.primary_trunc).map(|(var, _)| {
                 let mut zeroed = e.zeroed.clone();
                 zeroed.extend(e.point.iter().map(|(v, _)| v.clone()));
@@ -848,18 +872,7 @@ impl Pass for ClusterEvalPass {
             fixed: (!exp.integers.is_empty()).then(|| exp.integers.clone()),
         };
 
-        // Use `cx.sir` for the primary (first) expansion (preserving any e-graph rewrites
-        // applied to it), and lower a dedicated SIR split for any additional `expand` item.
-        let primary_expand = cx.hir.items.iter().find_map(|(_, item)| match item {
-            Item::Expand(e) => Some(e.name.as_str()),
-            _ => None,
-        });
-        let dedicated_sir = if primary_expand != Some(exp.name.as_str()) {
-            Some(weyl_hir::lower_sir_for_expand(&cx.hir, &exp.name))
-        } else {
-            None
-        };
-        let eval_sir = dedicated_sir.as_ref().unwrap_or(&cx.sir);
+        let eval_sir = cx.expansion_models.get(&exp.name).unwrap_or(&cx.sir);
 
         let deadline = p
             .deadline_ms
