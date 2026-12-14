@@ -89,9 +89,26 @@ pub enum ActionKind {
     LeanTool,
 }
 
-/// Sandboxed action envelope (`weyl.action`).
+fn action_schema_spec(_: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
+    schemars::schema::SchemaObject {
+        instance_type: Some(schemars::schema::InstanceType::String.into()),
+        enum_values: Some(vec![
+            serde_json::Value::String(ACTION_SCHEMA.to_string()),
+            serde_json::Value::String(LEGACY_ACTION_SCHEMA.to_string()),
+        ]),
+        metadata: Some(Box::new(schemars::schema::Metadata {
+            description: Some(format!("Action envelope schema (`{ACTION_SCHEMA}`).")),
+            ..Default::default()
+        })),
+        ..Default::default()
+    }
+    .into()
+}
+
+/// Sandboxed action envelope (`weyl.action/v1`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ActionEnvelope {
+    #[schemars(schema_with = "action_schema_spec")]
     pub schema: String,
     pub kind: ActionKind,
     pub graph: String,

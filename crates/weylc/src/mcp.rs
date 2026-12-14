@@ -527,11 +527,12 @@ impl McpSession {
                 "the action asks for {wall} wall-clock milliseconds; {wall_left} are left"
             )));
         }
-        let cpu_left = self.cpu_ms_left() as f64 / 3_600_000.0;
+        let cpu_left_ms = self.cpu_ms_left();
+        let cpu_left = cpu_left_ms as f64 / 3_600_000.0;
         let cpu = action.budget.cpu_hours.unwrap_or(cpu_left);
         if cpu > cpu_left {
             return Err(Refusal(format!(
-                "the action asks for {cpu} CPU hours; {cpu_left:.3} are left"
+                "the action asks for {cpu} CPU hours; {cpu_left:.6} are left ({cpu_left_ms} ms)"
             )));
         }
         let mem = action.budget.max_mem_gb.unwrap_or(self.budget.max_mem_gb);
@@ -1109,7 +1110,7 @@ pub fn tool_descriptors() -> Vec<Value> {
         ),
         tool(
             "weyl.schedule.submit",
-            "Submit a schedule (passes with parameters) as a weyl.action envelope. Returns the run id and the run's result.",
+            "Submit a schedule (passes with parameters) as a `weyl.action/v1` envelope. For `.weyl` derivation graphs, the full graph executes with plan entries acting as parameter overrides; omitted nodes (such as `oracle.ed`) run with their source defaults. Returns the run id and the run's result.",
             action,
         ),
         tool(

@@ -202,6 +202,20 @@ fn the_tool_surface_is_the_listed_tools_and_none_writes_coefficients() {
     for t in tool_descriptors() {
         assert_eq!(t["inputSchema"]["type"], "object", "{}", t["name"]);
     }
+    let submit_tool = tool_descriptors()
+        .into_iter()
+        .find(|t| t["name"] == "weyl.schedule.submit")
+        .unwrap();
+    assert_eq!(
+        submit_tool["inputSchema"]["properties"]["schema"]["enum"],
+        json!(["weyl.action/v1", "weyl.action"])
+    );
+    assert!(
+        submit_tool["description"]
+            .as_str()
+            .unwrap()
+            .contains("source defaults")
+    );
     let mut s = session();
     assert!(s.call_tool("weyl.kir.write", &json!({})).is_err());
     assert!(s.call_tool("weyl.coeff.set", &json!({})).is_err());
@@ -352,6 +366,11 @@ fn invalid_actions_are_refused_before_anything_runs() {
         )
         .contains("memory")
     );
+    let cpu_err = refused(
+        &mut s,
+        with(&|a| a["budget"] = json!({ "cpu_hours": 1.0001 })),
+    );
+    assert!(cpu_err.contains("CPU hours") && cpu_err.contains("ms)"), "{cpu_err}");
     assert!(refused(&mut s, with(&|a| a["budget"] = json!({ "gpu_hours": 1 }))).contains("action"));
 
     // Nothing was accepted: no run, no action spent.
