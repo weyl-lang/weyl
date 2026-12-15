@@ -29,6 +29,7 @@ use crate::hir::{
 mod action;
 mod fermi;
 mod global;
+pub(crate) mod incremental;
 pub(crate) mod morphism;
 mod pauli;
 mod states;
@@ -98,6 +99,14 @@ pub fn elaborate_with_scaling_proofs(
     file: FileId,
     verify: fn(&str, &str) -> bool,
 ) -> ElaborateResult {
+    elaborate_incremental(root, file, verify, None)
+}
+pub(crate) fn elaborate_incremental(
+    root: &SyntaxNode,
+    file: FileId,
+    verify: fn(&str, &str) -> bool,
+    graph: Option<&mut incremental::ItemGraph>,
+) -> ElaborateResult {
     let cohomology = crate::cohomology_model::analyze(root, file);
     if cohomology.active {
         let module = modular_module(root, &cohomology.orders, |n| {
@@ -133,7 +142,7 @@ pub fn elaborate_with_scaling_proofs(
             },
         };
     }
-    let mut result = elaborate_hamiltonian(root, file, verify);
+    let mut result = elaborate_hamiltonian(root, file, verify, graph);
     if !gauge.diagnostics.is_empty() {
         result.diagnostics.extend(gauge.diagnostics.iter().cloned());
         result.module.gauge = Some(std::sync::Arc::new(gauge));
@@ -145,9 +154,10 @@ fn elaborate_hamiltonian(
     root: &SyntaxNode,
     file: FileId,
     verify: fn(&str, &str) -> bool,
+    graph: Option<&mut incremental::ItemGraph>,
 ) -> ElaborateResult {
     if !crate::expand_model::needs_expansion(root) {
-        return elaborate_core(root, file, verify, Vec::new(), BTreeMap::new());
+        return elaborate_core(root, file, verify, Vec::new(), BTreeMap::new(), graph);
     }
     // High-level constructions are derived forms: expand them to core terms,
     // type-check the expansion with the ordinary rules, and compare with the rules' types.
@@ -159,6 +169,7 @@ fn elaborate_hamiltonian(
         verify,
         expansion.model_names(),
         std::mem::take(&mut expansion.morphisms),
+        None,
     );
     let mut diagnostics = expansion.diagnostics.clone();
     diagnostics.extend(
@@ -180,6 +191,7 @@ fn elaborate_core(
     verify: fn(&str, &str) -> bool,
     expanded_models: Vec<SmolStr>,
     expanded_morphisms: BTreeMap<u32, TheoryMorphism>,
+    graph: Option<&mut incremental::ItemGraph>,
 ) -> ElaborateResult {
     let mut elab = Elaborator {
         verify_scaling: verify,
@@ -224,7 +236,7 @@ fn elaborate_core(
         mode_fields: Vec::new(),
         sites_wrap: std::cell::RefCell::default(),
     };
-    elab.run(root);
+    elab.run(root, graph);
     ElaborateResult {
         module: elab.module,
         diagnostics: elab.diagnostics,
@@ -548,7 +560,7 @@ impl Elaborator {
             .map(|(_, s)| *s)
     }
 
-    fn run(&mut self, root: &SyntaxNode) {
+    fn run(&mut self, root: &SyntaxNode, mut graph: Option<&mut incremental::ItemGraph>) {
         let stmts: Vec<SyntaxNode> = root.children();
 
         // =====================================================================
@@ -750,6 +762,9 @@ impl Elaborator {
         // Pass 2: Structural Disambiguation, Type Synthesis & Global Rules
         // =====================================================================
         let pairs = self.stmt_item_ids.clone();
+        if let Some(g) = graph.as_deref_mut() {
+            g.prepare(self);
+        }
 
         // Stage 2 (structure expansion): strip geometry, then the stabilizer families and the
         // anyon labelling. Families are elaborated once up front so that every generator met
@@ -757,32 +772,36 @@ impl Elaborator {
         self.init_geometry();
         self.init_topological_order();
         self.collect_physical_givens();
-        let diag_mark = self.diagnostics.len();
-        // Only the family templates survive this preliminary elaboration; its expressions
-        // and types (synthesized without a catalog) are discarded.
-        let saved = (
-            self.module.exprs.clone(),
-            self.module.types.clone(),
-            self.module.spans.clone(),
-            self.module.interner.clone(),
-        );
-        for (stmt, item_id_opt) in &pairs {
-            if let Some(item_id) = item_id_opt
-                && stmt.kind() == SyntaxKind::DefineStmt
-                && matches!(&self.module.items[*item_id],
+        if let Some(families) = graph.as_ref().and_then(|g| g.families()) {
+            self.module.families = families;
+        } else {
+            let diag_mark = self.diagnostics.len();
+            // Only the family templates survive this preliminary elaboration; its expressions
+            // and types (synthesized without a catalog) are discarded.
+            let saved = (
+                self.module.exprs.clone(),
+                self.module.types.clone(),
+                self.module.spans.clone(),
+                self.module.interner.clone(),
+            );
+            for (stmt, item_id_opt) in &pairs {
+                if let Some(item_id) = item_id_opt
+                    && stmt.kind() == SyntaxKind::DefineStmt
+                    && matches!(&self.module.items[*item_id],
                     Item::Define(d) if d.index_param.is_some() && d.domain.is_some())
-            {
-                self.elaborate_define(stmt, *item_id);
+                {
+                    self.elaborate_define(stmt, *item_id);
+                }
             }
+            self.diagnostics.truncate(diag_mark);
+            (
+                self.module.exprs,
+                self.module.types,
+                self.module.spans,
+                self.module.interner,
+            ) = saved;
+            self.define_exprs.clear();
         }
-        self.diagnostics.truncate(diag_mark);
-        (
-            self.module.exprs,
-            self.module.types,
-            self.module.spans,
-            self.module.interner,
-        ) = saved;
-        self.define_exprs.clear();
         self.rebuild_catalog();
 
         for (stmt, item_id_opt) in pairs {
@@ -791,7 +810,10 @@ impl Elaborator {
                 SyntaxKind::GivenStmt => {
                     self.elaborate_response_given(item_id, stmt.span(self.file))
                 }
-                SyntaxKind::DefineStmt => self.elaborate_define(&stmt, item_id),
+                SyntaxKind::DefineStmt => match graph.as_deref_mut() {
+                    Some(g) => g.define(self, &stmt, item_id),
+                    None => self.elaborate_define(&stmt, item_id),
+                },
                 SyntaxKind::ExpandStmt => self.elaborate_expand(&stmt, item_id),
                 SyntaxKind::EstimateStmt => self.elaborate_estimate(&stmt, item_id),
                 SyntaxKind::CompareStmt => self.elaborate_compare(&stmt, item_id),

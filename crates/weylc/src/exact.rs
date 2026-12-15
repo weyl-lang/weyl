@@ -18,17 +18,18 @@ use std::collections::BTreeMap;
 use weyl_lean::ir::{Prop, Term, Theorem};
 use weyl_lean::parse::{ParseError, Scope, parse_equations, parse_theorem};
 use weyl_lean::{eval, library};
-use weyl_num::Cyclotomic;
 use weyl_num::solve::decompose::LinearAction;
 use weyl_num::solve::{Component, GroebnerLimits, Poly, PrimeEngine, solve};
+use weyl_num::{Cyclotomic, Rational};
 use weyl_syntax::{DiagCode, Diagnostic, FileId, Span, SyntaxKind, SyntaxNode};
-use weyl_topo::boundary::constructed_boundaries;
-use weyl_topo::{FinGroup, RibbonElement};
+use weyl_topo::boundary::boundary_candidates;
+use weyl_topo::{FinGroup, RibbonElement, RibbonProduct};
 
 /// A `solve` statement after static checking.
 #[derive(Debug, Clone)]
 pub struct SolveStmt {
     pub unknown: String,
+    pub product: RibbonProduct,
     pub group: String,
     pub equations: Vec<Prop>,
     /// `modulo K` or `modulo ⟨…⟩`: the finite group acting on the solutions.
@@ -91,7 +92,7 @@ pub struct ExactProgram {
     /// Declared subgroups with their groups.
     pub subgroups: Vec<(String, String)>,
     /// Declared unknowns with the group of their ribbon algebra.
-    pub unknowns: Vec<(String, String)>,
+    pub unknowns: Vec<(String, String, RibbonProduct)>,
     pub solves: Vec<SolveStmt>,
     pub theorems: Vec<(Theorem, Span)>,
     /// The lattice model over the group parameter, if the program has one.
@@ -265,17 +266,34 @@ pub(crate) fn analyze_with_gauge(
                     out.subgroups
                         .extend(names.into_iter().map(|n| (n, of.trim().to_string())));
                 } else if let Some(algebra) = kind.strip_prefix("unknown coefficients of ") {
-                    let group = algebra
+                    let parsed = algebra
                         .trim()
                         .strip_prefix("Ribbon(")
-                        .and_then(|g| g.strip_suffix(')'));
-                    match group {
-                        Some(g) => out.unknowns.extend(names.into_iter().map(|n| (n, g.trim().to_string()))),
-                        None => out.diagnostics.push(error(
-                            DiagCode::E0374,
-                            span,
-                            format!("unknown coefficients live in a ribbon algebra `Ribbon(G)`, not in `{}`", algebra.trim()),
-                        )),
+                        .and_then(|g| g.strip_suffix(')'))
+                        .and_then(|args| {
+                            let (group, rule) = args.split_once(',').unwrap_or((args, "fixed"));
+                            let product = match rule.trim() {
+                                "fixed" => RibbonProduct::Fixed,
+                                "endpoint" => RibbonProduct::Endpoint,
+                                _ => return None,
+                            };
+                            (!group.trim().is_empty()).then_some((group.trim(), product))
+                        });
+                    if let Some((group, product)) = parsed {
+                        for name in names {
+                            if out.unknowns.iter().any(|(n, _, _)| *n == name) {
+                                out.diagnostics.push(error(
+                                    DiagCode::E0374,
+                                    span,
+                                    format!("duplicate ribbon unknown `{name}`"),
+                                ));
+                            } else {
+                                out.unknowns.push((name, group.to_string(), product));
+                            }
+                        }
+                    } else {
+                        out.diagnostics.push(error(DiagCode::E0374, span,
+                            format!("expected Ribbon(G), Ribbon(G, fixed) or Ribbon(G, endpoint), got `{algebra}`")));
                     }
                 } else {
                     other_names.extend(names);
@@ -303,7 +321,7 @@ pub(crate) fn analyze_with_gauge(
         }
     }
     // `Ribbon(G)` needs a declared group.
-    for (name, group) in &out.unknowns {
+    for (name, group, _) in &out.unknowns {
         if !out.groups.contains(group) {
             let span = statements
                 .iter()
@@ -389,7 +407,8 @@ pub(crate) fn analyze_with_gauge(
                     continue;
                 };
                 let unknown = unknown.trim().to_string();
-                let Some((_, group)) = out.unknowns.iter().find(|(n, _)| *n == unknown).cloned()
+                let Some((_, group, product)) =
+                    out.unknowns.iter().find(|(n, _, _)| *n == unknown).cloned()
                 else {
                     out.diagnostics.push(
                         error(
@@ -471,6 +490,7 @@ pub(crate) fn analyze_with_gauge(
                 }
                 let stmt = SolveStmt {
                     unknown,
+                    product,
                     group,
                     equations,
                     modulo,
@@ -499,7 +519,7 @@ pub(crate) fn analyze_with_gauge(
             _ if out.gauge.active => {}
             _ => {
                 // An unknown may occur in `solve` statements only.
-                for (name, _) in &out.unknowns {
+                for (name, _, _) in &out.unknowns {
                     if mentions(&text, name) {
                         out.diagnostics.push(error(
                             DiagCode::E0374,
@@ -588,11 +608,32 @@ impl Symbolic<'_> {
                 .into_iter()
                 .map(|((g, h), p)| ((g, self.group.multiply(g, h)), p))
                 .collect(),
+            Term::Ground(a) => {
+                let weight = Cyclotomic::from_rational(
+                    self.n,
+                    Rational::new_i64(1, i64::from(order)).expect("group is nonempty"),
+                );
+                let mut out = PolyRibbon::new();
+                for ((g, h), p) in self.term(a)? {
+                    if self.group.commute(g, h) {
+                        let scaled = p.scale(&weight);
+                        for x in 0..order {
+                            self.add(
+                                &mut out,
+                                (self.group.conjugate(g, x), self.group.conjugate(h, x)),
+                                &scaled,
+                            );
+                        }
+                    }
+                }
+                out
+            }
             Term::Mul(a, b) => {
                 let (a, b) = (self.term(a)?, self.term(b)?);
                 let mut out = PolyRibbon::new();
                 for ((g, h), p) in &a {
-                    for ((_, h2), q) in b.range((*g, 0)..=(*g, u32::MAX)) {
+                    let source = self.stmt.product.source(self.group, *g, *h);
+                    for ((_, h2), q) in b.range((source, 0)..=(source, u32::MAX)) {
                         self.add(&mut out, (*g, self.group.multiply(*h, *h2)), &p.mul(q));
                     }
                 }
@@ -1004,7 +1045,7 @@ fn subgroup_choices(
             Term::Sum(s) => {
                 s.inv_card.as_deref() == Some(name) || s.binders.iter().any(|(_, d)| d == name)
             }
-            Term::S(a) | Term::T(a) => uses(a, name),
+            Term::S(a) | Term::T(a) | Term::Ground(a) => uses(a, name),
             Term::Mul(a, b) => uses(a, name) || uses(b, name),
             Term::Label(..) | Term::Vacuum | Term::Unknown(_) => false,
         }
@@ -1194,7 +1235,7 @@ pub fn solve_on(
         .ok_or_else(|| format!("`{instance}` is not a known finite group"))?;
     let n = field(stmt, &group)?;
     let order = group.order;
-    let constructed = constructed_boundaries(&group)?;
+    let candidates = std::cell::OnceCell::new();
     let clause = stmt
         .modulo
         .as_ref()
@@ -1281,6 +1322,18 @@ pub fn solve_on(
             }
         }
         // The constructed boundaries live in Q(ζ_exponent), a subfield of Q(ζ_n).
+        let mut notes = raw.notes.clone();
+        let constructed = if solutions.is_empty() {
+            &[][..]
+        } else {
+            match candidates.get_or_init(|| boundary_candidates(&group, stmt.product)) {
+                Ok(entries) => entries.as_slice(),
+                Err(reason) => {
+                    notes.push(format!("boundary comparison unavailable: {reason}"));
+                    &[]
+                }
+            }
+        };
         let lifted: Vec<(&Vec<u32>, &Vec<u32>, RibbonElement)> = constructed
             .iter()
             .filter_map(|(subgroup, class, element)| {
@@ -1317,7 +1370,7 @@ pub fn solve_on(
             known,
             complete: raw.complete,
             dimension: raw.dimension(),
-            notes: raw.notes.clone(),
+            notes,
         });
     }
     Ok(outcomes)
@@ -1744,8 +1797,8 @@ pub fn render(program: &ExactProgram, report: &ExactReport) -> String {
             }
             let _ = writeln!(
                 out,
-                ": {} unknowns, {} after linear elimination",
-                o.unknowns, o.free_unknowns
+                ": Ribbon({}, {}), {} unknowns, {} after linear elimination",
+                stmt.group, stmt.product, o.unknowns, o.free_unknowns
             );
             let modulo = stmt
                 .modulo
@@ -1757,10 +1810,10 @@ pub fn render(program: &ExactProgram, report: &ExactReport) -> String {
                 o.solutions.len(),
                 o.orbits.len(),
                 if o.complete && o.unresolved == 0 {
-                    "the list is complete".to_string()
+                    "complete for the stated equations".to_string()
                 } else if o.complete && o.irreducible {
                     format!(
-                        "{} further irreducible component(s) are not points over Q(ζ); the decomposition is complete and verified",
+                        "{} further irreducible component(s) are not points over Q(ζ); the equation decomposition is complete and verified",
                         o.unresolved
                     )
                 } else if o.complete {
@@ -1775,14 +1828,25 @@ pub fn render(program: &ExactProgram, report: &ExactReport) -> String {
             for (orbit, known) in o.orbits.iter().zip(&o.known) {
                 let label = match known {
                     Some((subgroup, class)) if class.iter().all(|k| *k == 0) => {
-                        format!("A_H for H = {subgroup:?}")
+                        format!("matches A_H for H = {subgroup:?}")
                     }
                     Some((subgroup, class)) => {
-                        format!("A_H^μ for H = {subgroup:?}, [μ] = {class:?}")
+                        format!("matches A_H^μ for H = {subgroup:?}, [μ] = {class:?}")
                     }
-                    None => "not one of the constructed boundaries A_H^μ".to_string(),
+                    None => "no matching boundary identified".to_string(),
                 };
                 let _ = writeln!(out, "    orbit of {}: {label}", orbit.len());
+                if known.is_none() {
+                    let element = &o.solutions[orbit[0]];
+                    let _ = write!(out, "      representative: {}", stmt.unknown);
+                    if element.is_zero() {
+                        let _ = write!(out, " = 0");
+                    }
+                    for (g, h, c) in element.terms() {
+                        let _ = write!(out, " [{g},{h}]={c}");
+                    }
+                    out.push('\n');
+                }
             }
             let acting = if stmt.modulo.is_some() {
                 "acting elements"

@@ -407,6 +407,8 @@ mod tests {
 
     fn toric_model() -> SirModel {
         SirModel {
+            duality: None,
+            conserved_axes: vec![],
             name: "toric".into(),
             geometry: Geometry {
                 lattice_name: "Λ".into(),

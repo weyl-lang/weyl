@@ -44,7 +44,7 @@ fn crate_layer(name: &str) -> Option<u8> {
         "weyl-cas" | "weyl-series" | "weyl-egraph" => Some(4),
         // Layer 5 · Numerical backend & independent oracle (+ Phase 2/3 backend stubs)
         "weyl-tir" | "weyl-oracle" | "weyl-jit-clif" | "weyl-mlir" | "weyl-neural-rt"
-        | "weyl-ffi" => Some(5),
+        | "weyl-ffi" | "weyl-tilelang" => Some(5),
         // Layer 6 · Orchestration & CLI driver
         "weyl-mcp" | "weyl-lean" | "weylc" => Some(6),
         _ => None,
@@ -60,6 +60,7 @@ fn intra_layer_allowed(from: &str, to: &str) -> bool {
             | ("weyl-oracle", "weyl-tir")
             | ("weyl-jit-clif", "weyl-tir")
             | ("weyl-mlir", "weyl-tir")
+            | ("weyl-tilelang", "weyl-tir")
             | ("weyl-ffi", "weyl-tir")
             | ("weyl-ffi", "weyl-neural-rt")
             | ("weyl-lean", "weyl-mcp")
@@ -316,6 +317,7 @@ fn run_benches(
     let status = std::process::Command::new(env!("CARGO"))
         .current_dir(tree)
         .env("CARGO_TARGET_DIR", target_dir)
+        .env("CARGO_BUILD_BUILD_DIR", target_dir)
         .args(["bench", "--locked", "-p", "weylc", "--bench", "kernel"])
         .status()
         .context("running cargo bench")?;
@@ -452,9 +454,6 @@ fn print_bench_pass(count: usize) {
     );
 }
 
-/// Measure a git reference and the current tree. A suspected regression is measured once
-/// more in reverse order, reusing both build directories. This adds work only on a failing
-/// first round and prevents sequential-run drift from painting identical code red.
 fn bench_gate_git_ref(
     root: &std::path::Path,
     target: &std::path::Path,
@@ -492,14 +491,7 @@ fn bench_gate_git_ref(
         println!("Benchmarking the current tree ...");
         let measured = run_benches(root, &cur_target)?;
         let first = compare_benches(&baseline, &measured, false);
-        if first.is_empty() {
-            print_bench_pass(baseline.len());
-            return Ok(());
-        }
-
-        println!(
-            "Regression candidates were found; repeating in reverse order (current, then reference) ..."
-        );
+        println!("Repeating in reverse order (current, then reference) ...");
         let reverse_measured = run_benches(root, &cur_target)?;
         let reverse_baseline = run_benches(&tree, &base_target)?;
         let reverse = compare_benches(&reverse_baseline, &reverse_measured, false);

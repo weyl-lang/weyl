@@ -5,12 +5,18 @@
 
 #[cfg(feature = "mlir")]
 pub mod aot;
+#[cfg(any(feature = "jit", feature = "mlir"))]
+pub mod calibrate;
 pub mod cohomology_model;
 pub mod control;
 pub mod diagrams;
 pub mod driver;
+#[cfg(feature = "mlir")]
+pub mod evolve;
 pub mod exact;
 pub mod gauge_model;
+#[cfg(feature = "tilelang")]
+pub mod gpu;
 pub mod ibp;
 pub mod lean_tools;
 pub mod mcp;
@@ -142,4 +148,25 @@ expand H_eff ≔ pCUT of H around H₀ to O(x¹⁵)
             assert!(p.params_schema.is_object());
         }
     }
+}
+
+#[cfg(any(feature = "mlir", feature = "tilelang"))]
+pub fn seeded(mut seed: u64, n: usize) -> Vec<f64> {
+    (0..n)
+        .map(|_| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 56) as f64 - 128.) / 128.
+        })
+        .collect()
+}
+
+#[cfg(any(feature = "mlir", feature = "tilelang"))]
+fn strict_agreement(actual: &[f64], expected: &[f64]) -> bool {
+    actual.len() == expected.len()
+        && actual
+            .iter()
+            .zip(expected)
+            .all(|(a, b)| a.is_finite() && b.is_finite() && a.to_bits() == b.to_bits())
 }

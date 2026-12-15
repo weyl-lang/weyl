@@ -9,7 +9,9 @@ use weyl_num::Rational;
 use weyl_types::Err;
 
 pub mod affine;
+pub mod gpu;
 pub mod ibp;
+mod machine;
 pub mod sdp;
 pub mod tensor;
 pub use affine::AffineMap;

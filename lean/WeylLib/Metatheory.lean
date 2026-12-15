@@ -1112,6 +1112,160 @@ theorem region_family_sound {minimum n : Nat} {labels ops : LatticeSizes minimum
     ∀ L, h.Holds ((OpExpr.sum fun c => .sum fun i => (body c).rename (shift L c i)).denote (M L)) :=
   fun L => (region_partition_sum (size L) body index h typed sub (shift L) (equivariant L)).sound (M L)
 
+section SymbolicGeometry
+
+variable {R K Site : Type*} [CommRing R] [StarRing R] [Algebra R A]
+    {d n : Nat} {δ : K → K → ℤˣ}
+
+def stencilRadius (offset : G → Fin d → ℤ) (body : Fin n → OpExpr G) : Nat :=
+  max 1 (Finset.univ.sup fun c => (body c).minimumSize
+    (fun g => Finset.univ.sup fun a => (offset g a).natAbs))
+
+def stableSize (offset : G → Fin d → ℤ) (body : Fin n → OpExpr G) : Nat :=
+  2 * stencilRadius offset body + 1
+
+theorem stencil_bound (offset : G → Fin d → ℤ) (body : Fin n → OpExpr G)
+    (c : Fin n) (g : G) (hg : g ∈ (body c).support id) (a : Fin d) :
+    (offset g a).natAbs ≤ stencilRadius offset body := by
+  let extent := fun g => Finset.univ.sup fun a => (offset g a).natAbs
+  have hc : (body c).minimumSize extent ≤ stencilRadius offset body :=
+    le_trans (Finset.le_sup (f := fun i => (body i).minimumSize extent) (Finset.mem_univ c))
+      (le_max_right _ _)
+  exact (Finset.le_sup (f := fun i => (offset g i).natAbs) (Finset.mem_univ a)).trans
+    (((body c).minimumSize_le extent _).mp hc g hg)
+
+def boundaryProfile (openAxis : Fin d → Bool) (r : Nat) (width : Fin d → Nat)
+    (p : Fin d → Nat) (a : Fin d) : Nat × Nat :=
+  if openAxis a then (min r (p a), min r (width a - p a)) else (r,r)
+
+def transferRow (r w v y : Nat) := if y < r then y else if w-y < r then v-(w-y) else r
+
+theorem transferRow_spec {r w v y : Nat} (hw : 2*r+1 ≤ w) (hv : 2*r+1 ≤ v) (hy : y ≤ w) :
+    transferRow r w v y ≤ v ∧ min r (transferRow r w v y) = min r y ∧
+      min r (v - transferRow r w v y) = min r (w-y) := by
+  unfold transferRow
+  split_ifs <;> omega
+
+theorem region_stability (openAxis : Fin d → Bool) (offset : G → Fin d → ℤ)
+    (body : Fin n → OpExpr G) (w v : Fin d → Nat)
+    (hw : ∀ a, stableSize offset body ≤ w a) (hv : ∀ a, stableSize offset body ≤ v a) :
+    boundaryProfile openAxis (stencilRadius offset body) w '' {p | ∀ a, p a ≤ w a} =
+    boundaryProfile openAxis (stencilRadius offset body) v '' {p | ∀ a, p a ≤ v a} := by
+  have transport (u z : Fin d → Nat) (hu : ∀ a, stableSize offset body ≤ u a)
+      (hz : ∀ a, stableSize offset body ≤ z a) :
+      boundaryProfile openAxis (stencilRadius offset body) u '' {p | ∀ a, p a ≤ u a} ⊆
+      boundaryProfile openAxis (stencilRadius offset body) z '' {p | ∀ a, p a ≤ z a} := by
+    rintro _ ⟨p,hp,rfl⟩
+    let r := stencilRadius offset body
+    have h := fun a => transferRow_spec (r := r) (hu a) (hz a) (show p a ≤ u a from hp a)
+    refine ⟨fun a => transferRow r (u a) (z a) (p a), fun a => (h a).1, ?_⟩
+    funext a
+    simp only [boundaryProfile, r, (h a).2.1, (h a).2.2]
+  exact Set.Subset.antisymm (transport w v hw hv) (transport v w hv hw)
+
+structure JointTyping (sign : G → G → ℤˣ) (site : G → Site)
+    (grade charge rep : G → Submodule R A) (support error : G → Ideal R)
+    (e : OpExpr G) (U V W : Submodule R A) (h : Herm) (region : Set Site) (S I : Ideal R) : Prop where
+  op : OperatorTyping (ε := sign) site grade charge rep e U V W h region
+  rem : HasRemainder support error e S I
+
+variable {site : G → Site} {grade charge rep : G → Submodule R A}
+    {support error : G → Ideal R} {U V W : Submodule R A} {h : Herm}
+    {region : Set Site} {S I : Ideal R}
+
+theorem JointTyping.sum {body : Fin n → OpExpr G}
+    (typed : ∀ i, JointTyping ε site grade charge rep support error (body i) U V W h region S I) :
+    JointTyping ε site grade charge rep support error (.sum body) U V W h region S I := by
+  refine ⟨⟨.sub (.sum fun i => (typed i).op.graded) (iSup_le fun _ => le_rfl),
+    .sub (.sum fun i => (typed i).op.charged) (iSup_le fun _ => le_rfl),
+    .sub (.sum fun i => (typed i).op.represented) (iSup_le fun _ => le_rfl),
+    .sum fun i => (typed i).op.adjoint, ?_⟩,
+    .sub (.sum fun i => (typed i).rem) (iSup_le fun _ => le_rfl) (iSup_le fun _ => le_rfl)⟩
+  exact Set.iUnion_subset fun i => (typed i).op.supported
+
+theorem OpExpr.rename_bind (e : OpExpr G) (shift : G → K) :
+    e.rename shift = e.bind (fun g => .gen (shift g)) := by
+  induction e <;> simp_all [rename, bind]
+
+theorem OpExpr.rename_region (e : OpExpr G) (shift : G → K) (loc : K → Site)
+    (inside : e.support site ⊆ region)
+    (moved : ∀ g, site g ∈ region → loc (shift g) ∈ region) :
+    (e.rename shift).support loc ⊆ region := by
+  induction e with
+  | one => exact Set.empty_subset _
+  | gen g => exact Set.singleton_subset_iff.mpr (moved g (inside (Set.mem_singleton _)))
+  | adj _ ih => exact ih inside
+  | add _ _ ia ib | mul _ _ ia ib =>
+    exact Set.union_subset (ia (Set.subset_union_left.trans inside))
+      (ib (Set.subset_union_right.trans inside))
+  | sum f ih => exact Set.iUnion_subset fun i => ih i ((Set.subset_iUnion _ i).trans inside)
+
+variable {loc : K → Site} {g' q' r' : K → Submodule R A} {s' i' : K → Ideal R}
+
+structure Translation (sign : G → G → ℤˣ) (target : K → K → ℤˣ)
+    (site : G → Site) (loc : K → Site) (region : Set Site)
+    (grade charge rep : G → Submodule R A) (g' q' r' : K → Submodule R A)
+    (support error : G → Ideal R) (s' i' : K → Ideal R) (shift : G → K) : Prop where
+  equivariant : ∀ a b, target (shift a) (shift b) = sign a b
+  localize : ∀ g, site g ∈ region → loc (shift g) ∈ region
+  graded : ∀ g, g' (shift g) ≤ grade g
+  charged : ∀ g, q' (shift g) ≤ charge g
+  represented : ∀ g, r' (shift g) ≤ rep g
+  truncated : ∀ g, s' (shift g) ≤ support g ∧ i' (shift g) ≤ error g
+
+theorem JointTyping.translate {e : OpExpr G}
+    (typed : JointTyping ε site grade charge rep support error e U V W h region S I)
+    (shift : G → K)
+    (t : Translation ε δ site loc region grade charge rep g' q' r' support error s' i' shift) :
+    JointTyping δ loc g' q' r' s' i' (e.rename shift) U V W h region S I := by
+  refine ⟨⟨?_, ?_, ?_, typed.op.adjoint.rename shift t.equivariant,
+    e.rename_region shift loc typed.op.supported t.localize⟩, ?_⟩ <;> rw [OpExpr.rename_bind]
+  · exact typed.op.graded.bind _ fun g => .sub (.gen _) (t.graded g)
+  · exact typed.op.charged.bind _ fun g => .sub (.gen _) (t.charged g)
+  · exact typed.op.represented.bind _ fun g => .sub (.gen _) (t.represented g)
+  · exact typed.rem.bind _ fun g => .sub (.gen _) (t.truncated g).1 (t.truncated g).2
+
+
+theorem uniform_region_typing (openAxis : Fin d → Bool) (offset : G → Fin d → ℤ)
+    (body : Fin n → OpExpr G) (choose : (Fin d → Nat × Nat) → Fin n)
+    (typed : ∀ p : Fin d → Nat, (∀ a, p a ≤ stableSize offset body) →
+      JointTyping ε site grade charge rep support error
+        (body (choose (boundaryProfile openAxis (stencilRadius offset body)
+          (fun _ => stableSize offset body) p))) U V W h region S I)
+    (width : Fin d → Nat) (large : ∀ a, stableSize offset body ≤ width a)
+    {m : Nat} (sites : Fin m → Fin d → Nat) (inside : ∀ i a, sites i a ≤ width a)
+    (shift : Fin m → G → K)
+    (moves : ∀ i, Translation ε δ site loc region grade charge rep g' q' r' support error s' i' (shift i)) :
+    JointTyping δ loc g' q' r' s' i'
+      (.sum fun i => (body (choose (boundaryProfile openAxis (stencilRadius offset body)
+        width (sites i)))).rename (shift i)) U V W h region S I := by
+  apply JointTyping.sum
+  intro i
+  have member : boundaryProfile openAxis (stencilRadius offset body) width (sites i) ∈
+      boundaryProfile openAxis (stencilRadius offset body) width '' {p | ∀ a, p a ≤ width a} :=
+    ⟨sites i, inside i, rfl⟩
+  rw [region_stability openAxis offset body width (fun _ => stableSize offset body)
+    large (fun _ => le_rfl)] at member
+  obtain ⟨p,hp,eq⟩ := member
+  rw [← eq]
+  exact (typed p hp).translate _ (moves i)
+
+theorem JointTyping.sound {N : Type*} [Fintype N] [DecidableEq N]
+    {gr ch rp : K → Submodule R (Matrix N N R)} {X Y Z : Submodule R (Matrix N N R)}
+    {e : OpExpr K} (typed : JointTyping δ loc gr ch rp s' i' e X Y Z h region S I)
+    (M : OperatorModel K (Matrix N N R) δ) (known : K → Matrix N N R)
+    (generators : ∀ g, M.op g ∈ gr g ∧ M.op g ∈ ch g ∧ M.op g ∈ rp g)
+    (bounds : ∀ g a b, known g a b ∈ s' g ∧ M.op g a b - known g a b ∈ i' g)
+    (localOps : Subring (Matrix N N R)) (closed : ∀ x ∈ localOps, star x ∈ localOps)
+    (localGen : ∀ g, loc g ∈ region → M.op g ∈ localOps) :
+    e.denote M ∈ X ∧ e.denote M ∈ Y ∧ e.denote M ∈ Z ∧ h.Holds (e.denote M) ∧
+    e.denote M ∈ localOps ∧ ∀ a b, e.interpret known a b ∈ S ∧
+      e.denote M a b - e.interpret known a b ∈ I := by
+  obtain ⟨x,y,z,adj,inside⟩ := typed.op.sound M generators localOps closed localGen
+  exact ⟨x,y,z,adj,inside,typed.rem.sound known M.op bounds⟩
+
+end SymbolicGeometry
+
 theorem hermProduct_comm (h k : Herm) (s : ℤˣ) :
     hermProduct h k s = hermProduct k h s := by
   rcases Int.units_eq_one_or s with rfl | rfl <;> cases h <;> cases k <;> rfl
@@ -1174,6 +1328,264 @@ theorem square_preserves {g : G} (self : ε g g = 1) {h}
       first | exact .one | exact .sub .one
   | sub | mulGeneral => exact .sub .one
   | gen | add | sum | one | adj => contradiction
+
+section Reconstruction
+
+variable {R Site : Type*} [CommRing R] [StarRing R] [Algebra R A]
+open scoped Pointwise
+
+noncomputable def OpExpr.sectorIndex (σ : G → Submodule R A) : OpExpr G → Submodule R A
+  | .gen g => σ g
+  | .one => 1
+  | .mul x y => x.sectorIndex σ * y.sectorIndex σ
+  | .add x y => x.sectorIndex σ ⊔ y.sectorIndex σ
+  | .sum f => ⨆ i, (f i).sectorIndex σ
+  | .adj x => Submodule.span R (star '' (x.sectorIndex σ : Set A))
+
+theorem HasSector.principal {σ : G → Submodule R A} {x U} (d : HasSector σ x U) :
+    x.sectorIndex σ ≤ U := by
+  induction d with
+  | gen | one => exact le_rfl
+  | mul _ _ ia ib => exact Submodule.mul_le.mpr fun _ hx _ hy => Submodule.mul_mem_mul (ia hx) (ib hy)
+  | add _ _ ia ib => exact sup_le_sup ia ib
+  | sum _ ih => exact iSup_mono ih
+  | adj _ h ih =>
+    apply Submodule.span_le.mpr
+    rintro _ ⟨a, ha, rfl⟩
+    exact h _ (ih ha)
+  | sub _ h ih => exact ih.trans h
+
+theorem OpExpr.sectorDerivation (σ : G → Submodule R A) (x : OpExpr G) :
+    HasSector σ x (x.sectorIndex σ) := by
+  induction x with
+  | gen => exact .gen _
+  | one => exact .one
+  | mul _ _ ia ib => exact .mul ia ib
+  | add _ _ ia ib => exact .add ia ib
+  | sum _ ih => exact .sum ih
+  | adj _ ih => exact .adj ih fun a ha => Submodule.subset_span ⟨a,ha,rfl⟩
+
+noncomputable def OpExpr.bounds (s i : G → Ideal R) : OpExpr G → Ideal R × Ideal R
+  | .gen g => (s g, i g)
+  | .one => (⊤, ⊥)
+  | .mul x y =>
+    let a := x.bounds s i
+    let b := y.bounds s i
+    (a.1 * b.1, mulRemainder a.2 b.2 a.1 b.1)
+  | .add x y => x.bounds s i ⊔ y.bounds s i
+  | .sum f => (⨆ j, ((f j).bounds s i).1, ⨆ j, ((f j).bounds s i).2)
+  | .adj x =>
+    (Ideal.span (star '' ((x.bounds s i).1 : Set R)), Ideal.span (star '' ((x.bounds s i).2 : Set R)))
+
+theorem HasRemainder.principal {s i : G → Ideal R} {x S I} (d : HasRemainder s i x S I) :
+    x.bounds s i ≤ (S,I) := by
+  induction d with
+  | gen | one => exact le_rfl
+  | mul _ _ ia ib => exact ⟨mul_le_mul' ia.1 ib.1, mulRemainder_mono ia.2 ib.2 ia.1 ib.1⟩
+  | add _ _ ia ib => exact ⟨sup_le_sup ia.1 ib.1, sup_le_sup ia.2 ib.2⟩
+  | sum _ ih => exact ⟨iSup_mono fun j => (ih j).1, iSup_mono fun j => (ih j).2⟩
+  | adj _ hs hi ih =>
+    constructor
+    · apply Ideal.span_le.mpr
+      rintro _ ⟨a,ha,rfl⟩
+      exact hs _ (ih.1 ha)
+    · apply Ideal.span_le.mpr
+      rintro _ ⟨a,ha,rfl⟩
+      exact hi _ (ih.2 ha)
+  | sub _ hs hi ih => exact ⟨ih.1.trans hs, ih.2.trans hi⟩
+
+theorem OpExpr.boundDerivation (s i : G → Ideal R) (x : OpExpr G) :
+    HasRemainder s i x (x.bounds s i).1 (x.bounds s i).2 := by
+  induction x with
+  | gen => exact .gen _
+  | one => exact .one
+  | mul _ _ ia ib => exact .mul ia ib
+  | add _ _ ia ib => exact .add ia ib
+  | sum _ ih => exact .sum ih
+  | adj _ ih =>
+    apply HasRemainder.adj ih
+    · exact fun a ha => Ideal.subset_span ⟨a,ha,rfl⟩
+    · exact fun a ha => Ideal.subset_span ⟨a,ha,rfl⟩
+
+def OpExpr.admits (sign : G → G → ℤˣ) : OpExpr G → Herm → Prop
+  | .one | .gen _ => fun h => h = .gen ∨ h = .herm
+  | .adj a => a.admits sign
+  | .mul a b => fun h => h = .gen ∨ ∃ u v t, a.admits sign u ∧ b.admits sign v ∧
+      Exchange sign a b t ∧ h = hermProduct u v t
+  | .add a b => fun h => h = .gen ∨ ∃ u v, a.admits sign u ∧ b.admits sign v ∧ h = hermIntersect u v
+  | .sum f => fun h => h = .gen ∨ ∀ j, (f j).admits sign h
+
+theorem OpExpr.general (sign : G → G → ℤˣ) (a : OpExpr G) : HasHerm sign a .gen := by
+  induction a with
+  | one => exact .sub .one
+  | gen => exact .sub (.gen _)
+  | mul _ _ ia ib => exact .mulGeneral ia ib
+  | add _ _ ia ib => exact .sub (.add ia ib)
+  | adj _ ih => exact .adj ih
+  | sum _ ih => exact .sum ih
+
+theorem HasHerm.infer {x h} (d : HasHerm ε x h) : x.admits ε h := by
+  induction d with
+  | gen | one => exact Or.inr rfl
+  | mul _ _ ex ia ib => exact Or.inr ⟨_,_,_,ia,ib,ex,rfl⟩
+  | mulGeneral => exact Or.inl rfl
+  | add _ _ ia ib => exact Or.inr ⟨_,_,ia,ib,rfl⟩
+  | adj _ ih => exact ih
+  | sum _ ih => exact Or.inr ih
+  | sub _ _ =>
+    suffices ∀ a : OpExpr G, a.admits ε .gen from this _
+    intro a
+    induction a with
+    | adj _ ih => exact ih
+    | _ => exact Or.inl rfl
+
+theorem OpExpr.hermDerivation (x : OpExpr G) {h} (ok : x.admits ε h) : HasHerm ε x h := by
+  induction x generalizing h with
+  | adj _ ih => exact .adj (ih ok)
+  | one => rcases ok with rfl | rfl; exact .sub .one; exact .one
+  | gen => rcases ok with rfl | rfl; exact .sub (.gen _); exact .gen _
+  | mul _ _ ia ib =>
+    rcases ok with rfl | ⟨_,_,_,da,db,ex,rfl⟩
+    · exact .mulGeneral (general _ _) (general _ _)
+    · exact .mul (ia da) (ib db) ex
+  | add _ _ ia ib =>
+    rcases ok with rfl | ⟨_,_,da,db,rfl⟩
+    · exact general _ _
+    · exact .add (ia da) (ib db)
+  | sum _ ih =>
+    rcases ok with rfl | all
+    · exact general _ _
+    · exact .sum fun i => ih i (all i)
+
+structure OperatorContext (G Site R A : Type*) [CommRing R] [StarRing R] [Ring A] [StarRing A]
+    [Algebra R A] where
+  sign : G → G → ℤˣ
+  site : G → Site
+  grade : G → Submodule R A
+  charge : G → Submodule R A
+  rep : G → Submodule R A
+  support : G → Ideal R
+  error : G → Ideal R
+
+variable (Γ : OperatorContext G Site R A) {a b c d : OpExpr G}
+
+structure IndexCheck (x y : OpExpr G) : Prop where
+  graded : y.sectorIndex Γ.grade ≤ x.sectorIndex Γ.grade
+  charged : y.sectorIndex Γ.charge ≤ x.sectorIndex Γ.charge
+  represented : y.sectorIndex Γ.rep ≤ x.sectorIndex Γ.rep
+  errors : y.bounds Γ.support Γ.error ≤ x.bounds Γ.support Γ.error
+  localizes : y.support Γ.site ⊆ x.support Γ.site
+  adjoint : ∀ h, x.admits Γ.sign h → y.admits Γ.sign h
+
+variable {Γ}
+
+theorem IndexCheck.reconstruct {U V W h region S I}
+    (valid : IndexCheck Γ a b)
+    (typed : JointTyping Γ.sign Γ.site Γ.grade Γ.charge Γ.rep Γ.support Γ.error a U V W h region S I) :
+    JointTyping Γ.sign Γ.site Γ.grade Γ.charge Γ.rep Γ.support Γ.error b U V W h region S I := by
+  have le := valid.errors.trans typed.rem.principal
+  exact ⟨⟨.sub (b.sectorDerivation _) (valid.graded.trans typed.op.graded.principal),
+          .sub (b.sectorDerivation _) (valid.charged.trans typed.op.charged.principal),
+          .sub (b.sectorDerivation _) (valid.represented.trans typed.op.represented.principal),
+          b.hermDerivation (valid.adjoint _ typed.op.adjoint.infer),
+          valid.localizes.trans typed.op.supported⟩,
+        .sub (b.boundDerivation _ _) le.1 le.2⟩
+
+theorem IndexCheck.iff_preserves :
+    IndexCheck Γ a b ↔ ∀ U V W h region S I,
+      JointTyping Γ.sign Γ.site Γ.grade Γ.charge Γ.rep Γ.support Γ.error a U V W h region S I →
+      JointTyping Γ.sign Γ.site Γ.grade Γ.charge Γ.rep Γ.support Γ.error b U V W h region S I := by
+  refine ⟨fun ok _ _ _ _ _ _ _ => ok.reconstruct,fun preserves => ?_⟩
+  have principal (h) (d : HasHerm Γ.sign a h) :=
+    preserves (a.sectorIndex Γ.grade) (a.sectorIndex Γ.charge) (a.sectorIndex Γ.rep)
+      h (a.support Γ.site) (a.bounds Γ.support Γ.error).1 (a.bounds Γ.support Γ.error).2
+      ⟨⟨a.sectorDerivation _,a.sectorDerivation _,a.sectorDerivation _,d,Set.Subset.rfl⟩,
+        a.boundDerivation _ _⟩
+  have t := principal .gen (OpExpr.general _ _)
+  exact ⟨t.op.graded.principal,t.op.charged.principal,t.op.represented.principal,
+    t.rem.principal,t.op.supported,fun h ok => (principal h (a.hermDerivation ok)).op.adjoint.infer⟩
+
+theorem IndexCheck.refl (a : OpExpr G) : IndexCheck Γ a a :=
+  ⟨le_rfl,le_rfl,le_rfl,le_rfl,Set.Subset.rfl,fun _ h => h⟩
+
+theorem IndexCheck.adj (ab : IndexCheck Γ a b) : IndexCheck Γ (.adj a) (.adj b) :=
+  ⟨Submodule.span_mono (Set.image_mono ab.graded),
+    Submodule.span_mono (Set.image_mono ab.charged),
+    Submodule.span_mono (Set.image_mono ab.represented),
+    ⟨Ideal.span_mono (Set.image_mono ab.errors.1),Ideal.span_mono (Set.image_mono ab.errors.2)⟩,
+    ab.localizes, ab.adjoint⟩
+
+theorem IndexCheck.add (ab : IndexCheck Γ a b) (cd : IndexCheck Γ c d) :
+    IndexCheck Γ (.add a c) (.add b d) := by
+  refine ⟨sup_le_sup ab.graded cd.graded, sup_le_sup ab.charged cd.charged,
+    sup_le_sup ab.represented cd.represented, sup_le_sup ab.errors cd.errors,
+    Set.union_subset_union ab.localizes cd.localizes, ?_⟩
+  rintro h (rfl | ⟨u,v,hu,hv,rfl⟩)
+  · exact Or.inl rfl
+  · exact Or.inr ⟨u,v,ab.adjoint _ hu,cd.adjoint _ hv,rfl⟩
+
+def KeepsExchange (sign : G → G → ℤˣ) (a c b d : OpExpr G) :=
+  ∀ t, Exchange sign a c t → Exchange sign b d t
+
+theorem IndexCheck.mul (ab : IndexCheck Γ a b) (cd : IndexCheck Γ c d)
+    (signs : KeepsExchange Γ.sign a c b d) : IndexCheck Γ (.mul a c) (.mul b d) := by
+  have prod {U V W Z : Submodule R A} (hu : U ≤ V) (hw : W ≤ Z) : U * W ≤ V * Z :=
+    Submodule.mul_le.mpr fun _ hx _ hy => Submodule.mul_mem_mul (hu hx) (hw hy)
+  refine ⟨prod ab.graded cd.graded, prod ab.charged cd.charged, prod ab.represented cd.represented,
+    ⟨mul_le_mul' ab.errors.1 cd.errors.1,
+     mulRemainder_mono ab.errors.2 cd.errors.2 ab.errors.1 cd.errors.1⟩,
+    Set.union_subset_union ab.localizes cd.localizes, ?_⟩
+  rintro h (rfl | ⟨u,v,t,hu,hv,ex,rfl⟩)
+  · exact Or.inl rfl
+  · exact Or.inr ⟨u,v,t,ab.adjoint _ hu,cd.adjoint _ hv,signs _ ex,rfl⟩
+
+theorem IndexCheck.adjAdj (a : OpExpr G) : IndexCheck Γ (.adj (.adj a)) a := by
+  have sectors (σ : G → Submodule R A) :
+      a.sectorIndex σ ≤ (OpExpr.adj (.adj a)).sectorIndex σ := by
+    intro x hx
+    rw [← star_star x]
+    exact Submodule.subset_span ⟨star x, Submodule.subset_span ⟨x,hx,rfl⟩,rfl⟩
+  have ideals (J : Ideal R) :
+      J ≤ Ideal.span (star '' (Ideal.span (star '' (J : Set R)) : Set R)) := by
+    intro x hx
+    rw [← star_star x]
+    exact Ideal.subset_span ⟨star x, Ideal.subset_span ⟨x,hx,rfl⟩,rfl⟩
+  exact ⟨sectors _,sectors _,sectors _,⟨ideals _,ideals _⟩,Set.Subset.rfl,fun _ h => h⟩
+
+theorem IndexCheck.swap
+    (g : Commute (a.sectorIndex Γ.grade) (b.sectorIndex Γ.grade))
+    (q : Commute (a.sectorIndex Γ.charge) (b.sectorIndex Γ.charge))
+    (r : Commute (a.sectorIndex Γ.rep) (b.sectorIndex Γ.rep))
+    (signs : KeepsExchange Γ.sign a b b a) :
+    IndexCheck Γ (.mul a b) (.mul b a) := by
+  refine ⟨g.eq.ge,q.eq.ge,r.eq.ge,?_,?_,?_⟩
+  · simp only [OpExpr.bounds, mulRemainder, mul_comm, sup_comm]
+    exact le_rfl
+  · simp only [OpExpr.support, Set.union_comm]
+    exact Set.Subset.rfl
+  · rintro h (rfl | ⟨u,v,t,hu,hv,ex,rfl⟩)
+    · exact Or.inl rfl
+    · exact Or.inr ⟨v,u,t,hv,hu,signs _ ex,hermProduct_comm _ _ _⟩
+
+theorem IndexCheck.flatten
+    (split : ∀ t, Exchange Γ.sign (.mul a b) c t →
+      ∃ s u, Exchange Γ.sign a c s ∧ Exchange Γ.sign b c u ∧ t = s * u) :
+    IndexCheck Γ (.mul (.mul a b) c) (.mul a (.mul b c)) := by
+  refine ⟨?_,?_,?_,?_,?_,?_⟩
+  · exact ((OpExpr.mul (.mul a b) c).sectorDerivation _).reassociate.principal
+  · exact ((OpExpr.mul (.mul a b) c).sectorDerivation _).reassociate.principal
+  · exact ((OpExpr.mul (.mul a b) c).sectorDerivation _).reassociate.principal
+  · exact ((OpExpr.mul (.mul a b) c).boundDerivation _ _).reassociate.principal
+  · simp [OpExpr.support, Set.union_assoc]
+  · rintro h (rfl | ⟨u,v,t,hu,hv,ex,rfl⟩)
+    · exact Or.inl rfl
+    obtain ⟨s,w,ac,bc,rfl⟩ := split t ex
+    rcases hu with rfl | ⟨i,j,k,hi,hj,ab,rfl⟩
+    · exact Or.inl rfl
+    · exact (word_flatten_preserves (a.hermDerivation hi) (b.hermDerivation hj)
+        (c.hermDerivation hv) ab ac bc).infer
+
+end Reconstruction
 
 namespace PauliRewrite
 
@@ -1405,6 +1817,106 @@ theorem preservation {x y : WordExpr B X} (steps : Relation.ReflTransGen Step x 
     obtain ⟨v, deps⟩ := step.sound η
     exact ⟨v ▸ ih.type_correct, by rw [← v, ← (step.sound approx).1]; exact ih.truncation,
       deps.trans ih.source_bound⟩
+
+section SourceTyping
+
+variable {R Site : Type*} [CommRing R] [StarRing R] [Algebra R A]
+variable (lit : B → OpExpr G) (leaf : X → OpExpr G)
+    (ctx : OperatorContext G Site R A)
+
+noncomputable def toOperator : WordExpr B X → OpExpr G
+  | .atom a => lit a
+  | .var x => leaf x
+  | .scale n x => .mul (lit (Complex.I ^ n • (1:B))) (toOperator x)
+  | .adj x => .adj (toOperator x)
+  | .mul x y => .mul (toOperator x) (toOperator y)
+  | .bracket anti x y =>
+    let a := toOperator x
+    let b := toOperator y
+    .add (.mul a b) (.mul (lit (if anti then 1 else -1)) (.mul b a))
+
+theorem toOperator_interpret (value : G → B) (constants : ∀ a, (lit a).interpret value = a)
+    (e : WordExpr B X) :
+    (e.toOperator lit leaf).interpret value = e.eval (fun x => (leaf x).interpret value) := by
+  induction e with
+  | var => rfl
+  | atom a => exact constants a
+  | scale _ _ ih => simp [toOperator, OpExpr.interpret, constants, ih, eval, Algebra.smul_mul_assoc]
+  | mul _ _ ia ib => exact congrArg₂ (· * ·) ia ib
+  | adj _ ih => exact congrArg star ih
+  | bracket anti _ _ ia ib =>
+    cases anti <;> simp [toOperator, OpExpr.interpret, constants, ia, ib, eval, PauliRewrite.bracket, sub_eq_add_neg]
+
+inductive Checked : WordExpr B X → WordExpr B X → Prop where
+  | relation {x y} : Step x y →
+      IndexCheck ctx (x.toOperator lit leaf) (y.toOperator lit leaf) → Checked x y
+  | refl (x) : Checked x x
+  | adj {x y} : Checked x y → Checked (.adj x) (.adj y)
+  | scale {x y} (n) : Checked x y →
+      KeepsExchange ctx.sign (lit (Complex.I ^ n • (1:B))) (x.toOperator lit leaf)
+        (lit (Complex.I ^ n • (1:B))) (y.toOperator lit leaf) →
+      Checked (.scale n x) (.scale n y)
+  | mul {x y u v} : Checked x y → Checked u v →
+      KeepsExchange ctx.sign (x.toOperator lit leaf) (u.toOperator lit leaf)
+        (y.toOperator lit leaf) (v.toOperator lit leaf) →
+      Checked (.mul x u) (.mul y v)
+  | bracket {x y u v} (anti : Bool) : Checked x y → Checked u v →
+      KeepsExchange ctx.sign (x.toOperator lit leaf) (u.toOperator lit leaf)
+        (y.toOperator lit leaf) (v.toOperator lit leaf) →
+      KeepsExchange ctx.sign (u.toOperator lit leaf) (x.toOperator lit leaf)
+        (v.toOperator lit leaf) (y.toOperator lit leaf) →
+      KeepsExchange ctx.sign (lit (if anti then 1 else -1)) (.mul (u.toOperator lit leaf) (x.toOperator lit leaf))
+        (lit (if anti then 1 else -1)) (.mul (v.toOperator lit leaf) (y.toOperator lit leaf)) →
+      Checked (.bracket anti x u) (.bracket anti y v)
+
+variable {lit leaf ctx}
+
+theorem Checked.adjAdj (x : WordExpr B X) :
+    Checked lit leaf ctx (.adj (.adj x)) x :=
+  .relation (.adjAdj x) (.adjAdj _)
+
+theorem Checked.flatten (x y z : WordExpr B X)
+    (split : ∀ t, Exchange ctx.sign (.mul (x.toOperator lit leaf) (y.toOperator lit leaf))
+      (z.toOperator lit leaf) t →
+      ∃ s u, Exchange ctx.sign (x.toOperator lit leaf) (z.toOperator lit leaf) s ∧
+        Exchange ctx.sign (y.toOperator lit leaf) (z.toOperator lit leaf) u ∧ t = s * u) :
+    Checked lit leaf ctx (.mul (.mul x y) z) (.mul x (.mul y z)) :=
+  .relation (.flatten x y z) (.flatten split)
+
+theorem Checked.swap (a b : B) (comm : Commute a b)
+    (graded : Commute ((lit a).sectorIndex ctx.grade) ((lit b).sectorIndex ctx.grade))
+    (charged : Commute ((lit a).sectorIndex ctx.charge) ((lit b).sectorIndex ctx.charge))
+    (represented : Commute ((lit a).sectorIndex ctx.rep) ((lit b).sectorIndex ctx.rep))
+    (signs : KeepsExchange ctx.sign (lit a) (lit b) (lit b) (lit a)) :
+    Checked lit leaf ctx (.mul (.atom a) (.atom b)) (.mul (.atom b) (.atom a)) :=
+  .relation (.swap a b comm) (.swap graded charged represented signs)
+
+theorem Checked.infer {x y : WordExpr B X} (step : Checked lit leaf ctx x y) :
+    Step x y ∧ IndexCheck ctx (x.toOperator lit leaf) (y.toOperator lit leaf) := by
+  induction step with
+  | relation rule indices => exact ⟨rule,indices⟩
+  | refl => exact ⟨.refl _,.refl _⟩
+  | adj _ ih => exact ⟨.adjCtx ih.1,ih.2.adj⟩
+  | scale n _ sign ih => exact ⟨.scaleCtx n ih.1,(IndexCheck.refl _).mul ih.2 sign⟩
+  | mul _ _ sign ia ib => exact ⟨.mulCtx ia.1 ib.1,ia.2.mul ib.2 sign⟩
+  | bracket anti _ _ xy yx phase ia ib =>
+    exact ⟨.bracketCtx anti ia.1 ib.1,
+      (ia.2.mul ib.2 xy).add ((IndexCheck.refl _).mul (ib.2.mul ia.2 yx) phase)⟩
+
+theorem subject_reduction {x y : WordExpr B X} {U V W h region S I}
+    (steps : Relation.ReflTransGen (Checked lit leaf ctx) x y)
+    (typed : JointTyping ctx.sign ctx.site ctx.grade ctx.charge ctx.rep ctx.support ctx.error
+      (x.toOperator lit leaf) U V W h region S I) :
+    JointTyping ctx.sign ctx.site ctx.grade ctx.charge ctx.rep ctx.support ctx.error
+      (y.toOperator lit leaf) U V W h region S I ∧ y.inputs ⊆ x.inputs ∧ ∀ η, x.eval η = y.eval η := by
+  induction steps with
+  | refl => exact ⟨typed,Set.Subset.rfl,fun _ => rfl⟩
+  | tail _ step ih =>
+    obtain ⟨rule,check⟩ := step.infer
+    exact ⟨check.reconstruct ih.1, (rule.sound (fun _ => 0)).2.trans ih.2.1,
+      fun η => (ih.2.2 η).trans (rule.sound η).1⟩
+
+end SourceTyping
 
 end WordExpr
 

@@ -152,7 +152,7 @@ fn comparison_without_an_oracle_stays_undecided() {
         .expect("the comparison was scheduled");
     assert_eq!(report.status(), "inconclusive");
     assert!(
-        matches!(verdict, weyl_oracle::Verdict::Inconclusive { reason } if reason.contains("no oracle"))
+        matches!(verdict, weyl_oracle::Verdict::Inconclusive { reason,.. } if reason.contains("no oracle"))
     );
 }
 

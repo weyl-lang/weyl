@@ -646,6 +646,10 @@ pub enum EpiSource {
     NeuralPotential {
         model: String,
     },
+    FloatingPoint {
+        input: String,
+        accumulation: String,
+    },
     External(String),
     /// Continuum extrapolation without a proof of convergence.
     ScalingLimit,
@@ -730,6 +734,10 @@ impl fmt::Display for EpiKind {
                 EpiSource::MonteCarlo { samples } => format!("MonteCarlo({samples})"),
                 EpiSource::NeuralPotential { model } => format!("Neural({model})"),
                 EpiSource::ScalingLimit => "ScalingLimit".to_string(),
+                EpiSource::FloatingPoint {
+                    input,
+                    accumulation,
+                } => format!("Roundoff({input},{accumulation})"),
                 EpiSource::External(name) => name.clone(),
             })
             .collect();

@@ -123,12 +123,28 @@ impl OracleDiag {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InconclusiveCause {
+    ManifoldDimension,
+    SymmetryCoverage,
+    ExpansionOrder,
+    FootprintLimit,
+    MissingInput,
+    ResourceLimit,
+    Unsupported,
+    Arithmetic,
+    Comparison,
+}
 /// Direct oracle judgment (no attached certificates).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Verdict {
     Pass,
     Fail(OracleDiag),
-    Inconclusive { reason: String },
+    Inconclusive {
+        cause: InconclusiveCause,
+        reason: String,
+    },
 }
 
 impl Verdict {
@@ -314,17 +330,20 @@ impl Oracle for FreeFermionOracle {
                 }
                 Claim::ExactDiagonalization { .. } => {
                     return Verdict::Inconclusive {
+                        cause: crate::InconclusiveCause::Unsupported,
                         reason: "claim is not a free-fermion comparison".to_string(),
                     };
                 }
             };
         let TirKernel::SeriesTable { coeffs, .. } = series else {
             return Verdict::Inconclusive {
+                cause: crate::InconclusiveCause::Unsupported,
                 reason: "expected TirKernel::SeriesTable".to_string(),
             };
         };
         if coeffs.is_empty() {
             return Verdict::Inconclusive {
+                cause: crate::InconclusiveCause::Unsupported,
                 reason: "the series has no coefficients to compare".to_string(),
             };
         }
@@ -459,7 +478,13 @@ impl EdOracle {
     ) -> (Verdict, Option<protocol::EdReport>) {
         match Self::ed_claim(claim) {
             Ok(ed_claim) => protocol::check_ed(&ed_claim, budget),
-            Err(reason) => (Verdict::Inconclusive { reason }, None),
+            Err(reason) => (
+                Verdict::Inconclusive {
+                    cause: crate::InconclusiveCause::Unsupported,
+                    reason,
+                },
+                None,
+            ),
         }
     }
 
@@ -473,7 +498,13 @@ impl EdOracle {
     ) -> (Verdict, Option<protocol::EdReport>) {
         match Self::ed_claim(claim) {
             Ok(ed_claim) => cache.check(&ed_claim, budget, work),
-            Err(reason) => (Verdict::Inconclusive { reason }, None),
+            Err(reason) => (
+                Verdict::Inconclusive {
+                    cause: crate::InconclusiveCause::Unsupported,
+                    reason,
+                },
+                None,
+            ),
         }
     }
 
@@ -493,7 +524,13 @@ impl EdOracle {
     ) -> (Verdict, Option<protocol::EdReport>) {
         match Self::ed_claim(claim) {
             Ok(ed_claim) => protocol::check_ed_external(&ed_claim, budget, external),
-            Err(reason) => (Verdict::Inconclusive { reason }, None),
+            Err(reason) => (
+                Verdict::Inconclusive {
+                    cause: crate::InconclusiveCause::Unsupported,
+                    reason,
+                },
+                None,
+            ),
         }
     }
 }

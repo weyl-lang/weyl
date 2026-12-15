@@ -547,6 +547,7 @@ mod tests {
         let computed = crate::lower::lower_with_options(
             &named,
             crate::lower::LoweringOptions {
+                tensor_plan: None,
                 matvec_order: crate::lower::MatVecOrder::RowsFirst,
                 permutation: crate::lower::PermutationStorage::Compute,
             },

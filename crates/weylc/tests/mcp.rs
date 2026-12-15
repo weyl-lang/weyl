@@ -111,6 +111,18 @@ fn ibp_session_selects_a_pivot_plan_and_replays_the_fixed_input() {
     session.log_to(Box::new(log.clone())).unwrap();
     let graph = session.call_tool("weyl.graph.inspect", &json!({})).unwrap();
     assert_eq!(graph["ibp"]["integrals"], json!(["I1", "I2", "I3", "I4"]));
+    let preview = session
+        .call_tool(
+            "weyl.query",
+            &json!({"kind":"plan_preview","node":"ibp.reduce","params":{
+                "pivot_weights":{"incidence":1,"complexity":0}
+            }}),
+        )
+        .unwrap();
+    assert_eq!(
+        preview["estimate"]["pivot_order"],
+        json!(["I4", "I1", "I2", "I3"])
+    );
     let passes = session.call_tool("weyl.passes.list", &json!({})).unwrap();
     assert!(
         passes["passes"]
@@ -178,7 +190,6 @@ fn call(session: &mut McpSession, id: u32, name: &str, args: Value) -> Value {
 
 #[test]
 fn the_tool_surface_is_the_listed_tools_and_none_writes_coefficients() {
-    // The seven sandbox tools, then the four proof-search tools.
     let names: Vec<String> = tool_descriptors()
         .iter()
         .map(|t| t["name"].as_str().unwrap().to_string())
@@ -186,6 +197,7 @@ fn the_tool_surface_is_the_listed_tools_and_none_writes_coefficients() {
     assert_eq!(
         names,
         [
+            "weyl.query",
             "weyl.graph.inspect",
             "weyl.ir.stats",
             "weyl.passes.list",
@@ -193,6 +205,12 @@ fn the_tool_surface_is_the_listed_tools_and_none_writes_coefficients() {
             "weyl.run.telemetry",
             "weyl.rewrite.propose",
             "weyl.budget.status",
+            "weyl.workspace",
+            "weyl.check",
+            "weyl.run",
+            "weyl.diagram",
+            "weyl.theorem",
+            "weyl.replay",
             "lean_goal_state",
             "lean_apply_tactic",
             "lean_search_lemma",
@@ -268,7 +286,7 @@ async fn stdio_transport_speaks_json_rpc() {
     )
     .await;
     let listed = recv(&mut reader).await;
-    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 11);
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 18);
 
     send(
         &mut writer,
@@ -370,7 +388,10 @@ fn invalid_actions_are_refused_before_anything_runs() {
         &mut s,
         with(&|a| a["budget"] = json!({ "cpu_hours": 1.0001 })),
     );
-    assert!(cpu_err.contains("CPU hours") && cpu_err.contains("ms)"), "{cpu_err}");
+    assert!(
+        cpu_err.contains("CPU hours") && cpu_err.contains("ms)"),
+        "{cpu_err}"
+    );
     assert!(refused(&mut s, with(&|a| a["budget"] = json!({ "gpu_hours": 1 }))).contains("action"));
 
     // Nothing was accepted: no run, no action spent.
@@ -594,5 +615,143 @@ fn lean_tools_respect_session_budget_without_invoking_lean() {
     assert!(
         err.contains("used up"),
         "expected budget refusal before Lean runs, got: {err}"
+    );
+}
+
+#[test]
+fn queries_leave_replay_and_subgraph_execution_unchanged() {
+    let mut queried = session();
+    let mut direct = session();
+    let log = Shared::default();
+    queried.log_to(Box::new(log.clone())).unwrap();
+    let bytes = log.0.lock().unwrap().clone();
+    let sir = queried
+        .call_tool("weyl.graph.inspect", &json!({"templates":true}))
+        .unwrap()["sir"]
+        .clone();
+    let check = queried
+        .call_tool(
+            "weyl.query",
+            &json!({"kind":"rewrite_check","candidate":sir}),
+        )
+        .unwrap();
+    assert_eq!(check["accepted"], true, "{check}");
+    let (_, proof) =
+        weyl_egraph::SirRewriter::new().simplify(&serde_json::from_value(sir).unwrap());
+    let checked = queried
+        .call_tool(
+            "weyl.query",
+            &json!({"kind":"rewrite_check","candidate":{"simplify":true}}),
+        )
+        .unwrap();
+    assert_eq!(checked["rules"], json!(proof.steps), "{checked}");
+    assert_eq!(checked["remarks"], json!(proof.remarks));
+    let preview = queried
+        .call_tool(
+            "weyl.query",
+            &json!({"kind":"plan_preview","node":"oracle.ed","params":{"size_l":4,"height_w":2}}),
+        )
+        .unwrap();
+    assert_eq!(
+        preview["estimate"]["hilbert_dimension"],
+        1 << 24,
+        "{preview}"
+    );
+    assert_eq!(*log.0.lock().unwrap(), bytes);
+    let plan = json!({"schema":"weyl.action","kind":"schedule.submit","graph":queried.graph_id(),"targets":["pcut.coeffs"],"plan":[{"node":"pcut.coeffs","params":{"max_order":2}}],"budget":{}});
+    for s in [&mut queried, &mut direct] {
+        s.call_tool("weyl.schedule.submit", &plan).unwrap();
+    }
+    let run = &queried.runs()[0];
+    assert_eq!(run.result_sha256, direct.runs()[0].result_sha256);
+    assert!(run.telemetry.iter().all(|r| r.node == "pcut.coeffs"));
+    assert!(replay(log.0.lock().unwrap().as_slice()).unwrap()[0].matches);
+}
+
+#[test]
+fn workspace_keeps_logs_and_runs_per_input_and_replays_statelessly() {
+    let mut s = session();
+    let initial = s.graph_id().to_owned();
+    let plan = json!({"schema":"weyl.action","kind":"schedule.submit","graph":initial,"targets":["pcut.coeffs"],"plan":[{"node":"pcut.coeffs","params":{"max_order":2}}],"budget":{}});
+    s.call_tool("weyl.schedule.submit", &plan).unwrap();
+    let log = s
+        .call_tool("weyl.workspace", &json!({"operation":"log"}))
+        .unwrap();
+    let other=s.call_tool("weyl.workspace",&json!({"operation":"load","files":{"another.weyl":"model Another\n"},"active":"another.weyl"})).unwrap();
+    assert_eq!(other["files"]["toric_boundary.weyl"]["runs"], 1);
+    assert!(s.runs().is_empty());
+    let stateless = s.call_tool("weyl.replay", &log).unwrap();
+    let (_, doc) =
+        weylc::mcp::replay_evidence(log["jsonl"].as_str().unwrap().as_bytes(), None).unwrap();
+    assert_eq!(stateless["evidence"], doc);
+    assert!(doc["runs"][0]["selected_plan_sha256"].is_string());
+    assert_eq!(
+        s.call_tool("weyl.check", &json!({"source":TORIC})).unwrap()["ok"],
+        true
+    );
+    assert!(s.runs().is_empty());
+    s.call_tool(
+        "weyl.workspace",
+        &json!({"operation":"select","name":"toric_boundary.weyl"}),
+    )
+    .unwrap();
+    assert_eq!(s.graph_id(), initial);
+    assert_eq!(s.runs()[0].result, stateless["results"][0]);
+}
+
+#[cfg(feature = "mlir")]
+#[test]
+fn queries_follow_selected_kernels() {
+    use weyl_tir::{SectorBasis, TirKernel, tensor::MpoApply};
+    let tensor = MpoApply {
+        left_bond: 1,
+        right_bond: 1,
+        physical: 2,
+        mpo_left: 1,
+        mpo_right: 1,
+    }
+    .program()
+    .unwrap();
+    let kernels = [
+        TirKernel::MatVec {
+            basis: SectorBasis::full(1),
+            terms: vec![],
+            precision: Default::default(),
+        },
+        TirKernel::Tensor(tensor),
+    ];
+    let mut s = McpSession::new(
+        "mixed.json",
+        &serde_json::to_string(&kernels).unwrap(),
+        SessionBudget::default(),
+    )
+    .unwrap();
+    let passes = s
+        .call_tool("weyl.passes.list", &json!({"kernels":[1]}))
+        .unwrap()
+        .to_string();
+    assert!(
+        passes.contains("tensor_plan")
+            && !passes.contains("matvec_order")
+            && !passes.contains("permutation")
+    );
+    let preview=s.call_tool("weyl.query",&json!({"kind":"plan_preview","node":"aot.optimize","params":{"kernels":[0,1],"search":{"machine_profile":weyl_tir::tensor::MachineProfile::default(),"workloads":[{"kernel":0,"seed":1},{"kernel":1,"seed":2}],"objective":"execution_time","repetitions":10,"wall_seconds":30}}})).unwrap();
+    assert_eq!(
+        preview["reason"], "machine search requires one tensor kernel",
+        "{preview}"
+    );
+    let plan = s
+        .call_tool(
+            "weyl.query",
+            &json!({"kind":"plan_preview","node":"tensor.replan","params":{}}),
+        )
+        .unwrap();
+    let explain = s
+        .call_tool("weyl.query", &json!({"kind":"explain_decision"}))
+        .unwrap();
+    assert!(plan["estimate"][0]["step_schedules"].is_array(), "{plan}");
+    assert_eq!(
+        plan["estimate"][0]["step_schedules"], explain["schedules"][0]["selected"],
+        "{explain}"
     );
 }

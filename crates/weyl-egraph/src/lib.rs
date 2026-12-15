@@ -16,7 +16,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use smol_str::SmolStr;
 use weyl_canonical::Phase;
 use weyl_hir::query::{poly_add, poly_scale};
-use weyl_hir::{LocalFactor, LocalOp, ParamPoly, SirModel, TermTemplate};
+use weyl_hir::{LocalFactor, LocalOp, ParamPoly, TermTemplate};
+pub use weyl_hir::{SirModel, sir::Duality};
 use weyl_num::Rational;
 use weyl_types::{GradeSet, PauliGrade};
 
@@ -26,9 +27,16 @@ pub use proof::{
     RewriteRejection, TypeMismatchCounterexample, normal_form, verify_sir_equivalence,
 };
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RewriteRemark {
+    pub rule: String,
+    pub template: String,
+    pub reason: String,
+}
 /// Deterministic SIR rewriter.
 #[derive(Debug, Default, Clone)]
 pub struct SirRewriter {
+    pub priority: Vec<String>,
     pub limits: Limits,
 }
 
@@ -63,7 +71,10 @@ impl SirRewriter {
     }
 
     pub fn with_limits(limits: Limits) -> Self {
-        Self { limits }
+        Self {
+            limits,
+            priority: vec![],
+        }
     }
 
     /// Simplify `model`, returning the cheapest equivalent model found and its proof.
@@ -71,6 +82,7 @@ impl SirRewriter {
     /// If the trusted checker rejects the result, the input is returned unchanged with
     /// `verified = false`: an unverified rewrite never takes effect.
     pub fn simplify(&self, model: &SirModel) -> (SirModel, EquivalenceProof) {
+        let mut remarks = Vec::new();
         let mut steps: Vec<ProofStep> = Vec::new();
         let mut step = |rule: &str, name: &str, before: String, after: String| {
             steps.push(ProofStep {
@@ -95,7 +107,7 @@ impl SirRewriter {
                 })
                 .collect();
             let root = graph.add_word(&factors);
-            graph.saturate(self.limits);
+            graph.saturate_ordered(self.limits, &self.priority);
             (factors, graph, root)
         };
         for batch in model.terms.chunks(64) {
@@ -103,6 +115,26 @@ impl SirRewriter {
             let roots: Vec<_> = graphs.iter().map(|(_, g, root)| (g, *root)).collect();
             let results = EGraph::extract_batch(&roots);
             for ((t, (factors, graph, _)), result) in batch.iter().zip(graphs).zip(results) {
+                if graph.truncated {
+                    let rule = graph.applied.last().map_or("insert-word", |a| a.rule);
+                    remarks.push(RewriteRemark {
+                        rule: rule.into(),
+                        template: t.name.to_string(),
+                        reason: if graph.node_limit {
+                            "node_limit"
+                        } else {
+                            "iteration_limit"
+                        }
+                        .into(),
+                    });
+                }
+                let mut remark = |reason: &str| {
+                    remarks.push(RewriteRemark {
+                        rule: egraph::RULE_PAULI_MUL.into(),
+                        template: t.name.to_string(),
+                        reason: reason.into(),
+                    });
+                };
                 // A product of Pauli factors is never zero; were it, leave the template to the
                 // exact layers rather than silently dropping a term.
                 let Some((phase, word)) = result.and_then(egraph::Extracted::word) else {
@@ -125,6 +157,12 @@ impl SirRewriter {
                     fp.dedup();
                     fp
                 };
+                if !phase.is_real() {
+                    remark("non_real_phase")
+                }
+                if placement_footprint(&word) != placement_footprint(&factors) {
+                    remark("placement_footprint")
+                }
                 if !phase.is_real()
                     || word == factors
                     || placement_footprint(&word) != placement_footprint(&factors)
@@ -339,6 +377,7 @@ impl SirRewriter {
             ..model.clone()
         };
         let mut proof = EquivalenceProof {
+            remarks,
             steps,
             verified: false,
         };
@@ -347,13 +386,21 @@ impl SirRewriter {
                 proof.verified = true;
                 (candidate, proof)
             }
-            _ => (
-                model.clone(),
-                EquivalenceProof {
-                    steps: Vec::new(),
-                    verified: false,
-                },
-            ),
+            verdict => {
+                let reason = if verdict.is_err() {
+                    "normal_form"
+                } else {
+                    "model_cost"
+                };
+                proof
+                    .remarks
+                    .extend(proof.steps.drain(..).map(|step| RewriteRemark {
+                        rule: step.rule,
+                        template: step.template,
+                        reason: reason.into(),
+                    }));
+                (model.clone(), proof)
+            }
         }
     }
 
@@ -438,6 +485,7 @@ impl SirRewriter {
             factor,
             reduced,
             EquivalenceProof {
+                remarks: vec![],
                 steps,
                 verified: true,
             },
@@ -451,15 +499,7 @@ impl SirRewriter {
         before: &SirModel,
         candidate: &SirModel,
     ) -> Result<EquivalenceProof, RewriteRejection> {
-        let mut proof = EquivalenceProof {
-            steps: vec![ProofStep {
-                rule: proof::RULE_EXTERNAL.to_string(),
-                template: "*".to_string(),
-                before: format!("{} templates", before.terms.len()),
-                after: format!("{} templates", candidate.terms.len()),
-            }],
-            verified: false,
-        };
+        let mut proof = EquivalenceProof::proposal(before, candidate, proof::RULE_EXTERNAL);
         verify_sir_equivalence(before, candidate, &proof)?;
         proof.verified = true;
         Ok(proof)
@@ -509,6 +549,8 @@ mod tests {
 
     fn model(terms: Vec<TermTemplate>) -> SirModel {
         SirModel {
+            duality: None,
+            conserved_axes: vec![],
             name: "test".to_string(),
             geometry: Geometry {
                 lattice_name: SmolStr::new("Λ"),
@@ -585,6 +627,36 @@ mod tests {
         // Simplification is idempotent.
         let (again, _) = SirRewriter::new().simplify(&simple);
         assert_eq!(again, simple);
+    }
+
+    #[test]
+    fn conserved_products_are_checked_when_learning_and_applying_rules() {
+        let terms = vec![template(
+            "pair",
+            x(),
+            &[(0, "h", PauliAxis::X), (1, "h", PauliAxis::X)],
+        )];
+        let mut source = model(terms.clone());
+        let rule = SirRule {
+            name: "parity".into(),
+            pattern: terms.clone(),
+            replacement: terms,
+            duality: None,
+            conserved_axis: Some(PauliAxis::Z),
+            lean: false,
+        };
+        let candidate = rule.instantiate(&source).unwrap();
+        assert_eq!(candidate.conserved_axes, [PauliAxis::Z]);
+        let rewriter = SirRewriter::new();
+        assert!(rewriter.accept_candidate(&source, &candidate).is_ok());
+        source
+            .terms
+            .push(template("field", x(), &[(1, "h", PauliAxis::X)]));
+        let broken = rule.instantiate(&source).unwrap();
+        assert!(matches!(
+            rewriter.accept_candidate(&source, &broken),
+            Err(RewriteRejection::TypeNotPreserved(_))
+        ));
     }
 
     #[test]
@@ -688,6 +760,7 @@ mod tests {
 
         // A proof citing an unknown rule is rejected even for identical models.
         let forged = EquivalenceProof {
+            remarks: vec![],
             steps: vec![ProofStep {
                 rule: "trust-me".to_string(),
                 template: "a".to_string(),
@@ -726,8 +799,17 @@ mod tests {
             sublattice: first.sublattice.clone(),
             axis: PauliAxis::X,
         };
-        t.local.factors.extend([extra.clone(), extra]);
+        t.local.factors.insert(0, extra.clone());
+        t.local.factors.push(extra);
+        let name = t.name.to_string();
         let (simple, proof) = SirRewriter::new().simplify(&sir);
+        let rules: Vec<_> = proof
+            .remarks
+            .iter()
+            .filter(|r| r.template == name && r.reason == "placement_footprint")
+            .map(|r| r.rule.as_str())
+            .collect();
+        assert_eq!(rules, [egraph::RULE_PAULI_MUL]);
         assert!(proof.verified);
         assert_eq!(normal_form(&simple), normal_form(&sir));
     }
@@ -853,5 +935,104 @@ mod tests {
             assert_eq!(normal_form(&simple), normal_form(&m), "case {case}");
             assert!(model_cost(&simple) <= model_cost(&m), "case {case}");
         }
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SirRule {
+    pub name: String,
+    #[serde(default)]
+    pub duality: Option<Duality>,
+    #[serde(default)]
+    pub pattern: Vec<TermTemplate>,
+    #[serde(default)]
+    pub replacement: Vec<TermTemplate>,
+    #[serde(default)]
+    pub conserved_axis: Option<weyl_canonical::PauliAxis>,
+    #[serde(default)]
+    pub lean: bool,
+}
+fn apply_hadamard(model: &mut SirModel) {
+    use weyl_canonical::PauliAxis::{X, Y, Z};
+    let swap = |a| match a {
+        X => Z,
+        Y => Y,
+        Z => X,
+    };
+    for t in &mut model.terms {
+        let mut negative = false;
+        for f in &mut t.local.factors {
+            negative ^= f.axis == Y;
+            f.axis = swap(f.axis);
+        }
+        if negative {
+            for (_, q) in &mut t.coeff.terms {
+                *q = -q.clone();
+            }
+        }
+        if let Some(op) = &mut t.tags.op_ty {
+            let grades: &mut [PauliGrade] = match &mut op.reps.pauli {
+                GradeSet::Single(g) => std::slice::from_mut(g),
+                GradeSet::Mixed(gs) => gs.as_mut_slice(),
+            };
+            for g in grades {
+                for a in g.factors.values_mut() {
+                    *a = swap(*a);
+                }
+            }
+        }
+    }
+    for a in &mut model.conserved_axes {
+        *a = swap(*a);
+    }
+    model.duality = match model.duality {
+        None => Some(Duality::Hadamard),
+        Some(Duality::Hadamard) => None,
+    };
+}
+
+pub fn physical_model(mut model: SirModel) -> SirModel {
+    if model.duality.is_some() {
+        apply_hadamard(&mut model);
+    }
+    model
+}
+
+impl SirRule {
+    pub fn instantiate(&self, source: &SirModel) -> Result<SirModel, String> {
+        if self.name.is_empty()
+            || (self.pattern.is_empty()
+                && (self.duality.is_none() && self.conserved_axis.is_none()
+                    || !self.replacement.is_empty()))
+        {
+            return Err("named nonempty rule required".into());
+        }
+        let mut candidate = source.clone();
+        let mut index = candidate.terms.len();
+        for t in &self.pattern {
+            let i = candidate
+                .terms
+                .iter()
+                .position(|x| x == t)
+                .ok_or("rule pattern not present")?;
+            index = index.min(i);
+            candidate.terms.remove(i);
+        }
+        candidate
+            .terms
+            .splice(index..index, self.replacement.clone());
+        if let Some(Duality::Hadamard) = self.duality {
+            if !source.fermi.is_empty() {
+                return Err("Hadamard duality requires a spin model".into());
+            }
+            apply_hadamard(&mut candidate);
+        }
+        if let Some(axis) = self.conserved_axis {
+            if !candidate.conserved_axes.contains(&axis) {
+                candidate.conserved_axes.push(axis);
+            }
+        }
+        Ok(candidate)
     }
 }

@@ -579,12 +579,19 @@ mod gpu_tests {
         )
         .unwrap();
         let edges = basis.edges(&c, crate::Deadline(None)).unwrap();
-        let gpu = net
-            .gpu_prediction(&basis, &c, &edges, true, crate::Deadline(None))
-            .unwrap();
-        let cpu = net
-            .evaluate_edges(&basis, &c, &edges, true, true, crate::Deadline(None))
-            .unwrap();
+        let (gpu, wgpu_timing) = weyl_tilelang::schedule::DeviceTiming::measure(0, || {
+            let gpu = net
+                .gpu_prediction(&basis, &c, &edges, true, crate::Deadline(None))
+                .unwrap();
+            gpu
+        });
+        let (cpu, cpu_timing) = weyl_tilelang::schedule::DeviceTiming::measure(0, || {
+            let cpu = net
+                .evaluate_edges(&basis, &c, &edges, true, true, crate::Deadline(None))
+                .unwrap();
+            cpu
+        });
+        let mut max_abs_error = 0f64;
         for (a, b) in std::iter::once(&gpu.0)
             .chain(gpu.1.iter().flatten())
             .chain(&gpu.2)
@@ -595,6 +602,88 @@ mod gpu_tests {
             )
         {
             assert!((a - b).abs() < 2e-5 * (1. + b.abs()), "GPU {a}, CPU {b}");
+            max_abs_error = max_abs_error.max((a - b).abs());
         }
+        let mut timings = weyl_tilelang::schedule::DeviceComparison {
+            cpu: cpu_timing,
+            wgpu: wgpu_timing,
+            tilelang: None,
+        };
+        let mut record = serde_json::json!({"workload":"equivariant_forces_weights","atoms":c.atoms(),"max_abs_error":max_abs_error});
+        if std::env::var_os("WEYL_TILELANG_PYTHON").is_some_and(|s| !s.is_empty()) {
+            use std::time::{Duration, Instant};
+            use weyl_ffi::gpu::{GpuContext, GpuExecutable};
+            let ctx = GpuContext::open(Default::default(), 0).unwrap();
+            let start = Instant::now();
+            let mut columns = 0;
+            let mut offsets = Vec::new();
+            for layer in &net.layers {
+                offsets.push(columns);
+                columns += layer.radial_weights.len() * net.channels;
+            }
+            let program:weyl_tir::tensor::TensorProgram=serde_json::from_value(serde_json::json!({
+                "name":"equivariant_radial",
+                "axes":[{"name":"edge_derivative","dimension":2*edges.len()},{"name":"path_channel","dimension":columns},{"name":"basis","dimension":basis.radial.len()}],
+                "inputs":[{"name":"radials","axes":[0,2]},{"name":"weights","axes":[1,2]}],
+                "steps":[{"left":0,"right":1,"output":{"name":"projected","axes":[0,1]}}]
+            })).unwrap();
+            let (artifact, image) = weyl_tilelang::compiler::compile_program(
+                &program,
+                ctx.profile(),
+                Default::default(),
+                start + Duration::from_secs(300),
+            )
+            .unwrap();
+            let exe = unsafe { GpuExecutable::load(&ctx, artifact, &image) }.unwrap();
+            let compile_ns = start.elapsed().as_nanos();
+            let (pred, timing) = weyl_tilelang::schedule::DeviceTiming::measure(compile_ns, || {
+                let mut data: Vec<_> = edges
+                    .iter()
+                    .flat_map(|e| e.radial.iter().chain(&e.d_radial))
+                    .copied()
+                    .collect();
+                for layer in &net.layers {
+                    data.extend(layer.radial_weights.iter().flatten().flatten().copied());
+                }
+                let mut ws = exe.workspace().unwrap();
+                ws.upload(&data).unwrap();
+                ws.execute().unwrap();
+                let out = ws.download().unwrap();
+                let pred = net
+                    .evaluate_projected(
+                        &basis,
+                        &c,
+                        &edges,
+                        true,
+                        true,
+                        crate::Deadline(None),
+                        |layer, edge, path, channel| {
+                            let i =
+                                2 * edge * columns + offsets[layer] + path * net.channels + channel;
+                            Some((out[i], out[i + columns]))
+                        },
+                    )
+                    .unwrap();
+                pred
+            });
+            let mut delta = 0f64;
+            for (x, y) in std::iter::once(&pred.0)
+                .chain(pred.1.iter().flatten())
+                .chain(&pred.2)
+                .zip(
+                    std::iter::once(&cpu.0)
+                        .chain(cpu.1.iter().flatten())
+                        .chain(&cpu.2),
+                )
+            {
+                let d = (x - y).abs();
+                assert!(d < 2e-5 * (1. + y.abs()));
+                delta = delta.max(d);
+            }
+            timings.tilelang = Some((timing, true));
+            record["tilelang"] = serde_json::json!({"compile_ns":compile_ns,"max_abs_error":delta,"device":"radial_values_and_derivatives","message_passing":"host"});
+        }
+        timings.report(&mut record);
+        eprintln!("weyl.hardware {}", record);
     }
 }

@@ -9,7 +9,7 @@ pub use weyl_tir::KernelExport;
 use weyl_tir::TirKernel;
 
 use crate::aot::{AotError, Toolchain};
-use crate::lower::{LoweringOptions, lower_with_options};
+use crate::lower::{LoweringOptions, lower_each};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -22,6 +22,11 @@ pub enum ArtifactKind {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CompileOptions {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[schemars(skip)]
+    pub tensor_plans: std::collections::BTreeMap<usize, weyl_tir::tensor::TensorPlan>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub policy: Vec<KernelPolicy>,
     pub optimization: Optimization,
     #[serde(default)]
     pub lowering: LoweringOptions,
@@ -49,6 +54,82 @@ pub enum Optimization {
     O3,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KernelPolicy {
+    pub target: String,
+    pub dimensions: Vec<usize>,
+    pub nonzeros: usize,
+    pub lowering: LoweringOptions,
+}
+impl CompileOptions {
+    pub fn lowerings(
+        &self,
+        kernels: &[(&str, &TirKernel)],
+    ) -> Result<Vec<LoweringOptions>, AotError> {
+        let mut lowerings: Vec<LoweringOptions> = if self.policy.is_empty() {
+            vec![self.lowering.clone(); kernels.len()]
+        } else {
+            if kernels.len() != self.policy.len() {
+                return Err(AotError::Invalid("policy arity".into()));
+            }
+            let mut out = Vec::new();
+            for ((_, k), v) in kernels.iter().zip(&self.policy) {
+                let expected = KernelPolicy::for_kernel(k, v.target.clone(), v.lowering.clone());
+                if expected.dimensions != v.dimensions
+                    || expected.nonzeros != v.nonzeros
+                    || v.target.is_empty()
+                    || !v
+                        .target
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_-.:+".contains(&b))
+                {
+                    return Err(AotError::Invalid("invalid dispatch guard".into()));
+                }
+                out.push(v.lowering.clone());
+            }
+            out
+        };
+        for (&index, plan) in &self.tensor_plans {
+            if !matches!(kernels.get(index), Some((_, TirKernel::Tensor(_))))
+                || !self.policy.is_empty()
+            {
+                return Err(AotError::Invalid("invalid indexed tensor plan".into()));
+            }
+            lowerings[index].tensor_plan = Some(plan.clone());
+        }
+
+        Ok(lowerings)
+    }
+}
+
+impl KernelPolicy {
+    pub fn for_kernel(k: &TirKernel, target: String, lowering: LoweringOptions) -> Self {
+        let (dimensions, nonzeros) = match k {
+            TirKernel::Tensor(p) => (
+                p.axes.iter().map(|a| a.dimension).collect(),
+                p.input_len().unwrap_or(0),
+            ),
+            TirKernel::MatVec { basis, terms, .. } => (vec![basis.dim()], terms.len()),
+            TirKernel::AffineMap(m) => (
+                vec![m.inputs.len(), m.outputs.len()],
+                m.rows.iter().map(|row| row.len()).sum(),
+            ),
+            TirKernel::SeriesTable { coeffs, .. } => (
+                vec![coeffs.len()],
+                coeffs.iter().filter(|v| !v.is_zero()).count(),
+            ),
+            TirKernel::MultiSeriesTable { vars, terms, .. }
+            | TirKernel::OperatorSeries { vars, terms, .. } => (vec![vars.len()], terms.len()),
+        };
+        Self {
+            target,
+            dimensions,
+            nonzeros,
+            lowering,
+        }
+    }
+}
 impl Optimization {
     fn flag(self) -> &'static str {
         match self {
@@ -83,7 +164,7 @@ impl Resources {
     }
 }
 
-fn resources(module: &crate::ir::Module, kernels: &[(&str, &TirKernel)]) -> Resources {
+pub fn resources(module: &crate::ir::Module, kernels: &[(&str, &TirKernel)]) -> Resources {
     use crate::ir::{Attr, Op, Type};
     fn stack(ops: &[Op]) -> u64 {
         ops.iter()
@@ -226,6 +307,26 @@ pub fn compile(
     {
         return Err(AotError::Invalid("reserved native symbol prefix".into()));
     }
+    let lowerings = options.lowerings(kernels)?;
+    let planned = kernels
+        .iter()
+        .zip(&lowerings)
+        .map(
+            |((_, kernel), lowering)| match (kernel, &lowering.tensor_plan) {
+                (TirKernel::Tensor(p), Some(plan)) => plan
+                    .resolve(p)
+                    .map(|(q, _)| Some(TirKernel::Tensor(q)))
+                    .map_err(AotError::Invalid),
+                _ => Ok(None),
+            },
+        )
+        .collect::<Result<Vec<_>, _>>()?;
+    let exports: Vec<_> = kernels
+        .iter()
+        .zip(&planned)
+        .map(|(&(name, k), q)| (name, q.as_ref().unwrap_or(k)))
+        .collect();
+    let kernels = exports.as_slice();
     let raw_names: Vec<_> = kernels
         .iter()
         .map(|(name, _)| format!("weyl_raw_{name}"))
@@ -235,8 +336,7 @@ pub fn compile(
         .zip(kernels)
         .map(|(name, (_, k))| (name.as_str(), *k))
         .collect();
-    let module =
-        lower_with_options(&raw, options.lowering).map_err(|e| AotError::Invalid(e.to_string()))?;
+    let module = lower_each(&raw, &lowerings).map_err(|e| AotError::Invalid(e.to_string()))?;
     let resources = resources(&module, &raw);
     let llvm = tools.llvm_ir_with_passes(&module, &options.passes)?;
     let parent = output
@@ -393,6 +493,40 @@ pub fn compile(
             kernel: (*kernel).clone(),
         });
     }
+    if !options.policy.is_empty() {
+        let dispatch = "int weyl_dispatch(const char *target, const size_t *dims, size_t rank, size_t nonzeros, const double *input, size_t input_len, double *output, size_t output_len)";
+        writeln!(header, "{dispatch};").unwrap();
+        writeln!(
+            c,
+            "#include <string.h>\n{dispatch} {{\n if (!target || (rank && !dims)) return -1;"
+        )
+        .unwrap();
+        for (i, (v, k)) in options.policy.iter().zip(&exports).enumerate() {
+            if options.policy[..i].iter().any(|p| {
+                p.target == v.target && p.dimensions == v.dimensions && p.nonzeros == v.nonzeros
+            }) {
+                return Err(AotError::Invalid("ambiguous dispatch guard".into()));
+            }
+            write!(
+                c,
+                " if (rank == {} && nonzeros == {} && !strcmp(target, \"{}\")",
+                v.dimensions.len(),
+                v.nonzeros,
+                v.target
+            )
+            .unwrap();
+            for (j, d) in v.dimensions.iter().enumerate() {
+                write!(c, " && dims[{j}] == {d}").unwrap();
+            }
+            writeln!(
+                c,
+                ") return {}(input,input_len,output,output_len);",
+                k.symbol
+            )
+            .unwrap();
+        }
+        writeln!(c, " return -3;\n}}").unwrap();
+    }
     header.push_str("#ifdef __cplusplus\n}\n#endif\n");
     std::fs::write(&ir, llvm)?;
     std::fs::write(&shim, c)?;
@@ -523,6 +657,7 @@ mod tests {
             let mut options = CompileOptions::default();
             if matches!(kind, ArtifactKind::Shared) {
                 options.lowering = LoweringOptions {
+                    tensor_plan: None,
                     matvec_order: crate::lower::MatVecOrder::RowsFirst,
                     permutation: crate::lower::PermutationStorage::Compute,
                 };

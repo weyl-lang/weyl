@@ -178,6 +178,10 @@ impl Env<'_> {
                 Value::Label(g, h) => Value::Label(g, self.group.multiply(g, h)),
                 Value::Element(x) => Value::Element(x.t(self.group)),
             },
+            Term::Ground(a) => match self.term(a) {
+                Value::Element(x) => Value::Element(x.ground(self.group)),
+                Value::Label(..) => unreachable!("ground requires a ribbon element"),
+            },
             Term::Mul(a, b) => match (self.term(a), self.term(b)) {
                 (Value::Element(x), Value::Element(y)) => Value::Element(x.mul(&y, self.group)),
                 _ => unreachable!("validated: only elements are multiplied"),
@@ -263,7 +267,7 @@ pub fn closed_element(
                 check_group_term(&sum.g, &bound)?;
                 check_group_term(&sum.h, &bound)
             }
-            Term::S(a) | Term::T(a) => check_closed(a, group_name, subgroups),
+            Term::S(a) | Term::T(a) | Term::Ground(a) => check_closed(a, group_name, subgroups),
             Term::Mul(a, b) => {
                 check_closed(a, group_name, subgroups)?;
                 check_closed(b, group_name, subgroups)

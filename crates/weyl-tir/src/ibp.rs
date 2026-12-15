@@ -764,35 +764,45 @@ impl IbpFamily {
     pub fn generate(&self) -> Result<IbpSystem, String> {
         let mut generator = Generator::new(self)?;
         let n = self.propagators.len();
-        let mut sectors: BTreeSet<Vec<bool>> = BTreeSet::new();
+        let mut tops = BTreeSet::new();
         for top in &self.sectors {
-            if top.iter().any(|&j| j >= n) {
-                return Err("top sector propagator out of range".into());
+            let mut mask = vec![false; n];
+            for &j in top {
+                *mask
+                    .get_mut(j)
+                    .ok_or("top sector propagator out of range")? = true;
             }
-            let top: BTreeSet<usize> = top.iter().copied().collect();
-            let members: Vec<usize> = top.into_iter().collect();
-            if members.len() > 24 {
-                return Err("a top sector has too many propagators to enumerate".into());
-            }
-            for subset in 1u32..(1 << members.len()) {
-                let mut mask = vec![false; n];
-                for (bit, &j) in members.iter().enumerate() {
-                    mask[j] = subset >> bit & 1 == 1;
-                }
-                sectors.insert(mask);
+            if !top.is_empty() {
+                tops.insert(mask);
             }
         }
-        if sectors.is_empty() {
+        if tops.is_empty() {
             return Err("the family has no top sector".into());
         }
-        let momenta = self.loops.len() + self.externals.len();
-        let mut rows: BTreeSet<Vec<(Vec<i64>, Rational)>> = BTreeSet::new();
-        for sector in sectors {
-            if generator.is_zero_sector(&sector) {
-                continue;
+        let mut tops: Vec<_> = tops.into_iter().collect();
+        tops.sort_by_key(|mask| std::cmp::Reverse(mask.iter().filter(|&&x| x).count()));
+        let mut rows = BTreeSet::new();
+        fn visit(
+            generator: &mut Generator<'_>,
+            sector: &mut [bool],
+            start: usize,
+            covered: &[Vec<bool>],
+            rows: &mut BTreeSet<Vec<(Vec<i64>, Rational)>>,
+        ) {
+            if !sector.iter().any(|&x| x)
+                || covered.iter().any(|top| {
+                    sector
+                        .iter()
+                        .zip(top)
+                        .all(|(&active, &included)| !active || included)
+                })
+                || generator.is_zero_sector(sector)
+            {
+                return;
             }
-            for seed in generator.seeds(&sector) {
-                for i in 0..self.loops.len() {
+            let momenta = generator.family.loops.len() + generator.family.externals.len();
+            for seed in generator.seeds(sector) {
+                for i in 0..generator.family.loops.len() {
                     for v in 0..momenta {
                         let row = generator.relation(&seed, i, v);
                         if row.is_empty() {
@@ -809,6 +819,17 @@ impl IbpFamily {
                     }
                 }
             }
+
+            for j in start..sector.len() {
+                if sector[j] {
+                    sector[j] = false;
+                    visit(generator, sector, j + 1, covered, rows);
+                    sector[j] = true;
+                }
+            }
+        }
+        for (i, top) in tops.iter().enumerate() {
+            visit(&mut generator, &mut top.clone(), 0, &tops[..i], &mut rows);
         }
         let mut integrals: Vec<Vec<i64>> = rows
             .iter()

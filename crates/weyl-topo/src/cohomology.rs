@@ -53,9 +53,13 @@ impl Cocycle {
     /// value at `b` of a one-dimensional character of the centralizer of `a`; it depends
     /// only on the cohomology class.
     pub fn commutator_phase(&self, a: u32, b: u32) -> u32 {
+        self.transport_phase(a, b, a)
+    }
+
+    pub fn transport_phase(&self, a: u32, b: u32, source: u32) -> u32 {
         let den = u64::from(self.den);
         let ab = u64::from(self.value(a, b)) % den;
-        let ba = u64::from(self.value(b, a)) % den;
+        let ba = u64::from(self.value(b, source)) % den;
         ((ab + den - ba) % den) as u32
     }
 

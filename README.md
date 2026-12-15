@@ -63,7 +63,8 @@ Version 0.1.0 is a preview. These workflows run end to end and are covered by te
   bound, so `require uncertainty of … < ε` is not satisfied by approximant agreement
   (`examples/toric_boundary.weyl`).
 - **Gauge models and quantum doubles.** `stack`, `couple`, `gauge` and `dual`
-  combinators; boundaries of non-abelian `D(G)` from Lagrangian algebras
+  combinators and microscopic boundary Hamiltonians. Use `under H` to select the
+  Hamiltonian for a condensation or cylinder claim
   (`examples/toric_gauge_combinators.weyl`, `examples/quantum_double_boundary.weyl`).
 - **Fibonacci string nets.** The finite honeycomb Hamiltonian is generated from
   F-symbols, with exact configuration-metric Hermiticity, projected plaquette
@@ -102,6 +103,10 @@ Version 0.1.0 is a preview. These workflows run end to end and are covered by te
   selection rules for expectation values and response tensors are then checked from the
   derived quantities; little-group labels are supported at time-reversal-invariant momenta
   (`claim Δ : B₁g at M of 4/mmm`) (`examples/altermagnet_selection.weyl`).
+- **Ribbon experiments.** Run `weylc run examples/ribbon_composition.weyl` to compare
+  fixed-flux and endpoint composition on S₃. For a two-element subgroup, compare
+  the coefficients of `p` and `q` before projecting onto the torus ground space.
+  Solver completeness refers to the equations you specify.
 - **Theorems.** Universally quantified statements are translated to Lean 4 and decided
   by Lean's kernel (`examples/ribbon_boundary.weyl`, `weylc theorem`, `weylc diagram`).
 

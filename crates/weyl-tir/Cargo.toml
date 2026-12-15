@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 serde.workspace = true
+schemars.workspace = true
 weyl-canonical = { path = "../weyl-canonical" }
 weyl-num = { path = "../weyl-num" }
 weyl-types = { path = "../weyl-types" }

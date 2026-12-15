@@ -100,6 +100,8 @@ fn lower_sir_model(hir: &HirModule, expand_name: Option<&str>) -> SirModel {
     }
 
     SirModel {
+        duality: None,
+        conserved_axes: vec![],
         name: hir
             .model_title
             .clone()

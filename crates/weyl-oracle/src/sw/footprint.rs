@@ -269,7 +269,10 @@ pub fn check_sw_footprint(
 ) -> (Verdict, FootprintReport) {
     let mut report = FootprintReport::default();
     let name = effective.name.as_str();
-    let inconclusive = |reason: String| Verdict::Inconclusive { reason };
+    let inconclusive = |reason: String| Verdict::Inconclusive {
+        cause: crate::InconclusiveCause::Unsupported,
+        reason,
+    };
     let mut h0 = Vec::new();
     for t in &model.h0 {
         let Some(s) = support(t) else {
@@ -417,7 +420,13 @@ pub fn check_sw_footprint(
                 let reason = format!(
                     "more than {MAX_FOOTPRINTS} maximal footprints at order {d}; the footprint criterion was not applied"
                 );
-                return (inconclusive(reason), report);
+                return (
+                    Verdict::Inconclusive {
+                        cause: crate::InconclusiveCause::FootprintLimit,
+                        reason,
+                    },
+                    report,
+                );
             }
             report.footprints += masks.len();
             report.largest = report

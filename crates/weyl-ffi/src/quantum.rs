@@ -298,6 +298,119 @@ pub fn trotter_bound(h: &PauliHamiltonian, evolution: Evolution) -> Result<f64, 
 }
 
 impl Circuit {
+    pub fn statevector_program(
+        &self,
+        bits: u64,
+    ) -> Result<(weyl_tir::tensor::TensorProgram, Vec<f64>), FfiError> {
+        use weyl_tir::tensor::{Axis, Contraction, Tensor, TensorProgram};
+        let dim = State::dimension(self.qubits, bits)?;
+        if self.qubits == 0 || self.gates.is_empty() {
+            return Err(failure(
+                "statevector contractions require a nonempty circuit",
+            ));
+        }
+        let n = self.qubits as usize;
+        let mut axes: Vec<_> = (0..n)
+            .map(|i| Axis {
+                name: format!("q{i}"),
+                dimension: 2,
+            })
+            .collect();
+        axes.push(Axis {
+            name: "complex".into(),
+            dimension: 2,
+        });
+        let mut state: Vec<_> = (0..n).rev().chain([n]).collect();
+        let mut inputs = vec![Tensor {
+            name: "basis".into(),
+            axes: state.clone(),
+        }];
+        let mut data = vec![0.; dim * 2];
+        data[bits as usize * 2] = 1.;
+        let mut steps = Vec::new();
+        for (i, &gate) in self.gates.iter().enumerate() {
+            let (q, local) = match gate {
+                Gate::H(q) => (q, Gate::H(0)),
+                Gate::S(q) => (q, Gate::S(0)),
+                Gate::Sdg(q) => (q, Gate::Sdg(0)),
+                Gate::X(q) => (q, Gate::X(0)),
+                Gate::Y(q) => (q, Gate::Y(0)),
+                Gate::Z(q) => (q, Gate::Z(0)),
+                Gate::Cx(_, q) => (q, Gate::X(0)),
+                Gate::Rz(q, phi) => (q, Gate::Rz(0, phi)),
+                Gate::Gphase(_) => (0, gate),
+            };
+            if q >= self.qubits {
+                return Err(failure("target outside statevector"));
+            }
+            let pos = n - 1 - q as usize;
+            let mut matrix = Vec::new();
+            if let Gate::Cx(c, _) = gate {
+                if c >= self.qubits || c == q {
+                    return Err(failure("invalid controlled gate"));
+                }
+                matrix.push(state[n - 1 - c as usize]);
+                data.extend((0..16).map(|j| if j % 5 == 0 { 1. } else { 0. }));
+            }
+            let out = axes.len();
+            axes.extend([
+                Axis {
+                    name: format!("out{i}"),
+                    dimension: 2,
+                },
+                Axis {
+                    name: format!("complex{i}"),
+                    dimension: 2,
+                },
+            ]);
+            matrix.extend([out, out + 1, state[pos], state[n]]);
+            state[pos] = out;
+            state[n] = out + 1;
+            let mut block = [0.; 16];
+            for col in 0..4 {
+                let mut v = State::basis(1, (col / 2) as u64)?;
+                if col % 2 == 1 {
+                    std::mem::swap(&mut v.re, &mut v.im);
+                }
+                v.apply(local);
+                for row in 0..2 {
+                    block[8 * row + col] = v.re[row];
+                    block[8 * row + 4 + col] = v.im[row];
+                }
+            }
+            data.extend(block);
+            inputs.push(Tensor {
+                name: format!("gate{i}"),
+                axes: matrix,
+            });
+            steps.push(Contraction {
+                left: if i == 0 { 0 } else { self.gates.len() + i },
+                right: i + 1,
+                output: Tensor {
+                    name: format!("state{i}"),
+                    axes: state.clone(),
+                },
+            });
+        }
+        let err = Err::epistemic(EpiKind::from_source(
+            EpiSource::FloatingPoint {
+                input: "FP64".into(),
+                accumulation: "FP64".into(),
+            },
+            EpiMethod::ConservativeBound,
+        ));
+        Ok((
+            TensorProgram {
+                name: "statevector".into(),
+                axes,
+                inputs,
+                steps,
+                err,
+            },
+            data,
+        ))
+    }
+
     /// The number of CX gates and the circuit depth in layers of gates on disjoint
     /// qubits (global phases take no layer).
     pub fn cost(&self) -> (usize, usize) {
@@ -1121,6 +1234,20 @@ mod tests {
         ));
         assert!(text.contains("gphase("));
         assert_eq!(Circuit::from_openqasm3(&text).unwrap(), circuit);
+        let (program, input) = circuit.statevector_program(5).unwrap();
+        let actual = program.evaluate(&input).unwrap();
+        let mut expected = State::basis(circuit.qubits, 5).unwrap();
+        for &gate in &circuit.gates {
+            expected.apply(gate);
+        }
+        for ((&r, &i), amp) in expected
+            .re
+            .iter()
+            .zip(&expected.im)
+            .zip(actual.chunks_exact(2))
+        {
+            assert!((r - amp[0]).hypot(i - amp[1]) < 1e-13);
+        }
         let (cx, depth) = circuit.cost();
         assert!(cx > 0 && depth > cx / 3);
         for bad in [

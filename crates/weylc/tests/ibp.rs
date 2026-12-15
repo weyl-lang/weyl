@@ -14,6 +14,12 @@ fn pivot_search_preserves_exact_relations_and_stops_at_its_budget() {
     let system = tadpole();
     let request: IbpSearch =
         serde_json::from_str(include_str!("../../../examples/tadpole_ibp_search.json")).unwrap();
+    let weights: weylc::ibp::IbpPlan =
+        serde_json::from_str(r#"{"pivot_weights":{"incidence":4,"complexity":16}}"#).unwrap();
+    let mut renamed = system.clone();
+    renamed.integrals = vec!["I(1)".into(), "I(2)".into(), "I(3)".into(), "I(4)".into()];
+    let reduced = weights.reduce(&renamed).unwrap();
+    assert_eq!(reduced.masters, ["I(1)"]);
     let plans = request.candidates.clone();
     for plan in &plans {
         let reduction = plan.reduce(&system).unwrap();

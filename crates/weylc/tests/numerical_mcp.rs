@@ -51,18 +51,22 @@ fn numerical_workloads_keep_their_structure_through_native_scheduling() {
     assert_eq!(graph["kernels"][0]["sdp"]["blocks"][0]["dimension"], 2);
     assert_eq!(graph["kernels"][1]["program"]["inputs"][0]["name"], "left");
     let passes = call("weyl.passes.list", json!({}));
-    assert_eq!(passes["passes"].as_array().unwrap().len(), 1);
-    assert_eq!(passes["passes"][0]["name"], "aot.optimize");
+    assert_eq!(passes["passes"].as_array().unwrap().len(), 2);
+    assert_eq!(passes["passes"][1]["name"], "aot.optimize");
+    assert!(!passes.to_string().contains("matvec_order"));
     let result=call("weyl.schedule.submit",json!({"schema":"weyl.action","kind":"schedule.submit","graph":graph["graph"],"budget":{"wall_minutes":1},"plan":[{"node":"aot.optimize","params":{"kernels":[0,1],"search":{"candidates":[{"optimization":"O0"},{"optimization":"O2"}],"workloads":[{"kernel":0,"input":[2.]},{"kernel":1,"input":[1.,1.,2.,2.,-1.,1.,0.25,-0.5]}],"objective":"execution_time","repetitions":10,"wall_seconds":30}}}]}))["result"].clone();
     assert_eq!(result["status"], "completed", "{result}");
     let telemetry = call("weyl.run.telemetry", json!({"run_id":result["run_id"]}));
-    assert_eq!(
-        telemetry["aot"]["search"]["measurements"]
-            .as_array()
-            .unwrap()
-            .len(),
-        2
-    );
+    let measurements = telemetry["aot"]["search"]["measurements"]
+        .as_array()
+        .unwrap();
+    assert!((2..=3).contains(&measurements.len()));
+    for m in measurements {
+        assert_eq!(m["tensors"][0]["kernel"], 1);
+        assert!(m["prediction"].is_number() && m["relative_residual"].is_number());
+    }
+    let selected = &result["aot"]["selected"]["tensor_plans"]["1"];
+    assert!(selected["tensor_steps"].is_array() && selected["step_schedules"].is_array());
     let path = telemetry["aot"]["artifact"].as_str().unwrap();
     // SAFETY: the running compiler produced this library from the supplied kernels.
     let native = unsafe {
@@ -114,6 +118,7 @@ fn native_subsets_map_workloads_and_clean_up_with_the_session() {
     .unwrap();
     let problem: weyl_tir::sdp::SdpProblem =
         serde_json::from_str(include_str!("../../../examples/spectral_sdp.json")).unwrap();
+    let schedules = mpo.schedules().unwrap();
     let kernels = vec![problem.kernel().unwrap(), weyl_tir::TirKernel::Tensor(mpo)];
     let dir = std::env::temp_dir().join(format!("weyl-native-subset-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -142,7 +147,7 @@ fn native_subsets_map_workloads_and_clean_up_with_the_session() {
     };
     let graph = call("weyl.graph.inspect", json!({}))["graph"].clone();
     let submit = |call: &mut dyn FnMut(&str, Value) -> Value, workload: usize| {
-        call("weyl.schedule.submit",json!({"schema":"weyl.action","kind":"schedule.submit","graph":graph,"budget":{"wall_minutes":1},"plan":[{"node":"aot.optimize","params":{"kernels":[1],"search":{"candidates":[{"optimization":"O1"}],"workloads":[{"kernel":workload,"input":[1.,1.,2.,2.,-1.,1.,0.25,-0.5]}],"objective":"execution_time","repetitions":3,"wall_seconds":30}}}]}))["result"].clone()
+        call("weyl.schedule.submit",json!({"schema":"weyl.action","kind":"schedule.submit","graph":graph,"budget":{"wall_minutes":1},"plan":[{"node":"tensor.replan","params":{"step_schedules":schedules}},{"node":"aot.optimize","params":{"kernels":[1],"search":{"candidates":[{"optimization":"O1"}],"workloads":[{"kernel":workload,"seed":42}],"objective":"execution_time","repetitions":3,"wall_seconds":30}}}]}))["result"].clone()
     };
     let subset = submit(&mut call, 1);
     assert_eq!(subset["status"], "completed", "{subset}");

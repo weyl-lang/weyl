@@ -258,6 +258,7 @@ struct CachedControl {
 /// Shared execution context passed to compiler passes.
 #[derive(Debug)]
 pub struct PassCx {
+    pub remarks: Vec<weyl_egraph::RewriteRemark>,
     tables: PcutTableCache,
     prefixes: ClusterPrefixes,
     ed_energies: weyl_oracle::protocol::EdEnergyCache,
@@ -284,16 +285,30 @@ pub struct PassCx {
 
 impl PassCx {
     pub fn new(hir: HirModule, sir: SirModel, budget: SessionBudget) -> Self {
+        Self::with_priority(hir, sir, budget, &[])
+    }
+    pub fn with_priority(
+        hir: HirModule,
+        sir: SirModel,
+        budget: SessionBudget,
+        priority: &[String],
+    ) -> Self {
         let deadline =
             Instant::now().checked_add(std::time::Duration::from_millis(budget.wall_ms()));
         let mut rewrites = BTreeMap::new();
+        let mut remarks = Vec::new();
         let mut optimize = |name: &str, model: SirModel| {
             if model.terms.is_empty() {
                 return model;
             }
-            let (simplified, proof) = SirRewriter::new().simplify(&model);
+            let (simplified, proof) = SirRewriter {
+                priority: priority.to_vec(),
+                ..Default::default()
+            }
+            .simplify(&model);
+            remarks.extend(proof.remarks.iter().cloned());
             rewrites.insert(SmolStr::new(name), proof);
-            simplified
+            weyl_egraph::physical_model(simplified)
         };
         let mut expansions = hir.items.iter().filter_map(|(_, item)| match item {
             Item::Expand(e) => Some(e),
@@ -310,6 +325,7 @@ impl PassCx {
             .collect();
         Self {
             tables: Default::default(),
+            remarks,
             prefixes: Default::default(),
             ed_energies: Default::default(),
             ed_controls: Vec::new(),
@@ -1649,10 +1665,13 @@ pub(crate) fn comparison_verdict(
     {
         let mut reason =
             format!("requested comparison through order {order}, computed through order {reached}");
-        if let Verdict::Inconclusive { reason: detail } = verdict {
+        if let Verdict::Inconclusive { reason: detail, .. } = verdict {
             reason.push_str(&format!("; {detail}"));
         }
-        return Verdict::Inconclusive { reason };
+        return Verdict::Inconclusive {
+            cause: weyl_oracle::InconclusiveCause::ExpansionOrder,
+            reason,
+        };
     }
     verdict
 }
@@ -1737,6 +1756,7 @@ impl Pass for FreeFermionOraclePass {
             cx.verdicts.push((
                 Self::NAME.into(),
                 Verdict::Inconclusive {
+                    cause: weyl_oracle::InconclusiveCause::MissingInput,
                     reason: reason.clone(),
                 },
             ));
@@ -1808,6 +1828,8 @@ impl Pass for FreeFermionOraclePass {
             Verdict::Pass => {
                 node.state = NodeState::Done;
                 let rec = TelemetryRecord {
+                    obligations: vec![],
+                    remarks: vec![],
                     schema: TELEMETRY_SCHEMA.to_string(),
                     run_id: cx.run_id.clone(),
                     node: Self::NAME.to_string(),
@@ -1846,7 +1868,7 @@ impl Pass for FreeFermionOraclePass {
                 node.state = NodeState::Failed;
                 PassOutcome::Failed(diag.to_compiler_diagnostic())
             }
-            Verdict::Inconclusive { reason } => {
+            Verdict::Inconclusive { reason, .. } => {
                 node.state = NodeState::Done;
                 PassOutcome::NeedsMore { hint: reason }
             }
@@ -2062,7 +2084,7 @@ fn sector_mismatch(
     None
 }
 
-fn number_after(text: &str, key: &str) -> Option<u32> {
+pub(crate) fn number_after(text: &str, key: &str) -> Option<u32> {
     let mut rest = text;
     while let Some(i) = rest.find(key) {
         let before_ok = rest[..i]
@@ -2197,6 +2219,7 @@ impl Pass for EdOraclePass {
         let z_loops: Vec<_> = loop_names.iter().filter_map(|n| named_loop(n)).collect();
         let mut verdict = match (size_l, height_w) {
             _ if invalid.is_some() => Verdict::Inconclusive {
+                cause: weyl_oracle::InconclusiveCause::MissingInput,
                 reason: invalid.unwrap(),
             },
             _ if stated
@@ -2204,16 +2227,19 @@ impl Pass for EdOraclePass {
                 .any(|s| !s.particle && s.momentum == Some(Momentum::Pi)) =>
             {
                 Verdict::Inconclusive {
+                    cause: weyl_oracle::InconclusiveCause::MissingInput,
                     reason: "the vacuum reference has k = 0, requested k = π".into(),
                 }
             }
             _ if unknown_loop.is_some() => Verdict::Inconclusive {
+                cause: weyl_oracle::InconclusiveCause::SymmetryCoverage,
                 reason: format!(
                     "the comparison names the symmetry `{}`, which the oracle cannot construct (known: W_e^top, W_e^bottom)",
                     unknown_loop.unwrap_or_default()
                 ),
             },
             _ if groups.is_empty() => Verdict::Inconclusive {
+                cause: weyl_oracle::InconclusiveCause::MissingInput,
                 reason: format!(
                     "no multi-parameter series of `{}` to compare with exact diagonalization",
                     p.target
@@ -2221,6 +2247,7 @@ impl Pass for EdOraclePass {
             },
             (Some(_), Some(_)) => Verdict::Pass,
             _ => Verdict::Inconclusive {
+                cause: weyl_oracle::InconclusiveCause::MissingInput,
                 reason: "the comparison does not state the cylinder size (`on L = …, W = …`)"
                     .to_string(),
             },
@@ -2334,6 +2361,7 @@ impl Pass for EdOraclePass {
                         .any(|o| matches!(o.quantity, EdQuantity::Gap { .. }))
                     {
                         verdict = Verdict::Inconclusive {
+                            cause: weyl_oracle::InconclusiveCause::MissingInput,
                             reason: format!(
                                 "no one-particle observable at requested momentum {k:?}"
                             ),
@@ -2366,6 +2394,7 @@ impl Pass for EdOraclePass {
                             Some(r) => r,
                             None => {
                                 verdict = Verdict::Inconclusive {
+                                    cause: weyl_oracle::InconclusiveCause::MissingInput,
                                     reason: "a ray component is not a rational number".to_string(),
                                 };
                                 break;
@@ -2433,6 +2462,7 @@ impl Pass for EdOraclePass {
                             controls.push(serde_json::json!({ "at": fixed, "agrees": agrees, "report": report }));
                             if !agrees {
                                 verdict = Verdict::Inconclusive {
+                                    cause: weyl_oracle::InconclusiveCause::MissingInput,
                                     reason: format!(
                                         "the oracle's stabilizer reduction disagrees with the unreduced Hamiltonian on L = {control_l}, W = {height_w} by {:.2e}; no comparison of the series is made with it",
                                         report.max_difference
@@ -2443,6 +2473,7 @@ impl Pass for EdOraclePass {
                         }
                         Err(e) => {
                             verdict = Verdict::Inconclusive {
+                                cause: weyl_oracle::InconclusiveCause::MissingInput,
                                 reason: format!(
                                     "the unreduced control on L = {control_l}, W = {height_w} could not run: {e}"
                                 ),
@@ -2483,7 +2514,10 @@ impl Pass for EdOraclePass {
                     // A comparison in other sectors than the stated ones is not the
                     // comparison the program asks for, whatever its residuals say.
                     if let Some(reason) = sector_mismatch(&stated, &report.sectors) {
-                        verdict = Verdict::Inconclusive { reason };
+                        verdict = Verdict::Inconclusive {
+                            cause: weyl_oracle::InconclusiveCause::Comparison,
+                            reason,
+                        };
                         break;
                     }
                     for o in &report.outcomes {
@@ -2552,6 +2586,7 @@ impl Pass for EdOraclePass {
             None => (None, None, None),
         };
         let rec = TelemetryRecord {
+obligations:vec![],remarks:vec![],
             schema: TELEMETRY_SCHEMA.to_string(),
             run_id: cx.run_id.clone(),
             node: Self::NAME.to_string(),
@@ -2590,7 +2625,7 @@ impl Pass for EdOraclePass {
                 },
             }),
             hints: match &verdict {
-                Verdict::Inconclusive { reason } => vec![reason.clone()],
+                Verdict::Inconclusive { reason,.. } => vec![reason.clone()],
                 Verdict::Fail(d) => d.hints.clone(),
                 Verdict::Pass => vec![
                     "finite-size residuals agree on the sampled rays; this checks directional series only"
@@ -3317,6 +3352,14 @@ impl HeuristicScheduler {
     /// List all registered passes with their parameter JSON Schemas.
     pub fn available_passes(&self) -> Vec<PassDescriptor> {
         vec![
+            #[cfg(feature = "mlir")]
+            PassDescriptor {
+                name: "tensor.replan",
+                params_schema: serde_json::to_value(schemars::schema_for!(
+                    weyl_tir::tensor::TensorPlan
+                ))
+                .unwrap(),
+            },
             PassDescriptor {
                 name: "neural.evaluate",
                 params_schema: serde_json::to_value(schemars::schema_for!(
@@ -3561,6 +3604,7 @@ impl HeuristicScheduler {
                 cx.verdicts.push((
                     ORACLE_CHECK.to_string(),
                     Verdict::Inconclusive {
+                        cause: weyl_oracle::InconclusiveCause::MissingInput,
                         reason: reason.clone(),
                     },
                 ));
@@ -3630,7 +3674,40 @@ impl HeuristicScheduler {
 
     /// Execute all pending nodes in `graph` sequentially in topological order; stop on failure.
     pub fn run_all(&self, graph: &mut DeriveGraph, cx: &mut PassCx) -> Result<(), Vec<Diagnostic>> {
-        let node_ids: Vec<_> = graph.nodes.iter().map(|(id, _)| id).collect();
+        self.run_selected(graph, cx, &[])
+    }
+    pub fn run_selected(
+        &self,
+        graph: &mut DeriveGraph,
+        cx: &mut PassCx,
+        targets: &[String],
+    ) -> Result<(), Vec<Diagnostic>> {
+        let mut selected: Vec<_> = graph
+            .nodes
+            .iter()
+            .filter(|(_, n)| {
+                targets.is_empty()
+                    || targets
+                        .iter()
+                        .any(|t| t == n.pass.as_str() || t == n.label.as_str())
+            })
+            .map(|(id, _)| id)
+            .collect();
+        let mut i = 0;
+        while i < selected.len() {
+            for &(from, to, _) in &graph.edges {
+                if to == selected[i] && !selected.contains(&from) {
+                    selected.push(from)
+                }
+            }
+            i += 1;
+        }
+        let node_ids: Vec<_> = graph
+            .nodes
+            .iter()
+            .map(|(id, _)| id)
+            .filter(|id| selected.contains(id))
+            .collect();
         for &id in &node_ids {
             if graph.nodes[id].state == NodeState::Done {
                 continue;
@@ -3646,11 +3723,62 @@ impl HeuristicScheduler {
                 }
             }
         }
-        self.check_truncations(graph, cx);
+        self.check_truncations(graph, cx, &node_ids);
+        if let Some(first) = cx.telemetry.first_mut() {
+            first
+                .remarks
+                .extend(cx.remarks.iter().map(|r| serde_json::json!(r)));
+        }
+        let mut verdicts = cx.verdicts.iter();
+        for (i, r) in cx.telemetry.iter_mut().enumerate() {
+            let verdict = if r.node.starts_with("oracle.") {
+                verdicts.find(|(n, _)| n == &r.node).map(|(_, v)| v)
+            } else {
+                None
+            };
+            let (kind, summary) = match verdict {
+                Some(Verdict::Inconclusive { cause, reason }) => (
+                    serde_json::json!(cause).as_str().unwrap().to_owned(),
+                    reason.clone(),
+                ),
+                _ if matches!(r.status.as_str(), "needs_more" | "inconclusive") => {
+                    ("prerequisite".into(), r.hints.join("; "))
+                }
+                _ => continue,
+            };
+            let fact = match kind.as_str() {
+                "expansion_order" => "Raise the expansion order to the comparison order",
+                "manifold_dimension" => {
+                    "Supply a smaller invariant manifold or a verified sector decomposition"
+                }
+                "symmetry_coverage" => {
+                    "Supply a verified symmetry action covering the missing sectors"
+                }
+                "footprint_limit" => {
+                    "Reduce the footprint count or certify the connected support bound"
+                }
+                "resource_limit" => "Increase the node budget or reduce its requested order",
+                _ => summary.as_str(),
+            }
+            .to_string();
+            r.obligations.push(weyl_mcp::CompilerObligation {
+                id: format!("{}:{i}", cx.run_id),
+                node: r.node.clone(),
+                kind,
+                summary,
+                needed_fact: fact,
+                suggested_tools: vec!["weyl.query".into(), "weyl.schedule.submit".into()],
+            });
+        }
         Ok(())
     }
 
-    fn check_truncations(&self, graph: &mut DeriveGraph, cx: &mut PassCx) {
+    fn check_truncations(
+        &self,
+        graph: &mut DeriveGraph,
+        cx: &mut PassCx,
+        selected: &[weyl_hir::NodeId],
+    ) {
         let gates: Vec<_> = graph
             .nodes
             .iter()
@@ -3664,6 +3792,9 @@ impl HeuristicScheduler {
             _ => None,
         });
         for (id, (target, required)) in gates.into_iter().zip(requirements) {
+            if !selected.contains(&id) {
+                continue;
+            }
             let actual = cx
                 .series
                 .iter()

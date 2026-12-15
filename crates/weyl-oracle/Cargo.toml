@@ -21,3 +21,5 @@ bytemuck = "1"
 
 [dev-dependencies]
 pollster.workspace = true
+weyl-ffi = { path = "../weyl-ffi", features = ["gpu"] }
+weyl-tilelang = { path = "../weyl-tilelang" }

@@ -85,6 +85,7 @@ pub enum Term {
     Vacuum,
     S(Box<Term>),
     T(Box<Term>),
+    Ground(Box<Term>),
     /// The product of two elements.
     Mul(Box<Term>, Box<Term>),
 }
@@ -116,6 +117,10 @@ impl Term {
             Self::Label(..) => Ok(Sort::Label),
             Self::Boundary(_) | Self::Vacuum | Self::Sum(_) | Self::Unknown(_) => Ok(Sort::Element),
             Self::S(inner) | Self::T(inner) => inner.sort(),
+            Self::Ground(inner) => match inner.sort()? {
+                Sort::Element => Ok(Sort::Element),
+                Sort::Label => Err("ground requires a ribbon element".into()),
+            },
             Self::Mul(a, b) => match (a.sort()?, b.sort()?) {
                 (Sort::Element, Sort::Element) => Ok(Sort::Element),
                 _ => Err(format!(
@@ -340,7 +345,7 @@ impl Theorem {
                                 claim.name
                             ));
                         }
-                        Term::S(a) | Term::T(a) => stack.push(a),
+                        Term::S(a) | Term::T(a) | Term::Ground(a) => stack.push(a),
                         Term::Mul(a, b) => stack.extend([a.as_ref(), b.as_ref()]),
                         _ => {}
                     }
@@ -399,6 +404,7 @@ impl fmt::Display for Term {
                 write!(f, "F[{}, {}]", sum.g, sum.h)
             }
             Self::Vacuum => write!(f, "Ω"),
+            Self::Ground(a) => write!(f, "ground[{a}]"),
             Self::S(a) => write!(f, "S[{a}]"),
             Self::T(a) => write!(f, "T[{a}]"),
             Self::Mul(a, b) => write!(f, "{a} {b}"),

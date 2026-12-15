@@ -231,6 +231,74 @@ pub(super) fn evolution(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "gpu")]
+    fn tilelang_trajectories(
+        circuits: &[Vec<Gate>],
+        h: &PauliHamiltonian,
+        reference: &[Vec<f64>],
+        timings: &mut weyl_tilelang::schedule::DeviceComparison,
+    ) -> serde_json::Value {
+        use crate::gpu::{GpuContext, GpuExecutable};
+        use std::time::{Duration, Instant};
+        use weyl_tir::gpu::GpuSchedule;
+        let ctx = GpuContext::open(Default::default(), 0).unwrap();
+        let start = Instant::now();
+        let mut programs = Vec::new();
+        for gates in circuits {
+            let (p, data) = Circuit {
+                qubits: h.sites,
+                gates: gates.clone(),
+            }
+            .statevector_program(0)
+            .unwrap();
+            let schedule = GpuSchedule {
+                block_m: 64,
+                block_n: 2,
+                block_k: 4,
+                ..Default::default()
+            };
+            let (artifact, image) = weyl_tilelang::compiler::compile_program(
+                &p,
+                ctx.profile(),
+                schedule,
+                start + Duration::from_secs(300),
+            )
+            .unwrap();
+            let exe = unsafe { GpuExecutable::load(&ctx, artifact, &image) }.unwrap();
+            programs.push((exe, data));
+        }
+        let compile_ns = start.elapsed().as_nanos();
+        let (actual, timing) = weyl_tilelang::schedule::DeviceTiming::measure(compile_ns, || {
+            let mut actual = Vec::new();
+            for (exe, data) in &programs {
+                let mut ws = exe.workspace().unwrap();
+                ws.upload(data).unwrap();
+                ws.execute().unwrap();
+                let output = ws.download().unwrap();
+                let (re, im) = output
+                    .chunks_exact(2)
+                    .map(|pair| (pair[0], pair[1]))
+                    .unzip();
+                let state = State { re, im };
+                actual.push(
+                    h.terms
+                        .iter()
+                        .map(|(_, word)| state.pauli_expectation(word))
+                        .collect::<Vec<_>>(),
+                );
+            }
+            actual
+        });
+        let mut error = 0f64;
+        for (x, y) in actual.iter().flatten().zip(reference.iter().flatten()) {
+            let delta = (x - y).abs();
+            assert!(delta < 1e-13, "TileLang expectation {x} vs {y}");
+            error = error.max(delta);
+        }
+        timings.tilelang = Some((timing, true));
+        serde_json::json!({"compile_ns":compile_ns,"max_abs_error":error,"measurement":"host"})
+    }
+
     #[test]
     #[ignore = "requires a native shader-f64 GPU"]
     fn gpu_numeric_quantum() {
@@ -254,17 +322,46 @@ mod tests {
                 ((1., 0.), vec![(2, PauliAxis::Z)]),
             ],
         };
-        let batch = trajectories(12, 0, &[gates.to_vec(), vec![Gate::X(2)]], &h)
-            .expect("resident trajectories");
-        let v = &batch[0];
+        let circuits = [gates.to_vec(), vec![Gate::X(2)]];
+        let (batch, wgpu_timing) = weyl_tilelang::schedule::DeviceTiming::measure(0, || {
+            let batch = trajectories(12, 0, &circuits, &h).expect("resident trajectories");
+            batch
+        });
+        let (reference, cpu_timing) = weyl_tilelang::schedule::DeviceTiming::measure(0, || {
+            let reference: Vec<_> = circuits
+                .iter()
+                .map(|circuit| {
+                    let mut state = State::basis(12, 0).unwrap();
+                    for &gate in circuit {
+                        state.apply(gate);
+                    }
+                    h.terms
+                        .iter()
+                        .map(|(_, w)| state.pauli_expectation(w))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            reference
+        });
         assert_eq!(batch[1], vec![0., -1.]);
-        let mut state = State::basis(12, 0).unwrap();
-        for gate in gates {
-            state.apply(gate);
+        let mut max_abs_error = 0f64;
+        for (actual, expected) in batch.iter().flatten().zip(reference.iter().flatten()) {
+            let error = (actual - expected).abs();
+            assert!(error < 1e-13);
+            max_abs_error = max_abs_error.max(error);
         }
-        for (x, (_, w)) in v.iter().zip(&h.terms) {
-            assert!((x - state.pauli_expectation(w)).abs() < 1e-13);
+        let mut timings = weyl_tilelang::schedule::DeviceComparison {
+            cpu: cpu_timing,
+            wgpu: wgpu_timing,
+            tilelang: None,
+        };
+        let mut record = serde_json::json!({"workload":"statevector","qubits":12,"circuits":circuits.len(),"max_abs_error":max_abs_error});
+        #[cfg(feature = "gpu")]
+        if std::env::var_os("WEYL_TILELANG_PYTHON").is_some_and(|s| !s.is_empty()) {
+            record["tilelang"] = tilelang_trajectories(&circuits, &h, &reference, &mut timings);
         }
+        timings.report(&mut record);
+        eprintln!("weyl.hardware {}", record);
         let term = weyl_tir::PauliTerm {
             coeff: weyl_num::Rational::one(),
             phase: Phase::One,

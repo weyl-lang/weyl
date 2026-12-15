@@ -341,6 +341,12 @@ impl Parser<'_> {
                 let bracket = self.peek() == Some(&Tok::LBracket);
                 match (name.as_str(), bracket, defined) {
                     (_, false, Some((_, term))) => Ok(term.clone()),
+                    ("ground", true, _) if !self.scope.unknowns.is_empty() => {
+                        self.pos += 1;
+                        let inner = self.product()?;
+                        self.expect(Tok::RBracket, "`]`")?;
+                        Ok(Term::Ground(Box::new(inner)))
+                    }
                     ("S" | "T", true, _) => {
                         self.pos += 1;
                         let inner = self.product()?;

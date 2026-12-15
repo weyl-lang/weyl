@@ -135,7 +135,11 @@ pub fn model_hamiltonian(hir: &HirModule) -> Option<SmolStr> {
 }
 
 /// Names referenced anywhere inside `id` (iterative, no depth limit).
-fn collect_refs(hir: &HirModule, root: ExprId, out: &mut std::collections::BTreeSet<SmolStr>) {
+pub(crate) fn collect_refs(
+    hir: &HirModule,
+    root: ExprId,
+    out: &mut std::collections::BTreeSet<SmolStr>,
+) {
     let mut stack = vec![root];
     let mut seen = std::collections::HashSet::new();
     while let Some(id) = stack.pop() {
@@ -2015,6 +2019,8 @@ pub struct Revision(pub u64);
 /// Execution counters for [`IncrementalDb`], useful for diagnostics and testing early cutoff.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct QueryStats {
+    pub item_runs: u64,
+    pub item_hits: u64,
     pub parse_runs: u64,
     pub elaborate_runs: u64,
     pub early_cutoffs: u64,
@@ -2057,6 +2063,7 @@ type ItemMemo<T> = RefCell<FxHashMap<(weyl_syntax::FileId, ItemId), MemoEntry<T>
 ///   moves; an edit that only touches text after the last significant token (or whitespace
 ///   that shifts nothing) reuses them as well. Cached diagnostics never point at stale spans.
 pub struct IncrementalDb {
+    items: RefCell<FxHashMap<weyl_syntax::FileId, crate::elaborate::incremental::ItemGraph>>,
     revision: Revision,
     inputs: FxHashMap<weyl_syntax::FileId, InputEntry>,
     parse_memo: RefCell<FxHashMap<weyl_syntax::FileId, MemoEntry<Arc<weyl_syntax::Parse>>>>,
@@ -2089,6 +2096,7 @@ impl IncrementalDb {
     pub fn new() -> Self {
         Self {
             revision: Revision(1),
+            items: Default::default(),
             inputs: FxHashMap::default(),
             parse_memo: RefCell::default(),
             elab_memo: RefCell::default(),
@@ -2251,11 +2259,54 @@ impl IncrementalDb {
 
         let parsed = self.parse_file(file);
         self.stats.borrow_mut().elaborate_runs += 1;
-        let elab = Arc::new(crate::elaborate::elaborate_with_scaling_proofs(
+        let mut items = self.items.borrow_mut();
+        let graph = items.entry(file).or_default();
+        if self.proofs.changed_at > graph.revision {
+            *graph = Default::default();
+        }
+        graph.revision = rev;
+        graph.hits = 0;
+        graph.runs = 0;
+        let elab = Arc::new(crate::elaborate::elaborate_incremental(
             &parsed.syntax(),
             file,
             self.proofs.verify,
+            Some(graph),
         ));
+        self.stats.borrow_mut().item_runs += graph.runs;
+        self.stats.borrow_mut().item_hits += graph.hits;
+        if graph.runs + graph.hits == 0 {
+            *graph = Default::default();
+        }
+        if let Some(prev) = graph.previous.as_ref() {
+            let a = &prev.module.catalog;
+            let b = &elab.module.catalog;
+            if a.families != b.families
+                || a.region_rep_y != b.region_rep_y
+                || a.ref_height_w != b.ref_height_w
+            {
+                graph.catalog_revision = rev;
+            }
+            self.syndrome_memo.borrow_mut().retain(|(f, op, _), entry| {
+                *f != file
+                    || (entry.verified_at >= graph.catalog_revision
+                        && (op.0 as usize) < elab.module.interner.len()
+                        && prev.module.interner.get_op(*op).reps.pauli
+                            == elab.module.interner.get_op(*op).reps.pauli)
+            });
+            for (&(f, id), memo) in self.check_memo.borrow().iter() {
+                if f == file
+                    && elab.module.items.get(id).is_some()
+                    && (!memo.value.is_empty() || !elab.diagnostics.is_empty())
+                {
+                    let now = TypeDb::new(&elab.module, &elab.diagnostics).check_item(id);
+                    if memo.value != now {
+                        graph.layout.insert(id, rev);
+                    }
+                }
+            }
+        }
+        graph.previous = Some(elab.clone());
         let mut memo = self.elab_memo.borrow_mut();
         memo.insert(
             file,
@@ -2296,7 +2347,13 @@ impl IncrementalDb {
     ) -> Result<AnyonCharge, SyndromeError> {
         let rev = self.revision;
         // Charges carry no spans: only a structural change invalidates them.
-        let (dep_changed, _) = self.elab_changed_at(file);
+        let (changed, _) = self.elab_changed_at(file);
+        let dep_changed = self
+            .items
+            .borrow()
+            .get(&file)
+            .filter(|g| g.revision != Revision(0))
+            .map_or(changed, |g| g.catalog_revision);
         let key = (file, op, region);
 
         if let Some(entry) = self.syndrome_memo.borrow_mut().get_mut(&key)
@@ -2327,7 +2384,13 @@ impl IncrementalDb {
     pub fn conserved(&self, file: weyl_syntax::FileId, h: ItemId) -> Arc<ConservedSet> {
         let rev = self.revision;
         // `Cons(H)` carries no spans: only a structural change invalidates it.
-        let (dep_changed, _) = self.elab_changed_at(file);
+        let (changed, _) = self.elab_changed_at(file);
+        let dep_changed = self
+            .items
+            .borrow()
+            .get(&file)
+            .and_then(|g| g.changed.get(&h).map(|r| (*r).max(g.catalog_revision)))
+            .unwrap_or(changed);
         let key = (file, h);
 
         if let Some(entry) = self.conserved_memo.borrow_mut().get_mut(&key)
@@ -2358,7 +2421,14 @@ impl IncrementalDb {
     pub fn check_item(&self, file: weyl_syntax::FileId, item: ItemId) -> Arc<[Diagnostic]> {
         let rev = self.revision;
         // Diagnostics carry spans: any layout change invalidates them.
-        let (_, dep_changed) = self.elab_changed_at(file);
+        let (_, changed) = self.elab_changed_at(file);
+        let dep_changed = self
+            .items
+            .borrow()
+            .get(&file)
+            .and_then(|g| g.layout.get(&item))
+            .copied()
+            .unwrap_or(changed);
         let key = (file, item);
 
         if let Some(entry) = self.check_memo.borrow_mut().get_mut(&key)
@@ -2539,4 +2609,24 @@ mod tests {
         let hir = module("define s ≔ (2^4095)^4 * 8 + (2^4095)^4 * 8\n");
         assert!(super::define_poly(&hir, "s").is_none());
     }
+}
+
+#[test]
+fn incremental_transitive_definition_edit() {
+    let mut db = IncrementalDb::new();
+    let file = weyl_syntax::FileId(0);
+    let source = "model graph\ngiven Λ : square lattice on a cylinder (circumference L, height W)\ngiven σ : qubit on edges(Λ)\ndefine A ≔ σˣ_{d_i}\ndefine B ≔ A + A\ndefine C ≔ σᶻ_{d_i}\ndefine D ≔ C + C\n";
+    db.set_source(file, source);
+    let before = db.elaborate_file(file);
+    let id = before.module.symbols.get("D").unwrap().item;
+    let memo = db.conserved(file, id);
+    let stats = db.stats();
+    let edit = source.replace("σˣ_{d_i}", "σᶻ_{d_i} + σˣ_{d_i}");
+    db.set_source(file, edit.clone());
+    let after = db.elaborate_file(file);
+    let batch = crate::elaborate(&weyl_syntax::parse(&edit, file).syntax(), file);
+    assert_eq!(after.diagnostics, batch.diagnostics);
+    assert_eq!(format!("{:?}", after.module), format!("{:?}", batch.module));
+    assert_eq!(db.stats().item_runs - stats.item_runs, 2);
+    assert!(Arc::ptr_eq(&memo, &db.conserved(file, id)));
 }

@@ -870,8 +870,8 @@ pub(crate) struct Edge {
     src: usize,
     dst: usize,
     unit: [f64; 3],
-    radial: Vec<f64>,
-    d_radial: Vec<f64>,
+    pub(crate) radial: Vec<f64>,
+    pub(crate) d_radial: Vec<f64>,
     sh: Vec<Vec<f64>>,
     d_sh: Vec<Vec<[f64; 3]>>,
 }
@@ -1078,6 +1078,26 @@ impl EquivariantNetwork {
         forces_needed: bool,
         deadline: crate::Deadline,
     ) -> GradientResult {
+        self.evaluate_projected(
+            basis,
+            configuration,
+            edges,
+            need_params,
+            forces_needed,
+            deadline,
+            |_, _, _, _| None,
+        )
+    }
+    pub(crate) fn evaluate_projected(
+        &self,
+        basis: &EquivariantBasis,
+        configuration: &Configuration,
+        edges: &[Edge],
+        need_params: bool,
+        forces_needed: bool,
+        deadline: crate::Deadline,
+        radial: impl Fn(usize, usize, usize, usize) -> Option<(f64, f64)>,
+    ) -> GradientResult {
         let atoms = configuration.atoms();
         let species = self.species_embedding.len();
         let channels = self.channels;
@@ -1099,15 +1119,19 @@ impl EquivariantNetwork {
         let mut caches = Vec::with_capacity(self.layers.len());
 
         // Forward through all message-passing layers.
-        for (layer, plan) in self.layers.iter().zip(&plans) {
+        for (layer_idx, (layer, plan)) in self.layers.iter().zip(&plans).enumerate() {
             let mut msg = zeros_features(atoms, &plan.out_irreps, channels);
-            for edge in edges {
+            for (edge_idx, edge) in edges.iter().enumerate() {
                 deadline.check()?;
                 for (p_idx, path) in plan.paths.iter().enumerate() {
                     let w_rad = &layer.radial_weights[p_idx];
                     let sh_l = &edge.sh[path.l_edge];
                     for c in 0..channels {
-                        let w_c: f64 = w_rad[c].iter().zip(&edge.radial).map(|(w, b)| w * b).sum();
+                        let w_c = radial(layer_idx, edge_idx, p_idx, c)
+                            .map(|v| v.0)
+                            .unwrap_or_else(|| {
+                                w_rad[c].iter().zip(&edge.radial).map(|(w, b)| w * b).sum()
+                            });
                         if w_c == 0.0 {
                             continue;
                         }
@@ -1360,7 +1384,7 @@ impl EquivariantNetwork {
             }
 
             // Backward through edge message aggregation -> dh_in, d_radial_weights, forces.
-            for edge in edges {
+            for (edge_idx, edge) in edges.iter().enumerate() {
                 deadline.check()?;
                 let mut d_r_edge = 0.0;
                 let mut d_sh_edge: Vec<Vec<f64>> = if forces_needed {
@@ -1373,15 +1397,19 @@ impl EquivariantNetwork {
                     let w_rad = &layer.radial_weights[p_idx];
                     let sh_l = &edge.sh[path.l_edge];
                     for c in 0..channels {
-                        let mut w_c = 0.0;
-                        let mut dw_dr_c = 0.0;
-                        for k in 0..n_rad {
-                            let wk = w_rad[c][k];
-                            w_c += wk * edge.radial[k];
-                            if forces_needed {
-                                dw_dr_c += wk * edge.d_radial[k];
-                            }
-                        }
+                        let (w_c, dw_dr_c) =
+                            radial(layer_idx, edge_idx, p_idx, c).unwrap_or_else(|| {
+                                let mut w_c = 0.0;
+                                let mut dw_dr_c = 0.0;
+                                for k in 0..n_rad {
+                                    let wk = w_rad[c][k];
+                                    w_c += wk * edge.radial[k];
+                                    if forces_needed {
+                                        dw_dr_c += wk * edge.d_radial[k];
+                                    }
+                                }
+                                (w_c, dw_dr_c)
+                            });
                         let mut d_w_c = 0.0;
                         for &(k1, k2, k3, gamma) in &path.cg {
                             let adj = d_msg[(edge.dst, path.out_irrep, c)][k3];

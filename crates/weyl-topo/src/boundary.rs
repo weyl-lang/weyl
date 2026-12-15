@@ -13,7 +13,7 @@ use weyl_num::{Cyclotomic, Rational};
 
 use crate::cohomology::SecondCohomology;
 use crate::group::FinGroup;
-use crate::ribbon::RibbonElement;
+use crate::ribbon::{RibbonElement, RibbonProduct};
 
 /// The consistency conditions as polynomial equations in the unknowns `a[g,h]`, numbered
 /// `g·|G| + h`.
@@ -138,6 +138,13 @@ pub type ConstructedBoundary = (Vec<u32>, Vec<u32>, RibbonElement);
 /// The known solutions `A_H^μ`: every subgroup class with the trivial cocycle, and every
 /// abelian subgroup class with every cocycle class.
 pub fn constructed_boundaries(group: &FinGroup) -> Result<Vec<ConstructedBoundary>, String> {
+    boundary_candidates(group, RibbonProduct::Fixed)
+}
+
+pub fn boundary_candidates(
+    group: &FinGroup,
+    product: RibbonProduct,
+) -> Result<Vec<ConstructedBoundary>, String> {
     let n = group.exponent();
     let mut out = Vec::new();
     for subgroup in group.subgroup_classes() {
@@ -145,12 +152,17 @@ pub fn constructed_boundaries(group: &FinGroup) -> Result<Vec<ConstructedBoundar
         let cohomology = SecondCohomology::compute(&h)?;
         for class in cohomology.classes() {
             let trivial = class.iter().all(|k| *k == 0);
-            if !trivial && !h.is_abelian() {
+            if product == RibbonProduct::Fixed && !trivial && !h.is_abelian() {
                 // Theorem V.7 covers abelian subgroups only.
                 continue;
             }
-            let element = RibbonElement::boundary(n, &subgroup, &cohomology.cocycle(&class))
-                .ok_or("a cocycle value outside the coefficient field")?;
+            let element = RibbonElement::weighted_boundary(
+                n,
+                &subgroup,
+                &cohomology.cocycle(&class),
+                |g, t| product.source(&h, g, t),
+            )
+            .ok_or("a cocycle value outside the coefficient field")?;
             out.push((subgroup.clone(), class, element));
         }
     }
@@ -166,6 +178,21 @@ pub fn rational_coefficient(element: &RibbonElement, g: u32, h: u32) -> Option<R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn twisted_dihedral_transport_is_a_projector_with_ground_symmetry() {
+        let group = FinGroup::dihedral(4);
+        let (_, _, p) = boundary_candidates(&group, RibbonProduct::Endpoint)
+            .unwrap()
+            .into_iter()
+            .find(|(h, class, _)| h.len() == group.order as usize && class.iter().any(|x| *x != 0))
+            .unwrap();
+        assert_eq!(p.compose(&p, &group, RibbonProduct::Endpoint), p);
+        assert_ne!(p.mul(&p, &group), p);
+        let ground = p.ground(&group);
+        assert_eq!(ground.s(&group), ground);
+        assert_eq!(p.t(&group), p);
+    }
 
     fn z2z2() -> FinGroup {
         FinGroup::direct_product(&FinGroup::cyclic(2), &FinGroup::cyclic(2))

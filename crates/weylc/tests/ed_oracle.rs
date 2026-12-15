@@ -251,7 +251,7 @@ fn a_misstated_sector_is_not_compared() {
             .find(|(n, _)| n == "oracle.ed")
             .unwrap();
         match verdict {
-            Verdict::Inconclusive { reason } => assert!(reason.contains(needle), "{reason}"),
+            Verdict::Inconclusive { reason, .. } => assert!(reason.contains(needle), "{reason}"),
             other => panic!("{to}: expected an inconclusive verdict, got {other:?}"),
         }
     }

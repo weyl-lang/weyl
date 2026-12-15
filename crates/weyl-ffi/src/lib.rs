@@ -28,6 +28,8 @@ pub mod capi;
 pub mod dense;
 #[cfg(feature = "eigen")]
 pub mod eigen;
+#[cfg(feature = "gpu")]
+pub mod gpu;
 #[cfg(feature = "hdf5")]
 pub mod hdf5;
 #[cfg(feature = "itensor")]

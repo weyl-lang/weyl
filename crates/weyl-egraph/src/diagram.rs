@@ -1215,16 +1215,220 @@ pub fn search_adaptive(
     (Strategy::EGraph(guidance), result.map(|(proof, _)| proof))
 }
 
-/// Union-find saturation search for string-diagram equivalence over DPO rewrites.
-///
-/// Each node is a *whole* layered diagram (there is no hash-consing of subdiagrams and
-/// no congruence closure: an e-class is a set of whole diagrams proven equal).
-/// Expand diagrams in order of wire profile distance by interchange (`Exchange`) and DPO subdiagram
-/// replacement (`Rule`) restricted to `allowed`, merging the endpoints in a union-find
-/// and recording each merge as a justification edge. When `lhs` and `rhs` share a
-/// class, the chain is read off the justification forest and checked with
-/// [`Proof::proves`]; a chain that fails to replay is reported as
-/// [`SearchFailure::Unverified`], never returned.
+egg::define_language! {
+    enum Fragment {
+        Frame(usize),
+        "then" = Then([egg::Id; 2]),
+        "between" = Between([egg::Id; 3]),
+        Atom(usize),
+    }
+}
+
+struct Congruence {
+    graph: egg::EGraph<Fragment, ()>,
+    leaves: Vec<Diagram>,
+    atoms: HashMap<Diagram, usize>,
+    reasons: Vec<Step>,
+}
+
+impl Congruence {
+    fn new() -> Self {
+        Self {
+            graph: egg::EGraph::default()
+                .with_explanations_enabled()
+                .without_explanation_length_optimization(),
+            leaves: Vec::new(),
+            atoms: HashMap::new(),
+            reasons: Vec::new(),
+        }
+    }
+
+    fn intern(&mut self, d: Diagram) -> usize {
+        let index = *self.atoms.entry(d.clone()).or_insert_with(|| {
+            self.leaves.push(d);
+            self.leaves.len() - 1
+        });
+        index
+    }
+    fn atom(&mut self, d: Diagram) -> egg::Id {
+        let index = self.intern(d);
+        self.graph.add_uncanonical(Fragment::Atom(index))
+    }
+
+    fn frame(&mut self, wires: &[Obj]) -> egg::Id {
+        let i = self.intern(Diagram {
+            dom: wires.to_vec(),
+            layers: vec![],
+        });
+        self.graph.add_uncanonical(Fragment::Frame(i))
+    }
+    fn term(&mut self, sig: &Signature, dom: &[Obj], layers: &[Layer]) -> egg::Id {
+        if layers.is_empty() {
+            return self.atom(Diagram {
+                dom: dom.to_vec(),
+                layers: vec![],
+            });
+        }
+        if let [layer] = layers {
+            let atom = self.atom(Diagram {
+                dom: sig.dom(layer.node),
+                layers: vec![Layer {
+                    left: vec![],
+                    node: layer.node,
+                    right: vec![],
+                }],
+            });
+            if layer.left.is_empty() && layer.right.is_empty() {
+                return atom;
+            }
+            let l = self.frame(&layer.left);
+            let r = self.frame(&layer.right);
+            return self.graph.add_uncanonical(Fragment::Between([l, atom, r]));
+        }
+        let mid = layers.len() / 2;
+        let first = self.term(sig, dom, &layers[..mid]);
+        let layer = &layers[mid];
+        let wires: Vec<_> = layer
+            .left
+            .iter()
+            .copied()
+            .chain(sig.dom(layer.node))
+            .chain(layer.right.iter().copied())
+            .collect();
+        let second = self.term(sig, &wires, &layers[mid..]);
+        self.graph.add_uncanonical(Fragment::Then([first, second]))
+    }
+
+    fn expose(
+        &mut self,
+        sig: &Signature,
+        d: &Diagram,
+        root: egg::Id,
+        focus: &Focus,
+        len: usize,
+    ) -> egg::Id {
+        let at = focus.at;
+        let end = at + len;
+        let wires = sig.boundaries(d);
+        let l = focus.left.len();
+        let r = focus.right.len();
+        let local: Vec<_> = d.layers[at..end]
+            .iter()
+            .map(|layer| Layer {
+                node: layer.node,
+                left: layer.left[l..].to_vec(),
+                right: layer.right[..layer.right.len() - r].to_vec(),
+            })
+            .collect();
+        let fragment = self.term(sig, &wires[at][l..wires[at].len() - r], &local);
+        let mut context = fragment;
+        if l + r > 0 {
+            let left = self.frame(&focus.left);
+            let right = self.frame(&focus.right);
+            context = self
+                .graph
+                .add_uncanonical(Fragment::Between([left, fragment, right]));
+        }
+        if at > 0 {
+            let prefix = self.term(sig, &d.dom, &d.layers[..at]);
+            context = self
+                .graph
+                .add_uncanonical(Fragment::Then([prefix, context]));
+        }
+        if end < d.layers.len() {
+            let suffix = self.term(sig, &wires[end], &d.layers[end..]);
+            context = self
+                .graph
+                .add_uncanonical(Fragment::Then([context, suffix]));
+        }
+        self.graph.union_trusted(root, context, "context");
+        fragment
+    }
+
+    fn merge(
+        &mut self,
+        sig: &Signature,
+        ends: [(&Diagram, egg::Id); 2],
+        step: Step,
+        focus: &Focus,
+    ) {
+        let [(a, x), (b, y)] = ends;
+        let from = self.expose(sig, a, x, focus, focus.before);
+        let to = self.expose(sig, b, y, focus, focus.after);
+        let local = match step {
+            Step::Exchange { .. } => Step::Exchange { at: 0 },
+            Step::Rule { rule, reversed, .. } => Step::Rule {
+                rule,
+                reversed,
+                at: 0,
+                left: 0,
+            },
+        };
+        if self
+            .graph
+            .union_trusted(from, to, self.reasons.len().to_string())
+        {
+            self.reasons.push(local);
+        }
+        self.graph.rebuild();
+    }
+
+    fn collect(
+        &self,
+        term: &egg::FlatTerm<Fragment>,
+        at: usize,
+        left: usize,
+        steps: &mut Vec<Step>,
+    ) -> usize {
+        if let Some(label) = term.forward_rule.or(term.backward_rule)
+            && let Ok(index) = label.as_str().parse::<usize>()
+        {
+            let step = match self.reasons[index] {
+                Step::Exchange { .. } => Step::Exchange { at },
+                Step::Rule { rule, reversed, .. } => Step::Rule {
+                    rule,
+                    reversed,
+                    at,
+                    left,
+                },
+            };
+            steps.push(if term.backward_rule.is_some() {
+                step.inverse()
+            } else {
+                step
+            });
+        }
+        match term.node {
+            Fragment::Frame(_) => 0,
+            Fragment::Atom(i) => self.leaves[i].layers.len(),
+            Fragment::Then(_) => {
+                let n = self.collect(&term.children[0], at, left, steps);
+                n + self.collect(&term.children[1], at + n, left, steps)
+            }
+            Fragment::Between(_) => {
+                let Fragment::Frame(i) = term.children[0].node else {
+                    unreachable!()
+                };
+                self.collect(
+                    &term.children[1],
+                    at,
+                    left + self.leaves[i].dom.len(),
+                    steps,
+                )
+            }
+        }
+    }
+
+    fn explain(&mut self, a: egg::Id, b: egg::Id) -> Vec<Step> {
+        let mut explanation = self.graph.explain_id_equivalence(a, b);
+        let mut steps = Vec::new();
+        for term in explanation.make_flat_explanation() {
+            self.collect(term, 0, 0, &mut steps);
+        }
+        steps
+    }
+}
+
 pub fn search_egraph(
     signature: &Signature,
     rules: &[Rule],
@@ -1266,22 +1470,14 @@ fn saturate(
     let allowed = allowed.unwrap_or(&everything);
     let max_layers = lhs.layers.len().max(rhs.layers.len()) + limits.slack;
 
-    // Indexed diagram table + union-find + undirected justification graph.
+    let mut classes = Congruence::new();
+    let mut roots: Vec<_> = ends
+        .iter()
+        .map(|d| classes.term(signature, &d.dom, &d.layers))
+        .collect();
     let mut diagrams: Vec<Diagram> = vec![lhs.clone(), rhs.clone()];
     let mut id_of: HashMap<Diagram, usize> =
         HashMap::from([(lhs.clone(), 0usize), (rhs.clone(), 1usize)]);
-    let mut parent: Vec<usize> = vec![0, 1];
-    // Proof forest: adjacency list of `(neighbor_id, step_from_u_to_v)`.
-    let mut edges: Vec<Vec<(usize, Step)>> = vec![Vec::new(), Vec::new()];
-
-    let find = |parent: &mut [usize], mut x: usize| -> usize {
-        while parent[x] != x {
-            parent[x] = parent[parent[x]];
-            x = parent[x];
-        }
-        x
-    };
-
     let mut profiles = None;
     let mut shallow = VecDeque::from([(0, 1), (1, 0)]);
     let mut ranked = BinaryHeap::new();
@@ -1302,8 +1498,7 @@ fn saturate(
                 let id = diagrams.len();
                 diagrams.push(next.clone());
                 id_of.insert(next, id);
-                parent.push(id);
-                edges.push(Vec::new());
+                roots.push(classes.term(signature, &diagrams[id].dom, &diagrams[id].layers));
                 if u < 2 {
                     shallow.push_back((id, goal));
                 } else {
@@ -1315,46 +1510,23 @@ fn saturate(
                 }
                 id
             };
-            let ru = find(&mut parent, u);
-            let rv = find(&mut parent, v);
-            if ru != rv {
-                parent[ru] = rv;
-                edges[u].push((v, step));
-                edges[v].push((u, step.inverse()));
-                if find(&mut parent, 0) == find(&mut parent, 1) {
-                    // Extract shortest path from 0 (lhs) to 1 (rhs) in the proof forest.
-                    let mut prev: Vec<Option<(usize, Step)>> = vec![None; diagrams.len()];
-                    let mut visited = vec![false; diagrams.len()];
-                    let mut q = VecDeque::from([0usize]);
-                    visited[0] = true;
-                    while let Some(curr) = q.pop_front() {
-                        if curr == 1 {
-                            break;
-                        }
-                        for &(nb, st) in &edges[curr] {
-                            if !visited[nb] {
-                                visited[nb] = true;
-                                prev[nb] = Some((curr, st));
-                                q.push_back(nb);
-                            }
-                        }
-                    }
-                    let mut steps = Vec::new();
-                    let mut at = 1usize;
-                    while let Some((p, st)) = prev[at] {
-                        steps.push(st);
-                        at = p;
-                    }
-                    steps.reverse();
-                    let proof = Proof {
-                        start: lhs.clone(),
-                        steps,
-                    };
-                    return match proof.proves(signature, rules, rhs) {
-                        Ok(_) => Ok((proof, diagrams.len())),
-                        Err(error) => Err(SearchFailure::Unverified { error }),
-                    };
-                }
+            let (_, focus) = apply(signature, rules, &diagrams[u], step)
+                .map_err(|error| SearchFailure::Unverified { error })?;
+            classes.merge(
+                signature,
+                [(&diagrams[u], roots[u]), (&diagrams[v], roots[v])],
+                step,
+                &focus,
+            );
+            if classes.graph.find(roots[0]) == classes.graph.find(roots[1]) {
+                let proof = Proof {
+                    start: lhs.clone(),
+                    steps: classes.explain(roots[0], roots[1]),
+                };
+                proof
+                    .proves(signature, rules, rhs)
+                    .map_err(|error| SearchFailure::Unverified { error })?;
+                return Ok((proof, diagrams.len()));
             }
         }
     }
@@ -2152,6 +2324,39 @@ theorem four : ((mu * A) ; mu) * A ; mu = A * (A * mu ; mu) ; mu
 theorem two_units : (eta * eta) ; mu = eta
 theorem wrong : A * eta = eta * A
 ";
+
+    #[test]
+    fn congruence_lifts_one_merge_through_repeated_tensor_and_serial_contexts() {
+        let theory = parse_theory(
+            "
+theory Repeated
+object A
+generator f : A -> A
+generator g : A -> A
+rule replace : f = g
+theorem repeated : (f * A) ; (f * A) ; (A * f) = (g * A) ; (g * A) ; (A * g)
+",
+        )
+        .unwrap();
+        let goal = &theory.theorems[0];
+        let proof = search_egraph(
+            &theory.signature,
+            &theory.rules,
+            None,
+            &goal.lhs,
+            &goal.rhs,
+            SearchLimits {
+                max_states: 4,
+                slack: 0,
+                insertions: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(proof.steps.len(), 3);
+        proof
+            .proves(&theory.signature, &theory.rules, &goal.rhs)
+            .unwrap();
+    }
 
     #[test]
     fn geometric_search_preserves_the_proof_boundary() {

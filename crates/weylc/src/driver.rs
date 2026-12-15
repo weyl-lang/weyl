@@ -151,6 +151,7 @@ pub type PlanOverrides = BTreeMap<String, serde_json::Value>;
 /// Stateful compiler session for one source file.
 #[derive(Debug, Clone)]
 pub struct CompileSession {
+    pub rule_priority: Vec<String>,
     pub sources: SourceMap,
     pub file_id: FileId,
 }
@@ -159,7 +160,11 @@ impl CompileSession {
     pub fn from_source(name: impl Into<String>, src: impl Into<String>) -> Self {
         let mut sources = SourceMap::new();
         let file_id = sources.add_file(name, src);
-        Self { sources, file_id }
+        Self {
+            sources,
+            file_id,
+            rule_priority: vec![],
+        }
     }
 
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
@@ -367,6 +372,17 @@ impl CompileSession {
         budget: SessionBudget,
         sir: Option<&SirModel>,
     ) -> Result<PipelineReport, Vec<Diagnostic>> {
+        self.run_targets(run_id, overrides, budget, sir, &[], None)
+    }
+    pub(crate) fn run_targets(
+        &self,
+        run_id: &str,
+        overrides: &PlanOverrides,
+        budget: SessionBudget,
+        sir: Option<&SirModel>,
+        targets: &[String],
+        previous: Option<&PipelineReport>,
+    ) -> Result<PipelineReport, Vec<Diagnostic>> {
         let checked = self.check();
         if checked.has_errors() {
             return Err(checked.diagnostics);
@@ -384,10 +400,30 @@ impl CompileSession {
                 }
             }
         }
-        let mut cx = PassCx::new(checked.hir, sir, budget);
+        let mut cx = PassCx::with_priority(checked.hir, sir, budget, &self.rule_priority);
         cx.run_id = run_id.to_string();
         let scheduler = HeuristicScheduler::new();
-        scheduler.run_all(&mut graph, &mut cx)?;
+        if let Some(last) = previous
+            && !targets.is_empty()
+            && targets
+                .iter()
+                .all(|t| t.starts_with("oracle.") || t.starts_with("compare_"))
+            && (!last.series.is_empty() || !last.effective.is_empty())
+            && overrides.keys().all(|k| k.starts_with("oracle."))
+        {
+            for (id, n) in last.graph.nodes.iter() {
+                if matches!(
+                    n.pass.as_str(),
+                    "pcut.coeffs" | "cluster.eval" | "sw.expand"
+                ) {
+                    graph.nodes[id] = n.clone();
+                }
+            }
+            cx.series = last.series.clone();
+            cx.tir_kernels = last.tir_kernels.clone();
+            cx.effective = last.effective.clone();
+        }
+        scheduler.run_selected(&mut graph, &mut cx, targets)?;
 
         Ok(PipelineReport {
             hir: cx.hir,

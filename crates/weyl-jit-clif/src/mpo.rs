@@ -95,7 +95,8 @@ fn run([left_bond, right_bond, physical, mpo_left, mpo_right]: [usize; 5], timin
     let work = programs.map(products);
     let cost = programs.map(modeled);
     assert!(cost[1] <= cost[0]);
-    let kernels = programs.map(|program| compile_tensor(&TirKernel::Tensor(program.clone())).unwrap());
+    let kernels =
+        programs.map(|program| compile_tensor(&TirKernel::Tensor(program.clone())).unwrap());
     let terms = mpo_left * left_bond * physical * mpo_right * right_bond;
     let checked = p.output_len().unwrap() * terms <= 50_000_000;
     let mut squared = [0.; 2];

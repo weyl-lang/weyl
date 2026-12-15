@@ -1,24 +1,26 @@
 //! Real tensor contractions with explicit axes and a staged execution order.
 
+pub use crate::machine::*;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use weyl_types::Err;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Axis {
     pub name: String,
     pub dimension: usize,
 }
 
 /// Row-major storage, with the last listed axis varying fastest.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Tensor {
     pub name: String,
     pub axes: Vec<usize>,
 }
 
 /// Operand indices address inputs followed by preceding step outputs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Contraction {
     pub left: usize,
     pub right: usize,
@@ -242,8 +244,55 @@ impl MpoApply {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PepsPlaquette {
+    pub horizontal: usize,
+    pub vertical: usize,
+    pub physical: usize,
+}
+
+impl PepsPlaquette {
+    pub fn program(&self) -> Result<TensorProgram, String> {
+        let axes = ["nw", "ne", "sw", "se", "north", "south", "west", "east"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| Axis {
+                name: name.into(),
+                dimension: match i {
+                    0..=3 => self.physical,
+                    4 | 5 => self.horizontal,
+                    _ => self.vertical,
+                },
+            })
+            .collect();
+        let inputs = [
+            ("northwest", vec![0, 4, 6]),
+            ("northeast", vec![1, 4, 7]),
+            ("southwest", vec![2, 5, 6]),
+            ("southeast", vec![3, 5, 7]),
+        ]
+        .into_iter()
+        .map(|(name, axes)| Tensor {
+            name: name.into(),
+            axes,
+        })
+        .collect();
+        TensorProgram::plan(
+            "peps_plaquette",
+            axes,
+            inputs,
+            Tensor {
+                name: "wavefunction".into(),
+                axes: vec![0, 1, 2, 3],
+            },
+            Err::exact(),
+        )
+    }
+}
+
 /// One output axis blocked into tiles of `size` consecutive coordinates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Tile {
     pub axis: usize,
     pub size: usize,
@@ -253,22 +302,60 @@ pub struct Tile {
 /// `row` coordinates, then a block of `lane` coordinates whose sums are held together,
 /// then the reduction axes in the axis table's order. Every output element is summed
 /// in the order [`TensorProgram::evaluate`] uses, so any schedule is bit-exact.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct StepSchedule {
     pub outer: Vec<usize>,
     pub row: Option<Tile>,
     pub lane: Option<Tile>,
     /// Modeled issue slots, four per cycle, of the whole step.
+    #[serde(default)]
     pub cost: u128,
 }
 
-const LANE_TILES: [usize; 5] = [1, 2, 4, 6, 8];
-const ROW_TILES: [usize; 4] = [1, 2, 3, 4];
-const ACCUMULATORS: usize = 12;
-const ADD_LATENCY: u128 = 16;
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ScheduleCandidate {
+    pub schedule: StepSchedule,
+    pub features: ScheduleFeatures,
+    pub breakdown: ScheduleFeatures,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct TensorPlan {
+    pub machine_profile: MachineProfile,
+    pub tensor_steps: Option<Vec<Contraction>>,
+    pub step_schedules: Option<Vec<StepSchedule>>,
+}
+impl TensorPlan {
+    pub fn resolve(
+        &self,
+        source: &TensorProgram,
+    ) -> Result<(TensorProgram, Vec<StepSchedule>), String> {
+        self.machine_profile.validate()?;
+        let mut p = source.clone();
+        if let Some(steps) = &self.tensor_steps {
+            p.steps = steps.clone();
+            if p.steps != source.steps {
+                source.validate_equivalent(&p)?;
+            }
+        }
+        let mut schedules = match &self.step_schedules {
+            Some(s) => s.clone(),
+            None => p.schedules_with_profile(&self.machine_profile)?,
+        };
+        p.validate_schedules(&schedules)?;
+        for (i, s) in schedules.iter_mut().enumerate() {
+            let f = p.features_at(i, s, &self.machine_profile)?;
+            s.cost = f.predict(&self.machine_profile).round() as u128;
+        }
+        Ok((p, schedules))
+    }
+}
+
 const PLANNED_INPUTS: usize = 6;
 const PERMUTED_AXES: usize = 6;
 
+type RankedLayout = (u128, usize, Vec<Contraction>);
 type StepKey = (Vec<usize>, Vec<usize>, Vec<usize>);
 
 impl TensorProgram {
@@ -285,15 +372,144 @@ impl TensorProgram {
     }
 
     pub fn schedules(&self) -> Result<Vec<StepSchedule>, String> {
-        Ok(self.shapes()?.iter().map(|s| self.schedule(s)).collect())
+        self.schedules_with_profile(&MachineProfile::default())
     }
-
-    /// The cheapest register tiling of one step under a two-wide vector machine model:
-    /// an operand constant along the lane axis is loaded once and broadcast, a unit
-    /// stride is loaded two lanes at a time, any other stride lane by lane, and an
-    /// operand without the row axis is shared by every row. An iteration issues at
-    /// least one dependent add latency.
+    pub fn validate_schedules(&self, schedules: &[StepSchedule]) -> Result<(), String> {
+        if schedules.len() != self.steps.len() {
+            return Err("one schedule required per contraction".into());
+        }
+        for (s, shape) in schedules.iter().zip(self.shapes()?) {
+            let mut axes = s.outer.clone();
+            for t in [s.row, s.lane].into_iter().flatten() {
+                if t.size == 0
+                    || t.size > 64
+                    || self.axes.get(t.axis).is_none_or(|a| a.dimension < t.size)
+                {
+                    return Err("invalid tensor tile".into());
+                }
+                axes.push(t.axis);
+            }
+            axes.sort_unstable();
+            let mut output = shape.output.axes;
+            output.sort_unstable();
+            if axes != output {
+                return Err("schedule must partition the output axes".into());
+            }
+        }
+        Ok(())
+    }
+    pub fn validate_equivalent(&self, other: &Self) -> Result<(), String> {
+        if self.axes != other.axes
+            || self.inputs != other.inputs
+            || self.err != other.err
+            || self.steps.last().map(|s| &s.output) != other.steps.last().map(|s| &s.output)
+        {
+            return Err("tensor interface changed".into());
+        }
+        for p in [self, other] {
+            let shapes = p.shapes()?;
+            let mut live: Vec<_> = p.inputs.iter().map(|t| Some(&t.axes)).collect();
+            for (step, shape) in p.steps.iter().zip(shapes) {
+                if live[step.left].take().is_none() || live[step.right].take().is_none() {
+                    return Err("reused tensor operand".into());
+                }
+                if shape.reduction.iter().any(|a| {
+                    live.iter().flatten().any(|axes| axes.contains(a))
+                        || p.steps.last().unwrap().output.axes.contains(a)
+                }) {
+                    return Err("premature tensor reduction".into());
+                }
+                live.push(Some(&step.output.axes));
+            }
+            if live.iter().flatten().count() != 1 {
+                return Err("unused tensor input".into());
+            }
+        }
+        let reference = |p: &Self| {
+            let mut q = p.clone();
+            for (i, a) in q.axes.iter_mut().enumerate() {
+                a.dimension = if i < 10 { a.dimension.min(2) } else { 1 };
+            }
+            let input = (0..q.input_len()?)
+                .map(|i| ((i * 7 % 5) as f64 - 2.) / 4.)
+                .collect::<Vec<_>>();
+            q.evaluate(&input)
+        };
+        if reference(self)? != reference(other)? {
+            return Err("dyadic tensor reference mismatch".into());
+        }
+        Ok(())
+    }
+    pub fn schedules_with_profile(&self, p: &MachineProfile) -> Result<Vec<StepSchedule>, String> {
+        p.validate()?;
+        Ok(self
+            .shapes()?
+            .iter()
+            .enumerate()
+            .map(|(i, s)| self.rank(s, p, 1, self.spill(i, p)).remove(0).schedule)
+            .collect())
+    }
+    fn spill(&self, i: usize, p: &MachineProfile) -> f64 {
+        if i + 1 == self.steps.len() {
+            self.scratch_len()
+                .unwrap()
+                .saturating_sub(p.scratch_spill_threshold) as f64
+        } else {
+            0.
+        }
+    }
+    pub fn explain_schedule(
+        &self,
+        p: &MachineProfile,
+        k: usize,
+    ) -> Result<Vec<Vec<ScheduleCandidate>>, String> {
+        p.validate()?;
+        Ok(self
+            .shapes()?
+            .iter()
+            .enumerate()
+            .map(|(i, s)| self.rank(s, p, k, self.spill(i, p)))
+            .collect())
+    }
+    fn features_at(
+        &self,
+        i: usize,
+        s: &StepSchedule,
+        p: &MachineProfile,
+    ) -> Result<ScheduleFeatures, String> {
+        let shape = &self.shapes()?[i];
+        let strides = [
+            self.strides(&shape.left.axes),
+            self.strides(&shape.right.axes),
+            self.strides(&shape.output.axes),
+        ];
+        Ok(self.schedule_features(shape, &strides, s.row, s.lane, p, self.spill(i, p)))
+    }
+    pub fn features(
+        &self,
+        schedules: &[StepSchedule],
+        p: &MachineProfile,
+    ) -> Result<ScheduleFeatures, String> {
+        p.validate()?;
+        self.validate_schedules(schedules)?;
+        let mut total = ScheduleFeatures::default();
+        for (i, s) in schedules.iter().enumerate() {
+            total.accumulate(&self.features_at(i, s, p)?)
+        }
+        Ok(total)
+    }
     pub fn schedule(&self, shape: &StepShape) -> StepSchedule {
+        self.rank(shape, &MachineProfile::default(), 1, 0.)
+            .remove(0)
+            .schedule
+    }
+    fn rank(
+        &self,
+        shape: &StepShape,
+        p: &MachineProfile,
+        k: usize,
+        spill: f64,
+    ) -> Vec<ScheduleCandidate> {
         let strides = [
             self.strides(&shape.left.axes),
             self.strides(&shape.right.axes),
@@ -306,9 +522,9 @@ impl TensorProgram {
         } else {
             output.iter().copied().map(Some).collect()
         };
-        let mut best: Option<StepSchedule> = None;
+        let mut best: Vec<ScheduleCandidate> = Vec::new();
         for &lane_axis in &lanes {
-            for n in LANE_TILES {
+            for &n in &p.lane_tiles {
                 if n > lane_axis.map_or(1, dim) {
                     continue;
                 }
@@ -320,45 +536,62 @@ impl TensorProgram {
                         .map(Some),
                 );
                 for row_axis in rows {
-                    for m in ROW_TILES {
+                    for &m in &p.row_tiles {
                         if m > row_axis.map_or(1, dim)
                             || (row_axis.is_some() && m == 1)
-                            || m * n.div_ceil(2) > ACCUMULATORS
+                            || m * n.div_ceil(p.vector_width) > p.accumulators
                         {
                             continue;
                         }
                         let lane = lane_axis.map(|axis| Tile { axis, size: n });
                         let row = row_axis.map(|axis| Tile { axis, size: m });
-                        let cost = self.schedule_cost(shape, &strides, row, lane);
-                        if best.as_ref().is_none_or(|b| cost < b.cost) {
-                            best = Some(StepSchedule {
-                                outer: output
-                                    .iter()
-                                    .copied()
-                                    .filter(|a| Some(*a) != lane_axis && Some(*a) != row_axis)
-                                    .collect(),
-                                row,
-                                lane,
-                                cost,
-                            });
+                        let features = self.schedule_features(shape, &strides, row, lane, p, spill);
+                        let cost = features.predict(p).round() as u128;
+                        let at = best.partition_point(|b| b.schedule.cost <= cost);
+                        if at < k {
+                            best.insert(
+                                at,
+                                ScheduleCandidate {
+                                    breakdown: features.weighted(p),
+                                    features,
+                                    schedule: StepSchedule {
+                                        outer: output
+                                            .iter()
+                                            .copied()
+                                            .filter(|a| {
+                                                Some(*a) != lane_axis && Some(*a) != row_axis
+                                            })
+                                            .collect(),
+                                        row,
+                                        lane,
+                                        cost,
+                                    },
+                                },
+                            );
+                            best.truncate(k);
                         }
                     }
                 }
             }
         }
-        best.expect("a one-element tile always fits")
+        best
     }
 
-    fn schedule_cost(
+    fn schedule_features(
         &self,
         shape: &StepShape,
         strides: &[Vec<usize>; 3],
         row: Option<Tile>,
         lane: Option<Tile>,
-    ) -> u128 {
+        p: &MachineProfile,
+        spill: f64,
+    ) -> ScheduleFeatures {
         let blocks = |tile: Option<Tile>| {
             let (dim, size) = tile.map_or((1, 1), |t| (self.axes[t.axis].dimension, t.size));
-            [(size, dim / size), (dim % size, usize::from(dim % size > 0))]
+            [
+                (size, dim / size),
+                (dim % size, usize::from(dim % size > 0)),
+            ]
         };
         let along = |stride: &[usize], tile: Option<Tile>| tile.map_or(0, |t| stride[t.axis]);
         let inner = shape.reduction.last().copied();
@@ -369,34 +602,43 @@ impl TensorProgram {
                 .flatten()
                 .map(|t| self.axes[t.axis].dimension)
                 .product::<usize>();
-        let mut total = 0u128;
+        let mut f = ScheduleFeatures {
+            scratch_penalty: spill,
+            ..Default::default()
+        };
         for (m, row_blocks) in blocks(row) {
             for (n, lane_blocks) in blocks(lane) {
                 if m * n * row_blocks * lane_blocks == 0 {
                     continue;
                 }
-                let groups = n.div_ceil(2);
-                let mut ops = 2 * m * groups + 3;
+                let groups = n.div_ceil(p.vector_width);
+                let tiles = (outer * row_blocks * lane_blocks) as f64;
+                let iterations = tiles * reduction as f64;
+                let mut ops = MachineProfile::FMA_SLOTS * (m * groups) as f64 + 3.;
+                f.fma += iterations * (m * groups) as f64;
+                f.tile_overhead += tiles + iterations * 3. / MachineProfile::TILE_SLOTS;
                 for stride in &strides[..2] {
                     let rows = if along(stride, row) == 0 { 1 } else { m };
-                    let per_row = match along(stride, lane) {
-                        0 => 1,
-                        1 => groups,
-                        _ => n + n / 2,
+                    let (bucket, loads) = match along(stride, lane) {
+                        0 => (&mut f.broadcast, 1),
+                        1 => (&mut f.contiguous_load, groups),
+                        _ => (&mut f.strided_load, n + n / p.vector_width),
                     };
-                    let strided = inner.is_some_and(|a| stride[a] > 1);
-                    ops += rows * (per_row + usize::from(strided));
+                    *bucket += iterations * (rows * loads) as f64;
+                    let penalty = rows * usize::from(inner.is_some_and(|a| stride[a] > 1));
+                    f.strided_load += iterations * penalty as f64;
+                    ops += (rows * loads + penalty) as f64;
                 }
-                let stores = match along(&strides[2], lane) {
-                    1 => m * groups,
-                    _ => m * (n + n / 2),
+                let stores = if along(&strides[2], lane) == 1 {
+                    m * groups
+                } else {
+                    m * (n + n / p.vector_width)
                 };
-                let iteration = (ops as u128).max(ADD_LATENCY);
-                let tile = reduction * iteration + (m * groups + stores + 8) as u128;
-                total += (row_blocks * lane_blocks) as u128 * tile;
+                f.stores += tiles * (m * groups + stores) as f64;
+                f.add_latency += iterations * (1. - ops / MachineProfile::LATENCY_SLOTS).max(0.);
             }
         }
-        total * outer as u128
+        f
     }
 
     /// The cheapest contraction order and intermediate layouts for `inputs` into
@@ -411,6 +653,31 @@ impl TensorProgram {
         output: Tensor,
         err: Err,
     ) -> Result<Self, String> {
+        Self::plan_with_profile(name, axes, inputs, output, err, &MachineProfile::default())
+    }
+    pub fn plan_with_profile(
+        name: &str,
+        axes: Vec<Axis>,
+        inputs: Vec<Tensor>,
+        output: Tensor,
+        err: Err,
+        p: &MachineProfile,
+    ) -> Result<Self, String> {
+        Ok(Self::plan_top_k(name, axes, inputs, output, err, p, 1)?.remove(0))
+    }
+    pub fn plan_top_k(
+        name: &str,
+        axes: Vec<Axis>,
+        inputs: Vec<Tensor>,
+        output: Tensor,
+        err: Err,
+        p: &MachineProfile,
+        k: usize,
+    ) -> Result<Vec<Self>, String> {
+        p.validate()?;
+        if k == 0 {
+            return Err("positive k required".into());
+        }
         if !(2..=PLANNED_INPUTS).contains(&inputs.len()) || axes.len() > 64 {
             return Err("tensor planning needs two to six inputs over at most 64 axes".into());
         }
@@ -432,45 +699,54 @@ impl TensorProgram {
         let mut sequences = Vec::new();
         merges(&masks, goal, &mut Vec::new(), &mut sequences);
         let mut cache = HashMap::new();
-        let mut best: Option<(u128, usize, Vec<Contraction>)> = None;
+        let mut best = Vec::new();
         for sequence in sequences {
-            let Some(planned) = program.layout(&sequence, &output, &mut cache) else {
+            let Some(planned) = program.layout(&sequence, &output, &mut cache, p, k) else {
                 continue;
             };
-            if best
-                .as_ref()
-                .is_none_or(|b| (planned.0, planned.1) < (b.0, b.1))
-            {
-                best = Some(planned);
-            }
+            best.extend(planned);
         }
-        program.steps = best.ok_or("no contraction order reaches the output")?.2;
-        let mut names: BTreeSet<String> = program.inputs.iter().map(|t| t.name.clone()).collect();
-        names.insert(output.name.clone());
-        for i in 0..program.steps.len() - 1 {
-            let name = |id: usize, steps: &[Contraction]| match program.inputs.get(id) {
-                Some(t) => t.name.clone(),
-                None => steps[id - program.inputs.len()].output.name.clone(),
-            };
-            let step = &program.steps[i];
-            let stem = format!(
-                "{}_{}",
-                name(step.left, &program.steps),
-                name(step.right, &program.steps)
-            );
-            let mut unique = stem.clone();
-            let mut k = 1;
-            while !names.insert(unique.clone()) {
-                unique = format!("{stem}_{k}");
-                k += 1;
-            }
-            program.steps[i].output.name = unique;
+        best.sort_by_key(|v| (v.0, v.1));
+        if best.is_empty() {
+            return Err("no contraction order reaches the output".into());
         }
-        program.shapes()?;
-        Ok(program)
+        let mut plans = Vec::new();
+        for (_, _, steps) in best.into_iter().take(k) {
+            program.steps = steps;
+            let mut names: BTreeSet<String> =
+                program.inputs.iter().map(|t| t.name.clone()).collect();
+            names.insert(output.name.clone());
+            for i in 0..program.steps.len() - 1 {
+                let name = |id: usize, steps: &[Contraction]| match program.inputs.get(id) {
+                    Some(t) => t.name.clone(),
+                    None => steps[id - program.inputs.len()].output.name.clone(),
+                };
+                let step = &program.steps[i];
+                let stem = format!(
+                    "{}_{}",
+                    name(step.left, &program.steps),
+                    name(step.right, &program.steps)
+                );
+                let mut unique = stem.clone();
+                let mut k = 1;
+                while !names.insert(unique.clone()) {
+                    unique = format!("{stem}_{k}");
+                    k += 1;
+                }
+                program.steps[i].output.name = unique;
+            }
+            program.shapes()?;
+            plans.push(program.clone());
+        }
+        Ok(plans)
     }
 
-    fn step_cost(&self, key: StepKey, cache: &mut HashMap<StepKey, u128>) -> u128 {
+    fn step_cost(
+        &self,
+        key: StepKey,
+        p: &MachineProfile,
+        cache: &mut HashMap<StepKey, u128>,
+    ) -> u128 {
         if let Some(cost) = cache.get(&key) {
             return *cost;
         }
@@ -501,7 +777,7 @@ impl TensorProgram {
             reduction_len: product(&reduction),
             reduction,
         };
-        let cost = self.schedule(&shape).cost;
+        let cost = self.rank(&shape, p, 1, 0.).remove(0).schedule.cost;
         cache.insert(key, cost);
         cost
     }
@@ -511,11 +787,17 @@ impl TensorProgram {
         sequence: &[(usize, usize, u64)],
         output: &Tensor,
         cache: &mut HashMap<StepKey, u128>,
-    ) -> Option<(u128, usize, Vec<Contraction>)> {
+        p: &MachineProfile,
+        limit: usize,
+    ) -> Option<Vec<RankedLayout>> {
         let n = self.inputs.len();
         let mut layouts: Vec<Vec<usize>> = sequence
             .iter()
-            .map(|&(_, _, keep)| (0..self.axes.len()).filter(|a| keep & 1 << a != 0).collect())
+            .map(|&(_, _, keep)| {
+                (0..self.axes.len())
+                    .filter(|a| keep & 1 << a != 0)
+                    .collect()
+            })
             .collect();
         *layouts.last_mut()? = output.axes.clone();
         let mut scratch = 0usize;
@@ -536,10 +818,11 @@ impl TensorProgram {
             sequence
                 .iter()
                 .zip(layouts)
-                .map(|(&(l, r, _), out)| self.step_cost((axes(l), axes(r), out.clone()), cache))
-                .sum::<u128>()
+                .map(|(&(l, r, _), out)| self.step_cost((axes(l), axes(r), out.clone()), p, cache))
+                .fold(0u128, u128::saturating_add)
         };
         let mut cost = total(&layouts, cache);
+        let mut ranked = vec![(cost, layouts.clone())];
         for _ in 0..2 {
             for k in 0..layouts.len() - 1 {
                 if layouts[k].len() > PERMUTED_AXES {
@@ -548,6 +831,11 @@ impl TensorProgram {
                 for candidate in permutations(&layouts[k]) {
                     let previous = std::mem::replace(&mut layouts[k], candidate);
                     let trial = total(&layouts, cache);
+                    let pos = ranked.partition_point(|(c, _)| *c <= trial);
+                    if pos < limit && !ranked.iter().any(|(_, seen)| seen == &layouts) {
+                        ranked.insert(pos, (trial, layouts.clone()));
+                        ranked.truncate(limit);
+                    }
                     if trial < cost {
                         cost = trial;
                     } else {
@@ -556,19 +844,34 @@ impl TensorProgram {
                 }
             }
         }
-        let steps = sequence
-            .iter()
-            .zip(layouts)
-            .map(|(&(left, right, _), axes)| Contraction {
-                left,
-                right,
-                output: Tensor {
-                    name: output.name.clone(),
-                    axes,
-                },
-            })
-            .collect();
-        Some((cost, scratch, steps))
+        Some(
+            ranked
+                .into_iter()
+                .map(|(cost, layouts)| {
+                    let steps = sequence
+                        .iter()
+                        .zip(layouts)
+                        .map(|(&(left, right, _), axes)| Contraction {
+                            left,
+                            right,
+                            output: Tensor {
+                                name: output.name.clone(),
+                                axes,
+                            },
+                        })
+                        .collect();
+                    (
+                        cost.saturating_add(
+                            (scratch.saturating_sub(p.scratch_spill_threshold) as f64
+                                * p.scratch_spill_weight)
+                                .round() as u128,
+                        ),
+                        scratch,
+                        steps,
+                    )
+                })
+                .collect(),
+        )
     }
 }
 

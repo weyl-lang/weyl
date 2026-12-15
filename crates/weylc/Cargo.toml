@@ -27,6 +27,7 @@ weyl-rep = { path = "../weyl-rep" }
 weyl-series = { path = "../weyl-series" }
 weyl-syntax = { path = "../weyl-syntax" }
 weyl-tir = { path = "../weyl-tir" }
+weyl-tilelang = { path = "../weyl-tilelang", optional = true }
 weyl-lean = { path = "../weyl-lean" }
 weyl-topo = { path = "../weyl-topo" }
 weyl-types = { path = "../weyl-types" }
@@ -37,6 +38,7 @@ default = ["jit"]
 jit = ["dep:weyl-jit-clif"]
 # Native compilation and MLIR / LLVM IR emission.
 mlir = ["dep:weyl-mlir", "dep:tempfile"]
+tilelang = ["dep:weyl-tilelang", "weyl-ffi/gpu"]
 # Neural potentials whose atomic networks are ONNX models.
 onnx = ["weyl-neural-rt/onnx"]
 

@@ -511,7 +511,7 @@ pub(super) fn check_manifolds(
 ) -> Verdict {
     let nb = model.bose_modes.len();
     let Some(energy) = energy_fn(&model.h0, nb) else {
-        return Verdict::Inconclusive {
+        return Verdict::Inconclusive {cause:crate::InconclusiveCause::ManifoldDimension,
             reason: "H₀ is not diagonal in the occupation basis, so the manifold-local check does not apply".into(),
         };
     };
@@ -608,6 +608,7 @@ pub(super) fn check_manifolds(
     report.manifolds_skipped = skipped.len() + unseeded;
     if checked == 0 {
         return Verdict::Inconclusive {
+            cause: crate::InconclusiveCause::ManifoldDimension,
             reason: format!(
                 "no seeded H₀ manifold fits the manifold-local check ({}{})",
                 skipped
@@ -636,6 +637,7 @@ pub(super) fn check_manifolds(
             ));
         }
         return Verdict::Inconclusive {
+            cause: crate::InconclusiveCause::ManifoldDimension,
             reason: format!(
                 "{checked} seeded H₀ manifold(s) agree; not checked: {}",
                 why.join("; ")

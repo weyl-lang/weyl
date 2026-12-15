@@ -247,8 +247,74 @@ fn solve_statements_from_source() {
     }
     let text = weylc::exact::render(&checked.exact, &report);
     assert!(
-        text.contains("6 solution(s) in 4 orbit(s) modulo G; the list is complete"),
+        text.contains("6 solution(s) in 4 orbit(s) modulo G; complete for the stated equations"),
         "{text}"
+    );
+}
+
+#[test]
+fn solve_ribbon_products_and_ground_projection() {
+    let source = include_str!("../../../examples/ribbon_composition.weyl");
+    let session = CompileSession::from_source("ribbon_composition.weyl", source);
+    let checked = session.check();
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let report = weylc::exact::execute(&checked.exact, false);
+    assert!(report.ok(), "{:?}", report.diagnostics);
+    let text = weylc::exact::render(&checked.exact, &report);
+    assert!(text.contains("Ribbon(G, endpoint)") && text.contains("representative: q"));
+    let group = weyl_topo::FinGroup::symmetric(3);
+    let fixed = &report.solved[0].1;
+    let endpoint = &report.solved[1].1;
+    let i = fixed
+        .iter()
+        .position(|o| o.subgroups[0].1.len() == 2)
+        .unwrap();
+    let a = &fixed[i].solutions[0];
+    let b = &endpoint[i].solutions[0];
+    assert_ne!(a, b);
+    assert_eq!(a.ground(&group), b.ground(&group));
+    let k = &fixed[i].subgroups[0].1;
+    let mut all = weyl_topo::RibbonElement::zero(b.order());
+    for g in 0..group.order {
+        for t in 0..group.order {
+            all.add_term(g, t, &weyl_num::Cyclotomic::one(b.order()));
+            let source = group.multiply(group.inverse(t), group.multiply(g, t));
+            assert_eq!(!b.coefficient(g, t).is_zero(), k.contains(&source));
+        }
+    }
+    let projection = weyl_topo::RibbonElement::boundary(
+        b.order(),
+        k,
+        &weyl_topo::Cocycle::trivial(k.len() as u32),
+    )
+    .unwrap();
+    assert_eq!(
+        *b,
+        all.compose(&projection, &group, weyl_topo::RibbonProduct::Endpoint)
+    );
+}
+
+#[test]
+fn named_boundary_hamiltonian_selects_the_experiment() {
+    let source = variant(
+        "claim  A_v^g",
+        "define trial ≔ − Σ_{v ∈ ∂Λ} A_v^K − Σ_{l ∈ ∂Λ} T_l^K\nclaim  A_v^g",
+    )
+    .replace(
+        "Lagrangian algebra of 𝒞",
+        "Lagrangian algebra of 𝒞 under trial",
+    )
+    .replace("n_a(K′)", "n_a(K′) under H");
+    let found = codes(&source);
+    assert!(found.is_empty(), "{found:?}");
+    let wrong = source.replace(
+        "define trial ≔ − Σ_{v ∈ ∂Λ} A_v^K",
+        "define trial ≔ − Σ_{v ∈ ∂Λ} A_v",
+    );
+    assert!(
+        codes(&wrong)
+            .iter()
+            .any(|(code, _)| *code == DiagCode::E0373)
     );
 }
 

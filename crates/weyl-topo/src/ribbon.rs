@@ -24,6 +24,30 @@ use weyl_num::{Cyclotomic, Rational};
 use crate::cohomology::Cocycle;
 use crate::group::FinGroup;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RibbonProduct {
+    Fixed,
+    Endpoint,
+}
+
+impl RibbonProduct {
+    pub fn source(self, group: &FinGroup, g: u32, h: u32) -> u32 {
+        match self {
+            Self::Fixed => g,
+            Self::Endpoint => group.conjugate(g, group.inverse(h)),
+        }
+    }
+}
+
+impl std::fmt::Display for RibbonProduct {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Fixed => "fixed",
+            Self::Endpoint => "endpoint",
+        })
+    }
+}
+
 /// An element of `Ribbon(G)` with coefficients in `Q(ζ_n)`; zero coefficients are not stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RibbonElement {
@@ -123,10 +147,27 @@ impl RibbonElement {
 
     /// The product on a common path.
     pub fn mul(&self, rhs: &Self, group: &FinGroup) -> Self {
+        self.compose(rhs, group, RibbonProduct::Fixed)
+    }
+
+    pub fn compose(&self, rhs: &Self, group: &FinGroup, product: RibbonProduct) -> Self {
         let mut out = Self::zero(self.n);
         for (g, h, c) in self.terms() {
-            for ((_, h2), c2) in rhs.terms.range((g, 0)..=(g, u32::MAX)) {
+            let source = product.source(group, g, h);
+            for ((_, h2), c2) in rhs.terms.range((source, 0)..=(source, u32::MAX)) {
                 out.add_term(g, group.multiply(h, *h2), &(c * c2));
+            }
+        }
+        out
+    }
+
+    pub fn ground(&self, group: &FinGroup) -> Self {
+        let mut out = Self::zero(self.n);
+        let weight = Rational::new_i64(1, i64::from(group.order)).expect("group is nonempty");
+        for (g, h, c) in self.terms().filter(|(g, h, _)| group.commute(*g, *h)) {
+            let c = c.scale(&weight);
+            for x in 0..group.order {
+                out.add_term(group.conjugate(g, x), group.conjugate(h, x), &c);
             }
         }
         out
@@ -166,13 +207,26 @@ impl RibbonElement {
     /// `A_H^μ` for the subgroup `subgroup` (sorted elements of `G`) and a cocycle on it.
     /// `None` if a value of `alt_μ` lies outside `Q(ζ_n)`.
     pub fn boundary(n: u32, subgroup: &[u32], cocycle: &Cocycle) -> Option<Self> {
+        Self::weighted_boundary(n, subgroup, cocycle, |g, _| g)
+    }
+
+    pub fn weighted_boundary(
+        n: u32,
+        subgroup: &[u32],
+        cocycle: &Cocycle,
+        source: impl Fn(u32, u32) -> u32,
+    ) -> Option<Self> {
         let norm = Rational::new_i64(1, subgroup.len() as i64).ok()?;
         let mut out = Self::zero(n);
         for (i, &h1) in subgroup.iter().enumerate() {
             for (j, &h2) in subgroup.iter().enumerate() {
                 let alt = Cyclotomic::root_of_unity(
                     n,
-                    i64::from(cocycle.commutator_phase(i as u32, j as u32)),
+                    i64::from(cocycle.transport_phase(
+                        i as u32,
+                        j as u32,
+                        source(i as u32, j as u32),
+                    )),
                     cocycle.den,
                 )?;
                 out.add_term(h1, h2, &alt.scale(&norm));

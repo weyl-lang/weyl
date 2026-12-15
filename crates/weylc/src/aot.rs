@@ -10,6 +10,9 @@ use weyl_ffi::native::NativeKernels;
 use weyl_mlir::aot::Toolchain;
 use weyl_mlir::artifact::{ArtifactKind, CompileOptions, compile};
 use weyl_tir::TirKernel;
+use weyl_tir::tensor::{
+    CalibrationSample, MachineProfile, ScheduleFeatures, TensorPlan, TensorProgram,
+};
 
 mod worker;
 pub use worker::{isolated_compile, isolated_search, run_worker};
@@ -55,14 +58,24 @@ pub struct Workload {
     /// In a `NativeSchedule`, the TIR kernel index, one of those in its `kernels`. The
     /// search itself receives it as the position of that kernel in the exported list.
     pub kernel: usize,
+    #[serde(default)]
     pub input: Vec<f64>,
+    #[serde(default)]
+    pub seed: Option<u64>,
 }
 
 /// An LLM may propose these choices; it cannot replace kernels or coefficients.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct OptimizeParams {
+    #[serde(default)]
+    pub policy_targets: Vec<MachineProfile>,
+    #[serde(default)]
     pub candidates: Vec<CompileOptions>,
+    #[serde(default)]
+    pub disable_refinement: bool,
+    #[serde(default)]
+    pub machine_profile: Option<MachineProfile>,
     pub workloads: Vec<Workload>,
     pub objective: Objective,
     pub repetitions: u32,
@@ -88,15 +101,16 @@ impl OptimizeParams {
             "native resource budgets must be positive"
         );
         ensure!(
-            !self.candidates.is_empty() && self.candidates.len() <= 32,
-            "provide between 1 and 32 compiler plans"
+            self.candidates.len() <= 32,
+            "provide at most 32 compiler plans"
         );
         ensure!(!self.workloads.is_empty(), "provide numerical workloads");
         ensure!(
             self.workloads
                 .iter()
-                .all(|w| w.input.iter().all(|x| x.is_finite())),
-            "workload inputs must be finite"
+                .all(|w| (w.seed.is_none() || w.input.is_empty())
+                    && w.input.iter().all(|x| x.is_finite())),
+            "use finite inputs or a seed, never both"
         );
         ensure!(
             (1..=1_000_000).contains(&self.repetitions),
@@ -111,8 +125,22 @@ impl OptimizeParams {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+pub struct TensorMeasurement {
+    pub kernel: usize,
+    pub features: ScheduleFeatures,
+    pub prediction: f64,
+    pub execution_ns: f64,
+    pub relative_residual: f64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Measurement {
+    pub tensors: Vec<TensorMeasurement>,
+    pub candidate: usize,
     pub plan: CompileOptions,
+    pub prediction: Option<f64>,
+    pub relative_residual: Option<f64>,
+    pub features: Option<ScheduleFeatures>,
     pub compilation_ms: f64,
     /// Time per complete workload set; the median of three measured batches.
     pub execution_ns: f64,
@@ -131,6 +159,208 @@ pub struct OptimizationReport {
     pub usage: Option<SearchUsage>,
 }
 
+pub fn input_size(k: &TirKernel) -> Result<usize> {
+    Ok(match k {
+        TirKernel::Tensor(p) => p.input_len().map_err(anyhow::Error::msg)?,
+        TirKernel::MatVec { basis, .. } => basis.dim() * k.matvec_planes().unwrap(),
+        TirKernel::AffineMap(m) => m.inputs.len(),
+        TirKernel::SeriesTable { .. } => 1,
+        TirKernel::MultiSeriesTable { vars, .. } | TirKernel::OperatorSeries { vars, .. } => {
+            vars.len()
+        }
+    })
+}
+pub use crate::seeded;
+pub fn grid() -> Vec<CompileOptions> {
+    use weyl_mlir::lower::{MatVecOrder::*, PermutationStorage::*};
+    let mut grid = Vec::new();
+    for permutation in [Table, Compute] {
+        for matvec_order in [TermsFirst, RowsFirst] {
+            let mut plan = CompileOptions::default();
+            plan.lowering.permutation = permutation;
+            plan.lowering.matvec_order = matvec_order;
+            grid.push(plan);
+        }
+    }
+    grid
+}
+pub(crate) fn machine_tensor<'a>(
+    kernels: &[(&str, &'a TirKernel)],
+    params: &OptimizeParams,
+) -> Result<Option<&'a TensorProgram>> {
+    let tensor = match kernels {
+        [(_, TirKernel::Tensor(t))] => Some(t),
+        _ => None,
+    };
+    ensure!(
+        params.machine_profile.is_none() || tensor.is_some(),
+        "machine search requires one tensor kernel"
+    );
+    Ok(tensor)
+}
+
+fn tensor_selection(
+    options: &mut CompileOptions,
+    i: usize,
+    count: usize,
+) -> Result<&mut TensorPlan> {
+    if !options.policy.is_empty() {
+        ensure!(
+            options.policy.len() == count && options.tensor_plans.is_empty(),
+            "invalid kernel policy"
+        );
+        return Ok(options.policy[i]
+            .lowering
+            .tensor_plan
+            .get_or_insert_default());
+    }
+    if count == 1 && options.tensor_plans.is_empty() {
+        Ok(options.lowering.tensor_plan.get_or_insert_default())
+    } else {
+        Ok(options
+            .tensor_plans
+            .entry(i)
+            .or_insert_with(|| options.lowering.tensor_plan.clone().unwrap_or_default()))
+    }
+}
+
+fn resolve_tensors(
+    kernels: &[(&str, &TirKernel)],
+    options: &mut CompileOptions,
+    workloads: &[Workload],
+) -> Result<Vec<TensorMeasurement>> {
+    let mut rows = Vec::new();
+    for (i, (_, k)) in kernels.iter().enumerate() {
+        let TirKernel::Tensor(t) = k else { continue };
+        let plan = tensor_selection(options, i, kernels.len())?;
+        let (program, schedules) = plan.resolve(t).map_err(anyhow::Error::msg)?;
+        let feature = program
+            .features(&schedules, &plan.machine_profile)
+            .map_err(anyhow::Error::msg)?;
+        let mut features = ScheduleFeatures::default();
+        for _ in workloads.iter().filter(|w| w.kernel == i) {
+            features.accumulate(&feature);
+        }
+        plan.tensor_steps = Some(program.steps);
+        plan.step_schedules = Some(schedules);
+        rows.push(TensorMeasurement {
+            kernel: i,
+            prediction: features.predict(&plan.machine_profile),
+            features,
+            execution_ns: 0.,
+            relative_residual: 0.,
+        });
+    }
+    Ok(rows)
+}
+
+fn refine_tensors(
+    kernels: &[(&str, &TirKernel)],
+    measurements: &[Measurement],
+    selected: usize,
+) -> Result<Option<CompileOptions>> {
+    let Some(best) = measurements.iter().find(|m| m.candidate == selected) else {
+        return Ok(None);
+    };
+    let mut next = best.plan.clone();
+    let mut changed = false;
+    for row in &best.tensors {
+        let i = row.kernel;
+        let rows: Vec<_> = measurements
+            .iter()
+            .flat_map(|m| &m.tensors)
+            .filter(|r| r.kernel == i)
+            .collect();
+        if !rows.iter().any(|r| r.relative_residual.abs() > 0.25) {
+            continue;
+        }
+        let plan = tensor_selection(&mut next, i, kernels.len())?;
+        let samples: Vec<_> = rows
+            .iter()
+            .map(|r| CalibrationSample {
+                features: r.features.clone(),
+                execution_ns: r.execution_ns,
+            })
+            .collect();
+        let profile = plan
+            .machine_profile
+            .calibrate(&samples)
+            .map_err(anyhow::Error::msg)?
+            .profile;
+        let TirKernel::Tensor(t) = kernels[i].1 else {
+            unreachable!()
+        };
+        let Ok(program) = TensorProgram::plan_with_profile(
+            &t.name,
+            t.axes.clone(),
+            t.inputs.clone(),
+            t.steps.last().unwrap().output.clone(),
+            t.err.clone(),
+            &profile,
+        ) else {
+            continue;
+        };
+        if t.validate_equivalent(&program).is_err() {
+            continue;
+        }
+        let schedules = program
+            .schedules_with_profile(&profile)
+            .map_err(anyhow::Error::msg)?;
+        changed |= plan.tensor_steps.as_ref() != Some(&program.steps)
+            || plan.step_schedules.as_ref().is_none_or(|previous| {
+                previous
+                    .iter()
+                    .zip(&schedules)
+                    .any(|(a, b)| a.outer != b.outer || a.row != b.row || a.lane != b.lane)
+            });
+        *plan = TensorPlan {
+            machine_profile: profile,
+            tensor_steps: Some(program.steps),
+            step_schedules: Some(schedules),
+        };
+    }
+    Ok(changed.then_some(next))
+}
+
+fn tensor_candidates(
+    source: &TensorProgram,
+    p: &MachineProfile,
+    base: &[CompileOptions],
+) -> Result<Vec<CompileOptions>> {
+    let output = source.steps.last().unwrap().output.clone();
+    let plans = TensorProgram::plan_top_k(
+        &source.name,
+        source.axes.clone(),
+        source.inputs.clone(),
+        output,
+        source.err.clone(),
+        p,
+        3,
+    )
+    .map_err(anyhow::Error::msg)?;
+    let mut result = Vec::new();
+    for program in plans {
+        source
+            .validate_equivalent(&program)
+            .map_err(anyhow::Error::msg)?;
+        let ranked = program.explain_schedule(p, 2).map_err(anyhow::Error::msg)?;
+        for rank in 0..2 {
+            let schedules: Vec<_> = ranked
+                .iter()
+                .map(|list| list.get(rank).unwrap_or(&list[0]).schedule.clone())
+                .collect();
+            for mut option in base.iter().cloned() {
+                option.lowering.tensor_plan = Some(TensorPlan {
+                    machine_profile: p.clone(),
+                    tensor_steps: Some(program.steps.clone()),
+                    step_schedules: Some(schedules.clone()),
+                });
+                result.push(option);
+            }
+        }
+    }
+    Ok(result)
+}
 /// Compile and measure candidates, retaining the best completed artifact.
 /// The workload is fixed across candidates, and floating-point fast math is disabled.
 #[cfg(test)]
@@ -140,7 +370,7 @@ fn optimize(
     output: &Path,
     params: &OptimizeParams,
 ) -> Result<OptimizationReport> {
-    optimize_with_checkpoint(tools, kernels, output, params, None)
+    optimize_with_checkpoint(tools, kernels, output, params, None, None)
 }
 
 fn optimize_with_checkpoint(
@@ -149,6 +379,7 @@ fn optimize_with_checkpoint(
     output: &Path,
     params: &OptimizeParams,
     checkpoint: Option<&Path>,
+    incumbent: Option<CompileOptions>,
 ) -> Result<OptimizationReport> {
     params.validate()?;
     ensure!(!kernels.is_empty(), "no numerical kernels to optimize");
@@ -172,6 +403,77 @@ fn optimize_with_checkpoint(
             .validate_numerical_shape()
             .map_err(|e| anyhow::anyhow!("invalid kernel `{name}`: {e}"))?;
     }
+    let mut params = params.clone();
+    for w in &mut params.workloads {
+        let k = kernels
+            .get(w.kernel)
+            .ok_or_else(|| anyhow::anyhow!("unknown workload kernel"))?
+            .1;
+        let n = input_size(k)?;
+        if let Some(seed) = w.seed {
+            ensure!(
+                n <= params.resources.memory_bytes as usize / 8,
+                "seeded input exceeds memory budget"
+            );
+            w.input = seeded(seed, n);
+        }
+        ensure!(w.input.len() == n, "wrong workload input length");
+    }
+    if params.candidates.is_empty() {
+        params.candidates = if kernels
+            .iter()
+            .any(|(_, k)| matches!(k, TirKernel::MatVec { .. }))
+        {
+            grid()
+        } else {
+            vec![CompileOptions::default()]
+        };
+    }
+    if !params.policy_targets.is_empty() {
+        ensure!(
+            params.policy_targets.len() == kernels.len(),
+            "one target profile per kernel required"
+        );
+        let mut combined = CompileOptions::default();
+        for (i, (&(name, k), profile)) in kernels.iter().zip(&params.policy_targets).enumerate() {
+            profile.validate().map_err(anyhow::Error::msg)?;
+            let mut single = params.clone();
+            single.policy_targets.clear();
+            single.workloads.retain(|w| w.kernel == i);
+            for w in &mut single.workloads {
+                w.kernel = 0;
+                w.seed = None;
+            }
+            single.machine_profile = matches!(k, TirKernel::Tensor(_)).then(|| profile.clone());
+            let result = optimize_with_checkpoint(
+                &tools,
+                &[(name, k)],
+                &dir.path().join(format!("variant{i}.so")),
+                &single,
+                None,
+                None,
+            )?;
+            combined
+                .policy
+                .push(weyl_mlir::artifact::KernelPolicy::for_kernel(
+                    k,
+                    profile.target.clone(),
+                    result.selected.lowering,
+                ));
+        }
+        params.machine_profile = None;
+        params.candidates = vec![combined];
+    }
+    let base = params.candidates.clone();
+    let tensor = machine_tensor(kernels, &params)?;
+    if let (Some(p), Some(source)) = (&params.machine_profile, tensor) {
+        params.candidates = tensor_candidates(source, p, &base)?;
+    }
+    let replacing = incumbent.is_some();
+    if let Some(old) = incumbent {
+        params.candidates.insert(0, old);
+    }
+    let mut refined = false;
     let reference = weyl_ffi::Kernels::new(kernels.iter().map(|(_, k)| (*k).clone()).collect());
     let expected = params
         .workloads
@@ -207,10 +509,26 @@ fn optimize_with_checkpoint(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    let mut measurements = Vec::new();
+    let mut measurements: Vec<Measurement> = Vec::new();
     let mut failures = Vec::new();
     let mut best: Option<(f64, usize, weyl_mlir::artifact::Artifact)> = None;
-    for (candidate, options) in params.candidates.iter().enumerate() {
+    let mut index = 0;
+    while Instant::now() < deadline {
+        if index == params.candidates.len() {
+            if refined || params.disable_refinement {
+                break;
+            }
+            refined = true;
+            let Some((_, selected, _)) = &best else { break };
+            let Some(extra) = refine_tensors(kernels, &measurements, *selected)? else {
+                break;
+            };
+            params.candidates.push(extra);
+        }
+        let candidate = index;
+        index += 1;
+        let options = &mut params.candidates[candidate];
+        let mut tensors = resolve_tensors(kernels, options, &params.workloads)?;
         if Instant::now() >= deadline {
             break;
         }
@@ -251,11 +569,7 @@ fn optimize_with_checkpoint(
                 failures.push(format!("candidate {candidate}: {e}"));
                 break;
             }
-            if !buffer
-                .iter()
-                .zip(expected)
-                .all(|(a, b)| a.is_finite() && b.is_finite() && a.to_bits() == b.to_bits())
-            {
+            if !crate::strict_agreement(buffer, expected) {
                 valid = false;
                 failures.push(format!(
                     "candidate {candidate}: numerical result differs from the TIR evaluator"
@@ -269,12 +583,13 @@ fn optimize_with_checkpoint(
         let mut samples = Vec::new();
         let mut failed = None;
         'batches: for _ in 0..3 {
-            let started = Instant::now();
-            for _ in 0..params.repetitions {
-                if Instant::now() >= deadline {
-                    break;
-                }
-                for (workload, buffer) in params.workloads.iter().zip(&mut buffers) {
+            let mut elapsed = vec![0.; kernels.len()];
+            for (workload, buffer) in params.workloads.iter().zip(&mut buffers) {
+                let started = Instant::now();
+                for _ in 0..params.repetitions {
+                    if Instant::now() >= deadline {
+                        break 'batches;
+                    }
                     if let Err(e) = native.call_into(
                         workload.kernel,
                         std::hint::black_box(&workload.input),
@@ -285,11 +600,10 @@ fn optimize_with_checkpoint(
                     }
                     std::hint::black_box(&*buffer);
                 }
+                elapsed[workload.kernel] +=
+                    started.elapsed().as_secs_f64() * 1e9 / f64::from(params.repetitions);
             }
-            if Instant::now() >= deadline {
-                break;
-            }
-            samples.push(started.elapsed().as_secs_f64() * 1e9 / f64::from(params.repetitions));
+            samples.push((elapsed.iter().sum::<f64>(), elapsed));
         }
         drop(native);
         if let Some(e) = failed {
@@ -299,23 +613,48 @@ fn optimize_with_checkpoint(
         if samples.len() != 3 {
             break;
         }
-        samples.sort_by(f64::total_cmp);
+        samples.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (execution_ns, elapsed) = &samples[1];
+        let mut total = ScheduleFeatures::default();
+        let mut predicted = 0.;
+        let mut observed = 0.;
+        for row in &mut tensors {
+            row.execution_ns = elapsed[row.kernel];
+            row.relative_residual = (row.prediction - row.execution_ns) / row.execution_ns;
+            total.accumulate(&row.features);
+            predicted += row.prediction;
+            observed += row.execution_ns;
+        }
+        let prediction = (!tensors.is_empty()).then_some(predicted);
         let measurement = Measurement {
+            candidate,
+            prediction,
+            relative_residual: prediction.map(|x| (x - observed) / observed),
+            features: prediction.map(|_| total),
+            tensors,
             plan: options.clone(),
             compilation_ms,
-            execution_ns: samples[1],
+            execution_ns: *execution_ns,
             artifact_bytes: std::fs::metadata(&artifact.binary)?.len(),
             resources: serde_json::from_slice::<weyl_mlir::artifact::Manifest>(&std::fs::read(
                 &artifact.manifest,
             )?)?
             .resources,
         };
-        let score = match params.objective {
+        let score = match if replacing {
+            Objective::ExecutionTime
+        } else {
+            params.objective
+        } {
             Objective::ExecutionTime => measurement.execution_ns,
             Objective::CompilationTime => measurement.compilation_ms,
             Objective::ArtifactSize => measurement.artifact_bytes as f64,
             Objective::KernelMemory => measurement.resources.kernel_storage_bytes() as f64,
         };
+        ensure!(
+            !replacing || candidate == 0 || best.is_some(),
+            "incumbent plan failed verification"
+        );
         if best.as_ref().is_none_or(|(cost, _, _)| score < *cost) {
             best = Some((score, candidate, artifact));
         }
@@ -520,6 +859,42 @@ mod tests {
     }
 
     #[test]
+    fn tensor_feedback_follows_export_order_across_plan_replay() {
+        let tensor = |size| {
+            TirKernel::Tensor(
+                weyl_tir::tensor::MpoApply {
+                    left_bond: size,
+                    right_bond: size,
+                    physical: 2,
+                    mpo_left: 2,
+                    mpo_right: 2,
+                }
+                .program()
+                .unwrap(),
+            )
+        };
+        let a = tensor(2);
+        let b = tensor(4);
+        let kernels = [("b", &b), ("a", &a)];
+        let workloads = [0, 1, 0].map(|kernel| Workload {
+            kernel,
+            input: vec![],
+            seed: Some(1),
+        });
+        let mut options = CompileOptions::default();
+        let rows = resolve_tensors(&kernels, &mut options, &workloads).unwrap();
+        let mut replay: CompileOptions =
+            serde_json::from_value(serde_json::to_value(&options).unwrap()).unwrap();
+        for i in 0..2 {
+            let plan = &replay.tensor_plans[&i];
+            assert!(plan.tensor_steps.is_some() && plan.step_schedules.is_some());
+        }
+        let repeated = resolve_tensors(&kernels, &mut replay, &workloads[..2]).unwrap();
+        assert_eq!(rows[0].prediction, 2. * repeated[0].prediction);
+        assert_eq!(rows[1].prediction, repeated[1].prediction);
+    }
+
+    #[test]
     fn search_selects_compact_sector_kernel_and_reuses_its_plan() {
         let tools = Toolchain::discover().expect("native search requires LLVM tools");
         let dir = test_dir("search");
@@ -547,8 +922,11 @@ mod tests {
         let input = vec![0.125, -0.25, 0.75, 0.5];
         let expected = kernel.apply_matvec_f64(&input).unwrap();
         let optimized = CompileOptions {
+            tensor_plans: Default::default(),
+            policy: vec![],
             optimization: Optimization::O2,
             lowering: LoweringOptions {
+                tensor_plan: None,
                 matvec_order: MatVecOrder::RowsFirst,
                 permutation: PermutationStorage::Compute,
             },
@@ -566,9 +944,13 @@ mod tests {
             &kernels,
             &output,
             &OptimizeParams {
+                policy_targets: vec![],
+                disable_refinement: false,
+                machine_profile: None,
                 candidates: vec![CompileOptions::default(), optimized],
                 workloads: vec![Workload {
                     kernel: 0,
+                    seed: None,
                     input: input.clone(),
                 }],
                 objective: Objective::KernelMemory,

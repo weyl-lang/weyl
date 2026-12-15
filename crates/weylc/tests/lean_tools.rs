@@ -167,3 +167,60 @@ fn a_proof_is_found_through_the_tools_and_only_check_makes_it_a_theorem() {
     assert_eq!(reply["id"], 7);
     assert!(reply["result"].to_string().contains("closed"), "{reply}");
 }
+
+#[test]
+fn lean_checks_pauli_products_and_hadamard_duality() {
+    if !lean_available() {
+        return;
+    }
+    let mut s = session();
+    let graph = s.graph_id().to_owned();
+    let inspect = |s: &mut McpSession| {
+        s.call_tool("weyl.graph.inspect", &json!({"templates":true}))
+            .unwrap()
+    };
+    let source: weyl_egraph::SirModel =
+        serde_json::from_value(inspect(&mut s)["sir"].clone()).unwrap();
+    let submit = |s: &mut McpSession, rule| {
+        s.call_tool("weyl.rewrite.propose",&json!({"schema":"weyl.action","kind":"rewrite.propose","graph":graph,"budget":{},"candidate":{"rule":rule}})).unwrap()["result"].clone()
+    };
+    let t = source
+        .terms
+        .iter()
+        .find(|t| !t.tags.is_unperturbed && !t.local.factors.is_empty())
+        .unwrap();
+    let mut replacement = t.clone();
+    use weyl_canonical::PauliAxis::{X, Y};
+    for axis in [X, Y, X, Y] {
+        let mut f = t.local.factors[0].clone();
+        f.axis = axis;
+        replacement.local.factors.push(f);
+    }
+    let rule = json!({"name":"wrong-sign","lean":true,"pattern":[t],"replacement":[replacement]});
+    let rejected = submit(&mut s, rule);
+    assert_eq!(
+        rejected["counterexample"]["kind"], "lean_proof",
+        "{rejected}"
+    );
+    for (_, q) in &mut replacement.coeff.terms {
+        *q = -q.clone();
+    }
+    let accepted = submit(
+        &mut s,
+        json!({"name":"dual","lean":true,"duality":"hadamard","pattern":[t],"replacement":[replacement]}),
+    );
+    assert_eq!(
+        accepted["rules"],
+        json!(["lean-pauli", "hadamard-duality"]),
+        "{accepted}"
+    );
+    let state = inspect(&mut s);
+    assert!(state["rule_library"].get("wrong-sign").is_none());
+    let dual: weyl_egraph::SirModel = serde_json::from_value(state["sir"].clone()).unwrap();
+    assert_eq!(dual.duality, Some(weyl_egraph::Duality::Hadamard));
+    assert!(
+        weyl_egraph::SirRewriter::new()
+            .accept_candidate(&source, &dual)
+            .is_ok()
+    );
+}

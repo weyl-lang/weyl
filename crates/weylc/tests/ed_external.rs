@@ -201,7 +201,7 @@ fn budget() -> Budget {
 
 fn reason(verdict: &Verdict) -> String {
     match verdict {
-        Verdict::Inconclusive { reason } => reason.clone(),
+        Verdict::Inconclusive { reason, .. } => reason.clone(),
         other => panic!("expected an inconclusive verdict, got {other:?}"),
     }
 }

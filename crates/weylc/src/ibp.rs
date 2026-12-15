@@ -20,8 +20,38 @@ pub fn system_from_json(value: serde_json::Value) -> Result<IbpSystem> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PivotWeights {
+    pub incidence: u64,
+    pub complexity: u64,
+}
+
+impl PivotWeights {
+    pub fn order(&self, system: &IbpSystem) -> Vec<String> {
+        let mut incidence = vec![0u64; system.integrals.len()];
+        for row in &system.relations {
+            for &col in row.keys() {
+                incidence[col] += row.len() as u64;
+            }
+        }
+        let mut columns: Vec<_> = system.integrals.iter().enumerate().collect();
+        columns.sort_by_cached_key(|&(i, name)| {
+            let degree = IbpFamily::exponents(name).map_or(0, |v| {
+                v.iter().map(|e| e.unsigned_abs() as i128).sum::<i128>()
+            });
+            let cost =
+                (incidence[i] as i128 * self.incidence as i128) - degree * self.complexity as i128;
+            (cost, std::cmp::Reverse(degree), i)
+        });
+        columns.into_iter().map(|(_, name)| name.clone()).collect()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct IbpPlan {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pivot_weights: Option<PivotWeights>,
     /// Every integral, in elimination priority order. Empty means input order.
     pub pivot_order: Vec<String>,
     pub minimum_fill: bool,
@@ -35,6 +65,7 @@ impl Default for IbpPlan {
         let limits = Limits::default();
         Self {
             pivot_order: Vec::new(),
+            pivot_weights: None,
             minimum_fill: true,
             max_operations: limits.arithmetic_operations,
             max_nonzeros: limits.nonzeros,
@@ -53,9 +84,19 @@ impl IbpPlan {
         system: &IbpSystem,
         control: &mut dyn FnMut() -> Result<(), String>,
     ) -> Result<IbpReduction> {
+        let ranked = if let Some(weights) = &self.pivot_weights {
+            ensure!(
+                self.pivot_order.is_empty(),
+                "choose pivot weights or an explicit order"
+            );
+            system.validate().map_err(anyhow::Error::msg)?;
+            Some(weights.order(system))
+        } else {
+            None
+        };
         system
             .reduce_controlled(
-                &self.pivot_order,
+                ranked.as_ref().unwrap_or(&self.pivot_order),
                 self.minimum_fill,
                 Limits {
                     arithmetic_operations: self.max_operations,

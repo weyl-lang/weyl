@@ -375,6 +375,7 @@ pub fn isolated_particle(
 fn inconclusive(reason: impl Into<String>) -> (Verdict, Option<EdReport>) {
     (
         Verdict::Inconclusive {
+            cause: crate::InconclusiveCause::Comparison,
             reason: reason.into(),
         },
         None,
@@ -1419,6 +1420,7 @@ fn run<R: Real>(
         .find(|o| o.status == RayStatus::Inconclusive)
     {
         Verdict::Inconclusive {
+            cause: crate::InconclusiveCause::Comparison,
             reason: format!(
                 "`{}` on ray ({}): {}",
                 open.observable,

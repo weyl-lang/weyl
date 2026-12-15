@@ -618,13 +618,10 @@ pub enum Claim {
         hamiltonian: usize,
     },
     /// `∂Λ condenses 𝒜(K) : Lagrangian algebra of 𝒞`.
-    BoundaryTerms {
-        subgroup: String,
-        terms: usize,
-        family: usize,
-    },
     Condenses {
         subgroup: String,
+        hamiltonian: usize,
+        family: Option<usize>,
     },
     /// `dim ground space on a cylinder with boundaries K, K′ = Σ_a n_a(K) n_a(K′)`.
     CylinderDimension {
@@ -1559,9 +1556,7 @@ impl GaugeProgram {
                 }
                 inst.used_subgroup.set(any_dependent);
             }
-            Claim::BoundaryTerms { .. }
-            | Claim::Condenses { .. }
-            | Claim::CylinderDimension { .. } => {
+            Claim::Condenses { .. } | Claim::CylinderDimension { .. } => {
                 unreachable!("not a local claim")
             }
         }
@@ -1619,14 +1614,17 @@ impl GaugeProgram {
         match (totals.next(), totals.next()) {
             (Some((index, _)), None) => Ok(index),
             (None, _) => Err("the program defines no total lattice Hamiltonian".into()),
-            _ => Err("the boundary claim needs a unique total lattice Hamiltonian".into()),
+            _ => Err("multiple lattice Hamiltonians are defined. Select one with `under H`".into()),
         }
     }
 
     /// The subgroup the microscopic boundary terms realize: the elements the edge terms
     /// allow, and the gauge transformations the vertex terms contain.
-    fn microscopic_boundary(&self, inst: &Instance<'_>) -> Result<Vec<u32>, String> {
-        let hamiltonian = self.lattice_hamiltonian()?;
+    fn microscopic_boundary(
+        &self,
+        inst: &Instance<'_>,
+        hamiltonian: usize,
+    ) -> Result<Vec<u32>, String> {
         let family = self
             .claims
             .iter()
@@ -1761,28 +1759,28 @@ impl GaugeProgram {
                                     .map(|dependent| independent = !dependent)
                             }
                         }
-                        Claim::Condenses { subgroup } | Claim::BoundaryTerms { subgroup, .. } => {
-                            (|| {
-                                let declared = assignment
-                                    .iter()
-                                    .find(|(n, _)| n == subgroup)
-                                    .map(|(_, e)| e.clone())
-                                    .ok_or_else(|| {
-                                        format!("`{subgroup}` is not a declared subgroup")
-                                    })?;
-                                weyl_types::bdy::verify_double_boundary(
-                                    theory()?,
-                                    &declared,
-                                    || match claim {
-                                        Claim::BoundaryTerms { terms, family, .. } => {
-                                            self.boundary_subgroup(&inst, *terms, *family)
-                                        }
-                                        _ => self.microscopic_boundary(&inst),
-                                    },
-                                )
-                                .map_err(|(code, msg)| format!("{code}:{msg}"))
-                            })()
-                        }
+                        Claim::Condenses {
+                            subgroup,
+                            hamiltonian,
+                            family,
+                        } => (|| {
+                            let declared = assignment
+                                .iter()
+                                .find(|(n, _)| n == subgroup)
+                                .map(|(_, e)| e.clone())
+                                .ok_or_else(|| {
+                                    format!("`{subgroup}` is not a declared subgroup")
+                                })?;
+                            weyl_types::bdy::verify_double_boundary(theory()?, &declared, || {
+                                match family {
+                                    Some(index) => {
+                                        self.boundary_subgroup(&inst, *hamiltonian, *index)
+                                    }
+                                    None => self.microscopic_boundary(&inst, *hamiltonian),
+                                }
+                            })
+                            .map_err(|(code, msg)| format!("{code}:{msg}"))
+                        })(),
                         Claim::CylinderDimension { hamiltonian } => (|| {
                             let Some((first, _)) = assignment.first() else {
                                 return Err(
@@ -2880,10 +2878,10 @@ impl GaugeProgram {
                 .find(&vertex, &Some(Sup::Arg(GroupTerm::One)))
                 .expect("generated vertex action");
             self.claims.push((
-                Claim::BoundaryTerms {
+                Claim::Condenses {
                     subgroup,
-                    terms: self.defs.len() - 1,
-                    family,
+                    hamiltonian: self.defs.len() - 1,
+                    family: Some(family),
                 },
                 ClaimReport {
                     text: body.into(),
@@ -3027,8 +3025,25 @@ impl GaugeProgram {
                 hamiltonian: hamiltonian(name.trim())?,
             }]);
         }
-        if part.starts_with("dim ground space on a cylinder with boundaries ") {
-            let (shape, formula) = part.split_once('=').ok_or((
+        let (body, target) = part
+            .rsplit_once(" under ")
+            .map_or((part, None), |(body, name)| (body, Some(name)));
+        let select = || {
+            if let Some(name) = target {
+                let index = hamiltonian(name.trim())?;
+                if !self.has_cell_sum(&self.defs[index].body) {
+                    return Err((
+                        DiagCode::E0101,
+                        format!("`{name}` must sum over lattice cells"),
+                    ));
+                }
+                Ok(index)
+            } else {
+                self.lattice_hamiltonian().map_err(|e| (DiagCode::E0101, e))
+            }
+        };
+        if body.starts_with("dim ground space on a cylinder with boundaries ") {
+            let (shape, formula) = body.split_once('=').ok_or((
                 DiagCode::E0002,
                 "expected `= Σ_a n_a(K) n_a(K′)`".to_string(),
             ))?;
@@ -3053,12 +3068,10 @@ impl GaugeProgram {
                 ));
             }
             return Ok(vec![Claim::CylinderDimension {
-                hamiltonian: self
-                    .lattice_hamiltonian()
-                    .map_err(|e| (DiagCode::E0101, e))?,
+                hamiltonian: select()?,
             }]);
         }
-        if let Some((boundary, rest)) = part.split_once(" condenses ") {
+        if let Some((boundary, rest)) = body.split_once(" condenses ") {
             if self.names.boundary.as_deref() != Some(boundary.trim()) {
                 return Err((
                     DiagCode::E0101,
@@ -3101,6 +3114,8 @@ impl GaugeProgram {
             }
             return Ok(vec![Claim::Condenses {
                 subgroup: subgroup.to_string(),
+                hamiltonian: select()?,
+                family: None,
             }]);
         }
         let (targets, kind) = part

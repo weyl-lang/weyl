@@ -963,7 +963,13 @@ pub fn check_sw_spectrum(
         let reason =
             "no prime ≡ 1 (mod 4) in the prime table is coprime to all rational denominators"
                 .to_string();
-        return (Verdict::Inconclusive { reason }, report);
+        return (
+            Verdict::Inconclusive {
+                cause: crate::InconclusiveCause::Arithmetic,
+                reason,
+            },
+            report,
+        );
     }
     if local {
         let with_i: Vec<(u64, u64)> = primes
@@ -975,6 +981,7 @@ pub fn check_sw_spectrum(
         if verdict.is_pass() && (model.spin.is_some() || model.symmetry.is_some()) {
             return (
                 Verdict::Inconclusive {
+                    cause: crate::InconclusiveCause::SymmetryCoverage,
                     reason: "the local manifold calculation checks unweighted spectra only".into(),
                 },
                 report,
@@ -1013,6 +1020,7 @@ pub fn check_sw_spectrum(
                 Err(BlockError::BadPrime) => {
                     return (
                         Verdict::Inconclusive {
+                            cause: crate::InconclusiveCause::Arithmetic,
                             reason: format!("denominator divisible by selected prime {p}"),
                         },
                         report,
@@ -1044,6 +1052,7 @@ pub fn check_sw_spectrum(
                     Err(BlockError::BadPrime) => {
                         return (
                             Verdict::Inconclusive {
+                                cause: crate::InconclusiveCause::Arithmetic,
                                 reason: format!("denominator divisible by selected prime {p}"),
                             },
                             report,
@@ -1110,6 +1119,7 @@ pub fn check_sw_spectrum(
                     Err(BlockError::BadPrime) => {
                         return (
                             Verdict::Inconclusive {
+                                cause: crate::InconclusiveCause::Arithmetic,
                                 reason: format!("denominator divisible by selected prime {p}"),
                             },
                             report,
@@ -1245,6 +1255,7 @@ pub fn check_sw_spectrum(
     if !incomplete.is_empty() {
         return (
             Verdict::Inconclusive {
+                cause: crate::InconclusiveCause::SymmetryCoverage,
                 reason: incomplete.into_iter().collect::<Vec<_>>().join("; "),
             },
             report,
@@ -1254,7 +1265,13 @@ pub fn check_sw_spectrum(
         let reason = format!(
             "{skipped} symmetry block(s) exceed dimension {MAX_BLOCK} and were not checked; the others agree"
         );
-        return (Verdict::Inconclusive { reason }, report);
+        return (
+            Verdict::Inconclusive {
+                cause: crate::InconclusiveCause::ManifoldDimension,
+                reason,
+            },
+            report,
+        );
     }
     (Verdict::Pass, report)
 }

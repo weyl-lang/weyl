@@ -71,7 +71,7 @@ fn layer4(
                     .expect("the closed form localizes every mismatch");
                 worst = Some(worst.map_or(order, |w| w.min(order)));
             }
-            Verdict::Inconclusive { reason } => panic!("{reason}"),
+            Verdict::Inconclusive { reason, .. } => panic!("{reason}"),
         }
     }
     Ok(worst)
@@ -163,7 +163,7 @@ fn layer5(hir: &weyl_hir::HirModule, j: i64, series: &[Terms; 3]) -> Option<u32>
     match EdOracle.check_with_report(&claim, &budget) {
         (Verdict::Pass, _) => None,
         (Verdict::Fail(d), _) => Some(d.first_bad_order.expect("a localized failure")),
-        (Verdict::Inconclusive { reason }, _) => panic!("{reason}"),
+        (Verdict::Inconclusive { reason, .. }, _) => panic!("{reason}"),
     }
 }
 

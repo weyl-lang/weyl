@@ -419,6 +419,7 @@ fn term(t: &Term, names: &Names<'_>) -> String {
             (None, None) => generic_sum(sum, names),
         },
         Term::Unknown(name) => name.clone(),
+        Term::Ground(a) => format!("(Ribbon.Loop.ground {})", term(a, names)),
         Term::Label(g, h) => format!(
             "(({}, {}) : {} × {})",
             group_term(g),
@@ -598,7 +599,7 @@ fn mentions_cocycle(p: &Prop, mu: &str) -> bool {
     fn in_term(t: &Term, mu: &str) -> bool {
         match t {
             Term::Sum(sum) => sum.alt.as_ref().is_some_and(|(name, _, _)| name == mu),
-            Term::S(a) | Term::T(a) => in_term(a, mu),
+            Term::S(a) | Term::T(a) | Term::Ground(a) => in_term(a, mu),
             Term::Mul(a, b) => in_term(a, mu) || in_term(b, mu),
             Term::Label(..) | Term::Vacuum | Term::Boundary(_) | Term::Unknown(_) => false,
         }
@@ -617,7 +618,7 @@ fn mentions(p: &Prop, subgroup: &str) -> bool {
                 sum.inv_card.as_deref() == Some(name) || sum.binders.iter().any(|(_, d)| d == name)
             }
             Term::Unknown(_) => false,
-            Term::S(a) | Term::T(a) => in_term(a, name),
+            Term::S(a) | Term::T(a) | Term::Ground(a) => in_term(a, name),
             Term::Mul(a, b) => in_term(a, name) || in_term(b, name),
             Term::Label(..) | Term::Vacuum => false,
         }

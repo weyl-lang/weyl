@@ -16,7 +16,7 @@ use super::{OptimizationReport, OptimizeParams, SearchResources, SearchUsage};
 
 #[derive(Serialize, Deserialize)]
 enum Mode {
-    Search(OptimizeParams),
+    Search(OptimizeParams, Option<CompileOptions>),
     Compile(CompileOptions),
 }
 
@@ -55,12 +55,19 @@ pub fn isolated_search(
     params: &OptimizeParams,
 ) -> Result<OptimizationReport> {
     params.validate()?;
+    let mut plan_path = output.as_os_str().to_owned();
+    plan_path.push(".plan.json");
+    let incumbent = if Path::new(&plan_path).is_file() {
+        Some(serde_json::from_reader(File::open(plan_path)?)?)
+    } else {
+        None
+    };
     let (report, _) = supervise(
         executable,
         tools,
         kernels,
         output,
-        Mode::Search(params.clone()),
+        Mode::Search(params.clone(), incumbent),
         params.resources,
         u64::from(params.wall_seconds) * 1000,
     )?;
@@ -107,12 +114,13 @@ pub fn run_worker(path: &Path) -> Result<()> {
         .map(|(name, k)| (name.as_str(), k))
         .collect();
     let report = match job.mode {
-        Mode::Search(params) => Some(super::optimize_with_checkpoint(
+        Mode::Search(params, incumbent) => Some(super::optimize_with_checkpoint(
             &tools,
             &kernels,
             &job.output,
             &params,
             Some(&job.checkpoint),
+            incumbent,
         )?),
         Mode::Compile(options) => {
             compile(&tools, &kernels, &job.output, ArtifactKind::Shared, options)?;

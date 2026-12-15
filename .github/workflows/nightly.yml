@@ -14,6 +14,129 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  nightly-dependencies:
+    name: Dependency advisories and sources
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          arguments: --locked --all-features
+          command: check advisories sources
+
+  nightly-bench:
+    name: Dual-order kernel benchmarks against the parent commit
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - run: rustup update stable --no-self-update
+      - run: cargo +stable run --locked -p xtask -- bench-gate --against HEAD^
+
+  nightly-scale:
+    name: CAS external merge and replay at 100 million terms
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup update stable --no-self-update
+      - run: cargo +stable test --locked --release -p weyl-cas --test scale_acceptance -- --ignored --nocapture
+        env:
+          WEYL_CAS_SCALE_SPILL_DIR: ${{ runner.temp }}
+
+  nightly-hardware:
+    name: Native GPU numerical tests
+    if: vars.WEYL_GPU_RUNNER != '' && github.ref_name == github.event.repository.default_branch
+    runs-on: ${{ vars.WEYL_GPU_RUNNER }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Run the hardware tests and surface absent adapters
+        env:
+          WEYL_TILELANG_PYTHON: ${{ vars.WEYL_TILELANG_PYTHON }}
+        run: |
+          set -o pipefail
+          cargo +stable test --release --locked -p weyl-ffi -p weyl-oracle -p weyl-neural-rt --features weyl-ffi/gpu --lib gpu_numeric -- --ignored --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/gpu.log"
+          if grep -q 'skipped: no hardware' "$RUNNER_TEMP/gpu.log"; then
+            echo "::error::GPU tests require a hardware adapter with native shader-f64"
+            exit 1
+          fi
+
+          sed -n 's/^.*weyl\.hardware //p' "$RUNNER_TEMP/gpu.log" > "$RUNNER_TEMP/hardware.jsonl"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: numerical-hardware
+          path: ${{ runner.temp }}/hardware.jsonl
+
+      - name: Measure strict TileLang DMRG and PEPS execution and replay
+        if: vars.WEYL_TILELANG_PYTHON != ''
+        env:
+          WEYL_TILELANG_PYTHON: ${{ vars.WEYL_TILELANG_PYTHON }}
+        working-directory: ${{ github.workspace }}
+        run: |
+          cargo +stable build --release --locked -p weylc --features tilelang
+          compiler="$PWD/target/release/weylc"
+          cd "$RUNNER_TEMP"
+          for bond in 32 64 128 256; do
+            printf '{"left_bond":%d,"right_bond":%d,"physical":2,"mpo_left":4,"mpo_right":4}\n' "$bond" "$bond" > problem.json
+            "$compiler" mpo problem.json --backend tilelang -o "mpo-$bond.json" > "mpo-$bond.report.json"
+            printf '{"horizontal":%d,"vertical":%d,"physical":2}\n' "$bond" "$bond" > plaquette.json
+            "$compiler" peps plaquette.json --backend tilelang -o "peps-$bond.json" > "peps-$bond.report.json"
+          done
+          "$compiler" compile --plan mpo-32.ptx.plan.json -o replay.ptx > replay.report.json
+          cmp mpo-32.ptx.plan.json replay.ptx.plan.json
+          "$compiler" evolve --backend tilelang {mpo,peps}-{32,64,128,256}.report.json -o dispatch.report.json
+      - uses: actions/upload-artifact@v7
+        if: vars.WEYL_TILELANG_PYTHON != ''
+        with:
+          name: tilelang-tensors
+          path: ${{ runner.temp }}/*.report.json
+
+  nightly-device-placement:
+    name: TileLang device placement and replay
+    if: vars.WEYL_PLACEMENT_RUNNER != '' && github.ref_name == github.event.repository.default_branch
+    runs-on: ${{ vars.WEYL_PLACEMENT_RUNNER }}
+    env:
+      WEYL_TILELANG_PYTHON: ${{ vars.WEYL_PLACEMENT_PYTHON || 'python3' }}
+      GPU_TARGET: ${{ vars.WEYL_PLACEMENT_TARGET || 'rocm' }}
+      TRANSFER_GB_S: ${{ vars.WEYL_TRANSFER_GB_S }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Execute and replay the selected placement
+        run: |
+          cargo +stable build --release --locked -p weylc --features tilelang
+          compiler="$PWD/target/release/weylc"
+          cd "$RUNNER_TEMP"
+          printf '%s\n' '{"physical":2,"horizontal":16,"vertical":32}' > plaquette.json
+          options=()
+          if [[ -n "$TRANSFER_GB_S" ]]; then
+            printf '{"max_plans":1,"request":{"peers":[1],"transfer_gb_s":%s}}\n' "$TRANSFER_GB_S" > placement-auto-search.json
+            "$compiler" peps plaquette.json --backend tilelang --target "$GPU_TARGET" --search placement-auto-search.json -o placement-auto.json > placement-auto.report.json
+            printf '{"max_plans":1,"request":{"peers":[1],"step_devices":[0,1,0],"transfer_gb_s":%s}}\n' "$TRANSFER_GB_S" > placement-search.json
+            options+=(--search placement-search.json)
+          fi
+          "$compiler" peps plaquette.json --backend tilelang --target "$GPU_TARGET" "${options[@]}" -o placement.json > placement.report.json
+          image=placement.hsaco
+          if [[ "$GPU_TARGET" == cuda ]]; then image=placement.ptx; fi
+          "$compiler" compile --plan "$image.plan.json" -o placement-replay.bin > placement-replay.report.json
+          cmp "$image.plan.json" placement-replay.bin.plan.json
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tilelang-placement
+          path: |
+            ${{ runner.temp }}/placement*.report.json
+            ${{ runner.temp }}/placement*.*.plan.json
+
   nightly-gold-and-replay:
     name: Layer 4/5 gold standards & deterministic replay
     runs-on: ubuntu-24.04
@@ -21,7 +144,6 @@ jobs:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
-      WEYL_PYTHON: /usr/bin/python3
       PYO3_PYTHON: /usr/bin/python3
     steps:
       - uses: actions/checkout@v7
@@ -74,9 +196,12 @@ jobs:
           make -C ~/itensor -j"$(nproc)"
 
       # The generated TeNPy scripts are run against TeNPy itself.
-      - name: Point at ITensor and install TeNPy
+      - name: Configure ITensor, TeNPy and QuSpin
         run: |
           echo "WEYL_ITENSOR_DIR=$HOME/itensor" >> "$GITHUB_ENV"
+          python3 -m venv "$RUNNER_TEMP/quspin"
+          "$RUNNER_TEMP/quspin/bin/pip" install --quiet quspin numba scipy
+          echo "WEYL_PYTHON=$RUNNER_TEMP/quspin/bin/python" >> "$GITHUB_ENV"
           python3 -m venv "$RUNNER_TEMP/tenpy"
           "$RUNNER_TEMP/tenpy/bin/pip" install --quiet physics-tenpy
           echo "WEYL_TENPY_PYTHON=$RUNNER_TEMP/tenpy/bin/python" >> "$GITHUB_ENV"
@@ -104,7 +229,23 @@ jobs:
           CXX: sccache c++
         run: |
           cargo +stable run --locked -p xtask -- check-layers
-          cargo +stable test --locked --workspace --all-features -- --include-ignored
+          cargo +stable test --locked --workspace --all-features -- --include-ignored --skip one_hundred_million_terms_merge_within_the_design_budget_and_replay --skip gpu_numeric
+
+      - name: Measure selected plans and compare published outputs
+        run: |
+          cargo +stable build --release --locked -p weylc --features mlir
+          sed '/^define V /s/σˣ_{d_i}/& & & & & & & & &/' examples/toric_boundary.weyl > "$RUNNER_TEMP/algebra.weyl"
+          printf '%s\n' '{"left_bond":64,"right_bond":64,"physical":2,"mpo_left":4,"mpo_right":4}' > "$RUNNER_TEMP/bond64.json"
+          target/release/weylc evolve "$RUNNER_TEMP/algebra.weyl" -o "$RUNNER_TEMP/algebra.plan.json" > "$RUNNER_TEMP/algebra.report.json"
+          target/release/weylc evolve examples/laporta10.json -o "$RUNNER_TEMP/laporta.plan.json" > "$RUNNER_TEMP/laporta.report.json"
+          target/release/weylc evolve "$RUNNER_TEMP/bond64.json" -o "$RUNNER_TEMP/bond64.plan.json" > "$RUNNER_TEMP/bond64.report.json"
+          jq -r '"- \(input_filename | split("/")[-1]) — offline \(.offline_ms) ms, online \(.online_ms) ms, identical output \(.published_bytes_equal)", (.comparison[] | "  - \(.mode) — \(.attempts) attempts, pass rate \(.pass_rate), speedup \(.speedup // "n/a")")' "$RUNNER_TEMP"/{algebra,laporta,bond64}.report.json >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: offline-search
+          path: |
+            ${{ runner.temp }}/*.report.json
+            ${{ runner.temp }}/*.plan.json
 
       - name: Verify deterministic `weylc replay` hash consistency
         env:
@@ -114,7 +255,14 @@ jobs:
           cargo +stable build --locked -p weylc
           rm -f "$RUNNER_TEMP/nightly_replay.jsonl"
           python3 scripts/nightly_replay.py ./target/debug/weylc examples/toric_boundary.weyl "$RUNNER_TEMP/nightly_replay.jsonl"
-          ./target/debug/weylc replay "$RUNNER_TEMP/nightly_replay.jsonl"
+          ./target/debug/weylc replay "$RUNNER_TEMP/nightly_replay.jsonl" --evidence "$RUNNER_TEMP/nightly_evidence.json"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: replay-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/nightly_replay.jsonl
+            ${{ runner.temp }}/nightly_evidence.json
 
   nightly-lean-audit:
     name: Lean full-library nightly re-check
@@ -142,6 +290,10 @@ jobs:
         run: |
           rustup update stable --no-self-update
           cargo +stable test --locked -p weyl-lean -- --include-ignored
+      - name: Check compiler proofs and rewrite tools against WeylLib
+        env:
+          WEYL_LEAN_NO_CACHE: "1"
+        run: cargo +stable test --locked -p weylc --test lean_tools -- --nocapture
 
   nightly-fuzz:
     name: Parser fuzzing (${{ matrix.target }})
@@ -186,3 +338,67 @@ jobs:
           name: fuzz-crashes-${{ matrix.target }}
           path: fuzz/artifacts
           if-no-files-found: ignore
+
+  nightly-summary:
+    name: Nightly results
+    if: always()
+    needs: [nightly-dependencies, nightly-bench, nightly-scale, nightly-hardware, nightly-device-placement, nightly-gold-and-replay, nightly-lean-audit, nightly-fuzz]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Summarize jobs for this revision
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+          GPU_RUNNER: ${{ vars.WEYL_GPU_RUNNER }}
+          TILELANG: ${{ vars.WEYL_TILELANG_PYTHON }}
+          PLACEMENT: ${{ vars.WEYL_PLACEMENT_RUNNER }}
+          LINK_RATE: ${{ vars.WEYL_TRANSFER_GB_S }}
+        run: |
+          {
+            echo "### Nightly · $GITHUB_SHA"
+            jq -r 'to_entries | group_by(.value.result)[] | "- **\(.[0].value.result)** — \(map(.key) | join(", "))"' <<< "$RESULTS"
+            if [[ -z "$GPU_RUNNER" ]]; then
+              echo "- GPU numerical tests and tensor benchmarks skipped (no WEYL_GPU_RUNNER configured)"
+            elif [[ -z "$TILELANG" ]]; then
+              echo "- TileLang DMRG, PEPS and numerical comparisons disabled (WEYL_TILELANG_PYTHON unset)"
+            fi
+            if [[ -z "$PLACEMENT" ]]; then
+              echo "- GPU placement and replay skipped (no WEYL_PLACEMENT_RUNNER configured)"
+            elif [[ -z "$LINK_RATE" ]]; then
+              echo "- Single-device placement only (WEYL_TRANSFER_GB_S unset)"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/download-artifact@v8
+        if: needs.nightly-hardware.result == 'success' || needs.nightly-device-placement.result == 'success'
+        with:
+          pattern: "{numerical-hardware,tilelang-tensors,tilelang-placement}"
+          path: ${{ runner.temp }}
+      - name: Report measured dispatch and placement
+        if: needs.nightly-hardware.result == 'success' || needs.nightly-device-placement.result == 'success'
+        working-directory: ${{ runner.temp }}
+        run: |
+          {
+            if [[ -f numerical-hardware/hardware.jsonl ]]; then
+              jq -r '
+                .recommendation as $r |
+                "- \(.workload) — first call \($r.first_call.backend), prepared \($r.prepared.backend) (\($r.prepared.speedup)× CPU), estimated break-even at \($r.estimated_break_even_calls) total calls",
+                (if .tilelang then
+                  "  - TileLang maximum absolute error \(.tilelang.max_abs_error), \(if .tilelang.eligible then "eligible" else "excluded from dispatch" end)"
+                else empty end)
+              ' numerical-hardware/hardware.jsonl
+            fi
+            if [[ -f tilelang-tensors/dispatch.report.json ]]; then
+              jq -r '.policy[] | .plan.program as $p | "- \($p.name) bond \($p.axes[] | select(.name == "l" or .name == "north") | .dimension) — \(.cpu_backend) \(.cpu_ms) ms, device \(.execution_ms) ms, end to end \(.end_to_end_ms) ms. Resident \(.resident_backend), including transfers \(.transfer_backend)"' tilelang-tensors/dispatch.report.json
+            fi
+            if [[ -f tilelang-placement/placement.report.json ]]; then
+              for report in tilelang-placement/placement{,-auto}.report.json; do
+                if [[ -f "$report" ]]; then
+                  jq -r '
+                    (if (.selected.peers | length) == 0 then "single device"
+                     elif (.selected.step_devices | length) == 0 then "automatic"
+                     else "pinned" end) as $mode |
+                    .measurements[] | "- PEPS \($mode), devices \(.launch_devices | join(" → ")) — \(.transfer_bytes) bytes transferred, \(.end_to_end_ms) ms end to end"
+                  ' "$report"
+                fi
+              done
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

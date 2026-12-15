@@ -40,6 +40,8 @@ impl ReplayHeader {
 /// One accepted action.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReplayEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_plan: Option<serde_json::Value>,
     pub seq: u64,
     /// Milliseconds since the Unix epoch when the action was accepted.
     pub unix_ms: u64,
@@ -134,6 +136,7 @@ mod tests {
 
     fn action() -> ActionEnvelope {
         ActionEnvelope {
+            targets: Vec::new(),
             schema: ACTION_SCHEMA.into(),
             kind: ActionKind::ScheduleSubmit,
             graph: "g@000000".into(),
@@ -154,6 +157,7 @@ mod tests {
             input_sha256: input_hash(&header.source_sha256, "", &action(), None),
             action: action(),
             candidate: None,
+            selected_plan: None,
             run_id: "r-000001".into(),
             result_sha256: "00".into(),
         };

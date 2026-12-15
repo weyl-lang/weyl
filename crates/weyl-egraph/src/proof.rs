@@ -27,10 +27,14 @@ pub const RULE_DROP_ZERO: &str = "drop-zero";
 pub const RULE_MERGE_COEFF: &str = "merge-coeff";
 pub const RULE_FACTOR_SCALAR: &str = "factor-scalar";
 /// A rewrite proposed from outside the built-in search.
+pub const RULE_HADAMARD: &str = "hadamard-duality";
+pub const RULE_LEAN: &str = "lean-pauli";
 pub const RULE_EXTERNAL: &str = "external-candidate";
 
 /// Every rule a proof may cite.
-pub const KNOWN_RULES: [&str; 17] = [
+pub const KNOWN_RULES: [&str; 19] = [
+    RULE_HADAMARD,
+    RULE_LEAN,
     RULE_PAULI_MUL,
     RULE_SORT_DISJOINT,
     RULE_PHASE_FLATTEN,
@@ -63,12 +67,32 @@ pub struct ProofStep {
 /// Step-by-step rewrite trace plus the verdict of the trusted checker.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EquivalenceProof {
+    pub remarks: Vec<crate::RewriteRemark>,
     pub steps: Vec<ProofStep>,
-    /// Set only by [`verify_sir_equivalence`] succeeding.
     pub verified: bool,
 }
 
 impl EquivalenceProof {
+    pub fn proposal(before: &SirModel, after: &SirModel, rule: &str) -> Self {
+        let mut steps = vec![ProofStep {
+            rule: rule.into(),
+            template: "*".into(),
+            before: format!("{} templates", before.terms.len()),
+            after: format!("{} templates", after.terms.len()),
+        }];
+        if before.duality != after.duality {
+            steps.push(ProofStep {
+                rule: RULE_HADAMARD.into(),
+                template: "*".into(),
+                before: format!("{:?}", before.duality),
+                after: format!("{:?}", after.duality),
+            });
+        }
+        Self {
+            steps,
+            ..Self::default()
+        }
+    }
     /// Names of the rules the trace applies, in order.
     pub fn rules_applied(&self) -> Vec<&str> {
         self.steps.iter().map(|s| s.rule.as_str()).collect()
@@ -116,6 +140,9 @@ pub struct TypeMismatchCounterexample {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RewriteCounterexample {
+    LeanProof {
+        reason: String,
+    },
     NormalFormMismatch(NormalFormCounterexample),
     TypeMismatch(TypeMismatchCounterexample),
     UnknownRule {
@@ -127,6 +154,7 @@ pub enum RewriteCounterexample {
 /// Why a rewrite was rejected.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RewriteRejection {
+    LeanProof(String),
     /// The proof cites a rule the kernel does not know.
     UnknownRule(String),
     /// The two models differ as operators; carries the exact normal-form witness.
@@ -147,6 +175,9 @@ impl RewriteRejection {
     /// Structured counterexample suitable for feeding back into an external proposer / LLM.
     pub fn counterexample(&self) -> RewriteCounterexample {
         match self {
+            Self::LeanProof(reason) => RewriteCounterexample::LeanProof {
+                reason: reason.clone(),
+            },
             Self::UnknownRule(rule) => RewriteCounterexample::UnknownRule {
                 rule: rule.clone(),
                 known_rules: KNOWN_RULES.iter().map(|r| (*r).to_string()).collect(),
@@ -164,6 +195,7 @@ impl RewriteRejection {
 impl std::fmt::Display for RewriteRejection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::LeanProof(reason) => write!(f, "Lean proof rejected: {reason}"),
             Self::UnknownRule(r) => write!(f, "proof cites unknown rule `{r}`"),
             Self::NotEquivalent(w) => write!(f, "models differ in normal form at {}", w.summary()),
             Self::TypeNotPreserved(w) => write!(f, "type not preserved: {}", w.detail),
@@ -599,6 +631,8 @@ pub fn verify_sir_equivalence(
         }
     }
 
+    let aligned = align_basis(before, after)?;
+    let after = aligned.as_ref();
     let zero = ParamPoly { terms: Vec::new() };
     let (nf_before, nf_after) = (normal_form(before), normal_form(after));
     for key in nf_before.keys().chain(nf_after.keys()) {
@@ -627,6 +661,37 @@ pub fn verify_sir_equivalence(
         }
     }
 
+    verify_structure(before, after, nf_after.keys())
+}
+
+fn align_basis<'a>(
+    before: &SirModel,
+    after: &'a SirModel,
+) -> Result<std::borrow::Cow<'a, SirModel>, RewriteRejection> {
+    if before.duality == after.duality {
+        return Ok(std::borrow::Cow::Borrowed(after));
+    }
+    if !after.fermi.is_empty() {
+        return Err(RewriteRejection::type_not_preserved(
+            TypeMismatchCounterexample {
+                template: None,
+                check: "duality".into(),
+                expected: "spin model".into(),
+                got: "fermion model".into(),
+                detail: "Hadamard duality requires a spin model".into(),
+            },
+        ));
+    }
+    let mut aligned = after.clone();
+    crate::apply_hadamard(&mut aligned);
+    Ok(std::borrow::Cow::Owned(aligned))
+}
+
+fn verify_structure<'a>(
+    before: &SirModel,
+    after: &SirModel,
+    keys: impl Iterator<Item = &'a NormalKey>,
+) -> Result<(), RewriteRejection> {
     // The rewrite may not move the model to another geometry, topological order, or fermion SW model.
     if before.geometry != after.geometry || before.topo != after.topo {
         let detail = "geometry or topological data changed".to_string();
@@ -639,6 +704,21 @@ pub fn verify_sir_equivalence(
                 detail,
             },
         ));
+    }
+    for axis in before.conserved_axes.iter().chain(&after.conserved_axes) {
+        let violation = after
+            .terms
+            .iter()
+            .find(|t| t.local.factors.iter().filter(|f| f.axis != *axis).count() % 2 != 0);
+        if !after.conserved_axes.contains(axis) || violation.is_some() || !after.fermi.is_empty() {
+            return Err(RewriteRejection::type_not_preserved(TypeMismatchCounterexample{
+                template:violation.map(|t|t.name.to_string()),
+                check:"conserved_axis".into(),
+                expected:format!("global {axis:?} parity commutes with every Pauli template"),
+                got:format!("{:?}",after.conserved_axes),
+                detail:"conserved Pauli products require even anticommutation parity and a spin model".into(),
+            }));
+        }
     }
     if before.fermi != after.fermi {
         let detail = "fermion SW model definitions changed".to_string();
@@ -659,7 +739,7 @@ pub fn verify_sir_equivalence(
     // operator are unchanged (bulk exclusions are part of NormalKey itself).
     let (dq_before, dq_after) = (delta_q_set(before), delta_q_set(after));
     let (reps_before, reps_after) = (strict_reps_set(before), strict_reps_set(after));
-    for key in nf_after.keys() {
+    for key in keys {
         if dq_before.get(key) != dq_after.get(key) {
             let expected = dq_before
                 .get(key)
@@ -702,4 +782,90 @@ pub fn verify_sir_equivalence(
         }
     }
     Ok(())
+}
+
+pub struct PauliProduct {
+    pub hadamard: bool,
+    pub sites: Vec<Vec<u8>>,
+    pub axes: Vec<u8>,
+    pub phase: u8,
+}
+
+pub struct LeanObligations {
+    pub products: Vec<PauliProduct>,
+    pub sums: Vec<Vec<weyl_num::Rational>>,
+}
+
+pub fn lean_obligations(
+    before: &SirModel,
+    after: &SirModel,
+) -> Result<LeanObligations, RewriteRejection> {
+    let original = after;
+    let aligned = align_basis(before, after)?;
+    let after = aligned.as_ref();
+    let regions = specialized_regions_by_name(after);
+    let keys: BTreeSet<_> = after
+        .terms
+        .iter()
+        .map(|t| template_normal_key(t, &regions))
+        .collect();
+    verify_structure(before, after, keys.iter())?;
+    let mut products = Vec::new();
+    let mut rows = BTreeMap::new();
+    for (model, raw, subtract) in [(before, before, false), (after, original, true)] {
+        let hadamard = model.duality != raw.duality;
+        let regions = specialized_regions_by_name(model);
+        for (t, input) in model.terms.iter().zip(&raw.terms) {
+            let key = template_normal_key(t, &regions);
+            let (phase, word) = canonical_word(t);
+            let mut sites: BTreeMap<Site, Vec<u8>> = BTreeMap::new();
+            for f in &input.local.factors {
+                sites
+                    .entry((f.offset, f.sublattice.clone()))
+                    .or_default()
+                    .push(axis_rank(f.axis) + 1);
+            }
+            let word: BTreeMap<_, _> = word.into_iter().collect();
+            let axes = sites
+                .keys()
+                .map(|site| word.get(site).map_or(0, |a| axis_rank(*a) + 1))
+                .collect();
+            let exponent = match phase {
+                Phase::One => 0,
+                Phase::I => 1,
+                Phase::MinusOne => 2,
+                Phase::MinusI => 3,
+            };
+            let parity = input
+                .local
+                .factors
+                .iter()
+                .filter(|f| f.axis == PauliAxis::Y)
+                .count()
+                % 2;
+            let exponent = if hadamard && parity == 1 {
+                exponent ^ 2
+            } else {
+                exponent
+            };
+            products.push(PauliProduct {
+                hadamard,
+                sites: sites.into_values().collect(),
+                axes,
+                phase: exponent,
+            });
+            for (monomial, q) in &input.coeff.terms {
+                let mut monomial = monomial.clone();
+                monomial.retain(|_, n| *n != 0);
+                let negative = subtract ^ (exponent >= 2);
+                rows.entry((key.clone(), exponent % 2, monomial))
+                    .or_insert_with(Vec::new)
+                    .push(if negative { -q.clone() } else { q.clone() });
+            }
+        }
+    }
+    Ok(LeanObligations {
+        products,
+        sums: rows.into_values().collect(),
+    })
 }

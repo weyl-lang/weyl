@@ -32,14 +32,46 @@ enum EmitIr {
     LlvmIr,
 }
 
+#[derive(Debug, clap::Args)]
+struct TensorExport {
+    #[arg(long,value_parser=["cuda","rocm"])]
+    target: Option<String>,
+    #[arg(long, value_parser=["mlir","tilelang"])]
+    backend: Option<String>,
+    #[cfg(any(feature = "mlir", feature = "tilelang"))]
+    #[arg(long)]
+    search: Option<PathBuf>,
+    #[arg(long)]
+    machine: Option<PathBuf>,
+    file: PathBuf,
+    #[arg(short, long)]
+    output: PathBuf,
+}
+
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Export staged one-site DMRG MPO application kernels from tensor dimensions.
-    Mpo {
-        file: PathBuf,
+    #[cfg(any(feature = "mlir", feature = "tilelang"))]
+    Evolve {
+        #[arg(required=true,num_args=1..)]
+        files: Vec<PathBuf>,
+        #[arg(long,value_parser=["tilelang","mlir"])]
+        backend: Option<String>,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long)]
+        machine: Option<PathBuf>,
+    },
+    #[cfg(any(feature = "jit", feature = "mlir"))]
+    Calibrate {
+        #[arg(long,value_parser=["clif","mlir"])]
+        backend: String,
         #[arg(short, long)]
         output: PathBuf,
     },
+    /// Export staged one-site DMRG MPO application kernels from tensor dimensions.
+    Mpo(TensorExport),
+    #[command(about = "Contract a 2×2 open PEPS plaquette in row-major physical order")]
+    Peps(TensorExport),
     /// Export an affine SDP objective and PSD blocks as numerical kernels, and
     /// optionally solve it (exit status 0 only for an optimal solution).
     Sdp {
@@ -132,9 +164,16 @@ enum Commands {
     #[command(name = "__native-search", hide = true)]
     NativeSearchWorker { job: PathBuf },
     /// Compile numerical kernels to a native artifact, C header, and JSON metadata.
-    #[cfg(feature = "mlir")]
+    #[cfg(any(feature = "mlir", feature = "tilelang"))]
     Compile {
-        file: PathBuf,
+        #[arg(long,value_parser=["mlir","tilelang"])]
+        backend: Option<String>,
+        #[arg(long,value_parser=["cuda","rocm"])]
+        target: Option<String>,
+        #[arg(long, requires = "search")]
+        machine: Option<PathBuf>,
+        #[arg(required_unless_present = "plan")]
+        file: Option<PathBuf>,
         /// Read an exported array of TIR kernels instead of Weyl source.
         #[arg(long, conflicts_with = "order")]
         tir_json: bool,
@@ -195,6 +234,8 @@ enum Commands {
     },
     /// Execute the full compilation, scheduling, and oracle verification pipeline.
     Run {
+        #[arg(long)]
+        rule_priority: Option<PathBuf>,
         file: PathBuf,
         #[arg(
             long,
@@ -220,6 +261,7 @@ enum Commands {
     /// Serve MCP for a Weyl program or an IBP relation JSON file on stdin/stdout.
     Mcp {
         file: PathBuf,
+        additional: Vec<PathBuf>,
         /// Interpret FILE as configurations and use this fixed neural runtime policy.
         #[arg(long)]
         neural_runtime: Option<PathBuf>,
@@ -241,7 +283,11 @@ enum Commands {
         max_actions: Option<u32>,
     },
     /// Re-execute a replay log without an LLM and check every result against the log.
-    Replay { log: PathBuf },
+    Replay {
+        log: PathBuf,
+        #[arg(long)]
+        evidence: Option<PathBuf>,
+    },
     /// Write the stabilizer-reduced model of a program on a finite cylinder as data for an
     /// off-the-shelf exact-diagonalization solver, with a numpy/scipy script that solves
     /// it and compares with the oracle's own energies.
@@ -360,15 +406,68 @@ fn main() -> ExitCode {
 
 fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
     match cli.command {
-        Commands::Mpo { file, output } => {
-            let problem: weyl_tir::tensor::MpoApply =
-                serde_json::from_slice(&std::fs::read(file)?)?;
-            let program = problem.program().map_err(anyhow::Error::msg)?;
-            std::fs::write(
-                output,
-                serde_json::to_string_pretty(&vec![weyl_tir::TirKernel::Tensor(program)])?,
-            )?;
+        #[cfg(any(feature = "mlir", feature = "tilelang"))]
+        Commands::Evolve {
+            files,
+            backend,
+            output,
+            machine,
+        } => {
+            let report = if backend.as_deref() == Some("tilelang") {
+                #[cfg(not(feature = "tilelang"))]
+                anyhow::bail!("enable the tilelang feature");
+                #[cfg(feature = "tilelang")]
+                {
+                    anyhow::ensure!(
+                        machine.is_none(),
+                        "TileLang reports include the GPU profile"
+                    );
+                    let reports = files
+                        .iter()
+                        .map(|file| -> anyhow::Result<_> {
+                            Ok(serde_json::from_reader(std::fs::File::open(file)?)?)
+                        })
+                        .collect::<anyhow::Result<Vec<_>>>()?;
+                    let policy = weylc::gpu::evolve(&reports);
+                    anyhow::ensure!(!policy.is_empty(), "no GPU measurements");
+                    let report = serde_json::json!({"policy":policy});
+                    std::fs::write(output, serde_json::to_vec_pretty(&report)?)?;
+                    report
+                }
+            } else {
+                #[cfg(not(feature = "mlir"))]
+                anyhow::bail!("select --backend tilelang or enable the mlir feature");
+                #[cfg(feature = "mlir")]
+                {
+                    let [file] = files.as_slice() else {
+                        anyhow::bail!("select one source for MLIR evolution")
+                    };
+                    weylc::evolve::explore(file, &output, machine.as_deref())?
+                }
+            };
+            println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(ExitCode::SUCCESS)
+        }
+        #[cfg(any(feature = "jit", feature = "mlir"))]
+        Commands::Calibrate { backend, output } => {
+            let dir = output
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(std::path::Path::new("."));
+            let report = weylc::calibrate::calibrate(&backend, dir)?;
+            std::fs::write(output, serde_json::to_vec_pretty(&report.profile)?)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Mpo(args) => {
+            let problem: weyl_tir::tensor::MpoApply =
+                serde_json::from_slice(&std::fs::read(&args.file)?)?;
+            export_tensor(args, problem.program().map_err(anyhow::Error::msg)?)
+        }
+        Commands::Peps(args) => {
+            let problem: weyl_tir::tensor::PepsPlaquette =
+                serde_json::from_slice(&std::fs::read(&args.file)?)?;
+            export_tensor(args, problem.program().map_err(anyhow::Error::msg)?)
         }
         Commands::Sdp {
             file,
@@ -526,8 +625,10 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
             weylc::aot::run_worker(&job)?;
             Ok(ExitCode::SUCCESS)
         }
-        #[cfg(feature = "mlir")]
+        #[cfg(any(feature = "mlir", feature = "tilelang"))]
         Commands::Compile {
+            backend,
+            target,
             file,
             tir_json,
             output,
@@ -538,99 +639,140 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
             kernel,
             search,
             plan: native_plan,
+            machine,
         } => {
-            use weyl_mlir::artifact::{ArtifactKind, CompileOptions, Optimization};
-            let tir_kernels: Vec<weyl_tir::TirKernel> = if tir_json {
-                serde_json::from_slice(&std::fs::read(&file)?)?
-            } else {
-                let session = CompileSession::from_file(&file)?;
-                let plan = expansion_plan(order);
-                let report =
-                    match session.run_pipeline_with(&plan, weyl_mcp::SessionBudget::default()) {
+            if backend.as_deref() == Some("tilelang") || target.is_some() || file.is_none() {
+                #[cfg(not(feature = "tilelang"))]
+                anyhow::bail!("GPU compilation requires the tilelang feature");
+                #[cfg(feature = "tilelang")]
+                {
+                    anyhow::ensure!(
+                        backend.as_deref() != Some("mlir")
+                            && !object
+                            && toolchain.is_none()
+                            && order.is_none()
+                            && machine.is_none()
+                            && optimization == 2,
+                        "GPU compilation requires TileLang with GPU scheduling options"
+                    );
+                    let saved = native_plan
+                        .map(|p| -> anyhow::Result<_> {
+                            Ok(serde_json::from_slice(&std::fs::read(p)?)?)
+                        })
+                        .transpose()?;
+                    let config = search
+                        .map(|p| -> anyhow::Result<_> {
+                            Ok(serde_json::from_slice(&std::fs::read(p)?)?)
+                        })
+                        .transpose()?;
+                    let mut program = None;
+                    if let Some(path) = file {
+                        anyhow::ensure!(tir_json, "use --tir-json with TileLang");
+                        let list: Vec<weyl_tir::TirKernel> =
+                            serde_json::from_slice(&std::fs::read(path)?)?;
+                        let index = match kernel.as_slice() {
+                            [] if list.len() == 1 => 0,
+                            [i] => *i,
+                            _ => anyhow::bail!("select a single tensor with --kernel"),
+                        };
+                        let Some(weyl_tir::TirKernel::Tensor(t)) = list.into_iter().nth(index)
+                        else {
+                            anyhow::bail!("expected a tensor at kernel {index}")
+                        };
+                        program = Some(t);
+                    }
+                    let target = target.as_deref().map(gpu_target);
+                    let result =
+                        weylc::gpu::compile(target, program.as_ref(), &output, config, saved)?;
+                    println!("{}", serde_json::to_string_pretty(&result)?);
+                    return Ok(ExitCode::SUCCESS);
+                }
+            }
+            #[cfg(not(feature = "mlir"))]
+            anyhow::bail!("select --backend tilelang or enable the mlir feature");
+            #[cfg(feature = "mlir")]
+            {
+                let file = file.expect("source file required");
+                use weyl_mlir::artifact::{ArtifactKind, CompileOptions, Optimization};
+                let tir_kernels: Vec<weyl_tir::TirKernel> = if tir_json {
+                    serde_json::from_slice(&std::fs::read(&file)?)?
+                } else {
+                    let session = CompileSession::from_file(&file)?;
+                    let plan = expansion_plan(order);
+                    let report = match session
+                        .run_pipeline_with(&plan, weyl_mcp::SessionBudget::default())
+                    {
                         Ok(report) => report,
                         Err(diags) => {
                             eprint!("{}", session.render_diagnostics(&diags));
                             return Ok(ExitCode::FAILURE);
                         }
                     };
-                report.tir_kernels
-            };
-            let tools = match toolchain {
-                Some(dir) => weyl_mlir::aot::Toolchain::in_directory(&dir),
-                None => weyl_mlir::aot::Toolchain::discover()?,
-            };
-            let indices = if kernel.is_empty() {
-                (0..tir_kernels.len()).collect()
-            } else {
-                kernel
-            };
-            let names: Vec<_> = indices.iter().map(|i| format!("weyl_kernel_{i}")).collect();
-            let kernels: Vec<_> = indices
-                .iter()
-                .zip(&names)
-                .map(|(i, name)| {
-                    tir_kernels
-                        .get(*i)
-                        .map(|k| (name.as_str(), k))
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "kernel index {i} is out of range ({} kernels)",
-                                tir_kernels.len()
-                            )
-                        })
-                })
-                .collect::<anyhow::Result<_>>()?;
-            let optimization = match optimization {
-                0 => Optimization::O0,
-                1 => Optimization::O1,
-                2 => Optimization::O2,
-                _ => Optimization::O3,
-            };
-            if let Some(search) = search {
-                let params: weylc::aot::OptimizeParams =
-                    serde_json::from_slice(&std::fs::read(search)?)?;
-                let report = weylc::aot::isolated_search(
-                    &std::env::current_exe()?,
+                    report.tir_kernels
+                };
+                let tools = match toolchain {
+                    Some(dir) => weyl_mlir::aot::Toolchain::in_directory(&dir),
+                    None => weyl_mlir::aot::Toolchain::discover()?,
+                };
+                let indices = if kernel.is_empty() {
+                    (0..tir_kernels.len()).collect()
+                } else {
+                    kernel
+                };
+                let names: Vec<_> = indices.iter().map(|i| format!("weyl_kernel_{i}")).collect();
+                let kernels: Vec<_> = indices
+                    .iter()
+                    .zip(&names)
+                    .map(|(i, name)| {
+                        tir_kernels
+                            .get(*i)
+                            .map(|k| (name.as_str(), k))
+                            .ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "kernel index {i} is out of range ({} kernels)",
+                                    tir_kernels.len()
+                                )
+                            })
+                    })
+                    .collect::<anyhow::Result<_>>()?;
+                let optimization = match optimization {
+                    0 => Optimization::O0,
+                    1 => Optimization::O1,
+                    2 => Optimization::O2,
+                    _ => Optimization::O3,
+                };
+                if let Some(search) = search {
+                    let report = search_native(&tools, &kernels, &output, search, machine)?;
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                    return Ok(ExitCode::SUCCESS);
+                }
+                let options = match native_plan {
+                    Some(path) => serde_json::from_slice(&std::fs::read(path)?)?,
+                    None => CompileOptions {
+                        optimization,
+                        ..CompileOptions::default()
+                    },
+                };
+                let artifact = weyl_mlir::artifact::compile(
                     &tools,
                     &kernels,
                     &output,
-                    &params,
+                    if object {
+                        ArtifactKind::Object
+                    } else {
+                        ArtifactKind::Shared
+                    },
+                    options,
                 )?;
-                let mut plan_path = output.as_os_str().to_os_string();
-                plan_path.push(".plan.json");
-                std::fs::write(
-                    PathBuf::from(plan_path),
-                    serde_json::to_vec_pretty(&report.selected)?,
-                )?;
-                println!("{}", serde_json::to_string_pretty(&report)?);
-                return Ok(ExitCode::SUCCESS);
+                println!(
+                    "compiled {} kernels to {}\nheader: {}\nmetadata: {}",
+                    kernels.len(),
+                    artifact.binary.display(),
+                    artifact.header.display(),
+                    artifact.manifest.display()
+                );
+                Ok(ExitCode::SUCCESS)
             }
-            let options = match native_plan {
-                Some(path) => serde_json::from_slice(&std::fs::read(path)?)?,
-                None => CompileOptions {
-                    optimization,
-                    ..CompileOptions::default()
-                },
-            };
-            let artifact = weyl_mlir::artifact::compile(
-                &tools,
-                &kernels,
-                &output,
-                if object {
-                    ArtifactKind::Object
-                } else {
-                    ArtifactKind::Shared
-                },
-                options,
-            )?;
-            println!(
-                "compiled {} kernels to {}\nheader: {}\nmetadata: {}",
-                kernels.len(),
-                artifact.binary.display(),
-                artifact.header.display(),
-                artifact.manifest.display()
-            );
-            Ok(ExitCode::SUCCESS)
         }
         Commands::Check {
             file,
@@ -777,6 +919,7 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
             }
         }
         Commands::Run {
+            rule_priority,
             file,
             hide_effective,
             hide_observables,
@@ -784,7 +927,10 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
             order,
             wall_minutes,
         } => {
-            let session = CompileSession::from_file(&file)?;
+            let mut session = CompileSession::from_file(&file)?;
+            if let Some(path) = rule_priority {
+                session.rule_priority = serde_json::from_slice(&std::fs::read(path)?)?;
+            }
             // Exact-layer statements (`solve`, `theorem`) run first; a program made of
             // them alone has no perturbative pipeline to run.
             let checked = session.check();
@@ -1024,6 +1170,7 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         Commands::Mcp {
             file,
+            additional,
             neural_runtime,
             neural_gates,
             log,
@@ -1074,6 +1221,21 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
                     return Ok(ExitCode::FAILURE);
                 }
             };
+            if !additional.is_empty() {
+                let mut files = serde_json::Map::new();
+                for path in additional {
+                    files.insert(
+                        path.to_string_lossy().into_owned(),
+                        serde_json::Value::String(std::fs::read_to_string(path)?),
+                    );
+                }
+                session
+                    .call_tool(
+                        "weyl.workspace",
+                        &serde_json::json!({"operation":"load","files":files}),
+                    )
+                    .map_err(anyhow::Error::msg)?;
+            }
             if let Some(path) = log {
                 // Append-only: an existing log is never overwritten.
                 let out = std::fs::OpenOptions::new()
@@ -1090,9 +1252,16 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             Ok(ExitCode::SUCCESS)
         }
-        Commands::Replay { log } => {
-            let file = std::io::BufReader::new(std::fs::File::open(&log)?);
-            let replayed = weylc::mcp::replay(file).map_err(|e| anyhow::anyhow!(e))?;
+        Commands::Replay { log, evidence } => {
+            let replayed = if let Some(output) = evidence {
+                let (runs, doc) = weylc::mcp::replay_evidence(&std::fs::read(&log)?, None)
+                    .map_err(anyhow::Error::msg)?;
+                std::fs::write(output, serde_json::to_vec_pretty(&doc)?)?;
+                runs
+            } else {
+                let file = std::io::BufReader::new(std::fs::File::open(&log)?);
+                weylc::mcp::replay(file).map_err(anyhow::Error::msg)?
+            };
             let mut ok = true;
             for r in &replayed {
                 // One canonical result document per action: this output is what must be
@@ -1442,4 +1611,138 @@ fn watch_check(file: &std::path::Path, json: bool) -> anyhow::Result<ExitCode> {
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
+}
+
+#[cfg(feature = "tilelang")]
+fn gpu_target(name: &str) -> weyl_tir::gpu::GpuTarget {
+    if name == "rocm" {
+        weyl_tir::gpu::GpuTarget::Rocm
+    } else {
+        weyl_tir::gpu::GpuTarget::Cuda
+    }
+}
+
+fn export_tensor(
+    args: TensorExport,
+    mut program: weyl_tir::tensor::TensorProgram,
+) -> anyhow::Result<ExitCode> {
+    let TensorExport {
+        backend,
+        target,
+        #[cfg(any(feature = "mlir", feature = "tilelang"))]
+        search,
+        output,
+        machine,
+        ..
+    } = args;
+    if backend.as_deref() == Some("tilelang") || target.is_some() {
+        #[cfg(not(feature = "tilelang"))]
+        anyhow::bail!("enable the tilelang feature");
+        #[cfg(feature = "tilelang")]
+        {
+            anyhow::ensure!(
+                machine.is_none(),
+                "set the GPU device via the search request"
+            );
+            let config = search
+                .map(|path| {
+                    std::fs::read(path)
+                        .map_err(anyhow::Error::from)
+                        .and_then(|b| Ok(serde_json::from_slice(&b)?))
+                })
+                .transpose()?;
+            anyhow::ensure!(
+                backend.as_deref() != Some("mlir"),
+                "GPU targets require TileLang"
+            );
+            let target = target
+                .as_deref()
+                .map(gpu_target)
+                .or_else(|| {
+                    config
+                        .as_ref()
+                        .map(|s: &weylc::gpu::Search| s.request.target)
+                })
+                .unwrap_or_default();
+            let ext = target.extension();
+            let result = weylc::gpu::compile(
+                Some(target),
+                Some(&program),
+                &output.with_extension(ext),
+                config,
+                None,
+            )?;
+            std::fs::write(
+                &output,
+                serde_json::to_vec_pretty(&[weyl_tir::TirKernel::Tensor(program)])?,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+            return Ok(ExitCode::SUCCESS);
+        }
+    }
+    #[cfg(all(feature = "tilelang", not(feature = "mlir")))]
+    anyhow::ensure!(search.is_none(), "use --backend tilelang for GPU search");
+    #[cfg(feature = "mlir")]
+    if let Some(search) = search {
+        let tools = weyl_mlir::aot::Toolchain::discover()?;
+        let kernel = weyl_tir::TirKernel::Tensor(program.clone());
+        let report = search_native(
+            &tools,
+            &[("weyl_kernel_0", &kernel)],
+            &output.with_extension("so"),
+            search,
+            machine,
+        )?;
+        if let Some(plan) = &report.selected.lowering.tensor_plan {
+            program = plan.resolve(&program).map_err(anyhow::Error::msg)?.0;
+        }
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else if let Some(path) = machine.as_ref() {
+        program = plan_tensor(program, path)?;
+    }
+    #[cfg(not(feature = "mlir"))]
+    if let Some(path) = machine.as_ref() {
+        program = plan_tensor(program, path)?;
+    }
+    std::fs::write(
+        output,
+        serde_json::to_string_pretty(&vec![weyl_tir::TirKernel::Tensor(program)])?,
+    )?;
+    Ok(ExitCode::SUCCESS)
+}
+fn plan_tensor(
+    mut program: weyl_tir::tensor::TensorProgram,
+    path: &std::path::Path,
+) -> anyhow::Result<weyl_tir::tensor::TensorProgram> {
+    let profile = serde_json::from_slice(&std::fs::read(path)?)?;
+    weyl_tir::tensor::TensorProgram::plan_with_profile(
+        &program.name,
+        program.axes,
+        program.inputs,
+        program.steps.pop().unwrap().output,
+        program.err,
+        &profile,
+    )
+    .map_err(anyhow::Error::msg)
+}
+#[cfg(feature = "mlir")]
+fn search_native(
+    tools: &weyl_mlir::aot::Toolchain,
+    kernels: &[(&str, &weyl_tir::TirKernel)],
+    output: &std::path::Path,
+    search: PathBuf,
+    machine: Option<PathBuf>,
+) -> anyhow::Result<weylc::aot::OptimizationReport> {
+    let mut params: weylc::aot::OptimizeParams = serde_json::from_slice(&std::fs::read(search)?)?;
+    if let Some(path) = machine {
+        params.machine_profile = Some(serde_json::from_slice(&std::fs::read(path)?)?);
+    }
+    let report =
+        weylc::aot::isolated_search(&std::env::current_exe()?, tools, kernels, output, &params)?;
+    let plan_path = format!("{}.plan.json", output.display());
+    std::fs::write(
+        PathBuf::from(plan_path),
+        serde_json::to_vec_pretty(&report.selected)?,
+    )?;
+    Ok(report)
 }

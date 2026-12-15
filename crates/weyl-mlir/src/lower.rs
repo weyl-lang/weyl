@@ -60,11 +60,10 @@ pub enum PermutationStorage {
 
 /// Loop interchange preserves each output element's term accumulation order.
 /// Computing a permutation trades lookup work for the dense permutation table.
-#[derive(
-    Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
-)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(default, deny_unknown_fields)]
 pub struct LoweringOptions {
+    pub tensor_plan: Option<weyl_tir::tensor::TensorPlan>,
     pub matvec_order: MatVecOrder,
     pub permutation: PermutationStorage,
 }
@@ -73,7 +72,7 @@ const ROWS_FIRST: &str = "weyl.rows_first";
 const COMPUTE_PERM: &str = "weyl.compute_permutation";
 
 impl LoweringOptions {
-    fn function_attrs(self) -> Vec<(&'static str, Attr)> {
+    fn function_attrs(&self) -> Vec<(&'static str, Attr)> {
         let mut attrs = Vec::new();
         if self.matvec_order == MatVecOrder::RowsFirst {
             attrs.push((ROWS_FIRST, Attr::Unit));
@@ -87,6 +86,7 @@ impl LoweringOptions {
     #[cfg(feature = "melior")]
     pub(crate) fn from_function(op: &crate::ir::Op) -> Self {
         Self {
+            tensor_plan: None,
             matvec_order: if op.attr(ROWS_FIRST).is_some() {
                 MatVecOrder::RowsFirst
             } else {
@@ -154,10 +154,19 @@ pub fn lower_with_options(
     kernels: &[(&str, &TirKernel)],
     options: LoweringOptions,
 ) -> Result<Module, LowerError> {
+    lower_each(kernels, &vec![options; kernels.len()])
+}
+pub fn lower_each(
+    kernels: &[(&str, &TirKernel)],
+    options: &[LoweringOptions],
+) -> Result<Module, LowerError> {
     validate_names(kernels)?;
+    if options.len() != kernels.len() {
+        return Err(LowerError::Shape("one lowering per kernel required".into()));
+    }
     let mut b = Builder::new();
-    for (name, kernel) in kernels {
-        lower_into(&mut b, kernel, name, options)?;
+    for ((name, kernel), option) in kernels.iter().zip(options) {
+        lower_into(&mut b, kernel, name, option.clone())?;
     }
     Ok(b.finish())
 }
@@ -184,7 +193,14 @@ fn lower_into(
         .validate_numerical_shape()
         .map_err(LowerError::Shape)?;
     match kernel {
-        TirKernel::Tensor(program) => crate::tensor::lower(b, program, name),
+        TirKernel::Tensor(program) => {
+            let (planned, schedules) = options
+                .tensor_plan
+                .unwrap_or_default()
+                .resolve(program)
+                .map_err(LowerError::Shape)?;
+            crate::tensor::lower(b, &planned, name, &schedules)
+        }
         TirKernel::AffineMap(map) => {
             let rows = map.rows.len();
             let mut pointers = vec![0i64];
@@ -1088,6 +1104,7 @@ mod tests {
         let computed = lower_with_options(
             &[("h_even", &even)],
             LoweringOptions {
+                tensor_plan: None,
                 matvec_order: MatVecOrder::RowsFirst,
                 permutation: PermutationStorage::Compute,
             },

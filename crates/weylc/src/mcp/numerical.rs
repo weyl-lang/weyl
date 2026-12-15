@@ -37,17 +37,57 @@ impl McpSession {
         saved: Option<Value>,
         budget: SessionBudget,
     ) -> Result<&RunRecord, Refusal> {
-        if action.plan.len() != 1 || action.plan[0].node != "aot.optimize" {
-            return Err(Refusal(
-                "exported kernels accept one aot.optimize step per action".into(),
-            ));
-        }
+        let (replan, step) = match action.plan.as_slice() {
+            [s] if s.node == "aot.optimize" => (None, s),
+            [r, s] if r.node == "tensor.replan" && s.node == "aot.optimize" => (Some(r), s),
+            _ => {
+                return Err(Refusal(
+                    "expected optional tensor.replan then aot.optimize".into(),
+                ));
+            }
+        };
         HeuristicScheduler::new()
-            .validate_step("aot.optimize", &action.plan[0].params)
+            .validate_step(&step.node, &step.params)
             .map_err(Refusal)?;
-        let params: crate::aot::NativeSchedule =
-            serde_json::from_value(action.plan[0].params.clone())
-                .map_err(|e| Refusal(e.to_string()))?;
+        let mut params: crate::aot::NativeSchedule =
+            serde_json::from_value(step.params.clone()).map_err(|e| Refusal(e.to_string()))?;
+        let mut records = Vec::new();
+        let run_id = self.next_run_id();
+        if let Some(r) = replan {
+            let planning = Instant::now();
+            let plan: weyl_tir::tensor::TensorPlan =
+                serde_json::from_value(r.params.clone()).map_err(|e| Refusal(e.to_string()))?;
+            let [index] = params.kernels.as_slice() else {
+                return Err(Refusal("select one tensor".into()));
+            };
+            let Some(TirKernel::Tensor(t)) = self.numerical.as_ref().and_then(|k| k.get(*index))
+            else {
+                return Err(Refusal("select a tensor kernel".into()));
+            };
+            let (program, chosen) = plan.resolve(t).map_err(Refusal)?;
+            let mut record = TelemetryRecord::done(
+                &run_id,
+                "tensor.replan",
+                &program.err,
+                planning.elapsed().as_millis() as u64,
+            );
+            record.ir.layer = "TIR".into();
+            record
+                .remarks
+                .push(json!({"kernel":index,"tensor_steps":program.steps,"step_schedules":chosen}));
+            records.push(record);
+            if plan.tensor_steps.is_none() && plan.step_schedules.is_none() {
+                params.search.machine_profile = Some(plan.machine_profile);
+            } else {
+                params.search.machine_profile = None;
+                if params.search.candidates.is_empty() {
+                    params.search.candidates.push(Default::default());
+                }
+                for option in &mut params.search.candidates {
+                    option.lowering.tensor_plan = Some(plan.clone());
+                }
+            }
+        }
         params
             .search
             .validate()
@@ -65,7 +105,6 @@ impl McpSession {
         }
         let started = (Instant::now(), process_cpu_ms());
         let kernels = self.numerical.as_ref().expect("numerical session").clone();
-        let run_id = self.next_run_id();
         let remaining = Duration::from_millis(budget.wall_ms());
         let native = match self.run_native(&run_id, &kernels, &params, saved, remaining) {
             Ok(result) => result,
@@ -80,7 +119,7 @@ impl McpSession {
             } else {
                 weyl_hir::NodeState::Done
             };
-            graph.nodes[id].params = action.plan[0].params.clone();
+            graph.nodes[id].params = step.params.clone();
         }
         let mut telemetry = TelemetryRecord::done(
             &run_id,
@@ -92,14 +131,8 @@ impl McpSession {
         if failed {
             telemetry.status = "failed".into();
         }
+        records.push(telemetry);
         let result = json!({"run_id":run_id,"status":if failed {"failed"} else {"completed"},"kernels":numerical_kernels(&kernels),"aot":native,"nodes":nodes_json(&graph)});
-        self.record(
-            action,
-            Some(native),
-            result,
-            vec![telemetry],
-            Some(graph),
-            started,
-        )
+        self.record(action, Some(native), result, records, Some(graph), started)
     }
 }

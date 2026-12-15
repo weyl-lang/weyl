@@ -200,3 +200,72 @@ pub fn check_theorem(
     }
     Ok(TheoremStatus::Checked(claims))
 }
+
+pub fn prove_sir_rewrite(
+    before: &weyl_egraph::SirModel,
+    after: &weyl_egraph::SirModel,
+) -> Result<weyl_egraph::EquivalenceProof, weyl_egraph::RewriteRejection> {
+    use weyl_egraph::{EquivalenceProof, RewriteRejection, proof};
+    let goals = proof::lean_obligations(before, after)?;
+    verify_products_and_sums(goals).map_err(RewriteRejection::LeanProof)?;
+    let mut certificate = EquivalenceProof::proposal(before, after, proof::RULE_LEAN);
+    certificate.verified = true;
+    Ok(certificate)
+}
+
+fn verify_products_and_sums(goals: weyl_egraph::proof::LeanObligations) -> Result<(), String> {
+    let mut source = String::from(
+        r#"import Mathlib.Tactic.NormNum
+
+def weylAxis : Nat → Nat × Nat × Nat
+  | 1 => (1, 0, 0)
+  | 2 => (1, 1, 1)
+  | 3 => (0, 1, 0)
+  | _ => (0, 0, 0)
+
+def weylMul (a : Nat × Nat × Nat) (axis : Nat) : Nat × Nat × Nat :=
+  let (x,z,k) := a
+  let (u,v,l) := weylAxis axis
+  ((x + u) % 2, (z + v) % 2, (k + l + 2*z*u) % 4)
+
+def weylProduct (hadamard : Bool) (sites : List (List Nat)) : List (Nat × Nat) × Nat :=
+  let words := sites.map fun w =>
+    let (x,z,k) := w.foldl weylMul (0,0,0)
+    if hadamard then (z,x,(k + 2*x*z) % 4) else (x,z,k)
+  (words.map (fun w => (w.1,w.2.1)), (words.map (fun w => w.2.2)).sum % 4)
+
+def weylExpected (axes : List Nat) (phase : Nat) : List (Nat × Nat) × Nat :=
+  let words := axes.map weylAxis
+  (words.map (fun w => (w.1,w.2.1)), ((words.map (fun w => w.2.2)).sum + phase) % 4)
+
+"#,
+    );
+    let mut names = Vec::new();
+    for (i, p) in goals.products.iter().enumerate() {
+        let name = format!("weyl_product_{i}");
+        source.push_str(&format!("theorem {name} : weylProduct {} {:?} = weylExpected {:?} {} := by decide\n#print axioms {name}\n",p.hadamard,p.sites,p.axes,p.phase));
+        names.push(name);
+    }
+    for (i, row) in goals.sums.iter().enumerate() {
+        let name = format!("weyl_coefficient_{i}");
+        let expression = row
+            .iter()
+            .map(|q| format!("(({} : ℚ) / {})", q.numer(), q.denom()))
+            .collect::<Vec<_>>()
+            .join(" + ");
+        source.push_str(&format!(
+            "theorem {name} : {expression} = 0 := by norm_num\n#print axioms {name}\n"
+        ));
+        names.push(name);
+    }
+    if names.is_empty() {
+        return Err("empty Pauli certificate".into());
+    }
+    let output = lean::LeanProject::discover().verified(&source, &names, &[])?;
+    if !lean::audited(&output, &names, &[]) {
+        return Err(output
+            .first_error()
+            .unwrap_or_else(|| "Lean certificate rejected".into()));
+    }
+    Ok(())
+}

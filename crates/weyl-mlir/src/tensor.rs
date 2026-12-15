@@ -34,9 +34,13 @@ fn nest(
 /// by the caller, so an invocation performs no allocation. Each step follows the loop
 /// order of its [`weyl_tir::tensor::StepSchedule`] with the lane axis innermost, summing
 /// into the output element in the evaluator's reduction order.
-pub(crate) fn lower(b: &mut Builder, program: &TensorProgram, name: &str) {
+pub(crate) fn lower(
+    b: &mut Builder,
+    program: &TensorProgram,
+    name: &str,
+    schedules: &[weyl_tir::tensor::StepSchedule],
+) {
     let shapes = program.shapes().expect("validated tensor shapes");
-    let schedules = program.schedules().expect("validated tensor shapes");
     let vector = Type::dyn_memref(Type::F64);
     b.func(
         name,
@@ -52,7 +56,7 @@ pub(crate) fn lower(b: &mut Builder, program: &TensorProgram, name: &str) {
             }
             let mut scratch_offset = 0;
             for (number, ((step, shape), schedule)) in
-                program.steps.iter().zip(&shapes).zip(&schedules).enumerate()
+                program.steps.iter().zip(&shapes).zip(schedules).enumerate()
             {
                 let (output, output_offset) = if number + 1 == shapes.len() {
                     (args[1], 0)
@@ -72,33 +76,53 @@ pub(crate) fn lower(b: &mut Builder, program: &TensorProgram, name: &str) {
                         [0, 1, 2].map(|x| strides[x][a] as i64),
                     )
                 };
-                let outer: Vec<Level> = schedule
-                    .outer
-                    .iter()
-                    .chain(schedule.row.as_ref().map(|t| &t.axis))
-                    .map(|&a| level(a))
-                    .collect();
-                let lane: Vec<Level> = schedule.lane.iter().map(|t| level(t.axis)).collect();
+                let outer: Vec<_> = schedule.outer.iter().map(|&a| level(a)).collect();
+                let mut blocks = vec![(outer, Vec::<Level>::new(), [0i64; 3])];
+                for tile in [schedule.row, schedule.lane].into_iter().flatten() {
+                    let (dim, strides) = level(tile.axis);
+                    let size = tile.size as u64;
+                    let mut next = Vec::new();
+                    for (mut outer, mut inner, offset) in blocks {
+                        if dim % size != 0 {
+                            let mut tail = inner.clone();
+                            tail.push((dim % size, strides));
+                            next.push((
+                                outer.clone(),
+                                tail,
+                                [0, 1, 2]
+                                    .map(|i| offset[i] + (dim - dim % size) as i64 * strides[i]),
+                            ));
+                        }
+                        outer.push((dim / size, strides.map(|s| s * size as i64)));
+                        inner.push((size, strides));
+                        next.push((outer, inner, offset));
+                    }
+                    blocks = next;
+                }
                 let reduction: Vec<Level> = shape.reduction.iter().map(|&a| level(a)).collect();
                 let (left, left_offset) = buffers[step.left];
                 let (right, right_offset) = buffers[step.right];
-                let start = [left_offset, right_offset, output_offset].map(|o| b.index(o as i64));
-                nest(b, &outer, start, &mut |b, offsets| {
-                    nest(b, &lane, offsets, &mut |b, o| {
-                        let zero = b.f64(0.);
-                        b.store(zero, output, o[2]);
+                for (outer, lane, delta) in blocks {
+                    let start = [0, 1, 2].map(|i| {
+                        b.index([left_offset, right_offset, output_offset][i] as i64 + delta[i])
                     });
-                    nest(b, &reduction, offsets, &mut |b, offsets| {
+                    nest(b, &outer, start, &mut |b, offsets| {
                         nest(b, &lane, offsets, &mut |b, o| {
-                            let a = b.load(left, o[0]);
-                            let c = b.load(right, o[1]);
-                            let product = b.bin("arith.mulf", a, c);
-                            let sum = b.load(output, o[2]);
-                            let sum = b.bin("arith.addf", sum, product);
-                            b.store(sum, output, o[2]);
+                            let zero = b.f64(0.);
+                            b.store(zero, output, o[2]);
+                        });
+                        nest(b, &reduction, offsets, &mut |b, offsets| {
+                            nest(b, &lane, offsets, &mut |b, o| {
+                                let a = b.load(left, o[0]);
+                                let c = b.load(right, o[1]);
+                                let product = b.bin("arith.mulf", a, c);
+                                let sum = b.load(output, o[2]);
+                                let sum = b.bin("arith.addf", sum, product);
+                                b.store(sum, output, o[2]);
+                            });
                         });
                     });
-                });
+                }
                 buffers.push((output, output_offset));
             }
             debug_assert_eq!(Ok(scratch_offset), program.scratch_len());

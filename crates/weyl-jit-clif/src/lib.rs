@@ -759,17 +759,34 @@ impl CompiledBuffers {
 
     /// The kernel's result on `input`.
     pub fn apply(&self, input: &[f64]) -> Result<Vec<f64>, JitError> {
-        if input.len() != self.input_len {
+        let mut output = vec![0.; self.output_len];
+        let mut scratch = vec![0.; self.scratch_len];
+        self.apply_into(input, &mut output, &mut scratch)?;
+        Ok(output)
+    }
+
+    pub fn scratch_len(&self) -> usize {
+        self.scratch_len
+    }
+
+    pub fn apply_into(
+        &self,
+        input: &[f64],
+        output: &mut [f64],
+        scratch: &mut [f64],
+    ) -> Result<(), JitError> {
+        if input.len() != self.input_len
+            || output.len() != self.output_len
+            || scratch.len() < self.scratch_len
+        {
             return Err(JitError::Buffer(format!(
-                "the input holds {} values",
-                self.input_len
+                "expected {} inputs, {} outputs and at least {} scratch values",
+                self.input_len, self.output_len, self.scratch_len
             )));
         }
-        let mut output = vec![0.0; self.output_len];
-        let mut scratch = vec![0.0; self.scratch_len];
         // SAFETY: the buffers have the lengths the function was generated for.
         unsafe { (self.entry)(input.as_ptr(), output.as_mut_ptr(), scratch.as_mut_ptr()) };
-        Ok(output)
+        Ok(())
     }
 }
 
@@ -914,7 +931,11 @@ impl TensorEmitter {
 
     fn load(&self, b: &mut FunctionBuilder, ty: Type, place: Place, x: usize, at: i64) -> Value {
         let (base, offset) = self.address(b, place, x, at);
-        let flags = if ty == types::F64 { self.scalar } else { self.vector };
+        let flags = if ty == types::F64 {
+            self.scalar
+        } else {
+            self.vector
+        };
         b.ins().load(ty, flags, base, offset)
     }
 
@@ -993,14 +1014,23 @@ impl TensorEmitter {
         b.seal_block(exit);
     }
 
-    fn nest(&mut self, b: &mut FunctionBuilder, levels: &[(Level, bool)], place: Place, body: &mut Emit) {
+    fn nest(
+        &mut self,
+        b: &mut FunctionBuilder,
+        levels: &[(Level, bool)],
+        place: Place,
+        body: &mut Emit,
+    ) {
         match levels.split_first() {
             None => body(self, b, place),
-            Some((&(level, unroll), rest)) => {
-                self.repeat(b, level.trips, level.strides, place, unroll, &mut |e, b, p| {
-                    e.nest(b, rest, p, body)
-                })
-            }
+            Some((&(level, unroll), rest)) => self.repeat(
+                b,
+                level.trips,
+                level.strides,
+                place,
+                unroll,
+                &mut |e, b, p| e.nest(b, rest, p, body),
+            ),
         }
     }
 
@@ -1016,7 +1046,9 @@ impl TensorEmitter {
     ) {
         let stride = step.map(|s| s * size);
         let full = dim / size;
-        self.repeat(b, full, stride, place, false, &mut |e, b, p| body(e, b, p, size));
+        self.repeat(b, full, stride, place, false, &mut |e, b, p| {
+            body(e, b, p, size)
+        });
         if dim % size > 0 {
             body(self, b, place.shifted(stride, full), dim % size);
         }
@@ -1042,7 +1074,11 @@ impl TensorEmitter {
         for _ in 0..rows {
             let mut row_sums = Vec::new();
             for &(_, pair) in &groups {
-                let (ty, init) = if pair { (types::F64X2, zeros) } else { (types::F64, zero) };
+                let (ty, init) = if pair {
+                    (types::F64X2, zeros)
+                } else {
+                    (types::F64, zero)
+                };
                 let v = self.var(b, ty);
                 b.def_var(v, init);
                 row_sums.push(v);
@@ -1062,7 +1098,10 @@ impl TensorEmitter {
                             .iter()
                             .any(|g| g.1)
                             .then(|| b.ins().splat(types::F64X2, v));
-                        groups.iter().map(|g| if g.1 { splat.unwrap() } else { v }).collect()
+                        groups
+                            .iter()
+                            .map(|g| if g.1 { splat.unwrap() } else { v })
+                            .collect()
                     } else {
                         groups
                             .iter()
@@ -1118,6 +1157,18 @@ impl TensorEmitter {
 /// intermediate results in the scratch buffer, the last result in the output. Each step
 /// runs its [`weyl_tir::tensor::StepSchedule`].
 pub fn compile_tensor(kernel: &TirKernel) -> Result<CompiledBuffers, JitError> {
+    let TirKernel::Tensor(program) = kernel else {
+        return Err(JitError::UnsupportedKernel);
+    };
+    compile_tensor_with_schedules(
+        kernel,
+        &program.schedules().map_err(JitError::InvalidKernel)?,
+    )
+}
+pub fn compile_tensor_with_schedules(
+    kernel: &TirKernel,
+    schedules: &[weyl_tir::tensor::StepSchedule],
+) -> Result<CompiledBuffers, JitError> {
     kernel
         .validate_numerical_shape()
         .map_err(JitError::InvalidKernel)?;
@@ -1126,13 +1177,17 @@ pub fn compile_tensor(kernel: &TirKernel) -> Result<CompiledBuffers, JitError> {
     };
     let invalid = JitError::InvalidKernel;
     let shapes = program.shapes().map_err(invalid)?;
-    let schedules = program.schedules().map_err(invalid)?;
+    program.validate_schedules(schedules).map_err(invalid)?;
     let input_len = program.input_len().map_err(invalid)?;
     let output_len = program.output_len().map_err(invalid)?;
     let scratch_len = program.scratch_len().map_err(invalid)?;
     let dims: Vec<i64> = program.axes.iter().map(|a| a.dimension as i64).collect();
     let strides = |axes: &[usize]| -> Vec<i64> {
-        program.strides(axes).into_iter().map(|s| s as i64).collect()
+        program
+            .strides(axes)
+            .into_iter()
+            .map(|s| s as i64)
+            .collect()
     };
 
     let (module, mut ctx, id, ptr) = buffer_function()?;
@@ -1171,7 +1226,7 @@ pub fn compile_tensor(kernel: &TirKernel) -> Result<CompiledBuffers, JitError> {
         }
 
         for (si, ((step, shape), schedule)) in
-            program.steps.iter().zip(&shapes).zip(&schedules).enumerate()
+            program.steps.iter().zip(&shapes).zip(schedules).enumerate()
         {
             let s = [
                 strides(&shape.left.axes),
@@ -1728,7 +1783,9 @@ mod tests {
         let k = TirKernel::Tensor(program.clone());
         let compiled = compile_tensor(&k).unwrap();
         let input = values(program.input_len().unwrap(), 17);
-        let got = compiled.apply(&input).unwrap();
+        let mut got = vec![f64::NAN; compiled.output_len()];
+        let mut scratch = vec![f64::NAN; compiled.scratch_len()];
+        compiled.apply_into(&input, &mut got, &mut scratch).unwrap();
         let want = program.evaluate(&input).unwrap();
         assert_eq!(
             got.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),

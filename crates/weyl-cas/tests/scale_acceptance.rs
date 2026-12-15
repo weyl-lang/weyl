@@ -2,8 +2,7 @@
 //! within the 64 GiB design budget, a budget far below the input forces the spill path,
 //! and both runs publish the same bytes whatever the sorting thread count.
 //!
-//! Ignored by default: it needs GiBs of memory and disk and minutes of time. The nightly
-//! suite runs it through `--include-ignored`.
+//! Ignored by default: it needs GiBs of memory and disk and minutes of time.
 //!
 //! - `WEYL_CAS_SCALE_TERMS` scales the input down (default `100000000`).
 //! - `WEYL_CAS_SCALE_SPILL_DIR` chooses where runs are spilled (default: the cargo

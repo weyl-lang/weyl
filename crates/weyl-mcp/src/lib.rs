@@ -108,6 +108,8 @@ fn action_schema_spec(_: &mut schemars::r#gen::SchemaGenerator) -> schemars::sch
 /// Sandboxed action envelope (`weyl.action/v1`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ActionEnvelope {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<String>,
     #[schemars(schema_with = "action_schema_spec")]
     pub schema: String,
     pub kind: ActionKind,
@@ -136,7 +138,7 @@ impl ActionEnvelope {
             return Err("the action's CPU budget is not a nonnegative number".to_string());
         }
         match self.kind {
-            ActionKind::ScheduleSubmit if self.plan.is_empty() => {
+            ActionKind::ScheduleSubmit if self.plan.is_empty() && self.targets.is_empty() => {
                 Err("a schedule.submit action needs at least one planned step".to_string())
             }
             ActionKind::RewritePropose if !self.plan.is_empty() => {
@@ -203,9 +205,70 @@ pub struct OracleTelemetry {
     pub counterexample: Option<serde_json::Value>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CompilerObligation {
+    pub id: String,
+    pub node: String,
+    pub kind: String,
+    pub summary: String,
+    pub needed_fact: String,
+    pub suggested_tools: Vec<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum QueryRequest {
+    RewriteCheck {
+        candidate: serde_json::Value,
+    },
+    PlanPreview {
+        node: String,
+        #[serde(default)]
+        params: serde_json::Value,
+    },
+    ExplainDecision {
+        run_id: Option<String>,
+        top_k: Option<usize>,
+    },
+    ListObligations {
+        run_id: Option<String>,
+    },
+}
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum QueryResponse {
+    RewriteCheck {
+        accepted: bool,
+        counterexample: Option<serde_json::Value>,
+        model_cost_delta: i64,
+        rules: serde_json::Value,
+        remarks: serde_json::Value,
+    },
+    PlanPreview {
+        node: String,
+        estimate: serde_json::Value,
+    },
+    ExplainDecision {
+        run_id: Option<String>,
+        remarks: Vec<serde_json::Value>,
+        schedules: Vec<serde_json::Value>,
+        obligations: Vec<CompilerObligation>,
+    },
+    ListObligations {
+        run_id: Option<String>,
+        obligations: Vec<CompilerObligation>,
+    },
+    Refused {
+        code: String,
+        reason: String,
+    },
+}
 /// Structured telemetry record (`weyl.telemetry`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct TelemetryRecord {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub obligations: Vec<CompilerObligation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remarks: Vec<serde_json::Value>,
     pub schema: String,
     pub run_id: String,
     pub node: String,
@@ -228,6 +291,8 @@ impl TelemetryRecord {
     ) -> Self {
         Self {
             schema: TELEMETRY_SCHEMA.to_string(),
+            obligations: vec![],
+            remarks: vec![],
             run_id: run_id.into(),
             node: node.into(),
             status: "done".to_string(),
@@ -279,6 +344,7 @@ mod tests {
         );
 
         let env = ActionEnvelope {
+            targets: Vec::new(),
             schema: ACTION_SCHEMA.into(),
             kind: ActionKind::ScheduleSubmit,
             graph: "toric_boundary@m0".into(),

@@ -682,6 +682,7 @@ impl Pass for SwSpectrumOraclePass {
             cx.verdicts.push((
                 Self::NAME.into(),
                 Verdict::Inconclusive {
+                    cause: weyl_oracle::InconclusiveCause::ResourceLimit,
                     reason: reason.clone(),
                 },
             ));
@@ -710,7 +711,7 @@ impl Pass for SwSpectrumOraclePass {
             Verdict::Inconclusive { .. } => "inconclusive",
         };
         let footprint_note = match &footprint {
-            Verdict::Inconclusive { reason } => Some(format!("footprint criterion: {reason}")),
+            Verdict::Inconclusive { reason, .. } => Some(format!("footprint criterion: {reason}")),
             _ => None,
         };
         let verdict = match (verdict, footprint) {
@@ -836,7 +837,7 @@ impl Pass for SwSpectrumOraclePass {
         });
         match &verdict {
             Verdict::Fail(d) => rec.hints.push(d.message.clone()),
-            Verdict::Inconclusive { reason } => rec.hints.push(reason.clone()),
+            Verdict::Inconclusive { reason, .. } => rec.hints.push(reason.clone()),
             Verdict::Pass => {}
         }
         rec.hints.extend(footprint_note);

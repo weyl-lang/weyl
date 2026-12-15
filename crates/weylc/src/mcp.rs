@@ -1,6 +1,6 @@
 //! The LLM sandbox (`weylc mcp`).
 //!
-//! An [`McpSession`] holds one program and answers the seven sandbox tools. A client can
+//! An [`McpSession`] manages a workspace and its active compiler state. A client can
 //! read statistics, submit schedules within the passes' parameter schemas, and propose
 //! SIR rewrites that take effect only after the trusted equivalence check. There is no
 //! tool that writes a term or a coefficient. Every action is validated and budget-checked
@@ -28,9 +28,13 @@ use weyl_syntax::{DiagCode, Diagnostic};
 use crate::driver::{CompileSession, PipelineReport, PlanOverrides};
 use crate::pass::{HeuristicScheduler, coefficient_cache_dir};
 
+mod evidence;
 mod ibp;
 mod neural;
 mod numerical;
+mod query;
+mod workspace;
+use evidence::claims;
 
 /// One accepted action and what it produced.
 #[derive(Debug, Clone)]
@@ -62,7 +66,11 @@ struct NeuralSession {
 }
 
 pub struct McpSession {
+    files: std::collections::BTreeMap<String, McpSession>,
+    entries: Vec<ReplayEntry>,
     compile: CompileSession,
+    previous: Option<PipelineReport>,
+    query_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     source: String,
     ibp: Option<weyl_tir::ibp::IbpSystem>,
     neural: Option<NeuralSession>,
@@ -80,6 +88,7 @@ pub struct McpSession {
     sir: SirModel,
     base_graph: DeriveGraph,
     rewrites_accepted: u32,
+    rules: std::collections::BTreeMap<String, weyl_egraph::SirRule>,
     log: Option<ReplayWriter<Box<dyn Write + Send>>>,
     /// Proof sessions of the Lean backend.
     lean: crate::lean_tools::LeanTools,
@@ -177,7 +186,9 @@ fn verdict_json(v: &Verdict) -> Value {
             }
             doc
         }
-        Verdict::Inconclusive { reason } => json!({ "verdict": "inconclusive", "reason": reason }),
+        Verdict::Inconclusive { reason, .. } => {
+            json!({ "verdict": "inconclusive", "reason": reason })
+        }
     }
 }
 
@@ -418,8 +429,12 @@ impl McpSession {
             .and_then(|s| s.to_str())
             .unwrap_or("program");
         Ok(Self {
+            files: Default::default(),
+            entries: Vec::new(),
             graph_id: format!("{stem}@{}", &source_sha256[..6]),
             compile,
+            previous: None,
+            query_busy: Default::default(),
             source: source.to_string(),
             ibp,
             neural,
@@ -435,6 +450,7 @@ impl McpSession {
             sir,
             base_graph,
             rewrites_accepted: 0,
+            rules: Default::default(),
             log: None,
             lean: crate::lean_tools::LeanTools::from_weyl_source(source),
             #[cfg(feature = "mlir")]
@@ -473,8 +489,10 @@ impl McpSession {
     fn disk_bytes_used(&self) -> u64 {
         #[cfg(feature = "mlir")]
         let native: u64 = self
-            .native_reports
+            .files
             .values()
+            .chain([self])
+            .flat_map(|s| s.native_reports.values())
             .filter_map(|r| {
                 std::path::Path::new(r["artifact"].as_str()?)
                     .parent()
@@ -577,10 +595,21 @@ impl McpSession {
             .runs
             .last()
             .map_or(String::new(), |r| r.result_sha256.clone());
+        let (candidate, selected_plan) = if action.kind == ActionKind::ScheduleSubmit {
+            (None, candidate)
+        } else {
+            (candidate, None)
+        };
         let entry = ReplayEntry {
+            selected_plan: selected_plan.clone(),
             seq: self.runs.len() as u64 + 1,
             unix_ms: unix_ms(),
-            input_sha256: input_hash(&self.source_sha256, &previous, &action, candidate.as_ref()),
+            input_sha256: input_hash(
+                &self.source_sha256,
+                &previous,
+                &action,
+                candidate.as_ref().or(selected_plan.as_ref()),
+            ),
             action: action.clone(),
             candidate,
             run_id: run_id.clone(),
@@ -590,6 +619,7 @@ impl McpSession {
             log.append(&entry)
                 .map_err(|e| Refusal(format!("the replay log could not be written: {e}")))?;
         }
+        self.entries.push(entry);
         let wall = started.0.elapsed().as_millis() as u64;
         self.wall_ms_used += wall;
         // Without a CPU clock, charge every core for the whole wall time.
@@ -630,6 +660,54 @@ impl McpSession {
         }
         let budget = self.admit(&action)?;
         if self.numerical.is_some() {
+            #[cfg(feature = "tilelang")]
+            if let [step] = action.plan.as_slice()
+                && step.node == "tensor.replan"
+                && step.params.get("backend").is_some()
+            {
+                let started = (Instant::now(), process_cpu_ms());
+                let replaying = saved.is_some();
+                let (kernel, a) = self
+                    .device_plan(step.params.clone(), saved, false)
+                    .map_err(|e| Refusal(e.to_string()))?;
+                if a.layout.elements as u64 * 8 > u64::from(budget.max_mem_gb) << 30 {
+                    return Err(Refusal("GPU workspace exceeds action memory budget".into()));
+                }
+                let report = if replaying {
+                    None
+                } else {
+                    let deadline = started.0 + std::time::Duration::from_millis(budget.wall_ms());
+                    Some(
+                        crate::gpu::run_selected(
+                            a.clone(),
+                            deadline,
+                            (budget.max_mem_gb as usize) << 30,
+                        )
+                        .map_err(|e| Refusal(e.to_string()))?,
+                    )
+                };
+                let run_id = self.next_run_id();
+                let mut telemetry = TelemetryRecord::done(
+                    &run_id,
+                    "tensor.replan",
+                    &a.plan.output_error(),
+                    started.0.elapsed().as_millis() as u64,
+                );
+                telemetry.ir.layer = "TIR".into();
+                telemetry.remarks.push(json!({"kernel":kernel,"device_bytes":a.layout.elements*8,"launches":a.launches,"step_schedules":a.plan.schedules}));
+                if let Some(report) = report {
+                    telemetry.remarks.push(json!({"gpu_report":report}));
+                }
+                let result = json!({"run_id":run_id,"status":"completed","kernel":kernel,"gpu":a});
+                return self.record(
+                    action,
+                    Some(json!(a)),
+                    result,
+                    vec![telemetry],
+                    None,
+                    started,
+                );
+            }
             return self.submit_numerical(action, saved, budget);
         }
         if self.neural.is_some() {
@@ -703,9 +781,24 @@ impl McpSession {
         }
         let started = (Instant::now(), process_cpu_ms());
         let run_id = self.next_run_id();
-        let outcome =
-            self.compile
-                .run_pipeline_as(&run_id, &overrides, budget.clone(), Some(&self.sir));
+        for target in &action.targets {
+            if !self
+                .base_graph
+                .nodes
+                .iter()
+                .any(|(_, n)| n.pass == target.as_str() || n.label == target.as_str())
+            {
+                return Err(Refusal(format!("unknown target {target}")));
+            }
+        }
+        let outcome = self.compile.run_targets(
+            &run_id,
+            &overrides,
+            budget.clone(),
+            Some(&self.sir),
+            &action.targets,
+            self.previous.as_ref(),
+        );
         let result = result_document(&run_id, &outcome);
         #[cfg(feature = "mlir")]
         let (result, saved_native) = if let (Some(mut params), Ok(report)) = (native, &outcome) {
@@ -746,7 +839,14 @@ impl McpSession {
         #[cfg(not(feature = "mlir"))]
         let saved_native = None;
         let (telemetry, graph) = match outcome {
-            Ok(report) => (report.telemetry, Some(report.graph)),
+            Ok(mut report) => {
+                let data = (
+                    std::mem::take(&mut report.telemetry),
+                    Some(report.graph.clone()),
+                );
+                self.previous = Some(report);
+                data
+            }
             Err(_) => (Vec::new(), None),
         };
         self.record(action, saved_native, result, telemetry, graph, started)
@@ -826,12 +926,29 @@ impl McpSession {
             );
             return Ok(saved);
         }
+        if self.numerical.is_some()
+            && let Some(selected) = self.runs.iter().rev().find_map(|r| {
+                let native = &r.result["aot"];
+                (native["kernels"] == json!(params.kernels))
+                    .then(|| native.get("selected"))
+                    .flatten()
+            })
+        {
+            std::fs::write(
+                dir.join("kernels.so.plan.json"),
+                serde_json::to_vec(selected)?,
+            )?;
+        }
         let report = crate::aot::isolated_search(
             &std::env::current_exe()?,
             &tools,
             &selected,
             &output,
             &search,
+        )?;
+        std::fs::write(
+            dir.join("kernels.so.plan.json"),
+            serde_json::to_vec_pretty(&report.selected)?,
         )?;
         let result = json!({ "selected": report.selected, "kernels": params.kernels });
         self.native_reports.insert(
@@ -841,6 +958,57 @@ impl McpSession {
         Ok(result)
     }
 
+    fn rewrite_rule(&self, candidate: &Value) -> Result<Option<weyl_egraph::SirRule>, String> {
+        if let Some(raw) = candidate.get("rule") {
+            serde_json::from_value(raw.clone())
+                .map(Some)
+                .map_err(|e| e.to_string())
+        } else if let Some(name) = candidate["apply_rule"].as_str() {
+            self.rules
+                .get(name)
+                .cloned()
+                .map(Some)
+                .ok_or_else(|| "unknown rewrite rule".into())
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn check_rewrite(
+        source: &SirModel,
+        candidate: &Value,
+        rule: Option<&weyl_egraph::SirRule>,
+        budget: Option<usize>,
+    ) -> Result<
+        (
+            SirModel,
+            Result<weyl_egraph::EquivalenceProof, weyl_egraph::RewriteRejection>,
+        ),
+        String,
+    > {
+        let rewriter = weyl_egraph::SirRewriter::new();
+        let model = if let Some(rule) = rule {
+            rule.instantiate(source)?
+        } else if candidate["simplify"] == true {
+            let (model, proof) = rewriter.simplify(source);
+            if !proof.verified {
+                return Err("simplification failed verification".into());
+            }
+            return Ok((model, Ok(proof)));
+        } else {
+            serde_json::from_value(candidate.clone())
+                .map_err(|e| format!("the candidate is not a SIR model: {e}"))?
+        };
+        if budget.is_some_and(|n| weyl_egraph::model_cost(&model) > n) {
+            return Err("rewrite exceeds query budget".into());
+        }
+        let check = if budget.is_none() && rule.is_some_and(|r| r.lean) {
+            weyl_lean::prove_sir_rewrite(source, &model)
+        } else {
+            rewriter.accept_candidate(source, &model)
+        };
+        Ok((model, check))
+    }
     /// `weyl.rewrite.propose`: the candidate replaces the session's templates only if the
     /// trusted checker finds it identical to them in normal form. A rejected proposal is
     /// still an accepted action (it is logged and counted); it changes nothing.
@@ -858,21 +1026,39 @@ impl McpSession {
             ));
         }
         self.admit(&action)?;
-        let model: SirModel = serde_json::from_value(candidate.clone())
-            .map_err(|e| Refusal(format!("the candidate is not a SIR model: {e}")))?;
         let started = (Instant::now(), process_cpu_ms());
+        let rule = self.rewrite_rule(&candidate).map_err(Refusal)?;
+        let (model, check) =
+            Self::check_rewrite(&self.sir, &candidate, rule.as_ref(), None).map_err(Refusal)?;
         let run_id = self.next_run_id();
-        let rewriter = weyl_egraph::SirRewriter::new();
-        let result = match rewriter.accept_candidate(&self.sir, &model) {
+        let result = match check {
             Ok(proof) => {
                 let before = self.sir.terms.len();
+                let mut rule = rule;
+                if rule.is_none()
+                    && model.duality == self.sir.duality
+                    && weyl_egraph::model_cost(&model) < weyl_egraph::model_cost(&self.sir)
+                {
+                    rule = Some(weyl_egraph::SirRule {
+                        name: run_id.clone(),
+                        pattern: self.sir.terms.clone(),
+                        replacement: model.terms.clone(),
+                        duality: None,
+                        conserved_axis: None,
+                        lean: false,
+                    });
+                }
+                if let Some(r) = &rule {
+                    self.rules.insert(r.name.clone(), r.clone());
+                }
                 self.sir = model;
+                self.previous = None;
                 self.rewrites_accepted += 1;
                 json!({
                     "run_id": run_id,
                     "status": "accepted",
-                    "check": "normal forms identical; geometry, topological data and ΔQ selection rules preserved",
-                    "rules": proof.rules_applied(),
+                    "check": if rule.as_ref().is_some_and(|r|r.lean){"lean-pauli"}else{"normal-form"},
+                    "rules": proof.rules_applied(),"certificate":proof,"learned_rule":rule,
                     "templates_before": before,
                     "templates_after": self.sir.terms.len(),
                 })
@@ -884,13 +1070,41 @@ impl McpSession {
                 "counterexample": rejection.counterexample(),
             }),
         };
-        self.record(action, Some(candidate), result, Vec::new(), None, started)
+        let mut telemetry = TelemetryRecord::done(
+            &run_id,
+            "rewrite.propose",
+            &weyl_types::Err::exact(),
+            started.0.elapsed().as_millis() as u64,
+        );
+        if let Some(notes) = result
+            .pointer("/certificate/remarks")
+            .and_then(Value::as_array)
+        {
+            telemetry.remarks.extend(notes.iter().cloned());
+        }
+        telemetry.status = result["status"].as_str().unwrap().into();
+        if let Some(steps) = result["certificate"]["steps"].as_array() {
+            telemetry.remarks.extend(steps.iter().cloned());
+        } else if result["status"] == "rejected" {
+            telemetry
+                .remarks
+                .push(json!({"reason":result["reason"],"counterexample":result["counterexample"]}));
+        }
+        self.record(
+            action,
+            Some(candidate),
+            result,
+            vec![telemetry],
+            None,
+            started,
+        )
     }
 
     /// Execute one Lean proof-search tool under the session's budget and append it
     /// to the replay log so `weylc replay` can reproduce proof-search sessions too.
     fn call_lean_tool(&mut self, tool: &str, args: &Value) -> Result<&RunRecord, Refusal> {
         let action = ActionEnvelope {
+            targets: Vec::new(),
             schema: ACTION_SCHEMA.to_string(),
             kind: ActionKind::LeanTool,
             graph: self.graph_id.clone(),
@@ -940,6 +1154,10 @@ impl McpSession {
     /// Answer one tool call. `Err` is a refusal or a malformed request; nothing ran.
     pub fn call_tool(&mut self, name: &str, args: &Value) -> Result<Value, String> {
         match name {
+            "weyl.workspace" => self.workspace(args),
+            "weyl.check" | "weyl.run" | "weyl.diagram" | "weyl.theorem" | "weyl.replay" => {
+                self.standalone(name, args)
+            }
             "weyl.graph.inspect" => {
                 let graph = self.latest_graph();
                 let labels: Vec<&str> = graph.nodes.iter().map(|(_, n)| n.label.as_str()).collect();
@@ -951,7 +1169,7 @@ impl McpSession {
                         Some(json!({ "from": labels[index_of(*a)?], "to": labels[index_of(*b)?], "kind": kind }))
                     }).collect::<Vec<_>>(),
                     "verdicts": self.find_run(&Value::Null)?.map(|r| r.result["verdicts"].clone()),
-                    "rewrites_accepted": self.rewrites_accepted,
+                    "rewrites_accepted": self.rewrites_accepted,"rule_library":self.rules,
                 });
                 if args.get("templates").and_then(Value::as_bool) == Some(true) {
                     doc["sir"] = serde_json::to_value(&self.sir).map_err(|e| e.to_string())?;
@@ -994,22 +1212,26 @@ impl McpSession {
                 }))
             }
             // MCP `structuredContent` must be a JSON object, so the list is wrapped.
-            "weyl.passes.list" => Ok(json!({ "passes":
-                HeuristicScheduler::new()
-                    .available_passes()
-                    .into_iter()
-                    .filter(|d| if self.numerical.is_some() {
-                        d.name == "aot.optimize"
-                    } else if self.neural.is_some() {
-                        d.name == "neural.evaluate"
-                    } else if self.ibp.is_some() {
-                        matches!(d.name, "ibp.reduce" | "ibp.optimize" | "aot.optimize")
-                    } else {
-                        !d.name.starts_with("ibp.") && d.name != "neural.evaluate"
-                    })
-                    .map(|d| json!({ "name": d.name, "params_schema": d.params_schema }))
-                    .collect::<Vec<_>>()
-            })),
+            "weyl.query" => self.query(args),
+            "weyl.passes.list" => {
+                let selection = self.pass_kernels(args)?;
+                Ok(json!({ "passes":
+                    HeuristicScheduler::new()
+                        .available_passes()
+                        .into_iter()
+                        .filter(|d| if self.numerical.is_some() {
+                            d.name == "aot.optimize"||d.name=="tensor.replan"&&selection.iter().any(|k|matches!(k,weyl_tir::TirKernel::Tensor(_)))
+                        } else if self.neural.is_some() {
+                            d.name == "neural.evaluate"
+                        } else if self.ibp.is_some() {
+                            matches!(d.name, "ibp.reduce" | "ibp.optimize" | "aot.optimize")
+                        } else {
+                            !d.name.starts_with("ibp.") && d.name != "neural.evaluate"&&d.name!="tensor.replan"
+                        })
+                        .map(|mut d| {self.trim_pass(&mut d,&selection);json!({ "name": d.name, "params_schema": d.params_schema })})
+                        .collect::<Vec<_>>()
+                }))
+            }
             "weyl.schedule.submit" => {
                 let action: ActionEnvelope = serde_json::from_value(args.clone())
                     .map_err(|e| format!("not a {ACTION_SCHEMA} action: {e}"))?;
@@ -1021,6 +1243,14 @@ impl McpSession {
                     .find_run(args)?
                     .ok_or_else(|| "no run has been submitted yet".to_string())?;
                 let mut value = json!({ "run_id": run.run_id, "records": run.telemetry });
+                if let Some(report) = run
+                    .telemetry
+                    .iter()
+                    .flat_map(|r| &r.remarks)
+                    .find_map(|v| v.get("gpu_report"))
+                {
+                    value["gpu"] = report.clone();
+                }
                 if let Some(batch) = run.result.get("neural") {
                     value["neural"] = batch.clone();
                 }
@@ -1078,7 +1308,7 @@ pub fn tool_descriptors() -> Vec<Value> {
     let action = serde_json::to_value(schemars::schema_for!(ActionEnvelope)).unwrap_or_default();
     let mut proposal = action.clone();
     proposal["properties"]["candidate"] = json!({
-        "description": "The complete proposed SIR model, in the form `weyl.graph.inspect` returns with `templates: true`.",
+        "description": "SIR model, {simplify:true}, {rule:{name,pattern?,replacement?,duality?,conserved_axis?,lean?}} or {apply_rule:name}. Template substitution precedes global hadamard duality. Conserved axes refer to the resulting basis. Set lean to true for a Lean proof on submission.",
         "type": "object"
     });
     if let Some(required) = proposal["required"].as_array_mut() {
@@ -1091,8 +1321,12 @@ pub fn tool_descriptors() -> Vec<Value> {
             "node": { "type": "string", "description": "A pass name; default: all nodes." }
         }
     });
+    let mut query_schema =
+        serde_json::to_value(schemars::schema_for!(weyl_mcp::QueryRequest)).unwrap();
+    query_schema["type"] = json!("object");
     let tool = |name: &str, description: &str, schema: Value| json!({ "name": name, "description": description, "inputSchema": schema });
     vec![
+ json!({"name":"weyl.query","description":"Read-only rewrite checks, static plan estimates, decision explanations and obligations.","annotations":{"readOnlyHint":true},"inputSchema":query_schema,"outputSchema":schemars::schema_for!(weyl_mcp::QueryResponse)}),
         tool(
             "weyl.graph.inspect",
             "Read the derivation graph: nodes, states, error tags and oracle verdicts. With `templates: true`, also the SIR model in force.",
@@ -1105,12 +1339,12 @@ pub fn tool_descriptors() -> Vec<Value> {
         ),
         tool(
             "weyl.passes.list",
-            "List the available passes with the JSON Schema of their parameters.",
-            json!({ "type": "object", "properties": {} }),
+            "List pass parameter schemas for the selected kernel indices.",
+            json!({ "type": "object", "properties": {"kernels":{"type":"array","minItems":1,"uniqueItems":true,"items":{"type":"integer","minimum":0}}} }),
         ),
         tool(
             "weyl.schedule.submit",
-            "Submit a schedule (passes with parameters) as a `weyl.action/v1` envelope. For `.weyl` derivation graphs, the full graph executes with plan entries acting as parameter overrides; omitted nodes (such as `oracle.ed`) run with their source defaults. Returns the run id and the run's result.",
+            "Submit a schedule (passes with parameters) as a `weyl.action/v1` envelope. Use targets to run pass names or node labels and their dependencies. Omit targets to execute the graph. Unspecified parameters use source defaults.",
             action,
         ),
         tool(
@@ -1120,7 +1354,7 @@ pub fn tool_descriptors() -> Vec<Value> {
         ),
         tool(
             "weyl.rewrite.propose",
-            "Propose a rewritten SIR model. It takes effect only if the trusted checker proves it identical to the current model in normal form; numerical agreement is never accepted as proof.",
+            "Submit a SIR rewrite for exact normal-form or Lean verification and store a verified named rule.",
             proposal,
         ),
         tool(
@@ -1130,6 +1364,7 @@ pub fn tool_descriptors() -> Vec<Value> {
         ),
     ]
     .into_iter()
+    .chain(workspace::descriptors())
     .chain(crate::lean_tools::tool_descriptors())
     .collect()
 }
@@ -1149,12 +1384,7 @@ impl weyl_mcp::server::McpBackend for McpSession {
     fn list_tools(&self) -> Vec<weyl_mcp::server::rmcp::model::Tool> {
         tool_descriptors()
             .into_iter()
-            .map(|t| {
-                let name = t["name"].as_str().unwrap_or_default().to_string();
-                let description = t["description"].as_str().unwrap_or_default().to_string();
-                let schema = t["inputSchema"].clone();
-                weyl_mcp::server::tool_from_schema(name, description, schema)
-            })
+            .map(|tool| serde_json::from_value(tool).expect("valid tool descriptor"))
             .collect()
     }
 
@@ -1252,7 +1482,30 @@ pub struct Replayed {
 /// goes through the same validation as when it was first accepted, and its result document
 /// must hash to the logged value.
 pub fn replay(log: impl BufRead) -> Result<Vec<Replayed>, String> {
+    replay_inner(log, None, None)
+}
+
+pub fn replay_evidence(
+    bytes: &[u8],
+    budget: Option<SessionBudget>,
+) -> Result<(Vec<Replayed>, Value), String> {
+    let mut evidence = evidence::Evidence::default();
+    let runs = replay_inner(bytes, Some(&mut evidence), budget)?;
+    if runs.iter().any(|r| !r.matches) {
+        return Err("replayed results diverged".into());
+    }
+    Ok((runs, evidence.finish(bytes)))
+}
+
+fn replay_inner(
+    log: impl BufRead,
+    mut evidence: Option<&mut evidence::Evidence>,
+    limit: Option<SessionBudget>,
+) -> Result<Vec<Replayed>, String> {
     let (header, entries) = read_log(log)?;
+    if limit.is_some() {
+        workspace::client_source(&header.source)?;
+    }
     let mut session = McpSession::new(
         &header.source_name,
         &header.source,
@@ -1270,8 +1523,22 @@ pub fn replay(log: impl BufRead) -> Result<Vec<Replayed>, String> {
     })?;
     // The log records what was spent the first time; a replay may be slower or faster, so
     // time is not rationed again. Actions and memory are.
-    session.budget.wall_minutes = u64::MAX / 120_000;
-    session.budget.cpu_hours = f64::MAX / 1e9;
+    if let Some(cap) = limit {
+        session.budget.wall_minutes = cap.wall_ms().div_ceil(60_000);
+        session.budget.cpu_hours = cap.cpu_hours;
+        session.budget.max_mem_gb = session.budget.max_mem_gb.min(cap.max_mem_gb);
+        session.budget.max_disk_gb = session.budget.max_disk_gb.min(cap.max_disk_gb);
+        session.budget.max_actions = session.budget.max_actions.min(cap.max_actions);
+        if entries.len() > session.budget.max_actions as usize {
+            return Err("replay exceeds remaining actions".into());
+        }
+    } else {
+        session.budget.wall_minutes = u64::MAX / 120_000;
+        session.budget.cpu_hours = f64::MAX / 1e9;
+    }
+    if let Some(e) = evidence.as_deref_mut() {
+        e.begin(&header, &session.compile.check());
+    }
     let mut out = Vec::<Replayed>::new();
     let mut previous = String::new();
     for entry in entries {
@@ -1279,7 +1546,7 @@ pub fn replay(log: impl BufRead) -> Result<Vec<Replayed>, String> {
             &header.source_sha256,
             &previous,
             &entry.action,
-            entry.candidate.as_ref(),
+            entry.candidate.as_ref().or(entry.selected_plan.as_ref()),
         );
         if expected_input != entry.input_sha256 {
             if let Some(prior) = out.last().filter(|r| !r.matches) {
@@ -1294,8 +1561,8 @@ pub fn replay(log: impl BufRead) -> Result<Vec<Replayed>, String> {
             ));
         }
         let run = match (&entry.action.kind, entry.candidate.clone()) {
-            (ActionKind::ScheduleSubmit, saved) => {
-                session.submit_saved(entry.action.clone(), saved)
+            (ActionKind::ScheduleSubmit, _) => {
+                session.submit_saved(entry.action.clone(), entry.selected_plan.clone())
             }
             (ActionKind::RewritePropose, Some(candidate)) => {
                 session.propose_rewrite(entry.action.clone(), candidate)
@@ -1314,6 +1581,9 @@ pub fn replay(log: impl BufRead) -> Result<Vec<Replayed>, String> {
             }
         }
         .map_err(|refusal| format!("entry {}: refused on replay: {refusal}", entry.seq))?;
+        if let Some(e) = evidence.as_deref_mut() {
+            e.record(&entry, run);
+        }
         previous.clone_from(&run.result_sha256);
         out.push(Replayed {
             seq: entry.seq,

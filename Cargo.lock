@@ -3344,6 +3344,7 @@ dependencies = [
  "weyl-canonical",
  "weyl-neural-rt",
  "weyl-num",
+ "weyl-tilelang",
  "weyl-tir",
  "weyl-types",
  "wgpu",
@@ -3440,8 +3441,11 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "weyl-ffi",
  "weyl-num",
  "weyl-rep",
+ "weyl-tilelang",
+ "weyl-tir",
  "weyl-types",
  "wgpu",
 ]
@@ -3474,9 +3478,11 @@ dependencies = [
  "serde_json",
  "smol_str",
  "weyl-canonical",
+ "weyl-ffi",
  "weyl-hir",
  "weyl-num",
  "weyl-syntax",
+ "weyl-tilelang",
  "weyl-tir",
  "weyl-types",
  "wgpu",
@@ -3525,9 +3531,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "weyl-tilelang"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde_json",
+ "weyl-tir",
+]
+
+[[package]]
 name = "weyl-tir"
 version = "0.1.0"
 dependencies = [
+ "schemars 0.8.22",
  "serde",
  "weyl-canonical",
  "weyl-num",
@@ -3596,6 +3612,7 @@ dependencies = [
  "weyl-rep",
  "weyl-series",
  "weyl-syntax",
+ "weyl-tilelang",
  "weyl-tir",
  "weyl-topo",
  "weyl-types",

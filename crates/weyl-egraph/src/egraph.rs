@@ -648,6 +648,7 @@ pub struct EGraph {
     pub applied: Vec<Applied>,
     /// Whether saturation stopped because a bound was hit rather than at a fixpoint.
     pub truncated: bool,
+    pub node_limit: bool,
 }
 
 impl EGraph {
@@ -681,8 +682,18 @@ impl EGraph {
 
     /// Run the rule set to a fixpoint or until a bound is hit.
     pub fn saturate(&mut self, limits: Limits) {
+        self.saturate_ordered(limits, &[]);
+    }
+    pub fn saturate_ordered(&mut self, limits: Limits, priority: &[String]) {
+        let mut ordered = SATURATION_RULES;
+        ordered.sort_by_key(|rule| {
+            priority
+                .iter()
+                .position(|p| p == rule)
+                .unwrap_or(priority.len())
+        });
         let trace = Arc::new(Mutex::new(std::mem::take(&mut self.applied)));
-        let rules: Vec<Rewrite<ENode, ()>> = SATURATION_RULES
+        let rules: Vec<Rewrite<ENode, ()>> = ordered
             .into_iter()
             .map(|rule| {
                 let applier = PauliRule {
@@ -702,6 +713,7 @@ impl EGraph {
             .with_time_limit(Duration::from_secs(u64::from(u32::MAX)))
             .with_scheduler(SimpleScheduler)
             .run(&rules);
+        self.node_limit = matches!(runner.stop_reason, Some(StopReason::NodeLimit(_)));
         self.truncated |= !matches!(runner.stop_reason, Some(StopReason::Saturated));
         self.graph = runner.egraph;
         drop(rules);

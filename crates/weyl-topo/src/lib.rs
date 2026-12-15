@@ -44,7 +44,7 @@ pub use irrep::MatrixIrrep;
 pub use matrix_unit::{LocalSpaceOp, MatrixUnitOp};
 pub use point_group::{Mat3, PointGroup};
 pub use qudit::{GroupQuditOp, QuditOp};
-pub use ribbon::{Inconsistency, RibbonElement};
+pub use ribbon::{Inconsistency, RibbonElement, RibbonProduct};
 pub use stabilizer::{
     DeltaQRule, HamiltonianTerm, PauliDecomp, StabilizerRelation, StabilizerState,
     StabilizerTableau, apply_decomp,

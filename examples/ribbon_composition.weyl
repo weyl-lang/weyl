@@ -1,0 +1,9 @@
+model  ribbon transport on a torus
+
+given  G : finite group
+given  K : subgroup of G
+given  p : unknown coefficients of Ribbon(G, fixed)
+given  q : unknown coefficients of Ribbon(G, endpoint)
+
+solve for p such that  p = (Σ_{x,y ∈ G} F[x,y]) A[K]  for G = S₃
+solve for q such that  q = (Σ_{x,y ∈ G} F[x,y]) A[K],  ground[q] = ground[Σ_{x ∈ K,y ∈ G} F[x,y]]  for G = S₃

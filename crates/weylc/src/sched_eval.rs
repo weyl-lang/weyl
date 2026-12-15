@@ -291,6 +291,7 @@ pub fn run_policy(
     while let Some(plan) = policy.next(target, &report.attempts) {
         let orders = Orders::of(&plan);
         let action = ActionEnvelope {
+            targets: Vec::new(),
             schema: ACTION_SCHEMA.to_string(),
             kind: ActionKind::ScheduleSubmit,
             graph: graph.clone(),
