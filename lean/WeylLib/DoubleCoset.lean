@@ -1,6 +1,6 @@
 /-
-Milestone L3, Appendix D of arXiv:2504.19512: the sectors of a
-boundary of type `K` are the double cosets `K v K` (Eq. D13).
+Milestone L3. Appendix D of Li–Yang–Dong, Phys. Rev. B 113, 035150 (2026) (arXiv:2504.19512)
+identifies the sectors in Eq. (D13) with double cosets `K v K` for a boundary of type `K`.
 
 Two labels `v`, `v'` give the same sector exactly when `v' = a v b⁻¹` with `a, b ∈ K`,
 which is the orbit relation of `K × K` acting on `G`. The number of sectors is therefore

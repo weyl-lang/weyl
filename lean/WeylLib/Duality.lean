@@ -1,9 +1,13 @@
 import Mathlib.Analysis.Complex.Basic
 import Mathlib.RepresentationTheory.Character
 /-
-Milestone L3: the duality between anyon-creating and anyon-probing
-ribbon operators of the quantum double `D(G)` (arXiv:2504.19512, Section IV.2,
-Eqs. 23, 28, 40, 66, 67, 68), for every finite group `G`.
+Milestone L3. Creating and probing in the quantum double `D(G)` for finite groups.
+See Li–Yang–Dong, Phys. Rev. B 113, 035150 (2026) (arXiv:2504.19512), Section IV.2,
+Eqs. (23), (28), (40), (66)–(68).
+
+We trace the closed-ribbon operators over internal anyon indices. The resulting
+character-valued operators satisfy the traced form of Eq. (40). The matrix-indexed
+operators that resolve individual internal states are outside the scope of this proof.
 
 ## Formulation
 
@@ -14,7 +18,7 @@ function of two group elements
   `φ_{[C,R]}(g, h) = χ_R(p⁻¹ h p)`  if `g = p r_C p⁻¹ ∈ C` and `h ∈ Z(g)`,  and `0` otherwise,
 
 which does not depend on the choice of `p`. This is the character of the `D(G)`-module
-`[C, R]`, and it is the only thing the paper's operators depend on:
+`[C, R]`. The traced operators have the following coefficients.
 
   creating (Eq. 28)  `M = Σ_p Σ_{z ∈ Z(r_C)} χ_R(z) F[p z p⁻¹, p r_C p⁻¹]`
       has coefficient `φ(h, g)` at `F[g, h]`;

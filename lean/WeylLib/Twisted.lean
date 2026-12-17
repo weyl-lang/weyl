@@ -6,7 +6,8 @@ import Mathlib.Analysis.Normed.Ring.Finite
 import Mathlib.LinearAlgebra.Trace
 /-
 Milestone L2, second half: the sufficiency direction of Theorem V.7
-of arXiv:2504.19512 and the modular invariance of `alt_μ`, for every abelian subgroup.
+of Li–Yang–Dong, Phys. Rev. B 113, 035150 (2026) (arXiv:2504.19512) and the modular
+invariance of `alt_μ`, for every abelian subgroup.
 
 For an abelian subgroup `H` of `G` and a 2-cocycle `μ` on `H` with values in the units of
 the coefficient field, `alt_μ(g, h) = μ(g, h) / μ(h, g)` is an alternating bicharacter of

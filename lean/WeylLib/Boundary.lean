@@ -4,7 +4,8 @@ import Mathlib.LinearAlgebra.UnitaryGroup
 import Mathlib.Data.ZMod.Basic
 import Mathlib.Tactic.LinearCombination
 /-
-Milestone L2, first half: Theorem V.5 of arXiv:2504.19512 for every
+Milestone L2, first half. Theorem V.5 of
+Li–Yang–Dong, Phys. Rev. B 113, 035150 (2026) (arXiv:2504.19512) applies to every
 finite group. For a subgroup `H` of `G` the element
 
   A_H = 1/|H| Σ_{h₁, h₂ ∈ H} F[h₁, h₂]

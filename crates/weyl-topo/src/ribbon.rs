@@ -1,5 +1,6 @@
 //! The ribbon operator algebra `Ribbon(G)` and the consistency conditions of a gapped
-//! boundary (arXiv:2504.19512 Eqs. 8, 31, 37, 41, 83–86, 104, 107).
+//! boundary. See Li–Yang–Dong, Phys. Rev. B 113, 035150 (2026) (arXiv:2504.19512),
+//! Eq. (33) for the vacuum and Eqs. (83), (85), (86) for the four conditions.
 //!
 //! The algebra has basis `F[g, h]`, `g, h ∈ G`, with
 //!
@@ -348,7 +349,9 @@ mod tests {
 
     #[test]
     fn the_tabulated_boundary_terms_are_reproduced() {
-        // Table 1: Z₂ smooth boundary F[1,1] (identity labels), rough ½ Σ F[a, b].
+        // Li–Yang–Dong, Table I and Eq. (129), call the nontrivial flux e and the pure
+        // charge m, opposite to double.rs. Keep the table's names here. Its smooth
+        // term is F[1,1] (identity labels) and its rough term is ½ Σ F[a, b].
         let z2 = FinGroup::cyclic(2);
         let smooth = RibbonElement::boundary(2, &[0], &Cocycle::trivial(1)).unwrap();
         assert_eq!(smooth, RibbonElement::basis(2, 0, 0));
