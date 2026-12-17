@@ -33,7 +33,7 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
-          if [[ "$BASE" =~ ^0+$ ]]; then BASE=HEAD^; fi
+          if [[ "$BASE" =~ ^0+$ ]] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then BASE=HEAD^; fi
           git diff --name-only --no-renames "$BASE" HEAD > "$RUNNER_TEMP/changes"
           set -o pipefail
           cargo +stable metadata --locked --no-deps --format-version 1 |
@@ -97,7 +97,7 @@ jobs:
           git clone --branch v3 https://github.com/ITensor/ITensor.git ~/itensor
           git -C ~/itensor checkout ea88f512d258ef23b5554950639c5acedf4df1f0
           sed -e 's/^CCCOM=.*/CCCOM=g++ -m64 -std=c++17 -fconcepts -fPIC/' -e 's/^PLATFORM=.*/PLATFORM=lapack/' -e 's/^BLAS_LAPACK_LIBFLAGS=.*/BLAS_LAPACK_LIBFLAGS=-lpthread -lblas -llapack/' ~/itensor/options.mk.sample > ~/itensor/options.mk
-          make -C ~/itensor -j"$(nproc)"
+          (cd ~/itensor && make -j"$(nproc)")
 
       # The generated TeNPy scripts are run against TeNPy itself.
       - name: Point at ITensor and install TeNPy

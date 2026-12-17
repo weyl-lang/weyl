@@ -15,38 +15,34 @@ use crate::ir::{Claim, GroupTerm, Kind, Prop, Sort, SumTerm, Term, Theorem};
 /// The `WeylLib` modules, in the order `WeylLib.lean` imports them. Their sources are
 /// compiled in, so the declaration index below always matches the library this crate
 /// was built with.
-pub const LIBRARY_MODULES: [(&str, &str); 10] = [
-    (
-        "RibbonDefs",
-        include_str!("../../../lean/WeylLib/RibbonDefs.lean"),
-    ),
+pub const LIBRARY_MODULES: [(&str, &str); 27] = [
+    ("RibbonDefs", include_str!("../../../lean/WeylLib/RibbonDefs.lean")),
     ("Ribbon", include_str!("../../../lean/WeylLib/Ribbon.lean")),
-    (
-        "Modular",
-        include_str!("../../../lean/WeylLib/Modular.lean"),
-    ),
-    (
-        "Boundary",
-        include_str!("../../../lean/WeylLib/Boundary.lean"),
-    ),
+    ("Modular", include_str!("../../../lean/WeylLib/Modular.lean")),
+    ("Boundary", include_str!("../../../lean/WeylLib/Boundary.lean")),
     ("Gauge", include_str!("../../../lean/WeylLib/Gauge.lean")),
-    (
-        "Twisted",
-        include_str!("../../../lean/WeylLib/Twisted.lean"),
-    ),
-    (
-        "DoubleCoset",
-        include_str!("../../../lean/WeylLib/DoubleCoset.lean"),
-    ),
-    (
-        "Duality",
-        include_str!("../../../lean/WeylLib/Duality.lean"),
-    ),
-    (
-        "Metatheory",
-        include_str!("../../../lean/WeylLib/Metatheory.lean"),
-    ),
+    ("Twisted", include_str!("../../../lean/WeylLib/Twisted.lean")),
+    ("BoundaryLattice", include_str!("../../../lean/WeylLib/BoundaryLattice.lean")),
+    ("Condensation", include_str!("../../../lean/WeylLib/Condensation.lean")),
+    ("BoundaryRibbon", include_str!("../../../lean/WeylLib/BoundaryRibbon.lean")),
+    ("BoundaryDisk", include_str!("../../../lean/WeylLib/BoundaryDisk.lean")),
+    ("DoubleCoset", include_str!("../../../lean/WeylLib/DoubleCoset.lean")),
+    ("Duality", include_str!("../../../lean/WeylLib/Duality.lean")),
+    ("Metatheory", include_str!("../../../lean/WeylLib/Metatheory.lean")),
     ("Topo", include_str!("../../../lean/WeylLib/Topo.lean")),
+    ("BoundaryAlgebra", include_str!("../../../lean/WeylLib/BoundaryAlgebra.lean")),
+    ("DoubleRealization", include_str!("../../../lean/WeylLib/DoubleRealization.lean")),
+    ("DoubleRegular", include_str!("../../../lean/WeylLib/DoubleRegular.lean")),
+    ("DoubleBraiding", include_str!("../../../lean/WeylLib/DoubleBraiding.lean")),
+    ("DoubleDual", include_str!("../../../lean/WeylLib/DoubleDual.lean")),
+    ("DoubleCategory", include_str!("../../../lean/WeylLib/DoubleCategory.lean")),
+    ("DoubleRigid", include_str!("../../../lean/WeylLib/DoubleRigid.lean")),
+    ("DoubleAbelian", include_str!("../../../lean/WeylLib/DoubleAbelian.lean")),
+    ("DoubleFusion", include_str!("../../../lean/WeylLib/DoubleFusion.lean")),
+    ("DoubleFiber", include_str!("../../../lean/WeylLib/DoubleFiber.lean")),
+    ("DoubleBoundary", include_str!("../../../lean/WeylLib/DoubleBoundary.lean")),
+    ("DoubleScalar", include_str!("../../../lean/WeylLib/DoubleScalar.lean")),
+    ("DoubleLoop", include_str!("../../../lean/WeylLib/DoubleLoop.lean")),
 ];
 
 /// The fully qualified names a module declares (private ones excluded: they cannot be
