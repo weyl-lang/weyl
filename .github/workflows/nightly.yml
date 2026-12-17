@@ -36,6 +36,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 2
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libblas-dev liblapack-dev
       - run: rustup update stable --no-self-update
       - run: cargo +stable run --locked -p xtask -- bench-gate --against HEAD^
 
@@ -193,7 +194,7 @@ jobs:
           git clone --branch v3 https://github.com/ITensor/ITensor.git ~/itensor
           git -C ~/itensor checkout ea88f512d258ef23b5554950639c5acedf4df1f0
           sed -e 's/^CCCOM=.*/CCCOM=g++ -m64 -std=c++17 -fconcepts -fPIC/' -e 's/^PLATFORM=.*/PLATFORM=lapack/' -e 's/^BLAS_LAPACK_LIBFLAGS=.*/BLAS_LAPACK_LIBFLAGS=-lpthread -lblas -llapack/' ~/itensor/options.mk.sample > ~/itensor/options.mk
-          make -C ~/itensor -j"$(nproc)"
+          (cd ~/itensor && make -j"$(nproc)")
 
       # The generated TeNPy scripts are run against TeNPy itself.
       - name: Configure ITensor, TeNPy and QuSpin
