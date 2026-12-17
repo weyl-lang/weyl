@@ -32,6 +32,10 @@ pub mod string_net;
 pub use spt::SptModel;
 
 pub use anyon::{AbelianDouble, AnyonId, AnyonSubgroup, AnyonTheory, FusionResult, RootOfUnity};
+pub use boundary::{
+    BoundaryCorrespondence, BoundaryMatch, RibbonBoundaryOrbit, boundary_correspondence,
+    ribbon_boundary_orbits,
+};
 pub use character::CharacterTable;
 pub use cohomology::{
     Cocycle, GroupCohomology, NCocycle, SecondCohomology, trivializes_on_subgroup,
