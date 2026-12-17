@@ -69,7 +69,8 @@ pub fn modular_relations_everywhere() -> Theorem {
     }
 }
 
-/// L2, first half: Theorem V.5 of arXiv:2504.19512.
+/// L2, first half. Theorem V.5 of
+/// Li–Yang–Dong, Phys. Rev. B 113, 035150 (2026) (arXiv:2504.19512).
 pub fn ssb_boundary() -> Theorem {
     let a = || Term::boundary("H");
     let claim = |name: &str, lhs: Term, rhs: Term| Claim {
@@ -99,7 +100,8 @@ pub fn ssb_boundary() -> Theorem {
 }
 
 /// Milestone L2, second half: the sufficiency direction of Theorem V.7 of
-/// arXiv:2504.19512. For an abelian subgroup `H` and a 2-cocycle `μ` on it,
+/// Li–Yang–Dong, Phys. Rev. B 113, 035150 (2026) (arXiv:2504.19512).
+/// For an abelian subgroup `H` and a 2-cocycle `μ` on it,
 /// `A_H^μ = 1/|H| Σ alt_μ(h₁, h₂) F[h₁, h₂]` satisfies the four consistency conditions.
 pub fn twisted_boundary() -> Theorem {
     let var = |v: &str| crate::ir::GroupTerm::var(v);

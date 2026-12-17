@@ -367,7 +367,8 @@ impl QuantumDouble {
             .collect()
     }
 
-    /// The anyon-creating loop operator of arXiv:2504.19512, Eq. (28):
+    /// Creating loop traced over internal anyon indices, Eq. (28) of
+    /// Li–Yang–Dong, Phys. Rev. B 113, 035150 (2026) (arXiv:2504.19512).
     /// `M^{[C,R]} = Σ_p Σ_{z ∈ Z(r_C)} χ_R(z) F[p z p⁻¹, p r_C p⁻¹]`.
     pub fn creating(&self, a: usize) -> crate::ribbon::RibbonElement {
         let (g, anyon) = (&self.group, &self.anyons[a]);
@@ -386,7 +387,8 @@ impl QuantumDouble {
         out
     }
 
-    /// The anyon-probing projector of arXiv:2504.19512, Eq. (23):
+    /// Probing projector with the conjugate character trace, Eq. (23) of
+    /// Li–Yang–Dong, Phys. Rev. B 113, 035150 (2026) (arXiv:2504.19512).
     /// `P^{[C,R]} = |C| d_R / |G| · Σ_p Σ_{z ∈ Z(r_C)} conj χ_R(z) F[p r_C p⁻¹, p z p⁻¹]`.
     pub fn probing(&self, a: usize) -> crate::ribbon::RibbonElement {
         let (g, anyon) = (&self.group, &self.anyons[a]);
@@ -686,7 +688,8 @@ mod tests {
 
 #[cfg(test)]
 mod duality_tests {
-    //! Creating and probing operators (arXiv:2504.19512, Section IV.2), computed exactly.
+    //! Exact character traces for creating and probing closed ribbons, Section IV.2 of
+    //! Li–Yang–Dong, Phys. Rev. B 113, 035150 (2026) (arXiv:2504.19512).
     use super::*;
     use crate::ribbon::RibbonElement;
 
