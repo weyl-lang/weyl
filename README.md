@@ -1,5 +1,11 @@
 # Weyl
 
+[![Build](https://github.com/weyl-lang/weyl/actions/workflows/build.yml/badge.svg?branch=main)](https://github.com/weyl-lang/weyl/actions/workflows/build.yml)
+[![Release](https://img.shields.io/github/v/release/weyl-lang/weyl)](https://github.com/weyl-lang/weyl/releases/latest)
+[![Rust 2024](https://img.shields.io/badge/rust-2024%20edition-orange.svg)](https://doc.rust-lang.org/edition-guide/rust-2024/)
+[![Lean 4.36](https://img.shields.io/badge/Lean-v4.36.0-purple.svg)](lean/lean-toolchain)
+[![Docs](https://img.shields.io/badge/docs-weyl--lang.org-informational.svg)](https://www.weyl-lang.org)
+
 Weyl is a language and compiler for theoretical condensed-matter physics. A program
 states a model the way a paper does: lattice, fields, Hamiltonian, and the claims made
 about them. The compiler checks those claims, carries out the derivation exactly, and
@@ -69,14 +75,26 @@ Version 0.1.0 is a preview. These workflows run end to end and are covered by te
 - **Fibonacci string nets.** The finite honeycomb Hamiltonian is generated from
   F-symbols, with exact configuration-metric Hermiticity, projected plaquette
   commutation on a 19-edge patch, and torus ground-space trace 4
-  (`examples/fibonacci_string_net.weyl`).
+  (`examples/fibonacci_string_net.weyl`). An F-symbol that violates the pentagon
+  equation is rejected (`examples/fibonacci_string_net_invalid.weyl`).
+- **Twisted doubles and SPT phases.** The Double Semion string net `D^ω(ℤ₂)` and the
+  ℤ₂ group-cohomology SPT are built from a 3-cocycle `ω`, with commuting terms,
+  ground-space dimensions, and the CZX edge symmetry derived from `ω`
+  (`examples/double_semion_czx.weyl`). A boundary obstructed by `ω` is rejected
+  (`examples/double_semion_invalid_boundary.weyl`).
+- **Tensor networks.** Exact string-net PEPS with their MPO symmetries: pulling-through,
+  MPO fusion rules, the H³ class of the MPO, G-injective PEPS cylinder degeneracies, and
+  finite-depth local-unitary circuit witnesses (`examples/string_net_peps_mpo.weyl`).
+  A broken virtual symmetry fails the pulling-through check
+  (`examples/peps_pulling_through_invalid.weyl`).
 - **Operator algebras.** Finite-site Pauli polynomials support exact products of sums,
   complex coefficients, adjoints, projector identities and commutators. Fermion, boson
   and Majorana Hermiticity and (anti)commutator claims are decided by exact normal
-  ordering (`examples/holstein_majorana_algebra.weyl`).
-- **Schrieffer–Wolff expansions** on finite clusters of fermions and bosons (chains and
-  open square, triangular or honeycomb clusters with bond sums `Σ_⟨i,j⟩`, up to 64 modes
-  of each kind), through at most order 200, in several small parameters, with non-equidistant spectra
+  ordering (`examples/holstein_majorana_algebra.weyl`). Spin-1 operators and ℤ₃
+  parafermions have their own exact algebras (`examples/spin_parafermion_algebra.weyl`).
+- **Schrieffer–Wolff expansions** on finite clusters of fermions and bosons (chains,
+  rings, and open or periodic square, triangular or honeycomb clusters and cylinders with
+  bond sums `Σ_⟨i,j⟩`, up to 64 modes of each kind), through at most order 200, in several small parameters, with non-equidistant spectra
   (`examples/hubbard_dimer_sw.weyl`, `examples/two_orbital_sw.weyl`,
   `examples/hubbard_plaquette_sw.weyl`, `examples/phonon_dimer_sw.weyl`). The dispersive
   Jaynes–Cummings (`examples/jaynes_cummings_sw.weyl`, to g⁶) and Rabi
@@ -109,11 +127,18 @@ Version 0.1.0 is a preview. These workflows run end to end and are covered by te
   Solver completeness refers to the equations you specify.
 - **Theorems.** Universally quantified statements are translated to Lean 4 and decided
   by Lean's kernel (`examples/ribbon_boundary.weyl`, `weylc theorem`, `weylc diagram`).
+  The Lean library covers the ribbon algebra and gapped boundaries of `D(G)` and its
+  representation category: braiding, duals, rigidity, fusion and the closed-ribbon loop
+  operators.
+- **GPU kernels.** With the `tilelang` build feature, `weylc compile --backend tilelang
+  --target cuda|rocm` lowers tensor kernels through TileLang and schedules them on the
+  GPU.
 
-Known limits of this version: symbolic Hamiltonian lattices are square lattices and finite
-chains; Schrieffer–Wolff clusters are one-dimensional with at most 16 fermion modes;
-momentum-space band derivation covers quadratic fermion Hamiltonians. The documentation marks every feature that is designed but not
-implemented with a *Draft* badge.
+Known limits of this version: symbolic Hamiltonian lattices are square and honeycomb
+lattices and finite chains; Schrieffer–Wolff clusters hold at most 64 fermion and 64
+boson modes, and the dense spectrum reference stops at 20 fermion modes;
+momentum-space band derivation covers quadratic fermion Hamiltonians. The documentation
+marks every feature that is designed but not implemented with a *Draft* badge.
 
 ## Install
 
@@ -154,6 +179,7 @@ Set `WEYL_LAPACK_LIB_DIR` for libraries outside the default search path.
 | `weyl-ffi` feature `hdf5` | HDF5 development libraries discoverable by `hdf5-metno` |
 | `weyl-ffi` feature `python` | Python development files |
 | `weylc --features mlir` native compilation | `mlir-opt`, `mlir-translate`, and `clang` |
+| `weylc --features tilelang` GPU compilation | Python 3 with TileLang (`WEYL_TILELANG_PYTHON` selects the interpreter), and CUDA `nvcc` or ROCm `hipcc` |
 
 ## Using `weylc`
 
@@ -572,26 +598,48 @@ and replay evaluates the recorded configurations again, including reference call
 | `crates/weyl-types` | The type system: operator types, error tags, typing rules, symmetry |
 | `crates/weyl-hir` | Elaboration from syntax to typed IR, and lowering to the symbolic IR |
 | `crates/weyl-canonical` | Exact normal forms: Pauli, Majorana, fermion and boson algebras |
-| `crates/weyl-topo` | Finite groups, characters, quantum doubles, fusion categories |
+| `crates/weyl-topo` | Finite groups, characters, quantum doubles, fusion categories, ribbon boundaries |
+| `crates/weyl-rep` | Group actions on modes, representation and fusion rings |
 | `crates/weyl-num` | Rationals, finite fields, cyclotomic numbers, polynomial solving |
 | `crates/weyl-cas`, `crates/weyl-series`, `crates/weyl-egraph` | Term streams, perturbative expansions, verified rewriting |
 | `crates/weyl-tir`, `crates/weyl-jit-clif`, `crates/weyl-mlir` | Numerical kernels and code generation |
+| `crates/weyl-tilelang` | Lowering, scheduling and compilation of tensor kernels for GPUs through TileLang |
 | `crates/weyl-oracle` | Independent references: free fermions, exact diagonalization, spectra |
 | `crates/weyl-lean`, `lean/` | Translation to Lean 4 and the supporting Lean library |
 | `crates/weyl-mcp`, `crates/weyl-neural-rt`, `crates/weyl-ffi` | Scheduling sandbox, neural estimators, foreign interfaces |
 | `crates/weylc` | The `weylc` command-line driver |
-| `examples/` | Example programs |
+| `examples/` | Example programs; `*_invalid.weyl` programs must be rejected |
+| `xtask/`, `benches/` | Layer check and benchmark gate, with the benchmark baseline |
+| `fuzz/` | `cargo fuzz` targets for the lexer, parser and elaborator |
 
 ## Development
 
 ```console
 $ cargo test --workspace
 $ cargo clippy --workspace --all-targets
+$ cargo fmt --all -- --check
 $ cargo run -p xtask -- check-layers
+$ cargo run -p xtask -- bench-gate
 ```
 
 `check-layers` enforces the dependency order between crates, including that
-`weyl-oracle` never depends on the code it referees.
+`weyl-oracle` never depends on the code it referees. `bench-gate` compares kernel
+benchmarks with `benches/baseline.json` (`--update` rewrites the baseline,
+`--against REF` measures a git ref instead).
+
+## Contributing
+
+Open pull requests against `main`. Before submitting, run the commands under
+[Development](#development) for the packages you changed. A change to `lean/` also
+needs `lake build` in `lean/`, and a new `WeylLib` module must be imported by
+`lean/WeylLib.lean` and listed in `LIBRARY_MODULES` in `crates/weyl-lean/src/translate.rs`.
+
+The **Build** workflow runs on every pull request and every push to `main`. It
+tests only the packages that the change affects, with all features, and rebuilds
+`WeylLib` when `lean/` changes. The **Nightly** workflow runs daily at 03:00 UTC on
+the whole workspace. It checks dependency advisories, the benchmark gate against the
+parent commit, the gold standards including ignored tests, deterministic
+`weylc replay`, the full Lean library, GPU kernels, and parser fuzzing.
 
 ## License
 
