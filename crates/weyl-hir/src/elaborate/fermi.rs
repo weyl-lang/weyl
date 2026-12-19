@@ -22,7 +22,11 @@ use weyl_canonical::{
 use weyl_types::{ScalarTy, Ty};
 
 use super::Elaborator;
-use crate::hir::{CompIdx, DomainExpr, Expr, ExprId, ScalarExpr, SiteExpr};
+use crate::hir::{
+    ClusterShape, CompIdx, DomainExpr, Expr, ExprId, LatticeCell, LatticeGeometry, LatticeSpec,
+    ScalarExpr, SiteExpr,
+};
+use crate::lattice::Extent;
 
 /// The species of a declared mode field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,24 +205,6 @@ impl Wrap {
             _ => None,
         }
     }
-}
-
-/// Whether a lattice of this description may close on itself: anything not declared
-/// open, or declared periodic in some direction.
-fn description_may_close(description: &str) -> bool {
-    let lower = description.to_lowercase();
-    let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).collect();
-    !words.contains(&"open")
-        || [
-            "ring",
-            "periodic",
-            "cylinder",
-            "torus",
-            "circumference",
-            "closed",
-        ]
-        .iter()
-        .any(|w| words.contains(w))
 }
 
 /// The label of a parafermion position that several labels reached: it may coincide
@@ -402,19 +388,15 @@ impl ModeTable {
     }
 
     /// Whether, while sums are written out, the sum over `binder ∈ domain` is one of them:
-    /// an explicit sum over the vertices of the lattice `host`, or an implicit index when
-    /// every field lives on the vertices.
+    /// an explicit sum over the sites or vertices of the lattice `host`, written with it
+    /// or without a lattice, or an implicit index when every field lives on the vertices.
     fn expands(&self, binder: &str, domain: &DomainExpr, host: &str) -> bool {
         self.expand.is_some()
             && match domain {
-                DomainExpr::Vertices(_) => true,
-                // `Σ_{i ∈ vertices(Λ)}` keeps its domain as written.
-                DomainExpr::Named(name) => {
-                    (name == binder && !self.wrap.off_vertex) || {
-                        let site_host = super::site_lattice(name.trim());
-                        site_host != name.trim() && site_host == host
-                    }
+                DomainExpr::Vertices(lattice) | DomainExpr::Sites(lattice) => {
+                    lattice.is_empty() || lattice == host
                 }
+                DomainExpr::Named(name) => name == binder && !self.wrap.off_vertex,
                 _ => false,
             }
     }
@@ -2062,7 +2044,7 @@ impl Elaborator {
             | Expr::ScalarRef(_)
             | Expr::State(_)
             | Expr::Morphism(_)
-            | Expr::Phrase(_) => false,
+            | Expr::Written(_) => false,
         };
         memo.insert(id, seen);
         seen
@@ -2220,82 +2202,53 @@ struct Cluster {
     bonds: Vec<(i64, i64)>,
 }
 
-/// `Lx × Ly` (or `Lx x Ly`) in a description, if written.
-fn grid_dims(lower: &str) -> Option<(i64, i64)> {
-    let chars: Vec<char> = lower.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i].is_ascii_digit() {
-            let start = i;
-            while i < chars.len() && chars[i].is_ascii_digit() {
-                i += 1;
-            }
-            let a: String = chars[start..i].iter().collect();
-            let mut j = i;
-            while j < chars.len() && chars[j] == ' ' {
-                j += 1;
-            }
-            if j < chars.len() && (chars[j] == '×' || chars[j] == 'x' || chars[j] == '*') {
-                j += 1;
-                while j < chars.len() && chars[j] == ' ' {
-                    j += 1;
-                }
-                let start = j;
-                while j < chars.len() && chars[j].is_ascii_digit() {
-                    j += 1;
-                }
-                if j > start {
-                    let b: String = chars[start..j].iter().collect();
-                    return Some((a.parse().ok()?, b.parse().ok()?));
-                }
-            }
-        } else {
-            i += 1;
-        }
-    }
-    None
-}
-
 impl Cluster {
-    /// `open chain of 4 sites`, `ring of 6 sites`, `dimer`, `open square cluster of 2×2
-    /// sites`, `periodic triangular cluster of 3×3 sites`, `honeycomb cluster of 2×1
-    /// cells`, `square cylinder of 4×2 sites` (periodic along x), ….
-    fn from_description(desc: &str, species: &[SmolStr], bosons: &[SmolStr]) -> Option<Self> {
-        let lower = desc.to_lowercase();
-        let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).collect();
-        let has = |w: &str| words.contains(&w);
-        let kind = if has("honeycomb") || has("graphene") || has("hexagonal") {
-            ClusterKind::Honeycomb
-        } else if has("triangular") {
-            ClusterKind::Triangular
-        } else if has("square") {
-            ClusterKind::Square
-        } else if ["chain", "ring", "dimer", "trimer", "tetramer"]
-            .iter()
-            .any(|word| has(word))
-        {
-            ClusterKind::Chain
-        } else {
+    /// The finite cluster a lattice declaration gives: a chain or ring of counted sites,
+    /// or an `Lx × Ly` patch; a cylinder is periodic along x.
+    fn declared(spec: &LatticeSpec, species: &[SmolStr], bosons: &[SmolStr]) -> Option<Self> {
+        let LatticeGeometry::Cluster {
+            periodic,
+            shape,
+            size,
+            ..
+        } = &spec.geometry
+        else {
             return None;
         };
-        let periodic_both = has("periodic") || has("torus") || has("ring");
-        let (dims, periodic) = match kind {
-            ClusterKind::Chain => {
-                let counted = words
-                    .windows(2)
-                    .find(|w| w[1] == "sites" || w[1] == "site")
-                    .and_then(|w| w[0].parse::<i64>().ok());
-                let named = [("dimer", 2), ("trimer", 3), ("tetramer", 4)]
-                    .into_iter()
-                    .find(|(word, _)| has(word))
-                    .map(|(_, n)| n);
-                let n = counted.or(named).filter(|n| *n >= 1)?;
-                ((n, 1), (periodic_both, false))
+        let fixed = |extent: &Extent| match extent {
+            Extent::Fixed(n) => Some(i64::from(*n)).filter(|n| *n >= 1),
+            Extent::Symbol(_) => None,
+        };
+        let periodic_both =
+            *periodic == Some(true) || matches!(shape, ClusterShape::Torus | ClusterShape::Ring);
+        let (kind, dims, periodic) = match shape {
+            ClusterShape::Chain
+            | ClusterShape::Ring
+            | ClusterShape::Dimer
+            | ClusterShape::Trimer
+            | ClusterShape::Tetramer => {
+                let named = match shape {
+                    ClusterShape::Dimer => Some(2),
+                    ClusterShape::Trimer => Some(3),
+                    ClusterShape::Tetramer => Some(4),
+                    _ => None,
+                };
+                let n = size.as_ref().and_then(|(n, _)| fixed(n)).or(named)?;
+                (ClusterKind::Chain, (n, 1), (periodic_both, false))
             }
-            _ => {
-                let (lx, ly) = grid_dims(&lower).filter(|(a, b)| *a >= 1 && *b >= 1)?;
-                let cylinder = has("cylinder");
-                ((lx, ly), (periodic_both || cylinder, periodic_both))
+            ClusterShape::Patch
+            | ClusterShape::Cylinder
+            | ClusterShape::Torus
+            | ClusterShape::Strip => {
+                let kind = match spec.cell? {
+                    LatticeCell::Honeycomb => ClusterKind::Honeycomb,
+                    LatticeCell::Triangular => ClusterKind::Triangular,
+                    LatticeCell::Square => ClusterKind::Square,
+                };
+                let (lx, ly) = size.as_ref()?;
+                let dims = (fixed(lx)?, fixed(ly.as_ref()?)?);
+                let cylinder = *shape == ClusterShape::Cylinder;
+                (kind, dims, (periodic_both || cylinder, periodic_both))
             }
         };
         let per_cell = if kind == ClusterKind::Honeycomb { 2 } else { 1 };
@@ -2722,10 +2675,15 @@ impl Elaborator {
                     }
                     return Ok(total);
                 }
+                let every_site = match domain {
+                    crate::DomainExpr::Named(name) => name == binder || *name == cluster.host,
+                    crate::DomainExpr::Sites(lattice) | crate::DomainExpr::Vertices(lattice) => {
+                        lattice.is_empty() || *lattice == cluster.host
+                    }
+                    _ => false,
+                };
                 let sites: Vec<i64> = match domain {
-                    crate::DomainExpr::Named(name)
-                        if name == binder || super::site_lattice(name) == cluster.host.as_str() =>
-                    {
+                    _ if every_site => {
                         if cluster.n_sites > MAX_CLUSTER_SUM_TERMS {
                             return Err(format!(
                                 "a sum over the cluster exceeds {MAX_CLUSTER_SUM_TERMS} sites"
@@ -2733,54 +2691,33 @@ impl Elaborator {
                         }
                         (1..=cluster.n_sites).collect()
                     }
-                    crate::DomainExpr::Named(name) => {
-                        let trimmed = name
-                            .trim()
-                            .trim_start_matches('{')
-                            .trim_end_matches('}')
-                            .trim();
-                        if let Some((a, b)) = trimmed
-                            .split_once("..=")
-                            .or_else(|| trimmed.split_once(".."))
-                        {
-                            let inclusive = trimmed.contains("..=");
-                            let start = a.trim().parse::<i64>().map_err(|_| {
-                                format!("unsupported sum domain `{name}` on finite cluster")
-                            })?;
-                            let end = b.trim().parse::<i64>().map_err(|_| {
-                                format!("unsupported sum domain `{name}` on finite cluster")
-                            })?;
-                            // Every summand is a normal form of its own: a range far
-                            // beyond the cluster is refused before it is allocated. The
-                            // length is taken in `i128`, where no pair of endpoints overflows.
-                            let len = i128::from(end) + i128::from(inclusive) - i128::from(start);
-                            if len > i128::from(MAX_CLUSTER_SUM_TERMS) {
-                                return Err(format!(
-                                    "sum domain `{name}` exceeds {MAX_CLUSTER_SUM_TERMS} sites on a finite cluster"
-                                ));
-                            }
-                            // `start + k` stays at or below the last site of the range.
-                            (0..len.max(0) as i64).map(|k| start + k).collect()
-                        } else if let Ok(k) = trimmed.parse::<i64>() {
-                            vec![k]
-                        } else {
-                            if trimmed.split(',').count() as i64 > MAX_CLUSTER_SUM_TERMS {
-                                return Err(format!(
-                                    "sum domain `{name}` exceeds {MAX_CLUSTER_SUM_TERMS} sites on a finite cluster"
-                                ));
-                            }
-                            let parts: Result<Vec<i64>, _> = trimmed
-                                .split(',')
-                                .map(|p| p.trim().parse::<i64>())
-                                .collect();
-                            parts.map_err(|_| {
-                                format!("unsupported sum domain `{name}` on finite cluster")
-                            })?
+                    crate::DomainExpr::Range {
+                        start,
+                        end,
+                        inclusive,
+                    } => {
+                        // Every summand is a normal form of its own: a range far beyond
+                        // the cluster is refused before it is allocated. The length is
+                        // taken in `i128`, where no pair of endpoints overflows.
+                        let len = i128::from(*end) + i128::from(*inclusive) - i128::from(*start);
+                        if len > i128::from(MAX_CLUSTER_SUM_TERMS) {
+                            return Err(format!(
+                                "sum domain `{domain}` exceeds {MAX_CLUSTER_SUM_TERMS} sites on a finite cluster"
+                            ));
                         }
+                        (0..len.max(0) as i64).map(|k| start + k).collect()
+                    }
+                    crate::DomainExpr::Listed(sites) => {
+                        if sites.len() as i64 > MAX_CLUSTER_SUM_TERMS {
+                            return Err(format!(
+                                "sum domain `{domain}` exceeds {MAX_CLUSTER_SUM_TERMS} sites on a finite cluster"
+                            ));
+                        }
+                        sites.clone()
                     }
                     _ => {
                         return Err(format!(
-                            "unsupported sum domain `{domain:?}` on finite cluster"
+                            "unsupported sum domain `{domain}` on finite cluster"
                         ));
                     }
                 };
@@ -3132,10 +3069,9 @@ impl Elaborator {
                 | G::MajoranaField { on_sites }
                 | G::SpinField { on_sites, .. }
                 | G::ParafermionField { on_sites, .. }
-                | G::QubitField { on_sites, .. } => {
-                    let host = super::site_lattice(on_sites.trim());
-                    !lattices.iter().any(|name| name.as_str() == host)
-                }
+                | G::QubitField { on_sites, .. } => !on_sites
+                    .site_host()
+                    .is_some_and(|host| lattices.iter().any(|name| name.as_str() == host)),
                 _ => false,
             },
             _ => false,
@@ -3149,19 +3085,17 @@ impl Elaborator {
             .iter()
             .filter_map(|(_, item)| match item {
                 crate::hir::Item::Given(g) => match &g.identity {
-                    crate::hir::GivenIdentity::Lattice { description } => Some((g, description)),
+                    crate::hir::GivenIdentity::Lattice(spec) => Some((g, spec)),
                     _ => None,
                 },
                 _ => None,
             })
-            .flat_map(|(g, description)| {
-                let cluster = Cluster::from_description(description, &[], &[]);
+            .flat_map(|(g, spec)| {
+                let cluster = Cluster::declared(spec, &[], &[]);
                 let shape = match cluster {
                     // Sites of a two-dimensional patch keep no order along a chain.
                     Some(c) if !c.is_chain() => Shape::Cluster(c.n_sites),
-                    cluster if !description_may_close(description) => {
-                        Shape::Chain(cluster.map(|c| c.n_sites))
-                    }
+                    cluster if !spec.may_close() => Shape::Chain(cluster.map(|c| c.n_sites)),
                     cluster => match cluster {
                         Some(c) if c.periodic.0 => Shape::Ring(Some(c.n_sites)),
                         Some(c) => Shape::Cluster(c.n_sites),
@@ -3200,11 +3134,9 @@ impl Elaborator {
                         | G::QubitField { on_sites, .. } => on_sites,
                         _ => return None,
                     };
-                    let shape = lattices.iter().find_map(|(name, shape)| {
-                        let named = on_sites.as_str() == name.as_str()
-                            || on_sites.contains(&format!("({name})"));
-                        named.then_some(*shape)
-                    })?;
+                    let shape = lattices
+                        .iter()
+                        .find_map(|(name, shape)| (on_sites.lattice == *name).then_some(*shape))?;
                     Some(g.names.iter().map(move |name| (name.clone(), shape)))
                 }
                 _ => None,
@@ -3248,24 +3180,20 @@ impl Elaborator {
                     0,
                 )
             }) {
-                hosts.insert(super::site_lattice(on_sites.trim()));
+                hosts.insert(on_sites.host());
             }
         }
         if hosts.len() > 1 {
             return Err("support spans distinct lattices without a shared distance".into());
         }
-        let description = self.module.items.iter().find_map(|(_, item)| {
+        let declared = self.module.items.iter().find_map(|(_, item)| {
             let Item::Given(g) = item else { return None };
-            let G::Lattice { description } = &g.identity else {
+            let G::Lattice(spec) = &g.identity else {
                 return None;
             };
-            g.names
-                .iter()
-                .any(|n| hosts.contains(n.as_str()))
-                .then_some(description)
+            g.names.iter().any(|n| hosts.contains(n)).then_some(spec)
         });
-        let Some(cluster) = description.and_then(|desc| Cluster::from_description(desc, &[], &[]))
-        else {
+        let Some(cluster) = declared.and_then(|spec| Cluster::declared(spec, &[], &[])) else {
             return Ok(supp.diameter());
         };
         let mut diameter = 0;
@@ -3293,11 +3221,11 @@ impl Elaborator {
             let Item::Given(g) = item else { continue };
             for name in &g.names {
                 match &g.identity {
-                    G::Lattice { description } => {
-                        lattices.insert(name.as_str(), description);
+                    G::Lattice(spec) => {
+                        lattices.insert(name.clone(), spec);
                     }
                     G::FermionField { on_sites } | G::BosonField { on_sites } => {
-                        hosts.insert(name.as_str(), super::site_lattice(on_sites.trim()));
+                        hosts.insert(name.as_str(), on_sites.host());
                     }
                     _ => {}
                 }
@@ -3305,7 +3233,7 @@ impl Elaborator {
         }
         let mut selected = None;
         for (field, _) in &self.mode_fields {
-            let Some(&host) = hosts.get(field.as_str()) else {
+            let Some(host) = hosts.get(field.as_str()) else {
                 continue;
             };
             if selected == Some(host) {
@@ -3325,23 +3253,27 @@ impl Elaborator {
             }
         }
         let host = selected.ok_or("no fermion or boson field identifies a finite cluster")?;
-        let description = lattices
+        let spec = lattices
             .get(host)
             .ok_or_else(|| format!("no lattice declared for field domain {host}"))?;
         let fields = |species| {
             self.mode_fields
                 .iter()
-                .filter(|(f, s)| *s == species && hosts.get(f.as_str()) == Some(&host))
+                .filter(|(f, s)| *s == species && hosts.get(f.as_str()) == Some(host))
                 .map(|(f, _)| f.clone())
                 .collect::<Vec<_>>()
         };
-        let mut cluster = Cluster::from_description(
-            description,
+        let mut cluster = Cluster::declared(
+            spec,
             &fields(Species::Fermion),
             &fields(Species::Boson),
         )
-        .ok_or_else(|| format!("lattice {host} does not declare a finite cluster of a supported geometry: {description}"))?;
-        cluster.host = host.into();
+        .ok_or_else(|| {
+            format!(
+                "lattice {host} does not declare a finite cluster of a supported geometry: {spec}"
+            )
+        })?;
+        cluster.host = host.clone();
         Ok(cluster)
     }
 
@@ -3626,4 +3558,24 @@ fn param_labels(op: &SymFermi, table: &ModeTable) -> Vec<String> {
                 .join("·")
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_written_out_sum_ranges_over_its_own_lattice_only() {
+        let mut table = ModeTable::default();
+        table.expand_over(4);
+        for (domain, expands) in [
+            (DomainExpr::Vertices("Λ".into()), true),
+            (DomainExpr::Sites("Λ".into()), true),
+            (DomainExpr::Vertices(SmolStr::default()), true),
+            (DomainExpr::Vertices("∂Λ".into()), false),
+            (DomainExpr::Sites("∂Λ".into()), false),
+        ] {
+            assert_eq!(table.expands("i", &domain, "Λ"), expands, "{domain}");
+        }
+    }
 }

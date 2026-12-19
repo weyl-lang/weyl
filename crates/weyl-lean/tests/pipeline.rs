@@ -4,6 +4,7 @@
 //! && lake build` in `lean/`); elsewhere they say so and pass vacuously.
 
 use weyl_lean::eval::{evaluate_claim, falsify};
+use weyl_lean::ir::{Claim, GroupTerm, Kind, Param, ProofSource, Prop, Term, Theorem};
 use weyl_lean::lean::{LeanProject, STANDARD_AXIOMS};
 use weyl_lean::prove::{
     GoalState, Outcome, PortfolioPolicy, ProofBudget, ProofLog, RecordedPolicy, Sandbox,
@@ -619,10 +620,22 @@ fn external_tactic_proves_the_parsed_claim_or_reports_its_error() {
     let Some(project) = lean() else { return };
     let check = |file| {
         let path = format!("{}/tests/{file}", env!("CARGO_MANIFEST_DIR"));
-        let source = format!(
-            "theorem external:\n  for all G : finite group\n  claim for all g, h ∈ G: F[g, h] = F[g, h]\n  by lean \"{path}\""
-        );
-        let theorem = weyl_lean::parse::parse_theorem(&source, "external").unwrap();
+        let label = Term::label(GroupTerm::var("g"), GroupTerm::var("h"));
+        let theorem = Theorem {
+            name: "external".to_string(),
+            params: vec![Param {
+                name: "G".to_string(),
+                kind: Kind::FiniteGroup,
+            }],
+            claims: vec![Claim {
+                name: "external".to_string(),
+                elements: vec!["g".to_string(), "h".to_string()],
+                hypotheses: Vec::new(),
+                conclusion: Prop::Eq(label.clone(), label),
+            }],
+            proof: ProofSource::LeanFile { path },
+            falsify: Vec::new(),
+        };
         let TheoremStatus::Checked(mut claims) = check_theorem(
             &project,
             &theorem,

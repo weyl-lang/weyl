@@ -33,5 +33,12 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "parse_productions"
+path = "fuzz_targets/parse_productions.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]
 members = ["."]

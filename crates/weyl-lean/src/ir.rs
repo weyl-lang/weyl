@@ -407,7 +407,11 @@ impl fmt::Display for Term {
             Self::Ground(a) => write!(f, "ground[{a}]"),
             Self::S(a) => write!(f, "S[{a}]"),
             Self::T(a) => write!(f, "T[{a}]"),
-            Self::Mul(a, b) => write!(f, "{a} {b}"),
+            Self::Mul(a, b) => match &**b {
+                Self::Mul(..) => write!(f, "{a} ({b})"),
+                Self::Sum(sum) if sum.inv_card.is_some() => write!(f, "{a} ({b})"),
+                _ => write!(f, "{a} {b}"),
+            },
         }
     }
 }

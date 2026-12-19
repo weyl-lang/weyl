@@ -33,7 +33,7 @@ pub use pass::{
     ClusterEvalParams, ClusterEvalPass, DlogPadeParams, DlogPadePass, EdOracleParams, EdOraclePass,
     Estimate, FallbackParams, FreeFermionOraclePass, HeuristicScheduler, IntegerPoint, NamedSeries,
     OracleParams, Pass, PassCx, PassDescriptor, PassOutcome, PcutCoeffsParams, PcutCoeffsPass,
-    SeriesKind, UncertaintyGateParams, parse_threshold,
+    SeriesKind, UncertaintyGateParams,
 };
 
 #[cfg(test)]

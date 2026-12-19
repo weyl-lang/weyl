@@ -276,8 +276,10 @@ mod tests {
                 ws.execute().unwrap();
                 let output = ws.download().unwrap();
                 let (re, im) = output
-                    .chunks_exact(2)
-                    .map(|pair| (pair[0], pair[1]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&[re, im]| (re, im))
                     .unzip();
                 let state = State { re, im };
                 actual.push(
@@ -324,8 +326,7 @@ mod tests {
         };
         let circuits = [gates.to_vec(), vec![Gate::X(2)]];
         let (batch, wgpu_timing) = weyl_tilelang::schedule::DeviceTiming::measure(0, || {
-            let batch = trajectories(12, 0, &circuits, &h).expect("resident trajectories");
-            batch
+            trajectories(12, 0, &circuits, &h).expect("resident trajectories")
         });
         let (reference, cpu_timing) = weyl_tilelang::schedule::DeviceTiming::measure(0, || {
             let reference: Vec<_> = circuits

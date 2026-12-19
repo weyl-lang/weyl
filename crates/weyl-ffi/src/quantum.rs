@@ -1244,7 +1244,7 @@ mod tests {
             .re
             .iter()
             .zip(&expected.im)
-            .zip(actual.chunks_exact(2))
+            .zip(actual.as_chunks::<2>().0)
         {
             assert!((r - amp[0]).hypot(i - amp[1]) < 1e-13);
         }

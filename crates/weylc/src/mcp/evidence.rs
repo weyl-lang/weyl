@@ -24,7 +24,7 @@ pub(super) fn claims(output: &CheckOutput) -> Vec<Value> {
                 "failed"
             } else if !diagnostics.is_empty() {
                 "diagnostic"
-            } else if matches!(clause, ClaimKind::Equation { .. } | ClaimKind::Raw(_)) {
+            } else if matches!(clause, ClaimKind::Equation { .. }) {
                 "declared"
             } else {
                 "type_checked"

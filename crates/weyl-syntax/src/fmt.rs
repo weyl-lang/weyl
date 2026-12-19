@@ -6,7 +6,7 @@
 //! - Normalizes line endings, tabs, and trailing whitespace without rearranging,
 //!   expanding, or destroying intentional column alignment.
 
-use crate::cst::{SyntaxNode, SyntaxToken};
+use crate::cst::{SyntaxKind, SyntaxNode, SyntaxToken};
 use crate::token::{TokenForm, TokenKind};
 
 /// Format a parsed CST into canonical Unicode Weyl source text.
@@ -18,6 +18,14 @@ pub fn format_cst(root: &SyntaxNode) -> String {
         return String::new();
     }
 
+    let label_hyphens: Vec<u32> = root
+        .descendants()
+        .iter()
+        .filter(|node| node.kind() == SyntaxKind::SpinLabel)
+        .flat_map(SyntaxNode::descendants_tokens)
+        .filter(|tok| tok.kind() == TokenKind::Minus)
+        .map(|tok| tok.offset())
+        .collect();
     let mut out = String::with_capacity(root.text_len() as usize + 16);
     let mut brace_depth = 0usize;
 
@@ -58,11 +66,12 @@ pub fn format_cst(root: &SyntaxNode) -> String {
             }
             TokenKind::Minus if tok.form() == TokenForm::AsciiFallback => {
                 // Keep ASCII `-` inside hyphenated prose/identifiers like `dlog-Padé`, `one-particle`,
-                // `double-double`. Convert standalone math minus to canonical `−`.
+                // `double-double`, and in a label such as `spin-1`. Convert standalone math minus
+                // to canonical `−`.
                 let is_hyphenated_word = matches!(
                     (prev.map(SyntaxToken::kind), next.map(SyntaxToken::kind)),
                     (Some(TokenKind::Ident), Some(TokenKind::Ident))
-                );
+                ) || label_hyphens.contains(&tok.offset());
                 if is_hyphenated_word {
                     out.push('-');
                 } else {

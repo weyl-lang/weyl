@@ -935,8 +935,9 @@ impl Pass for ClusterEvalPass {
         let shifted = !exp.point.is_empty();
         let origin_requested = cx.hir.items.iter().any(|(_, item)| {
             matches!(item,
-            Item::Compare(c) if c.target == exp.name && c.free_fermion_point.as_ref()
-                .is_some_and(|names| exp.point.iter().all(|(n,_)| names.contains(n))))
+            Item::Compare(c) if c.target == exp.name
+                && matches!(&c.reference, weyl_hir::Reference::FreeFermions { zero_couplings }
+                    if exp.point.iter().all(|(n, _)| zero_couplings.contains(n))))
         });
         let mut reached = order;
         if !shifted || origin_requested {
@@ -1885,9 +1886,10 @@ pub struct EdOracleParams {
     pub target: String,
     #[serde(default)]
     pub reference: String,
-    /// The full text of the `compare` statement.
+    /// The sectors the statement states.
     #[serde(default)]
-    pub raw: String,
+    #[schemars(with = "Vec<serde_json::Value>")]
+    pub sectors: Vec<weyl_hir::ComparedSector>,
     /// Ring circumference; default: `L = …` of the statement.
     #[serde(default)]
     pub size_l: Option<u32>,
@@ -1917,52 +1919,44 @@ struct SectorRequest {
     loops: BTreeMap<String, i8>,
 }
 
-fn requested_sectors(raw: &str) -> Result<Vec<SectorRequest>, String> {
+fn requested_sectors(sectors: &[weyl_hir::ComparedSector]) -> Result<Vec<SectorRequest>, String> {
+    use weyl_hir::SectorValue;
     use weyl_oracle::ed::Momentum;
-    let text = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut out = Vec::new();
-    for (key, particle) in [("vacuum sector", false), ("one-particle sector", true)] {
-        let Some((_, tail)) = text.split_once(key) else {
+    for particle in [false, true] {
+        let Some(sector) = sectors.iter().find(|s| s.particle == particle) else {
             continue;
         };
-        let body = tail
-            .trim_start()
-            .strip_prefix('(')
-            .and_then(|s| s.split_once(')'))
-            .ok_or_else(|| format!("expected {key} (k, symmetry = ±1)"))?
-            .0;
+        let key = if particle {
+            "one-particle sector"
+        } else {
+            "vacuum sector"
+        };
         let mut request = SectorRequest {
             particle,
             ..Default::default()
         };
-        for part in body.split(',') {
-            let part = part.trim();
-            if part == "k" {
-                continue;
+        for value in sector.momenta.iter().flatten() {
+            let k = match value {
+                SectorValue::Exact(zero) if zero.is_zero() => Momentum::Zero,
+                SectorValue::Pi => Momentum::Pi,
+                SectorValue::Exact(_) => {
+                    return Err(format!("unsupported {key} momentum {value}"));
+                }
+            };
+            if request.momentum.replace(k).is_some() {
+                return Err(format!("duplicate momentum in {key}"));
             }
-            let (name, value) = part
-                .split_once('=')
-                .ok_or_else(|| format!("invalid {key} entry: {part}"))?;
-            let name = name.trim();
-            let value = value.split_whitespace().collect::<String>();
-            if name == "k" {
-                let k = match value.as_str() {
-                    "0" => Momentum::Zero,
-                    "π" | "pi" => Momentum::Pi,
-                    _ => return Err(format!("unsupported {key} momentum {value}")),
-                };
-                if request.momentum.replace(k).is_some() {
-                    return Err(format!("duplicate momentum in {key}"));
-                }
-            } else {
-                let sign = match value.as_str() {
-                    "1" | "+1" => 1,
-                    "-1" | "−1" => -1,
-                    _ => return Err(format!("{key}: {name} requires eigenvalue ±1, got {value}")),
-                };
-                if request.loops.insert(name.to_string(), sign).is_some() {
-                    return Err(format!("duplicate {name} in {key}"));
-                }
+        }
+        for (name, value) in &sector.symmetries {
+            let one = Rational::one();
+            let sign = match value {
+                SectorValue::Exact(v) if *v == one => 1,
+                SectorValue::Exact(v) if *v == -one => -1,
+                _ => return Err(format!("{key}: {name} requires eigenvalue ±1, got {value}")),
+            };
+            if request.loops.insert(name.to_string(), sign).is_some() {
+                return Err(format!("duplicate {name} in {key}"));
             }
         }
         out.push(request);
@@ -2084,29 +2078,6 @@ fn sector_mismatch(
     None
 }
 
-pub(crate) fn number_after(text: &str, key: &str) -> Option<u32> {
-    let mut rest = text;
-    while let Some(i) = rest.find(key) {
-        let before_ok = rest[..i]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !c.is_alphanumeric() && c != '_');
-        let tail = rest[i + key.len()..].trim_start();
-        if before_ok && let Some(value) = tail.strip_prefix('=') {
-            let digits: String = value
-                .trim_start()
-                .chars()
-                .take_while(char::is_ascii_digit)
-                .collect();
-            if let Ok(n) = digits.parse() {
-                return Some(n);
-            }
-        }
-        rest = &rest[i + key.len()..];
-    }
-    None
-}
-
 fn default_rays(n: usize) -> Vec<Vec<Rational>> {
     let basis: Vec<_> = (0..n)
         .map(|i| {
@@ -2148,20 +2119,11 @@ impl Pass for EdOraclePass {
 
         let t0 = Instant::now();
         let lattice = &cx.hir.lattice;
-        let symbol = |e: &Option<Extent>| match e {
-            Some(Extent::Symbol(s)) => Some(s.to_string()),
-            _ => None,
-        };
-        let size_l = p
-            .size_l
-            .or_else(|| symbol(&lattice.circumference).and_then(|s| number_after(&p.raw, &s)));
-        let height_w = p
-            .height_w
-            .or_else(|| symbol(&lattice.height).and_then(|s| number_after(&p.raw, &s)));
+        let size_l = p.size_l;
+        let height_w = p.height_w;
         let precision = match p.precision.as_deref() {
             Some("f64") => Precision::F64,
             Some(_) => Precision::DoubleDouble,
-            None if p.raw.contains("f64") && !p.raw.contains("double-double") => Precision::F64,
             None => Precision::DoubleDouble,
         };
         let precision_name = match precision {
@@ -2202,7 +2164,7 @@ impl Pass for EdOraclePass {
         let oracle = EdOracle;
         // The sectors the comparison states, and the loops they are stated with. Without a
         // statement the report still names the top Wilson loop.
-        let (stated, invalid) = match requested_sectors(&p.raw) {
+        let (stated, invalid) = match requested_sectors(&p.sectors) {
             Ok(s) => (s, None),
             Err(reason) => (Vec::new(), Some(reason)),
         };
@@ -3105,9 +3067,12 @@ fn family_summary(est: &DlogPade) -> serde_json::Map<String, serde_json::Value> 
 pub struct UncertaintyGateParams {
     #[serde(default)]
     pub target: String,
-    /// The threshold as written (`10⁻³`, `1e-3`, `5·10⁻⁴`).
+    /// The uncertainty the gate admits.
     #[serde(default)]
-    pub threshold: String,
+    pub threshold: f64,
+    /// The threshold as the statement states it, with its unit.
+    #[serde(default)]
+    pub stated: String,
     /// `"fallback"` when the statement has an `otherwise` clause, else `"error"`.
     #[serde(default)]
     pub on_violation: String,
@@ -3116,9 +3081,10 @@ pub struct UncertaintyGateParams {
 /// Parameters of the fallback a violated gate runs.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct FallbackParams {
-    /// The `otherwise` clause as written.
+    /// What the `otherwise` clause asks for.
     #[serde(default)]
-    pub action: String,
+    #[schemars(with = "Option<serde_json::Value>")]
+    pub action: Option<weyl_hir::Fallback>,
     /// The gated quantity.
     #[serde(default)]
     pub reruns: String,
@@ -3138,10 +3104,19 @@ fn default_fallback_rounds() -> u32 {
     3
 }
 
+impl FallbackParams {
+    fn label(&self) -> String {
+        self.action
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default()
+    }
+}
+
 impl Default for FallbackParams {
     fn default() -> Self {
         Self {
-            action: String::new(),
+            action: None,
             reruns: String::new(),
             step: default_fallback_step(),
             max_rounds: default_fallback_rounds(),
@@ -3152,58 +3127,6 @@ impl Default for FallbackParams {
 pub const GATE_UNCERTAINTY: &str = "gate.uncertainty";
 pub const GATE_FALLBACK: &str = "gate.fallback";
 pub const ORACLE_CHECK: &str = "oracle.check";
-
-/// A threshold literal: `0.001`, `1e-3`, `10⁻³`, `10^-3`, `5·10⁻⁴`.
-pub fn parse_threshold(text: &str) -> Option<f64> {
-    let mut plain = String::new();
-    let mut in_superscript = false;
-    for c in text.trim().chars() {
-        let sup = match c {
-            '⁰' => Some('0'),
-            '¹' => Some('1'),
-            '²' => Some('2'),
-            '³' => Some('3'),
-            '⁴' => Some('4'),
-            '⁵' => Some('5'),
-            '⁶' => Some('6'),
-            '⁷' => Some('7'),
-            '⁸' => Some('8'),
-            '⁹' => Some('9'),
-            '⁻' => Some('-'),
-            '⁺' => Some('+'),
-            _ => None,
-        };
-        if let Some(ch) = sup {
-            if !in_superscript {
-                plain.push('^');
-                in_superscript = true;
-            }
-            plain.push(ch);
-            continue;
-        }
-        in_superscript = false;
-        match c {
-            '−' => plain.push('-'),
-            ' ' => {}
-            '·' | '×' => plain.push('*'),
-            c => plain.push(c),
-        }
-    }
-    let value = match plain.split_once('*') {
-        Some((mantissa, power)) => mantissa.trim().parse::<f64>().ok()? * power_of_ten(power)?,
-        None => match power_of_ten(&plain) {
-            Some(v) => v,
-            None => plain.parse::<f64>().ok()?,
-        },
-    };
-    value.is_finite().then_some(value)
-}
-
-/// `10^<exponent>` (from `10^-3` or `10⁻³`).
-fn power_of_ten(text: &str) -> Option<f64> {
-    let exponent: i32 = text.trim().strip_prefix("10^")?.parse().ok()?;
-    Some(10f64.powi(exponent))
-}
 
 /// What a run knows about the error of an estimated quantity.
 #[derive(Debug, Clone, PartialEq)]
@@ -3863,13 +3786,7 @@ impl HeuristicScheduler {
         let p: UncertaintyGateParams =
             serde_json::from_value(graph.nodes[gate].params.clone()).unwrap_or_default();
         let hard = |message: String| vec![Diagnostic::error(DiagCode::E0331, message)];
-        let Some(threshold) = parse_threshold(&p.threshold) else {
-            graph.nodes[gate].state = NodeState::Failed;
-            return Err(hard(format!(
-                "the threshold `{}` of `require uncertainty of {}` is not a number",
-                p.threshold, p.target
-            )));
-        };
+        let threshold = p.threshold;
         let fallback = graph
             .edges
             .iter()
@@ -3885,7 +3802,7 @@ impl HeuristicScheduler {
                 graph.nodes[gate].state = NodeState::Failed;
                 return Err(hard(format!(
                     "`require uncertainty of {} < {}`: no estimate of `{}` was produced, so its uncertainty is unknown",
-                    p.target, p.threshold, p.target
+                    p.target, p.stated, p.target
                 )));
             };
             if let Some(obj) = graph.nodes[gate].params.as_object_mut() {
@@ -3898,7 +3815,7 @@ impl HeuristicScheduler {
                 obj.insert("approximant_spread".to_string(), serde_json::json!(spread));
                 obj.insert("fallback_rounds".to_string(), serde_json::json!(rounds));
             }
-            let violated = match judge_uncertainty(&evidence, &p.target, &p.threshold, threshold) {
+            let violated = match judge_uncertainty(&evidence, &p.target, &p.stated, threshold) {
                 Err((record, violated)) => {
                     history.push(record);
                     violated
@@ -3944,7 +3861,7 @@ impl HeuristicScheduler {
                 return Err(vec![
                     Diagnostic::error(DiagCode::E0331, violated).with_note(format!(
                         "the fallback `{}` ran {rounds} time(s); measured: {}",
-                        fp.action,
+                        fp.label(),
                         history.join(", ")
                     )),
                 ]);
@@ -3978,14 +3895,13 @@ impl HeuristicScheduler {
         order: &[weyl_hir::NodeId],
         cx: &mut PassCx,
     ) -> Result<(), Vec<Diagnostic>> {
-        let action = fp.action.to_lowercase();
-        if !(action.contains("higher order") || action.contains("expand")) {
+        if fp.action != Some(weyl_hir::Fallback::ExpandHigherOrder) {
             graph.nodes[fallback].state = NodeState::Failed;
             return Err(vec![Diagnostic::error(
                 DiagCode::E0331,
                 format!(
                     "the fallback `{}` has no executor in this build (available: `expand to higher order`)",
-                    fp.action
+                    fp.label()
                 ),
             )]);
         }
@@ -4028,7 +3944,7 @@ impl HeuristicScheduler {
             graph.nodes[fallback].state = NodeState::Failed;
             return Err(vec![Diagnostic::error(
                 DiagCode::E0331,
-                format!("the fallback `{}` found no expansion to extend", fp.action),
+                format!("the fallback `{}` found no expansion to extend", fp.label()),
             )]);
         }
         // Everything derived so far is rederived from the longer series.
@@ -4053,7 +3969,7 @@ impl HeuristicScheduler {
         rec.status = "ran".to_string();
         rec.hints.push(format!(
             "`{}`: expansions extended to order {raised:?}",
-            fp.action
+            fp.label()
         ));
         cx.telemetry.push(rec);
         graph.nodes[fallback].state = NodeState::Pending;

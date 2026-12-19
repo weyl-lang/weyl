@@ -35,29 +35,44 @@ fn lower_sir_model(hir: &HirModule, expand_name: Option<&str>) -> SirModel {
     for (_, item) in hir.items.iter() {
         let Item::Given(g) = item else { continue };
         match &g.identity {
-            GivenIdentity::Lattice { description } => {
+            GivenIdentity::Lattice(spec) => {
                 if let Some(n) = g.names.first() {
                     lattice_name = n.clone();
                 }
-                lattice_desc = description.clone();
+                lattice_desc = spec.to_string();
             }
             GivenIdentity::Boundary {
+                host,
                 termination,
-                description,
-                ..
+                dangling_edge_prefix,
+                dangling_cell_index,
+                position,
             } => {
                 if let Some(n) = g.names.first() {
+                    let mut description = match termination {
+                        crate::hir::BoundaryTermination::Smooth => {
+                            format!("smooth termination of {host}")
+                        }
+                        crate::hir::BoundaryTermination::Rough => format!("boundary of {host}"),
+                    };
+                    if let Some((axis, row)) = position {
+                        description.push_str(&format!(" at {axis} = {row}"));
+                    }
+                    if let Some(edge) = dangling_edge_prefix {
+                        description.push_str(&format!(" with dangling edges {edge}"));
+                        if let Some(cell) = dangling_cell_index {
+                            description.push_str(&format!("_{cell}"));
+                        }
+                    }
                     boundaries.push(BoundarySpec {
                         name: n.clone(),
                         kind: SmolStr::new(format!("{termination:?}").to_lowercase()),
-                        description: description.clone(),
+                        description,
                     });
                 }
             }
-            GivenIdentity::TopoOrder {
-                group_name,
-                excitations,
-            } => {
+            GivenIdentity::TopoOrder { group, excitations } => {
+                let group_name = GivenIdentity::topo_group_name(group);
                 let theory = query::theory_of(hir);
                 let double = theory.inner();
                 let lags: Vec<Vec<String>> = double
@@ -72,9 +87,12 @@ fn lower_sir_model(hir: &HirModule, expand_name: Option<&str>) -> SirModel {
                     .collect();
                 topo = Some(TopoData {
                     theory_name: SmolStr::new(format!("D({group_name})")),
-                    group_name: group_name.clone(),
+                    group_name,
                     lagrangian_subgroups: lags,
-                    excitations: excitations.clone(),
+                    excitations: excitations
+                        .iter()
+                        .map(|e| (e.anyon.clone(), e.detectors_text()))
+                        .collect(),
                 });
             }
             _ => {}
@@ -265,6 +283,7 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
                     target,
                     threshold,
                     otherwise,
+                    ..
                 } => {
                     // Runtime threshold gate on the measured uncertainty.
                     let gate = graph.add_node(PassNode {
@@ -272,7 +291,8 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
                         label: SmolStr::new(format!("require_{target}")),
                         params: json!({
                             "target": target,
-                            "threshold": threshold,
+                            "threshold": threshold.value(),
+                            "stated": threshold.to_string(),
                             "on_violation": if otherwise.is_some() { "fallback" } else { "error" },
                         }),
                         out_err: Err::exact(),
@@ -292,38 +312,63 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
                         graph.add_edge(gate, fallback, ValueKind::Fallback);
                     }
                 }
-                crate::hir::RequireKind::Raw => {}
             },
             Item::Compare(cmp) => {
-                let pass_name = if cmp.free_fermion_point.is_some() {
-                    "oracle.free_fermion"
-                } else if hir.sw_models.iter().any(|m| m.name == cmp.target)
-                    && (cmp.reference.eq_ignore_ascii_case("exact spectrum")
-                        || cmp
-                            .reference
-                            .to_lowercase()
-                            .starts_with("exact diagonalization"))
-                {
-                    "oracle.sw_spectrum"
-                } else if cmp
-                    .reference
-                    .to_lowercase()
-                    .contains("exact diagonalization")
-                {
-                    "oracle.ed"
-                } else {
-                    "oracle.check"
+                use crate::hir::Reference;
+                let sw = hir.sw_models.iter().any(|m| m.name == cmp.target);
+                let pass_name = match &cmp.reference {
+                    Reference::FreeFermions { .. } => "oracle.free_fermion",
+                    Reference::ExactSpectrum | Reference::ExactDiagonalization(_) if sw => {
+                        "oracle.sw_spectrum"
+                    }
+                    Reference::ExactDiagonalization(_) => "oracle.ed",
+                    Reference::ExactSpectrum | Reference::Method { .. } => "oracle.check",
                 };
+                let mut params = json!({
+                    "target": cmp.target,
+                    "reference": cmp.reference.to_string(),
+                    "order": cmp.order,
+                });
+                let pairs = |at: &[(SmolStr, crate::hir::PointValue)]| {
+                    json!(
+                        at.iter()
+                            .map(|(n, v)| json!([n, v.to_string()]))
+                            .collect::<Vec<_>>()
+                    )
+                };
+                match &cmp.reference {
+                    Reference::ExactSpectrum => {}
+                    Reference::ExactDiagonalization(ed) => {
+                        params["diagonalize"] = json!(true);
+                        params["at"] = pairs(&ed.at);
+                        let stated = |extent: &Option<crate::lattice::Extent>| match extent {
+                            Some(crate::lattice::Extent::Symbol(symbol)) => ed
+                                .sizes
+                                .iter()
+                                .find(|(name, _)| name == symbol)
+                                .map(|(_, size)| *size),
+                            _ => None,
+                        };
+                        if let Some(size) = stated(&hir.lattice.circumference) {
+                            params["size_l"] = json!(size);
+                        }
+                        if let Some(size) = stated(&hir.lattice.height) {
+                            params["height_w"] = json!(size);
+                        }
+                        params["sectors"] = json!(ed.sectors);
+                        if let Some(precision) = ed.precision {
+                            params["precision"] = json!(precision);
+                        }
+                    }
+                    Reference::FreeFermions { zero_couplings } => {
+                        params["zero_couplings"] = json!(zero_couplings);
+                    }
+                    Reference::Method { at, .. } => params["at"] = pairs(at),
+                }
                 let cmp_node = graph.add_node(PassNode {
                     pass: SmolStr::new(pass_name),
                     label: SmolStr::new(format!("compare_{}", cmp.target)),
-                    params: json!({
-                        "target": cmp.target,
-                        "reference": cmp.reference,
-                        "raw": cmp.raw,
-                        "order": cmp.order,
-                        "zero_couplings": cmp.free_fermion_point,
-                    }),
+                    params,
                     out_err: Err::exact(),
                     state: NodeState::Pending,
                 });

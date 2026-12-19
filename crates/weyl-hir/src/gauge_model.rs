@@ -14,116 +14,26 @@
 //! to a statement about all groups. General statements are `theorem`s.
 
 use std::cell::Cell as Flag;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+
+use smol_str::SmolStr;
 
 use weyl_num::{Cyclotomic, Rational};
-use weyl_syntax::{DiagCode, Diagnostic, FileId, Span, SyntaxKind, SyntaxNode};
+use weyl_syntax::{DiagCode, Diagnostic, Span};
 use weyl_topo::gauge::GaugeLattice;
 use weyl_topo::group::GroupTerm;
 use weyl_topo::{FinGroup, QuditOp};
 
+use crate::cohomology_model::{applied, boundary_construction, construction, vertex_construction};
+use crate::elaborate::incremental::ModelSteps;
+use crate::hir::{
+    CellSet, ClaimKind, DefineDecl, DefinitionForm, FamilyIndex, GivenIdentity, GroupRange,
+    HirModule, Item, ItemId, Operator, Relation, Script, Term as Written, TheoremDecl, TheoremStep,
+};
+
 // ---------------------------------------------------------------------------------------
 // Syntax
 // ---------------------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Tok {
-    Ident(String),
-    Num(u64),
-    Under,
-    Caret,
-    Bar,
-    LAngle,
-    RAngle,
-    Sigma,
-    Pi,
-    LBrace,
-    RBrace,
-    LParen,
-    RParen,
-    LBracket,
-    RBracket,
-    In,
-    NotIn,
-    Minus,
-    Plus,
-    Slash,
-    Comma,
-    Eq,
-    Inverse,
-    MapsTo,
-    Colon,
-}
-
-fn tokenize(text: &str) -> Result<Vec<Tok>, String> {
-    let chars: Vec<char> = text.chars().collect();
-    let start = |c: char| c.is_alphabetic() && c != 'Σ';
-    let rest = |c: char| {
-        (c.is_alphanumeric() && c != 'Σ')
-            || ('₀'..='₉').contains(&c)
-            || matches!(c, '₊' | '₋' | '′' | '\'')
-    };
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        let single = match c {
-            '_' => Some(Tok::Under),
-            '^' => Some(Tok::Caret),
-            '|' => Some(Tok::Bar),
-            '⟨' => Some(Tok::LAngle),
-            '⟩' => Some(Tok::RAngle),
-            'Σ' | '∑' => Some(Tok::Sigma),
-            '∏' | 'Π' => Some(Tok::Pi),
-            '{' => Some(Tok::LBrace),
-            '}' => Some(Tok::RBrace),
-            '(' => Some(Tok::LParen),
-            ')' => Some(Tok::RParen),
-            '[' => Some(Tok::LBracket),
-            ']' => Some(Tok::RBracket),
-            '∈' => Some(Tok::In),
-            '∉' => Some(Tok::NotIn),
-            '−' | '-' => Some(Tok::Minus),
-            '+' => Some(Tok::Plus),
-            '/' => Some(Tok::Slash),
-            ',' => Some(Tok::Comma),
-            '=' => Some(Tok::Eq),
-            '↦' => Some(Tok::MapsTo),
-            ':' => Some(Tok::Colon),
-            _ => None,
-        };
-        if let Some(tok) = single {
-            out.push(tok);
-            i += 1;
-        } else if c.is_whitespace() || c == '·' {
-            i += 1;
-        } else if c == '⁻' && chars.get(i + 1) == Some(&'¹') {
-            out.push(Tok::Inverse);
-            i += 2;
-        } else if c.is_ascii_digit() {
-            let from = i;
-            while i < chars.len() && chars[i].is_ascii_digit() {
-                i += 1;
-            }
-            let digits: String = chars[from..i].iter().collect();
-            out.push(Tok::Num(
-                digits
-                    .parse()
-                    .map_err(|_| "a number is too large".to_string())?,
-            ));
-        } else if start(c) || (c == '∂' && chars.get(i + 1).copied().is_some_and(start)) {
-            let from = i;
-            i += 1;
-            while i < chars.len() && rest(chars[i]) {
-                i += 1;
-            }
-            out.push(Tok::Ident(chars[from..i].iter().collect()));
-        } else {
-            return Err(format!("unexpected character `{c}`"));
-        }
-    }
-    Ok(out)
-}
 
 /// The kind of cell a family is indexed by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,346 +120,386 @@ impl Names {
     }
 }
 
-struct Parser<'a> {
-    toks: &'a [Tok],
-    pos: usize,
-    names: &'a Names,
+fn is_inverse(script: &Script) -> bool {
+    matches!(
+        script,
+        Script::Sup(entries)
+            if matches!(entries.as_slice(), [Written::Negate(one)] if one.integer() == Some(1))
+    )
 }
 
-impl Parser<'_> {
-    fn peek(&self) -> Option<&Tok> {
-        self.toks.get(self.pos)
-    }
-
-    fn eat(&mut self, tok: &Tok) -> bool {
-        let hit = self.peek() == Some(tok);
-        self.pos += usize::from(hit);
-        hit
-    }
-
-    fn expect(&mut self, tok: Tok, what: &str) -> Result<(), String> {
-        if self.eat(&tok) {
-            Ok(())
-        } else {
-            Err(format!("expected {what}"))
+/// The group element a term spells: `1`, a name, an inverse, a product.
+fn read_group(term: &Written) -> Result<GroupTerm, String> {
+    match term {
+        Written::Number(_) if term.integer() == Some(1) => Ok(GroupTerm::One),
+        Written::Name(name) => Ok(GroupTerm::Var(name.to_string())),
+        Written::Paren(inner) if inner.len() == 1 => read_group(&inner[0]),
+        Written::Scripted { base, scripts } if scripts.iter().all(is_inverse) => {
+            let base = read_group(base)?;
+            Ok(scripts.iter().fold(base, |g, _| g.inv()))
         }
+        Written::Product(factors) => read_group_product(factors),
+        Written::Binary {
+            operator: Operator::Dot | Operator::Star,
+            lhs,
+            rhs,
+        } => Ok(read_group(lhs)?.times(read_group(rhs)?)),
+        _ => Err("expected a group element".to_string()),
     }
+}
 
-    fn ident(&mut self, what: &str) -> Result<String, String> {
-        match self.peek() {
-            Some(Tok::Ident(name)) => {
-                let name = name.clone();
-                self.pos += 1;
-                Ok(name)
-            }
-            _ => Err(format!("expected {what}")),
-        }
-    }
+fn read_group_product(factors: &[Written]) -> Result<GroupTerm, String> {
+    let mut factors = factors.iter();
+    let first = read_group(factors.next().ok_or("expected a group element")?)?;
+    factors.try_fold(first, |product, factor| {
+        Ok(product.times(read_group(factor)?))
+    })
+}
 
-    fn word(&mut self, word: &str) -> bool {
-        let hit = matches!(self.peek(), Some(Tok::Ident(w)) if w == word);
-        self.pos += usize::from(hit);
-        hit
-    }
-
-    fn group_atom(&mut self) -> Result<GroupTerm, String> {
-        let mut atom = match self.peek().cloned() {
-            Some(Tok::Num(1)) => {
-                self.pos += 1;
-                GroupTerm::One
+fn read_reference(base: &str, scripts: &[Script], names: &Names) -> Result<Expr, String> {
+    let (mut sup, mut sub) = (None, None);
+    for script in scripts {
+        match script {
+            Script::Sub(_) if sub.is_some() => {
+                return Err(format!("`{base}` has two subscripts"));
             }
-            Some(Tok::Ident(name)) => {
-                self.pos += 1;
-                GroupTerm::Var(name)
+            Script::Sub(entries) => match entries.as_slice() {
+                [Written::Name(cell)] => sub = Some(cell.to_string()),
+                _ => return Err("expected a cell index after `_`".to_string()),
+            },
+            Script::Sup(_) if sup.is_some() => {
+                return Err(format!("`{base}` has two superscripts"));
             }
-            Some(Tok::LParen) => {
-                self.pos += 1;
-                let inner = self.group_product()?;
-                self.expect(Tok::RParen, "`)`")?;
-                inner
-            }
-            // A braced superscript: `A_v^{g h}`.
-            Some(Tok::LBrace) => {
-                self.pos += 1;
-                let inner = self.group_product()?;
-                self.expect(Tok::RBrace, "`}`")?;
-                inner
-            }
-            _ => return Err("expected a group element".to_string()),
-        };
-        while self.eat(&Tok::Inverse) {
-            atom = atom.inv();
-        }
-        Ok(atom)
-    }
-
-    fn group_product(&mut self) -> Result<GroupTerm, String> {
-        let mut product = self.group_atom()?;
-        while matches!(self.peek(), Some(Tok::Num(1) | Tok::Ident(_) | Tok::LParen)) {
-            product = product.times(self.group_atom()?);
-        }
-        Ok(product)
-    }
-
-    /// A name with its decorations: `L₊^g_l`, `A_v^K`, `B_p`, `H`.
-    fn reference(&mut self) -> Result<Expr, String> {
-        let base = self.ident("a name")?;
-        let (mut sup, mut sub) = (None, None);
-        loop {
-            if self.eat(&Tok::Under) {
-                if sub.is_some() {
-                    return Err(format!("`{base}` has two subscripts"));
-                }
-                sub = Some(self.ident("a cell index after `_`")?);
-            } else if self.eat(&Tok::Caret) {
-                if sup.is_some() {
-                    return Err(format!("`{base}` has two superscripts"));
-                }
-                sup = Some(match self.peek().cloned() {
-                    Some(Tok::Ident(name)) if self.names.is_domain(&name) => {
-                        self.pos += 1;
-                        Sup::Label(name)
-                    }
-                    _ => Sup::Arg(self.group_atom()?),
+            Script::Sup(entries) => {
+                sup = Some(match entries.as_slice() {
+                    [Written::Name(name)] if names.is_domain(name) => Sup::Label(name.to_string()),
+                    entries => Sup::Arg(read_group_product(entries)?),
                 });
-            } else {
-                break;
             }
+            Script::Dagger => return Err("expected an operator".to_string()),
         }
-        Ok(Expr::Ref { base, sup, sub })
     }
+    Ok(Expr::Ref {
+        base: base.to_string(),
+        sup,
+        sub,
+    })
+}
 
-    fn binders(&mut self) -> Result<Vec<Binder>, String> {
-        if !self.eat(&Tok::LBrace) {
-            // `Σ_p`
-            return Ok(vec![Binder::Cell {
-                var: self.ident("a summation variable")?,
-                on_boundary: None,
-            }]);
+fn read_binders(entries: &[Written], names: &Names) -> Result<Vec<Binder>, String> {
+    let mut out = Vec::new();
+    for binder in Written::binders(entries) {
+        let mut vars = Vec::new();
+        for variable in &binder.variables {
+            vars.push(
+                variable
+                    .name()
+                    .ok_or("expected a summation variable")?
+                    .to_string(),
+            );
         }
-        let mut out = Vec::new();
-        loop {
-            let mut vars = vec![self.ident("a summation variable")?];
-            while self.eat(&Tok::Comma) {
-                vars.push(self.ident("a summation variable")?);
-            }
-            let inside = if self.eat(&Tok::In) {
-                Some(true)
-            } else if self.eat(&Tok::NotIn) {
-                Some(false)
-            } else {
-                None
-            };
-            match inside {
-                None => out.extend(vars.into_iter().map(|var| Binder::Cell {
+        let (inside, domain) = match binder.range {
+            None => {
+                out.extend(vars.into_iter().map(|var| Binder::Cell {
                     var,
                     on_boundary: None,
-                })),
-                Some(inside) => {
-                    let domain = self.ident("what the sum runs over")?;
-                    if self.names.is_domain(&domain) {
-                        if !inside {
-                            return Err(format!(
-                                "a sum over the complement of `{domain}` is not supported"
-                            ));
-                        }
-                        out.extend(vars.into_iter().map(|var| Binder::Element {
-                            var,
-                            domain: domain.clone(),
-                        }));
-                    } else if self.names.boundary.as_deref() == Some(domain.as_str()) {
-                        out.extend(vars.into_iter().map(|var| Binder::Cell {
-                            var,
-                            on_boundary: Some(inside),
-                        }));
-                    } else if self.names.lattice.as_deref() == Some(domain.as_str()) && inside {
-                        out.extend(vars.into_iter().map(|var| Binder::Cell {
-                            var,
-                            on_boundary: None,
-                        }));
-                    } else {
-                        return Err(format!(
-                            "`{domain}` is not a declared group, subgroup, lattice or boundary"
-                        ));
-                    }
-                }
+                }));
+                continue;
             }
-            if !self.eat(&Tok::Comma) {
-                break;
+            Some((Relation::In, domain)) => (true, domain),
+            Some((Relation::NotIn, domain)) => (false, domain),
+            Some(_) => return Err("expected `}`".to_string()),
+        };
+        let domain = domain.name().ok_or("expected what the sum runs over")?;
+        if names.is_domain(domain) {
+            if !inside {
+                return Err(format!(
+                    "a sum over the complement of `{domain}` is not supported"
+                ));
             }
-        }
-        self.expect(Tok::RBrace, "`}`")?;
-        Ok(out)
-    }
-
-    fn starts_factor(&self) -> bool {
-        match self.peek() {
-            Some(Tok::Ident(w)) => !matches!(w.as_str(), "for" | "and"),
-            Some(Tok::Num(_) | Tok::Bar | Tok::Sigma | Tok::Pi | Tok::LParen | Tok::LBracket) => {
-                true
-            }
-            _ => false,
+            out.extend(vars.into_iter().map(|var| Binder::Element {
+                var,
+                domain: domain.to_string(),
+            }));
+        } else if names.boundary.as_deref() == Some(domain) {
+            out.extend(vars.into_iter().map(|var| Binder::Cell {
+                var,
+                on_boundary: Some(inside),
+            }));
+        } else if names.lattice.as_deref() == Some(domain) && inside {
+            out.extend(vars.into_iter().map(|var| Binder::Cell {
+                var,
+                on_boundary: None,
+            }));
+        } else {
+            return Err(format!(
+                "`{domain}` is not a declared group, subgroup, lattice or boundary"
+            ));
         }
     }
+    Ok(out)
+}
 
-    fn factor(&mut self) -> Result<Expr, String> {
-        match self.peek().cloned() {
-            Some(Tok::Num(k)) => {
-                self.pos += 1;
-                if k == 1 && self.eat(&Tok::Slash) {
-                    self.expect(Tok::Bar, "`|` in `1/|G|`")?;
-                    let name = self.ident("a group or subgroup")?;
-                    if !self.names.is_domain(&name) {
-                        return Err(format!(
-                            "`{name}` in `1/|{name}|` is not a declared group or subgroup"
-                        ));
-                    }
-                    self.expect(Tok::Bar, "`|`")?;
-                    return Ok(Expr::InvCard(name));
-                }
-                Ok(Expr::Num(k))
-            }
-            Some(Tok::Bar) => {
-                self.pos += 1;
-                let ket = self.group_product()?;
-                self.expect(Tok::RAngle, "`⟩`")?;
-                self.expect(Tok::LAngle, "`⟨` (a ket needs its bra)")?;
-                let bra = self.group_product()?;
-                self.expect(Tok::Bar, "`|`")?;
-                Ok(Expr::KetBra(ket, bra))
-            }
-            Some(Tok::Sigma) => {
-                self.pos += 1;
-                self.expect(Tok::Under, "`_` after `Σ`")?;
-                let binders = self.binders()?;
-                let body = self.term()?;
-                Ok(Expr::Sum {
-                    binders,
-                    body: Box::new(body),
-                })
-            }
-            Some(Tok::Pi) => {
-                self.pos += 1;
-                self.expect(Tok::Under, "`_` after `∏`")?;
-                self.expect(Tok::LBrace, "`{`")?;
-                let var = self.ident("an edge variable")?;
-                let outgoing = if self.word("out") {
-                    if !self.word("of") {
-                        return Err("expected `out of`".to_string());
-                    }
-                    true
-                } else if self.word("into") {
-                    false
-                } else {
-                    return Err("a product runs over `l out of v` or `l into v`".to_string());
+/// The factors of a product, through juxtaposition and the product signs.
+fn flatten_product<'t>(term: &'t Written, out: &mut Vec<&'t Written>) {
+    match term {
+        Written::Product(factors) => factors.iter().for_each(|f| flatten_product(f, out)),
+        Written::Binary {
+            operator: Operator::Dot | Operator::Star,
+            lhs,
+            rhs,
+        } => {
+            flatten_product(lhs, out);
+            flatten_product(rhs, out);
+        }
+        other => out.push(other),
+    }
+}
+
+fn read_factors(written: &[&Written], names: &Names, out: &mut Vec<Expr>) -> Result<(), String> {
+    let mut at = 0;
+    while at < written.len() {
+        let factor = written[at];
+        at += 1;
+        out.push(match factor {
+            Written::Number(_) => Expr::Num(factor.integer().ok_or("a number is too large")?),
+            Written::Binary {
+                operator: Operator::Divide,
+                lhs,
+                rhs,
+            } if lhs.integer() == Some(1) => {
+                let mut rest = Vec::new();
+                flatten_product(rhs, &mut rest);
+                let name = match rest.first() {
+                    Some(Written::Norm(inside)) => match inside.as_slice() {
+                        [Written::Name(name)] => name,
+                        _ => return Err("expected a group or subgroup".to_string()),
+                    },
+                    _ => return Err("expected `|` in `1/|G|`".to_string()),
                 };
-                let of = self.ident("a vertex")?;
-                self.expect(Tok::RBrace, "`}`")?;
-                let body = self.factor()?;
-                Ok(Expr::Prod {
-                    var,
-                    outgoing,
-                    of,
-                    body: Box::new(body),
-                })
-            }
-            Some(Tok::LParen) => {
-                self.pos += 1;
-                let inner = self.expr()?;
-                self.expect(Tok::RParen, "`)`")?;
-                Ok(inner)
-            }
-            Some(Tok::LBracket) => {
-                self.pos += 1;
-                let a = self.expr()?;
-                self.expect(Tok::Comma, "`,` in a commutator")?;
-                let b = self.expr()?;
-                self.expect(Tok::RBracket, "`]`")?;
-                Ok(Expr::Commutator(Box::new(a), Box::new(b)))
-            }
-            Some(Tok::Ident(w)) if w == "projector" => {
-                self.pos += 1;
-                let shape = self.word("onto") && self.word("holonomy");
-                if !shape {
-                    return Err("expected `projector onto holonomy(∂p) = 1`".to_string());
+                if !names.is_domain(name) {
+                    return Err(format!(
+                        "`{name}` in `1/|{name}|` is not a declared group or subgroup"
+                    ));
                 }
-                self.expect(Tok::LParen, "`(`")?;
-                let around = self.ident("`∂p`")?;
-                let plaquette = around
-                    .strip_prefix('∂')
-                    .ok_or_else(|| {
-                        "the holonomy is taken around a plaquette: `holonomy(∂p)`".to_string()
-                    })?
-                    .to_string();
-                self.expect(Tok::RParen, "`)`")?;
-                self.expect(Tok::Eq, "`= 1`")?;
-                self.expect(
-                    Tok::Num(1),
-                    "`1` (only the trivial holonomy has a projector here)",
-                )?;
-                Ok(Expr::Holonomy(plaquette))
+                out.push(Expr::InvCard(name.to_string()));
+                read_factors(&rest[1..], names, out)?;
+                continue;
             }
-            Some(Tok::Ident(_)) => self.reference(),
-            _ => Err("expected an operator".to_string()),
+            Written::Braket {
+                bra: None,
+                operator: None,
+                ket: Some(ket),
+            } => {
+                let Some(Written::Braket {
+                    bra: Some(bra),
+                    operator: None,
+                    ket: None,
+                }) = written.get(at)
+                else {
+                    return Err("expected `⟨` (a ket needs its bra)".to_string());
+                };
+                at += 1;
+                Expr::KetBra(read_group_product(ket)?, read_group_product(bra)?)
+            }
+            Written::Big {
+                product: false,
+                binders,
+                body,
+            } => Expr::Sum {
+                binders: read_binders(binders, names)?,
+                body: Box::new(read_term(
+                    body.as_deref().ok_or("expected an operator")?,
+                    names,
+                )?),
+            },
+            Written::Big {
+                product: true,
+                binders,
+                body,
+            } => {
+                let words: Vec<&Written> = binders.iter().flat_map(Written::factors).collect();
+                let (var, outgoing, of) = match words.as_slice() {
+                    [var, out, of, vertex] if out.is_word("out") && of.is_word("of") => {
+                        (var, true, vertex)
+                    }
+                    [var, into, vertex] if into.is_word("into") => (var, false, vertex),
+                    _ => {
+                        return Err("a product runs over `l out of v` or `l into v`".to_string());
+                    }
+                };
+                let mut inside = Vec::new();
+                flatten_product(body.as_deref().ok_or("expected an operator")?, &mut inside);
+                let mut body = Vec::new();
+                read_factors(&inside[..1], names, &mut body)?;
+                out.push(Expr::Prod {
+                    var: var.name().ok_or("expected an edge variable")?.to_string(),
+                    outgoing,
+                    of: of.name().ok_or("expected a vertex")?.to_string(),
+                    body: Box::new(body.pop().ok_or("expected an operator")?),
+                });
+                read_factors(&inside[1..], names, out)?;
+                continue;
+            }
+            Written::Paren(inner) if inner.len() == 1 => read_expr(&inner[0], names)?,
+            Written::Bracket { args, anti: false } => match args.as_slice() {
+                [a, b] => Expr::Commutator(
+                    Box::new(read_expr(a, names)?),
+                    Box::new(read_expr(b, names)?),
+                ),
+                _ => return Err("expected `,` in a commutator".to_string()),
+            },
+            Written::Name(base) => read_reference(base, &[], names)?,
+            Written::Scripted { base, scripts } => match &**base {
+                Written::Name(base) => read_reference(base, scripts, names)?,
+                _ => return Err("expected an operator".to_string()),
+            },
+            _ => return Err("expected an operator".to_string()),
+        });
+    }
+    Ok(())
+}
+
+fn read_term(term: &Written, names: &Names) -> Result<Expr, String> {
+    let mut written = Vec::new();
+    flatten_product(term, &mut written);
+    let mut factors = Vec::new();
+    read_factors(&written, names, &mut factors)?;
+    Ok(if factors.len() == 1 {
+        factors.pop().expect("one factor")
+    } else {
+        Expr::Mul(factors)
+    })
+}
+
+/// The operator expression a term spells.
+pub fn read_expr(term: &Written, names: &Names) -> Result<Expr, String> {
+    fn signed<'t>(term: &'t Written, negative: bool, out: &mut Vec<(bool, &'t Written)>) {
+        match term {
+            Written::Binary {
+                operator: Operator::Add,
+                lhs,
+                rhs,
+            } => {
+                signed(lhs, negative, out);
+                signed(rhs, negative, out);
+            }
+            Written::Binary {
+                operator: Operator::Subtract,
+                lhs,
+                rhs,
+            } => {
+                signed(lhs, negative, out);
+                signed(rhs, !negative, out);
+            }
+            Written::Negate(inner) => signed(inner, !negative, out),
+            other => out.push((negative, other)),
         }
     }
-
-    fn term(&mut self) -> Result<Expr, String> {
-        let mut factors = vec![self.factor()?];
-        while self.starts_factor() {
-            factors.push(self.factor()?);
-        }
-        Ok(if factors.len() == 1 {
-            factors.pop().expect("one factor")
-        } else {
-            Expr::Mul(factors)
-        })
+    let mut written = Vec::new();
+    signed(term, false, &mut written);
+    let mut items = Vec::new();
+    for (negative, term) in written {
+        items.push((negative, read_term(term, names)?));
     }
+    Ok(if items.len() == 1 && !items[0].0 {
+        items.pop().expect("one term").1
+    } else {
+        Expr::Add(items)
+    })
+}
 
-    fn expr(&mut self) -> Result<Expr, String> {
-        let mut negative = self.eat(&Tok::Minus);
-        if !negative {
-            self.eat(&Tok::Plus);
-        }
-        let mut items = Vec::new();
-        loop {
-            items.push((negative, self.term()?));
-            if self.eat(&Tok::Minus) {
-                negative = true;
-            } else if self.eat(&Tok::Plus) {
-                negative = false;
-            } else {
-                break;
+/// The operator the right-hand side of a definition spells.
+pub fn read_body(form: &DefinitionForm, names: &Names) -> Result<Expr, String> {
+    match form {
+        DefinitionForm::Expression(term) => read_expr(term, names),
+        DefinitionForm::Projector { onto, value } => {
+            let around = match applied(onto, "holonomy") {
+                Some([around]) => around.name(),
+                _ => return Err("expected `projector onto holonomy(∂p) = 1`".to_string()),
+            };
+            let plaquette = around
+                .and_then(|name| name.strip_prefix('∂'))
+                .ok_or("the holonomy is taken around a plaquette: `holonomy(∂p)`")?;
+            let projector = Expr::Holonomy(plaquette.to_string());
+            match value {
+                Written::Binary {
+                    operator: Operator::Dot,
+                    lhs,
+                    rhs,
+                } if lhs.integer() == Some(1) => {
+                    Ok(Expr::Mul(vec![projector, read_expr(rhs, names)?]))
+                }
+                _ if value.integer() == Some(1) => Ok(projector),
+                _ => {
+                    Err("expected `1` (only the trivial holonomy has a projector here)".to_string())
+                }
             }
         }
-        Ok(if items.len() == 1 && !items[0].0 {
-            items.pop().expect("one term").1
-        } else {
-            Expr::Add(items)
-        })
+        _ => Err("expected an operator".to_string()),
     }
 }
 
-fn parse_all<T>(
-    toks: &[Tok],
-    names: &Names,
-    f: impl FnOnce(&mut Parser<'_>) -> Result<T, String>,
-) -> Result<T, String> {
-    let mut parser = Parser {
-        toks,
-        pos: 0,
-        names,
+/// The reference the head of a definition or the target of a claim spells.
+fn read_head(term: &Written, names: &Names) -> Result<Expr, String> {
+    match term {
+        Written::Name(base) => read_reference(base, &[], names),
+        Written::Scripted { base, scripts } => match &**base {
+            Written::Name(base) => read_reference(base, scripts, names),
+            _ => Err("expected the name of an operator".to_string()),
+        },
+        _ => Err("expected the name of an operator".to_string()),
+    }
+}
+
+fn collect_names(term: &Written, out: &mut BTreeSet<String>) {
+    if let Written::Name(name) | Written::Word(name) = term {
+        out.insert(name.to_string());
+    }
+    for part in term.parts() {
+        collect_names(part, out);
+    }
+}
+
+/// `n_a(K)`: the multiplicity of the anyon `a` in the boundary algebra of `K`.
+fn multiplicity<'t>(term: &'t Written, anyon: &str) -> Option<&'t str> {
+    let Written::Apply {
+        head,
+        square: false,
+        args,
+    } = term
+    else {
+        return None;
     };
-    let value = f(&mut parser)?;
-    if parser.pos != toks.len() {
-        return Err("unexpected trailing input".to_string());
+    let Written::Scripted { base, scripts } = &**head else {
+        return None;
+    };
+    let indexed = matches!(
+        scripts.as_slice(),
+        [Script::Sub(entries)] if matches!(entries.as_slice(), [index] if index.is_name(anyon))
+    );
+    match args.as_slice() {
+        [subgroup] if base.is_name("n") && indexed => subgroup.name(),
+        _ => None,
     }
-    Ok(value)
 }
 
-/// Parse an operator expression.
-pub fn parse_expr(text: &str, names: &Names) -> Result<Expr, String> {
-    parse_all(&tokenize(text)?, names, |p| p.expr())
+/// Whether a term is `Σ_a n_a(K) n_a(K′)` for the two given subgroups.
+fn is_boundary_pairing(term: &Written, first: &str, second: &str) -> bool {
+    let Written::Big {
+        product: false,
+        binders,
+        body: Some(body),
+    } = term
+    else {
+        return false;
+    };
+    let ([binder], [left, right]) = (binders.as_slice(), body.factors()) else {
+        return false;
+    };
+    binder.name().is_some_and(|anyon| {
+        multiplicity(left, anyon) == Some(first) && multiplicity(right, anyon) == Some(second)
+    })
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1706,7 +1656,9 @@ impl GaugeProgram {
     }
 
     /// Run every instance check and record the outcome on the claims.
-    pub fn verify(&mut self) {
+    /// Check every claim on every instance; a claim of statement `items[i]` that the edit
+    /// did not reach keeps its previous outcome.
+    pub(crate) fn verify(&mut self, steps: &mut ModelSteps, items: &[Option<ItemId>]) {
         let bases: Vec<Basis> = self.claims.iter().map(|(c, _)| self.rule_for(c)).collect();
         for ((_, report), basis) in self.claims.iter_mut().zip(bases) {
             report.basis = basis;
@@ -1718,6 +1670,22 @@ impl GaugeProgram {
         let smallest = GaugeLattice::cylinder(1, 1);
         let mut outcomes: Vec<(Vec<String>, Option<String>)> =
             vec![(Vec::new(), None); self.claims.len()];
+        let mut keys = Vec::with_capacity(self.claims.len());
+        for (index, (claim, _)) in self.claims.iter().enumerate() {
+            let item = items.get(index).copied().flatten();
+            let nth = items[..index].iter().filter(|i| **i == item).count();
+            let stamp = self.inputs_of(claim);
+            let reads: Vec<ItemId> = item.into_iter().collect();
+            let recalled =
+                item.and_then(|_| steps.recall(("gauge", item, nth), &reads, false, &stamp));
+            keys.push(match recalled {
+                Some(outcome) => {
+                    outcomes[index] = outcome;
+                    None
+                }
+                None => Some((("gauge", item, nth), stamp)),
+            });
+        }
         for name in &self.instances {
             let Some(group) = FinGroup::named(name) else {
                 continue;
@@ -1732,7 +1700,7 @@ impl GaugeProgram {
                     .map_err(|diag| diag.message.clone())
             };
             for (index, (claim, _)) in self.claims.iter().enumerate() {
-                if outcomes[index].1.is_some() {
+                if keys[index].is_none() || outcomes[index].1.is_some() {
                     continue;
                 }
                 let mut done = BTreeSet::new();
@@ -1876,6 +1844,11 @@ impl GaugeProgram {
                 }
             }
         }
+        for (key, outcome) in keys.into_iter().zip(&outcomes) {
+            if let Some((key, stamp)) = key {
+                steps.record(key, stamp, outcome);
+            }
+        }
         for ((_, report), (verified, failure)) in self.claims.iter_mut().zip(outcomes) {
             report.verified = verified;
             if let Some(reason) = failure {
@@ -1893,6 +1866,58 @@ impl GaugeProgram {
                 report.failure = Some(message);
             }
         }
+    }
+
+    /// Everything checking `claim` reads: the claim, the instances, the declared names
+    /// and actions, the name of every operator, which fixes what a reference finds, and
+    /// the operators it reaches through its targets and the references of their bodies.
+    fn inputs_of(&self, claim: &Claim) -> String {
+        fn bases(expr: &Expr, out: &mut Vec<String>) {
+            match expr {
+                Expr::Ref { base, .. } => out.push(base.clone()),
+                Expr::Sum { body, .. } | Expr::Prod { body, .. } => bases(body, out),
+                Expr::Mul(items) => items.iter().for_each(|e| bases(e, out)),
+                Expr::Add(items) => items.iter().for_each(|(_, e)| bases(e, out)),
+                Expr::Commutator(a, b) => {
+                    bases(a, out);
+                    bases(b, out);
+                }
+                Expr::Num(_) | Expr::InvCard(_) | Expr::KetBra(..) | Expr::Holonomy(_) => {}
+            }
+        }
+        let mut pending: Vec<usize> = match claim {
+            Claim::Property { target, .. } | Claim::Representation { target } => vec![*target],
+            Claim::TermsCommute { hamiltonian } | Claim::CylinderDimension { hamiltonian } => {
+                vec![*hamiltonian]
+            }
+            Claim::Condenses {
+                hamiltonian,
+                family,
+                ..
+            } => std::iter::once(*hamiltonian).chain(*family).collect(),
+        };
+        let mut reached = BTreeSet::new();
+        while let Some(index) = pending.pop() {
+            let Some(def) = self.defs.get(index) else {
+                continue;
+            };
+            if !reached.insert(index) {
+                continue;
+            }
+            let mut named = Vec::new();
+            bases(&def.body, &mut named);
+            pending.extend((0..self.defs.len()).filter(|j| named.contains(&self.defs[*j].base)));
+        }
+        let directory: Vec<_> = self
+            .defs
+            .iter()
+            .map(|d| (&d.base, &d.sup, &d.cell, d.boundary_only))
+            .collect();
+        let bodies: Vec<_> = reached.iter().map(|i| (i, &self.defs[*i].body)).collect();
+        format!(
+            "{claim:?}{:?}{:?}{}{:?}{:?}{directory:?}{bodies:?}",
+            self.instances, self.names, self.has_dof, self.topo, self.bulk_actions
+        )
     }
 
     /// The subgroup parameters an expression mentions.
@@ -2117,133 +2142,116 @@ impl GaugeProgram {
 // Reading the program
 // ---------------------------------------------------------------------------------------
 
-fn squash(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn strip_comment(text: &str) -> String {
-    text.lines()
-        .map(|l| l.split("--").next().unwrap_or(""))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// Whether a `theorem` statement is about lattice operators of this program: its
-/// quantifier lists declared names without kinds (`for all G, K : …`).
-pub fn inherited_quantifier(
-    text: &str,
-    declared: &[String],
-) -> Option<(Option<String>, Vec<String>, String)> {
-    let body = squash(&strip_comment(text));
-    let body = body.strip_prefix("theorem")?.trim();
-    let (name, rest) = match body.split_once("for all ") {
-        Some((head, rest)) => {
-            let head = head.trim().trim_end_matches(':').trim();
-            ((!head.is_empty()).then(|| head.to_string()), rest)
-        }
-        None => return None,
-    };
-    let (names, statement) = rest.split_once(':')?;
-    let names: Vec<String> = names.split(',').map(|n| n.trim().to_string()).collect();
-    if names.is_empty() || names.iter().any(|n| !declared.contains(n)) {
-        return None;
-    }
-    // `for all G : finite group, …` gives the kinds itself.
-    let statement = statement.trim();
-    if ["finite group", "subgroup of ", "2-cocycle"]
-        .iter()
-        .any(|kind| statement.starts_with(kind))
-    {
-        return None;
-    }
-    Some((name, names, statement.trim().to_string()))
-}
-
 /// Read the lattice model of a program whose group is a parameter.
-pub fn elaborate(root: &SyntaxNode, file: FileId) -> GaugeProgram {
+pub(crate) fn elaborate(declared: &HirModule, steps: &mut ModelSteps) -> GaugeProgram {
     let mut groups = Vec::new();
     let mut subgroups = Vec::new();
     let mut instance = None;
-    for stmt in root
-        .children()
-        .iter()
-        .filter(|s| s.kind() == SyntaxKind::GivenStmt)
-    {
-        let text = squash(&strip_comment(&stmt.trimmed_text()));
-        let Some((names, kind)) = text.strip_prefix("given ").and_then(|s| s.split_once(':'))
-        else {
-            continue;
-        };
-        let names = names
-            .split(',')
-            .map(str::trim)
-            .filter(|n| !n.is_empty())
-            .map(str::to_owned);
-        if kind.trim() == "finite group" {
-            groups.extend(names);
-        } else if let Some(value) = kind
-            .trim()
-            .strip_prefix("finite group")
-            .and_then(|k| k.trim_start().strip_prefix('='))
-        {
-            instance = Some(value.trim().to_owned());
-            groups.extend(names);
-        } else if let Some(group) = kind.trim().strip_prefix("subgroup of ") {
-            subgroups.extend(names.map(|n| (n, group.trim().to_owned())));
+    let mut oriented = false;
+    for (decl, span) in declared.givens() {
+        let names = decl.names.iter().map(SmolStr::to_string);
+        match &decl.identity {
+            GivenIdentity::FiniteGroup { instance: fixed } => {
+                if let Some(factors) = fixed {
+                    instance = Some((GivenIdentity::topo_group_name(factors).to_string(), span));
+                }
+                groups.extend(names);
+            }
+            GivenIdentity::Subgroup { of } => {
+                subgroups.extend(names.map(|n| (n, of.to_string())));
+            }
+            GivenIdentity::Lattice(spec) => oriented |= spec.oriented,
+            _ => {}
         }
     }
-    if groups.is_empty()
-        && root
-            .children()
-            .iter()
-            .any(|s| s.kind() == SyntaxKind::GivenStmt && s.trimmed_text().contains("oriented"))
-    {
-        for stmt in root.children() {
-            let text = stmt.trimmed_text();
-            let Some((_, rhs)) = text.split_once('≔').or_else(|| text.split_once(":=")) else {
-                continue;
-            };
-            if let Some(name) = rhs
-                .trim()
-                .strip_prefix("gauge ")
-                .and_then(|s| s.split_once(" in "))
-                .map(|(g, _)| g.trim())
+    if groups.is_empty() && oriented {
+        for (item, span) in declared.statements() {
+            if let Item::Define(decl) = item
+                && let DefinitionForm::Expression(body) = &decl.form
+                && let Some([symmetry, ..]) = construction(body, "gauge")
+                && let Some(name) = symmetry.name()
                 && FinGroup::named(name).is_some()
             {
                 groups.push(name.to_owned());
-                instance = Some(name.to_owned());
+                instance = Some((name.to_owned(), span));
                 break;
             }
         }
     }
-    analyze_instance(root, file, &groups, &subgroups, instance)
+    analyze_instance(declared, &groups, &subgroups, instance, steps)
 }
 
-pub fn analyze(
-    root: &SyntaxNode,
-    file: FileId,
-    groups: &[String],
-    subgroups: &[(String, String)],
-) -> GaugeProgram {
-    analyze_instance(root, file, groups, subgroups, None)
+fn error(code: DiagCode, span: Span, message: String) -> Diagnostic {
+    Diagnostic::error(code, message).with_primary_label(span, "here")
 }
 
-fn analyze_instance(
-    root: &SyntaxNode,
-    file: FileId,
+/// Every name the program writes, which a generated definition must not take.
+fn written_names(declared: &HirModule) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for (item, _) in declared.statements() {
+        match item {
+            Item::Given(decl) => names.extend(decl.names.iter().map(SmolStr::to_string)),
+            Item::Define(decl) => {
+                for head in &decl.heads {
+                    collect_names(head, &mut names);
+                }
+                collect_names(&decl.form.written(), &mut names);
+            }
+            Item::Claim(decl) => {
+                for clause in &decl.clauses {
+                    match clause {
+                        ClaimKind::Property { targets, .. } => {
+                            for target in targets {
+                                collect_names(target, &mut names);
+                            }
+                        }
+                        ClaimKind::Representation { family, .. } => {
+                            collect_names(family, &mut names);
+                        }
+                        ClaimKind::Commutation { of, under } => {
+                            names.insert(of.to_string());
+                            names.extend(under.iter().map(SmolStr::to_string));
+                        }
+                        ClaimKind::CylinderSpace { under, .. }
+                        | ClaimKind::Condenses { under, .. } => {
+                            names.extend(under.iter().map(SmolStr::to_string));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Item::Theorem(theorem) => {
+                for claim in theorem.claims() {
+                    for equation in &claim.conclusions {
+                        collect_names(&equation.lhs, &mut names);
+                        collect_names(&equation.rhs, &mut names);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
+/// The program read from the declarations other than claims, checks and theorems; a
+/// step over all of them, since a definition takes the generated names and the operator
+/// indices the earlier ones leave.
+fn read_declarations(
+    declared: &HirModule,
     groups: &[String],
     subgroups: &[(String, String)],
-    instance: Option<String>,
+    instance: &Option<(String, Span)>,
 ) -> GaugeProgram {
     let mut program = GaugeProgram::default();
     let Some(group) = groups.first() else {
         return program;
     };
-    if let Some(name) = &instance {
+    if let Some((name, origin)) = instance {
         if FinGroup::named(name).is_none() {
             program.diagnostics.push(
                 Diagnostic::error(DiagCode::E0370, format!("unknown finite group {name}"))
-                    .with_primary_label(root.span(file), "group declaration"),
+                    .with_primary_label(*origin, "group declaration"),
             );
         } else {
             program.instances.push(name.clone());
@@ -2255,137 +2263,105 @@ fn analyze_instance(
         .filter(|(_, of)| of == group)
         .map(|(n, _)| n.clone())
         .collect();
-    let error = |code: DiagCode, span: Span, message: String| {
-        Diagnostic::error(code, message).with_primary_label(span, "here")
-    };
-    let statements = root.children();
 
-    // Declarations.
-    let mut unknown_kinds: Vec<(Span, String, String)> = Vec::new();
-    for stmt in &statements {
-        if stmt.kind() != SyntaxKind::GivenStmt {
-            continue;
-        }
-        let span = stmt.span(file);
-        let text = squash(&strip_comment(&stmt.trimmed_text()));
-        let Some(rest) = text.strip_prefix("given ") else {
-            continue;
-        };
-        // `given Λ : oriented square lattice on a half-plane, ∂Λ : boundary of Λ at y = 0`
-        for part in rest.split(", ") {
-            let Some((name, kind)) = part.split_once(" : ") else {
-                continue;
-            };
-            let (name, kind) = (name.trim(), kind.trim());
-            if kind.contains("lattice") {
-                if !kind.split_whitespace().any(|w| w == "oriented") {
-                    program.diagnostics.push(
-                        error(
-                            DiagCode::E0370,
+    let mut unknown_kinds: Vec<(Span, String, &'static str)> = Vec::new();
+    for (decl, span) in declared.givens() {
+        for name in &decl.names {
+            match &decl.identity {
+                GivenIdentity::Lattice(spec) => {
+                    if !spec.oriented {
+                        program.diagnostics.push(
+                            error(
+                                DiagCode::E0370,
+                                span,
+                                format!("the lattice `{name}` carries `Qudit<{group}>` on its edges and needs an orientation"),
+                            )
+                            .with_help(format!("write `given {name} : oriented square lattice …`"))
+                            .with_note("for a non-abelian group, reversing an edge inverts its label"),
+                        );
+                    }
+                    program.names.lattice = Some(name.to_string());
+                }
+                GivenIdentity::Boundary { host, .. } => {
+                    if program.names.lattice.as_deref() != Some(host.as_str()) {
+                        program.diagnostics.push(error(
+                            DiagCode::E0101,
                             span,
-                            format!("the lattice `{name}` carries `Qudit<{group}>` on its edges and needs an orientation"),
-                        )
-                        .with_help(format!("write `given {name} : oriented square lattice …`"))
-                        .with_note("for a non-abelian group, reversing an edge inverts its label"),
-                    );
+                            format!("`{host}` is not a declared lattice"),
+                        ));
+                    }
+                    program.names.boundary = Some(name.to_string());
                 }
-                program.names.lattice = Some(name.to_string());
-            } else if let Some(of) = kind.strip_prefix("boundary of ") {
-                let lattice = of.split_whitespace().next().unwrap_or("");
-                if program.names.lattice.as_deref() != Some(lattice) {
-                    program.diagnostics.push(error(
-                        DiagCode::E0101,
-                        span,
-                        format!("`{lattice}` is not a declared lattice"),
-                    ));
+                GivenIdentity::EdgeBasis {
+                    group: declared, ..
+                } => {
+                    if declared != group {
+                        program.diagnostics.push(
+                            error(
+                                DiagCode::E0370,
+                                span,
+                                format!(
+                                    "`{declared}` in the edge space is not a declared finite group"
+                                ),
+                            )
+                            .with_help(format!("write `given {declared} : finite group`")),
+                        );
+                    }
+                    program.has_dof = true;
                 }
-                program.names.boundary = Some(name.to_string());
-            } else if let Some(algebra) = kind.strip_prefix("basis of ") {
-                // `|g⟩ : basis of ℂ[G] on edges(Λ) for g ∈ G`
-                let declared = algebra
-                    .split_once('[')
-                    .and_then(|(_, r)| r.split_once(']'))
-                    .map(|(g, _)| g.trim());
-                if declared != Some(group.as_str()) {
-                    program.diagnostics.push(
-                        error(
-                            DiagCode::E0370,
+                GivenIdentity::Qudit {
+                    group: declared, ..
+                } => {
+                    if declared != group {
+                        program.diagnostics.push(
+                            error(
+                                DiagCode::E0370,
+                                span,
+                                format!(
+                                    "`{declared}` in `Qudit<{declared}>` is not a declared finite group"
+                                ),
+                            )
+                            .with_help(format!("write `given {declared} : finite group`")),
+                        );
+                    }
+                    program.has_dof = true;
+                }
+                GivenIdentity::TopoOrder { group: of, .. } => {
+                    let of = GivenIdentity::topo_group_name(of);
+                    if of == group.as_str() {
+                        program.topo = Some((name.to_string(), of.to_string()));
+                    } else {
+                        program.diagnostics.push(error(
+                            DiagCode::E0101,
                             span,
                             format!(
-                                "`{}` in the edge space is not a declared finite group",
-                                declared.unwrap_or(algebra)
+                                "`{name}` is not the quantum double `D({group})` of the declared group"
                             ),
-                        )
-                        .with_help(format!(
-                            "write `given {} : finite group`",
-                            declared.unwrap_or("G")
-                        )),
-                    );
+                        ));
+                    }
                 }
-                program.has_dof = true;
-            } else if let Some(space) = kind.strip_prefix("Qudit<") {
-                let declared = space.split('>').next().unwrap_or("").trim();
-                if declared != group {
-                    program.diagnostics.push(
-                        error(
-                            DiagCode::E0370,
-                            span,
-                            format!(
-                                "`{declared}` in `Qudit<{declared}>` is not a declared finite group"
-                            ),
-                        )
-                        .with_help(format!("write `given {declared} : finite group`")),
-                    );
-                }
-                program.has_dof = true;
-            } else if let Some(order) = kind.strip_prefix("topological order ") {
-                let of = order
-                    .trim()
-                    .strip_prefix("D(")
-                    .and_then(|g| g.strip_suffix(')'))
-                    .map(str::trim);
-                match of {
-                    Some(g) if g == group => program.topo = Some((name.to_string(), g.to_string())),
-                    _ => program.diagnostics.push(error(
-                        DiagCode::E0101,
-                        span,
-                        format!(
-                            "`{}` is not the quantum double `D({group})` of the declared group",
-                            order.trim()
-                        ),
-                    )),
-                }
-            } else if !kind.starts_with("finite group")
-                && !kind.starts_with("subgroup of ")
-                && !kind.starts_with("unknown coefficients of ")
-            {
-                unknown_kinds.push((span, name.to_string(), kind.to_string()));
+                GivenIdentity::FiniteGroup { .. }
+                | GivenIdentity::Subgroup { .. }
+                | GivenIdentity::RibbonCoefficients { .. } => {}
+                other => unknown_kinds.push((span, name.to_string(), other.noun())),
             }
         }
     }
 
-    let reserved: BTreeSet<String> = root
-        .descendants_tokens()
-        .into_iter()
-        .map(|t| t.text().to_owned())
-        .collect();
+    let reserved = written_names(declared);
     let mut orders = crate::cohomology_model::Context::default();
-    let mut matter = std::collections::BTreeMap::new();
-    let fixed_group = instance.as_deref().and_then(FinGroup::named);
+    let mut matter: BTreeMap<String, Written> = BTreeMap::new();
+    let fixed_group = instance
+        .as_ref()
+        .and_then(|(name, _)| FinGroup::named(name));
     if let Some(g) = &fixed_group {
         orders.groups.insert(group.clone(), g.clone());
     }
-    // Definitions, in order: a definition may use the ones before it.
-    for stmt in &statements {
-        if stmt.kind() != SyntaxKind::DefineStmt {
-            continue;
-        }
-        let span = stmt.span(file);
-        let text = squash(&strip_comment(&stmt.trimmed_text()));
-        let Some(rest) = text.strip_prefix("define ") else {
+    for (item, span) in declared.statements() {
+        let Item::Define(decl) = item else {
             continue;
         };
-        let Some((head, body)) = rest.split_once('≔').or_else(|| rest.split_once(":=")) else {
+        let [head] = decl.heads.as_slice() else {
             program.diagnostics.push(error(
                 DiagCode::E0002,
                 span,
@@ -2393,80 +2369,73 @@ fn analyze_instance(
             ));
             continue;
         };
-        let (head, body) = (head.trim(), body.trim());
-        let result = if matter.contains_key(head)
-            || orders.orders.contains_key(head)
-            || orders.algebras.contains_key(head)
-            || program.defs.iter().any(|d| d.base == head)
+        let name = head.to_string();
+        let body = match &decl.form {
+            DefinitionForm::Expression(body) => Some(body),
+            _ => None,
+        };
+        let names_order = |body: &Written| {
+            construction(body, "stack").is_some()
+                || construction(body, "condense").is_some()
+                || applied(body, "D").is_some()
+                || matches!(
+                    body,
+                    Written::Binary {
+                        operator: Operator::BoxTimes,
+                        ..
+                    }
+                )
+                || body
+                    .name()
+                    .is_some_and(|known| orders.orders.contains_key(known))
+        };
+        let result = if matter.contains_key(&name)
+            || orders.orders.contains_key(&name)
+            || orders.algebras.contains_key(&name)
+            || program.defs.iter().any(|d| d.base == name)
         {
-            Err((DiagCode::E0101, format!("duplicate definition {head}")))
-        } else if body.starts_with("𝒜(") || body.starts_with("Fun(") {
-            let expr: String = body.chars().filter(|c| !c.is_whitespace()).collect();
-            orders.algebras.insert(head.into(), expr);
+            Err((DiagCode::E0101, format!("duplicate definition {name}")))
+        } else if let Some(body) =
+            body.filter(|b| applied(b, "𝒜").is_some() || applied(b, "Fun").is_some())
+        {
+            orders.algebras.insert(name.clone(), body.clone());
             Ok(())
-        } else if body.starts_with("paramagnet on vertices(") {
-            if program
-                .names
-                .lattice
-                .as_ref()
-                .is_some_and(|l| body == format!("paramagnet on vertices({l})"))
-            {
-                matter.insert(head.to_owned(), body.to_owned());
-                Ok(())
-            } else {
-                Err((
+        } else if let Some(body) = body.filter(|b| construction(b, "paramagnet").is_some()) {
+            match vertex_construction(body) {
+                Some((false, site)) if program.names.lattice.as_deref() == Some(site) => {
+                    matter.insert(name.clone(), body.clone());
+                    Ok(())
+                }
+                _ => Err((
                     DiagCode::E0101,
                     "paramagnet requires vertices of the declared lattice".into(),
-                ))
+                )),
             }
-        } else if body.starts_with("stack(")
-            || body.starts_with("condense ")
-            || body.contains('⊠')
-            || body.starts_with("D(")
-            || orders.orders.contains_key(body)
-        {
-            stmt.children()
-                .last()
-                .ok_or_else(|| "missing order".to_string())
-                .and_then(|rhs| orders.order(rhs))
+        } else if let Some(body) = body.filter(|b| names_order(b)) {
+            orders
+                .order(body)
                 .map(|order| {
-                    orders.orders.insert(head.to_owned(), order);
+                    orders.orders.insert(name.clone(), order);
                 })
                 .map_err(|msg| (DiagCode::E0101, msg))
         } else {
-            let expanded = body
-                .strip_prefix("gauge ")
-                .and_then(|s| s.split_once(" in "))
-                .and_then(|(g, m)| {
-                    matter
-                        .get(m.trim_matches(['(', ')']))
-                        .map(|m| format!("gauge {g} in ({m})"))
-                });
             program
-                .define_surface(
-                    head,
-                    expanded.as_deref().unwrap_or(body),
-                    span,
-                    &reserved,
-                    &orders,
-                )
+                .define_surface(decl, span, &reserved, &orders, &matter)
                 .and_then(|()| {
-                    if program.bulk_actions.contains_key(head)
+                    if program.bulk_actions.contains_key(&name)
                         && let Some(g) = &fixed_group
                     {
                         let order = weyl_types::modular_order::ModularOrder::double(g.clone())
                             .map_err(|msg| (DiagCode::E0101, msg))?;
-                        orders.orders.insert(head.to_owned(), order);
+                        orders.orders.insert(name.clone(), order);
                     }
                     Ok(())
                 })
         };
         if let Err((code, msg)) = result {
-            program.diagnostics.push(error(
-                code,
-                span,
-                format!("in `define {}`: {msg}", head.trim()),
-            ));
+            program
+                .diagnostics
+                .push(error(code, span, format!("in `define {name}`: {msg}")));
         }
     }
     program.orders = orders.orders;
@@ -2483,235 +2452,122 @@ fn analyze_instance(
         );
     }
 
-    // A program with a lattice model over a group parameter is read by this module
-    // alone, so everything in it has to be understood here.
     program.active = program.has_dof || program.names.lattice.is_some() || !program.defs.is_empty();
     if program.active {
         for (span, name, kind) in unknown_kinds {
             program.diagnostics.push(error(
                 DiagCode::E0101,
                 span,
-                format!("`{name} : {kind}` is not a kind a model over the group parameter `{group}` uses"),
+                format!(
+                    "`{name}` is {kind}, not a kind a model over the group parameter `{group}` uses"
+                ),
             ));
         }
-        for stmt in &statements {
-            let what = match stmt.kind() {
-                SyntaxKind::ExpandStmt => "expand",
-                SyntaxKind::EstimateStmt => "estimate",
-                SyntaxKind::CompareStmt => "compare",
-                SyntaxKind::RequireStmt => "require",
+        for (item, span) in declared.statements() {
+            let what = match item {
+                Item::Expand(_) => "expand",
+                Item::Estimate(_) => "estimate",
+                Item::Compare(_) => "compare",
+                Item::Require(_) => "require",
                 _ => continue,
             };
             program.diagnostics.push(error(
                 DiagCode::E0002,
-                stmt.span(file),
+                span,
                 format!("`{what}` is not available in a model over the group parameter `{group}`"),
             ));
         }
     }
+    program
+}
 
-    // Claims and checks.
-    for stmt in &statements {
-        let span = stmt.span(file);
-        let text = squash(&strip_comment(&stmt.trimmed_text()));
-        match stmt.kind() {
-            SyntaxKind::ClaimStmt if program.active => {
-                let Some(rest) = text.strip_prefix("claim ") else {
-                    continue;
-                };
-                for part in rest.split(" and ") {
-                    let part = part.trim().trim_end_matches(',').trim();
-                    if part.is_empty() {
-                        continue;
-                    }
-                    match program.parse_claim(part) {
-                        Ok(claims) => {
-                            for claim in claims {
-                                // A claim about several operators is one claim for each.
-                                let text = match &claim {
-                                    Claim::Property { target, property } => format!(
-                                        "{} : {}",
-                                        program.defs[*target].head(),
-                                        match property {
-                                            Property::Unitary => "unitary",
-                                            Property::Projector => "projector",
-                                            Property::Hermitian => "hermitian",
-                                        }
-                                    ),
-                                    _ => part.to_string(),
-                                };
-                                program.claims.push((
-                                    claim,
-                                    ClaimReport {
-                                        text,
-                                        basis: Basis::InstancesOnly,
-                                        verified: Vec::new(),
-                                        failure: None,
-                                        span,
-                                    },
-                                ));
-                            }
+/// Whether the declarations step of the program reads `item`.
+fn declares(item: &Item) -> bool {
+    !matches!(item, Item::Claim(_) | Item::Check(_) | Item::Theorem(_))
+}
+
+fn analyze_instance(
+    declared: &HirModule,
+    groups: &[String],
+    subgroups: &[(String, String)],
+    instance: Option<(String, Span)>,
+    steps: &mut ModelSteps,
+) -> GaugeProgram {
+    let reads: Vec<ItemId> = declared
+        .items
+        .iter()
+        .filter(|(_, item)| declares(item))
+        .map(|(id, _)| id)
+        .collect();
+    let stamp = format!(
+        "{reads:?}{:?}{groups:?}{subgroups:?}{instance:?}",
+        written_names(declared)
+    );
+    let mut program = steps.step(("gauge", None, 0), &reads, true, stamp, || {
+        read_declarations(declared, groups, subgroups, &instance)
+    });
+    let Some(group) = groups.first() else {
+        return program;
+    };
+    let fixed_group = instance
+        .as_ref()
+        .and_then(|(name, _)| FinGroup::named(name));
+    if program.active {
+        for (item, span) in declared.statements() {
+            let Item::Claim(decl) = item else {
+                continue;
+            };
+            for clause in &decl.clauses {
+                match program.read_claim(clause) {
+                    Ok(claims) => {
+                        for claim in claims {
+                            let text = match &claim {
+                                Claim::Property { target, property } => format!(
+                                    "{} : {}",
+                                    program.defs[*target].head(),
+                                    match property {
+                                        Property::Unitary => "unitary",
+                                        Property::Projector => "projector",
+                                        Property::Hermitian => "hermitian",
+                                    }
+                                ),
+                                _ => clause.to_string(),
+                            };
+                            program.claims.push((
+                                claim,
+                                ClaimReport {
+                                    text,
+                                    basis: Basis::InstancesOnly,
+                                    verified: Vec::new(),
+                                    failure: None,
+                                    span,
+                                },
+                            ));
                         }
-                        Err((code, reason)) => program.diagnostics.push(error(
-                            code,
-                            span,
-                            format!("in claim `{part}`: {reason}"),
-                        )),
                     }
+                    Err((code, reason)) => program.diagnostics.push(error(
+                        code,
+                        span,
+                        format!("in claim `{clause}`: {reason}"),
+                    )),
                 }
             }
-            SyntaxKind::CheckStmt if program.active => {
-                let Some(rest) = text.strip_prefix("check ") else {
-                    continue;
-                };
-                let Some(spec) = rest.strip_prefix("all claims for ") else {
-                    program.diagnostics.push(error(
-                        DiagCode::E0002,
-                        span,
-                        "in a model over a group parameter, write `check all claims for G = S₃`"
-                            .to_string(),
-                    ));
-                    continue;
-                };
-                let mut found = false;
-                for clause in spec.split(", ") {
-                    let clause = clause.trim();
-                    if let Some(name) = clause.strip_prefix(&format!("{group} = ")) {
-                        program.instances.push(name.trim().to_string());
-                        found = true;
-                    } else if let Some(list) = clause.strip_prefix(&format!("{group} ∈ ")) {
-                        let inside = list.trim().trim_start_matches('{').trim_end_matches('}');
-                        program.instances.extend(
-                            inside
-                                .split(',')
-                                .map(|n| n.trim().to_string())
-                                .filter(|n| !n.is_empty()),
-                        );
-                        found = true;
-                    } else if program
-                        .names
-                        .subgroups
-                        .iter()
-                        .any(|k| clause.starts_with(&format!("{k} ∈ subgroups(")))
-                    {
-                        // Every subgroup is checked; nothing to narrow.
-                    } else if !clause.is_empty()
-                        && !clause.starts_with('}')
-                        && !clause.contains('}')
-                    {
-                        program.diagnostics.push(error(
-                            DiagCode::E0002,
-                            span,
-                            format!("`{clause}` does not name an instance"),
-                        ));
-                    }
-                }
-                if !found {
-                    program.diagnostics.push(error(
-                        DiagCode::E0002,
-                        span,
-                        format!("the check names no instance of `{group}`"),
-                    ));
-                }
-                if let Some(bad) = program
-                    .instances
-                    .iter()
-                    .find(|n| FinGroup::named(n).is_none())
-                {
-                    program.diagnostics.push(error(
-                        DiagCode::E0002,
-                        span,
-                        format!("`{bad}` is not a known finite group"),
-                    ));
-                    program.instances.retain(|n| FinGroup::named(n).is_some());
-                }
-            }
-            SyntaxKind::TheoremStmt if program.active => {
-                let mut declared = vec![group.clone()];
-                declared.extend(program.names.subgroups.iter().cloned());
-                let raw = strip_comment(&stmt.trimmed_text());
-                let Some((name, _, _)) = inherited_quantifier(&raw, &declared) else {
-                    continue;
-                };
-                // The statement runs to the `falsify` clause.
-                let body = squash(&raw);
-                let statement = body.split_once(':').map_or("", |(_, r)| r);
-                let statement = match name {
-                    // `theorem name: for all G, K : statement`
-                    Some(_) => statement.split_once(':').map_or("", |(_, r)| r),
-                    None => statement,
-                };
-                let (statement, falsify) = match statement.split_once(" falsify on ") {
-                    Some((s, f)) => (s.trim(), Some(f.trim())),
-                    None => (statement.trim(), None),
-                };
-                let Some((lhs, rhs)) = statement.rsplit_once('=') else {
-                    continue;
-                };
-                let parsed = (|| -> Result<OpTheorem, String> {
-                    let lhs = parse_expr(lhs, &program.names)?;
-                    let rhs = match rhs.trim() {
-                        "0" => None,
-                        other => Some(parse_expr(other, &program.names)?),
-                    };
-                    let mut cells = Vec::new();
-                    let mut elems = Vec::new();
-                    program.free(&lhs, &mut cells, &mut elems);
-                    if let Some(rhs) = &rhs {
-                        program.free(rhs, &mut cells, &mut elems);
-                    }
-                    let mut scope: Vec<(String, CellKind)> =
-                        cells.iter().map(|(v, k, _)| (v.clone(), *k)).collect();
-                    program.resolve(&lhs, &mut elems.clone(), &mut scope, false)?;
-                    if let Some(rhs) = &rhs {
-                        program.resolve(rhs, &mut elems.clone(), &mut scope, false)?;
-                    }
-                    let falsify = match falsify {
-                        None => Vec::new(),
-                        Some(f) => {
-                            let inside = f
-                                .strip_prefix(&format!("{group} ∈ "))
-                                .map(|l| l.trim().trim_start_matches('{').trim_end_matches('}'))
-                                .ok_or_else(|| format!("expected `falsify on {group} ∈ {{…}}`"))?;
-                            inside
-                                .split(',')
-                                .map(|n| n.trim().to_string())
-                                .filter(|n| !n.is_empty())
-                                .collect()
-                        }
-                    };
-                    if let Some(bad) = falsify.iter().find(|n| FinGroup::named(n).is_none()) {
-                        return Err(format!("`{bad}` is not a known finite group"));
-                    }
-                    Ok(OpTheorem {
-                        name: name
-                            .clone()
-                            .unwrap_or_else(|| format!("theorem_{}", program.theorems.len() + 1)),
-                        lhs,
-                        rhs,
-                        falsify,
-                        text: statement.to_string(),
-                        span,
-                    })
-                })();
-                // A statement that is not about lattice operators is left to the ribbon
-                // theorem reader.
-                if let Ok(theorem) = parsed {
-                    program.theorems.push(theorem);
-                }
-            }
-            _ => {}
         }
+        program.read_checks_and_theorems(declared, group);
     }
-    if let Some(fixed) = fixed_group
+    if let (Some(fixed), Some((_, origin))) = (fixed_group, &instance)
         && program
             .instances
             .iter()
             .any(|name| FinGroup::named(name).is_none_or(|g| g.mul != fixed.mul))
     {
+        let check = declared
+            .statements()
+            .filter_map(|(item, span)| matches!(item, Item::Check(_)).then_some(span))
+            .last();
         program.diagnostics.push(error(
             DiagCode::E0370,
-            root.span(file),
+            check.unwrap_or(*origin),
             format!(
                 "check uses a different group from the declared {group} = {}",
                 fixed.name
@@ -2720,20 +2576,183 @@ fn analyze_instance(
     }
     let mut unique = BTreeSet::new();
     program.instances.retain(|g| unique.insert(g.clone()));
-    program.verify();
+    let items: Vec<Option<ItemId>> = program
+        .claims
+        .iter()
+        .map(|(_, report)| {
+            declared
+                .spans
+                .items
+                .iter()
+                .find(|(_, span)| **span == report.span)
+                .map(|(id, _)| *id)
+        })
+        .collect();
+    program.verify(steps, &items);
     program
 }
 
 impl GaugeProgram {
+    /// The instances the `check` statements name, and the theorems about the lattice
+    /// operators: those whose quantifier lists declared names without kinds
+    /// (`for all G, K : …`).
+    fn read_checks_and_theorems(&mut self, declared: &HirModule, group: &str) {
+        for (item, span) in declared.statements() {
+            match item {
+                Item::Check(check) => {
+                    let mut found = false;
+                    let mut named = Vec::new();
+                    let mut ambient = Vec::new();
+                    for binding in &check.instances {
+                        if let Some(names) = binding.groups_of(group) {
+                            named.extend(names.iter().cloned());
+                            found = true;
+                        } else if let GroupRange::SubgroupsOf(of) = &binding.range
+                            && self.names.subgroups.iter().any(|k| *k == binding.name)
+                        {
+                            ambient.push((binding, of));
+                        } else {
+                            self.diagnostics.push(error(
+                                DiagCode::E0002,
+                                span,
+                                format!("`{binding}` does not name an instance"),
+                            ));
+                        }
+                    }
+                    for (binding, of) in ambient {
+                        if of.as_str() == group {
+                            continue;
+                        }
+                        let Some(fixed) = FinGroup::named(of) else {
+                            self.diagnostics.push(error(
+                                DiagCode::E0370,
+                                span,
+                                format!("in `{binding}`: `{of}` is neither `{group}` nor a known finite group"),
+                            ));
+                            continue;
+                        };
+                        if let Some(other) = named
+                            .iter()
+                            .find(|n| FinGroup::named(n).is_some_and(|g| g.mul != fixed.mul))
+                        {
+                            self.diagnostics.push(error(
+                                DiagCode::E0370,
+                                span,
+                                format!(
+                                    "in `{binding}`: `{}` ranges over the subgroups of `{group}`, which is {other} here, not {of}",
+                                    binding.name
+                                ),
+                            ));
+                        }
+                    }
+                    self.instances.extend(named);
+                    if !found {
+                        self.diagnostics.push(error(
+                            DiagCode::E0002,
+                            span,
+                            format!("the check names no instance of `{group}`"),
+                        ));
+                    }
+                    if let Some(bad) = self.instances.iter().find(|n| FinGroup::named(n).is_none())
+                    {
+                        self.diagnostics.push(error(
+                            DiagCode::E0002,
+                            span,
+                            format!("`{bad}` is not a known finite group"),
+                        ));
+                        self.instances.retain(|n| FinGroup::named(n).is_some());
+                    }
+                }
+                Item::Theorem(theorem) => {
+                    // A statement that is not about lattice operators is left to the
+                    // ribbon theorem reader.
+                    if let Some(theorem) = self.operator_theorem(theorem, group, span) {
+                        self.theorems.push(theorem);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn operator_theorem(
+        &self,
+        theorem: &TheoremDecl,
+        group: &str,
+        span: Span,
+    ) -> Option<OpTheorem> {
+        let declared = |name: &str| name == group || self.names.subgroups.iter().any(|k| k == name);
+        if theorem
+            .params
+            .iter()
+            .any(|p| p.kind.is_some() || !declared(&p.name))
+        {
+            return None;
+        }
+        let [TheoremStep::Claim(claim)] = theorem.steps.as_slice() else {
+            return None;
+        };
+        let [equation] = claim.conclusions.as_slice() else {
+            return None;
+        };
+        if claim.elements.is_some() || !claim.hypotheses.is_empty() {
+            return None;
+        }
+        let lhs = read_expr(&equation.lhs, &self.names).ok()?;
+        let rhs = match equation.rhs.integer() {
+            Some(0) => None,
+            _ => Some(read_expr(&equation.rhs, &self.names).ok()?),
+        };
+        let mut cells = Vec::new();
+        let mut elems = Vec::new();
+        self.free(&lhs, &mut cells, &mut elems);
+        if let Some(rhs) = &rhs {
+            self.free(rhs, &mut cells, &mut elems);
+        }
+        let mut scope: Vec<(String, CellKind)> =
+            cells.iter().map(|(v, k, _)| (v.clone(), *k)).collect();
+        self.resolve(&lhs, &mut elems.clone(), &mut scope, false)
+            .ok()?;
+        if let Some(rhs) = &rhs {
+            self.resolve(rhs, &mut elems.clone(), &mut scope, false)
+                .ok()?;
+        }
+        let falsify = match &theorem.falsify {
+            None => Vec::new(),
+            Some(binding) => match (&binding.range, binding.name == group) {
+                (GroupRange::AnyOf(names), true) => names.clone(),
+                _ => return None,
+            },
+        };
+        if falsify.iter().any(|n| FinGroup::named(n).is_none()) {
+            return None;
+        }
+        Some(OpTheorem {
+            name: theorem.name.as_ref().map_or_else(
+                || format!("theorem_{}", self.theorems.len() + 1),
+                ToString::to_string,
+            ),
+            lhs,
+            rhs,
+            falsify,
+            text: equation.text.clone(),
+            span,
+        })
+    }
+
     fn define_surface(
         &mut self,
-        name: &str,
-        body: &str,
+        decl: &DefineDecl,
         span: Span,
         reserved: &BTreeSet<String>,
         orders: &crate::cohomology_model::Context,
+        matter: &BTreeMap<String, Written>,
     ) -> Result<(), (DiagCode, String)> {
         let err = |e: String| (DiagCode::E0101, e);
+        let [head] = decl.heads.as_slice() else {
+            return Err(err("a construction defines one name".into()));
+        };
+        let name = head.to_string();
         let lattice = self.names.lattice.clone().unwrap_or_default();
         let group = self.names.group.clone();
         let mut lines = Vec::new();
@@ -2748,21 +2767,32 @@ impl GaugeProgram {
             }
             id
         };
+        let body = match &decl.form {
+            DefinitionForm::Expression(body) => Some(body),
+            _ => None,
+        };
         let kind;
+        let source;
         let mut action = None;
         let mut verify_boundary = None;
-        if let Some(rest) = body.strip_prefix("gauge ") {
+        if let Some(body) = body
+            && let Some(parts) = construction(body, "gauge")
+        {
             kind = "gauge";
-            let (g, matter) = rest
-                .split_once(" in ")
-                .ok_or_else(|| err("expected gauge G in M".into()))?;
-            let matter = matter
-                .strip_prefix('(')
-                .and_then(|s| s.strip_suffix(')'))
-                .unwrap_or(matter);
-            if g != group
+            let (symmetry, model) = match parts {
+                [symmetry, word, model] if word.is_word("in") => (symmetry, model),
+                _ => return Err(err("expected gauge G in M".into())),
+            };
+            let model = model.unparenthesized();
+            let declared = model.name().and_then(|m| matter.get(m));
+            source = declared.map_or_else(
+                || body.to_string(),
+                |matter| format!("gauge {symmetry} in ({matter})"),
+            );
+            let model = declared.unwrap_or(model);
+            if !symmetry.is_name(&group)
                 || lattice.is_empty()
-                || matter != format!("paramagnet on vertices({lattice})")
+                || vertex_construction(model) != Some((false, lattice.as_str()))
             {
                 return Err(err(format!(
                     "expected the on-site {group} paramagnet on vertices({lattice})"
@@ -2804,37 +2834,40 @@ impl GaugeProgram {
                     "projector onto holonomy(∂p) = 1".into(),
                 ),
                 (
-                    name.to_owned(),
+                    name.clone(),
                     format!("− Σ_{bulk_vertices} {star}_v − Σ_p {flux}_p"),
                 ),
             ]);
             action = Some(vertex);
-        } else if let Some(rest) = body.strip_prefix("boundary terms of ") {
+        } else if let Some(body) = body
+            && let Some(parsed) = boundary_construction(body)
+        {
             kind = "boundary";
-            let (bulk, rest) = rest
-                .split_once(" at ")
-                .ok_or_else(|| err("expected at ∂Λ".into()))?;
-            let (boundary, algebra) = rest
-                .split_once(" condensing ")
-                .ok_or_else(|| err("expected condensing 𝒜(K)".into()))?;
-            if self.names.boundary.as_deref() != Some(boundary) {
-                return Err(err(format!("unknown boundary {boundary}")));
+            let [bulk, boundary, algebra] = parsed.map_err(err)?;
+            let boundary = boundary
+                .name()
+                .filter(|b| self.names.boundary.as_deref() == Some(*b))
+                .ok_or_else(|| err(format!("unknown boundary {boundary}")))?;
+            let algebra = algebra
+                .name()
+                .and_then(|a| orders.algebras.get(a))
+                .unwrap_or(algebra);
+            let subgroup = match applied(algebra, "𝒜") {
+                Some([subgroup]) => subgroup.name(),
+                _ => None,
             }
-            let algebra = orders.algebras.get(algebra).map_or(algebra, String::as_str);
-            let subgroup = algebra
-                .strip_prefix("𝒜(")
-                .and_then(|s| s.strip_suffix(')'))
-                .filter(|k| self.names.subgroups.iter().any(|n| n == *k))
-                .ok_or_else(|| {
-                    (
-                        DiagCode::E0372,
-                        format!("expected 𝒜(K) for a declared subgroup of {group}"),
-                    )
-                })?;
-            let vertex = self
-                .bulk_actions
-                .get(bulk)
+            .filter(|k| self.names.subgroups.iter().any(|n| n == *k))
+            .ok_or_else(|| {
+                (
+                    DiagCode::E0372,
+                    format!("expected 𝒜(K) for a declared subgroup of {group}"),
+                )
+            })?;
+            let vertex = bulk
+                .name()
+                .and_then(|b| self.bulk_actions.get(b))
                 .ok_or_else(|| err(format!("{bulk} is not a gauged D({group}) fixed point")))?;
+            source = body.to_string();
             let star = fresh("Star");
             let delta = fresh("Delta");
             let edge = fresh("Edge");
@@ -2843,18 +2876,46 @@ impl GaugeProgram {
                 (format!("{star}_v"),format!("1/|{subgroup}| Σ_{{{element} ∈ {subgroup}}} {vertex}_v^{element} for v ∈ vertices({boundary})")),
                 (format!("{delta}^{element}"),format!("|{element}⟩⟨{element}|")),
                 (format!("{edge}_l"),format!("Σ_{{{element} ∈ {subgroup}}} {delta}^{element}_l for l ∈ edges({boundary})")),
-                (name.to_owned(),format!("Σ_{{v ∈ {boundary}}} {star}_v + Σ_{{l ∈ {boundary}}} {edge}_l")),
+                (name.clone(),format!("Σ_{{v ∈ {boundary}}} {star}_v + Σ_{{l ∈ {boundary}}} {edge}_l")),
             ]);
             verify_boundary = Some((subgroup.to_owned(), vertex.clone()));
         } else {
-            return self.define_core(name, body, span).map(|_| ()).map_err(err);
+            return self
+                .define_core(head, &decl.form, decl.family.as_ref(), span)
+                .map(|_| ())
+                .map_err(err);
         }
+        let expansion = lines
+            .iter()
+            .map(|(lhs, rhs)| format!("define {lhs} ≔ {rhs}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let generated = crate::elaborate::declarations(
+            &weyl_syntax::parse(&expansion, span.file).syntax(),
+            span.file,
+        )
+        .module;
         let start = self.defs.len();
-        for (lhs, rhs) in &lines {
-            if let Err(e) = self.define_core(lhs, rhs, span) {
+        let mut read = 0;
+        for (item, _) in generated.statements() {
+            let Item::Define(core) = item else {
+                continue;
+            };
+            let defined = match core.heads.as_slice() {
+                [head] => self.define_core(head, &core.form, core.family.as_ref(), span),
+                _ => Err("a core definition defines one name".to_string()),
+            };
+            if let Err(e) = defined {
                 self.defs.truncate(start);
                 return Err(err(e));
             }
+            read += 1;
+        }
+        if read != lines.len() {
+            self.defs.truncate(start);
+            return Err(err(format!(
+                "the core terms of `{name}` do not read as definitions"
+            )));
         }
         if let Some(vertex) = action {
             let matter = weyl_types::ModelTy {
@@ -2869,8 +2930,8 @@ impl GaugeProgram {
             let model =
                 weyl_types::rule_gauge(&matter, &group, weyl_types::hermitian_op_skeleton(), span)
                     .map_err(|d| (DiagCode::E0101, d.message))?;
-            self.model_types.insert(name.into(), model);
-            self.bulk_actions.insert(name.into(), vertex);
+            self.model_types.insert(name.as_str().into(), model);
+            self.bulk_actions.insert(name.clone(), vertex);
             self.has_dof = true;
         }
         if let Some((subgroup, vertex)) = verify_boundary {
@@ -2884,7 +2945,7 @@ impl GaugeProgram {
                     family: Some(family),
                 },
                 ClaimReport {
-                    text: body.into(),
+                    text: source.clone(),
                     basis: Basis::InstancesOnly,
                     verified: Vec::new(),
                     failure: None,
@@ -2895,26 +2956,22 @@ impl GaugeProgram {
         self.constructions.push(crate::expand_model::Construct {
             name: name.into(),
             kind: kind.into(),
-            source: body.into(),
-            expansion: lines
-                .into_iter()
-                .map(|(lhs, rhs)| format!("define {lhs} ≔ {rhs}"))
-                .collect::<Vec<_>>()
-                .join("\n"),
+            source,
+            expansion,
             span,
         });
         Ok(())
     }
 
-    fn define_core(&mut self, head: &str, body: &str, span: Span) -> Result<usize, String> {
-        // `… for v ∈ vertices(∂Λ)`
-        let (body, restriction) = match body.rsplit_once(" for ") {
-            Some((b, r)) if r.contains('∈') => (b, Some(r.trim())),
-            _ => (body, None),
-        };
+    fn define_core(
+        &mut self,
+        head: &Written,
+        form: &DefinitionForm,
+        family: Option<&FamilyIndex>,
+        span: Span,
+    ) -> Result<usize, String> {
         let parsed = (|| -> Result<Def, String> {
-            let head_expr = parse_all(&tokenize(head)?, &self.names, |p| p.reference())?;
-            let Expr::Ref { base, sup, sub } = head_expr else {
+            let Expr::Ref { base, sup, sub } = read_head(head, &self.names)? else {
                 unreachable!("a reference")
             };
             let sup = match sup {
@@ -2925,28 +2982,32 @@ impl GaugeProgram {
                     return Err("the superscript of a definition is a name".to_string());
                 }
             };
-            let body = parse_expr(body, &self.names)?;
+            let body = read_body(form, &self.names)?;
             let mut boundary_only = false;
             let mut cell = None;
-            if let Some(restriction) = restriction {
-                let (var, set) = restriction
-                    .split_once('∈')
-                    .ok_or("expected `for v ∈ vertices(∂Λ)`")?;
-                let (var, set) = (var.trim(), set.trim());
+            if let Some(family) = family {
+                let var = family.var.as_str();
                 if sub.as_deref() != Some(var) {
                     return Err(format!(
                         "`for {var} ∈ …` restricts an index the definition does not have"
                     ));
                 }
-                let (kind, of) = set.split_once('(').and_then(|(k, r)| Some((k.trim(), r.strip_suffix(')')?.trim()))).ok_or_else(
-                    || format!("`{set}` is not a set of cells: write `vertices(…)`, `edges(…)` or `plaquettes(…)`"),
-                )?;
-                let kind = match kind {
-                    "vertices" => CellKind::Vertex,
-                    "edges" => CellKind::Edge,
-                    "plaquettes" => CellKind::Plaquette,
-                    other => return Err(format!("`{other}` is not a kind of cell")),
+                let Some(set) = family.cells.as_ref().filter(|set| set.cells.is_some()) else {
+                    let set = family.cells.as_ref().map_or_else(
+                        || format!("{{{}}}", family.labels.join(", ")),
+                        ToString::to_string,
+                    );
+                    return Err(format!(
+                        "`{set}` is not a set of cells: write `vertices(…)`, `edges(…)` or `plaquettes(…)`"
+                    ));
                 };
+                let kind = match set.cells {
+                    Some(CellSet::Vertices) => CellKind::Vertex,
+                    Some(CellSet::Edges) => CellKind::Edge,
+                    Some(CellSet::Plaquettes) => CellKind::Plaquette,
+                    _ => return Err(format!("`{set}` is not a kind of cell")),
+                };
+                let of = set.lattice.as_str();
                 if self.names.boundary.as_deref() == Some(of) {
                     boundary_only = true;
                 } else if self.names.lattice.as_deref() != Some(of) {
@@ -2974,7 +3035,6 @@ impl GaugeProgram {
                 _ => Vec::new(),
             };
             let mut cells: Vec<(String, CellKind)> = def.cell.iter().cloned().collect();
-            // A definition without a cell index may be a single-edge operator.
             self.resolve(&def.body, &mut elems, &mut cells, def.cell.is_none())?;
             Ok(def)
         })();
@@ -2990,21 +3050,17 @@ impl GaugeProgram {
         Ok(self.defs.len() - 1)
     }
 
-    fn family(&self, text: &str) -> Result<usize, (DiagCode, String)> {
-        let expr = parse_all(
-            &tokenize(text).map_err(|e| (DiagCode::E0002, e))?,
-            &self.names,
-            |p| p.reference(),
-        )
-        .map_err(|e| (DiagCode::E0002, e))?;
-        let Expr::Ref { base, sup, .. } = &expr else {
+    fn family(&self, term: &Written) -> Result<usize, (DiagCode, String)> {
+        let Expr::Ref { base, sup, .. } =
+            read_head(term, &self.names).map_err(|e| (DiagCode::E0002, e))?
+        else {
             unreachable!("a reference")
         };
-        self.find(base, sup)
-            .ok_or_else(|| (DiagCode::E0101, format!("`{}` is not defined", text.trim())))
+        self.find(&base, &sup)
+            .ok_or_else(|| (DiagCode::E0101, format!("`{term}` is not defined")))
     }
 
-    fn parse_claim(&self, part: &str) -> Result<Vec<Claim>, (DiagCode, String)> {
+    fn read_claim(&self, clause: &ClaimKind) -> Result<Vec<Claim>, (DiagCode, String)> {
         let hamiltonian = |name: &str| -> Result<usize, (DiagCode, String)> {
             self.defs
                 .iter()
@@ -3016,21 +3072,9 @@ impl GaugeProgram {
                     )
                 })
         };
-        if let Some(rest) = part.strip_prefix("all terms of ") {
-            let name = rest.strip_suffix(" commute").ok_or((
-                DiagCode::E0002,
-                "expected `all terms of H commute`".to_string(),
-            ))?;
-            return Ok(vec![Claim::TermsCommute {
-                hamiltonian: hamiltonian(name.trim())?,
-            }]);
-        }
-        let (body, target) = part
-            .rsplit_once(" under ")
-            .map_or((part, None), |(body, name)| (body, Some(name)));
-        let select = || {
-            if let Some(name) = target {
-                let index = hamiltonian(name.trim())?;
+        let select = |under: &Option<SmolStr>| {
+            if let Some(name) = under {
+                let index = hamiltonian(name)?;
                 if !self.has_cell_sum(&self.defs[index].body) {
                     return Err((
                         DiagCode::E0101,
@@ -3042,131 +3086,143 @@ impl GaugeProgram {
                 self.lattice_hamiltonian().map_err(|e| (DiagCode::E0101, e))
             }
         };
-        if body.starts_with("dim ground space on a cylinder with boundaries ") {
-            let (shape, formula) = body.split_once('=').ok_or((
+        match clause {
+            ClaimKind::Commutation { of, under: None } => Ok(vec![Claim::TermsCommute {
+                hamiltonian: hamiltonian(of)?,
+            }]),
+            ClaimKind::Commutation { .. } => Err((
                 DiagCode::E0002,
-                "expected `= Σ_a n_a(K) n_a(K′)`".to_string(),
-            ))?;
-            let names: Vec<&str> = shape
-                .trim_start_matches("dim ground space on a cylinder with boundaries ")
-                .split(',')
-                .map(str::trim)
-                .collect();
-            let [a, b] = names.as_slice() else {
-                return Err((DiagCode::E0002, "a cylinder has two boundaries".to_string()));
-            };
-            if !self.names.subgroups.iter().any(|k| k == a) {
-                return Err((DiagCode::E0372, format!("`{a}` is not a declared subgroup")));
+                "expected `all terms of H commute`".to_string(),
+            )),
+            ClaimKind::CylinderSpace {
+                boundaries: [a, b],
+                dimension,
+                under,
+            } => {
+                if !self.names.subgroups.iter().any(|k| k == a.as_str()) {
+                    return Err((DiagCode::E0372, format!("`{a}` is not a declared subgroup")));
+                }
+                if !is_boundary_pairing(dimension, a, b) {
+                    return Err((
+                        DiagCode::E0002,
+                        format!(
+                            "the dimension is compared with `Σ_a n_a({a}) n_a({b})`, the pairing of the two boundary algebras"
+                        ),
+                    ));
+                }
+                Ok(vec![Claim::CylinderDimension {
+                    hamiltonian: select(under)?,
+                }])
             }
-            let expected = format!("Σ_a n_a({a}) n_a({b})");
-            if squash(formula) != expected {
-                return Err((
-                    DiagCode::E0002,
-                    format!(
-                        "the dimension is compared with `{expected}`, the pairing of the two boundary algebras"
-                    ),
-                ));
-            }
-            return Ok(vec![Claim::CylinderDimension {
-                hamiltonian: select()?,
-            }]);
-        }
-        if let Some((boundary, rest)) = body.split_once(" condenses ") {
-            if self.names.boundary.as_deref() != Some(boundary.trim()) {
-                return Err((
-                    DiagCode::E0101,
-                    format!("`{}` is not a declared boundary", boundary.trim()),
-                ));
-            }
-            let (algebra, kind) = rest.split_once(':').ok_or((
-                DiagCode::E0002,
-                "expected `: Lagrangian algebra of 𝒞`".to_string(),
-            ))?;
-            let subgroup = algebra
-                .trim()
-                .strip_prefix("𝒜(")
-                .and_then(|s| s.strip_suffix(')'))
+            ClaimKind::Condenses {
+                boundary,
+                condensate,
+                lagrangian_of,
+                place,
+                under,
+            } => {
+                if boundary
+                    .name()
+                    .is_none_or(|b| self.names.boundary.as_deref() != Some(b))
+                {
+                    return Err((
+                        DiagCode::E0101,
+                        format!("`{boundary}` is not a declared boundary"),
+                    ));
+                }
+                let (Some(of), None) = (lagrangian_of, place) else {
+                    return Err((
+                        DiagCode::E0002,
+                        "expected `: Lagrangian algebra of 𝒞`".to_string(),
+                    ));
+                };
+                let subgroup = match applied(condensate, "𝒜") {
+                    Some([subgroup]) => subgroup.name(),
+                    _ => None,
+                }
                 .ok_or((
                     DiagCode::E0002,
                     "the condensed algebra is written `𝒜(K)` for a subgroup `K`".to_string(),
-                ))?
-                .trim();
-            if !self.names.subgroups.iter().any(|k| k == subgroup) {
-                return Err((
-                    DiagCode::E0372,
-                    format!(
-                        "`{subgroup}` is not a declared subgroup, so `𝒜({subgroup})` is not one of the algebras built from (H, ω)"
-                    ),
-                ));
-            }
-            let of = kind.trim().strip_prefix("Lagrangian algebra of ").ok_or((
-                DiagCode::E0002,
-                "expected `Lagrangian algebra of 𝒞`".to_string(),
-            ))?;
-            match &self.topo {
-                Some((name, _)) if name == of.trim() => {}
-                _ => {
+                ))?;
+                if !self.names.subgroups.iter().any(|k| k == subgroup) {
                     return Err((
-                        DiagCode::E0101,
-                        format!("`{}` is not a declared topological order", of.trim()),
+                        DiagCode::E0372,
+                        format!(
+                            "`{subgroup}` is not a declared subgroup, so `𝒜({subgroup})` is not one of the algebras built from (H, ω)"
+                        ),
                     ));
                 }
+                match &self.topo {
+                    Some((name, _)) if name == of.as_str() => {}
+                    _ => {
+                        return Err((
+                            DiagCode::E0101,
+                            format!("`{of}` is not a declared topological order"),
+                        ));
+                    }
+                }
+                Ok(vec![Claim::Condenses {
+                    subgroup: subgroup.to_string(),
+                    hamiltonian: select(under)?,
+                    family: None,
+                }])
             }
-            return Ok(vec![Claim::Condenses {
-                subgroup: subgroup.to_string(),
-                hamiltonian: select()?,
-                family: None,
-            }]);
-        }
-        let (targets, kind) = part
-            .rsplit_once(" : ")
-            .ok_or((DiagCode::E0002, "expected `NAME : property`".to_string()))?;
-        let kind = kind.trim();
-        if let Some(of) = kind.strip_prefix("representation of ") {
-            if of.trim() != self.names.group {
-                return Err((
-                    DiagCode::E0101,
-                    format!("`{}` is not the declared group", of.trim()),
-                ));
-            }
-            let (var, family) = targets.split_once('↦').ok_or((
-                DiagCode::E0002,
-                "expected `g ↦ A_v^g : representation of G`".to_string(),
-            ))?;
-            let target = self.family(family)?;
-            match &self.defs[target].sup {
-                DefSup::Param(_) => {}
-                _ => {
+            ClaimKind::Representation {
+                element,
+                family,
+                group,
+            } => {
+                if !matches!(group.as_slice(), [of] if *of == self.names.group) {
                     return Err((
                         DiagCode::E0101,
-                        format!("`{}` does not depend on `{}`", family.trim(), var.trim()),
+                        format!("`{}` is not the declared group", group.join(" × ")),
                     ));
                 }
+                let target = self.family(family)?;
+                match &self.defs[target].sup {
+                    DefSup::Param(_) => {}
+                    _ => {
+                        return Err((
+                            DiagCode::E0101,
+                            format!("`{family}` does not depend on `{element}`"),
+                        ));
+                    }
+                }
+                Ok(vec![Claim::Representation { target }])
             }
-            return Ok(vec![Claim::Representation { target }]);
+            ClaimKind::Property {
+                targets,
+                properties,
+            } => {
+                let mut kinds = Vec::new();
+                for property in properties {
+                    kinds.push(match property {
+                        crate::hir::Property::Unitary => Property::Unitary,
+                        crate::hir::Property::Projector => Property::Projector,
+                        crate::hir::Property::Hermitian => Property::Hermitian,
+                        other => {
+                            return Err((
+                                DiagCode::E0002,
+                                format!(
+                                    "`{other}` is not a property of operators (unitary, projector, hermitian)"
+                                ),
+                            ));
+                        }
+                    });
+                }
+                let mut claims = Vec::new();
+                for target in targets {
+                    let target = self.family(target)?;
+                    claims.extend(
+                        kinds
+                            .iter()
+                            .map(|&property| Claim::Property { target, property }),
+                    );
+                }
+                Ok(claims)
+            }
+            _ => Err((DiagCode::E0002, "expected `NAME : property`".to_string())),
         }
-        let property = match kind {
-            "unitary" => Property::Unitary,
-            "projector" => Property::Projector,
-            "hermitian" => Property::Hermitian,
-            other => {
-                return Err((
-                    DiagCode::E0002,
-                    format!(
-                        "`{other}` is not a property of operators (unitary, projector, hermitian)"
-                    ),
-                ));
-            }
-        };
-        targets
-            .split(',')
-            .map(|t| {
-                Ok(Claim::Property {
-                    target: self.family(t)?,
-                    property,
-                })
-            })
-            .collect()
     }
 }
 
@@ -3247,6 +3303,7 @@ pub fn render(program: &GaugeProgram) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use weyl_syntax::FileId;
 
     fn names() -> Names {
         Names {
@@ -3257,11 +3314,26 @@ mod tests {
         }
     }
 
+    fn body(text: &str, names: &Names) -> Result<Expr, String> {
+        let file = FileId(0);
+        let source = format!("define X ≔ {text}");
+        let parsed = weyl_syntax::parse(&source, file);
+        let declared = crate::elaborate::declarations(&parsed.syntax(), file).module;
+        let form = declared
+            .statements()
+            .find_map(|(item, _)| match item {
+                Item::Define(decl) => Some(decl.form.clone()),
+                _ => None,
+            })
+            .ok_or("no definition")?;
+        read_body(&form, names)
+    }
+
     #[test]
-    fn expressions_parse() {
+    fn expressions_read() {
         let n = names();
         assert_eq!(
-            parse_expr("Σ_{h ∈ G} |g h⟩⟨h|", &n).unwrap(),
+            body("Σ_{h ∈ G} |g h⟩⟨h|", &n).unwrap(),
             Expr::Sum {
                 binders: vec![Binder::Element {
                     var: "h".into(),
@@ -3273,8 +3345,7 @@ mod tests {
                 )),
             }
         );
-        let Expr::Mul(items) =
-            parse_expr("∏_{l out of v} L₊^g_l · ∏_{l into v} L₋^g_l", &n).unwrap()
+        let Expr::Mul(items) = body("∏_{l out of v} L₊^g_l · ∏_{l into v} L₋^g_l", &n).unwrap()
         else {
             panic!("a product of two products")
         };
@@ -3287,36 +3358,33 @@ mod tests {
             }
         ));
         assert_eq!(
-            parse_expr("A_v^K", &n).unwrap(),
+            body("A_v^K", &n).unwrap(),
             Expr::Ref {
                 base: "A".into(),
                 sup: Some(Sup::Label("K".into())),
                 sub: Some("v".into())
             }
         );
-        let Expr::Add(terms) =
-            parse_expr("− Σ_{v ∉ ∂Λ} A_v − Σ_p B_p − Σ_{l ∈ ∂Λ} T_l^K", &n).unwrap()
+        let Expr::Add(terms) = body("− Σ_{v ∉ ∂Λ} A_v − Σ_p B_p − Σ_{l ∈ ∂Λ} T_l^K", &n).unwrap()
         else {
             panic!("a sum of terms")
         };
         assert_eq!(terms.len(), 3);
         assert!(terms.iter().all(|(negative, _)| *negative));
         assert_eq!(
-            parse_expr("projector onto holonomy(∂p) = 1", &n).unwrap(),
+            body("projector onto holonomy(∂p) = 1", &n).unwrap(),
             Expr::Holonomy("p".into())
         );
         assert!(matches!(
-            parse_expr("[A_v^K, T_l^K]", &n).unwrap(),
+            body("[A_v^K, T_l^K]", &n).unwrap(),
             Expr::Commutator(..)
         ));
-        assert!(parse_expr("|g⟩", &n).is_err());
-        assert!(parse_expr("Σ_{h ∈ M} |h⟩⟨h|", &n).is_err());
+        assert!(body("|g⟩", &n).is_err());
+        assert!(body("Σ_{h ∈ M} |h⟩⟨h|", &n).is_err());
     }
 
     #[test]
     fn ket_bras_are_the_shift_operators() {
-        // Σ_h |g h⟩⟨h| is left multiplication and Σ_h |h g⁻¹⟩⟨h| right multiplication,
-        // as the kernel's gauge transformations use them.
         let group = FinGroup::symmetric(3);
         let n = group.exponent();
         let program = GaugeProgram {
@@ -3332,8 +3400,8 @@ mod tests {
             components: vec![None, None],
             used_subgroup: Flag::new(false),
         };
-        let left = parse_expr("Σ_{h ∈ G} |g h⟩⟨h|", &program.names).unwrap();
-        let right = parse_expr("Σ_{h ∈ G} |h g⁻¹⟩⟨h|", &program.names).unwrap();
+        let left = body("Σ_{h ∈ G} |g h⟩⟨h|", &program.names).unwrap();
+        let right = body("Σ_{h ∈ G} |h g⁻¹⟩⟨h|", &program.names).unwrap();
         for x in 0..group.order {
             let mut env = Env {
                 elems: vec![("g".to_string(), x)],

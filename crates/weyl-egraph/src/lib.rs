@@ -1028,10 +1028,10 @@ impl SirRule {
             }
             apply_hadamard(&mut candidate);
         }
-        if let Some(axis) = self.conserved_axis {
-            if !candidate.conserved_axes.contains(&axis) {
-                candidate.conserved_axes.push(axis);
-            }
+        if let Some(axis) = self.conserved_axis
+            && !candidate.conserved_axes.contains(&axis)
+        {
+            candidate.conserved_axes.push(axis);
         }
         Ok(candidate)
     }

@@ -7,31 +7,34 @@ use smallvec::SmallVec;
 use smol_str::SmolStr;
 use weyl_canonical::{Grade, PauliAxis, SpinComponent};
 use weyl_num::Rational;
+use weyl_syntax::ast;
+use weyl_syntax::ast::term;
 use weyl_syntax::{
     DiagCode, Diagnostic, FileId, Span, SyntaxElement, SyntaxKind, SyntaxNode, TokenKind,
-    decode_subscript, decode_superscript,
 };
 use weyl_types::{
     AbelianTopoTheory, AlgId, AnyonCharge, CellOffset, EpiKind, EpiMethod, EpiSource, Err,
     ErrLattice, Kind, OpTy, OpTyId, PcutTermInfo, RegionClassId, ScalarClass, ScalarTy,
     StabilizerCatalog, SymmetrySpec, Trunc, Ty, Typed, UnitContext, Valuation, ValueInfo, VarSet,
-    check_operator_properties, check_pcut, synth_add_in_units, synth_comm_in, synth_gen, synth_mul,
+    check_operator_properties, synth_add_in_units, synth_comm_in, synth_gen, synth_mul,
     synth_mul_in, synth_scale,
 };
 
 use crate::hir::{
-    BoundaryTermination, CheckDecl, ClaimDecl, ClaimKind, CompIdx, CompareDecl, DefineDecl,
-    DomainExpr, EstimateDecl, ExpandDecl, ExpansionMethod, ExpansionSector, Expr, ExprId,
-    GivenDecl, GivenIdentity, HirModule, Item, ItemId, RequireDecl, RequireKind, ScalarExpr,
-    SiteExpr, SolveDecl, SymbolInfo, TheoremDecl, TheoryMorphism, UnitsDecl,
+    CellSet, ClaimDecl, ClaimKind, CohomologyGroup, CompIdx, CompareDecl, DefineDecl,
+    DefinitionForm, DomainExpr, ExpandDecl, ExpansionMethod, Expr, ExprId, FamilyIndex,
+    GivenIdentity, HirModule, Item, ItemId, Property, Reference, ScalarExpr, Script, SiteExpr,
+    SymbolInfo, Term, TheoryMorphism, WrittenDefinition,
 };
 
 mod action;
 mod fermi;
+mod given;
 mod global;
 pub(crate) mod incremental;
 pub(crate) mod morphism;
 mod pauli;
+pub(crate) mod statement;
 mod states;
 mod strict;
 mod symmetry;
@@ -47,43 +50,33 @@ pub struct ElaborateResult {
 }
 
 fn modular_module(
-    root: &SyntaxNode,
+    declared: HirModule,
     orders: &BTreeMap<String, weyl_types::modular_order::ModularOrder>,
     has_model: impl Fn(&str) -> bool,
 ) -> HirModule {
-    let model_title = root
-        .children()
-        .iter()
-        .find(|s| s.kind() == SyntaxKind::ModelStmt)
-        .map(|s| {
-            s.trimmed_text()
-                .trim_start_matches("model")
-                .trim()
-                .to_owned()
-        });
+    let morphisms: Vec<(SmolStr, TheoryMorphism)> = declared
+        .statements()
+        .filter_map(|(item, _)| match item {
+            Item::Define(DefineDecl {
+                heads,
+                form: DefinitionForm::Expression(term),
+                written: Some(written),
+                ..
+            }) if heads.len() == 1 && has_model(written.head.as_str()) => {
+                let map = morphism::model_morphism(term, &written.body)?;
+                Some((written.head.clone(), map.map))
+            }
+            _ => None,
+        })
+        .collect();
     let mut module = HirModule {
-        model_title,
         modular_orders: orders
             .iter()
             .map(|(n, t)| (n.as_str().into(), t.clone()))
             .collect(),
-        ..Default::default()
+        ..declared
     };
-    for stmt in root
-        .children()
-        .iter()
-        .filter(|s| s.kind() == SyntaxKind::DefineStmt)
-    {
-        let nodes = stmt.children();
-        if let [lhs, rhs] = nodes.as_slice() {
-            let name = lhs.trimmed_text();
-            if has_model(name.as_str())
-                && let Some(map) = morphism::model_morphism(rhs)
-            {
-                module.morphisms.insert(name.as_str().into(), map.map);
-            }
-        }
-    }
+    module.morphisms.extend(morphisms);
     module
 }
 
@@ -105,63 +98,146 @@ pub(crate) fn elaborate_incremental(
     root: &SyntaxNode,
     file: FileId,
     verify: fn(&str, &str) -> bool,
-    graph: Option<&mut incremental::ItemGraph>,
+    mut graph: Option<&mut incremental::ItemGraph>,
 ) -> ElaborateResult {
-    let cohomology = crate::cohomology_model::analyze(root, file);
+    let declared = declared_elaborator(root, file);
+    if let Some(g) = graph.as_deref_mut() {
+        g.prepare(&declared);
+    }
+    let declared = ElaborateResult {
+        module: declared.module,
+        diagnostics: declared.diagnostics,
+    };
+    let (result, expansion) = elaborate_family(root, file, declared, verify, graph.as_deref_mut());
+    if let Some(g) = graph {
+        match &expansion {
+            Some(expansion) => g.commit(&result.module, false, |span| expansion.remap(span)),
+            None => g.commit(&result.module, true, |span| span),
+        }
+    }
+    result
+}
+
+/// The diagnostics of the declarations followed by those of the model elaborated from
+/// them, each once.
+fn merged(declared: &[Diagnostic], model: &[Diagnostic]) -> Vec<Diagnostic> {
+    let mut all = declared.to_vec();
+    for d in model {
+        if !all.contains(d) {
+            all.push(d.clone());
+        }
+    }
+    all
+}
+
+/// Elaborate a program in the model family its declarations select, with the expansion
+/// its high-level constructions went through.
+fn elaborate_family(
+    root: &SyntaxNode,
+    file: FileId,
+    declared: ElaborateResult,
+    verify: fn(&str, &str) -> bool,
+    mut graph: Option<&mut incremental::ItemGraph>,
+) -> (ElaborateResult, Option<crate::expand_model::Expansion>) {
+    let mut batch = incremental::ModelSteps::default();
+    let steps = match graph.as_deref_mut() {
+        Some(g) => &mut g.models,
+        None => &mut batch,
+    };
+    let tensor = crate::tensor_model::recognise(&declared.module, steps);
+    if tensor.active {
+        return (
+            ElaborateResult {
+                diagnostics: merged(&declared.diagnostics, &tensor.diagnostics),
+                module: HirModule {
+                    tensor: Some(std::sync::Arc::new(tensor)),
+                    ..declared.module
+                },
+            },
+            None,
+        );
+    }
+    let cohomology = crate::cohomology_model::analyze(&declared.module, steps);
     if cohomology.active {
-        let module = modular_module(root, &cohomology.orders, |n| {
+        let module = modular_module(declared.module, &cohomology.orders, |n| {
             cohomology.gauged_models.contains_key(n)
         });
-        return ElaborateResult {
-            diagnostics: cohomology.diagnostics.clone(),
-            module: HirModule {
-                cohomology: Some(cohomology),
-                ..module
-            },
-        };
-    }
-    let gauge = crate::gauge_model::elaborate(root, file);
-    if gauge.active {
-        let module = modular_module(root, &gauge.orders, |n| gauge.model_types.contains_key(n));
-        return ElaborateResult {
-            diagnostics: gauge.diagnostics.clone(),
-            module: HirModule {
-                types: crate::hir::TypeTable {
-                    named_types: gauge
-                        .model_types
-                        .iter()
-                        .map(|(name, ty)| {
-                            (name.as_str().into(), Typed::exact(Ty::model(ty.clone())))
-                        })
-                        .collect(),
-                    ..Default::default()
+        return (
+            ElaborateResult {
+                diagnostics: merged(&declared.diagnostics, &cohomology.diagnostics),
+                module: HirModule {
+                    cohomology: Some(cohomology),
+                    ..module
                 },
-                constructs: gauge.constructions.clone(),
-                gauge: Some(std::sync::Arc::new(gauge)),
-                ..module
             },
-        };
+            None,
+        );
     }
-    let mut result = elaborate_hamiltonian(root, file, verify, graph);
+    let string_net = crate::string_net_model::recognise(&declared.module, steps);
+    if string_net.active {
+        return (
+            ElaborateResult {
+                diagnostics: merged(&declared.diagnostics, &string_net.diagnostics),
+                module: HirModule {
+                    string_net: Some(std::sync::Arc::new(string_net)),
+                    ..declared.module
+                },
+            },
+            None,
+        );
+    }
+    let gauge = crate::gauge_model::elaborate(&declared.module, steps);
+    if gauge.active {
+        let module = modular_module(declared.module, &gauge.orders, |n| {
+            gauge.model_types.contains_key(n)
+        });
+        return (
+            ElaborateResult {
+                diagnostics: merged(&declared.diagnostics, &gauge.diagnostics),
+                module: HirModule {
+                    types: crate::hir::TypeTable {
+                        named_types: gauge
+                            .model_types
+                            .iter()
+                            .map(|(name, ty)| {
+                                (name.as_str().into(), Typed::exact(Ty::model(ty.clone())))
+                            })
+                            .collect(),
+                        ..Default::default()
+                    },
+                    constructs: gauge.constructions.clone(),
+                    gauge: Some(std::sync::Arc::new(gauge)),
+                    ..module
+                },
+            },
+            None,
+        );
+    }
+    let (mut result, expansion) =
+        elaborate_hamiltonian(root, file, &declared.module, verify, graph);
     if !gauge.diagnostics.is_empty() {
         result.diagnostics.extend(gauge.diagnostics.iter().cloned());
         result.module.gauge = Some(std::sync::Arc::new(gauge));
     }
-    result
+    (result, expansion)
 }
 
 fn elaborate_hamiltonian(
     root: &SyntaxNode,
     file: FileId,
+    declared: &HirModule,
     verify: fn(&str, &str) -> bool,
     graph: Option<&mut incremental::ItemGraph>,
-) -> ElaborateResult {
-    if !crate::expand_model::needs_expansion(root) {
-        return elaborate_core(root, file, verify, Vec::new(), BTreeMap::new(), graph);
+) -> (ElaborateResult, Option<crate::expand_model::Expansion>) {
+    if !crate::expand_model::needs_expansion(declared) {
+        return (
+            elaborate_core(root, file, verify, Vec::new(), BTreeMap::new(), graph),
+            None,
+        );
     }
     // High-level constructions are derived forms: expand them to core terms,
     // type-check the expansion with the ordinary rules, and compare with the rules' types.
-    let mut expansion = crate::expand_model::expand(root, file);
+    let mut expansion = crate::expand_model::expand(&root.text(), file, declared);
     let parsed = weyl_syntax::parse(&expansion.source, file);
     let mut result = elaborate_core(
         &parsed.syntax(),
@@ -181,7 +257,7 @@ fn elaborate_hamiltonian(
     );
     expansion.check_admissibility(&mut result.module, &mut diagnostics);
     result.diagnostics = diagnostics;
-    result
+    (result, Some(expansion))
 }
 
 /// Elaborate a program that contains core terms only.
@@ -193,54 +269,81 @@ fn elaborate_core(
     expanded_morphisms: BTreeMap<u32, TheoryMorphism>,
     graph: Option<&mut incremental::ItemGraph>,
 ) -> ElaborateResult {
-    let mut elab = Elaborator {
-        verify_scaling: verify,
-        expanded_models,
-        file,
-        expanded_morphisms,
-        module: HirModule::default(),
-        diagnostics: Vec::new(),
-        stmt_item_ids: Vec::new(),
-        define_exprs: FxHashMap::default(),
-        define_spans: FxHashMap::default(),
-        topo: AbelianTopoTheory::z2(),
-        geom: Lattice::default(),
-        r_max: 1,
-        units: UnitContext::new(),
-        index_registry: weyl_types::IndexRegistry::default(),
-        symmetries: Vec::new(),
-        verified_symmetries: Vec::new(),
-        equilibrium_selections: Vec::new(),
-        symmetry_actions: Vec::new(),
-        spin_rotations: Vec::new(),
-        spin_groups: Vec::new(),
-        symmetric_states: Vec::new(),
-        tensor_quantities: Vec::new(),
-        bound_indices: Vec::new(),
-        big_op_binders: Vec::new(),
-        free_indices: FxHashMap::default(),
-        track_free_indices: false,
-        catalog: StabilizerCatalog::default(),
-        region_ctx: Vec::new(),
-        hamiltonian: None,
-        deferred_condenses: Vec::new(),
-        deferred_ham: Vec::new(),
-        deferred_conserves: Vec::new(),
-        deferred_equations: Vec::new(),
-        indexed_fermions: FxHashMap::default(),
-        primary_qubit: None,
-        band_functions: FxHashMap::default(),
-        momentum_binders: std::cell::RefCell::default(),
-        cartesian_ky: std::cell::Cell::default(),
-        cartesian_ky_bands: rustc_hash::FxHashSet::default(),
-        mode_fields: Vec::new(),
-        sites_wrap: std::cell::RefCell::default(),
-    };
+    let mut elab = Elaborator::new(file, verify, expanded_models, expanded_morphisms);
     elab.run(root, graph);
     ElaborateResult {
         module: elab.module,
         diagnostics: elab.diagnostics,
     }
+}
+
+impl Elaborator {
+    fn new(
+        file: FileId,
+        verify: fn(&str, &str) -> bool,
+        expanded_models: Vec<SmolStr>,
+        expanded_morphisms: BTreeMap<u32, TheoryMorphism>,
+    ) -> Self {
+        Self {
+            verify_scaling: verify,
+            expanded_models,
+            file,
+            expanded_morphisms,
+            module: HirModule::default(),
+            diagnostics: Vec::new(),
+            stmt_item_ids: Vec::new(),
+            define_exprs: FxHashMap::default(),
+            define_spans: FxHashMap::default(),
+            topo: AbelianTopoTheory::z2(),
+            geom: Lattice::default(),
+            r_max: 1,
+            units: UnitContext::new(),
+            index_registry: weyl_types::IndexRegistry::default(),
+            symmetries: Vec::new(),
+            verified_symmetries: Vec::new(),
+            equilibrium_selections: Vec::new(),
+            symmetry_actions: Vec::new(),
+            spin_rotations: Vec::new(),
+            spin_groups: Vec::new(),
+            symmetric_states: Vec::new(),
+            tensor_quantities: Vec::new(),
+            bound_indices: Vec::new(),
+            big_op_binders: Vec::new(),
+            free_indices: FxHashMap::default(),
+            track_free_indices: false,
+            catalog: StabilizerCatalog::default(),
+            region_ctx: Vec::new(),
+            hamiltonian: None,
+            deferred_condenses: Vec::new(),
+            deferred_ham: Vec::new(),
+            deferred_conserves: Vec::new(),
+            deferred_equations: Vec::new(),
+            indexed_fermions: FxHashMap::default(),
+            primary_qubit: None,
+            band_functions: FxHashMap::default(),
+            momentum_binders: std::cell::RefCell::default(),
+            cartesian_ky: std::cell::Cell::default(),
+            cartesian_ky_bands: rustc_hash::FxHashSet::default(),
+            mode_fields: Vec::new(),
+            sites_wrap: std::cell::RefCell::default(),
+        }
+    }
+}
+
+/// The title and the declarations of a program, one item for every statement that has a
+/// production: what every model family is built from.
+pub fn declarations(root: &SyntaxNode, file: FileId) -> ElaborateResult {
+    let elab = declared_elaborator(root, file);
+    ElaborateResult {
+        module: elab.module,
+        diagnostics: elab.diagnostics,
+    }
+}
+
+fn declared_elaborator(root: &SyntaxNode, file: FileId) -> Elaborator {
+    let mut elab = Elaborator::new(file, |_, _| false, Vec::new(), BTreeMap::new());
+    elab.collect(root);
+    elab
 }
 
 /// A lattice fermion field, indexed by site or momentum and optionally by an internal label.
@@ -266,21 +369,6 @@ pub(super) struct SiteIndex {
     pub basis: Vec<SmolStr>,
 }
 
-/// `… with basis (a₁, a₂)`: at most three distinct, non-empty primitive vector names.
-fn lattice_basis(description: &str) -> Option<Vec<SmolStr>> {
-    let Some((_, tail)) = description.split_once("with basis") else {
-        return Some(Vec::new());
-    };
-    let (axes, _) = tail.trim_start().strip_prefix('(')?.split_once(')')?;
-    let basis: Vec<SmolStr> = axes.split(',').map(str::trim).map(SmolStr::new).collect();
-    let valid = basis.len() <= 3
-        && basis
-            .iter()
-            .enumerate()
-            .all(|(i, v)| !v.is_empty() && !basis[..i].contains(v));
-    valid.then_some(basis)
-}
-
 /// The internal part of a mode subscript.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ModeLabel {
@@ -292,136 +380,81 @@ pub(super) enum ModeLabel {
     Var(SmolStr),
 }
 
-fn site_lattice(domain: &str) -> &str {
-    domain
-        .strip_prefix("sites(")
-        .or_else(|| domain.strip_prefix("vertices("))
-        .and_then(|s| s.strip_suffix(')'))
-        .unwrap_or(domain)
+/// The lattice whose sites a domain names: `Λ` of `sites(Λ)`, `vertices(Λ)` and `Λ`.
+fn site_lattice(domain: &str) -> String {
+    let written = term::read(domain);
+    match &written {
+        Term::Apply {
+            head,
+            square: false,
+            args,
+        } if args.len() == 1 && (head.is_name("sites") || head.is_name("vertices")) => {
+            args[0].spelled()
+        }
+        other => other.spelled(),
+    }
 }
 
-/// The bound site and the signed displacement following it in a mode subscript.
-fn affine_site(site: &str) -> (&str, &str) {
-    let site = site
-        .strip_prefix('(')
-        .and_then(|s| s.strip_suffix(')'))
-        .unwrap_or(site);
-    site.split_at(site.find(['+', '-', '−']).unwrap_or(site.len()))
+/// The internal label written at the end of a mode subscript, peeled off the rightmost
+/// name: `k+q↑` → (`k+q`, `↑`). Longest label first, so an index called `in` cannot
+/// steal the end of `spin`.
+fn peel_label(
+    site: &Term,
+    label_of: &impl Fn(&str) -> Option<ModeLabel>,
+) -> Option<(Term, ModeLabel)> {
+    match site {
+        Term::Name(name) => name.char_indices().skip(1).find_map(|(at, _)| {
+            let (coordinate, value) = name.split_at(at);
+            Some((Term::Name(coordinate.into()), label_of(value)?))
+        }),
+        Term::Binary { operator, lhs, rhs } => {
+            let (rhs, label) = peel_label(rhs, label_of)?;
+            Some((
+                Term::Binary {
+                    operator: *operator,
+                    lhs: lhs.clone(),
+                    rhs: Box::new(rhs),
+                },
+                label,
+            ))
+        }
+        Term::Product(factors) => {
+            let (last, rest) = factors.split_last()?;
+            let (last, label) = peel_label(last, label_of)?;
+            let mut factors = rest.to_vec();
+            factors.push(last);
+            Some((Term::Product(factors), label))
+        }
+        Term::Paren(inner) if inner.len() == 1 => peel_label(&inner[0], label_of),
+        _ => None,
+    }
+}
+
+/// The bound site an affine site is displaced from: `r` of `r+a₁−2a₂`.
+fn affine_origin(site: &Term) -> String {
+    match site.unparenthesized() {
+        Term::Binary {
+            operator: term::Operator::Add | term::Operator::Subtract,
+            lhs,
+            ..
+        } => affine_origin(lhs),
+        other => other.spelled(),
+    }
 }
 
 impl IndexedFermion {
-    /// `name = c_{kσ}`, `desc = fermion, k ∈ BZ(Λ), σ ∈ {↑, ↓}`; with the base name `c`.
-    fn parse(name: &str, desc: &str, module: &HirModule) -> Option<(SmolStr, Self)> {
-        let compact: String = desc.split_whitespace().collect();
-        let mut rest = compact.strip_prefix("fermion,")?;
-        let mut clauses = Vec::new();
-        while !rest.is_empty() {
-            let (var, after) = rest.split_once('∈')?;
-            let (domain, tail) = if after.starts_with('{') {
-                let end = after.find('}')? + '}'.len_utf8();
-                (&after[..end], &after[end..])
-            } else {
-                after.split_once(',').unwrap_or((after, ""))
-            };
-            if !(tail.is_empty() || tail.starts_with(',') || !after.starts_with('{')) {
-                return None;
-            }
-            clauses.push((var, domain));
-            rest = tail.strip_prefix(',').unwrap_or(tail);
-        }
-        let mut momentum = None;
-        let mut site = None;
-        let mut internal = None;
-        for (var, domain) in clauses {
-            if let Some(lattice) = domain.strip_prefix("BZ(").and_then(|s| s.strip_suffix(')')) {
-                if module.symbols.get(lattice)?.kind != Kind::Lattice {
-                    return None;
-                }
-                if momentum.replace((var, domain)).is_some() {
-                    return None;
-                }
-            } else if !domain.starts_with('{') {
-                let lattice = site_lattice(domain);
-                let symbol = module.symbols.get(lattice)?;
-                let Item::Given(GivenDecl {
-                    identity: GivenIdentity::Lattice { description },
-                    ..
-                }) = &module.items[symbol.item]
-                else {
-                    return None;
-                };
-                let index = SiteIndex {
-                    var: var.into(),
-                    domain: domain.into(),
-                    basis: lattice_basis(description)?,
-                };
-                if site.replace((index, lattice)).is_some() {
-                    return None;
-                }
-            } else {
-                let labels: Vec<SmolStr> = domain
-                    .strip_prefix('{')?
-                    .strip_suffix('}')?
-                    .split(',')
-                    .filter(|l| !l.is_empty())
-                    .map(SmolStr::new)
-                    .collect();
-                if labels.is_empty() || internal.replace((var, labels)).is_some() {
-                    return None;
-                }
-            }
-        }
-        let (coordinate, zone) = match (&site, momentum) {
-            (Some((index, lattice)), dual) => {
-                let zone = format!("BZ({lattice})");
-                if dual.is_some_and(|(_, domain)| domain != zone) {
-                    return None;
-                }
-                (index.var.as_str(), SmolStr::new(zone))
-            }
-            (None, Some((k, zone))) => (k, SmolStr::new(zone)),
-            _ => return None,
-        };
-        let (base, sub) = name.split_once('_')?;
-        let sub = sub
-            .strip_prefix('{')
-            .and_then(|s| s.strip_suffix('}'))
-            .unwrap_or(sub);
-        let declared = format!("{coordinate}{}", internal.as_ref().map_or("", |(v, _)| *v));
-        let sub: String = sub.split_whitespace().collect();
-        if !(sub == declared
-            || internal
-                .as_ref()
-                .is_some_and(|(v, _)| sub == format!("{coordinate},{v}")))
-            || base.is_empty()
-        {
-            return None;
-        }
-        let (internal, labels) = match internal {
-            Some((v, labels)) => (Some(SmolStr::new(v)), labels),
-            None => (None, Vec::new()),
-        };
-        Some((
-            SmolStr::new(base),
-            Self {
-                momentum: momentum.map(|(k, _)| SmolStr::new(k)),
-                site: site.map(|(index, _)| index),
-                zone,
-                internal,
-                labels,
-            },
-        ))
-    }
-
-    /// Split a mode subscript into momentum and internal parts: `q↑` → (`q`, `↑`), and
-    /// `qs` → (`q`, `s`) when `s` is a bound index.
-    pub fn split<'a>(
+    /// Split a mode subscript into momentum and internal parts: `q↑` → (`q`, `↑`),
+    /// `k, σ` → (`k`, `σ`), and `qs` → (`q`, `s`) when `s` is a bound index.
+    pub fn split(
         &self,
-        sub: &'a str,
+        entries: &[Term],
         bound: impl Fn(&str) -> bool,
-    ) -> Option<(&'a str, ModeLabel)> {
+    ) -> Option<(Term, ModeLabel)> {
         let Some(internal) = &self.internal else {
-            return (!sub.is_empty()).then_some((sub, ModeLabel::Single));
+            return match entries {
+                [one] => Some((one.clone(), ModeLabel::Single)),
+                _ => None,
+            };
         };
         let label_of = |value: &str| {
             if let Some(index) = self.labels.iter().position(|label| label == value) {
@@ -432,14 +465,11 @@ impl IndexedFermion {
                 None
             }
         };
-        if let Some((coordinate, value)) = sub.rsplit_once(',') {
-            return Some((coordinate, label_of(value)?));
+        match entries {
+            [coordinate, value] => Some((coordinate.clone(), label_of(&value.spelled())?)),
+            [one] => peel_label(one, &label_of),
+            _ => None,
         }
-        // Longest suffix first, so an index called `in` cannot steal the end of `spin`.
-        sub.char_indices().skip(1).find_map(|(at, _)| {
-            let (coordinate, value) = sub.split_at(at);
-            Some((coordinate, label_of(value)?))
-        })
     }
 
     /// `2Sᶻ` of an internal label, when the labels are the spin-½ states.
@@ -560,33 +590,36 @@ impl Elaborator {
             .map(|(_, s)| *s)
     }
 
-    fn run(&mut self, root: &SyntaxNode, mut graph: Option<&mut incremental::ItemGraph>) {
-        let stmts: Vec<SyntaxNode> = root.children();
-
-        // =====================================================================
-        // Pass 1: Symbol Collection (scan all `given`, `define`, `expand`, `estimate` headers)
-        // =====================================================================
-        for stmt in &stmts {
+    /// Pass 1: one item for every statement that has a production, with the symbols its
+    /// header declares. Bodies that need name resolution are filled in by [`Self::run`].
+    fn collect(&mut self, root: &SyntaxNode) {
+        for stmt in &root.children() {
+            if !matches!(stmt.kind(), SyntaxKind::DefineStmt | SyntaxKind::ClaimStmt)
+                && statement::has_construction(stmt)
+            {
+                self.module.stray_constructions.push(stmt.span(self.file));
+            }
             match stmt.kind() {
                 SyntaxKind::ModelStmt => {
-                    let text = stmt.trimmed_text();
-                    let title = text
-                        .strip_prefix("model")
-                        .unwrap_or(&text)
-                        .trim()
-                        .to_string();
-                    self.module.model_title = Some(title);
+                    self.module.model_title = weyl_syntax::ast::model_title(stmt);
                     self.stmt_item_ids.push((stmt.clone(), None));
                 }
                 SyntaxKind::GivenStmt => {
-                    let item = self.collect_given(stmt);
-                    let id = self.alloc_item(item, stmt.span(self.file));
-                    self.register_given_symbols(id, stmt.span(self.file));
-                    self.stmt_item_ids.push((stmt.clone(), Some(id)));
+                    let span = stmt.span(self.file);
+                    for item in self.collect_given(stmt) {
+                        let id = self.alloc_item(item, span);
+                        self.register_given_symbols(id, span);
+                        self.stmt_item_ids.push((stmt.clone(), Some(id)));
+                    }
                 }
                 SyntaxKind::DefineStmt => {
+                    let Some(definition) = ast::statement::definition(stmt) else {
+                        self.stmt_item_ids.push((stmt.clone(), None));
+                        continue;
+                    };
                     let placeholder_expr = self.module.exprs.alloc(Expr::Number(0));
-                    let (decl, full_name) = self.collect_define_header(stmt, placeholder_expr);
+                    let (decl, full_name) =
+                        self.collect_define_header(&definition, placeholder_expr);
                     let span = stmt.span(self.file);
                     let id = self.alloc_item(Item::Define(decl.clone()), span);
                     self.module.symbols.insert(SymbolInfo {
@@ -621,7 +654,10 @@ impl Elaborator {
                     self.stmt_item_ids.push((stmt.clone(), Some(id)));
                 }
                 SyntaxKind::ExpandStmt => {
-                    let name = extract_expand_lhs(stmt);
+                    let Some(name) = ast::statement::expansion(stmt).map(|e| e.name) else {
+                        self.stmt_item_ids.push((stmt.clone(), None));
+                        continue;
+                    };
                     let placeholder = self.module.exprs.alloc(Expr::Number(0));
                     let span = stmt.span(self.file);
                     let id = self.alloc_item(
@@ -655,14 +691,11 @@ impl Elaborator {
                     self.stmt_item_ids.push((stmt.clone(), Some(id)));
                 }
                 SyntaxKind::EstimateStmt => {
-                    let decl = EstimateDecl {
-                        targets: extract_estimate_targets(stmt),
-                        source: SmolStr::new(""),
-                        method: String::new(),
-                        var: SmolStr::new("x"),
-                        // A malformed clause is reported in pass 2; the names stay bare.
-                        at: parse_estimate_at(&stmt.trimmed_text()).unwrap_or_default(),
+                    let Some(estimation) = ast::statement::estimation(stmt) else {
+                        self.stmt_item_ids.push((stmt.clone(), None));
+                        continue;
                     };
+                    let decl = statement::estimate_decl(&estimation);
                     let targets = decl.qualified_targets();
                     let span = stmt.span(self.file);
                     let id = self.alloc_item(Item::Estimate(decl), span);
@@ -685,86 +718,137 @@ impl Elaborator {
                 }
                 SyntaxKind::ClaimStmt => {
                     let id = self.alloc_item(
-                        Item::Claim(ClaimDecl {
-                            clauses: Vec::new(),
-                        }),
+                        Item::Claim(statement::claim_decl(stmt, self.file)),
                         stmt.span(self.file),
                     );
                     self.stmt_item_ids.push((stmt.clone(), Some(id)));
                 }
                 SyntaxKind::CompareStmt => {
-                    let id = self.alloc_item(
-                        Item::Compare(CompareDecl {
-                            order: None,
-                            free_fermion_point: None,
-                            target: SmolStr::new(""),
-                            reference: String::new(),
-                            raw: stmt.trimmed_text(),
-                        }),
-                        stmt.span(self.file),
-                    );
-                    self.stmt_item_ids.push((stmt.clone(), Some(id)));
+                    let id = ast::statement::comparison(stmt).map(|comparison| {
+                        self.alloc_item(
+                            Item::Compare(CompareDecl {
+                                target: comparison.target,
+                                order: None,
+                                reference: Reference::ExactSpectrum,
+                            }),
+                            stmt.span(self.file),
+                        )
+                    });
+                    self.stmt_item_ids.push((stmt.clone(), id));
                 }
                 SyntaxKind::UnitsStmt => {
-                    self.collect_units(&stmt.trimmed_text(), stmt.span(self.file));
-                    let id = self.alloc_item(
-                        Item::Units(UnitsDecl {
-                            raw: stmt.trimmed_text(),
-                        }),
-                        stmt.span(self.file),
-                    );
-                    self.stmt_item_ids.push((stmt.clone(), Some(id)));
+                    let id = self
+                        .collect_units(stmt)
+                        .map(|decl| self.alloc_item(Item::Units(decl), stmt.span(self.file)));
+                    self.stmt_item_ids.push((stmt.clone(), id));
                 }
                 SyntaxKind::CheckStmt => {
-                    let id = self.alloc_item(
-                        Item::Check(CheckDecl {
-                            raw: stmt.trimmed_text(),
-                        }),
-                        stmt.span(self.file),
-                    );
-                    self.stmt_item_ids.push((stmt.clone(), Some(id)));
+                    let id = ast::statement::claim_check(stmt).map(|bindings| {
+                        self.alloc_item(
+                            Item::Check(statement::check_decl(&bindings)),
+                            stmt.span(self.file),
+                        )
+                    });
+                    self.stmt_item_ids.push((stmt.clone(), id));
                 }
                 SyntaxKind::RequireStmt => {
-                    let id = self.alloc_item(
-                        Item::Require(RequireDecl {
-                            raw: stmt.trimmed_text(),
-                            kind: RequireKind::Raw,
-                        }),
-                        stmt.span(self.file),
-                    );
-                    self.stmt_item_ids.push((stmt.clone(), Some(id)));
+                    let id = match ast::statement::gate(stmt)
+                        .as_ref()
+                        .map(statement::require_decl)
+                    {
+                        Some(Ok(decl)) => {
+                            Some(self.alloc_item(Item::Require(decl), stmt.span(self.file)))
+                        }
+                        Some(Err(why)) => {
+                            self.diagnostics.push(
+                                Diagnostic::error(DiagCode::E0412, why)
+                                    .with_primary_label(stmt.span(self.file), "malformed gate"),
+                            );
+                            None
+                        }
+                        None => None,
+                    };
+                    self.stmt_item_ids.push((stmt.clone(), id));
                 }
                 SyntaxKind::SolveStmt => {
-                    let id = self.alloc_item(
-                        Item::Solve(SolveDecl {
-                            raw: stmt.trimmed_text(),
-                        }),
-                        stmt.span(self.file),
-                    );
-                    self.stmt_item_ids.push((stmt.clone(), Some(id)));
+                    let id = ast::statement::equation_system(stmt).map(|system| {
+                        self.alloc_item(
+                            Item::Solve(statement::solve_decl(&system)),
+                            stmt.span(self.file),
+                        )
+                    });
+                    self.stmt_item_ids.push((stmt.clone(), id));
                 }
                 SyntaxKind::TheoremStmt => {
-                    let id = self.alloc_item(
-                        Item::Theorem(TheoremDecl {
-                            raw: stmt.trimmed_text(),
-                        }),
-                        stmt.span(self.file),
-                    );
-                    self.stmt_item_ids.push((stmt.clone(), Some(id)));
+                    let id = match ast::statement::theorem(stmt)
+                        .as_ref()
+                        .map(statement::theorem_decl)
+                    {
+                        Some(Ok(decl)) => {
+                            Some(self.alloc_item(Item::Theorem(decl), stmt.span(self.file)))
+                        }
+                        Some(Err(why)) => {
+                            self.diagnostics.push(
+                                Diagnostic::error(DiagCode::E0002, format!("in a theorem: {why}"))
+                                    .with_primary_label(stmt.span(self.file), "here"),
+                            );
+                            None
+                        }
+                        None => None,
+                    };
+                    self.stmt_item_ids.push((stmt.clone(), id));
                 }
                 _ => {
                     self.stmt_item_ids.push((stmt.clone(), None));
                 }
             }
         }
+        self.collect_misplaced_unknowns(root);
+    }
+
+    /// An unknown of a ribbon algebra may be named in the equations of a `solve` only.
+    fn collect_misplaced_unknowns(&mut self, root: &SyntaxNode) {
+        let unknowns: Vec<SmolStr> = self
+            .module
+            .givens()
+            .filter(|(decl, _)| matches!(decl.identity, GivenIdentity::RibbonCoefficients { .. }))
+            .flat_map(|(decl, _)| decl.names.clone())
+            .collect();
+        if unknowns.is_empty() {
+            return;
+        }
+        for stmt in &root.children() {
+            if matches!(
+                stmt.kind(),
+                SyntaxKind::GivenStmt
+                    | SyntaxKind::ModelStmt
+                    | SyntaxKind::CheckStmt
+                    | SyntaxKind::TheoremStmt
+                    | SyntaxKind::SolveStmt
+            ) {
+                continue;
+            }
+            let tokens = stmt.descendants_tokens();
+            for name in &unknowns {
+                if tokens
+                    .iter()
+                    .any(|token| token.kind() == TokenKind::Ident && token.text() == name.as_str())
+                {
+                    self.module
+                        .misplaced_unknowns
+                        .push((name.clone(), stmt.span(self.file)));
+                }
+            }
+        }
+    }
+
+    fn run(&mut self, root: &SyntaxNode, mut graph: Option<&mut incremental::ItemGraph>) {
+        self.collect(root);
 
         // =====================================================================
         // Pass 2: Structural Disambiguation, Type Synthesis & Global Rules
         // =====================================================================
         let pairs = self.stmt_item_ids.clone();
-        if let Some(g) = graph.as_deref_mut() {
-            g.prepare(self);
-        }
 
         // Stage 2 (structure expansion): strip geometry, then the stabilizer families and the
         // anyon labelling. Families are elaborated once up front so that every generator met
@@ -923,457 +1007,6 @@ impl Elaborator {
     // Pass 1 helpers
     // =========================================================================
 
-    fn collect_given(&mut self, stmt: &SyntaxNode) -> Item {
-        let mut names = Vec::new();
-        let mut type_desc = String::new();
-        let mut with_desc = String::new();
-
-        for child in stmt.children() {
-            match child.kind() {
-                SyntaxKind::NameList => {
-                    for elem in child.significant_children() {
-                        if let SyntaxElement::Node(n) = elem {
-                            let s = compact_atom_name(&n);
-                            if !s.is_empty() {
-                                names.push(SmolStr::new(s));
-                            }
-                        } else if let SyntaxElement::Token(t) = elem
-                            && t.kind() == TokenKind::Ident
-                        {
-                            names.push(SmolStr::new(t.text()));
-                        }
-                    }
-                }
-                SyntaxKind::TypeDesc => {
-                    type_desc = uncommented(&child).trim().to_owned();
-                }
-                SyntaxKind::WithClause => {
-                    with_desc = child.trimmed_text();
-                }
-                _ => {}
-            }
-        }
-
-        if type_desc
-            .split(',')
-            .next()
-            .is_some_and(|head| head.trim() == "fermion")
-            && type_desc.contains('∈')
-        {
-            let fields = names
-                .iter()
-                .map(|name| IndexedFermion::parse(name, &type_desc, &self.module))
-                .collect::<Option<Vec<_>>>();
-            if let Some(fields) = fields
-                && let Some((_, first)) = fields.first()
-            {
-                let on_sites = first
-                    .site
-                    .as_ref()
-                    .map_or_else(|| first.zone.clone(), |site| site.domain.clone());
-                for (name, (base, field)) in names.iter_mut().zip(fields) {
-                    *name = base.clone();
-                    self.indexed_fermions.insert(base, field);
-                }
-                return Item::Given(GivenDecl {
-                    names,
-                    kind: Kind::Algebra,
-                    identity: GivenIdentity::FermionField { on_sites },
-                });
-            }
-            self.construction_error(
-                format!("invalid indexed fermion declaration `{type_desc}`"),
-                stmt.span(self.file),
-            );
-        }
-
-        let lower = type_desc.to_lowercase();
-        // A spin label on a particle (`spin-3/2 fermion`) names its multiplet, not a spin
-        // algebra: the particle species decides the statistics.
-        let particle = ["fermion", "boson", "majorana"]
-            .iter()
-            .any(|p| lower.contains(p));
-        // A spin label on a vector (`spin-½ axial vector`) names how it transforms, not
-        // a spin on lattice sites.
-        let vector = lower.contains("vector");
-        // The species is a word of the description before its sites: `boson on …`,
-        // `spin-1 boson on …`.
-        let boson = lower
-            .split_once(" on ")
-            .map_or(lower.as_str(), |(species, _)| species)
-            .split_whitespace()
-            .any(|w| matches!(w, "boson" | "bosons" | "bosonic"));
-        // States and tensors that the spin-group selection rules speak about.
-        let is_symmetry_given =
-            self.collect_symmetry_given(&names, &format!("{type_desc} {with_desc}"));
-        // A finite cluster (`open chain of 2 sites`, `ring of 6 sites`, `dimer`) is a lattice.
-        let is_cluster = lower.split(|c: char| !c.is_alphanumeric()).any(|w| {
-            matches!(
-                w,
-                "chain" | "ring" | "dimer" | "trimer" | "tetramer" | "cluster"
-            )
-        });
-        let (kind, identity) = if let Some(clause) = states::response_declaration(&type_desc) {
-            (Kind::State, GivenIdentity::Response { clause })
-        } else if matches!(lower.as_str(), "sector" | "symmetry sector") {
-            (Kind::Sector, GivenIdentity::Other(type_desc))
-        } else if let Some(model) = morphism::model_description(&type_desc) {
-            (Kind::Model, model)
-        } else if let Some(state) = self
-            .symmetric_states
-            .iter()
-            .rev()
-            .find(|state| names.contains(&state.name))
-        {
-            (Kind::State, GivenIdentity::Carrier(Ty::State(state.ty())))
-        } else if let Some((kind, ty)) = states::carrier(&lower) {
-            (kind, GivenIdentity::Carrier(ty))
-        } else if is_symmetry_given {
-            (Kind::Real, GivenIdentity::Other(type_desc.clone()))
-        } else if let Some(rest) = lower.trim().strip_prefix("strict index") {
-            match strict::parse_index_kind(rest) {
-                Some(index_kind) => {
-                    for name in &names {
-                        self.index_registry
-                            .register_slot(name.clone(), index_kind.clone());
-                    }
-                    (Kind::Real, GivenIdentity::StrictIndex { kind: index_kind })
-                }
-                None => {
-                    self.diagnostics.push(
-                        Diagnostic::error(
-                            DiagCode::E0510,
-                            format!("`{}` is not a strict-index group", rest.trim()),
-                        )
-                        .with_primary_label(stmt.span(self.file), "unknown index group")
-                        .with_help("write `strict index ℤ` (additive), `strict index ℤ₂` (cyclic) or `strict index tag`"),
-                    );
-                    (Kind::Real, GivenIdentity::Other(type_desc))
-                }
-            }
-        } else if lower.trim() == "base dimension" {
-            let slot = names
-                .iter()
-                .map(|n| self.index_registry.register_dim(n.to_lowercase()))
-                .last()
-                .unwrap_or(0);
-            (Kind::Real, GivenIdentity::BaseDimension { slot })
-        } else if lower.contains("lattice") || is_cluster {
-            (
-                Kind::Lattice,
-                GivenIdentity::Lattice {
-                    description: if with_desc.is_empty() {
-                        type_desc
-                    } else {
-                        format!("{type_desc} {with_desc}")
-                    },
-                },
-            )
-        } else if lower.contains("boundary") || lower.contains("smooth termination") {
-            let term = if lower.contains("smooth") {
-                BoundaryTermination::Smooth
-            } else {
-                BoundaryTermination::Rough
-            };
-            let dangling = crate::lattice::dangling_edges(&type_desc).map(|(label, _)| label);
-            let host = extract_word_after(&type_desc, "of")
-                .filter(|h| !h.is_empty())
-                .or_else(|| self.declared_lattice())
-                .unwrap_or_default();
-            (
-                Kind::SiteSet,
-                GivenIdentity::Boundary {
-                    host,
-                    termination: term,
-                    dangling_edge_prefix: dangling,
-                    description: type_desc,
-                },
-            )
-        } else if lower.contains("parafermion") {
-            let on_sites = SmolStr::new(
-                type_desc
-                    .split_once(" on ")
-                    .map_or("vertices(Λ)", |(_, s)| s.trim()),
-            );
-            let name = names.first().cloned().unwrap_or_default();
-            let max = weyl_canonical::MAX_PARAFERMION_ORDER;
-            let n = strict::parafermion_order(&lower)
-                .filter(|&n| n <= max)
-                .unwrap_or_else(|| {
-                    self.diagnostics.push(
-                        Diagnostic::error(
-                            DiagCode::E0101,
-                            format!(
-                                "`{name}`: a parafermion field needs its ℤ_N order, 2 ≤ N ≤ {max}"
-                            ),
-                        )
-                        .with_primary_label(stmt.span(self.file), "order missing or out of range")
-                        .with_help("write e.g. `given χ : ℤ_3 parafermion on vertices(Λ)`"),
-                    );
-                    3
-                });
-            (
-                Kind::Algebra,
-                GivenIdentity::ParafermionField { on_sites, n },
-            )
-        } else if let Some(two_s) = (!particle && !vector)
-            .then(|| strict::spin_label(&lower).filter(|&t| t != 1))
-            .flatten()
-            .or_else(|| {
-                if particle || vector {
-                    return None;
-                }
-                let label = strict::malformed_spin_label(&lower)?;
-                let name = names.first().cloned().unwrap_or_default();
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        DiagCode::E0101,
-                        format!("`{name}`: `spin-{label}` is not a spin; S is a positive integer or half-integer"),
-                    )
-                    .with_primary_label(stmt.span(self.file), "unsupported spin label")
-                    .with_help("write e.g. `spin-1` or `spin-3/2`"),
-                );
-                Some(2)
-            })
-        {
-            let max = weyl_canonical::MAX_TWO_S;
-            let two_s = if two_s > max {
-                let name = names.first().cloned().unwrap_or_default();
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        DiagCode::E0101,
-                        format!(
-                            "`{name}`: spin S = {} exceeds the largest supported S = {}",
-                            if two_s % 2 == 0 {
-                                format!("{}", two_s / 2)
-                            } else {
-                                format!("{two_s}/2")
-                            },
-                            max / 2
-                        ),
-                    )
-                    .with_primary_label(stmt.span(self.file), "spin out of range"),
-                );
-                max
-            } else {
-                two_s
-            };
-            let on_sites = SmolStr::new(
-                type_desc
-                    .split_once(" on ")
-                    .map_or("vertices(Λ)", |(_, s)| s.trim()),
-            );
-            (
-                Kind::Algebra,
-                GivenIdentity::SpinField {
-                    on_sites,
-                    two_s,
-                    identity: strict::parse_physical_identity(
-                        &format!("{type_desc} {with_desc}"),
-                        &self.index_registry,
-                    ),
-                },
-            )
-        } else if lower.contains("majorana") || boson {
-            let on_sites = type_desc.split_once(" on ").map_or_else(
-                || self.declared_lattice().map(|l| SmolStr::new(format!("vertices({l})"))).unwrap_or_default(),
-                |(_, s)| SmolStr::new(s.trim()),
-            );
-            let identity = if boson {
-                GivenIdentity::BosonField { on_sites }
-            } else {
-                GivenIdentity::MajoranaField { on_sites }
-            };
-            (Kind::Algebra, identity)
-        } else if lower.contains("fermion") {
-            let on_sites = type_desc.split_once(" on ").map_or_else(
-                || {
-                    self.declared_lattice()
-                        .map(|l| format!("vertices({l})"))
-                        .unwrap_or_default()
-                },
-                |(_, s)| s.trim().to_string(),
-            );
-            (
-                Kind::Algebra,
-                GivenIdentity::FermionField {
-                    on_sites: on_sites.into(),
-                },
-            )
-        } else if lower.contains("qubit")
-            || (!vector && (lower.contains("spin-½") || lower.contains("spin-1/2")))
-        {
-            if self.primary_qubit.is_none() {
-                self.primary_qubit = names.first().cloned();
-            }
-            (
-                Kind::Algebra,
-                GivenIdentity::QubitField {
-                    on_sites: SmolStr::new(
-                        type_desc
-                            .split_once(" on ")
-                            .map_or("edges(Λ)", |(_, s)| s.trim()),
-                    ),
-                    identity: strict::parse_physical_identity(
-                        &format!("{type_desc} {with_desc}"),
-                        &self.index_registry,
-                    ),
-                },
-            )
-        } else if lower.contains("spin rotations of") {
-            // SU(2) acting on a pair of fermion fields as a doublet.
-            let name = names.first().cloned().unwrap_or_default();
-            let fields: Vec<SmolStr> = type_desc
-                .split_once(" of ")
-                .map(|(_, rest)| rest.trim().trim_start_matches('(').trim_end_matches(')'))
-                .unwrap_or("")
-                .split(',')
-                .map(|f| SmolStr::new(f.split_whitespace().collect::<String>()))
-                .filter(|f| !f.is_empty())
-                .collect();
-            if let [up, down] = &fields[..] {
-                self.spin_rotations
-                    .push((name.clone(), up.clone(), down.clone()));
-            } else {
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        DiagCode::E0520,
-                        format!(
-                            "`{name}`: spin rotations act on exactly two fields, an up and a down"
-                        ),
-                    )
-                    .with_primary_label(stmt.span(self.file), "not a doublet")
-                    .with_help("write `given 𝒮 : spin rotations of (c↑, c↓)`"),
-                );
-            }
-            (
-                Kind::Group,
-                GivenIdentity::Symmetry(weyl_types::SymmetrySpec {
-                    name,
-                    ..Default::default()
-                }),
-            )
-        } else if lower.contains("spin group") {
-            // A spin group acts separately on the spin and space fibers. The
-            // declaration is validated here; the coarse 𝒫/𝒯 rules see its pull-back.
-            let name = names.first().cloned().unwrap_or_default();
-            let text = format!("{type_desc} {with_desc}");
-            let spec = match weyl_types::SpinGroup::parse(name.clone(), &text) {
-                Ok(group) => {
-                    let spec = strict::spin_group_pullback(&group);
-                    self.spin_groups.push(group);
-                    spec
-                }
-                Err(err) => {
-                    self.diagnostics.push(
-                        Diagnostic::error(
-                            DiagCode::E0520,
-                            format!("the spin group `{name}` is not well formed: {err}"),
-                        )
-                        .with_primary_label(stmt.span(self.file), "invalid spin-group generator")
-                        .with_help(
-                            "write each generator as `[spin ‖ space]`, e.g. `[C₂x ‖ C₄z]` or `[𝒯_s C₂⊥ ‖ 𝒯_r]` (with `spin rotations about z`)",
-                        ),
-                    );
-                    weyl_types::SymmetrySpec {
-                        name,
-                        ..Default::default()
-                    }
-                }
-            };
-            (Kind::Group, GivenIdentity::Symmetry(spec))
-        } else if let Some(spec) = names
-            .first()
-            .and_then(|n| strict::parse_symmetry(n, &format!("{type_desc} {with_desc}")))
-        {
-            match action::parse_action(&spec.name, &with_desc) {
-                Some(Ok(raw)) => self.symmetry_actions.push(raw),
-                Some(Err(err)) => self.diagnostics.push(
-                    Diagnostic::error(
-                        DiagCode::E0520,
-                        format!("the action of `{}` is not well formed: {err}", spec.name),
-                    )
-                    .with_primary_label(stmt.span(self.file), "invalid generator action")
-                    .with_help(
-                        "write each generator as `P : (c↑_i, c↓_i) ↦ (c↑_{3−i}, c↓_{3−i})`, separated by commas",
-                    ),
-                ),
-                None => {}
-            }
-            (Kind::Group, GivenIdentity::Symmetry(spec))
-        } else if lower.contains("positive integer") {
-            (Kind::Nat, GivenIdentity::PositiveInteger)
-        } else if lower.contains("integer") {
-            (Kind::Int, GivenIdentity::Integer)
-        } else if lower.contains("small parameter") {
-            (Kind::Real, GivenIdentity::SmallParameter)
-        } else if lower.contains("real") {
-            (Kind::Real, GivenIdentity::RealNumber)
-        } else if lower.contains("topological order") {
-            let mut excitations = Vec::new();
-            if !with_desc.is_empty() {
-                let body = with_desc.strip_prefix("with").unwrap_or(&with_desc);
-                for part in body.split(',') {
-                    if let Some((lhs, rhs)) =
-                        part.split_once('↔').or_else(|| part.split_once("<->"))
-                    {
-                        excitations.push((SmolStr::new(lhs.trim()), rhs.trim().to_string()));
-                    }
-                }
-            }
-            // The gauge group is what is written inside `D(…)`.
-            let compact: String = type_desc.split_whitespace().collect();
-            let group_name = match compact
-                .split_once("D(")
-                .and_then(|(_, r)| r.split_once(')'))
-            {
-                Some((inner, _)) => SmolStr::new(inner.replace("Z2", "ℤ₂")),
-                None => SmolStr::new("G"),
-            };
-            (
-                Kind::Topo,
-                GivenIdentity::TopoOrder {
-                    group_name,
-                    excitations,
-                },
-            )
-        } else {
-            let parsed_phys =
-                strict::parse_physical_identity_checked(&type_desc, &self.index_registry);
-            if let Some(strict) = parsed_phys.strict {
-                for unknown in parsed_phys.unknown_clauses {
-                    self.diagnostics.push(
-                        Diagnostic::error(
-                            DiagCode::E0101,
-                            format!(
-                                "unrecognized physical identity clause `{unknown}` in `given` declaration"
-                            ),
-                        )
-                        .with_primary_label(
-                            stmt.span(self.file),
-                            format!("unknown modifier `{unknown}`"),
-                        ),
-                    );
-                }
-                (
-                    Kind::Real,
-                    GivenIdentity::Physical {
-                        strict,
-                        description: type_desc,
-                    },
-                )
-            } else {
-                (Kind::Real, GivenIdentity::Other(type_desc))
-            }
-        };
-
-        Item::Given(GivenDecl {
-            names,
-            kind,
-            identity,
-        })
-    }
-
     fn register_given_symbols(&mut self, id: ItemId, span: Span) {
         let Item::Given(decl) = self.module.items[id].clone() else {
             return;
@@ -1381,33 +1014,32 @@ impl Elaborator {
         // `given E : energy ± σ from neural potential M`: a quantity known only with an
         // epistemic uncertainty from an outside source (`T-Gate` may gate on it).
         let declared_epi = match &decl.identity {
-            GivenIdentity::Physical { description, .. } => {
-                description.split_once('±').map(|(_, after)| {
-                    match after.split_once(" from ").map(|(_, s)| s.trim()) {
-                        Some(s) if s.to_lowercase().starts_with("neural potential") => {
-                            EpiKind::from_source(
-                                EpiSource::NeuralPotential {
-                                    model: s["neural potential".len()..].trim().to_string(),
-                                },
-                                EpiMethod::JointEnsemble,
-                            )
-                        }
-                        Some(s) => EpiKind::from_source(
-                            EpiSource::External(s.to_string()),
-                            EpiMethod::ConservativeBound,
-                        ),
-                        None => EpiKind::from_source(
-                            EpiSource::External(
-                                decl.names
-                                    .first()
-                                    .map(|n| n.to_string())
-                                    .unwrap_or_default(),
-                            ),
-                            EpiMethod::ConservativeBound,
-                        ),
-                    }
-                })
-            }
+            GivenIdentity::Physical {
+                uncertainty: Some(uncertainty),
+                ..
+            } => Some(match &uncertainty.source {
+                Some(crate::hir::UncertaintySource::NeuralPotential(model)) => {
+                    EpiKind::from_source(
+                        EpiSource::NeuralPotential {
+                            model: model.clone(),
+                        },
+                        EpiMethod::JointEnsemble,
+                    )
+                }
+                Some(crate::hir::UncertaintySource::External(source)) => EpiKind::from_source(
+                    EpiSource::External(source.clone()),
+                    EpiMethod::ConservativeBound,
+                ),
+                None => EpiKind::from_source(
+                    EpiSource::External(
+                        decl.names
+                            .first()
+                            .map(|n| n.to_string())
+                            .unwrap_or_default(),
+                    ),
+                    EpiMethod::ConservativeBound,
+                ),
+            }),
             _ => None,
         };
         for name in &decl.names {
@@ -1514,63 +1146,83 @@ impl Elaborator {
         }
     }
 
-    fn collect_define_header(&self, stmt: &SyntaxNode, body: ExprId) -> (DefineDecl, SmolStr) {
-        let sig = stmt.significant_children();
-        let mut base_name = SmolStr::new("");
-        let mut full_name = SmolStr::new("");
-        let mut index_param = None;
-        let mut is_function = false;
-        let mut fn_params = Vec::new();
-        let mut domain = None;
-
-        // First non-keyword child is LHS name / PostfixAtom
-        for elem in &sig {
-            match elem {
-                SyntaxElement::Token(t) if t.kind() == TokenKind::ColonEq => break,
-                SyntaxElement::Node(n) if n.kind() == SyntaxKind::ParenExpr => {
-                    is_function = true;
-                    for tok in n.descendants_tokens() {
-                        if tok.kind() == TokenKind::Ident {
-                            fn_params.push(SmolStr::new(tok.text()));
-                        }
-                    }
-                }
-                SyntaxElement::Node(n) => {
-                    let (b, idx, full) = split_define_lhs(n);
-                    base_name = b;
-                    index_param = idx;
-                    full_name = full;
-                }
-                SyntaxElement::Token(t) if t.kind() == TokenKind::Ident => {
-                    base_name = SmolStr::new(t.text());
-                    full_name = base_name.clone();
-                }
-                _ => {}
+    fn collect_define_header(
+        &self,
+        definition: &ast::statement::Definition,
+        body: ExprId,
+    ) -> (DefineDecl, SmolStr) {
+        let head = definition.heads.first();
+        let (named, fn_params) = match head.map(|head| &head.term) {
+            Some(Term::Apply {
+                head: applied,
+                square: false,
+                args,
+            }) => (
+                applied.as_ref(),
+                Some(
+                    args.iter()
+                        .filter_map(|arg| arg.name().map(SmolStr::new))
+                        .collect::<Vec<_>>(),
+                ),
+            ),
+            Some(term) => (term, None),
+            None => (&Term::Unreadable, None),
+        };
+        let full_name = head.map(defined_name).unwrap_or_default();
+        let subscript = match named {
+            Term::Scripted { base, scripts } => {
+                base.name()
+                    .zip(scripts.iter().rev().find_map(|script| match script {
+                        Script::Sub(entries) => match entries.as_slice() {
+                            [Term::Name(index)] => Some(index.clone()),
+                            _ => None,
+                        },
+                        _ => None,
+                    }))
             }
-        }
-
-        // Check for `ForClause`
-        for child in stmt.children() {
-            if child.kind() == SyntaxKind::ForClause {
-                domain = Some(self.for_clause_domain(&child));
-            }
-        }
-
-        // If `for` clause is NOT present and `index_param` looks like a name suffix (`H_eff`, `E_bulk`),
-        // keep full name as the canonical symbol name.
-        if domain.is_none() && index_param.is_some() {
-            base_name = full_name.clone();
-            index_param = None;
-        }
-
+            _ => None,
+        };
+        let family = definition
+            .family
+            .as_ref()
+            .map(|binding| match &binding.domain {
+                ast::IndexDomain::Sites(set) => FamilyIndex {
+                    var: binding.var.clone(),
+                    cells: Some(given::site_set(set)),
+                    labels: Vec::new(),
+                },
+                ast::IndexDomain::Labels(labels) => FamilyIndex {
+                    var: binding.var.clone(),
+                    cells: None,
+                    labels: labels.clone(),
+                },
+            });
+        let domain = family.as_ref().map(|family| self.family_domain(family));
+        // Without a `for` clause a subscript is part of the name (`H_eff`, `E_bulk`).
+        let (name, index_param) = match (subscript, &domain) {
+            (Some((base, index)), Some(_)) => (SmolStr::new(base), Some(index)),
+            _ => (full_name.clone(), None),
+        };
         (
             DefineDecl {
-                name: base_name,
+                name,
                 index_param,
                 domain,
-                is_function,
-                fn_params,
+                is_function: fn_params.is_some(),
+                fn_params: fn_params.unwrap_or_default(),
                 body,
+                heads: definition.heads.iter().map(|h| h.term.clone()).collect(),
+                form: definition_form(&definition.body),
+                family,
+                written: match (head.and_then(|head| head.node.as_ref()), &definition.body) {
+                    (Some(_), ast::statement::DefinitionBody::Expression(body)) => {
+                        body.node.as_ref().map(|node| WrittenDefinition {
+                            head: head.map(written_text).unwrap_or_default(),
+                            body: statement::operand(node, self.file),
+                        })
+                    }
+                    _ => None,
+                },
             },
             full_name,
         )
@@ -1581,19 +1233,9 @@ impl Elaborator {
     // =========================================================================
 
     fn elaborate_define(&mut self, stmt: &SyntaxNode, item_id: ItemId) {
-        let sig = stmt.significant_children();
-        let colon_eq_pos = sig
-            .iter()
-            .position(|e| matches!(e, SyntaxElement::Token(t) if t.kind() == TokenKind::ColonEq));
-        let Some(pos) = colon_eq_pos else { return };
-
-        let rhs_elems: Vec<SyntaxElement> = sig[pos + 1..]
-            .iter()
-            .take_while(
-                |e| !matches!(e, SyntaxElement::Node(n) if n.kind() == SyntaxKind::ForClause),
-            )
-            .cloned()
-            .collect();
+        let Some(definition) = ast::statement::definition(stmt) else {
+            return;
+        };
 
         let decl_clone = match &self.module.items[item_id] {
             Item::Define(d) => d.clone(),
@@ -1611,38 +1253,32 @@ impl Elaborator {
         self.bound_indices
             .extend(decl_clone.fn_params.iter().cloned());
         self.track_free_indices = true;
-        let body_id = if rhs_elems.len() == 1 {
-            if let SyntaxElement::Node(n) = &rhs_elems[0] {
-                if n.kind() == SyntaxKind::BridgeExpr {
-                    self.elaborate_construction(n, &decl_clone.name)
-                } else {
-                    self.elaborate_expr(n)
-                }
+        let body_id = if let ast::statement::DefinitionBody::Expression(written) = &definition.body
+            && let Some(node) = &written.node
+        {
+            if node.kind() == SyntaxKind::BridgeExpr {
+                self.elaborate_construction(node, &decl_clone.name)
             } else {
-                let raw = rhs_elems
-                    .iter()
-                    .map(elem_text)
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                self.alloc_expr(Expr::Phrase(raw), stmt.span(self.file))
+                self.elaborate_expr(node)
             }
         } else {
-            // Check for phrase like `one-particle dispersion of H_eff`
-            let full_rhs = rhs_elems
-                .iter()
-                .map(elem_text)
-                .collect::<Vec<_>>()
-                .join(" ");
-            let id = self.alloc_expr(Expr::Phrase(full_rhs.clone()), stmt.span(self.file));
+            let id = self.alloc_expr(
+                Expr::Written(decl_clone.form.written()),
+                stmt.span(self.file),
+            );
             // Dispersion is derived from the named Hamiltonian expansion.
-            let source = extract_word_after(&full_rhs, "of").unwrap_or_default();
-            if full_rhs.contains("dispersion")
+            let source = match &decl_clone.form {
+                DefinitionForm::Dispersion { of } => Some(of.clone()),
+                _ => None,
+            };
+            if let Some(source) = &source
                 && let Some(bands) = self.module.band_structures.get(source.as_str())
             {
                 // The bands of a quadratic momentum-space operator, one per internal label.
-                let (base, index) = match decl_clone.name.split_once('_') {
-                    Some((base, index)) if bands.labels.len() > 1 => {
-                        (SmolStr::new(base), Some(SmolStr::new(index)))
+                let written = term::read(&decl_clone.name);
+                let (base, index) = match written.subscripted() {
+                    Some((base, [index])) if bands.labels.len() > 1 => {
+                        (SmolStr::new(base), Some(SmolStr::new(index.spelled())))
                     }
                     _ => (decl_clone.name.clone(), None),
                 };
@@ -1662,13 +1298,12 @@ impl Elaborator {
                     .named_types
                     .get(source.as_str())
                     .map_or_else(Err::exact, |t| t.err.clone());
-                self.band_functions
-                    .insert(base, (SmolStr::new(&source), index));
+                self.band_functions.insert(base, (source.clone(), index));
                 self.module
                     .types
                     .set_expr(id, Typed::new(Ty::Scalar(ScalarTy::Real), err));
-            } else if full_rhs.contains("dispersion") {
-                let input = self.module.types.named_types.get(&source);
+            } else if let Some(source) = &source {
+                let input = self.module.types.named_types.get(source);
                 if input.is_some_and(|t| t.ty.outside_operators()) {
                     self.diagnostics.push(
                         Diagnostic::error(
@@ -1841,9 +1476,7 @@ impl Elaborator {
                         .types
                         .set_expr(id, Typed::exact(Ty::Scalar(ScalarTy::Int)));
                     id
-                } else if let Some((num, den)) =
-                    parse_vulgar_fraction(&raw).or_else(|| parse_decimal_rational(&raw))
-                {
+                } else if let Some((num, den)) = term::term(node).decimal() {
                     let num_id = self.alloc_expr(Expr::Number(num), span);
                     self.module
                         .types
@@ -1865,7 +1498,7 @@ impl Elaborator {
                         )
                         .with_primary_label(span, "invalid numeric literal"),
                     );
-                    let id = self.alloc_expr(Expr::Phrase(raw), span);
+                    let id = self.alloc_expr(Expr::Written(Term::Number(SmolStr::new(raw))), span);
                     self.module
                         .types
                         .set_expr(id, Typed::exact(Ty::Scalar(ScalarTy::Real)));
@@ -1927,7 +1560,8 @@ impl Elaborator {
                     sig.get(1).and_then(|e| e.as_token()),
                     sig.get(2).and_then(|e| e.as_node()),
                 ) else {
-                    return self.alloc_expr(Expr::Phrase(node.trimmed_text()), span);
+                    return self
+                        .alloc_expr(Expr::Written(weyl_syntax::ast::term::term(node)), span);
                 };
                 let lhs = self.elaborate_expr(lhs_node);
                 let rhs = self.elaborate_expr(rhs_node);
@@ -2080,7 +1714,7 @@ impl Elaborator {
             SyntaxKind::JuxtaposeExpr => self.elaborate_juxtapose(node),
             SyntaxKind::CommExpr => self.elaborate_comm(node),
             SyntaxKind::BraketExpr => self.elaborate_braket(node),
-            _ => self.alloc_expr(Expr::Phrase(node.trimmed_text()), span),
+            _ => self.alloc_expr(Expr::Written(weyl_syntax::ast::term::term(node)), span),
         }
     }
 
@@ -2101,22 +1735,13 @@ impl Elaborator {
         {
             return self.elaborate_paren_postfix(node, paren, span);
         }
-        let full_name = compact_atom_name(node).replace('†', "");
+        let full_name = undaggered_name(&elems);
         if self.module.symbols.get(&full_name).is_some() {
             return self.elaborate_postfix_head(&elems, full_name, span);
         }
         // Strip trailing powers one at a time, stopping at the longest declared
         // prefix: with `A²` declared, `A² ^ 3` is `(A²)³`, not `A⁶`.
-        let prefix_name = |cut: usize| {
-            elems[..cut]
-                .iter()
-                .map(|e| match e {
-                    SyntaxElement::Node(n) => n.trimmed_text(),
-                    SyntaxElement::Token(t) => t.text().to_string(),
-                })
-                .collect::<String>()
-                .replace('†', "")
-        };
+        let prefix_name = |cut: usize| undaggered_name(&elems[..cut]);
         let mut cut = elems.len();
         while cut > 1 && Self::is_power_script(&elems[cut - 1]) {
             cut -= 1;
@@ -2136,20 +1761,11 @@ impl Elaborator {
         match elem {
             SyntaxElement::Token(t) => t.kind() == TokenKind::Dagger,
             SyntaxElement::Node(n) if n.kind() == SyntaxKind::SuperscriptArg => {
-                let decoded = decode_superscript(Self::script_body(&n.trimmed_text()));
-                decoded == "†" || decoded.parse::<i32>().is_ok()
+                let word = script_word(&term::script(n));
+                word == "†" || word.parse::<i32>().is_ok()
             }
             SyntaxElement::Node(_) => false,
         }
-    }
-
-    /// The body of a superscript: `^{2}`, `^ 2` and `²` give `2` (still encoded).
-    fn script_body(raw: &str) -> &str {
-        raw.trim_start_matches('^')
-            .trim_start()
-            .trim_start_matches('{')
-            .trim_end_matches('}')
-            .trim()
     }
 
     /// The atom named by `elems` (no trailing powers split off), as `full_name`.
@@ -2162,7 +1778,7 @@ impl Elaborator {
         // Extract base name, superscripts, subscripts, dagger
         let mut base = String::new();
         let mut sups: Vec<String> = Vec::new();
-        let mut subs: Vec<String> = Vec::new();
+        let mut subs: Vec<Vec<Term>> = Vec::new();
         let mut has_dagger = false;
 
         for elem in elems.iter().cloned() {
@@ -2174,30 +1790,14 @@ impl Elaborator {
                     base = n.trimmed_text();
                 }
                 SyntaxElement::Node(n) if n.kind() == SyntaxKind::SuperscriptArg => {
-                    let raw = n.trimmed_text();
-                    let cleaned = raw
-                        .trim_start_matches('^')
-                        .trim_start()
-                        .trim_start_matches('{')
-                        .trim_end_matches('}');
-                    match decode_superscript(cleaned) {
+                    match script_word(&term::script(&n)) {
                         // Each dagger adjoins once more: `χ^{†}^{†}` is `χ`.
                         sup if sup == "†" => has_dagger = !has_dagger,
                         sup => sups.push(sup),
                     }
                 }
                 SyntaxElement::Node(n) if n.kind() == SyntaxKind::SubscriptArg => {
-                    let raw = n.trimmed_text();
-                    let sub = raw.strip_prefix('_').unwrap_or(&raw);
-                    let sub = sub
-                        .strip_prefix('{')
-                        .and_then(|s| s.strip_suffix('}'))
-                        .unwrap_or(sub);
-                    subs.push(if self.indexed_fermions.contains_key(base.as_str()) {
-                        sub.to_owned()
-                    } else {
-                        decode_subscript(sub)
-                    });
+                    subs.push(term::script(&n));
                 }
                 SyntaxElement::Token(t) if t.kind() == TokenKind::Dagger => {
                     has_dagger = !has_dagger;
@@ -2211,8 +1811,8 @@ impl Elaborator {
         // 1. Indexed operator family (`A_v`, `B_p`, `P_i`) takes priority over full-name alias
         if base_sym.as_ref().is_some_and(|s| s.is_indexed_family) && !subs.is_empty() {
             let mut indices = SmallVec::new();
-            for s in subs {
-                let site = parse_site_expr(&s);
+            for entries in &subs {
+                let site = site_of(entries);
                 self.note_index_use(&site);
                 indices.push(site);
             }
@@ -2312,17 +1912,19 @@ impl Elaborator {
             };
             // An explicit power is an integer, never ignored.
             let power = self.script_power(&power, &full_name, span);
-            let site_str = subs.first().cloned().unwrap_or_else(|| "i".to_string());
-            let site_str: String = site_str.split_whitespace().collect();
+            let site = subs
+                .first()
+                .cloned()
+                .unwrap_or_else(|| vec![Term::Name("i".into())]);
             let site_expr = if self.indexed_fermions.contains_key(base.as_str()) {
-                SiteExpr::Var(SmolStr::new(&site_str))
+                SiteExpr::Var(SmolStr::new(spelled_list(&site)))
             } else {
-                parse_site_expr(&site_str)
+                site_of(&site)
             };
             let split = self.indexed_fermions.get(base.as_str()).and_then(|field| {
                 field
-                    .split(&site_str, |v| self.bound_indices.iter().any(|b| b == v))
-                    .map(|(k, label)| (SmolStr::new(affine_site(k).0), label))
+                    .split(&site, |v| self.bound_indices.iter().any(|b| b == v))
+                    .map(|(k, label)| (SmolStr::new(affine_origin(&k)), label))
             });
             if let Some((k, label)) = split {
                 self.note_index_use(&SiteExpr::Var(k));
@@ -2426,8 +2028,9 @@ impl Elaborator {
                     PauliAxis::Z
                 }
             };
-            let site_str = subs.first().cloned().unwrap_or_else(|| "l".to_string());
-            let site_expr = parse_site_expr(&site_str);
+            let site_expr = subs
+                .first()
+                .map_or_else(|| SiteExpr::Var("l".into()), |entries| site_of(entries));
             self.note_index_use(&site_expr);
             // On a ring of known period a site has one representative (`σʸ_5` is `σʸ_1`
             // on four sites), so grades, charges and normal forms agree on coincidences.
@@ -2588,8 +2191,7 @@ impl Elaborator {
                     id = self.wrap_adjoint(id, span);
                 }
                 SyntaxElement::Node(n) if n.kind() == SyntaxKind::SuperscriptArg => {
-                    let raw = n.trimmed_text();
-                    let decoded = decode_superscript(Self::script_body(&raw));
+                    let decoded = script_word(&term::script(n));
                     if decoded == "†" {
                         id = self.wrap_adjoint(id, span);
                     } else if let Ok(exp) = decoded.parse::<i32>() {
@@ -2601,7 +2203,7 @@ impl Elaborator {
                         self.diagnostics.push(
                             Diagnostic::error(
                                 DiagCode::E0002,
-                                format!("`{raw}` is not a power: a parenthesized expression takes an integer power or `†`"),
+                                format!("`^{decoded}` is not a power: a parenthesized expression takes an integer power or `†`"),
                             )
                             .with_primary_label(n.span(self.file), "expected an integer power"),
                         );
@@ -3057,68 +2659,34 @@ impl Elaborator {
 
     /// `for v ∈ vertices(L)`, `plaquettes(L)`, `edges(L)`, `cells(∂L)`: the host is the
     /// name written in parentheses, else the declared lattice.
-    fn for_clause_domain(&self, node: &SyntaxNode) -> DomainExpr {
-        let text = node.trimmed_text();
-        let argument = |keyword: &str| {
-            let at = text.find(keyword)? + keyword.len();
-            text[at..]
-                .trim_start()
-                .strip_prefix('(')
-                .and_then(|rest| rest.split_once(')'))
-                .map(|(name, _)| SmolStr::new(name.trim()))
-                .filter(|name| !name.is_empty())
+    fn family_domain(&self, family: &FamilyIndex) -> DomainExpr {
+        let Some(set) = &family.cells else {
+            return DomainExpr::Named(family.var.clone());
         };
-        let host = |keyword: &str| {
-            argument(keyword)
-                .or_else(|| self.declared_lattice())
-                .unwrap_or_default()
+        let host = || {
+            if set.lattice.is_empty() {
+                self.declared_lattice().unwrap_or_default()
+            } else {
+                set.lattice.clone()
+            }
         };
-        if text.contains("vertices") {
-            DomainExpr::Vertices(host("vertices"))
-        } else if text.contains("plaquettes") {
-            DomainExpr::Plaquettes(host("plaquettes"))
-        } else if text.contains("cells") {
-            let boundary = argument("cells").unwrap_or_else(|| {
-                SmolStr::new(format!("∂{}", self.declared_lattice().unwrap_or_default()))
-            });
-            DomainExpr::Cells(boundary)
-        } else if text.contains("edges") {
-            DomainExpr::Edges(host("edges"))
-        } else {
-            DomainExpr::Named(SmolStr::new(text))
+        match set.cells {
+            Some(CellSet::Vertices) => DomainExpr::Vertices(host()),
+            Some(CellSet::Plaquettes) => DomainExpr::Plaquettes(host()),
+            Some(CellSet::Edges) => DomainExpr::Edges(host()),
+            Some(CellSet::Cells) if set.lattice.is_empty() => DomainExpr::Cells(SmolStr::new(
+                format!("∂{}", self.declared_lattice().unwrap_or_default()),
+            )),
+            Some(CellSet::Cells) => DomainExpr::Cells(set.lattice.clone()),
+            Some(CellSet::Sites) => DomainExpr::Sites(host()),
+            Some(CellSet::Zone) | None => DomainExpr::Named(set.lattice.clone()),
         }
     }
 
     fn implicit_domain(&self, binder: &str, body: &SyntaxNode) -> Option<DomainExpr> {
-        let text: String = body
-            .descendants_tokens()
-            .iter()
-            .filter(|t| t.kind() != TokenKind::Comment)
-            .map(|t| t.text().to_owned())
-            .collect::<Vec<_>>()
-            .join(" ");
-        let is_ident = |c: char| c.is_alphanumeric() || c == '′';
         let mut owners = Vec::new();
-        for (at, _) in text.match_indices(binder) {
-            let before = text[..at].trim_end();
-            let before = before.strip_suffix('{').unwrap_or(before).trim_end();
-            let Some(before) = before.strip_suffix('_').map(str::trim_end) else {
-                continue;
-            };
-            let after = text[at + binder.len()..].chars().next();
-            if after.is_some_and(is_ident) {
-                continue;
-            }
-            let start = before
-                .char_indices()
-                .rev()
-                .take_while(|(_, c)| is_ident(*c))
-                .last()
-                .map(|(i, _)| i);
-            if let Some(start) = start {
-                owners.push(&before[start..]);
-            }
-        }
+        let summand = term::term(body);
+        subscript_owners(&summand, binder, &mut owners);
         owners
             .iter()
             .find_map(|owner| {
@@ -3155,13 +2723,7 @@ impl Elaborator {
         let prev_big_op_len = self.big_op_binders.len();
         for child in node.children() {
             if child.kind() == SyntaxKind::SubscriptArg {
-                let raw = child.trimmed_text();
-                let subscript = raw.trim_start_matches('_');
-                let cleaned = subscript
-                    .strip_prefix('{')
-                    .and_then(|s| s.strip_suffix('}'))
-                    .unwrap_or(subscript);
-                let (b, d) = parse_big_op_subscript(cleaned.trim());
+                let (b, d) = big_op_binder(&term::script(&child));
                 binder = b;
                 domain = d;
                 // Both endpoints of a bond binder are bound indices.
@@ -3778,192 +3340,183 @@ impl Elaborator {
     // Pass 2: Global Rules (`claim`, `expand`, `estimate`, `compare`)
     // =========================================================================
 
-    fn conserved_charges(&mut self, target: SmolStr, clause: &SyntaxNode, span: Span) -> ClaimKind {
-        let charges: Vec<_> = clause
-            .children()
-            .iter()
-            .map(|n| SmolStr::new(compact_atom_name(n)))
-            .collect();
-        self.deferred_conserves
-            .push((target.clone(), charges.clone(), span));
-        ClaimKind::Conserves { target, charges }
+    fn elaborate_claim(&mut self, stmt: &SyntaxNode, item_id: ItemId) {
+        let span = stmt.span(self.file);
+        let mut clauses = Vec::new();
+        for clause in ast::claim::clauses(stmt) {
+            if let Some(claim) = clause.claim {
+                self.elaborate_clause(claim, span, &mut clauses);
+            }
+        }
+        let operands = match &mut self.module.items[item_id] {
+            Item::Claim(decl) => std::mem::take(&mut decl.operands),
+            _ => Vec::new(),
+        };
+        self.module.items[item_id] = Item::Claim(ClaimDecl { clauses, operands });
     }
 
-    fn elaborate_claim(&mut self, stmt: &SyntaxNode, item_id: ItemId) {
-        if self.try_symmetry_claim(stmt, item_id) {
-            return;
-        }
-        let span = stmt.span(self.file);
-        let sig = stmt.significant_children();
-        let mut clauses = Vec::new();
-        let mut i = 1; // skip `claim`
-
-        while i < sig.len() {
-            if matches!(&sig[i], SyntaxElement::Token(t) if t.kind() == TokenKind::KwAnd) {
-                i += 1;
-                continue;
+    fn elaborate_clause(
+        &mut self,
+        claim: ast::claim::Claim,
+        span: Span,
+        clauses: &mut Vec<ClaimKind>,
+    ) {
+        use ast::claim::Claim;
+        let mut kinds = statement::claim_kinds(&claim);
+        match &claim {
+            Claim::Irrep {
+                target,
+                label,
+                point,
+                group,
+            } => {
+                let name = written_text(target);
+                match point {
+                    Some(at) => self.little_irrep_claim(&name, label, at, group, span),
+                    None => self.irrep_claim(&name, label, group, span),
+                }
             }
-            if matches!(&sig[i], SyntaxElement::Node(n) if n.kind() == SyntaxKind::AtClause) {
-                if let Some(ClaimKind::Condenses { at_point, .. }) = clauses.last_mut()
-                    && let SyntaxElement::Node(n) = &sig[i]
-                {
-                    *at_point = n.trimmed_text();
+            Claim::Node { target, value, .. } => {
+                if let Some(ClaimKind::Node { locus, .. }) = kinds.first() {
+                    let locus = locus.clone();
+                    self.node_claim(&defined_name(target), &value.term, &locus, span);
                 }
-                i += 1;
-                continue;
             }
-
-            let Some(SyntaxElement::Node(lhs_node)) = sig.get(i) else {
-                i += 1;
-                continue;
-            };
-
-            match sig.get(i + 1) {
-                // `claim H : Hermitian, local`
-                Some(SyntaxElement::Node(td)) if td.kind() == SyntaxKind::TypeDesc => {
-                    let target = SmolStr::new(compact_atom_name(lhs_node));
-                    let props: Vec<SmolStr> = td
-                        .descendants_tokens()
-                        .into_iter()
-                        .take_while(|t| t.kind() != TokenKind::KwConserves)
-                        .filter(|t| t.kind() == TokenKind::Ident)
-                        .map(|t| SmolStr::new(t.text()))
-                        .collect();
-                    if let Some(cc) = td
-                        .children()
-                        .iter()
-                        .find(|n| n.kind() == SyntaxKind::ConservesClause)
-                    {
-                        clauses.push(self.conserved_charges(target.clone(), cc, span));
+            Claim::Property { targets, .. } => {
+                let mut props = Vec::new();
+                for kind in &kinds {
+                    match kind {
+                        ClaimKind::Conserves { target, charges } => self.deferred_conserves.push((
+                            SmolStr::new(target.to_string()),
+                            charges.clone(),
+                            span,
+                        )),
+                        ClaimKind::Property { properties, .. } => props = properties.clone(),
+                        _ => {}
                     }
-                    let subject = self.claim_subject(&target, lhs_node, &props);
-                    let hamiltonian_ok = self.check_claim_property(&target, subject, &props, span);
-                    // `invariant under 𝒢`: `under` is a keyword, so the group follows directly.
-                    if let Some(pos) = props
-                        .iter()
-                        .position(|p| p.eq_ignore_ascii_case("invariant"))
-                        && let Some(sym) = props.get(pos + 1)
-                    {
-                        // A verified group is recorded against the named operator, so that
-                        // `T-Select` uses it only for that operator's equilibrium state; a
-                        // bare expression is checked but names no state.
-                        match subject {
-                            ClaimSubject::Named => {
-                                if let Some(group) = self.check_invariance(&target, None, sym, span)
-                                {
-                                    self.verified_symmetries.push((target.clone(), group));
-                                }
-                            }
-                            ClaimSubject::Expr(root) => {
-                                self.check_invariance(&target, Some(root), sym, span);
-                            }
-                            ClaimSubject::Undefined | ClaimSubject::Unchecked => {}
-                        }
-                    }
-                    // Only a named operator shown Hermitian becomes the model's Hamiltonian:
-                    // neither an undefined name, a bare expression, a scalar nor a refuted
-                    // claim displaces the one declared.
-                    if subject == ClaimSubject::Named
-                        && hamiltonian_ok
-                        && props.iter().any(|p| {
-                            p.eq_ignore_ascii_case("Hermitian")
-                                || p.eq_ignore_ascii_case("Hamiltonian")
-                        })
-                    {
-                        self.hamiltonian = Some(target.clone());
-                        self.deferred_ham.push((target.clone(), span));
-                    }
-                    clauses.push(ClaimKind::Property {
-                        target,
-                        properties: props,
-                    });
-                    i += 2;
                 }
-                // `claim ∂Λ condenses {1, e} at ...`
-                Some(SyntaxElement::Node(cc)) if cc.kind() == SyntaxKind::CondenseClause => {
-                    let boundary = SmolStr::new(compact_atom_name(lhs_node));
-                    let anyons: Vec<SmolStr> = cc
-                        .descendants_tokens()
-                        .into_iter()
-                        .filter(|t| matches!(t.kind(), TokenKind::Ident | TokenKind::Number))
-                        .map(|t| SmolStr::new(t.text()))
-                        .collect();
-                    let at_point = if let Some(SyntaxElement::Node(at_n)) = sig.get(i + 2) {
-                        if at_n.kind() == SyntaxKind::AtClause {
-                            at_n.trimmed_text()
-                        } else {
-                            String::new()
-                        }
-                    } else {
-                        String::new()
-                    };
-                    clauses.push(ClaimKind::Condenses {
-                        boundary,
-                        anyons,
-                        at_point,
-                    });
-                    i += 2;
-                }
-                // `claim H conserves A_v, B_p`
-                Some(SyntaxElement::Node(cc)) if cc.kind() == SyntaxKind::ConservesClause => {
-                    let target = SmolStr::new(compact_atom_name(lhs_node));
-                    clauses.push(self.conserved_charges(target, cc, span));
-                    i += 2;
-                }
-                // `claim [A_v, B_p] = 0` or `claim x_c = 1`
-                Some(SyntaxElement::Node(cl)) if cl.kind() == SyntaxKind::Clause => {
-                    let approx = cl
-                        .descendants_tokens()
-                        .iter()
-                        .any(|t| t.kind() == TokenKind::Approx);
-                    let Some(rhs_node) = cl.children().into_iter().next() else {
+                for property in &props {
+                    if let Property::Unknown(word) = property {
                         self.diagnostics.push(
                             Diagnostic::error(
-                                DiagCode::E0002,
-                                "this equation has no right-hand side",
+                                DiagCode::E0101,
+                                format!("`{word}` is not a property that can be claimed"),
                             )
-                            .with_primary_label(span, "expected an expression after the relation"),
+                            .with_primary_label(span, "unknown property")
+                            .with_help(
+                                "the properties are Hermitian, anti-Hermitian, Hamiltonian, local, \
+                                 exact, unitary, projector, G-injective, allowed, forbidden, \
+                                 `invariant under 𝒢`, `depth n unitary` and `conserves Q`",
+                            ),
                         );
-                        clauses.push(ClaimKind::Raw(lhs_node.trimmed_text()));
-                        i += 2;
-                        continue;
-                    };
-                    let lhs_id = self.elaborate_expr(lhs_node);
-                    let rhs_id = self.elaborate_expr(&rhs_node);
-                    self.check_claim_equation(lhs_id, rhs_id, approx, span);
-                    self.check_equation_indices(lhs_id, rhs_id, span);
-                    clauses.push(ClaimKind::Equation {
-                        lhs: lhs_id,
-                        rhs: rhs_id,
-                        approx,
-                    });
-                    i += 2;
+                    }
                 }
-                _ => {
-                    clauses.push(ClaimKind::Raw(lhs_node.trimmed_text()));
-                    i += 1;
-                }
-            }
-        }
-
-        // `T-Bdy` is a global rule: it is checked after every definition is elaborated.
-        for clause in &clauses {
-            if let ClaimKind::Condenses {
-                boundary,
-                anyons,
-                at_point,
-            } = clause
-            {
-                self.deferred_condenses.push(DeferredCondense {
-                    boundary: boundary.clone(),
-                    anyons: anyons.clone(),
-                    at_point: at_point.clone(),
-                    span,
+                let verdict = props.iter().find_map(|p| match p {
+                    Property::Allowed => Some(false),
+                    Property::Forbidden => Some(true),
+                    _ => None,
                 });
+                for target in targets {
+                    let name = written_text(target);
+                    if let Some(wants_zero) = verdict
+                        && self.tensor_claim((&target.term, &name), None, wants_zero, span)
+                    {
+                        continue;
+                    }
+                    self.property_claim(target, &name, &props, span);
+                }
+            }
+            Claim::Relation { lhs, rhs, .. } => {
+                if let Some(ClaimKind::Equation { approx, exprs, .. }) = kinds.first_mut() {
+                    let approx = *approx;
+                    let (lhs_text, rhs_text) = (written_text(lhs), written_text(rhs));
+                    let subtracted =
+                        (rhs.term.integer() != Some(0)).then_some((&rhs.term, rhs_text.as_str()));
+                    if !approx && self.tensor_claim((&lhs.term, &lhs_text), subtracted, true, span)
+                    {
+                        kinds = vec![ClaimKind::Vanishing {
+                            lhs: lhs.term.clone(),
+                            rhs: rhs.term.clone(),
+                        }];
+                    } else if let (Some(lhs_node), Some(rhs_node)) = (&lhs.node, &rhs.node) {
+                        let lhs_id = self.elaborate_expr(lhs_node);
+                        let rhs_id = self.elaborate_expr(rhs_node);
+                        self.check_claim_equation(lhs_id, rhs_id, approx, span);
+                        self.check_equation_indices(lhs_id, rhs_id, span);
+                        *exprs = Some((lhs_id, rhs_id));
+                    } else {
+                        return;
+                    }
+                }
+            }
+            Claim::Conservation { target, charges } => {
+                self.deferred_conserves
+                    .push((written_text(target), charges.clone(), span));
+            }
+            Claim::Condensation {
+                boundary,
+                condensate,
+                ..
+            } => {
+                // `T-Bdy` is a global rule: a condensate given by its anyons is checked
+                // after every definition is elaborated.
+                if let Term::Set(anyons) = &condensate.term
+                    && let Some(ClaimKind::Condenses { place, .. }) = kinds.first()
+                {
+                    self.deferred_condenses.push(DeferredCondense {
+                        boundary: written_text(boundary),
+                        anyons: anyons.iter().map(|a| SmolStr::new(a.to_string())).collect(),
+                        place: place.clone(),
+                        span,
+                    });
+                }
+            }
+            _ => {}
+        }
+        clauses.extend(kinds);
+    }
+
+    /// `H : Hermitian, local, invariant under 𝒢`: the properties of one target.
+    fn property_claim(
+        &mut self,
+        target: &ast::statement::Written,
+        name: &SmolStr,
+        props: &[Property],
+        span: Span,
+    ) {
+        let subject = self.claim_subject(name, target.node.as_ref(), props);
+        let hamiltonian_ok = self.check_claim_property(name, subject, props, span);
+        if let Some(sym) = props.iter().find_map(|p| match p {
+            Property::InvariantUnder(group) => Some(group),
+            _ => None,
+        }) {
+            // A verified group is recorded against the named operator, so that
+            // `T-Select` uses it only for that operator's equilibrium state; a
+            // bare expression is checked but names no state.
+            match subject {
+                ClaimSubject::Named => {
+                    if let Some(group) = self.check_invariance(name, None, sym, span) {
+                        self.verified_symmetries.push((name.clone(), group));
+                    }
+                }
+                ClaimSubject::Expr(root) => {
+                    self.check_invariance(name, Some(root), sym, span);
+                }
+                ClaimSubject::Undefined | ClaimSubject::Unchecked => {}
             }
         }
-
-        self.module.items[item_id] = Item::Claim(ClaimDecl { clauses });
+        // Only a named operator shown Hermitian becomes the model's Hamiltonian:
+        // neither an undefined name, a bare expression, a scalar nor a refuted
+        // claim displaces the one declared.
+        if subject == ClaimSubject::Named
+            && hamiltonian_ok
+            && props
+                .iter()
+                .any(|p| matches!(p, Property::Hermitian | Property::Hamiltonian))
+        {
+            self.hamiltonian = Some(name.clone());
+            self.deferred_ham.push((name.clone(), span));
+        }
     }
 
     /// What a property claim is about. Only the properties checked here (`exact`,
@@ -3974,17 +3527,22 @@ impl Elaborator {
     fn claim_subject(
         &mut self,
         target: &str,
-        lhs_node: &SyntaxNode,
-        props: &[SmolStr],
+        lhs_node: Option<&SyntaxNode>,
+        props: &[Property],
     ) -> ClaimSubject {
         let checked = props.iter().any(|p| {
-            ["exact", "Hermitian", "Hamiltonian", "local", "invariant"]
-                .iter()
-                .any(|q| p.eq_ignore_ascii_case(q))
+            matches!(
+                p,
+                Property::Exact
+                    | Property::Hermitian
+                    | Property::Hamiltonian
+                    | Property::Local
+                    | Property::InvariantUnder(_)
+            )
         });
-        if !checked {
+        let Some(lhs_node) = lhs_node.filter(|_| checked) else {
             return ClaimSubject::Unchecked;
-        }
+        };
         // A defined name is claimed by its name, whether or not a type was inferred for it.
         // `B₀` is a subscripted name rather than a `NameRef`, but is as much a name.
         if self.module.types.named_types.contains_key(target)
@@ -4020,7 +3578,7 @@ impl Elaborator {
         &mut self,
         target: &str,
         subject: ClaimSubject,
-        props: &[SmolStr],
+        props: &[Property],
         span: Span,
     ) -> bool {
         let (typed, body) = match subject {
@@ -4041,10 +3599,10 @@ impl Elaborator {
             ),
             ClaimSubject::Expr(id) => (self.module.types.get_expr(id).cloned(), Some(id)),
         };
-        let wants_exact = props.iter().any(|p| p.eq_ignore_ascii_case("exact"));
-        let hamiltonian = props.iter().any(|p| p.eq_ignore_ascii_case("Hamiltonian"));
-        let wants_herm = hamiltonian || props.iter().any(|p| p.eq_ignore_ascii_case("Hermitian"));
-        let wants_local = props.iter().any(|p| p.eq_ignore_ascii_case("local"));
+        let wants_exact = props.contains(&Property::Exact);
+        let hamiltonian = props.contains(&Property::Hamiltonian);
+        let wants_herm = hamiltonian || props.contains(&Property::Hermitian);
+        let wants_local = props.contains(&Property::Local);
         let Some(mut typed) = typed else {
             // An expression no type was inferred for: the claim is undecided, and an
             // undecided claim is not accepted.
@@ -4374,310 +3932,6 @@ impl Elaborator {
         }
     }
 
-    fn elaborate_expand(&mut self, stmt: &SyntaxNode, item_id: ItemId) {
-        let span = stmt.span(self.file);
-        let name = extract_expand_lhs(stmt);
-        let mut target_id = self.alloc_expr(Expr::Number(0), span);
-        let mut around_id = self.alloc_expr(Expr::Number(0), span);
-        let mut truncs: Vec<Trunc> = Vec::new();
-        let mut point = None;
-        let mut sector = None;
-
-        // In prefix form the first operand is the method. In suffix form it is the target.
-        let sig = stmt.significant_children();
-        let first_operand = sig.windows(2).find_map(|pair| match pair {
-            [SyntaxElement::Token(assign), SyntaxElement::Node(rhs)]
-                if assign.kind() == TokenKind::ColonEq =>
-            {
-                Some(rhs)
-            }
-            _ => None,
-        });
-        let mut method =
-            first_operand.map_or_else(|| SmolStr::new("pCUT"), |n| n.trimmed_text().into());
-        let mut has_of = false;
-        let mut has_by = false;
-
-        for child in stmt.children() {
-            match child.kind() {
-                SyntaxKind::Clause => {
-                    let c_sig = child.significant_children();
-                    if let (Some(SyntaxElement::Token(kw)), Some(SyntaxElement::Node(expr_n))) =
-                        (c_sig.first(), c_sig.get(1))
-                    {
-                        match kw.kind() {
-                            TokenKind::KwOf => {
-                                has_of = true;
-                                target_id = self.elaborate_expr(expr_n);
-                            }
-                            TokenKind::KwBy => {
-                                has_by = true;
-                                method = SmolStr::new(expr_n.trimmed_text());
-                                if let Some(target) = first_operand {
-                                    target_id = self.elaborate_expr(target);
-                                }
-                            }
-                            TokenKind::KwAround => around_id = self.elaborate_expr(expr_n),
-                            _ => {}
-                        }
-                    }
-                }
-                SyntaxKind::ExpandSpec => {
-                    let spec_text = uncommented(&child);
-                    if let Some(at) = weyl_syntax::lex(&spec_text)
-                        .iter()
-                        .find(|t| t.kind == TokenKind::KwAt)
-                    {
-                        if !truncs.is_empty() {
-                            self.diagnostics.push(
-                                Diagnostic::error(
-                                    DiagCode::E0412,
-                                    "only the primary pCUT expansion accepts an expansion point",
-                                )
-                                .with_primary_label(span, "unsupported expansion point"),
-                            );
-                            return;
-                        }
-                        point = Some(
-                            spec_text[at.end()..]
-                                .trim()
-                                .trim_end_matches(',')
-                                .to_string(),
-                        );
-                    }
-                    match try_parse_expand_spec_trunc(&spec_text) {
-                        Some(t) => truncs.push(t),
-                        None => {
-                            self.diagnostics.push(
-                                Diagnostic::error(
-                                    DiagCode::E0101,
-                                    format!("cannot parse expansion truncation `{spec_text}`"),
-                                )
-                                .with_primary_label(
-                                    child.span(self.file),
-                                    "malformed truncation order",
-                                ),
-                            );
-                        }
-                    }
-                }
-                SyntaxKind::SectorClause => {
-                    sector = Some(uncommented(&child).trim().to_string());
-                }
-                _ => {}
-            }
-        }
-
-        if !has_of && !has_by {
-            self.diagnostics.push(
-                Diagnostic::error(
-                    DiagCode::E0101,
-                    format!("missing `of <target>` or `by <method>` in `expand` (got `{method}`)"),
-                )
-                .with_primary_label(span, "missing `of` or `by` clause"),
-            );
-            return;
-        }
-
-        if [target_id, around_id]
-            .iter()
-            .filter_map(|id| self.module.types.get_expr(*id))
-            .any(|t| t.ty.outside_operators())
-        {
-            self.diagnostics.push(
-                Diagnostic::error(
-                    DiagCode::E0101,
-                    "Hamiltonian expansion requires Hamiltonian operands",
-                )
-                .with_primary_label(span, "operand belongs to a different formalism"),
-            );
-            return;
-        }
-        let primary_trunc = truncs
-            .first()
-            .cloned()
-            .unwrap_or_else(|| Trunc::box_trunc(&[("x", 15)]));
-        let alt_trunc = truncs.get(1).cloned();
-
-        let method = match method.to_lowercase().as_str() {
-            "pcut" => ExpansionMethod::Pcut,
-            "sw" | "schrieffer-wolff" | "schrieffer–wolff" => ExpansionMethod::Sw,
-            _ => {
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        DiagCode::E0101,
-                        format!("unknown expansion method `{method}`; expected pCUT or SW"),
-                    )
-                    .with_primary_label(span, "unknown expansion method"),
-                );
-                return;
-            }
-        };
-        let mut zeroed: Vec<SmolStr> = self
-            .module
-            .items
-            .iter()
-            .filter_map(|(_, item)| match item {
-                Item::Given(g)
-                    if method == ExpansionMethod::Pcut
-                        && matches!(g.identity, GivenIdentity::SmallParameter) =>
-                {
-                    Some(&g.names)
-                }
-                _ => None,
-            })
-            .flatten()
-            .filter(|v| primary_trunc.vars.index_of(v).is_none())
-            .cloned()
-            .collect();
-        let mut fixed = Vec::new();
-        let mut integers = std::collections::BTreeMap::new();
-        if let Some(point) = point {
-            let parse = || -> Result<_, String> {
-                if method != ExpansionMethod::Pcut || primary_trunc.vars.len() != 1 {
-                    return Err("an expansion point needs a single-variable pCUT series".into());
-                }
-                let mut seen = std::collections::BTreeSet::new();
-                let mut fixed = Vec::new();
-                let mut integers = std::collections::BTreeMap::new();
-                for part in point.split(',') {
-                    let (names, raw) = part
-                        .rsplit_once('=')
-                        .ok_or("expected parameter = rational value")?;
-                    let value = raw
-                        .trim()
-                        .replace('−', "-")
-                        .parse::<Rational>()
-                        .map_err(|_| format!("expected an exact rational value, got {raw}"))?;
-                    for name in names.split('=').map(str::trim) {
-                        if !seen.insert(name) {
-                            return Err(format!("{name} is fixed twice"));
-                        }
-                        if zeroed.iter().any(|n| n == name) {
-                            if !value.is_zero() {
-                                fixed.push((SmolStr::new(name), value.clone()));
-                            }
-                        } else if self
-                            .module
-                            .symbols
-                            .get(name)
-                            .is_some_and(|s| s.is_integer_param)
-                        {
-                            let v = value
-                                .to_string()
-                                .parse::<i64>()
-                                .ok()
-                                .filter(|v| *v > 0)
-                                .ok_or_else(|| format!("{name} requires a positive integer"))?;
-                            integers.insert(SmolStr::new(name), v);
-                        } else {
-                            return Err(format!("expected an auxiliary parameter, got {name}"));
-                        }
-                    }
-                }
-                if !integers.is_empty()
-                    && self.module.items.iter().any(|(_, item)| {
-                        matches!(item,
-                    Item::Given(g) if matches!(g.identity, GivenIdentity::PositiveInteger) &&
-                        g.names.iter().any(|n| !integers.contains_key(n)))
-                    })
-                {
-                    return Err("specify all positive integer parameters together".into());
-                }
-                fixed.sort_by(|a, b| a.0.cmp(&b.0));
-                Ok((fixed, integers))
-            };
-            match parse() {
-                Ok(parsed) => (fixed, integers) = parsed,
-                Err(why) => {
-                    self.diagnostics.push(
-                        Diagnostic::error(DiagCode::E0412, why)
-                            .with_primary_label(span, "invalid pCUT expansion point"),
-                    );
-                    return;
-                }
-            }
-            zeroed.retain(|v| !fixed.iter().any(|(n, _)| n == v));
-        }
-        let sector = if let Some(clause) = sector {
-            let normalized = clause.split_whitespace().collect::<Vec<_>>().join(" ");
-            let body = normalized
-                .strip_prefix("in the sector ")
-                .or_else(|| normalized.strip_prefix("in sector "));
-            if let (ExpansionMethod::Sw, Some(name)) = (method, body)
-                && name.split_whitespace().count() == 1
-            {
-                Some(ExpansionSector::Named(name.into()))
-            } else if method == ExpansionMethod::Pcut
-                && let Some((names, value)) = body
-                    .and_then(|s| s.strip_prefix("where every conserved "))
-                    .and_then(|s| s.split_once(" equals "))
-                && matches!(value, "+1" | "1")
-                && names.split(',').all(|s| !s.trim().is_empty())
-            {
-                Some(ExpansionSector::ConservedPlus(
-                    names.split(',').map(|n| SmolStr::new(n.trim())).collect(),
-                ))
-            } else {
-                self.diagnostics.push(Diagnostic::error(DiagCode::E0320,
-                        format!("unsupported sector `{clause}`: pCUT requires conserved stabilizers with eigenvalue +1"))
-                        .with_primary_label(span, "unsupported sector selection"));
-                return;
-            }
-        } else {
-            None
-        };
-        if method == ExpansionMethod::Pcut {
-            let mut h0_terms = Vec::new();
-            self.collect_pcut_terms(around_id, &mut h0_terms);
-            if let Err(diags) = check_pcut(&self.module.interner, &h0_terms, span) {
-                self.diagnostics.extend(diags);
-            }
-        }
-
-        let decl = ExpandDecl {
-            name,
-            method,
-            target: target_id,
-            around: around_id,
-            primary_trunc,
-            zeroed,
-            point: fixed,
-            integers,
-            alt_trunc,
-            sector,
-        };
-        let target = self
-            .module
-            .types
-            .get_expr(target_id)
-            .cloned()
-            .unwrap_or_else(|| Typed::exact(Ty::Scalar(ScalarTy::Real)));
-        self.module.morphisms.remove(&decl.name);
-        let err = if decl.method == ExpansionMethod::Sw {
-            self.elaborate_sw_morphism(&decl, &target.err, span)
-        } else {
-            let mut err = target.err.clone();
-            let names: Vec<_> = decl.point.iter().map(|(n, _)| n.as_str()).collect();
-            let remainder = if names.is_empty() {
-                Err::perturbative(decl.primary_trunc.clone())
-            } else {
-                Err::sliced_total(
-                    Some(&decl.primary_trunc.vars.vars[0]),
-                    &names,
-                    decl.primary_trunc.total_order().unwrap_or(0),
-                )
-            };
-            err.trunc = err.trunc.join(&remainder.trunc);
-            err.epi = err.epi.join(&remainder.epi);
-            err
-        };
-        self.module
-            .types
-            .set_item(item_id, decl.name.clone(), Typed::new(target.ty, err));
-        self.module.items[item_id] = Item::Expand(decl);
-    }
-
     /// Recursively collect additive terms of `around` expression (expanding top-level `Ref`
     /// such as `H₀`) for `T-Pcut` commutativity and integer-coupling checks.
     fn collect_pcut_terms(&self, expr_id: ExprId, out: &mut Vec<PcutTermInfo>) {
@@ -4793,116 +4047,6 @@ impl Elaborator {
         }
     }
 
-    fn elaborate_estimate(&mut self, stmt: &SyntaxNode, item_id: ItemId) {
-        let text = uncommented(stmt);
-        let targets = extract_estimate_targets(stmt);
-        let source = extract_word_after(&text, "from").unwrap_or_else(|| SmolStr::new("Δ"));
-        let var = extract_word_after(&text, "in").unwrap_or_else(|| SmolStr::new("x"));
-        let method = extract_word_after(&text, "by")
-            .unwrap_or_default()
-            .to_string();
-        if method != "dlog-Padé" {
-            self.diagnostics.push(
-                Diagnostic::error(
-                    DiagCode::E0101,
-                    format!("unsupported estimate method `{method}`; expected dlog-Padé"),
-                )
-                .with_primary_label(stmt.span(self.file), "invalid estimate method"),
-            );
-            return;
-        }
-        if targets.is_empty()
-            || targets
-                .iter()
-                .enumerate()
-                .any(|(i, n)| !matches!(n.as_str(), "x_c" | "zν") || targets[..i].contains(n))
-        {
-            self.diagnostics.push(
-                Diagnostic::error(
-                    DiagCode::E0101,
-                    "dlog-Padé estimates x_c and zν; specify each requested quantity once",
-                )
-                .with_primary_label(stmt.span(self.file), "invalid estimate targets"),
-            );
-            return;
-        }
-
-        if self
-            .module
-            .types
-            .named_types
-            .get(&source)
-            .is_some_and(|t| t.ty.outside_operators())
-        {
-            self.diagnostics.push(
-                Diagnostic::error(
-                    DiagCode::E0101,
-                    format!("series extrapolation requires a series, got `{source}`"),
-                )
-                .with_primary_label(stmt.span(self.file), "invalid estimate source"),
-            );
-            return;
-        }
-        let at = match parse_estimate_at(&text) {
-            Ok(at) => at,
-            Err(why) => {
-                self.diagnostics.push(
-                    Diagnostic::error(DiagCode::E0101, format!("malformed `at` clause: {why}"))
-                        .with_primary_label(stmt.span(self.file), "invalid estimate point"),
-                );
-                return;
-            }
-        };
-        let pade_epi = EpiKind::from_source(
-            EpiSource::PadeSpread {
-                family: method.clone(),
-            },
-            EpiMethod::JointEnsemble,
-        );
-        let out_err = if at.is_empty() {
-            // Project out only the extrapolated variable `var`, preserving any truncation in
-            // remaining variables of a multivariate series and retaining existing epistemic
-            // sources.
-            if let Some(src_typed) = self.module.types.named_types.get(&source) {
-                Err {
-                    trunc: src_typed.err.trunc.extrapolate_var(&var),
-                    epi: src_typed.err.epi.join(&pade_epi),
-                }
-            } else {
-                Err::epistemic(pade_epi)
-            }
-        } else {
-            match self.estimate_point_err(&source, &var, &at) {
-                Ok(slice) => Err {
-                    trunc: slice.trunc.extrapolate_var(&var),
-                    epi: slice.epi.join(&pade_epi),
-                },
-                Err(why) => {
-                    self.diagnostics.push(
-                        Diagnostic::error(DiagCode::E0101, why)
-                            .with_primary_label(stmt.span(self.file), "invalid estimate point"),
-                    );
-                    return;
-                }
-            }
-        };
-        let decl = EstimateDecl {
-            targets,
-            source,
-            method,
-            var,
-            at,
-        };
-        for t in decl.qualified_targets() {
-            self.module.types.set_item(
-                item_id,
-                t,
-                Typed::new(Ty::Scalar(ScalarTy::Real), out_err.clone()),
-            );
-        }
-        self.module.items[item_id] = Item::Estimate(decl);
-    }
-
     /// The label of the one-variable slice of `source`'s multivariate table at `at`: the
     /// table's total-order truncation with every small parameter fixed at zero substituted
     /// formally, and a truncation source for each one fixed at a nonzero value, whose
@@ -4986,132 +4130,11 @@ impl Elaborator {
         }
         Ok(Err::sliced_total(Some(var), &fixed, order))
     }
-
-    fn elaborate_compare(&mut self, stmt: &SyntaxNode, item_id: ItemId) {
-        let text = uncommented(stmt);
-        let target = extract_word_after(&text, "compare").unwrap_or_default();
-        let Some(with) = weyl_syntax::lex(&text)
-            .into_iter()
-            .find(|token| token.kind == TokenKind::KwWith)
-        else {
-            self.diagnostics.push(
-                Diagnostic::error(
-                    DiagCode::E0101,
-                    "expected `compare <target> with <reference>`",
-                )
-                .with_primary_label(stmt.span(self.file), "missing reference"),
-            );
-            return;
-        };
-        let lhs = &text[..with.start];
-        let reference = text[with.end()..]
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        let fail = |why: String| {
-            Diagnostic::error(DiagCode::E0101, why)
-                .with_primary_label(stmt.span(self.file), "invalid comparison")
-        };
-        let words = lhs.split_whitespace().skip(2).collect::<Vec<_>>();
-        let order = match words.as_slice() {
-            [] => None,
-            ["through", "total", "order", n] | ["through", "order", n] => match n.parse() {
-                Ok(n) if n > 0 => Some(n),
-                _ => {
-                    self.diagnostics
-                        .push(fail(format!("invalid comparison order `{n}`")));
-                    return;
-                }
-            },
-            _ => {
-                self.diagnostics.push(fail(format!(
-                    "unexpected comparison clause `{}`",
-                    words.join(" ")
-                )));
-                return;
-            }
-        };
-        let free_fermion_point = if reference.to_lowercase().starts_with("free fermion") {
-            let mut names = Vec::new();
-            let fields = reference.split_whitespace().collect::<Vec<_>>();
-            match fields.as_slice() {
-                [_, kind] if matches!(kind.to_lowercase().as_str(), "fermions" | "fermion") => (),
-                [_, kind, "at", point @ ..]
-                    if !point.is_empty()
-                        && matches!(kind.to_lowercase().as_str(), "fermions" | "fermion") =>
-                {
-                    for part in point.join(" ").split(',') {
-                        let Some((vars, value)) = part.rsplit_once('=') else {
-                            self.diagnostics.push(fail(
-                                "expected a free-fermion point such as κ₁ = κ₂ = 0".into(),
-                            ));
-                            return;
-                        };
-                        if !value.trim().parse::<Rational>().is_ok_and(|v| v.is_zero()) {
-                            self.diagnostics.push(fail(
-                                "the free-fermion solution requires zero auxiliary couplings"
-                                    .into(),
-                            ));
-                            return;
-                        }
-                        for var in vars.split('=').map(str::trim) {
-                            let small = self.module.items.iter().any(|(_,item)| {
-                                matches!(item, Item::Given(g) if matches!(g.identity, GivenIdentity::SmallParameter)
-                                    && g.names.iter().any(|n| n == var))
-                            });
-                            let kept = self.module.items.iter().any(|(_, item)| {
-                                matches!(item, Item::Expand(e) if e.name == target
-                                    && e.primary_trunc.vars.index_of(var).is_some())
-                            });
-                            if !small || kept || names.iter().any(|n: &SmolStr| n == var) {
-                                self.diagnostics.push(fail(format!(
-                                    "expected a distinct auxiliary small parameter, got `{var}`"
-                                )));
-                                return;
-                            }
-                            names.push(SmolStr::new(var));
-                        }
-                    }
-                }
-                _ => {
-                    self.diagnostics.push(fail(format!(
-                        "unsupported free-fermion reference `{reference}`"
-                    )));
-                    return;
-                }
-            }
-            Some(names)
-        } else {
-            None
-        };
-        self.module.items[item_id] = Item::Compare(CompareDecl {
-            target,
-            order,
-            free_fermion_point,
-            reference,
-            raw: text,
-        });
-    }
 }
 
 // =============================================================================
 // CST extraction helpers
 // =============================================================================
-
-fn elem_text(e: &SyntaxElement) -> String {
-    match e {
-        SyntaxElement::Node(n) => n.text(),
-        SyntaxElement::Token(t) => t.text().to_string(),
-    }
-}
-
-fn uncommented(node: &SyntaxNode) -> String {
-    node.descendants_tokens()
-        .iter()
-        .filter(|t| t.kind() != TokenKind::Comment)
-        .map(|t| t.text())
-        .collect()
-}
 
 /// The target of a `claim <target> : <properties>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5130,134 +4153,311 @@ fn compact_atom_name(node: &SyntaxNode) -> String {
     node.text().trim().to_string()
 }
 
-fn split_define_lhs(node: &SyntaxNode) -> (SmolStr, Option<SmolStr>, SmolStr) {
-    let full = SmolStr::new(compact_atom_name(node));
-    if node.kind() != SyntaxKind::PostfixAtom {
-        return (full.clone(), None, full);
+/// An expression as it is written in the source.
+fn written_text(written: &ast::statement::Written) -> SmolStr {
+    match &written.node {
+        Some(node) => SmolStr::new(node.trimmed_text()),
+        None => SmolStr::new(written.term.to_string()),
     }
-    let mut base = String::new();
-    let mut sub = None;
-    for child in node.children() {
-        match child.kind() {
-            SyntaxKind::NameRef => base = child.trimmed_text(),
-            SyntaxKind::SubscriptArg => {
-                let t = child.trimmed_text();
-                if let Some(rest) = t.strip_prefix('_') {
-                    sub = Some(SmolStr::new(
-                        rest.trim_start_matches('{').trim_end_matches('}'),
-                    ));
-                }
-            }
-            _ => {}
-        }
+}
+
+/// The name a head defines or a claim is about: `ω` of `ω(k)`, `A_v^g` of `A_v^g`.
+fn defined_name(written: &ast::statement::Written) -> SmolStr {
+    match (&written.term, &written.node) {
+        (Term::Apply { square: false, .. }, Some(node)) => node
+            .children()
+            .first()
+            .map(|applied| SmolStr::new(applied.trimmed_text()))
+            .unwrap_or_default(),
+        _ => written_text(written),
     }
-    if base.is_empty() {
-        (full.clone(), None, full)
-    } else if sub.is_some() {
-        (SmolStr::new(base), sub, full)
-    } else {
-        // Unicode subscript digit like `H₀`, `e₀` -> keep as atomic name
-        (full.clone(), None, full)
+}
+
+fn cohomology_group(cohomology: &ast::statement::Cohomology) -> CohomologyGroup {
+    CohomologyGroup {
+        degree: cohomology.degree,
+        group: cohomology.group.factors.clone(),
+    }
+}
+
+fn definition_form(body: &ast::statement::DefinitionBody) -> DefinitionForm {
+    use ast::statement::DefinitionBody;
+    match body {
+        DefinitionBody::Expression(written) => DefinitionForm::Expression(written.term.clone()),
+        DefinitionBody::Projector { onto, value } => DefinitionForm::Projector {
+            onto: onto.term.clone(),
+            value: value.term.clone(),
+        },
+        DefinitionBody::Dispersion { of } => DefinitionForm::Dispersion { of: of.clone() },
+        DefinitionBody::Cocycle {
+            generator,
+            cohomology,
+        } => DefinitionForm::Cocycle {
+            generator: generator.clone(),
+            cohomology: cohomology_group(cohomology),
+        },
+        DefinitionBody::Trivialization { cocycle, on } => DefinitionForm::Trivialization {
+            cocycle: cocycle.clone(),
+            on: on.clone(),
+        },
+        DefinitionBody::Circuit { layers } => DefinitionForm::Circuit {
+            layers: layers.clone(),
+        },
     }
 }
 
 /// The binder and, when written, its domain.
-fn parse_big_op_subscript(s: &str) -> (SmolStr, Option<DomainExpr>) {
-    let bond = s
-        .strip_prefix('⟨')
-        .and_then(|r| r.strip_suffix('⟩'))
-        .or_else(|| s.strip_prefix('<').and_then(|r| r.strip_suffix('>')));
-    if let Some((i, j)) = bond.and_then(|inner| inner.split_once(','))
-        && !i.trim().is_empty()
-        && !j.trim().is_empty()
-    {
-        return (
-            SmolStr::new(i.trim()),
+/// The binder of a big operator and the domain its subscript gives it: `⟨i,j⟩` a bond,
+/// `l ∋ v` the edges at a vertex, `l ∈ ∂p` the edges around a plaquette, `i ∈ D` a named
+/// domain, and a bare `i` none.
+fn big_op_binder(entries: &[Term]) -> (SmolStr, Option<DomainExpr>) {
+    let opened = |t: &Term| match t {
+        Term::Product(factors) => match factors.as_slice() {
+            [open, name] if open.is_word("⟨") || open.is_word("<") => Some(name.spelled()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let closed = |t: &Term| match t {
+        Term::Product(factors) => match factors.as_slice() {
+            [name, close] if close.is_word("⟩") || close.is_word(">") => Some(name.spelled()),
+            _ => None,
+        },
+        _ => None,
+    };
+    match entries {
+        [first, second] if let (Some(i), Some(j)) = (opened(first), closed(second)) => (
+            SmolStr::new(i),
             Some(DomainExpr::Bonds {
-                partner: SmolStr::new(j.trim()),
+                partner: SmolStr::new(j),
             }),
-        );
-    }
-    if let Some((lhs, rhs)) = s.split_once('∋').or_else(|| s.split_once("\\ni")) {
-        return (
-            SmolStr::new(lhs.trim()),
+        ),
+        [
+            Term::Relation {
+                relation: term::Relation::Contains,
+                lhs,
+                rhs,
+            },
+        ] => (
+            SmolStr::new(lhs.spelled()),
             Some(DomainExpr::IncidentEdges {
-                vertex: SmolStr::new(rhs.trim()),
+                vertex: SmolStr::new(rhs.spelled()),
             }),
-        );
+        ),
+        [
+            Term::Relation {
+                relation: term::Relation::In,
+                lhs,
+                rhs,
+            },
+        ] => (
+            SmolStr::new(lhs.spelled()),
+            Some(match rhs.boundary_of() {
+                Some(plaquette) => DomainExpr::BoundaryEdges {
+                    plaquette: SmolStr::new(plaquette),
+                },
+                None => written_domain(rhs),
+            }),
+        ),
+        _ => (SmolStr::new(spelled_list(entries)), None),
     }
-    if let Some((lhs, rhs)) = s.split_once('∈').or_else(|| s.split_once("\\in")) {
-        let rhs_t = rhs.trim();
-        let dom = if rhs_t.starts_with('∂') {
-            DomainExpr::BoundaryEdges {
-                plaquette: SmolStr::new(rhs_t.trim_start_matches('∂')),
-            }
-        } else {
-            DomainExpr::Named(SmolStr::new(rhs_t))
-        };
-        return (SmolStr::new(lhs.trim()), Some(dom));
-    }
-    (SmolStr::new(s), None)
 }
 
-fn parse_site_expr(s: &str) -> SiteExpr {
-    let trimmed = s.trim();
-    if let Some((prefix, rest)) = trimmed.split_once('_') {
-        let inner = rest.trim_start_matches('{').trim_end_matches('}').trim();
-        if let Some((var, delta_s)) = inner.split_once('+')
-            && let Ok(d) = delta_s.trim().parse::<i32>()
-        {
-            return SiteExpr::Indexed {
-                prefix: SmolStr::new(prefix),
-                var: SmolStr::new(var.trim()),
-                delta: d,
-            };
-        }
-        if let Some((var, delta_s)) = inner.split_once('-').or_else(|| inner.split_once('−'))
-            && let Ok(d) = delta_s.trim().parse::<i32>()
-            && let Some(neg_d) = d.checked_neg()
-        {
-            return SiteExpr::Indexed {
-                prefix: SmolStr::new(prefix),
-                var: SmolStr::new(var.trim()),
-                delta: neg_d,
-            };
-        }
-        return SiteExpr::Indexed {
-            prefix: SmolStr::new(prefix),
-            var: SmolStr::new(inner),
-            delta: 0,
-        };
-    }
-    // A bare shifted index `i+1` / `i−1` is the site `i` displaced by one cell;
-    // when the base is a literal integer (e.g. `1+1`), fold it to its canonical site `2`.
-    for (sep, neg) in [('+', false), ('-', true), ('−', true)] {
-        if let Some((var, delta_s)) = trimmed.split_once(sep)
-            && !var.trim().is_empty()
-        {
-            let var_t = var.trim();
-            if let (Ok(base), Ok(d)) = (var_t.parse::<i64>(), delta_s.trim().parse::<i64>())
-                && let Some(folded) = if neg {
-                    base.checked_sub(d)
-                } else {
-                    base.checked_add(d)
-                }
+/// The cells a set function names: `vertices` of `vertices(Λ)`.
+fn cells_of(head: &Term) -> Option<fn(SmolStr) -> DomainExpr> {
+    let Term::Name(name) = head else {
+        return None;
+    };
+    Some(match name.as_str() {
+        "sites" => DomainExpr::Sites,
+        "vertices" => DomainExpr::Vertices,
+        "edges" => DomainExpr::Edges,
+        "plaquettes" => DomainExpr::Plaquettes,
+        "cells" => DomainExpr::Cells,
+        _ => return None,
+    })
+}
+
+/// A domain written after `∈`: a set of sites, a range of sites, or a named domain.
+fn written_domain(domain: &Term) -> DomainExpr {
+    let signed = |t: &Term| match t {
+        Term::Negate(inner) => inner
+            .integer()
+            .and_then(|n| i64::try_from(n).ok())
+            .map(|n| -n),
+        other => other.integer().and_then(|n| i64::try_from(n).ok()),
+    };
+    let dots = |factors: &[Term]| factors.len() == 2 && factors.iter().all(|f| f.is_word("."));
+    let range = |entry: &Term| match entry {
+        Term::Product(factors) => match factors.as_slice() {
+            [start, rest @ .., end] if dots(rest) => Some((signed(start)?, signed(end)?, false)),
+            _ => None,
+        },
+        Term::Relation {
+            relation: term::Relation::Equal,
+            lhs,
+            rhs,
+        } => match lhs.as_ref() {
+            Term::Product(factors) => match factors.as_slice() {
+                [start, rest @ ..] if dots(rest) => Some((signed(start)?, signed(rhs)?, true)),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    };
+    match domain {
+        Term::Set(entries) => {
+            if let [entry] = entries.as_slice()
+                && let Some((start, end, inclusive)) = range(entry)
             {
-                return SiteExpr::Var(SmolStr::new(folded.to_string()));
-            }
-            if let Ok(d) = delta_s.trim().parse::<i32>()
-                && let Some(delta) = if neg { d.checked_neg() } else { Some(d) }
-            {
-                let var = SmolStr::new(var_t);
-                return SiteExpr::Indexed {
-                    prefix: var.clone(),
-                    var,
-                    delta,
+                return DomainExpr::Range {
+                    start,
+                    end,
+                    inclusive,
                 };
             }
+            match entries.iter().map(signed).collect::<Option<Vec<i64>>>() {
+                Some(sites) if !sites.is_empty() => DomainExpr::Listed(sites),
+                _ => DomainExpr::Named(SmolStr::new(domain.spelled())),
+            }
+        }
+        Term::Apply {
+            head,
+            square: false,
+            args,
+        } if let [host] = args.as_slice()
+            && let Some(cells) = cells_of(head) =>
+        {
+            cells(SmolStr::new(host.spelled()))
+        }
+        written => match (signed(written), cells_of(written)) {
+            (Some(site), _) => DomainExpr::Listed(vec![site]),
+            (None, Some(cells)) => cells(SmolStr::default()),
+            (None, None) => DomainExpr::Named(SmolStr::new(written.spelled())),
+        },
+    }
+}
+
+/// The names whose subscript starts with `binder`, in written order: `d` of `σᶻ_{d_{i+1}}`
+/// for `i`.
+fn subscript_owners<'t>(written: &'t Term, binder: &str, owners: &mut Vec<&'t str>) {
+    if let Term::Scripted { base, scripts } = written {
+        let starts = scripts.iter().any(|script| match script {
+            term::Script::Sub(entries) => entries
+                .first()
+                .is_some_and(|first| affine_origin(first) == binder),
+            _ => false,
+        });
+        if starts && let Some(owner) = base.base_name() {
+            owners.push(owner);
         }
     }
-    SiteExpr::Var(SmolStr::new(trimmed))
+    for part in written.parts() {
+        subscript_owners(part, binder, owners);
+    }
+}
+
+/// The name an atom spells without its daggers: `c_k` of `c†_k`, `A` of `A^{†}`.
+fn undaggered_name(elements: &[SyntaxElement]) -> String {
+    elements
+        .iter()
+        .filter_map(|element| match element {
+            SyntaxElement::Token(t) if t.kind() == TokenKind::Dagger => None,
+            SyntaxElement::Token(t) => Some(t.text().to_string()),
+            SyntaxElement::Node(n)
+                if n.kind() == SyntaxKind::SuperscriptArg
+                    && script_word(&term::script(n)) == "†" =>
+            {
+                None
+            }
+            SyntaxElement::Node(n) => Some(n.trimmed_text()),
+        })
+        .collect()
+}
+
+/// A site written as script entries: one entry is read as a site, several are kept as
+/// written (`k, σ`).
+fn site_of(entries: &[Term]) -> SiteExpr {
+    match entries {
+        [one] => site_term(one),
+        _ => SiteExpr::Var(SmolStr::new(spelled_list(entries))),
+    }
+}
+
+/// Script entries as one word, comma-separated: `k+q,σ`.
+fn spelled_list(entries: &[Term]) -> String {
+    entries
+        .iter()
+        .map(Term::spelled)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// A superscript as the word it spells: `⁻¹` and `^{-1}` are `-1`, `ᶻ²` is `z2`.
+fn script_word(entries: &[Term]) -> String {
+    entries
+        .iter()
+        .map(|entry| match entry {
+            Term::Negate(inner) => format!("-{}", inner.spelled()),
+            other => other.spelled(),
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// `i+1` → (`i`, 1), `i−2` → (`i`, −2): an index displaced by a literal count.
+fn shifted(site: &Term) -> Option<(&Term, i64)> {
+    match site.unparenthesized() {
+        Term::Binary {
+            operator: operator @ (term::Operator::Add | term::Operator::Subtract),
+            lhs,
+            rhs,
+        } => {
+            let count = i64::try_from(rhs.integer()?).ok()?;
+            Some((
+                lhs,
+                if *operator == term::Operator::Add {
+                    count
+                } else {
+                    -count
+                },
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// The site a subscript entry names: `d_{i+1}` is the family site `d` at `i` shifted by
+/// one, `i−1` the site one cell before `i`, `1+1` the site `2`.
+fn site_term(site: &Term) -> SiteExpr {
+    if let Some((prefix, [inner])) = site.subscripted() {
+        let (var, delta) = shifted(inner).map_or_else(
+            || (inner.spelled(), 0),
+            |(var, delta)| (var.spelled(), delta),
+        );
+        return SiteExpr::Indexed {
+            prefix: SmolStr::new(prefix),
+            var: SmolStr::new(var),
+            delta: i32::try_from(delta).unwrap_or(0),
+        };
+    }
+    if let Some((var, delta)) = shifted(site) {
+        if let Some(base) = var.integer().and_then(|b| i64::try_from(b).ok())
+            && let Some(folded) = base.checked_add(delta)
+        {
+            return SiteExpr::Var(SmolStr::new(folded.to_string()));
+        }
+        if let Ok(delta) = i32::try_from(delta) {
+            let var = SmolStr::new(var.spelled());
+            return SiteExpr::Indexed {
+                prefix: var.clone(),
+                var,
+                delta,
+            };
+        }
+    }
+    SiteExpr::Var(SmolStr::new(site.spelled()))
 }
 
 /// `site` reduced to its representative on a ring of `period` sites numbered
@@ -5303,199 +4503,6 @@ fn expr_to_scalar(expr: &Expr, id: ExprId, complex: bool) -> ScalarExpr {
     }
 }
 
-fn extract_expand_lhs(stmt: &SyntaxNode) -> SmolStr {
-    if let Some(elem) = stmt.significant_children().into_iter().nth(1)
-        && !matches!(&elem, SyntaxElement::Token(t) if t.kind() == TokenKind::ColonEq)
-    {
-        return SmolStr::new(elem_text(&elem).trim());
-    }
-    SmolStr::new("H_eff")
-}
-
-fn extract_estimate_targets(stmt: &SyntaxNode) -> Vec<SmolStr> {
-    let mut targets = Vec::new();
-    for elem in stmt.significant_children().into_iter().skip(1) {
-        if matches!(&elem, SyntaxElement::Token(t) if t.kind() == TokenKind::KwFrom) {
-            break;
-        }
-        match elem {
-            SyntaxElement::Node(n) if n.kind() == SyntaxKind::ParenExpr => {
-                // Split by `,` inside `(x_c, zν)`
-                let inner = n
-                    .trimmed_text()
-                    .trim_start_matches('(')
-                    .trim_end_matches(')')
-                    .to_string();
-                for part in inner.split(',') {
-                    let p = part.trim();
-                    if !p.is_empty() {
-                        targets.push(SmolStr::new(p));
-                    }
-                }
-            }
-            SyntaxElement::Node(n) => targets.push(SmolStr::new(compact_atom_name(&n))),
-            SyntaxElement::Token(t) if t.kind() == TokenKind::Ident => {
-                targets.push(SmolStr::new(t.text()));
-            }
-            _ => {}
-        }
-    }
-    targets
-}
-
-/// The `at J = 1, κ₁ = 1/100` clause of an `estimate`, between `at` and `by`/`in`: names
-/// with exact values as written. Empty without the clause.
-pub(crate) fn parse_estimate_at(
-    text: &str,
-) -> Result<Vec<(SmolStr, crate::hir::PointValue)>, String> {
-    let tokens = weyl_syntax::lex(text);
-    let Some(from) = tokens.iter().position(|t| t.kind == TokenKind::KwFrom) else {
-        return Ok(Vec::new());
-    };
-    let Some(at) = tokens[from..]
-        .iter()
-        .position(|t| t.kind == TokenKind::KwAt)
-    else {
-        return Ok(Vec::new());
-    };
-    let start = tokens[from + at].end();
-    let end = tokens[from + at..]
-        .iter()
-        .find(|t| matches!(t.kind, TokenKind::KwBy | TokenKind::KwIn))
-        .map_or(text.len(), |t| t.start);
-    parse_point_clause(&text[start..end])
-}
-
-/// `J = 1, κ₁ = 1/100`: names with exact values, or `J = ∞` for a limit.
-pub(crate) fn parse_point_clause(
-    clause: &str,
-) -> Result<Vec<(SmolStr, crate::hir::PointValue)>, String> {
-    let mut at = Vec::new();
-    for part in clause.split(',') {
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
-        }
-        let (name, value) = part
-            .split_once('=')
-            .ok_or_else(|| format!("expected `name = value`, got `{part}`"))?;
-        let (name, value) = (name.trim(), value.trim());
-        if name.is_empty() {
-            return Err(format!("expected `name = value`, got `{part}`"));
-        }
-        // `−` is the canonical minus; the number parser reads the ASCII one.
-        let value = if value == "∞" {
-            crate::hir::PointValue::Infinity
-        } else {
-            crate::hir::PointValue::Exact(
-                value
-                    .replace('\u{2212}', "-")
-                    .parse::<Rational>()
-                    .map_err(|_| format!("`{value}` is not an exact number or `∞`"))?,
-            )
-        };
-        at.push((SmolStr::new(name), value));
-    }
-    if at.is_empty() {
-        return Err("`at` names no parameter".to_string());
-    }
-    // One spelling per point, whatever order the assignments are written in, so that an
-    // estimate and a gate naming the same point agree.
-    at.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(at)
-}
-
-fn extract_word_after(text: &str, keyword: &str) -> Option<SmolStr> {
-    let mut iter = text.split_whitespace();
-    while let Some(w) = iter.next() {
-        if w == keyword {
-            return iter
-                .next()
-                .map(|s| SmolStr::new(s.trim_matches(&[',', '(', ')'][..])));
-        }
-    }
-    None
-}
-
-pub(crate) fn try_parse_expand_spec_trunc(spec: &str) -> Option<Trunc> {
-    // Handle `to O(x¹⁵)` / `to O(x^15)` / `to O(κ₁⁵)`
-    if let Some(start) = spec.find("O(") {
-        let rest = &spec[start + 2..];
-        if let Some(end) = rest.find(')') {
-            let inner = rest[..end].trim();
-            // Extract variable prefix (including Unicode subscripts `₀..=₉`), stopping at
-            // `^` or Unicode superscript digits `⁰..=⁹`.
-            let is_superscript_digit =
-                |c: char| matches!(c, '⁰' | '¹' | '²' | '³' | '⁴' | '⁵' | '⁶' | '⁷' | '⁸' | '⁹');
-            let var: String = inner
-                .chars()
-                .take_while(|c| {
-                    c.is_alphabetic()
-                        || *c == '_'
-                        || ('₀'..='₉').contains(c)
-                        || (c.is_ascii_digit() && !inner.starts_with(*c))
-                })
-                .take_while(|c| *c != '^' && !is_superscript_digit(*c))
-                .collect();
-            if !var.is_empty() {
-                let exp_raw = inner[var.len()..].trim();
-                if exp_raw.is_empty() {
-                    return Some(Trunc::box_trunc(&[(var.as_str(), 1)]));
-                }
-                let exp_part = exp_raw.strip_prefix('^').map(str::trim).unwrap_or(exp_raw);
-                let exp_decoded = decode_superscript(exp_part);
-                if let Ok(n) = exp_decoded.parse::<u32>() {
-                    return Some(Trunc::box_trunc(&[(var.as_str(), n)]));
-                }
-            }
-        }
-        return None;
-    }
-    // Handle `to total order 10 in (x, κ₁, κ₂)` (keeping through order 10 => remainder order 11)
-    if let Some(idx) = spec.find("total order") {
-        let rest = &spec[idx + "total order".len()..];
-        let order: u32 = rest.split_whitespace().next()?.parse::<u32>().ok()?;
-        let rem_order = order.checked_add(1)?;
-        let (lp, rp) = (rest.find('(')?, rest.find(')')?);
-        if lp < rp {
-            let vars_raw: Vec<String> = rest[lp + 1..rp]
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .collect();
-            if !vars_raw.is_empty() && vars_raw.iter().all(|s| !s.is_empty()) {
-                let var_refs: Vec<&str> = vars_raw.iter().map(String::as_str).collect();
-                return Some(Trunc::total_trunc(&var_refs, rem_order));
-            }
-        }
-        return None;
-    }
-    None
-}
-
-fn parse_vulgar_fraction(s: &str) -> Option<(i64, i64)> {
-    match s.trim() {
-        "½" => Some((1, 2)),
-        "⅓" => Some((1, 3)),
-        "⅔" => Some((2, 3)),
-        "¼" => Some((1, 4)),
-        "¾" => Some((3, 4)),
-        "⅕" => Some((1, 5)),
-        "⅖" => Some((2, 5)),
-        "⅗" => Some((3, 5)),
-        "⅘" => Some((4, 5)),
-        "⅙" => Some((1, 6)),
-        "⅚" => Some((5, 6)),
-        "⅐" => Some((1, 7)),
-        "⅛" => Some((1, 8)),
-        "⅜" => Some((3, 8)),
-        "⅝" => Some((5, 8)),
-        "⅞" => Some((7, 8)),
-        "⅑" => Some((1, 9)),
-        "⅒" => Some((1, 10)),
-        _ => None,
-    }
-}
-
 /// Promote two scalar types to their common supertype (`Complex > Real > Int > Nat`).
 fn promote_scalar(a: ScalarTy, b: ScalarTy) -> ScalarTy {
     match (a, b) {
@@ -5518,33 +4525,6 @@ pub(super) fn is_literal_zero(exprs: &crate::Arena<Expr>, id: ExprId) -> bool {
 }
 
 /// Parse a decimal literal (e.g. `0.5`, `1.25`) into a reduced `(numerator, denominator)` pair.
-fn parse_decimal_rational(raw: &str) -> Option<(i64, i64)> {
-    let (int_part, frac_part) = raw.split_once('.')?;
-    if int_part.is_empty()
-        || frac_part.is_empty()
-        || !int_part.bytes().all(|b| b.is_ascii_digit())
-        || !frac_part.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    let frac_trimmed = frac_part.trim_end_matches('0');
-    let int_val = int_part.parse::<i128>().ok()?;
-    if frac_trimmed.is_empty() {
-        return Some((i64::try_from(int_val).ok()?, 1));
-    }
-    let pow10 = 10i128.checked_pow(u32::try_from(frac_trimmed.len()).ok()?)?;
-    let frac_val = frac_trimmed.parse::<i128>().ok()?;
-    let num = int_val.checked_mul(pow10)?.checked_add(frac_val)?;
-    let (mut a, mut b) = (num, pow10);
-    while b != 0 {
-        let r = a % b;
-        a = b;
-        b = r;
-    }
-    let g = a.max(1);
-    Some((i64::try_from(num / g).ok()?, i64::try_from(pow10 / g).ok()?))
-}
-
 /// Helper accessor for SIR lowering to inspect an interned `OpTy`.
 pub fn get_op_ty(hir: &HirModule, id: ExprId) -> Option<OpTy> {
     let op_id = hir.types.get_expr(id)?.ty.as_op()?;

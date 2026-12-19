@@ -295,7 +295,11 @@ impl Pass for SpinExchangePass {
                     }
                     Item::Claim(claim) => {
                         for clause in &claim.clauses {
-                            if let ClaimKind::Equation { lhs, rhs, approx } = clause
+                            if let ClaimKind::Equation {
+                                approx,
+                                exprs: Some((lhs, rhs)),
+                                ..
+                            } = clause
                                 && (cx.hir.depends_on_spin_exchange(*lhs)
                                     || cx.hir.depends_on_spin_exchange(*rhs))
                             {

@@ -15,15 +15,20 @@
 
 use std::collections::BTreeMap;
 
-use weyl_lean::ir::{Prop, Term, Theorem};
-use weyl_lean::parse::{ParseError, Scope, parse_equations, parse_theorem};
+use smol_str::SmolStr;
+use weyl_hir::hir::{GivenIdentity, HirModule, Item, ModuloDecl, ModuloGenerator};
+use weyl_lean::ir::{Kind, Prop, Term, Theorem};
 use weyl_lean::{eval, library};
 use weyl_num::solve::decompose::LinearAction;
 use weyl_num::solve::{Component, GroebnerLimits, Poly, PrimeEngine, solve};
 use weyl_num::{Cyclotomic, Rational};
-use weyl_syntax::{DiagCode, Diagnostic, FileId, Span, SyntaxKind, SyntaxNode};
+use weyl_syntax::{DiagCode, Diagnostic, Span};
 use weyl_topo::boundary::boundary_candidates;
 use weyl_topo::{FinGroup, RibbonElement, RibbonProduct};
+
+pub mod lower;
+
+use lower::{LowerError, Scope};
 
 /// A `solve` statement after static checking.
 #[derive(Debug, Clone)]
@@ -116,96 +121,17 @@ impl ExactProgram {
     }
 }
 
-fn squash(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+/// The static analysis of the exact-layer statements of an elaborated program.
+pub fn analyze(module: &HirModule) -> ExactProgram {
+    analyze_module(module, module)
 }
 
-/// Whether `name` occurs in `text` as a whole identifier.
-fn mentions(text: &str, name: &str) -> bool {
-    let is_ident =
-        |c: char| c.is_alphanumeric() || c == '_' || ('₀'..='₉').contains(&c) || c == '\'';
-    text.match_indices(name).any(|(at, _)| {
-        let before = text[..at].chars().next_back().is_none_or(|c| !is_ident(c));
-        let after = text[at + name.len()..]
-            .chars()
-            .next()
-            .is_none_or(|c| !is_ident(c));
-        before && after
-    })
-}
-
-/// `for G = S₃` or `for G ∈ {S₃, D₄}` at the end of a statement.
-fn instances_of(text: &str, group: &str) -> Option<(usize, Vec<String>)> {
-    for (pattern, braces) in [
-        (format!("for {group} ∈"), true),
-        (format!("for {group} ="), false),
-    ] {
-        if let Some(at) = text.rfind(&pattern) {
-            let rest = text[at + pattern.len()..].trim();
-            let names: Vec<String> = if braces {
-                let inside = rest.strip_prefix('{')?.split('}').next()?;
-                inside
-                    .split(',')
-                    .map(|n| n.trim().to_string())
-                    .filter(|n| !n.is_empty())
-                    .collect()
-            } else {
-                // Up to the next comma: `for G = S₃, K ∈ subgroups(S₃)`.
-                vec![rest.split(',').next()?.trim().to_string()]
-            };
-            return Some((at, names));
-        }
-    }
-    None
-}
-
-/// A theorem whose quantifier names declared parameters without kinds
-/// (`for all G, K : statement`), rewritten with the kinds of their declarations.
-fn with_kinds(raw: &str, declared: &[String], program: &ExactProgram) -> String {
-    let Some((name, names, statement)) = crate::gauge_model::inherited_quantifier(raw, declared)
-    else {
-        return raw.to_string();
-    };
-    let kinded: Vec<String> = names
-        .iter()
-        .map(|n| match program.subgroups.iter().find(|(s, _)| s == n) {
-            Some((_, of)) => format!("{n} : subgroup of {of}"),
-            None => format!("{n} : finite group"),
-        })
-        .collect();
-    let (claim, falsify) = match statement.split_once(" falsify on ") {
-        Some((c, f)) => (c.to_string(), format!("\n  falsify on {f}")),
-        None => (statement, String::new()),
-    };
-    let header = name.map_or_else(|| "theorem".to_string(), |n| format!("theorem {n}:"));
-    format!(
-        "{header}\n  for all {}\n  claim {claim}{falsify}",
-        kinded.join(", ")
-    )
-}
-
-/// The static analysis of the exact-layer statements of a parsed program.
-pub fn analyze(root: &SyntaxNode, file: FileId) -> ExactProgram {
-    let gauge = weyl_hir::gauge_model::elaborate(root, file);
-    let mut program = analyze_with_gauge(
-        root,
-        file,
-        crate::gauge_model::GaugeProgram(std::sync::Arc::new(gauge)),
-        crate::cohomology_model::analyze(root, file),
-    );
-    program
-        .diagnostics
-        .extend(program.gauge.diagnostics.iter().cloned());
-    program
-}
-
-pub(crate) fn analyze_with_gauge(
-    root: &SyntaxNode,
-    file: FileId,
-    gauge: crate::gauge_model::GaugeProgram,
-    cohomology: crate::cohomology_model::CohomologyProgram,
-) -> ExactProgram {
-    let tensor = crate::tensor_model::analyze(root, file);
+/// The exact-layer statements of `declared`, with the model families `module`, the
+/// elaborated program, found in it.
+pub(crate) fn analyze_module(declared: &HirModule, module: &HirModule) -> ExactProgram {
+    let gauge = crate::gauge_model::GaugeProgram(module.gauge.clone().unwrap_or_default());
+    let cohomology = module.cohomology.clone().unwrap_or_default();
+    let tensor = crate::tensor_model::analyze(module);
     if tensor.active {
         return ExactProgram {
             diagnostics: tensor.diagnostics.clone(),
@@ -216,13 +142,12 @@ pub(crate) fn analyze_with_gauge(
     }
     if cohomology.active {
         return ExactProgram {
-            diagnostics: cohomology.diagnostics.clone(),
             cohomology,
             pure: true,
             ..Default::default()
         };
     }
-    let string_net = crate::string_net_model::analyze(root, file);
+    let string_net = crate::string_net_model::analyze(module);
     if string_net.active {
         return ExactProgram {
             diagnostics: string_net.diagnostics.clone(),
@@ -238,48 +163,27 @@ pub(crate) fn analyze_with_gauge(
     let error = |code: DiagCode, span: Span, message: String| {
         Diagnostic::error(code, message).with_primary_label(span, "here")
     };
-    let statements = root.children();
     // Every other declared name: a quantity that is not exact-layer data.
     let mut other_names: Vec<String> = Vec::new();
     let mut check_instances: Vec<(String, Vec<String>)> = Vec::new();
+    let mut ribbon_spans: Vec<(String, Span)> = Vec::new();
 
     // Declarations first, so that statements may come in any order.
-    for stmt in &statements {
-        let text = squash(&stmt.trimmed_text());
-        let span = stmt.span(file);
-        match stmt.kind() {
-            SyntaxKind::GivenStmt => {
-                let Some((names, kind)) =
-                    text.strip_prefix("given").and_then(|t| t.split_once(':'))
-                else {
-                    continue;
-                };
-                let names: Vec<String> = names
-                    .split(',')
-                    .map(|n| n.trim().to_string())
-                    .filter(|n| !n.is_empty())
-                    .collect();
-                let kind = kind.trim();
-                if kind.split_once('=').map_or(kind, |(ty, _)| ty.trim()) == "finite group" {
-                    out.groups.extend(names);
-                } else if let Some(of) = kind.strip_prefix("subgroup of ") {
-                    out.subgroups
-                        .extend(names.into_iter().map(|n| (n, of.trim().to_string())));
-                } else if let Some(algebra) = kind.strip_prefix("unknown coefficients of ") {
-                    let parsed = algebra
-                        .trim()
-                        .strip_prefix("Ribbon(")
-                        .and_then(|g| g.strip_suffix(')'))
-                        .and_then(|args| {
-                            let (group, rule) = args.split_once(',').unwrap_or((args, "fixed"));
-                            let product = match rule.trim() {
-                                "fixed" => RibbonProduct::Fixed,
-                                "endpoint" => RibbonProduct::Endpoint,
-                                _ => return None,
-                            };
-                            (!group.trim().is_empty()).then_some((group.trim(), product))
-                        });
-                    if let Some((group, product)) = parsed {
+    for (item, span) in declared.statements() {
+        match item {
+            Item::Given(decl) => {
+                let names = decl.names.iter().map(SmolStr::to_string);
+                match &decl.identity {
+                    GivenIdentity::FiniteGroup { .. } => out.groups.extend(names),
+                    GivenIdentity::Subgroup { of } => {
+                        out.subgroups.extend(names.map(|n| (n, of.to_string())));
+                    }
+                    GivenIdentity::RibbonCoefficients { group, endpoint } => {
+                        let product = if *endpoint {
+                            RibbonProduct::Endpoint
+                        } else {
+                            RibbonProduct::Fixed
+                        };
                         for name in names {
                             if out.unknowns.iter().any(|(n, _, _)| *n == name) {
                                 out.diagnostics.push(error(
@@ -288,45 +192,33 @@ pub(crate) fn analyze_with_gauge(
                                     format!("duplicate ribbon unknown `{name}`"),
                                 ));
                             } else {
+                                ribbon_spans.push((name.clone(), span));
                                 out.unknowns.push((name, group.to_string(), product));
                             }
                         }
-                    } else {
-                        out.diagnostics.push(error(DiagCode::E0374, span,
-                            format!("expected Ribbon(G), Ribbon(G, fixed) or Ribbon(G, endpoint), got `{algebra}`")));
                     }
-                } else {
-                    other_names.extend(names);
+                    _ => other_names.extend(names),
                 }
             }
-            SyntaxKind::DefineStmt => {
-                if let Some(name) = text
-                    .strip_prefix("define")
-                    .and_then(|t| t.split(['≔', '(', '[', ':']).next())
-                {
-                    other_names.push(name.trim().to_string());
-                }
-            }
-            SyntaxKind::CheckStmt => {
-                for group in &out.groups {
-                    if let Some((_, names)) = instances_of(&text, group) {
-                        check_instances.push((group.clone(), names));
+            Item::Define(decl) => other_names.push(decl.name.to_string()),
+            Item::Check(check) => {
+                for binding in &check.instances {
+                    if let Some(names) =
+                        out.groups.iter().find_map(|group| binding.groups_of(group))
+                    {
+                        check_instances.push((binding.name.to_string(), names.to_vec()));
                     }
                 }
             }
-            SyntaxKind::ExpandStmt | SyntaxKind::EstimateStmt | SyntaxKind::CompareStmt => {
-                out.pure = false
-            }
+            Item::Expand(_) | Item::Estimate(_) | Item::Compare(_) => out.pure = false,
             _ => {}
         }
     }
     // `Ribbon(G)` needs a declared group.
     for (name, group, _) in &out.unknowns {
-        if !out.groups.contains(group) {
-            let span = statements
-                .iter()
-                .find(|s| s.kind() == SyntaxKind::GivenStmt && mentions(&s.trimmed_text(), name))
-                .map_or_else(|| root.span(file), |s| s.span(file));
+        if !out.groups.contains(group)
+            && let Some(&(_, span)) = ribbon_spans.iter().find(|(n, _)| n == name)
+        {
             out.diagnostics.push(
                 error(
                     DiagCode::E0370,
@@ -342,10 +234,7 @@ pub(crate) fn analyze_with_gauge(
     if out.gauge.active {
         out.pure = true;
     }
-    let mut declared: Vec<String> = out.groups.clone();
-    declared.extend(out.subgroups.iter().map(|(n, _)| n.clone()));
-
-    let explain = |e: &ParseError, other: &[String], span: Span, what: &str| -> Diagnostic {
+    let explain = |e: &LowerError, other: &[String], span: Span, what: &str| -> Diagnostic {
         match &e.unbound {
             Some(name) if other.contains(name) => error(
                 DiagCode::E0374,
@@ -355,58 +244,53 @@ pub(crate) fn analyze_with_gauge(
             .with_note(
                 "only group elements, subgroups, ribbon elements and unknowns are exact here",
             ),
-            _ if e.not_a_kind => error(DiagCode::E0101, span, e.message.clone()),
             _ => error(DiagCode::E0002, span, format!("in {what}: {}", e.message)),
         }
     };
 
-    for (index, stmt) in statements.iter().enumerate() {
-        let raw = stmt.trimmed_text();
-        let text = squash(&raw);
-        let span = stmt.span(file);
-        match stmt.kind() {
-            // A statement about the lattice operators is the lattice model's.
-            SyntaxKind::TheoremStmt if out.gauge.theorems.iter().any(|t| t.span == span) => {}
-            SyntaxKind::TheoremStmt => match parse_theorem(
-                &with_kinds(&raw, &declared, &out),
-                &format!("theorem_{}", index + 1),
-            ) {
-                Ok(theorem) => {
-                    let unknown_instance = theorem
-                        .falsify
-                        .iter()
-                        .find(|n| library::instance(n).is_none());
-                    match unknown_instance {
-                        Some(name) => out.diagnostics.push(error(
-                            DiagCode::E0002,
-                            span,
-                            format!("`{name}` in the `falsify` clause is not a known finite group"),
-                        )),
-                        None => out.theorems.push((theorem, span)),
-                    }
+    let mut theorem_count = 0;
+    for (item, span) in declared.statements() {
+        match item {
+            Item::Theorem(decl) => {
+                theorem_count += 1;
+                // A statement about the lattice operators is the lattice model's.
+                if out.gauge.theorems.iter().any(|t| t.span == span) {
+                    continue;
                 }
-                Err(e) => out
-                    .diagnostics
-                    .push(explain(&e, &other_names, span, "a theorem")),
-            },
-            SyntaxKind::SolveStmt => {
-                let Some(rest) = text.strip_prefix("solve for ") else {
-                    out.diagnostics.push(error(
-                        DiagCode::E0002,
-                        span,
-                        "expected `solve for <unknown> such that <equations>`".to_string(),
-                    ));
-                    continue;
-                };
-                let Some((unknown, body)) = rest.split_once(" such that ") else {
-                    out.diagnostics.push(error(
-                        DiagCode::E0002,
-                        span,
-                        "expected `such that` after the unknown".to_string(),
-                    ));
-                    continue;
-                };
-                let unknown = unknown.trim().to_string();
+                let subgroups = &out.subgroups;
+                let lowered =
+                    lower::theorem(
+                        decl,
+                        &format!("theorem_{theorem_count}"),
+                        |name| match subgroups.iter().find(|(s, _)| s == name) {
+                            Some((_, of)) => Kind::SubgroupOf(of.clone()),
+                            None => Kind::FiniteGroup,
+                        },
+                    );
+                match lowered {
+                    Ok(theorem) => {
+                        let unknown_instance = theorem
+                            .falsify
+                            .iter()
+                            .find(|n| library::instance(n).is_none());
+                        match unknown_instance {
+                            Some(name) => out.diagnostics.push(error(
+                                DiagCode::E0002,
+                                span,
+                                format!(
+                                    "`{name}` in the `falsify` clause is not a known finite group"
+                                ),
+                            )),
+                            None => out.theorems.push((theorem, span)),
+                        }
+                    }
+                    Err(e) => out
+                        .diagnostics
+                        .push(explain(&e, &other_names, span, "a theorem")),
+                }
+            }
+            Item::Solve(decl) => {
+                let unknown = decl.unknown.to_string();
                 let Some((_, group, product)) =
                     out.unknowns.iter().find(|(n, _, _)| *n == unknown).cloned()
                 else {
@@ -425,18 +309,18 @@ pub(crate) fn analyze_with_gauge(
                 if !out.groups.contains(&group) {
                     continue; // already reported as E0370
                 }
-                let (mut body, mut instances) = (body.to_string(), Vec::new());
-                if let Some((at, names)) = instances_of(&body, &group) {
-                    body.truncate(at);
-                    instances = names;
-                } else if let Some((_, names)) = check_instances.iter().find(|(g, _)| *g == group) {
-                    instances = names.clone();
-                }
-                let mut modulo_text = None;
-                if let Some((equations, by)) = body.clone().split_once(" modulo ") {
-                    modulo_text = Some(by.trim().to_string());
-                    body = equations.to_string();
-                }
+                let instances = decl
+                    .instances
+                    .iter()
+                    .find_map(|binding| binding.groups_of(&group))
+                    .map(<[String]>::to_vec)
+                    .or_else(|| {
+                        check_instances
+                            .iter()
+                            .find(|(g, _)| *g == group)
+                            .map(|(_, names)| names.clone())
+                    })
+                    .unwrap_or_default();
                 let scope = Scope {
                     group: group.clone(),
                     subgroups: out
@@ -448,16 +332,13 @@ pub(crate) fn analyze_with_gauge(
                     unknowns: vec![unknown.clone()],
                     ..Scope::default()
                 };
-                let equations = match parse_equations(&body, &scope) {
-                    Ok(equations) if !equations.is_empty() => equations,
-                    Ok(_) => {
-                        out.diagnostics.push(error(
-                            DiagCode::E0002,
-                            span,
-                            "a `solve` statement needs at least one equation".to_string(),
-                        ));
-                        continue;
-                    }
+                let equations = match decl
+                    .equations
+                    .iter()
+                    .map(|equation| lower::equation(equation, &scope))
+                    .collect::<Result<Vec<_>, _>>()
+                {
+                    Ok(equations) => equations,
                     Err(e) => {
                         out.diagnostics
                             .push(explain(&e, &other_names, span, "a `solve` equation"));
@@ -472,7 +353,7 @@ pub(crate) fn analyze_with_gauge(
                     ));
                     continue;
                 }
-                let modulo = match modulo_text.map(|t| parse_modulo(&t, &unknown, &scope)) {
+                let modulo = match decl.modulo.as_ref().map(|m| modulo(m, &unknown, &scope)) {
                     None => None,
                     Some(Ok(m)) => Some(m),
                     Some(Err(message)) => {
@@ -515,20 +396,19 @@ pub(crate) fn analyze_with_gauge(
                 }
                 out.solves.push(stmt);
             }
-            SyntaxKind::GivenStmt | SyntaxKind::ModelStmt | SyntaxKind::CheckStmt => {}
-            _ if out.gauge.active => {}
-            _ => {
-                // An unknown may occur in `solve` statements only.
-                for (name, _, _) in &out.unknowns {
-                    if mentions(&text, name) {
-                        out.diagnostics.push(error(
-                            DiagCode::E0374,
-                            span,
-                            format!("the unknown `{name}` may only occur in the equations of a `solve` statement"),
-                        ));
-                    }
-                }
-            }
+            _ => {}
+        }
+    }
+    // An unknown may occur in `solve` statements only.
+    if !out.gauge.active {
+        for (name, span) in &declared.misplaced_unknowns {
+            out.diagnostics.push(error(
+                DiagCode::E0374,
+                *span,
+                format!(
+                    "the unknown `{name}` may only occur in the equations of a `solve` statement"
+                ),
+            ));
         }
     }
     out
@@ -661,154 +541,52 @@ impl Symbolic<'_> {
     }
 }
 
-/// Parse the clause after `modulo`: a group or subgroup name, or `⟨g₁, …, g_r⟩`.
-fn parse_modulo(text: &str, unknown: &str, scope: &Scope) -> Result<Modulo, String> {
-    let named = |name: &str| -> Result<Generator, String> {
-        if name == scope.group || scope.subgroups.iter().any(|s| s == name) {
-            Ok(Generator::Conjugation(name.to_string()))
-        } else {
-            Err(format!(
-                "`{name}` in `modulo {text}` is neither `{}` nor a declared subgroup of it",
-                scope.group
-            ))
-        }
-    };
-    let Some(inner) = text
-        .strip_prefix('⟨')
-        .and_then(|rest| rest.strip_suffix('⟩'))
-    else {
-        return Ok(Modulo {
-            text: text.to_string(),
-            bare: true,
-            generators: vec![named(text)?],
-        });
-    };
-    // Split on the commas outside brackets.
-    let (mut parts, mut depth, mut start) = (Vec::new(), 0i32, 0);
-    for (at, c) in inner.char_indices() {
-        match c {
-            '(' | '[' | '{' | '⟨' => depth += 1,
-            ')' | ']' | '}' | '⟩' => depth -= 1,
-            ',' if depth == 0 => {
-                parts.push(&inner[start..at]);
-                start = at + 1;
-            }
-            _ => {}
-        }
-    }
-    parts.push(&inner[start..]);
+/// The action a `modulo` clause names: each generator a group or subgroup of the scope, or
+/// a linear map of the unknown.
+fn modulo(decl: &ModuloDecl, unknown: &str, scope: &Scope) -> Result<Modulo, String> {
+    let text = &decl.text;
     let mut generators = Vec::new();
-    for part in parts.iter().map(|p| p.trim()) {
-        if part.is_empty() {
-            return Err(format!("an empty generator in `modulo {text}`"));
+    for generator in &decl.generators {
+        match generator {
+            ModuloGenerator::Named(name)
+                if *name == scope.group || scope.subgroups.iter().any(|s| s == name) =>
+            {
+                generators.push(Generator::Conjugation(name.to_string()));
+            }
+            ModuloGenerator::Named(name) => {
+                return Err(format!(
+                    "`{name}` in `modulo {text}` is neither `{}` nor a declared subgroup of it",
+                    scope.group
+                ));
+            }
+            ModuloGenerator::Map {
+                variable,
+                image,
+                text: part,
+            } => {
+                if variable != unknown {
+                    return Err(format!(
+                        "the generator `{part}` must map the unknown: write `{unknown} ↦ …`"
+                    ));
+                }
+                let (num, den, rest) = lower::root_of_unity(image, MAX_FIELD)
+                    .map_err(|e| format!("in the generator `{part}`: {e}"))?;
+                let image = lower::term(&weyl_hir::hir::Term::Product(rest), scope)
+                    .map_err(|e| format!("in the generator `{part}`: {e}"))?;
+                generators.push(Generator::Linear {
+                    num,
+                    den,
+                    image,
+                    text: part.clone(),
+                });
+            }
         }
-        let Some((lhs, rhs)) = part.split_once('↦') else {
-            generators.push(named(part)?);
-            continue;
-        };
-        if lhs.trim() != unknown {
-            return Err(format!(
-                "the generator `{part}` must map the unknown: write `{unknown} ↦ …`"
-            ));
-        }
-        let (num, den, rest) =
-            scalar_prefix(rhs.trim()).map_err(|e| format!("in the generator `{part}`: {e}"))?;
-        let image = weyl_lean::parse::parse_term(rest, scope)
-            .map_err(|e| format!("in the generator `{part}`: {e}"))?;
-        generators.push(Generator::Linear {
-            num,
-            den,
-            image,
-            text: part.to_string(),
-        });
     }
     Ok(Modulo {
-        text: text.to_string(),
-        bare: false,
+        text: text.clone(),
+        bare: decl.bare,
         generators,
     })
-}
-
-/// The root of unity `e^{2πi·num/den}` a generator's image starts with (`−`, `i`, `ζₙ`,
-/// `ζₙ^k`, `ζₙᵏ`, or a product of those, each followed by `·`, `*` or a space), reduced,
-/// and the rest of the image. `(0, 1, text)` when there is none. The reduced order may not
-/// exceed [`MAX_FIELD`].
-fn scalar_prefix(text: &str) -> Result<(i64, u32, &str), String> {
-    let unreadable = || "cannot read the root of unity".to_string();
-    /// Leading digits from `set` (the ten digit characters in order), as a number.
-    fn digits<'t>(text: &'t str, set: &str) -> (Option<u32>, &'t str) {
-        let (mut out, mut end) = (None::<u32>, 0);
-        for (at, c) in text.char_indices() {
-            let Some(d) = set.chars().position(|s| s == c) else {
-                break;
-            };
-            out = out
-                .unwrap_or(0)
-                .checked_mul(10)
-                .and_then(|v| v.checked_add(d as u32));
-            if out.is_none() {
-                return (None, text);
-            }
-            end = at + c.len_utf8();
-        }
-        (out, &text[end..])
-    }
-    fn ascii(text: &str) -> (Option<u32>, &str) {
-        digits(text, "0123456789")
-    }
-    let (mut num, mut den, mut rest) = (0i64, 1u32, text);
-    loop {
-        let (factor, after) = if let Some(after) = rest.strip_prefix(['−', '-']) {
-            ((1, 2), after)
-        } else if let Some(after) = rest.strip_prefix('ζ') {
-            let (n, after) = match after.strip_prefix('_') {
-                Some(a) => ascii(a),
-                None => digits(after, "₀₁₂₃₄₅₆₇₈₉"),
-            };
-            let n = n.filter(|&n| n > 0).ok_or_else(unreadable)?;
-            let (k, after) = match after.strip_prefix('^') {
-                Some(a) => {
-                    let (sign, a) = match a.strip_prefix(['−', '-']) {
-                        Some(a) => (-1, a),
-                        None => (1, a),
-                    };
-                    let (k, a) = ascii(a);
-                    (sign * i64::from(k.ok_or_else(unreadable)?), a)
-                }
-                None => match digits(after, "⁰¹²³⁴⁵⁶⁷⁸⁹") {
-                    (Some(k), a) => (i64::from(k), a),
-                    (None, a) => (1, a),
-                },
-            };
-            ((k, n), after)
-        } else if let Some(after) = rest.strip_prefix('i')
-            && after.starts_with(['·', '*', ' '])
-        {
-            ((1, 4), after)
-        } else {
-            break;
-        };
-        // `ζ₄·a`, `ζ₄ · a` and `ζ₄ a` alike.
-        let after = after.trim_start();
-        let rest_after = after.strip_prefix(['·', '*']).unwrap_or(after).trim_start();
-        // num/den + k/m, reduced modulo 1.
-        let (k, m) = factor;
-        let l = u64::from(den / gcd(den, m)) * u64::from(m);
-        let l = u32::try_from(l)
-            .ok()
-            .filter(|&l| l <= MAX_FIELD)
-            .ok_or_else(|| {
-                format!("roots of unity of order above {MAX_FIELD} are not supported")
-            })?;
-        let total = (num * i64::from(l / den) + k * i64::from(l / m)).rem_euclid(i64::from(l));
-        let g = gcd(total.unsigned_abs() as u32, l).max(1);
-        (num, den) = (total / i64::from(g), l / g);
-        if total == 0 {
-            (num, den) = (0, 1);
-        }
-        rest = rest_after;
-    }
-    Ok((num, den, rest))
 }
 
 fn gcd(a: u32, b: u32) -> u32 {

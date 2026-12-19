@@ -18,7 +18,10 @@ use smol_str::SmolStr;
 use weyl_canonical::PauliAxis;
 use weyl_types::{CellOffset, PauliGrade, RegionClassId};
 
-use crate::hir::{BoundaryTermination, GivenIdentity, Item, SiteExpr};
+use crate::hir::{
+    Axis, BoundaryTermination, ClusterShape, GivenIdentity, Item, LatticeCell, LatticeGeometry,
+    LatticeSurface, SiteExpr,
+};
 
 /// Region class of the rows far from every open end.
 pub const BULK: RegionClassId = RegionClassId(0);
@@ -46,6 +49,15 @@ pub enum Extent {
     Fixed(i32),
 }
 
+impl std::fmt::Display for Extent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Symbol(name) => write!(f, "{name}"),
+            Self::Fixed(n) => write!(f, "{n}"),
+        }
+    }
+}
+
 /// One open end of the lattice, as declared by a boundary `given`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoundaryEnd {
@@ -56,25 +68,6 @@ pub struct BoundaryEnd {
     /// The index naming the boundary cells in that declaration (`i` in `d_i`).
     #[serde(default)]
     pub cell_index: Option<SmolStr>,
-}
-
-/// `… with dangling edges d_i`: the edge label `d` and the cell index `i`.
-pub fn dangling_edges(description: &str) -> Option<(SmolStr, Option<SmolStr>)> {
-    let (_, rest) = description.split_once("dangling edges")?;
-    let word = rest.split_whitespace().next()?;
-    let word = word.trim_end_matches([',', ';']);
-    match word.split_once('_') {
-        Some((label, index)) => {
-            let index = index.trim_start_matches('{').trim_end_matches('}');
-            (!label.is_empty()).then(|| {
-                (
-                    SmolStr::new(label),
-                    (!index.is_empty()).then(|| SmolStr::new(index)),
-                )
-            })
-        }
-        None => (!word.is_empty()).then(|| (SmolStr::new(word), None)),
-    }
 }
 
 /// Where a region class sits relative to the open ends.
@@ -274,22 +267,6 @@ pub struct Lattice {
     pub top: Option<BoundaryEnd>,
 }
 
-fn parse_extent(desc: &str, keyword: &str) -> Option<Extent> {
-    let rest = &desc[desc.find(keyword)? + keyword.len()..];
-    let token: String = rest
-        .trim_start()
-        .chars()
-        .take_while(|c| !c.is_whitespace() && *c != ',' && *c != ')')
-        .collect();
-    if token.is_empty() {
-        None
-    } else if let Ok(n) = token.parse::<i32>() {
-        Some(Extent::Fixed(n))
-    } else {
-        Some(Extent::Symbol(SmolStr::new(token)))
-    }
-}
-
 impl Lattice {
     /// Build the lattice from the `given` declarations of a module.
     pub fn from_items<'a>(items: impl Iterator<Item = &'a Item>) -> Self {
@@ -300,34 +277,58 @@ impl Lattice {
         for item in items {
             let Item::Given(decl) = item else { continue };
             match &decl.identity {
-                GivenIdentity::Lattice { description } => {
+                GivenIdentity::Lattice(spec) => {
                     if let Some(n) = decl.names.first() {
                         lat.name = n.clone();
                     }
-                    let lower = description.to_lowercase();
-                    lat.unit_cell = if lower.contains("honeycomb") || lower.contains("hexagonal") {
+                    lat.unit_cell = if spec.cell == Some(LatticeCell::Honeycomb) {
                         UnitCell::honeycomb()
                     } else {
                         UnitCell::square()
                     };
-                    lat.topology = if lower.contains("torus") {
-                        Topology::Torus
-                    } else if lower.contains("cylinder") || lower.contains("strip") {
-                        Topology::Cylinder
-                    } else if lower.contains("plane") || lower.contains("open") {
-                        Topology::Plane
-                    } else {
-                        Topology::Cylinder
-                    };
-                    lat.circumference = parse_extent(description, "circumference")
-                        .or_else(|| parse_extent(description, "width"))
-                        .or_else(|| parse_extent(description, "length"));
-                    lat.height = parse_extent(description, "height");
+                    match &spec.geometry {
+                        LatticeGeometry::Extended {
+                            surface,
+                            circumference,
+                            height,
+                            width,
+                            length,
+                            ..
+                        } => {
+                            lat.topology = match surface {
+                                Some(LatticeSurface::Torus) => Topology::Torus,
+                                Some(LatticeSurface::Plane | LatticeSurface::HalfPlane) => {
+                                    Topology::Plane
+                                }
+                                Some(LatticeSurface::Cylinder | LatticeSurface::Strip) | None => {
+                                    Topology::Cylinder
+                                }
+                            };
+                            lat.circumference = circumference
+                                .clone()
+                                .or_else(|| width.clone())
+                                .or_else(|| length.clone());
+                            lat.height = height.clone();
+                        }
+                        LatticeGeometry::Cluster {
+                            periodic, shape, ..
+                        } => {
+                            lat.topology = match shape {
+                                ClusterShape::Torus => Topology::Torus,
+                                ClusterShape::Cylinder | ClusterShape::Strip => Topology::Cylinder,
+                                _ if *periodic == Some(false) => Topology::Plane,
+                                _ => Topology::Cylinder,
+                            };
+                            lat.circumference = None;
+                            lat.height = None;
+                        }
+                    }
                 }
                 GivenIdentity::Boundary {
                     termination,
                     dangling_edge_prefix,
-                    description,
+                    dangling_cell_index,
+                    position,
                     ..
                 } => {
                     let Some(name) = decl.names.first() else {
@@ -337,11 +338,13 @@ impl Lattice {
                         name: name.clone(),
                         termination: *termination,
                         dangling: dangling_edge_prefix.clone(),
-                        cell_index: dangling_edges(description).and_then(|(_, index)| index),
+                        cell_index: dangling_cell_index.clone(),
                     };
                     // `at y = 0` is the bottom end; any other stated row is the top end.
-                    let compact: String = description.split_whitespace().collect();
-                    if compact.contains("y=0") || !compact.contains("y=") {
+                    let bottom = position
+                        .as_ref()
+                        .is_none_or(|(axis, row)| *axis != Axis::Y || *row == Extent::Fixed(0));
+                    if bottom {
                         lat.bottom = Some(end);
                     } else {
                         lat.top = Some(end);
@@ -749,13 +752,16 @@ mod tests {
             assert!(lat.star_for("missing", PauliAxis::X).is_none());
             assert_eq!(lat.boundary_line_sites(false, 2, 3).len(), 4);
         }
-        for description in ["honeycomb torus", "hexagonal cylinder"] {
+        for surface in [LatticeSurface::Torus, LatticeSurface::Cylinder] {
             let items = [Item::Given(GivenDecl {
                 names: vec!["Λ".into()],
                 kind: Kind::Lattice,
-                identity: GivenIdentity::Lattice {
-                    description: description.into(),
-                },
+                identity: GivenIdentity::Lattice(extended(
+                    LatticeCell::Honeycomb,
+                    surface,
+                    None,
+                    None,
+                )),
             })];
             assert_eq!(
                 Lattice::from_items(items.iter()).unit_cell.kind,
@@ -764,14 +770,39 @@ mod tests {
         }
     }
 
+    fn extended(
+        cell: LatticeCell,
+        surface: LatticeSurface,
+        circumference: Option<Extent>,
+        height: Option<Extent>,
+    ) -> crate::hir::LatticeSpec {
+        crate::hir::LatticeSpec {
+            oriented: false,
+            cell: Some(cell),
+            geometry: LatticeGeometry::Extended {
+                surface: Some(surface),
+                circumference,
+                height,
+                width: None,
+                length: None,
+                size: None,
+            },
+            basis: None,
+            constant: None,
+        }
+    }
+
     fn cylinder() -> Lattice {
         let items = [
             Item::Given(GivenDecl {
                 names: vec![SmolStr::new("Λ")],
                 kind: Kind::Lattice,
-                identity: GivenIdentity::Lattice {
-                    description: "square lattice on a cylinder (circumference L, height W)".into(),
-                },
+                identity: GivenIdentity::Lattice(extended(
+                    LatticeCell::Square,
+                    LatticeSurface::Cylinder,
+                    Some(Extent::Symbol("L".into())),
+                    Some(Extent::Symbol("W".into())),
+                )),
             }),
             Item::Given(GivenDecl {
                 names: vec![SmolStr::new("∂Λ")],
@@ -780,7 +811,8 @@ mod tests {
                     host: SmolStr::new("Λ"),
                     termination: BoundaryTermination::Rough,
                     dangling_edge_prefix: Some(SmolStr::new("d")),
-                    description: "boundary of Λ at y = 0 with dangling edges d_i".into(),
+                    dangling_cell_index: Some(SmolStr::new("i")),
+                    position: Some((Axis::Y, Extent::Fixed(0))),
                 },
             }),
             Item::Given(GivenDecl {
@@ -790,7 +822,8 @@ mod tests {
                     host: SmolStr::new("Λ"),
                     termination: BoundaryTermination::Smooth,
                     dangling_edge_prefix: None,
-                    description: "smooth termination of Λ at y = W".into(),
+                    dangling_cell_index: None,
+                    position: Some((Axis::Y, Extent::Symbol("W".into()))),
                 },
             }),
         ];

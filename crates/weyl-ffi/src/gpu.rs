@@ -406,6 +406,12 @@ impl Drop for Module {
     }
 }
 impl GpuExecutable {
+    /// Loads the device image at `path` with the launch plan beside it, `path.plan.json`.
+    ///
+    /// # Safety
+    ///
+    /// As for [`GpuExecutable::load`]: the image and its plan must come from the same
+    /// compilation.
     pub unsafe fn from_file(ctx: &GpuContext, path: &std::path::Path) -> Result<Self> {
         let mut plan = path.as_os_str().to_owned();
         plan.push(".plan.json");
@@ -415,6 +421,13 @@ impl GpuExecutable {
         let code = std::fs::read(path).map_err(|e| e.to_string())?;
         unsafe { Self::load(ctx, artifact, &code) }
     }
+    /// Loads a device image on every arena of the plan and resolves its kernels.
+    ///
+    /// # Safety
+    ///
+    /// `image` must be a module compiled for the target of `ctx` from the program that
+    /// `artifact` describes: the kernels run with the parameter layout and buffer sizes of
+    /// the plan, and the driver does not check either.
     pub unsafe fn load(ctx: &GpuContext, artifact: GpuArtifact, image: &[u8]) -> Result<Self> {
         let ptx;
         let code = match ctx.profile().target {

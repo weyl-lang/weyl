@@ -1088,6 +1088,7 @@ impl EquivariantNetwork {
             |_, _, _, _| None,
         )
     }
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn evaluate_projected(
         &self,
         basis: &EquivariantBasis,

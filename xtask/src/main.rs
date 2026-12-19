@@ -227,6 +227,32 @@ fn check_layers() -> Result<()> {
         }
     }
 
+    // 5. Declarations are recognised in `weyl-hir` and flow to `weylc` as HIR:
+    //    `weylc` executes and renders them and never reads a syntax tree itself.
+    let weylc_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/weylc/src");
+    let mut stack = vec![weylc_src.clone()];
+    while let Some(dir) = stack.pop() {
+        let entries = std::fs::read_dir(&dir)
+            .with_context(|| format!("reading source directory {}", dir.display()))?;
+        for entry in entries {
+            let path = entry?.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let text = std::fs::read_to_string(&path)
+                    .with_context(|| format!("reading {}", path.display()))?;
+                for syntax in ["SyntaxNode", "SyntaxKind", "SyntaxToken"] {
+                    if text.contains(syntax) {
+                        violations.push(format!(
+                            "`weylc` reads syntax trees: {} names `{syntax}`; declarations are recognised in `weyl-hir`",
+                            path.strip_prefix(&weylc_src).unwrap_or(&path).display()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
     if !violations.is_empty() {
         eprintln!("Layer check FAILED ({} violation(s)):", violations.len());
         for v in &violations {
@@ -236,7 +262,7 @@ fn check_layers() -> Result<()> {
     }
 
     println!(
-        "Layer check PASSED: {} compiler crates verified across 7 strict layers (weylc sole bin, weyl-oracle isolated from weyl-cas/weyl-series).",
+        "Layer check PASSED: {} compiler crates verified across 7 strict layers (weylc sole bin, weyl-oracle isolated from weyl-cas/weyl-series, weylc reads HIR only).",
         compiler_names.len()
     );
     Ok(())

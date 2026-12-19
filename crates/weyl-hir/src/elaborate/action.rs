@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use smol_str::SmolStr;
 use weyl_canonical::{CRational, FermiPoly, FermiWord, OperatorAlgebra};
 use weyl_rep::{Auto, SymmetryGroup};
+use weyl_syntax::ast::{GeneratorAction, ImageTerm, Mode};
 
 /// A site written in a mapping: `sign · var + offset`, or a fixed site (`sign = 0`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,226 +52,137 @@ pub(crate) struct RawAction {
     pub(crate) generators: Vec<RawGenerator>,
 }
 
-fn split_top(s: &str, sep: char) -> Vec<&str> {
-    let mut out = Vec::new();
-    let (mut depth, mut start) = (0i32, 0);
-    for (i, ch) in s.char_indices() {
-        match ch {
-            '(' | '{' | '[' => depth += 1,
-            ')' | '}' | ']' => depth -= 1,
-            c if c == sep && depth == 0 => {
-                out.push(&s[start..i]);
-                start = i + c.len_utf8();
-            }
-            _ => {}
-        }
+fn mode_text(mode: &Mode) -> String {
+    let site: String = mode
+        .site
+        .iter()
+        .enumerate()
+        .map(|(at, term)| match (term.negative, at) {
+            (true, _) => format!("−{}", term.text),
+            (false, 0) => term.text.to_string(),
+            (false, _) => format!("+{}", term.text),
+        })
+        .collect();
+    match mode.site.as_slice() {
+        [] => mode.field.to_string(),
+        [term] if !term.negative => format!("{}_{site}", mode.field),
+        _ => format!("{}_{{{site}}}", mode.field),
     }
-    out.push(&s[start..]);
-    out
-}
-
-fn strip_parens(s: &str) -> &str {
-    let t = s.trim();
-    t.strip_prefix('(')
-        .and_then(|r| r.strip_suffix(')'))
-        .unwrap_or(t)
-}
-
-fn normalize_signs(s: &str) -> String {
-    s.replace(['−', '–'], "-")
 }
 
 /// `i`, `3`, `{3−i}`, `{i+1}`.
-fn parse_site(s: &str) -> Result<SitePat, String> {
-    let raw = normalize_signs(s.trim());
-    let body = raw
-        .strip_prefix('{')
-        .and_then(|r| r.strip_suffix('}'))
-        .unwrap_or(&raw)
-        .replace(' ', "");
-    let (mut sign, mut offset, mut var): (i64, i64, Option<String>) = (0, 0, None);
-    let mut rest = body.as_str();
-    if rest.is_empty() {
-        return Err("an empty site index".into());
+fn site_pattern(mode: &Mode) -> Result<SitePat, String> {
+    let body = mode_text(mode);
+    if mode.site.is_empty() {
+        return Err(format!("`{body}` is not a mode such as `c↑_i`"));
     }
-    while !rest.is_empty() {
-        let (neg, tail) = match rest.as_bytes()[0] {
-            b'-' => (true, &rest[1..]),
-            b'+' => (false, &rest[1..]),
-            _ => (false, rest),
-        };
-        let end = tail.find(['+', '-']).unwrap_or(tail.len());
-        let (term, next) = tail.split_at(end);
-        let s = if neg { -1i64 } else { 1i64 };
-        if !term.is_empty() && term.chars().all(|c| c.is_ascii_digit()) {
+    let (mut sign, mut offset, mut var): (i64, i64, Option<SmolStr>) = (0, 0, None);
+    for term in &mode.site {
+        let s = if term.negative { -1i64 } else { 1i64 };
+        if term.numeric {
             let n = term
+                .text
                 .parse::<i64>()
-                .map_err(|_| format!("site index offset `{term}` overflows i64"))?;
-            let delta = s
+                .map_err(|_| format!("site index offset `{}` overflows i64", term.text))?;
+            offset = s
                 .checked_mul(n)
-                .ok_or_else(|| format!("site index `{body}` overflows i64"))?;
-            offset = offset
-                .checked_add(delta)
-                .ok_or_else(|| format!("site index `{body}` overflows i64"))?;
-        } else if !term.is_empty() && term.chars().all(|c| c.is_alphanumeric()) {
-            if var.as_deref().is_some_and(|v| v != term) || sign != 0 {
-                return Err(format!("the site `{body}` uses more than one index"));
-            }
-            var = Some(term.to_string());
-            sign = s;
+                .and_then(|delta| offset.checked_add(delta))
+                .ok_or_else(|| format!("site index of `{body}` overflows i64"))?;
         } else {
-            return Err(format!("cannot read the site index `{body}`"));
+            if var.is_some() {
+                return Err(format!("the site of `{body}` uses more than one index"));
+            }
+            var = Some(term.text.clone());
+            sign = s;
         }
-        rest = next;
     }
-    Ok(SitePat {
-        sign,
-        offset,
-        var: var.map(SmolStr::new),
-    })
-}
-
-/// `c↑_i`, `c↓_{3−i}`.
-fn parse_atom(s: &str) -> Result<(SmolStr, SitePat), String> {
-    let (field, site) = s
-        .trim()
-        .split_once('_')
-        .ok_or_else(|| format!("`{}` is not a mode such as `c↑_i`", s.trim()))?;
-    Ok((SmolStr::new(field.trim()), parse_site(site)?))
+    Ok(SitePat { sign, offset, var })
 }
 
 /// `c↓_i`, `− c↑_i`, `i c↑_1 + c↓_2`.
-fn parse_image(s: &str) -> Result<Vec<(CRational, SmolStr, SitePat)>, String> {
-    let text = normalize_signs(s);
-    let mut terms: Vec<(bool, String)> = Vec::new();
-    let (mut depth, mut current, mut neg) = (0i32, String::new(), false);
-    for ch in text.chars() {
-        match ch {
-            '{' => depth += 1,
-            '}' => depth -= 1,
-            _ => {}
-        }
-        if depth == 0 && (ch == '+' || ch == '-') {
-            if !current.trim().is_empty() {
-                terms.push((neg, std::mem::take(&mut current)));
-                neg = false;
-            }
-            if ch == '-' {
-                neg = !neg;
-            }
-            continue;
-        }
-        current.push(ch);
+fn image(terms: &[ImageTerm]) -> Result<Vec<(CRational, SmolStr, SitePat)>, String> {
+    if terms.is_empty() {
+        return Err("an image is empty".into());
     }
-    if current.trim().is_empty() {
-        return Err(format!("the image `{}` is empty", s.trim()));
-    }
-    terms.push((neg, current));
     terms
-        .into_iter()
-        .map(|(neg, t)| {
-            let words: Vec<&str> = t.split_whitespace().collect();
-            let (coeff, atom) = match words.as_slice() {
-                [atom] => (CRational::one(), *atom),
-                ["i", atom] => (CRational::i(), *atom),
-                [n, atom] => (
-                    CRational::from_i64(
-                        n.parse::<i64>()
-                            .map_err(|_| format!("cannot read the coefficient `{n}`"))?,
-                    ),
-                    *atom,
+        .iter()
+        .map(|term| {
+            let coefficient = match term.coefficient.as_deref() {
+                None => CRational::one(),
+                Some("i") => CRational::i(),
+                Some(n) => CRational::from_i64(
+                    n.parse::<i64>()
+                        .map_err(|_| format!("cannot read the coefficient `{n}`"))?,
                 ),
-                _ => return Err(format!("cannot read the image term `{}`", t.trim())),
             };
-            let (field, site) = parse_atom(atom)?;
-            let coeff = if neg { -coeff } else { coeff };
-            Ok((coeff, field, site))
+            let coefficient = if term.negative {
+                -coefficient
+            } else {
+                coefficient
+            };
+            Ok((
+                coefficient,
+                term.mode.field.clone(),
+                site_pattern(&term.mode)?,
+            ))
         })
         .collect()
 }
 
-/// The generator actions in a `with` clause; `None` when it gives none (no `↦`).
-pub(crate) fn parse_action(group: &SmolStr, with_desc: &str) -> Option<Result<RawAction, String>> {
-    if !with_desc.contains('↦') {
-        return None;
-    }
-    let body = with_desc
-        .trim()
-        .strip_prefix("with")
-        .unwrap_or(with_desc)
-        .trim();
-    let parse = || -> Result<RawAction, String> {
-        let mut generators = Vec::new();
-        for spec in split_top(body, ',') {
-            let (name, mapping) = spec.split_once(':').ok_or_else(|| {
-                format!(
-                    "write each generator as `name : (modes) ↦ (images)`, not `{}`",
-                    spec.trim()
-                )
-            })?;
-            let mut mapping = mapping.trim();
-            let mut antilinear = false;
-            for word in ["antiunitary", "antilinear"] {
-                if let Some(rest) = mapping.strip_prefix(word) {
-                    antilinear = true;
-                    mapping = rest.trim();
-                }
-            }
-            let (lhs, rhs) = mapping
-                .split_once('↦')
-                .ok_or_else(|| format!("the generator `{}` gives no mapping `↦`", name.trim()))?;
-            let lhs = split_top(strip_parens(lhs), ',');
-            let rhs = split_top(strip_parens(rhs), ',');
-            if lhs.len() != rhs.len() {
+/// The declared generator actions of a symmetry group.
+pub(crate) fn raw_action(
+    group: &SmolStr,
+    actions: &[GeneratorAction],
+) -> Result<RawAction, String> {
+    let mut generators = Vec::new();
+    for action in actions {
+        if action.modes.len() != action.images.len() {
+            return Err(format!(
+                "the generator `{}` maps {} modes to {} images",
+                action.name,
+                action.modes.len(),
+                action.images.len()
+            ));
+        }
+        let mut maps = Vec::new();
+        for (mode, terms) in action.modes.iter().zip(&action.images) {
+            let written = mode_text(mode);
+            let site = site_pattern(mode)?;
+            let field = mode.field.clone();
+            if !(site.is_fixed() || (site.sign == 1 && site.offset == 0)) {
                 return Err(format!(
-                    "the generator `{}` maps {} modes to {} images",
-                    name.trim(),
-                    lhs.len(),
-                    rhs.len()
+                    "the mode on the left of `↦` must be `{field}_i` or a fixed site, not `{written}`"
                 ));
             }
-            let mut maps = Vec::new();
-            for (l, r) in lhs.iter().zip(&rhs) {
-                let (field, site) = parse_atom(l)?;
-                if !(site.is_fixed() || (site.sign == 1 && site.offset == 0)) {
+            let image = image(terms)?;
+            if site.is_fixed() {
+                if image.iter().any(|(_, _, s)| !s.is_fixed()) {
                     return Err(format!(
-                        "the mode on the left of `↦` must be `{field}_i` or a fixed site, not `{}`",
-                        l.trim()
+                        "`{written}` has a fixed site but its image uses an index"
                     ));
                 }
-                let image = parse_image(r)?;
-                if site.is_fixed() {
-                    if image.iter().any(|(_, _, s)| !s.is_fixed()) {
-                        return Err(format!(
-                            "`{}` has a fixed site but its image uses an index",
-                            l.trim()
-                        ));
-                    }
-                } else if let Some((_, _, bad)) = image
-                    .iter()
-                    .find(|(_, _, s)| !s.is_fixed() && s.var != site.var)
-                {
-                    return Err(format!(
-                        "`{}` binds index `{}` but its image uses unbound index `{}`",
-                        l.trim(),
-                        site.var.as_deref().unwrap_or(""),
-                        bad.var.as_deref().unwrap_or("")
-                    ));
-                }
-                maps.push(RawMap { field, site, image });
+            } else if let Some((_, _, bad)) = image
+                .iter()
+                .find(|(_, _, s)| !s.is_fixed() && s.var != site.var)
+            {
+                return Err(format!(
+                    "`{written}` binds index `{}` but its image uses unbound index `{}`",
+                    site.var.as_deref().unwrap_or(""),
+                    bad.var.as_deref().unwrap_or("")
+                ));
             }
-            generators.push(RawGenerator {
-                name: SmolStr::new(name.trim()),
-                antilinear,
-                maps,
-            });
+            maps.push(RawMap { field, site, image });
         }
-        Ok(RawAction {
-            group: group.clone(),
-            generators,
-        })
-    };
-    Some(parse())
+        generators.push(RawGenerator {
+            name: action.name.clone(),
+            antilinear: action.antilinear,
+            maps,
+        });
+    }
+    Ok(RawAction {
+        group: group.clone(),
+        generators,
+    })
 }
 
 /// A generator on a cluster: its name, whether it is antilinear, and the image of each
@@ -345,10 +257,32 @@ impl RawAction {
 mod tests {
     use super::*;
 
+    fn declared(actions: &str) -> Result<RawAction, String> {
+        let source = format!("given 𝒢 : symmetry generated by P with {actions}\n");
+        let parsed = weyl_syntax::parser::parse(&source, weyl_syntax::FileId(0));
+        let decl = parsed
+            .syntax()
+            .descendants()
+            .into_iter()
+            .find(|n| n.kind() == weyl_syntax::SyntaxKind::SymmetryDecl)
+            .expect("a symmetry declaration");
+        let Some(weyl_syntax::ast::Given::Symmetry { actions, .. }) =
+            weyl_syntax::ast::given(&decl)
+        else {
+            panic!("not a symmetry declaration");
+        };
+        raw_action(&SmolStr::new("𝒢"), &actions)
+    }
+
+    fn image_site(site: &str) -> Result<SitePat, String> {
+        let action = declared(&format!("P : (c_i) ↦ (c_{site})"))?;
+        Ok(action.generators[0].maps[0].image[0].2.clone())
+    }
+
     #[test]
-    fn parses_site_patterns() {
+    fn reads_site_patterns() {
         assert_eq!(
-            parse_site("i").unwrap(),
+            image_site("i").unwrap(),
             SitePat {
                 sign: 1,
                 offset: 0,
@@ -356,7 +290,7 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_site("{3−i}").unwrap(),
+            image_site("{3−i}").unwrap(),
             SitePat {
                 sign: -1,
                 offset: 3,
@@ -364,7 +298,7 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_site("{i+1}").unwrap(),
+            image_site("{i+1}").unwrap(),
             SitePat {
                 sign: 1,
                 offset: 1,
@@ -372,21 +306,22 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_site("2").unwrap(),
+            declared("P : (c_2) ↦ (c_2)").unwrap().generators[0].maps[0].site,
             SitePat {
                 sign: 0,
                 offset: 2,
                 var: None,
             }
         );
-        assert!(parse_site("{i+j}").is_err());
+        assert!(image_site("{i+j}").is_err());
     }
 
     #[test]
-    fn parses_the_dimer_group() {
-        let text =
-            "with P : (c↑_i, c↓_i) ↦ (c↑_{3−i}, c↓_{3−i}),\n S : (c↑_i, c↓_i) ↦ (c↓_i, − c↑_i)";
-        let action = parse_action(&SmolStr::new("𝒢"), text).unwrap().unwrap();
+    fn reads_the_dimer_group() {
+        let action = declared(
+            "P : (c↑_i, c↓_i) ↦ (c↑_{3−i}, c↓_{3−i}),\n S : (c↑_i, c↓_i) ↦ (c↓_i, − c↑_i)",
+        )
+        .unwrap();
         assert_eq!(action.generators.len(), 2);
         let fields = [SmolStr::new("c↑"), SmolStr::new("c↓")];
         let mode = |f: &SmolStr, site: i64| {
@@ -401,8 +336,7 @@ mod tests {
 
     #[test]
     fn rejects_maps_that_are_not_automorphisms() {
-        let text = "with Q : (c↑_i, c↓_i) ↦ (c↑_i, c↑_i)";
-        let action = parse_action(&SmolStr::new("𝒢"), text).unwrap().unwrap();
+        let action = declared("Q : (c↑_i, c↓_i) ↦ (c↑_i, c↑_i)").unwrap();
         let fields = [SmolStr::new("c↑"), SmolStr::new("c↓")];
         let mode = |f: &SmolStr, site: i64| {
             let s = fields.iter().position(|x| x == f)? as i64;
@@ -411,9 +345,7 @@ mod tests {
                 .then_some(((site - 1) * 2 + s) as u32)
         };
         assert!(action.on_cluster(&fields, 2, mode).is_err());
-        // A site map that leaves the open chain.
-        let text = "with T : (c↑_i, c↓_i) ↦ (c↑_{i+1}, c↓_{i+1})";
-        let action = parse_action(&SmolStr::new("𝒢"), text).unwrap().unwrap();
+        let action = declared("T : (c↑_i, c↓_i) ↦ (c↑_{i+1}, c↓_{i+1})").unwrap();
         assert!(action.on_cluster(&fields, 2, mode).is_err());
     }
 }

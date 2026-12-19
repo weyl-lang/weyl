@@ -148,10 +148,10 @@ impl McpSession {
                 defs.remove(key);
             }
         }
-        if selection.len() != 1 || !tensor {
-            if let Some(o) = defs["OptimizeParams"]["properties"].as_object_mut() {
-                o.remove("machine_profile");
-            }
+        if (selection.len() != 1 || !tensor)
+            && let Some(o) = defs["OptimizeParams"]["properties"].as_object_mut()
+        {
+            o.remove("machine_profile");
         }
         if !tensor {
             for key in [
@@ -419,14 +419,8 @@ impl McpSession {
                     "no ED node"
                 );
                 let p: crate::pass::EdOracleParams = serde_json::from_value(merged)?;
-                let l = p
-                    .size_l
-                    .or_else(|| crate::pass::number_after(&p.raw, "L"))
-                    .context("missing size_l")?;
-                let w = p
-                    .height_w
-                    .or_else(|| crate::pass::number_after(&p.raw, "W"))
-                    .context("missing height_w")?;
+                let l = p.size_l.context("missing size_l")?;
+                let w = p.height_w.context("missing height_w")?;
                 ensure!(
                     l > 0
                         && w > 0

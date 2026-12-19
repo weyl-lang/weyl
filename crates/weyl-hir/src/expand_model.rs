@@ -11,9 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use smol_str::SmolStr;
-use weyl_syntax::{
-    DiagCode, Diagnostic, FileId, Span, SyntaxElement, SyntaxKind, SyntaxNode, TokenKind,
-};
+use weyl_syntax::{DiagCode, Diagnostic, FileId, Span};
 use weyl_topo::{AbelianDouble, AnyonTheory, FinGroup};
 use weyl_types::{
     AbelianTheory, GradeSet, Herm, ModelTy, OpTy, PauliString, Translations, check_admissible,
@@ -22,8 +20,11 @@ use weyl_types::{
 };
 
 use crate::elaborate::get_op_ty;
-use crate::elaborate::morphism::model_morphism;
-use crate::hir::{HirModule, TheoryMorphism};
+use crate::elaborate::morphism::{ParsedModelMorphism, model_morphism};
+use crate::hir::{
+    ClaimDecl, DefineDecl, DefinitionForm, FamilyIndex, GivenIdentity, HirModule, Item,
+    LatticeGeometry, LatticeSurface, Link, Operand, OperandShape, Operator, TheoryMorphism,
+};
 use crate::query;
 use weyl_types::modular_order::ModularOrder;
 
@@ -58,39 +59,35 @@ pub struct TopoDef {
     pub anyons: Vec<SmolStr>,
 }
 
-/// Whether the tree contains a high-level construction.
-pub fn has_combinators(node: &SyntaxNode) -> bool {
-    node.kind() == SyntaxKind::CombinatorExpr || node.children().iter().any(has_combinators)
-}
-
 /// A bare quantum double and an infix Deligne product also produce an order
 /// when no prefix construction appears elsewhere in the file.
-pub(crate) fn needs_expansion(root: &SyntaxNode) -> bool {
-    has_combinators(root)
-        || root
-            .children()
-            .iter()
-            .filter(|s| s.kind() == SyntaxKind::DefineStmt)
-            .any(|s| {
-                let Some((_, rhs)) = Expander::define_parts(s) else {
-                    return false;
-                };
-                let text: String = rhs.trimmed_text().split_whitespace().collect();
-                text.strip_prefix("D(")
-                    .and_then(|s| s.strip_suffix(')'))
-                    .and_then(FinGroup::named)
-                    .is_some()
-                    || rhs
-                        .descendants_tokens()
-                        .iter()
-                        .any(|t| t.kind() == TokenKind::BoxTimes)
-            })
+pub(crate) fn needs_expansion(declared: &HirModule) -> bool {
+    !declared.stray_constructions.is_empty()
+        || declared.statements().any(|(item, _)| match item {
+            Item::Claim(decl) => decl.operands.iter().any(Operand::has_construction),
+            Item::Define(decl) => decl.written.as_ref().is_some_and(|written| {
+                let body = &written.body;
+                let text: String = body.text.split_whitespace().collect();
+                body.has_construction()
+                    || decl.heads.len() == 1
+                        && (text
+                            .strip_prefix("D(")
+                            .and_then(|s| s.strip_suffix(')'))
+                            .and_then(FinGroup::named)
+                            .is_some()
+                            || body.contains(&|operand| {
+                                operand.shape == OperandShape::Binary(Some(Operator::BoxTimes))
+                            }))
+            }),
+            _ => false,
+        })
 }
 
-/// Whether a `duality` combinator occurs anywhere under `node`.
-fn nested_duality(node: &SyntaxNode) -> bool {
-    (node.kind() == SyntaxKind::CombinatorExpr && combinator_head_word(node) == "duality")
-        || node.children().iter().any(nested_duality)
+/// Whether a `duality` construction is written anywhere in `operand`.
+fn nested_duality(operand: &Operand) -> bool {
+    operand.contains(&|inner| {
+        matches!(&inner.shape, OperandShape::Construction { head, .. } if head == "duality")
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -217,6 +214,7 @@ pub struct Expansion {
 
 struct Expander {
     file: FileId,
+    source: String,
     out: String,
     chunks: Vec<Chunk>,
     diagnostics: Vec<Diagnostic>,
@@ -241,7 +239,7 @@ struct Expander {
     /// Family base name → `(index, body, domain)` of every family definition.
     family_bodies: BTreeMap<String, (String, String, String)>,
     /// Right-hand sides of core definitions, for decomposing an operand into summed families.
-    core_defs: BTreeMap<SmolStr, SyntaxNode>,
+    core_defs: BTreeMap<SmolStr, Operand>,
     morphisms: BTreeMap<u32, TheoryMorphism>,
     matters: BTreeMap<SmolStr, MatterVal>,
     topos: BTreeMap<SmolStr, AbelianTheory>,
@@ -260,21 +258,12 @@ fn normalise(text: &str) -> String {
     text.replace('∈', "in").split_whitespace().collect()
 }
 
-/// `body for i ∈ domain` → `(body, i, domain)`.
-fn split_family_rhs(rhs: &str) -> Option<(String, String, String)> {
-    let (body, binder) = rhs.rsplit_once(" for ")?;
-    let (index, domain) = binder
-        .split_once('∈')
-        .or_else(|| binder.split_once(" in "))?;
-    let index = index.trim();
-    if index.is_empty() || index.contains(char::is_whitespace) {
-        return None;
+/// The index domain of a family as the expansion spells it: `cells(∂Λ)`, `{↑, ↓}`.
+fn domain_text(family: &FamilyIndex) -> String {
+    match &family.cells {
+        Some(set) => set.to_string(),
+        None => format!("{{{}}}", family.labels.join(", ")),
     }
-    Some((
-        body.trim().to_string(),
-        index.to_string(),
-        domain.trim().to_string(),
-    ))
 }
 
 /// Rename the index `from` to `to` wherever it occurs as a whole identifier.
@@ -361,17 +350,6 @@ fn split_sum(text: &str) -> Option<(String, String)> {
     };
     let body = body.trim();
     (!index.is_empty() && !body.is_empty()).then(|| (index, body.to_string()))
-}
-
-/// The construction head word of a `CombinatorExpr`.
-fn combinator_head_word(node: &SyntaxNode) -> String {
-    node.significant_children()
-        .into_iter()
-        .find_map(|e| match e {
-            SyntaxElement::Token(t) => Some(t.text().to_string()),
-            SyntaxElement::Node(_) => None,
-        })
-        .unwrap_or_default()
 }
 
 fn subscript_digits(text: &str) -> Option<u32> {
@@ -531,77 +509,83 @@ impl Expander {
 
     // ---- environment ----------------------------------------------------------------
 
-    fn scan(&mut self, root: &SyntaxNode) {
-        for stmt in root.children() {
-            let text = stmt.trimmed_text();
-            match stmt.kind() {
-                SyntaxKind::GivenStmt => {
-                    let body = text.trim_start_matches("given").trim();
-                    let Some((names, desc)) = body.split_once(':') else {
-                        continue;
-                    };
-                    let names: Vec<SmolStr> = names
-                        .split(',')
-                        .map(|n| SmolStr::new(n.trim()))
-                        .filter(|n| !n.is_empty())
-                        .collect();
-                    for n in &names {
-                        self.used_names.push(n.to_string());
-                    }
-                    let lower = desc.to_lowercase();
-                    let Some(first) = names.first().cloned() else {
-                        continue;
-                    };
-                    let species = lower.split(" on ").next().unwrap_or(&lower);
-                    if species.split_whitespace().any(|w| {
-                        matches!(
-                            w,
-                            "fermion" | "fermions" | "fermionic" | "boson" | "bosons" | "bosonic"
-                        )
-                    }) {
-                        self.mode_fields.extend(names.iter().cloned());
-                    }
-                    if lower.contains("lattice") {
-                        self.lattices.insert(first, lower.contains("torus"));
-                    } else if lower.contains("boundary") || lower.contains("termination") {
-                        let dangling = desc.split_once("dangling edges").and_then(|(_, rest)| {
-                            let token = rest.split_whitespace().next()?;
-                            let (prefix, index) = token.split_once('_')?;
-                            Some((prefix.to_string(), index.to_string()))
-                        });
-                        self.boundaries.insert(first, BoundaryGiven { dangling });
-                    } else if lower.contains("qubit") {
-                        self.field = Some(first);
-                    } else if lower.contains("topological order") {
-                        self.has_topo_given = true;
-                    } else if lower.contains("small parameter") {
-                        self.small_params.extend(names);
-                    }
+    fn declare(&mut self, declared: &HirModule) {
+        for (decl, _) in declared.givens() {
+            self.used_names
+                .extend(decl.names.iter().map(SmolStr::to_string));
+            let Some(first) = decl.names.first().cloned() else {
+                continue;
+            };
+            match &decl.identity {
+                GivenIdentity::FermionField { .. } | GivenIdentity::BosonField { .. } => {
+                    self.mode_fields.extend(decl.names.iter().cloned());
                 }
-                SyntaxKind::DefineStmt => {
-                    let body = text.trim_start_matches("define").trim();
-                    let Some((lhs, rhs)) = body.split_once('≔').or_else(|| body.split_once(":="))
-                    else {
-                        continue;
-                    };
-                    let lhs = lhs.trim().to_string();
-                    let base = lhs.split('_').next().unwrap_or(&lhs).to_string();
-                    if let Some((body, index, domain)) = split_family_rhs(rhs)
-                        && lhs.split_once('_').is_some_and(|(_, i)| i == index)
-                    {
-                        self.family_bodies
-                            .insert(base.clone(), (index, body, domain));
-                    } else if !has_combinators(&stmt)
-                        && let Some((_, node)) = Self::define_parts(&stmt)
-                    {
-                        self.core_defs.insert(SmolStr::new(&lhs), node);
-                    }
-                    self.used_names.push(base);
-                    self.used_names.push(lhs.clone());
-                    self.family_defs.entry(normalise(rhs)).or_insert(lhs);
+                GivenIdentity::Lattice(spec) => {
+                    let torus = matches!(
+                        spec.geometry,
+                        LatticeGeometry::Extended {
+                            surface: Some(LatticeSurface::Torus),
+                            ..
+                        }
+                    );
+                    self.lattices.insert(first, torus);
+                }
+                GivenIdentity::Boundary {
+                    dangling_edge_prefix,
+                    dangling_cell_index,
+                    ..
+                } => {
+                    let dangling = dangling_edge_prefix
+                        .as_ref()
+                        .zip(dangling_cell_index.as_ref())
+                        .map(|(prefix, index)| (prefix.to_string(), index.to_string()));
+                    self.boundaries.insert(first, BoundaryGiven { dangling });
+                }
+                GivenIdentity::QubitField { .. } => self.field = Some(first),
+                GivenIdentity::TopoOrder { .. } => self.has_topo_given = true,
+                GivenIdentity::SmallParameter => {
+                    self.small_params.extend(decl.names.iter().cloned());
                 }
                 _ => {}
             }
+        }
+    }
+
+    fn scan(&mut self, declared: &HirModule) {
+        for (item, _) in declared.statements() {
+            let Item::Define(decl) = item else {
+                continue;
+            };
+            let Some(written) = &decl.written else {
+                continue;
+            };
+            let lhs = written.head.to_string();
+            let base = lhs.split('_').next().unwrap_or(&lhs).to_string();
+            let body_text = written.body.text.clone();
+            let rhs = match &decl.family {
+                Some(family) => {
+                    let domain = domain_text(family);
+                    let rhs = format!("{body_text} for {} ∈ {domain}", family.var);
+                    if lhs
+                        .split_once('_')
+                        .is_some_and(|(_, index)| index == family.var.as_str())
+                    {
+                        self.family_bodies
+                            .insert(base.clone(), (family.var.to_string(), body_text, domain));
+                    }
+                    rhs
+                }
+                None => {
+                    if !written.body.has_construction() {
+                        self.core_defs
+                            .insert(SmolStr::new(&lhs), written.body.clone());
+                    }
+                    body_text
+                }
+            };
+            self.used_names.push(base);
+            self.used_names.push(lhs.clone());
+            self.family_defs.entry(normalise(&rhs)).or_insert(lhs);
         }
     }
 
@@ -692,20 +676,12 @@ impl Expander {
 
     // ---- evaluation -----------------------------------------------------------------
 
-    fn eval(&mut self, node: &SyntaxNode) -> Val {
-        let text = node.trimmed_text();
-        match node.kind() {
-            SyntaxKind::CombinatorExpr => {
+    fn eval(&mut self, node: &Operand) -> Val {
+        let text = node.text.clone();
+        match &node.shape {
+            OperandShape::Construction { head, .. } => {
                 let before = self.diagnostics.len();
                 let val = self.eval_combinator(node);
-                let head = node
-                    .significant_children()
-                    .into_iter()
-                    .find_map(|e| match e {
-                        SyntaxElement::Token(t) => Some(t.text().to_string()),
-                        SyntaxElement::Node(_) => None,
-                    })
-                    .unwrap_or_default();
                 let expansion = match &val {
                     Val::Model(m) => render_terms(&m.terms),
                     Val::Op(o) => render_terms(&o.terms),
@@ -729,10 +705,10 @@ impl Expander {
                 };
                 self.constructs.push(Construct {
                     name: self.current_name.clone(),
-                    kind: SmolStr::new(head),
+                    kind: head.clone(),
                     source: text,
                     expansion,
-                    span: node.span(self.file),
+                    span: node.span,
                 });
                 if self.diagnostics.len() > before {
                     Val::Failed
@@ -740,8 +716,8 @@ impl Expander {
                     val
                 }
             }
-            SyntaxKind::ParenExpr => {
-                let children = node.children();
+            OperandShape::Paren => {
+                let children = &node.parts;
                 if children.len() == 1 {
                     match self.eval(&children[0]) {
                         Val::Core(_) => Val::Core(text),
@@ -751,15 +727,12 @@ impl Expander {
                     Val::Core(text)
                 }
             }
-            SyntaxKind::UnaryExpr => {
-                let negative = node
-                    .significant_children()
-                    .iter()
-                    .any(|e| matches!(e, SyntaxElement::Token(t) if t.kind() == TokenKind::Minus));
-                let Some(inner) = node.children().first().cloned() else {
+            OperandShape::Signed { negative } => {
+                let negative = *negative;
+                let Some(inner) = node.parts.first() else {
                     return Val::Core(text);
                 };
-                match self.eval(&inner) {
+                match self.eval(inner) {
                     Val::Model(mut m) if negative => {
                         m.terms.iter_mut().for_each(|t| t.sign = -t.sign);
                         Val::Model(m)
@@ -776,8 +749,8 @@ impl Expander {
                     other => other,
                 }
             }
-            SyntaxKind::BinaryExpr => self.eval_binary(node),
-            SyntaxKind::JuxtaposeExpr => {
+            OperandShape::Binary(_) => self.eval_binary(node),
+            OperandShape::Juxtaposed => {
                 if let Some(theory) = parse_double(&text) {
                     return Val::Topo(theory);
                 }
@@ -790,18 +763,17 @@ impl Expander {
                     return match ModularOrder::double(g) {
                         Ok(t) => Val::Modular(t),
                         Err(e) => {
-                            self.error(node.span(self.file), "Double", e);
+                            self.error(node.span, "Double", e);
                             Val::Failed
                         }
                     };
                 }
-                let children = node.children();
-                let Some((last, scalars)) = children.split_last() else {
+                let Some((last, scalars)) = node.parts.split_last() else {
                     return Val::Core(text);
                 };
-                let scalar_texts: Vec<String> = scalars.iter().map(|n| n.trimmed_text()).collect();
+                let scalar_texts: Vec<String> = scalars.iter().map(|n| n.text.clone()).collect();
                 // Only `scalar … scalar model` is a scaled model.
-                if scalars.iter().any(has_combinators) {
+                if scalars.iter().any(Operand::has_construction) {
                     return Val::Core(text);
                 }
                 match self.eval(last) {
@@ -815,7 +787,7 @@ impl Expander {
                     _ => Val::Core(text),
                 }
             }
-            SyntaxKind::PostfixAtom | SyntaxKind::NameRef => {
+            OperandShape::Name => {
                 let name = SmolStr::new(&text);
                 if let Some(m) = self.models.get(&name) {
                     Val::Model(m.clone())
@@ -847,27 +819,20 @@ impl Expander {
         m
     }
 
-    fn eval_binary(&mut self, node: &SyntaxNode) -> Val {
-        let text = node.trimmed_text();
-        let children = node.children();
-        let op = node
-            .significant_children()
-            .into_iter()
-            .find_map(|e| match e {
-                SyntaxElement::Token(t) => Some(t.kind()),
-                SyntaxElement::Node(_) => None,
-            });
-        let (Some(op), [lhs, rhs]) = (op, children.as_slice()) else {
+    fn eval_binary(&mut self, node: &Operand) -> Val {
+        let text = node.text.clone();
+        let (OperandShape::Binary(Some(op)), [lhs, rhs]) = (&node.shape, node.parts.as_slice())
+        else {
             return Val::Core(text);
         };
-        let span = node.span(self.file);
+        let span = node.span;
         let (l, r) = (self.eval(lhs), self.eval(rhs));
         if matches!(l, Val::Failed) || matches!(r, Val::Failed) {
             return Val::Failed;
         }
         match op {
-            TokenKind::Plus | TokenKind::Minus => {
-                let sign = if op == TokenKind::Minus { -1 } else { 1 };
+            Operator::Add | Operator::Subtract => {
+                let sign = if *op == Operator::Subtract { -1 } else { 1 };
                 match (l, r) {
                     (Val::Model(a), Val::Model(b)) => Val::Model(self.add_model(a, b, sign)),
                     (Val::Model(a), Val::Core(b)) => Val::Model(self.add_core(a, &b, sign, false)),
@@ -892,7 +857,7 @@ impl Expander {
                     _ => Val::Core(text),
                 }
             }
-            TokenKind::Cdot | TokenKind::Star => match (l, r) {
+            Operator::Dot | Operator::Star => match (l, r) {
                 (Val::Core(s), Val::Model(m)) | (Val::Model(m), Val::Core(s)) => {
                     Val::Model(self.scale_model(m, &[s]))
                 }
@@ -905,7 +870,7 @@ impl Expander {
                 }
                 _ => Val::Core(text),
             },
-            TokenKind::BoxTimes => match (l, r) {
+            Operator::BoxTimes => match (l, r) {
                 (Val::Topo(a), Val::Topo(b)) => Val::Topo(a.deligne(&b)),
                 (Val::Modular(a), Val::Modular(b)) => self.deligne(a, b, span),
                 (Val::Topo(a), Val::Modular(b)) => self.deligne(ModularOrder::Abelian(a), b, span),
@@ -1054,23 +1019,16 @@ impl Expander {
         }
     }
 
-    fn eval_combinator(&mut self, node: &SyntaxNode) -> Val {
-        let span = node.span(self.file);
-        let operands = node.children();
-        let head = node
-            .significant_children()
-            .into_iter()
-            .find_map(|e| match e {
-                SyntaxElement::Token(t) => Some(t.text().to_string()),
-                SyntaxElement::Node(_) => None,
-            })
-            .unwrap_or_default();
-        match head.as_str() {
+    fn eval_combinator(&mut self, node: &Operand) -> Val {
+        let span = node.span;
+        let operands = node.parts.as_slice();
+        let head = match &node.shape {
+            OperandShape::Construction { head, .. } => head.as_str(),
+            _ => "",
+        };
+        match head {
             "paramagnet" => {
-                let site_set = operands
-                    .first()
-                    .map(|n| n.trimmed_text())
-                    .unwrap_or_default();
+                let site_set = operands.first().map(|n| n.text.clone()).unwrap_or_default();
                 let compact: String = site_set.split_whitespace().collect();
                 let Some(lattice) = compact
                     .strip_prefix("vertices(")
@@ -1101,9 +1059,9 @@ impl Expander {
                     },
                 })
             }
-            "gauge" => self.eval_gauge(&operands, span),
-            "boundary" => self.eval_boundary(&operands, span),
-            "dual" => self.eval_dual(&operands, span),
+            "gauge" => self.eval_gauge(operands, span),
+            "boundary" => self.eval_boundary(operands, span),
+            "dual" => self.eval_dual(operands, span),
             "duality" => {
                 self.error(
                     span,
@@ -1113,7 +1071,10 @@ impl Expander {
                 Val::Failed
             }
             "stack" => {
-                let args = operands.first().map(|n| n.children()).unwrap_or_default();
+                let args = operands
+                    .first()
+                    .map(|n| n.parts.as_slice())
+                    .unwrap_or_default();
                 let mut vals: Vec<Val> = args.iter().map(|n| self.eval(n)).collect();
                 if vals.len() < 2 {
                     self.error(
@@ -1148,21 +1109,21 @@ impl Expander {
                 }
                 acc
             }
-            "couple" => self.eval_couple(&operands, span),
+            "couple" => self.eval_couple(operands, span),
             "condense" => {
-                let [set, theory] = operands.as_slice() else {
+                let [set, theory] = operands else {
                     self.error(span, "Condense", "expected `condense A in 𝒞`".to_string());
                     return Val::Failed;
                 };
-                let algebra = parse_anyon_set(&set.trimmed_text());
+                let algebra = parse_anyon_set(&set.text.clone());
                 let order = match self.eval(theory) {
-                    Val::Topo(t) if !set.trimmed_text().trim_start().starts_with('{') => {
+                    Val::Topo(t) if !set.text.clone().trim_start().starts_with('{') => {
                         Val::Modular(ModularOrder::Abelian(t))
                     }
                     other => other,
                 };
                 match order {
-                    Val::Modular(t) => match t.condense(&set.trimmed_text()) {
+                    Val::Modular(t) => match t.condense(&set.text.clone()) {
                         Ok(result) => Val::Modular(result),
                         Err(e) => {
                             self.diagnostics.push(
@@ -1194,14 +1155,14 @@ impl Expander {
                         self.error(
                             span,
                             "Condense",
-                            format!("`{}` is not a topological order", theory.trimmed_text()),
+                            format!("`{}` is not a topological order", theory.text.clone()),
                         );
                         Val::Failed
                     }
                 }
             }
             "integrate" => {
-                let [around, of, order] = operands.as_slice() else {
+                let [around, of, order] = operands else {
                     self.error(
                         span,
                         "Expand",
@@ -1216,9 +1177,9 @@ impl Expander {
                 };
                 Val::Integrate {
                     method,
-                    around: around.trimmed_text(),
-                    of: of.trimmed_text(),
-                    order: order.trimmed_text(),
+                    around: around.text.clone(),
+                    of: of.text.clone(),
+                    order: order.text.clone(),
                 }
             }
             other => {
@@ -1238,37 +1199,38 @@ impl Expander {
         }
     }
 
-    fn uses_mode_field(&self, operand: &SyntaxNode) -> bool {
-        let mut pending = vec![operand.clone()];
+    fn uses_mode_field(&self, operand: &Operand) -> bool {
+        let mut pending = vec![operand];
         let mut visited = BTreeSet::new();
         while let Some(node) = pending.pop() {
-            let name = node.trimmed_text();
-            if self.mode_fields.contains(name.as_str()) {
+            let name = node.text.as_str();
+            if self.mode_fields.contains(name) {
                 return true;
             }
-            if let Some(def) = self.core_defs.get(name.as_str()) {
+            if let Some(def) = self.core_defs.get(name) {
                 if visited.insert(name) {
-                    pending.push(def.clone());
+                    pending.push(def);
                 }
                 continue;
             }
-            for part in node.significant_children() {
-                match part {
-                    SyntaxElement::Node(child) => pending.push(child),
-                    SyntaxElement::Token(t) if self.mode_fields.contains(t.text()) => return true,
-                    _ => {}
-                }
+            if node
+                .words
+                .iter()
+                .any(|word| self.mode_fields.contains(word.as_str()))
+            {
+                return true;
             }
+            pending.extend(&node.parts);
         }
         false
     }
 
-    fn eval_gauge(&mut self, operands: &[SyntaxNode], span: Span) -> Val {
+    fn eval_gauge(&mut self, operands: &[Operand], span: Span) -> Val {
         let (Some(group), Some(matter)) = (operands.first(), operands.get(1)) else {
             self.error(span, "Gauge", "expected `gauge G in M`".to_string());
             return Val::Failed;
         };
-        let group_text: String = group.trimmed_text().split_whitespace().collect();
+        let group_text: String = group.text.clone().split_whitespace().collect();
         if !matches!(group_text.as_str(), "ℤ₂" | "Z₂" | "Z2" | "ℤ_2") {
             self.error(
                 span,
@@ -1302,7 +1264,7 @@ impl Expander {
                     "Gauge",
                     format!(
                         "`{}` is not a model with an on-site ℤ₂ symmetry",
-                        matter.trimmed_text()
+                        matter.text.clone()
                     ),
                 );
                 return Val::Failed;
@@ -1318,7 +1280,7 @@ impl Expander {
         let lattice = ty.lattice.to_string();
         let flux: Vec<String> = operands
             .get(2)
-            .map(|n| vec![n.trimmed_text()])
+            .map(|n| vec![n.text.clone()])
             .unwrap_or_default();
         let star = self.family_term(
             Fam::Star,
@@ -1349,7 +1311,7 @@ impl Expander {
         }
     }
 
-    fn eval_boundary(&mut self, operands: &[SyntaxNode], span: Span) -> Val {
+    fn eval_boundary(&mut self, operands: &[Operand], span: Span) -> Val {
         let [bulk_node, bdy_node, set_node] = operands else {
             self.error(
                 span,
@@ -1365,12 +1327,12 @@ impl Expander {
                 self.error(
                     span,
                     "BoundaryTerms",
-                    format!("`{}` is not a model", bulk_node.trimmed_text()),
+                    format!("`{}` is not a model", bulk_node.text.clone()),
                 );
                 return Val::Failed;
             }
         };
-        let boundary = SmolStr::new(bdy_node.trimmed_text());
+        let boundary = SmolStr::new(bdy_node.text.clone());
         let Some(given) = self.boundaries.get(&boundary).cloned() else {
             let known: Vec<&str> = self.boundaries.keys().map(SmolStr::as_str).collect();
             self.error(
@@ -1387,7 +1349,7 @@ impl Expander {
             );
             return Val::Failed;
         };
-        let algebra = parse_anyon_set(&set_node.trimmed_text());
+        let algebra = parse_anyon_set(&set_node.text.clone());
         let Some(theory) = bulk.theory.clone() else {
             self.error(
                 span,
@@ -1469,8 +1431,8 @@ impl Expander {
         // Theorem 6 for the refinement: T-Bdy derives the condensate of the expansion.
         self.hidden_counter += 1;
         let fix = self.fresh_name(&format!("Hfix{}", self.hidden_counter));
-        let bulk_text = if self.models.contains_key(bulk_node.trimmed_text().as_str()) {
-            bulk_node.trimmed_text()
+        let bulk_text = if self.models.contains_key(bulk_node.text.clone().as_str()) {
+            bulk_node.text.clone()
         } else {
             format!("({})", render_terms(&bulk.terms))
         };
@@ -1490,12 +1452,12 @@ impl Expander {
         })
     }
 
-    fn eval_dual(&mut self, operands: &[SyntaxNode], span: Span) -> Val {
+    fn eval_dual(&mut self, operands: &[Operand], span: Span) -> Val {
         let [model_node, duality_node] = operands else {
             self.error(span, "Dual", "expected `dual of M under D`".to_string());
             return Val::Failed;
         };
-        let declared = SmolStr::new(duality_node.trimmed_text().trim());
+        let declared = SmolStr::new(duality_node.text.clone().trim());
         if let Some(d) = self.dualities.get(&declared).cloned() {
             return self.eval_declared_dual(model_node, &declared, &d, span);
         }
@@ -1521,13 +1483,13 @@ impl Expander {
                     "Dual",
                     format!(
                         "`{}` is neither a model nor an operator of a bond algebra",
-                        model_node.trimmed_text()
+                        model_node.text.clone()
                     ),
                 );
                 return Val::Failed;
             }
         };
-        let duality: String = duality_node.trimmed_text().split_whitespace().collect();
+        let duality: String = duality_node.text.clone().split_whitespace().collect();
         let arg = duality
             .split_once('(')
             .and_then(|(_, rest)| rest.strip_suffix(')'))
@@ -1648,12 +1610,10 @@ impl Expander {
         }
     }
 
-    /// Whether `node` is `dual of … under D` for a duality `D` declared in this file.
-    fn uses_declared_duality(&self, node: &SyntaxNode) -> bool {
-        model_morphism(node).is_some_and(|parsed| {
-            matches!(&parsed.map, TheoryMorphism::Dual { duality, .. }
-                if self.dualities.contains_key(duality.as_str()))
-        })
+    /// Whether the map is `dual of … under D` for a duality `D` declared in this file.
+    fn uses_declared_duality(&self, parsed: &ParsedModelMorphism) -> bool {
+        matches!(&parsed.map, TheoryMorphism::Dual { duality, .. }
+            if self.dualities.contains_key(duality.as_str()))
     }
 
     /// Summand of a generator with its index renamed to `#`, unfolding family references
@@ -1699,7 +1659,7 @@ impl Expander {
     /// scalar multiple of a summed family.
     fn split_terms(
         &self,
-        node: &SyntaxNode,
+        node: &Operand,
         sign: i64,
         coeff: &[String],
         out: &mut Vec<MTerm>,
@@ -1708,62 +1668,51 @@ impl Expander {
         if depth > 32 {
             return false;
         }
-        let children = node.children();
-        match node.kind() {
-            SyntaxKind::ParenExpr if children.len() == 1 => {
+        let children = &node.parts;
+        match &node.shape {
+            OperandShape::Paren if children.len() == 1 => {
                 self.split_terms(&children[0], sign, coeff, out, depth + 1)
             }
-            SyntaxKind::UnaryExpr => {
-                let negative = node
-                    .significant_children()
-                    .iter()
-                    .any(|e| matches!(e, SyntaxElement::Token(t) if t.kind() == TokenKind::Minus));
+            OperandShape::Signed { negative } => {
                 let Some(inner) = children.first() else {
                     return false;
                 };
-                let sign = if negative { -sign } else { sign };
+                let sign = if *negative { -sign } else { sign };
                 self.split_terms(inner, sign, coeff, out, depth + 1)
             }
-            SyntaxKind::BinaryExpr => {
-                let op = node
-                    .significant_children()
-                    .into_iter()
-                    .find_map(|e| match e {
-                        SyntaxElement::Token(t) => Some(t.kind()),
-                        SyntaxElement::Node(_) => None,
-                    });
+            OperandShape::Binary(op) => {
                 let [lhs, rhs] = children.as_slice() else {
                     return false;
                 };
                 match op {
-                    Some(TokenKind::Plus) => {
+                    Some(Operator::Add) => {
                         self.split_terms(lhs, sign, coeff, out, depth + 1)
                             && self.split_terms(rhs, sign, coeff, out, depth + 1)
                     }
-                    Some(TokenKind::Minus) => {
+                    Some(Operator::Subtract) => {
                         self.split_terms(lhs, sign, coeff, out, depth + 1)
                             && self.split_terms(rhs, -sign, coeff, out, depth + 1)
                     }
-                    Some(TokenKind::Cdot | TokenKind::Star) => {
-                        let (scalar, rest) = if self.is_scalar_text(&lhs.trimmed_text()) {
+                    Some(Operator::Dot | Operator::Star) => {
+                        let (scalar, rest) = if self.is_scalar_text(&lhs.text) {
                             (lhs, rhs)
-                        } else if self.is_scalar_text(&rhs.trimmed_text()) {
+                        } else if self.is_scalar_text(&rhs.text) {
                             (rhs, lhs)
                         } else {
                             return false;
                         };
                         let mut c = coeff.to_vec();
-                        c.push(scalar.trimmed_text());
+                        c.push(scalar.text.clone());
                         self.split_terms(rest, sign, &c, out, depth + 1)
                     }
                     _ => false,
                 }
             }
-            SyntaxKind::JuxtaposeExpr => {
+            OperandShape::Juxtaposed => {
                 let Some((last, scalars)) = children.split_last() else {
                     return false;
                 };
-                let texts: Vec<String> = scalars.iter().map(|n| n.trimmed_text()).collect();
+                let texts: Vec<String> = scalars.iter().map(|n| n.text.clone()).collect();
                 if !texts.iter().all(|t| self.is_scalar_text(t)) {
                     return false;
                 }
@@ -1771,18 +1720,18 @@ impl Expander {
                 c.extend(texts);
                 self.split_terms(last, sign, &c, out, depth + 1)
             }
-            SyntaxKind::SumExpr => {
+            OperandShape::Sum => {
                 out.push(MTerm {
                     sign,
                     coeff: coeff.to_vec(),
                     fam: Fam::Core,
-                    text: node.trimmed_text(),
+                    text: node.text.clone(),
                     family: None,
                 });
                 true
             }
-            SyntaxKind::NameRef | SyntaxKind::PostfixAtom => {
-                let name = SmolStr::new(node.trimmed_text());
+            OperandShape::Name => {
+                let name = SmolStr::new(&node.text);
                 let named = self
                     .models
                     .get(&name)
@@ -1810,13 +1759,13 @@ impl Expander {
     /// its declaration, so the conclusion is `Dual-Op` even for a model operand.
     fn eval_declared_dual(
         &mut self,
-        operand: &SyntaxNode,
+        operand: &Operand,
         name: &str,
         d: &DualityVal,
         span: Span,
     ) -> Val {
         let mut terms = Vec::new();
-        let (decomposed, text) = if has_combinators(operand) {
+        let (decomposed, text) = if operand.has_construction() {
             match self.eval(operand) {
                 Val::Model(m) => {
                     terms = m.terms;
@@ -1833,7 +1782,7 @@ impl Expander {
                         "Dual",
                         format!(
                             "`{}` is not an operator of a bond algebra",
-                            operand.trimmed_text()
+                            operand.text.clone()
                         ),
                     );
                     return Val::Failed;
@@ -1841,7 +1790,7 @@ impl Expander {
             }
         } else {
             let ok = self.split_terms(operand, 1, &[], &mut terms, 0);
-            (ok, operand.trimmed_text())
+            (ok, operand.text.clone())
         };
         let mut image = Vec::with_capacity(terms.len());
         let mut in_domain = decomposed;
@@ -1868,12 +1817,9 @@ impl Expander {
         }
         // The operand's type is that of its core expression: a named definition, or a hidden
         // one carrying the operand.
-        let mut core = operand.clone();
-        while core.kind() == SyntaxKind::ParenExpr && core.children().len() == 1 {
-            core = core.children()[0].clone();
-        }
-        let named = SmolStr::new(core.trimmed_text());
-        let operand_def = if matches!(core.kind(), SyntaxKind::NameRef | SyntaxKind::PostfixAtom)
+        let core = operand.unparenthesized();
+        let named = SmolStr::new(&core.text);
+        let operand_def = if core.shape == OperandShape::Name
             && (self.models.contains_key(&named)
                 || self.ops.contains_key(&named)
                 || self.core_defs.contains_key(&named))
@@ -1909,33 +1855,31 @@ impl Expander {
 
     /// `define D ≔ duality g₁ ↦ g₁′, … for i ∈ X`: generate the generator and image families and
     /// register `D`. That it is an isomorphism is checked once the families are typed.
-    fn declare_duality(&mut self, stmt: &SyntaxNode, lhs: &str, rhs: &SyntaxNode, span: Span) {
+    fn declare_duality(
+        &mut self,
+        lhs: &str,
+        rhs: &Operand,
+        binder: Option<(String, String)>,
+        span: Span,
+    ) {
         let reject = |this: &mut Self, msg: String| {
             this.error(span, "Duality", msg);
             this.pre_lines.clear();
-            this.replace_stmt(stmt, &format!("-- {lhs} : duality rejected"));
+            this.replace_stmt(span, &format!("-- {lhs} : duality rejected"));
         };
-        let operands = rhs.children();
-        let seps: Vec<TokenKind> = rhs
-            .children_with_tokens()
-            .into_iter()
-            .filter_map(|e| match e {
-                SyntaxElement::Token(t)
-                    if matches!(t.kind(), TokenKind::Mapsto | TokenKind::Comma) =>
-                {
-                    Some(t.kind())
-                }
-                _ => None,
-            })
-            .collect();
+        let operands = rhs.parts.as_slice();
+        let seps: &[Link] = match &rhs.shape {
+            OperandShape::Construction { links, .. } => links,
+            _ => &[],
+        };
         let well_formed = !operands.is_empty()
             && operands.len().is_multiple_of(2)
             && seps.len() + 1 == operands.len()
             && seps.iter().enumerate().all(|(k, s)| {
                 *s == if k % 2 == 0 {
-                    TokenKind::Mapsto
+                    Link::MapsTo
                 } else {
-                    TokenKind::Comma
+                    Link::Comma
                 }
             });
         if !well_formed {
@@ -1944,16 +1888,18 @@ impl Expander {
                 "expected `duality g₁ ↦ D(g₁), g₂ ↦ D(g₂), … for i ∈ cells(∂Λ)`".to_string(),
             );
         }
-        let binder = stmt
-            .children()
-            .into_iter()
-            .find(|c| c.kind() == SyntaxKind::ForClause)
-            .and_then(|b| {
-                let t = b.trimmed_text();
-                let t = t.trim_start_matches("for").trim().to_string();
-                let (i, d) = t.split_once('∈').or_else(|| t.split_once(" in "))?;
-                Some((i.trim().to_string(), d.trim().to_string()))
-            });
+        if operands
+            .iter()
+            .any(|o| matches!(o.shape, OperandShape::Binary(_)))
+        {
+            return reject(
+                self,
+                format!(
+                    "`{lhs}`: each generator and each image of a duality is a single Pauli string, \
+                     not a sum or other compound expression"
+                ),
+            );
+        }
         let Some((index, domain)) = binder else {
             return reject(
                 self,
@@ -1969,8 +1915,8 @@ impl Expander {
         };
         let mut pairs: Vec<DualPair> = Vec::new();
         for (k, pair) in operands.chunks(2).enumerate() {
-            let (source, image) = (pair[0].trimmed_text(), pair[1].trimmed_text());
-            if has_combinators(&pair[0]) || has_combinators(&pair[1]) {
+            let (source, image) = (pair[0].text.clone(), pair[1].text.clone());
+            if pair[0].has_construction() || pair[1].has_construction() {
                 return reject(
                     self,
                     format!("the generator `{source} ↦ {image}` must be a core operator"),
@@ -2009,12 +1955,12 @@ impl Expander {
         self.constructs.push(Construct {
             name: SmolStr::new(lhs),
             kind: SmolStr::new("duality"),
-            source: rhs.trimmed_text(),
+            source: rhs.text.clone(),
             expansion: format!("{} for {index} ∈ {domain}", listed.join(", ")),
-            span: rhs.span(self.file),
+            span: rhs.span,
         });
         self.replace_stmt(
-            stmt,
+            span,
             &format!(
                 "-- {lhs} : bond-algebra duality {} for {index} ∈ {domain}",
                 listed.join(", ")
@@ -2030,7 +1976,7 @@ impl Expander {
         self.duality_order.push((name, val, span));
     }
 
-    fn eval_couple(&mut self, operands: &[SyntaxNode], span: Span) -> Val {
+    fn eval_couple(&mut self, operands: &[Operand], span: Span) -> Val {
         let Some((v_node, model_nodes)) = operands.split_last() else {
             self.error(span, "Couple", "expected `couple M₁, M₂ by V`".to_string());
             return Val::Failed;
@@ -2048,7 +1994,7 @@ impl Expander {
                     self.error(
                         span,
                         "Couple",
-                        format!("`{}` is not a model", node.trimmed_text()),
+                        format!("`{}` is not a model", node.text.clone()),
                     );
                     return Val::Failed;
                 }
@@ -2061,8 +2007,8 @@ impl Expander {
         }
         let model = acc.expect("at least one model operand");
         // The coupling is hoisted into a definition so T-Ham checks its premises.
-        let v_text = v_node.trimmed_text();
-        let v_name = if v_node.kind() == SyntaxKind::ParenExpr || v_text.contains(' ') {
+        let v_text = v_node.text.clone();
+        let v_name = if v_node.shape == OperandShape::Paren || v_text.contains(' ') {
             self.hidden_counter += 1;
             let name = self.fresh_name(&format!("Vc{}", self.hidden_counter));
             self.pre_lines.push(format!("define {name} ≔ {v_text}"));
@@ -2117,35 +2063,16 @@ impl Expander {
     }
 
     /// Replace a statement by generated text, keeping its trailing line break.
-    fn replace_stmt(&mut self, stmt: &SyntaxNode, text: &str) {
-        let original = stmt.text();
+    fn replace_stmt(&mut self, stmt: Span, text: &str) {
+        let original = &self.source[stmt.start as usize..stmt.end as usize];
         let trailing = &original[original.trim_end().len()..];
-        let span = stmt.span(self.file);
-        self.push_generated(&format!("{text}{trailing}"), span);
+        let replaced = format!("{text}{trailing}");
+        self.push_generated(&replaced, stmt);
     }
 
-    fn copy_stmt(&mut self, stmt: &SyntaxNode) {
-        let (start, _) = stmt.text_range();
-        self.push_copied(&stmt.text(), start);
-    }
-
-    fn define_parts(stmt: &SyntaxNode) -> Option<(String, SyntaxNode)> {
-        let mut seen_assign = false;
-        let mut lhs = String::new();
-        for elem in stmt.children_with_tokens() {
-            match elem {
-                SyntaxElement::Token(t) if t.kind() == TokenKind::ColonEq => seen_assign = true,
-                SyntaxElement::Token(t) if !seen_assign && !t.kind().is_trivia() => {
-                    if t.kind() != TokenKind::KwDefine {
-                        lhs.push_str(t.text());
-                    }
-                }
-                SyntaxElement::Node(n) if !seen_assign => lhs.push_str(&n.trimmed_text()),
-                SyntaxElement::Node(n) if seen_assign => return Some((lhs, n)),
-                _ => {}
-            }
-        }
-        None
+    fn copy_stmt(&mut self, stmt: Span) {
+        let text = self.source[stmt.start as usize..stmt.end as usize].to_string();
+        self.push_copied(&text, stmt.start);
     }
 
     /// The condensation claim a model type makes about its own definition, if its fixed
@@ -2182,21 +2109,27 @@ impl Expander {
             .is_some_and(|p| self.small_params.iter().any(|s| s == p))
     }
 
-    fn define_stmt(&mut self, stmt: &SyntaxNode) {
-        let span = stmt.span(self.file);
-        let Some((lhs, rhs)) = Self::define_parts(stmt) else {
+    fn define_stmt(&mut self, decl: &DefineDecl, stmt: Span) {
+        let span = stmt;
+        let (Some(written), [_]) = (&decl.written, decl.heads.as_slice()) else {
             self.copy_stmt(stmt);
             return;
         };
-        let name = SmolStr::new(&lhs);
+        let (lhs, rhs) = (written.head.as_str(), &written.body);
+        let name = written.head.clone();
         self.current_name = name.clone();
-        let constructed = has_combinators(stmt);
+        let constructed = rhs.has_construction();
         let before = self.diagnostics.len();
-        if rhs.kind() == SyntaxKind::CombinatorExpr && combinator_head_word(&rhs) == "duality" {
-            self.declare_duality(stmt, &lhs, &rhs, span);
+        let outer = matches!(rhs.shape, OperandShape::Construction { .. });
+        if matches!(&rhs.shape, OperandShape::Construction { head, .. } if head == "duality") {
+            let binder = decl
+                .family
+                .as_ref()
+                .map(|family| (family.var.to_string(), domain_text(family)));
+            self.declare_duality(lhs, rhs, binder, span);
             return;
         }
-        if rhs.kind() != SyntaxKind::CombinatorExpr && nested_duality(&rhs) {
+        if !outer && nested_duality(rhs) {
             self.error(
                 span,
                 "Duality",
@@ -2208,7 +2141,10 @@ impl Expander {
             self.replace_stmt(stmt, &format!("-- {lhs} : duality rejected"));
             return;
         }
-        let map = model_morphism(&rhs);
+        let map = match &decl.form {
+            DefinitionForm::Expression(term) => model_morphism(term, rhs),
+            _ => None,
+        };
         // The core elaborator resolves abstract models. Concrete models must still
         // pass the gauge or bond-algebra rule and produce their microscopic terms.
         if let Some(parsed) = &map
@@ -2217,12 +2153,12 @@ impl Expander {
             && !self.models.contains_key(src)
             && !self.matters.contains_key(src)
             && !self.ops.contains_key(src)
-            && !self.uses_declared_duality(&rhs)
+            && !self.uses_declared_duality(parsed)
         {
             self.copy_stmt(stmt);
             return;
         }
-        let val = self.eval(&rhs);
+        let val = self.eval(rhs);
         let pre = std::mem::take(&mut self.pre_lines);
         self.flush_lines(pre, span);
         match val {
@@ -2238,7 +2174,7 @@ impl Expander {
                 // A composite definition states its own fixed point; a single construction
                 // already queued the claim for its refinement.
                 if m.kind == "sum" {
-                    let claims = self.refinement_claims(&lhs, &m);
+                    let claims = self.refinement_claims(lhs, &m);
                     self.post_lines.extend(claims);
                 }
                 self.models.insert(name.clone(), m.clone());
@@ -2333,46 +2269,35 @@ impl Expander {
 
     /// Rewrite the constructions inside a claim; an equation between two topological orders
     /// is decided here.
-    fn claim_stmt(&mut self, stmt: &SyntaxNode) {
-        let span = stmt.span(self.file);
+    fn claim_stmt(&mut self, decl: &ClaimDecl, stmt: Span) {
+        let span = stmt;
         self.current_name = SmolStr::new("claim");
-        let mut sides: Vec<SyntaxNode> = Vec::new();
-        for child in stmt.children() {
-            if child.kind() == SyntaxKind::Clause {
-                sides.extend(child.children());
-            } else {
-                sides.push(child);
-            }
-        }
         let before = self.diagnostics.len();
-        let vals: Vec<(SyntaxNode, Val)> = sides
-            .into_iter()
-            .filter(has_combinators)
-            .map(|n| {
-                let v = self.eval(&n);
-                (n, v)
+        let vals: Vec<(&Operand, Val)> = decl
+            .operands
+            .iter()
+            .filter(|side| side.has_construction())
+            .map(|side| {
+                let v = self.eval(side);
+                (side, v)
             })
             .collect();
         let pre = std::mem::take(&mut self.pre_lines);
         self.flush_lines(pre, span);
 
         // `claim 𝒞₁ = 𝒞₂` between topological orders: equality up to relabelling of anyons.
-        let all_sides: Vec<Val> = stmt
-            .children()
-            .into_iter()
-            .flat_map(|c| {
-                if c.kind() == SyntaxKind::Clause {
-                    c.children()
-                } else {
-                    vec![c]
+        let all_sides: Vec<Val> = decl
+            .operands
+            .iter()
+            .map(|side| {
+                match vals
+                    .iter()
+                    .find(|(evaluated, _)| evaluated.span == side.span)
+                {
+                    Some((_, v)) => v.clone(),
+                    None => self.eval(side),
                 }
             })
-            .map(
-                |n| match vals.iter().find(|(m, _)| m.text_range() == n.text_range()) {
-                    Some((_, v)) => v.clone(),
-                    None => self.eval(&n),
-                },
-            )
             .collect();
         if let [Val::Topo(a), Val::Topo(b)] = all_sides.as_slice() {
             if a.is_isomorphic(b) {
@@ -2408,12 +2333,14 @@ impl Expander {
         }
 
         // Splice the expansions into the statement text.
-        let (stmt_start, _) = stmt.text_range();
-        let original = stmt.text();
+        let stmt_start = stmt.start;
+        let original = self.source[stmt.start as usize..stmt.end as usize].to_string();
         let mut cursor = 0usize;
         for (node, val) in &vals {
-            let (s, e) = node.text_range();
-            let (s, e) = ((s - stmt_start) as usize, (e - stmt_start) as usize);
+            let (s, e) = (
+                (node.span.start - stmt_start) as usize,
+                (node.span.end - stmt_start) as usize,
+            );
             let terms = match val {
                 Val::Model(m) => &m.terms,
                 Val::Op(o) => &o.terms,
@@ -2424,40 +2351,59 @@ impl Expander {
             let kept = node_text.trim_end().len();
             self.push_generated(
                 &format!("({}){}", render_terms(terms), &node_text[kept..]),
-                node.span(self.file),
+                node.span,
             );
             cursor = e;
         }
         self.push_copied(&original[cursor..], stmt_start + cursor as u32);
     }
 
-    fn run(mut self, root: &SyntaxNode) -> Expansion {
-        self.scan(root);
-        let whole = root.span(self.file);
-        for elem in root.children_with_tokens() {
-            match elem {
-                SyntaxElement::Token(t) => {
-                    let (start, _) = t.text_range();
-                    self.push_copied(t.text(), start);
-                }
-                SyntaxElement::Node(stmt) => {
-                    let post = std::mem::take(&mut self.post_lines);
-                    self.flush_lines(post, stmt.span(self.file));
-                    match stmt.kind() {
-                        SyntaxKind::DefineStmt => self.define_stmt(&stmt),
-                        SyntaxKind::ClaimStmt => self.claim_stmt(&stmt),
-                        _ if has_combinators(&stmt) => {
-                            self.error(
-                                stmt.span(self.file),
-                                "Construct",
-                                "high-level constructions are written in `define` and `claim` statements".to_string(),
-                            );
-                            self.copy_stmt(&stmt);
-                        }
-                        _ => self.copy_stmt(&stmt),
-                    }
-                }
+    fn run(mut self, declared: &HirModule) -> Expansion {
+        self.declare(declared);
+        self.scan(declared);
+        let whole = Span::new(self.file, 0, self.source.len() as u32);
+        let mut statements: Vec<(Span, Option<&Item>)> = Vec::new();
+        for (item, span) in declared.statements() {
+            if statements.last().is_none_or(|(last, _)| *last != span) {
+                statements.push((span, Some(item)));
             }
+        }
+        for stray in &declared.stray_constructions {
+            if !statements.iter().any(|(span, _)| span == stray) {
+                statements.push((*stray, None));
+            }
+        }
+        statements.sort_by_key(|(span, _)| span.start);
+        let mut cursor = 0u32;
+        for (span, item) in statements {
+            if span.start < cursor {
+                continue;
+            }
+            if span.start > cursor {
+                let between = self.source[cursor as usize..span.start as usize].to_string();
+                self.push_copied(&between, cursor);
+            }
+            cursor = span.end;
+            let post = std::mem::take(&mut self.post_lines);
+            self.flush_lines(post, span);
+            match item {
+                Some(Item::Define(decl)) => self.define_stmt(decl, span),
+                Some(Item::Claim(decl)) => self.claim_stmt(decl, span),
+                _ if declared.stray_constructions.contains(&span) => {
+                    self.error(
+                        span,
+                        "Construct",
+                        "high-level constructions are written in `define` and `claim` statements"
+                            .to_string(),
+                    );
+                    self.copy_stmt(span);
+                }
+                _ => self.copy_stmt(span),
+            }
+        }
+        let rest = self.source[cursor as usize..].to_string();
+        if !rest.is_empty() {
+            self.push_copied(&rest, cursor);
         }
         let post = std::mem::take(&mut self.post_lines);
         self.flush_lines(post, whole);
@@ -2502,10 +2448,11 @@ impl Expander {
     }
 }
 
-/// Expand every construction of `root` into core source text.
-pub fn expand(root: &SyntaxNode, file: FileId) -> Expansion {
+/// Expand every construction the declarations of `source` hold into core source text.
+pub fn expand(source: &str, file: FileId, declared: &HirModule) -> Expansion {
     Expander {
         file,
+        source: source.to_string(),
         out: String::new(),
         chunks: Vec::new(),
         diagnostics: Vec::new(),
@@ -2538,7 +2485,7 @@ pub fn expand(root: &SyntaxNode, file: FileId) -> Expansion {
         current_name: SmolStr::default(),
         hidden_counter: 0,
     }
-    .run(root)
+    .run(declared)
 }
 
 impl Expansion {
