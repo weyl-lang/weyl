@@ -1244,11 +1244,10 @@ impl Congruence {
     }
 
     fn intern(&mut self, d: Diagram) -> usize {
-        let index = *self.atoms.entry(d.clone()).or_insert_with(|| {
+        *self.atoms.entry(d.clone()).or_insert_with(|| {
             self.leaves.push(d);
             self.leaves.len() - 1
-        });
-        index
+        })
     }
     fn atom(&mut self, d: Diagram) -> egg::Id {
         let index = self.intern(d);

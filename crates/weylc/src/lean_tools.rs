@@ -73,32 +73,23 @@ impl LeanTools {
         self.file_theorems.insert(theorem.name.clone(), theorem);
     }
 
-    /// Extract and parse every `theorem ...` block from a `.weyl` source string.
-    /// Returns the number of theorems loaded.
+    /// Register every `theorem` statement of a `.weyl` source that reads as a ribbon
+    /// theorem. Returns the number of theorems loaded.
     pub fn load_weyl_source(&mut self, src: &str) -> usize {
+        let file = weyl_syntax::FileId(0);
+        let parsed = weyl_syntax::parse(src, file);
+        let module = weyl_hir::elaborate::declarations(&parsed.syntax(), file).module;
         let mut loaded = 0usize;
-        let lines: Vec<&str> = src.lines().collect();
-        let mut i = 0;
-        while i < lines.len() {
-            let trimmed = lines[i].trim_start();
-            if trimmed.starts_with("theorem ") {
-                let start = i;
-                i += 1;
-                while i < lines.len() {
-                    let next = lines[i];
-                    if !next.trim().is_empty() && !next.starts_with(' ') && !next.starts_with('\t')
-                    {
-                        break;
-                    }
-                    i += 1;
-                }
-                let block = lines[start..i].join("\n");
-                if let Ok(thm) = weyl_lean::parse::parse_theorem(&block, "weyl_theorem") {
-                    self.register_theorem(thm);
-                    loaded += 1;
-                }
-            } else {
-                i += 1;
+        for (item, _) in module.statements() {
+            let weyl_hir::Item::Theorem(decl) = item else {
+                continue;
+            };
+            let lowered = crate::exact::lower::theorem(decl, "weyl_theorem", |_| {
+                weyl_lean::ir::Kind::FiniteGroup
+            });
+            if let Ok(theorem) = lowered {
+                self.register_theorem(theorem);
+                loaded += 1;
             }
         }
         loaded

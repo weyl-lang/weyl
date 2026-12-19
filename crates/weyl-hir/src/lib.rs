@@ -11,15 +11,20 @@ pub mod lattice;
 pub mod lower;
 pub mod query;
 pub mod sir;
+pub mod string_net_model;
+pub mod tensor_model;
 
 pub use arena::{Arena, Idx};
 pub use elaborate::{ElaborateResult, elaborate, elaborate_with_scaling_proofs};
 pub use hir::{
-    BoundaryTermination, CheckDecl, ClaimDecl, ClaimKind, CompIdx, CompareDecl, ConservedSummary,
-    DefineDecl, DomainExpr, EstimateDecl, ExpandDecl, Expr, ExprId, FamilyTemplates,
-    FourierDirection, GivenDecl, GivenIdentity, HirModule, Item, ItemId, RequireDecl, RequireKind,
-    ScalarExpr, SiteExpr, SolveDecl, SpanMap, StateExpr, SymbolInfo, SymbolTable, TheoremDecl,
-    TheoryMorphism, TypeTable, UnitsDecl, VarId,
+    Arithmetic, BoundaryTermination, CheckDecl, ClaimDecl, ClaimKind, CompIdx, CompareDecl,
+    ComparedSector, ConservedSummary, DefineDecl, Diagonalization, DomainExpr, Equation,
+    EstimateDecl, EstimateMethod, ExpandDecl, Expr, ExprId, Fallback, FamilyTemplates,
+    FourierDirection, GivenDecl, GivenIdentity, GroupBinding, GroupRange, HirModule, Item, ItemId,
+    ModuloDecl, ModuloGenerator, ParamKind, PointValue, ProofSource, Reference, RequireDecl,
+    RequireKind, ScalarExpr, SectorValue, SiteExpr, SolveDecl, SpanMap, StateExpr, SymbolInfo,
+    SymbolTable, Term, TheoremClaim, TheoremDecl, TheoremParam, TheoremStep, TheoryMorphism,
+    Threshold, TypeTable, UnitsDecl, VarId,
 };
 pub use lattice::{Extent, IndexError, Lattice, RegionClass, RegionKind, Topology};
 pub use lower::{lower_sir_for_expand, lower_to_sir};
@@ -584,13 +589,20 @@ expand H_eff ≔ pCUT of H around H₀ to O(x¹⁵)
                 "free fermions at κ₁ = κ₂ = 0",
                 "free fermions at κ₁ = 1/10, κ₂ = 0",
             );
-        let errors = messages(&source);
-        assert!(
-            errors.contains("pCTU")
-                && errors.contains("Borel")
-                && errors.contains("zero auxiliary couplings"),
-            "{errors}"
+        let unknown: Vec<String> = parse(&source, FileId(0))
+            .diagnostics
+            .iter()
+            .map(|d| d.message.clone())
+            .collect();
+        assert_eq!(
+            unknown,
+            [
+                "this is not a known `expand` statement",
+                "this is not a known `estimate` statement"
+            ]
         );
+        let errors = messages(&source);
+        assert!(errors.contains("zero auxiliary couplings"), "{errors}");
     }
 
     #[test]
@@ -936,10 +948,23 @@ define r ≔ 1 / M");
     fn a_point_is_spelled_one_way_whatever_the_order_of_its_assignments() {
         use crate::hir::PointValue;
         let q = |n, d| PointValue::Exact(weyl_num::Rational::new_i64(n, d).unwrap());
-        let at = crate::elaborate::parse_point_clause("κ₁ = −1/100, J = 1").unwrap();
+        let point = |clause: &str| {
+            let parsed = parse(
+                &format!("estimate (x_c, zν) from Δ at {clause} by dlog-Padé in x\n"),
+                FileId(0),
+            );
+            let estimation = parsed
+                .syntax()
+                .descendants()
+                .iter()
+                .find_map(weyl_syntax::ast::statement::estimation)
+                .unwrap();
+            crate::elaborate::statement::point(&estimation.point.unwrap()).unwrap()
+        };
+        let at = point("κ₁ = −1/100, J = 1");
         assert_eq!(at, vec![("J".into(), q(1, 1)), ("κ₁".into(), q(-1, 100))]);
         assert_eq!(crate::hir::estimate_point_label(&at), "J = 1, κ₁ = -1/100");
-        let inf = crate::elaborate::parse_point_clause("J = ∞").unwrap();
+        let inf = point("J = ∞");
         assert_eq!(inf, vec![("J".into(), PointValue::Infinity)]);
         assert_eq!(crate::hir::estimate_point_label(&inf), "J = ∞");
         // A gate naming the point in the other order finds the estimate.

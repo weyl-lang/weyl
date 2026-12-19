@@ -6,62 +6,14 @@
 //! from the inputs.
 use super::Elaborator;
 use super::symmetry::TensorQuantity;
-use crate::hir::{Expr, ExprId, GivenDecl, GivenIdentity, Item, ItemId, StateExpr};
+use crate::hir::{Expr, ExprId, GivenDecl, GivenIdentity, Item, ItemId, ResponseSpec, StateExpr};
 use smol_str::SmolStr;
+use weyl_syntax::ast::term::{self, Term};
 use weyl_syntax::{DiagCode, Diagnostic, Span, SyntaxElement, SyntaxKind, SyntaxNode, TokenKind};
 use weyl_types::{
-    CovTy, Err, ErrLattice, FunctionalTy, Herm, Kind, Quantity, Reciprocity, ResponsePart, Slot,
-    StateTy, TensorTy, Ty, Typed,
+    Err, ErrLattice, FunctionalTy, Herm, Kind, Quantity, Reciprocity, ResponsePart, Slot, StateTy,
+    TensorTy, Ty, Typed,
 };
-
-pub(super) fn carrier(desc: &str) -> Option<(Kind, Ty)> {
-    let ty = match desc {
-        "amplitude" => CovTy::Amplitude,
-        "loop integral" => CovTy::LoopIntegral,
-        "ibp relation" => CovTy::IbpRelation,
-        "correlator" => return Some((Kind::State, Ty::Functional(FunctionalTy::Correlator))),
-        _ => return None,
-    };
-    Some((Kind::Covariant, Ty::Cov(ty)))
-}
-
-pub(super) fn response_clause(desc: &str) -> Option<&str> {
-    std::iter::once(desc)
-        .chain(desc.match_indices(',').map(|(at, _)| &desc[at + 1..]))
-        .map(str::trim)
-        .find(|clause| clause.split_whitespace().take(2).eq(["response", "of"]))
-}
-
-/// The part of a response a description clause names: `T-odd part` or `T-even part`.
-fn part_clause(clause: &str) -> Option<ResponsePart> {
-    match clause.trim() {
-        "T-odd part" | "𝒯-odd part" => Some(ResponsePart::TOdd),
-        "T-even part" | "𝒯-even part" => Some(ResponsePart::TEven),
-        _ => None,
-    }
-}
-
-/// The part a declaration names in one of its comma-separated clauses.
-pub(super) fn declared_part(desc: &str) -> Option<ResponsePart> {
-    desc.split(',').find_map(part_clause)
-}
-
-/// The response clause of a declaration, with a part clause written before it
-/// (`charge conductivity, T-even part, response of …`) moved after it.
-pub(super) fn response_declaration(desc: &str) -> Option<String> {
-    let clause = response_clause(desc)?;
-    let before = &desc[..desc.len() - clause.len()];
-    let mut out = clause.to_owned();
-    if let Some(part) = before
-        .split(',')
-        .map(str::trim)
-        .find(|c| part_clause(c).is_some())
-    {
-        out.push_str(", ");
-        out.push_str(part);
-    }
-    Some(out)
-}
 
 /// How a response observable relates to the observable whose field drives it, by their
 /// canonical physical identity.
@@ -82,6 +34,11 @@ struct Observable {
     tensor: TensorTy,
     fixed: Option<u8>,
     err: Err,
+}
+
+/// Whether `name` is one of the physical observables a response may be written in.
+pub(super) fn is_physical_observable(name: &str) -> bool {
+    physical_observable(name).is_some()
 }
 
 fn physical_observable(name: &str) -> Option<Observable> {
@@ -116,11 +73,11 @@ impl Elaborator {
         let Some(info) = self.module.symbols.get(name) else {
             // Free indices label tensor slots. An explicitly declared name such
             // as J_a takes precedence over indexing an observable named J.
-            if let Some((base, indices)) = name.rsplit_once('_')
-                && !indices.is_empty()
+            if let Some((base, indices)) = term::last_subscript(name)
+                && let [Term::Name(indices)] = indices.as_slice()
                 && indices.chars().all(char::is_alphabetic)
             {
-                let observable = self.observable(base)?;
+                let observable = self.observable(&base)?;
                 return (indices.chars().count() == observable.tensor.slots.len())
                     .then_some(observable);
             }
@@ -130,9 +87,12 @@ impl Elaborator {
         let err = typed.map_or_else(Err::exact, |t| t.err.clone());
         if let Item::Given(g) = &self.module.items[info.item] {
             let desc = match &g.identity {
-                GivenIdentity::Physical { description, .. } | GivenIdentity::Other(description) => {
-                    Some(description.as_str())
-                }
+                GivenIdentity::Observable { label }
+                | GivenIdentity::TensorQuantity {
+                    label,
+                    state: None,
+                    part: ResponsePart::Full,
+                } => Some(label.as_str()),
                 _ => None,
             };
             if let Some(mut observable) = desc.and_then(physical_observable) {
@@ -148,10 +108,13 @@ impl Elaborator {
             tensor.clone()
         } else if let Some(op) = typed.and_then(|t| t.ty.as_op()) {
             TensorTy::from_strict(&self.module.interner.get_op(op).reps.spacetime)
-        } else if matches!(&self.module.items[info.item], Item::Given(GivenDecl {
-            identity: GivenIdentity::Other(desc), ..
-        }) if desc == "operator")
-        {
+        } else if matches!(
+            &self.module.items[info.item],
+            Item::Given(GivenDecl {
+                identity: GivenIdentity::Operator,
+                ..
+            })
+        ) {
             TensorTy::scalar()
         } else if typed.is_some_and(|t| matches!(t.ty, Ty::Scalar(_))) || info.is_generator {
             self.module
@@ -211,7 +174,7 @@ impl Elaborator {
         };
         self.tensor_quantities.push(TensorQuantity {
             name: name.clone(),
-            base: name.split('_').next().unwrap_or(name).into(),
+            base: term::last_subscript(name).map_or_else(|| name.clone(), |(base, _)| base.into()),
             state: state.into(),
             fixed,
             quantity: quantity.clone(),
@@ -229,44 +192,27 @@ impl Elaborator {
 
     /// `given χ : response of J to F in ρ`. A declaration has no operand expressions,
     /// so the operands are declared or physical names.
-    fn response(&mut self, name: &SmolStr, clause: &str) -> Result<Typed, String> {
-        let mut clauses = clause.split(',');
-        let head = clauses.next().unwrap_or_default().trim();
-        let mut part = ResponsePart::Full;
-        for extra in clauses {
-            part = part_clause(extra).ok_or_else(|| {
-                format!(
-                    "unknown response clause `{}`; expected `T-odd part` or `T-even part`",
-                    extra.trim()
-                )
-            })?;
-        }
-        let parsed = head
-            .strip_prefix("response of ")
-            .and_then(|rest| rest.split_once(" to "))
-            .and_then(|(a, rest)| rest.rsplit_once(" in ").map(|(b, state)| (a, b, state)));
-        let (observable, field, state) = parsed.ok_or("expected `response of J to F in ρ`")?;
+    fn response(&mut self, name: &SmolStr, spec: &ResponseSpec) -> Result<Typed, String> {
         let a = self
-            .observable(observable)
-            .ok_or_else(|| format!("unknown response observable `{observable}`"))?;
+            .observable(&spec.observable)
+            .ok_or_else(|| format!("unknown response observable `{}`", spec.observable))?;
         let b = self
-            .observable(field)
-            .ok_or_else(|| format!("unknown coupled observable `{field}`"))?;
-        self.response_quantity(name, clause, a, b, state, part)
+            .observable(&spec.field)
+            .ok_or_else(|| format!("unknown coupled observable `{}`", spec.field))?;
+        self.response_quantity(name, &spec.to_string(), a, b, &spec.state, spec.part)
     }
 
     pub(super) fn elaborate_response_given(&mut self, id: ItemId, span: Span) {
         let Item::Given(GivenDecl {
             names,
-            identity: GivenIdentity::Response { clause },
+            identity: GivenIdentity::Response(spec),
             ..
         }) = self.module.items[id].clone()
         else {
             return;
         };
-        let clause = clause.split_whitespace().collect::<Vec<_>>().join(" ");
         for name in names {
-            match self.response(&name, &clause) {
+            match self.response(&name, &spec) {
                 Ok(t) => self.module.types.set_item(id, name, t),
                 Err(msg) => self.construction_error(msg, span),
             }
@@ -318,7 +264,7 @@ impl Elaborator {
             let expr = if physical_observable(&text).is_some()
                 && self.module.symbols.get(&text).is_none()
             {
-                Expr::Phrase(text)
+                Expr::Written(crate::hir::Term::Name(SmolStr::new(&text)))
             } else {
                 Expr::ScalarRef(text.as_str().into())
             };
@@ -402,10 +348,7 @@ impl Elaborator {
             }
         }
         // Names of declared sectors, states, families, and Lean theorems.
-        let name_of = |n: &SyntaxNode| {
-            let text = operand_text(n);
-            (!text.contains(' ')).then_some(text)
-        };
+        let name_of = |n: &SyntaxNode| one_word(n).then(|| operand_text(n));
         use Part::{Operand as O, Word as W};
         match (head.as_str(), parts.as_slice()) {
             ("moment_cone", [W("of"), O(h), W("in"), W("sector"), O(s)]) => {
@@ -474,7 +417,7 @@ impl Elaborator {
             }
             Err(msg) => {
                 self.construction_error(msg, span);
-                self.alloc_expr(Expr::Phrase(node.trimmed_text()), span)
+                self.alloc_expr(Expr::Written(weyl_syntax::ast::term::term(node)), span)
             }
         }
     }
@@ -483,6 +426,20 @@ impl Elaborator {
 pub(super) enum Part<'a> {
     Word(&'a str),
     Operand(&'a SyntaxNode),
+}
+
+/// Whether an operand is written as one word, with no space or comment inside it: a
+/// name such as `ρ` or a Lean name such as `Ising.critical`.
+pub(super) fn one_word(node: &SyntaxNode) -> bool {
+    let tokens = node.descendants_tokens();
+    let Some(first) = tokens.iter().position(|t| !t.kind().is_trivia()) else {
+        return false;
+    };
+    let last = tokens
+        .iter()
+        .rposition(|t| !t.kind().is_trivia())
+        .unwrap_or(first);
+    tokens[first..=last].iter().all(|t| !t.kind().is_trivia())
 }
 
 /// Operand source text without comments, with whitespace runs collapsed.
@@ -501,6 +458,7 @@ mod tests {
     use super::*;
     use crate::{ElaborateResult, elaborate_with_scaling_proofs};
     use weyl_syntax::{FileId, parse};
+    use weyl_types::CovTy;
 
     fn check(src: &str) -> ElaborateResult {
         let parsed = parse(src, FileId(0));
@@ -530,7 +488,7 @@ mod tests {
     fn name_at(result: &ElaborateResult, id: ExprId) -> String {
         match &result.module.exprs[id] {
             Expr::ScalarRef(name) => name.to_string(),
-            Expr::Phrase(text) => text.clone(),
+            Expr::Written(written) => written.to_string(),
             other => panic!("unexpected operand {other:?}"),
         }
     }

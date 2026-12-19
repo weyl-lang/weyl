@@ -81,6 +81,59 @@ fn the_design_example_checks_as_written() {
 }
 
 #[test]
+fn a_check_over_a_set_of_groups_covers_each_group() {
+    let source = variant(
+        "for G = S₃, K ∈ subgroups(S₃)",
+        "for G ∈ {ℤ₂, S₃}, K ∈ subgroups(G)",
+    );
+    let checked = CompileSession::from_source("test.weyl", &source).check();
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let gauge = checked.hir.gauge.as_ref().expect("finite-group model");
+    assert_eq!(gauge.instances, ["ℤ₂", "S₃"]);
+    for (_, report) in &gauge.claims {
+        assert!(report.failure.is_none(), "{}", report.text);
+        let groups: Vec<&str> = report
+            .verified
+            .iter()
+            .map(|instance| instance.split(' ').next().unwrap_or_default())
+            .collect();
+        assert_eq!(groups, ["ℤ₂", "S₃"], "{}", report.text);
+    }
+}
+
+#[test]
+fn a_check_ranges_over_the_subgroups_of_its_own_group() {
+    let checked = CompileSession::from_source(
+        "test.weyl",
+        variant(
+            "for G = S₃, K ∈ subgroups(S₃)",
+            "for G = S₃, K ∈ subgroups(G)",
+        ),
+    )
+    .check();
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    for (written, wrong) in [
+        ("for G = S₃, K ∈ subgroups(ℤ₂)", "ℤ₂"),
+        ("for G ∈ {ℤ₂, S₃}, K ∈ subgroups(S₃)", "S₃"),
+        ("for G = S₃, K ∈ subgroups(H)", "H"),
+    ] {
+        let checked = CompileSession::from_source(
+            "test.weyl",
+            variant("for G = S₃, K ∈ subgroups(S₃)", written),
+        )
+        .check();
+        assert!(
+            checked
+                .diagnostics
+                .iter()
+                .any(|d| d.code == DiagCode::E0370 && d.message.contains(wrong)),
+            "{written}: {:?}",
+            checked.diagnostics
+        );
+    }
+}
+
+#[test]
 fn nonabelian_diagnostics() {
     // E0370: no orientation; an undeclared group in the edge space.
     let found = codes(&variant("oriented square lattice", "square lattice"));
@@ -477,7 +530,7 @@ fn solve_diagnostics() {
     // A theorem with a parameter that is not a kind.
     let found = codes("theorem t:\n  for all G = S₃\n  claim A = A\n");
     assert!(
-        found.iter().any(|(c, _)| *c == DiagCode::E0101),
+        found.iter().any(|(c, _)| *c == DiagCode::E0002),
         "{found:?}"
     );
 }

@@ -2,12 +2,16 @@
 //! source mapping, structured diagnostics, lossless lexer, lossless CST,
 //! recursive descent parser, and canonical Unicode formatter.
 
+pub mod ast;
 pub mod cst;
 pub mod diag;
 pub mod fmt;
+mod given;
 pub mod lexer;
 pub mod parser;
+pub mod phrase;
 pub mod span;
+mod statement;
 pub mod token;
 
 pub use cst::{
@@ -39,6 +43,63 @@ mod tests {
         );
         let root = parsed.syntax();
         assert_eq!(root.text(), TORIC_BENCHMARK);
+    }
+
+    #[test]
+    fn every_example_parses_and_survives_formatting() {
+        let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+        let mut failures = Vec::new();
+        let mut seen = 0;
+        for entry in std::fs::read_dir(examples).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != "weyl") {
+                continue;
+            }
+            seen += 1;
+            let source = std::fs::read_to_string(&path).unwrap();
+            let parsed = parse(&source, FileId(0));
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            for d in &parsed.diagnostics {
+                let line = d
+                    .labels
+                    .first()
+                    .map(|l| source[..l.span.start as usize].lines().count())
+                    .unwrap_or(0);
+                failures.push(format!("{name}:{line}: {} {:?}", d.message, d.help));
+            }
+            if parsed.syntax().text() != source {
+                failures.push(format!("{name}: the tree does not spell the source"));
+            }
+            for stmt in parsed.syntax().children() {
+                let read = match stmt.kind() {
+                    SyntaxKind::DefineStmt => ast::statement::definition(&stmt).is_some(),
+                    SyntaxKind::ClaimStmt => {
+                        let clauses = ast::claim::clauses(&stmt);
+                        !clauses.is_empty() && clauses.iter().all(|c| c.claim.is_some())
+                    }
+                    _ => true,
+                };
+                if !read {
+                    failures.push(format!("{name}: not read: `{}`", stmt.trimmed_text()));
+                }
+            }
+            let formatted = format_cst(&parsed.syntax());
+            let reparsed = parse(&formatted, FileId(0));
+            for d in &reparsed.diagnostics {
+                let at = d.labels.first().map_or(0, |l| l.span.start as usize);
+                let line = formatted[at..].lines().next().unwrap_or_default();
+                failures.push(format!("{name}: formatted, {} at `{line}`", d.message));
+            }
+            let again = format_cst(&reparsed.syntax());
+            if let Some((once, twice)) = formatted.lines().zip(again.lines()).find(|(a, b)| a != b)
+            {
+                failures.push(format!(
+                    "{name}: formatting is not stable: `{once}` becomes `{twice}`"
+                ));
+            }
+        }
+        assert!(seen > 0);
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test]
@@ -197,7 +258,7 @@ claim dual of (R + x S) under KW(∂Λ) = S + x R
             claim
                 .children()
                 .iter()
-                .any(|n| n.kind() == SyntaxKind::Clause),
+                .any(|n| n.kind() == SyntaxKind::RelationClaim),
             "the `= 1` clause must survive outside the braket: {claim:?}"
         );
     }

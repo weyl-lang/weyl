@@ -60,7 +60,7 @@ fn rejects_nonunitary_overlapping_and_false_lu_witnesses() {
             "depth is 1",
         ),
         (
-            "define U ≔ LUCircuit([])\nclaim arbitrary nonsense",
+            "define U ≔ LUCircuit([])\nclaim U : Hermitian",
             "unsupported",
         ),
     ] {
@@ -99,4 +99,19 @@ fn false_cocycle_class_and_unrelated_hamiltonian_are_rejected() {
             checked.diagnostics
         );
     }
+}
+#[test]
+fn a_rejected_declaration_is_reported_in_a_tensor_model() {
+    let source = format!("{MODEL}require uncertainty of x_c < 10^1.5\n");
+    let session = CompileSession::from_source("peps.weyl", &source);
+    let checked = session.check();
+    assert!(checked.hir.tensor.is_some());
+    assert!(
+        checked
+            .diagnostics
+            .iter()
+            .any(|d| d.code == DiagCode::E0412),
+        "{}",
+        session.render_diagnostics(&checked.diagnostics)
+    );
 }

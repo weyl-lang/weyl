@@ -23,7 +23,8 @@ use weyl_types::{
 
 use crate::elaborate::get_op_ty;
 use crate::hir::{
-    DomainExpr, Expr, ExprId, FamilyTemplates, HirModule, Item, ItemId, ScalarExpr, TheoryMorphism,
+    DefinitionForm, DomainExpr, Expr, ExprId, FamilyTemplates, HirModule, Item, ItemId, ScalarExpr,
+    TheoryMorphism,
 };
 use crate::lattice::{BULK, IndexError};
 use crate::sir::ParamPoly;
@@ -60,8 +61,10 @@ pub fn theory_of(hir: &HirModule) -> AbelianTopoTheory {
         .iter()
         .find_map(|(_, item)| match item {
             Item::Given(decl) => match &decl.identity {
-                crate::hir::GivenIdentity::TopoOrder { group_name, .. } => {
-                    crate::expand_model::parse_abelian_group(group_name)
+                crate::hir::GivenIdentity::TopoOrder { group, .. } => {
+                    crate::expand_model::parse_abelian_group(
+                        &crate::hir::GivenIdentity::topo_group_name(group),
+                    )
                 }
                 _ => None,
             },
@@ -349,20 +352,10 @@ pub fn dispersions(hir: &HirModule) -> Vec<Dispersion> {
     let mut out = Vec::new();
     for (_, item) in hir.items.iter() {
         let Item::Define(d) = item else { continue };
-        let Expr::Phrase(phrase) = &hir.exprs[d.body] else {
-            continue;
-        };
-        let words: Vec<&str> = phrase.split_whitespace().collect();
-        let Some(at) = words.iter().position(|w| *w == "dispersion") else {
-            continue;
-        };
-        if !phrase.contains("one-particle") && !phrase.contains("one - particle") {
-            continue;
-        }
-        if let [.., "of", operator] = words[at..] {
+        if let DefinitionForm::Dispersion { of } = &d.form {
             out.push(Dispersion {
                 name: d.name.clone(),
-                operator: SmolStr::new(operator),
+                operator: of.clone(),
             });
         }
     }
@@ -865,18 +858,7 @@ pub fn family_instances(
 /// `Σ_{l ∈ edges(Λ)}`, whose domain is kept as spelled.
 fn ranges_over_edges(domain: Option<&DomainExpr>, geom: &crate::lattice::Lattice) -> bool {
     match domain {
-        Some(DomainExpr::Edges(_)) => true,
-        Some(DomainExpr::Named(name)) => name
-            .trim()
-            .strip_prefix("edges")
-            .map(str::trim)
-            .is_some_and(|rest| {
-                rest.is_empty()
-                    || rest
-                        .strip_prefix('(')
-                        .and_then(|r| r.strip_suffix(')'))
-                        .is_some_and(|host| host.trim() == geom.name.as_str())
-            }),
+        Some(DomainExpr::Edges(host)) => host.is_empty() || *host == geom.name,
         _ => false,
     }
 }
@@ -2021,6 +2003,9 @@ pub struct Revision(pub u64);
 pub struct QueryStats {
     pub item_runs: u64,
     pub item_hits: u64,
+    /// Steps of a model family taken, and taken from the previous revision.
+    pub model_runs: u64,
+    pub model_hits: u64,
     pub parse_runs: u64,
     pub elaborate_runs: u64,
     pub early_cutoffs: u64,
@@ -2062,6 +2047,8 @@ type ItemMemo<T> = RefCell<FxHashMap<(weyl_syntax::FileId, ItemId), MemoEntry<T>
 ///   and `check_item` carry source spans, so they are recomputed whenever a significant token
 ///   moves; an edit that only touches text after the last significant token (or whitespace
 ///   that shifts nothing) reuses them as well. Cached diagnostics never point at stale spans.
+///   A program written with constructions elaborates to its expansion, which keeps the
+///   comments of the source, so its elaboration is reused only while the text is unchanged.
 pub struct IncrementalDb {
     items: RefCell<FxHashMap<weyl_syntax::FileId, crate::elaborate::incremental::ItemGraph>>,
     revision: Revision,
@@ -2241,13 +2228,15 @@ impl IncrementalDb {
             dep_layout.max(self.proofs.changed_at),
         );
 
+        let text_changed = self.inputs.get(&file).map_or(rev, |input| input.changed_at);
         let mut structural_since = None;
         if let Some(entry) = self.elab_memo.borrow_mut().get_mut(&file) {
             if entry.verified_at == rev {
                 self.stats.borrow_mut().cache_hits += 1;
                 return Arc::clone(&entry.value);
             }
-            if dep_layout <= entry.verified_at {
+            let verbatim = entry.value.module.expanded_source.is_some();
+            if dep_layout <= entry.verified_at && (!verbatim || text_changed <= entry.verified_at) {
                 entry.verified_at = rev;
                 self.stats.borrow_mut().cache_hits += 1;
                 return Arc::clone(&entry.value);
@@ -2267,6 +2256,7 @@ impl IncrementalDb {
         graph.revision = rev;
         graph.hits = 0;
         graph.runs = 0;
+        graph.prepared = false;
         let elab = Arc::new(crate::elaborate::elaborate_incremental(
             &parsed.syntax(),
             file,
@@ -2275,7 +2265,9 @@ impl IncrementalDb {
         ));
         self.stats.borrow_mut().item_runs += graph.runs;
         self.stats.borrow_mut().item_hits += graph.hits;
-        if graph.runs + graph.hits == 0 {
+        self.stats.borrow_mut().model_runs += graph.models.ran.len() as u64;
+        self.stats.borrow_mut().model_hits += graph.models.hits;
+        if !graph.prepared {
             *graph = Default::default();
         }
         if let Some(prev) = graph.previous.as_ref() {
@@ -2474,7 +2466,9 @@ fn parse_fingerprint(parsed: &weyl_syntax::Parse) -> (u64, u64) {
     let mut layout = rustc_hash::FxHasher::default();
     // Pre-order walk hashing every node kind (with its end), every significant token,
     // and line breaks (a run of blank lines counts once): statement boundaries depend on
-    // newlines and the CST shape, so neither may be invisible to early cutoff.
+    // newlines and the CST shape, so neither may be invisible to early cutoff. The layout
+    // takes the range of every node below the root too, since a statement's span runs
+    // through the comment that ends it.
     // Line breaks before the first significant token separate nothing.
     let mut last_newline = false;
     let mut seen_token = false;
@@ -2485,6 +2479,9 @@ fn parse_fingerprint(parsed: &weyl_syntax::Parse) -> (u64, u64) {
             Visit::Enter(SyntaxElement::Node(node)) => {
                 1u8.hash(&mut h);
                 node.kind().hash(&mut h);
+                if node.kind() != weyl_syntax::SyntaxKind::SourceFile {
+                    node.text_range().hash(&mut layout);
+                }
                 stack.push(Visit::Exit);
                 stack.extend(
                     node.children_with_tokens()
@@ -2629,4 +2626,258 @@ fn incremental_transitive_definition_edit() {
     assert_eq!(format!("{:?}", after.module), format!("{:?}", batch.module));
     assert_eq!(db.stats().item_runs - stats.item_runs, 2);
     assert!(Arc::ptr_eq(&memo, &db.conserved(file, id)));
+}
+
+#[cfg(test)]
+fn reached(db: &IncrementalDb, file: weyl_syntax::FileId) -> Vec<SmolStr> {
+    let elab = db.elaborate_file(file);
+    let items = db.items.borrow();
+    let graph = &items[&file];
+    let mut names: Vec<SmolStr> = elab
+        .module
+        .items
+        .iter()
+        .filter(|(id, _)| graph.changed.get(id) == Some(&db.revision))
+        .map(|(id, item)| match item {
+            Item::Define(d) => d.name.clone(),
+            Item::Claim(_) => SmolStr::new(format!("claim {}", elab.module.spans.items[&id].start)),
+            other => SmolStr::new(other.noun()),
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn incremental_claim_edit_reruns_no_definition() {
+    let mut db = IncrementalDb::new();
+    let file = weyl_syntax::FileId(0);
+    let source = "model graph\ngiven Λ : square lattice on a cylinder (circumference L, height W)\ngiven σ : qubit on edges(Λ)\ndefine A ≔ σˣ_{d_i}\ndefine B ≔ A + A\nclaim B : Hermitian\n";
+    db.set_source(file, source);
+    let before = db.elaborate_file(file);
+    let id = before.module.symbols.get("B").unwrap().item;
+    let memo = db.conserved(file, id);
+    let stats = db.stats();
+    let edit = source.replace("claim B : Hermitian", "claim A : Hermitian");
+    db.set_source(file, edit.clone());
+    let after = db.elaborate_file(file);
+    let batch = crate::elaborate(&weyl_syntax::parse(&edit, file).syntax(), file);
+    assert_eq!(after.diagnostics, batch.diagnostics);
+    assert_eq!(format!("{:?}", after.module), format!("{:?}", batch.module));
+    assert_eq!(db.stats().item_runs - stats.item_runs, 0);
+    assert_eq!(reached(&db, file).len(), 1);
+    assert!(Arc::ptr_eq(&memo, &db.conserved(file, id)));
+}
+
+#[test]
+fn incremental_model_family_edit_reaches_its_dependents_only() {
+    let mut db = IncrementalDb::new();
+    let file = weyl_syntax::FileId(0);
+    let source = include_str!("../../../examples/string_net_peps_mpo.weyl");
+    db.set_source(file, source);
+    let before = db.elaborate_file(file);
+    assert!(before.module.tensor.is_some());
+    let id = before.module.symbols.get("A_g").unwrap().item;
+    let memo = db.conserved(file, id);
+    let edit = source.replace("define K ≔ {0}", "define K ≔ {0,1}");
+    db.set_source(file, edit.clone());
+    let after = db.elaborate_file(file);
+    let batch = crate::elaborate(&weyl_syntax::parse(&edit, file).syntax(), file);
+    assert_eq!(after.diagnostics, batch.diagnostics);
+    assert_eq!(format!("{:?}", after.module), format!("{:?}", batch.module));
+    let hit = reached(&db, file);
+    assert_eq!(hit.len(), 3, "{hit:?}");
+    assert!(hit.contains(&SmolStr::new("K")), "{hit:?}");
+    assert!(Arc::ptr_eq(&memo, &db.conserved(file, id)));
+
+    let source = include_str!("../../../examples/double_semion_czx.weyl");
+    db.set_source(file, source);
+    let before = db.elaborate_file(file);
+    assert!(before.module.cohomology.is_some());
+    let edit = source.replace("claim ω ~ ω", "claim ω ~ 0");
+    db.set_source(file, edit.clone());
+    let after = db.elaborate_file(file);
+    let batch = crate::elaborate(&weyl_syntax::parse(&edit, file).syntax(), file);
+    assert_eq!(after.diagnostics, batch.diagnostics);
+    assert_eq!(format!("{:?}", after.module), format!("{:?}", batch.module));
+    let hit = reached(&db, file);
+    assert_eq!(hit.len(), 1, "{hit:?}");
+}
+
+#[cfg(test)]
+fn model_steps_after(
+    db: &mut IncrementalDb,
+    source: &str,
+    edit: &str,
+) -> (
+    Vec<crate::elaborate::incremental::StepKey>,
+    u64,
+    Vec<Diagnostic>,
+) {
+    let file = weyl_syntax::FileId(0);
+    db.set_source(file, source);
+    db.elaborate_file(file);
+    db.set_source(file, edit);
+    let after = db.elaborate_file(file);
+    let batch = crate::elaborate(&weyl_syntax::parse(edit, file).syntax(), file);
+    assert_eq!(after.diagnostics, batch.diagnostics, "{edit}");
+    let (module, expected) = (format!("{:?}", after.module), format!("{:?}", batch.module));
+    let split = module
+        .char_indices()
+        .zip(expected.chars())
+        .find(|((_, a), b)| a != b)
+        .map_or(module.len().min(expected.len()), |((at, _), _)| at);
+    let from = module.floor_char_boundary(split.saturating_sub(300));
+    assert!(
+        module == expected,
+        "{edit}\nincremental …{}\nbatch …{}",
+        &module[from..module.floor_char_boundary(split + 300)],
+        &expected[expected.floor_char_boundary(from)..expected.floor_char_boundary(split + 300)],
+    );
+    let items = db.items.borrow();
+    let steps = &items[&file].models;
+    (steps.ran.clone(), steps.hits, after.diagnostics.clone())
+}
+
+#[cfg(test)]
+fn model_step_names(ran: &[crate::elaborate::incremental::StepKey], model: &str) -> Vec<bool> {
+    ran.iter()
+        .filter(|(m, _, _)| *m == model)
+        .map(|(_, item, _)| item.is_some())
+        .collect()
+}
+
+#[test]
+fn incremental_claim_edit_retakes_only_the_claims_step() {
+    let mut db = IncrementalDb::new();
+    let source = include_str!("../../../examples/fibonacci_string_net.weyl");
+    let edit = source.replace("dim ground space of H = 4", "dim ground space of H = 5");
+    let (ran, hits, _) = model_steps_after(&mut db, source, &edit);
+    assert_eq!(model_step_names(&ran, "string-net"), [true], "{ran:?}");
+    assert!(hits >= 3, "{ran:?} {hits}");
+
+    let source = include_str!("../../../examples/double_semion_czx.weyl");
+    let edit = source.replace("claim ω ~ ω", "claim ω ~ 0");
+    let (ran, _, _) = model_steps_after(&mut db, source, &edit);
+    assert_eq!(model_step_names(&ran, "cohomology"), [true], "{ran:?}");
+
+    let source = include_str!("../../../examples/quantum_double_boundary.weyl");
+    let edit = source.replace(
+        "claim  A_v, B_p, A_v^K, T_l^K : projector",
+        "claim  A_v, B_p, A_v^K, T_l^K : unitary  ",
+    );
+    let (ran, hits, _) = model_steps_after(&mut db, source, &edit);
+    let gauge = model_step_names(&ran, "gauge");
+    assert!(
+        !gauge.is_empty() && gauge.iter().all(|claim| *claim),
+        "{ran:?}"
+    );
+    assert!(hits > 1, "{ran:?} {hits}");
+
+    let source = include_str!("../../../examples/string_net_peps_mpo.weyl");
+    let edit = source.replace("claim A_g : G-injective", "claim A_g : G-injectivf");
+    let (ran, _, _) = model_steps_after(&mut db, source, &edit);
+    assert_eq!(model_step_names(&ran, "tensor"), [true], "{ran:?}");
+}
+
+#[test]
+fn incremental_definition_edit_retakes_the_declarations_and_its_claims() {
+    let mut db = IncrementalDb::new();
+    let source = include_str!("../../../examples/quantum_double_boundary.weyl");
+    let edit = source.replace("define T^h  ≔ |h⟩⟨h|", "define T^h  ≔ |h⟩⟨h⁻¹|");
+    let (ran, hits, _) = model_steps_after(&mut db, source, &edit);
+    let gauge = model_step_names(&ran, "gauge");
+    assert_eq!(gauge.first(), Some(&false), "{ran:?}");
+    let file = weyl_syntax::FileId(0);
+    let elab = db.elaborate_file(file);
+    let start = edit.find("claim  A_v^g").unwrap() as u32;
+    let unitary = elab
+        .module
+        .spans
+        .items
+        .iter()
+        .find(|(_, span)| span.start == start)
+        .map(|(id, _)| *id);
+    assert!(unitary.is_some());
+    assert!(!ran.iter().any(|(_, item, _)| *item == unitary), "{ran:?}");
+    assert!(hits > 0, "{ran:?}");
+}
+
+#[test]
+fn incremental_edit_of_what_a_claim_reads_without_naming_it_retakes_the_claim() {
+    let mut db = IncrementalDb::new();
+    let source = include_str!("../../../examples/quantum_double_boundary.weyl");
+    let edit = source.replace("A_v^K − Σ_{l ∈ ∂Λ} T_l^K", "A_v^K + Σ_{l ∈ ∂Λ} T_l^K");
+    let (ran, _, diagnostics) = model_steps_after(&mut db, source, &edit);
+    assert!(!diagnostics.is_empty(), "{ran:?}");
+    assert!(model_step_names(&ran, "gauge").len() > 1, "{ran:?}");
+
+    let source = include_str!("../../../examples/double_semion_czx.weyl");
+    let edit = source.replace("define H_spt ≔ SPT(ℤ₂, ω)", "define H_spt ≔ {1}");
+    let (_, _, diagnostics) = model_steps_after(&mut db, source, &edit);
+    assert!(!diagnostics.is_empty());
+
+    let source = include_str!("../../../examples/string_net_peps_mpo.weyl");
+    let edit = source.replace("define A, O ≔", "define A, P ≔");
+    let (_, _, diagnostics) = model_steps_after(&mut db, source, &edit);
+    assert!(!diagnostics.is_empty());
+}
+
+#[test]
+fn incremental_model_elaboration_agrees_with_batch_after_any_statement_edit() {
+    let examples = [
+        include_str!("../../../examples/fibonacci_string_net.weyl"),
+        include_str!("../../../examples/fibonacci_string_net_invalid.weyl"),
+        include_str!("../../../examples/double_semion_czx.weyl"),
+        include_str!("../../../examples/double_semion_invalid_boundary.weyl"),
+        include_str!("../../../examples/string_net_peps_mpo.weyl"),
+        include_str!("../../../examples/peps_pulling_through_invalid.weyl"),
+        include_str!("../../../examples/toric_gauge_combinators.weyl"),
+    ]
+    .map(String::from);
+    let gauge = include_str!("../../../examples/quantum_double_boundary.weyl")
+        .replace("G = S₃, K ∈ subgroups(S₃)", "G = ℤ₂, K ∈ subgroups(ℤ₂)");
+    let checked = crate::elaborate(
+        &weyl_syntax::parse(&gauge, weyl_syntax::FileId(0)).syntax(),
+        weyl_syntax::FileId(0),
+    );
+    let claims = &checked.module.gauge.as_ref().unwrap().claims;
+    assert!(!claims.is_empty() && claims.iter().all(|(_, r)| !r.verified.is_empty()));
+    for source in examples.into_iter().chain([gauge]) {
+        let mut db = IncrementalDb::new();
+        let lines: Vec<&str> = source.lines().collect();
+        let mut edits = Vec::new();
+        for (at, line) in lines.iter().enumerate() {
+            let with = |line: String| {
+                let mut edited = lines.clone();
+                edited[at] = &line;
+                edited.join("\n") + "\n"
+            };
+            edits.push(with(String::new()));
+            if let Some((i, digit)) = line.char_indices().find(|(_, c)| c.is_ascii_digit()) {
+                let other = if digit == '1' { '2' } else { '1' };
+                edits.push(with(format!("{}{other}{}", &line[..i], &line[i + 1..])));
+                edits.push(with(format!("{}{digit}0{}", &line[..i], &line[i + 1..])));
+            }
+            if let Some(i) = line.rfind('−') {
+                edits.push(with(format!(
+                    "{}+{}",
+                    &line[..i],
+                    &line[i + '−'.len_utf8()..]
+                )));
+            }
+            if let Some(head) = line.strip_prefix("define ")
+                && let Some((names, _)) = head.split_once('≔')
+            {
+                edits.push(with(format!("define Z{head}")));
+                for (i, _) in names.match_indices(", ") {
+                    edits.push(with(format!("define {}, Z{}", &head[..i], &head[i + 2..])));
+                }
+                edits.push(with(format!("define {names}≔ {{1}}")));
+            }
+        }
+        for edit in edits {
+            model_steps_after(&mut db, &source, &edit);
+        }
+    }
 }

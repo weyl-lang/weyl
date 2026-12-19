@@ -359,7 +359,7 @@ fn malformed_points_are_rejected() {
         ("J = 1, x = 1/2", "extrapolation variable"),
         ("J = 1/2", "positive integer"),
         ("J = 1, κ₁ = 1/100, κ₁ = 0", "fixed twice"),
-        ("J = 1, κ₁ = abc", "not an exact number"),
+        ("J = 1, κ₁ = abc", "not a known `estimate` statement"),
         ("J = 1, L = 3", "neither"),
     ] {
         let src = format!("{TORIC}\nestimate (x_c, zν) from Δ at {clause} by dlog-Padé in x\n");

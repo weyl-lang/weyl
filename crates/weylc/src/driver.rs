@@ -216,16 +216,9 @@ impl CompileSession {
         elab_diagnostics: Vec<Diagnostic>,
     ) -> CheckOutput {
         let mut diagnostics = parsed.diagnostics.clone();
-        let gauge = crate::gauge_model::GaugeProgram(module.gauge.clone().unwrap_or_default());
-        let mut exact = crate::exact::analyze_with_gauge(
-            &parsed.syntax(),
-            self.file_id,
-            gauge,
-            module.cohomology.clone().unwrap_or_default(),
-        );
-        if !exact.string_net.active && !exact.cohomology.active && !exact.tensor.active {
-            diagnostics.extend(elab_diagnostics);
-        }
+        let declared = weyl_hir::elaborate::declarations(&parsed.syntax(), self.file_id).module;
+        let mut exact = crate::exact::analyze_module(&declared, &module);
+        diagnostics.extend(elab_diagnostics);
         diagnostics.extend(exact.diagnostics.iter().cloned());
         exact
             .diagnostics

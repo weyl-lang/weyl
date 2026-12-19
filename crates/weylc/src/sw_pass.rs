@@ -650,8 +650,12 @@ pub struct SwOracleParams {
     pub target: String,
     #[serde(default)]
     pub reference: String,
+    /// Compare with the numerical spectrum at the point `at` as well.
     #[serde(default)]
-    pub raw: String,
+    pub diagonalize: bool,
+    /// The point of the numerical comparison: the perturbation and its rational value.
+    #[serde(default)]
+    pub at: Vec<(String, String)>,
 }
 
 pub struct SwSpectrumOraclePass;
@@ -720,29 +724,20 @@ impl Pass for SwSpectrumOraclePass {
             (v, _) => v,
         };
         let verdict = crate::pass::comparison_verdict(verdict, p.order, effective.order);
-        let numerical = if p.reference.to_lowercase().contains("exact diagonalization") {
+        let numerical = if p.diagonalize {
             let result = (|| -> Result<_, String> {
-                let (_, point) = p
-                    .reference
-                    .split_once(" at ")
-                    .ok_or("specify exact diagonalization at parameter = rational value")?;
-                let (parameter, value) = point
-                    .split_once('=')
-                    .ok_or("expected parameter = rational value")?;
-                if model.perturbations.len() != 1
-                    || parameter.trim() != model.perturbations[0].0.as_str()
+                let [(parameter, value)] = p.at.as_slice() else {
+                    return Err(
+                        "specify exact diagonalization at parameter = rational value".into(),
+                    );
+                };
+                if model.perturbations.len() != 1 || parameter != model.perturbations[0].0.as_str()
                 {
                     return Err("ED parameter must name the single SW perturbation".into());
                 }
-                let value: String = value.chars().filter(|c| !c.is_whitespace()).collect();
-                let (num, den) = value.split_once('/').unwrap_or((&value, "1"));
-                let num = num
-                    .parse::<i64>()
-                    .map_err(|_| "ED numerator must be an integer")?;
-                let den = den
-                    .parse::<i64>()
-                    .map_err(|_| "ED denominator must be an integer")?;
-                let value = Rational::new_i64(num, den).map_err(|e| e.to_string())?;
+                let value = value
+                    .parse::<Rational>()
+                    .map_err(|_| "the ED parameter value must be a rational number")?;
                 weyl_oracle::sw::diagonalize_sw(model, effective, value)
             })();
             match result {

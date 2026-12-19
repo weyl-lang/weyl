@@ -1,4 +1,5 @@
 target/
+/fuzz/target
 
 # Internal design notes; not part of the published sources.
 DESIGN.md

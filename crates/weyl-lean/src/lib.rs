@@ -22,7 +22,6 @@ pub mod eval;
 pub mod ir;
 pub mod lean;
 pub mod library;
-pub mod parse;
 pub mod prove;
 pub mod translate;
 

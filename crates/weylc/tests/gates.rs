@@ -1,7 +1,7 @@
 //! Runtime threshold gates and their fallbacks.
 
 use weyl_syntax::DiagCode;
-use weylc::{CompileSession, PlanOverrides, parse_threshold};
+use weylc::{CompileSession, PlanOverrides};
 
 const TORIC: &str = include_str!("../../../examples/toric_boundary.weyl");
 
@@ -26,16 +26,26 @@ fn run(
 
 #[test]
 fn thresholds_parse_in_every_written_form() {
-    assert_eq!(parse_threshold("10⁻³"), Some(1e-3));
-    assert_eq!(parse_threshold("10^-3"), Some(1e-3));
-    assert_eq!(parse_threshold("1e-3"), Some(1e-3));
-    assert_eq!(parse_threshold("0.001"), Some(0.001));
-    assert_eq!(parse_threshold("5·10⁻⁴"), Some(5e-4));
-    assert_eq!(parse_threshold("2 × 10^2"), Some(200.0));
-    assert_eq!(parse_threshold("10"), Some(10.0));
-    assert_eq!(parse_threshold("0"), Some(0.0));
-    assert_eq!(parse_threshold("small"), None);
-    assert_eq!(parse_threshold(""), None);
+    let threshold = |written: &str| {
+        let source = format!("{TORIC}\nrequire uncertainty of x_c < {written}\n");
+        let session = CompileSession::from_source("gated.weyl", source);
+        let (_, graph) = session.lower_sir().ok()?;
+        graph
+            .nodes
+            .iter()
+            .find(|(_, node)| node.pass == "gate.uncertainty")
+            .and_then(|(_, node)| node.params["threshold"].as_f64())
+    };
+    assert_eq!(threshold("10⁻³"), Some(1e-3));
+    assert_eq!(threshold("10^-3"), Some(1e-3));
+    assert_eq!(threshold("1e-3"), Some(1e-3));
+    assert_eq!(threshold("0.001"), Some(0.001));
+    assert_eq!(threshold("5·10⁻⁴"), Some(5e-4));
+    assert_eq!(threshold("2 × 10^2"), Some(200.0));
+    assert_eq!(threshold("10"), Some(10.0));
+    assert_eq!(threshold("0"), Some(0.0));
+    assert_eq!(threshold("small"), None);
+    assert_eq!(threshold(""), None);
 }
 
 #[test]

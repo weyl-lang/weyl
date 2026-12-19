@@ -3,10 +3,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use weyl_neural_rt::{
-    Configuration, GateQuantity, NeuralError, RuntimeSpec, SurfaceGatePolicy,
-    parse_threshold_with_unit,
-};
+use weyl_neural_rt::{Configuration, GateQuantity, NeuralError, RuntimeSpec, SurfaceGatePolicy};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -70,23 +67,15 @@ pub fn extract_surface_gates(weyl_source: &str) -> Result<Vec<SurfaceGatePolicy>
         };
         let weyl_hir::RequireKind::Uncertainty {
             target,
+            component,
             threshold,
             otherwise,
         } = &req.kind
         else {
             continue;
         };
-        let (value, unit) = parse_threshold_with_unit(threshold).ok_or_else(|| {
-            format!("`require uncertainty of {target}`: cannot read the threshold `{threshold}`")
-        })?;
-        let (base, component) = match target.rsplit_once('_') {
-            Some((b, "x")) => (b, Some(0)),
-            Some((b, "y")) => (b, Some(1)),
-            Some((b, "z")) => (b, Some(2)),
-            _ => (target.as_str(), None),
-        };
         let quantity = quantity_of(target)
-            .or_else(|| quantity_of(base))
+            .or_else(|| component.as_ref().and_then(|(vector, _)| quantity_of(vector)))
             .ok_or_else(|| {
                 format!(
                     "`require uncertainty of {target}`: the target is not a declared energy or force"
@@ -95,14 +84,13 @@ pub fn extract_surface_gates(weyl_source: &str) -> Result<Vec<SurfaceGatePolicy>
         policies.push(SurfaceGatePolicy {
             target: target.to_string(),
             quantity,
-            component: if quantity == GateQuantity::Force {
-                component
-            } else {
-                None
-            },
-            threshold: value,
-            unit,
-            otherwise: otherwise.clone(),
+            component: component
+                .as_ref()
+                .filter(|_| quantity == GateQuantity::Force)
+                .map(|(_, axis)| usize::from(*axis)),
+            threshold: threshold.value(),
+            unit: threshold.unit.as_ref().map(ToString::to_string),
+            otherwise: otherwise.as_ref().map(ToString::to_string),
         });
     }
     Ok(policies)

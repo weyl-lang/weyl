@@ -3,8 +3,14 @@
 
 use crate::cst::{GreenNode, GreenNodeBuilder, SyntaxKind, SyntaxNode};
 use crate::diag::{DiagCode, Diagnostic};
+use crate::given::GIVEN;
 use crate::lexer::{LexToken, lex};
+use crate::phrase::{End, Event, Production, recognize};
 use crate::span::{FileId, Span};
+use crate::statement::{
+    CHECK, CLAIM, COMPARE, DEFINE, ESTIMATE, EXPAND, REQUIRE, SOLVE, THEOREM, UNITS,
+    begins_theorem_clause,
+};
 use crate::token::{TokenForm, TokenKind};
 
 /// Output of parsing a Weyl source file.
@@ -45,6 +51,34 @@ pub fn parse(src: &str, file: FileId) -> Parse {
         green,
         diagnostics: parser.diagnostics,
     }
+}
+
+/// Parse one expression, as written inside a statement, into a CST whose first node is
+/// the expression.
+pub fn parse_expression(src: &str) -> SyntaxNode {
+    let tokens = lex(src);
+    let bars = BarIndex::new(&tokens);
+    let mut parser = Parser {
+        file: FileId(0),
+        tokens,
+        bars,
+        pos: 0,
+        builder: GreenNodeBuilder::new(),
+        diagnostics: Vec::new(),
+        combinator_depth: 0,
+        expr_depth: 0,
+        braket_operator_depth: 0,
+    };
+    parser.builder.start_node(SyntaxKind::SourceFile);
+    parser.eat_inline_trivia();
+    if !parser.at_eof() {
+        parser.parse_expr();
+    }
+    while !parser.at_eof() {
+        parser.bump();
+    }
+    parser.builder.finish_node();
+    SyntaxNode::new_root(parser.builder.finish())
 }
 
 /// Where every `|` and `⟩` of the source stands, built once so that deciding what a `|`
@@ -352,12 +386,6 @@ impl<'a> Parser<'a> {
         None
     }
 
-    /// Peek kind of next non-trivia token.
-    fn peek_kind(&self) -> Option<TokenKind> {
-        self.next_non_trivia_index(self.pos)
-            .map(|i| self.tokens[i].kind)
-    }
-
     /// Peek kind of next non-trivia token on the SAME line (does not cross a newline).
     fn peek_same_line_kind(&self) -> Option<TokenKind> {
         let mut i = self.pos;
@@ -461,31 +489,6 @@ impl<'a> Parser<'a> {
     }
 
     /// True if there is NO trivia immediately at `self.pos` (used for tight postfix scripts).
-    /// Reports a superscript, subscript, `^`, `_` or `†` right after an expression that
-    /// did not take it in: a statement may end in words (`pulls through A_ds`), but a
-    /// script there continues the expression, which would otherwise be dropped unchecked.
-    fn reject_dangling_script(&mut self, statement: &str) {
-        let dangling = matches!(
-            self.peek_same_line_kind(),
-            Some(
-                TokenKind::Superscript
-                    | TokenKind::Subscript
-                    | TokenKind::Caret
-                    | TokenKind::Underscore
-                    | TokenKind::Dagger
-            )
-        );
-        if dangling {
-            self.eat_inline_trivia();
-            self.error_at_current(
-                DiagCode::E0002,
-                format!(
-                    "unexpected script after the {statement}'s expression: it does not attach to it"
-                ),
-            );
-        }
-    }
-
     fn has_no_leading_trivia(&self) -> bool {
         matches!(self.raw_kind(), Some(k) if !k.is_trivia())
     }
@@ -566,20 +569,34 @@ impl<'a> Parser<'a> {
             }
             match self.raw_kind() {
                 Some(TokenKind::KwModel) => self.parse_model_stmt(),
-                Some(TokenKind::KwUnits) => self.parse_simple_stmt(SyntaxKind::UnitsStmt),
+                Some(TokenKind::KwUnits) => {
+                    self.parse_statement(SyntaxKind::UnitsStmt, UNITS, "`units` assignment")
+                }
                 Some(TokenKind::KwGiven) => self.parse_given_stmt(),
                 Some(TokenKind::KwDefine) => self.parse_define_stmt(),
                 Some(TokenKind::Ident) if self.is_bare_definition_at(self.pos) => {
                     self.parse_define_stmt()
                 }
                 Some(TokenKind::KwClaim) => self.parse_claim_stmt(),
-                Some(TokenKind::KwCheck) => self.parse_simple_stmt(SyntaxKind::CheckStmt),
-                Some(TokenKind::KwRequire) => self.parse_simple_stmt(SyntaxKind::RequireStmt),
-                Some(TokenKind::KwExpand) => self.parse_expand_stmt(),
-                Some(TokenKind::KwSolve) => self.parse_simple_stmt(SyntaxKind::SolveStmt),
-                Some(TokenKind::KwEstimate) => self.parse_estimate_stmt(),
-                Some(TokenKind::KwCompare) => self.parse_compare_stmt(),
-                Some(TokenKind::KwTheorem) => self.parse_block_stmt(SyntaxKind::TheoremStmt),
+                Some(TokenKind::KwCheck) => {
+                    self.parse_statement(SyntaxKind::CheckStmt, CHECK, "`check` statement")
+                }
+                Some(TokenKind::KwRequire) => {
+                    self.parse_statement(SyntaxKind::RequireStmt, REQUIRE, "`require` gate")
+                }
+                Some(TokenKind::KwExpand) => {
+                    self.parse_statement(SyntaxKind::ExpandStmt, EXPAND, "`expand` statement")
+                }
+                Some(TokenKind::KwSolve) => {
+                    self.parse_statement(SyntaxKind::SolveStmt, SOLVE, "`solve` statement")
+                }
+                Some(TokenKind::KwEstimate) => {
+                    self.parse_statement(SyntaxKind::EstimateStmt, ESTIMATE, "`estimate` statement")
+                }
+                Some(TokenKind::KwCompare) => {
+                    self.parse_statement(SyntaxKind::CompareStmt, COMPARE, "`compare` statement")
+                }
+                Some(TokenKind::KwTheorem) => self.parse_theorem_stmt(),
                 Some(_) => self.parse_error_stmt(),
                 None => break,
             }
@@ -651,122 +668,258 @@ impl<'a> Parser<'a> {
         true
     }
 
-    /// A statement with an indented body (`theorem`). Its lines may
-    /// begin with statement keywords such as `define` and `claim`; the statement ends at
-    /// a blank line or at a keyword in the first column.
-    fn parse_block_stmt(&mut self, kind: SyntaxKind) {
-        self.builder.start_node(kind);
-        self.bump(); // leading keyword
-        while !self.at_eof() && !self.at_block_end() {
-            self.bump();
-        }
-        self.eat_inline_trivia();
-        self.builder.finish_node();
+    /// Whether the token at `at` opens a clause of a theorem.
+    fn begins_clause_at(&self, at: usize) -> bool {
+        let second = self
+            .tokens
+            .iter()
+            .skip(at + 1)
+            .find(|t| !t.kind.is_trivia())
+            .map_or("", |t| t.text);
+        begins_theorem_clause(self.tokens[at].text, second)
     }
 
-    fn parse_simple_stmt(&mut self, kind: SyntaxKind) {
-        self.builder.start_node(kind);
-        self.bump(); // leading keyword
-        while !self.at_eof() && !self.at_stmt_boundary() {
-            self.eat_stmt_trivia();
-            if self.at_stmt_boundary() {
-                break;
+    /// The significant tokens of the theorem clause at the cursor: up to the next line
+    /// that opens a clause, or to the end of the block.
+    fn clause_extent(&mut self) -> Vec<usize> {
+        let start = self.pos;
+        let mut significant = Vec::new();
+        let mut line_start = false;
+        while !self.at_eof() && !self.at_block_end() {
+            match self.tokens[self.pos].kind {
+                TokenKind::Newline => line_start = true,
+                kind if kind.is_trivia() => {}
+                _ => {
+                    if line_start && !significant.is_empty() && self.begins_clause_at(self.pos) {
+                        break;
+                    }
+                    significant.push(self.pos);
+                    line_start = false;
+                }
             }
+            self.pos += 1;
+        }
+        self.pos = start;
+        significant
+    }
+
+    /// `theorem [NAME:]` followed by clauses, one production each. The statement ends at
+    /// a blank line or at a keyword in the first column.
+    fn parse_theorem_stmt(&mut self) {
+        self.builder.start_node(SyntaxKind::TheoremStmt);
+        self.bump();
+        self.eat_inline_trivia();
+        let mut name_end = self.pos;
+        if self.raw_kind() == Some(TokenKind::Ident) {
+            name_end += 1;
+            while self.tokens.get(name_end).is_some_and(|t| {
+                matches!(
+                    t.kind,
+                    TokenKind::Ident
+                        | TokenKind::Underscore
+                        | TokenKind::Subscript
+                        | TokenKind::Number
+                )
+            }) {
+                name_end += 1;
+            }
+        }
+        let named = name_end > self.pos
+            && self
+                .tokens
+                .iter()
+                .skip(name_end)
+                .find(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment))
+                .is_some_and(|t| t.kind == TokenKind::Colon);
+        if named {
+            self.builder.start_node(SyntaxKind::NameRef);
+            while self.pos < name_end {
+                self.bump();
+            }
+            self.builder.finish_node();
+            self.eat_inline_trivia();
             self.bump();
+        }
+        while !self.at_eof() && !self.at_block_end() {
+            if self.tokens[self.pos].kind.is_trivia() {
+                self.bump();
+                continue;
+            }
+            let significant = self.clause_extent();
+            self.parse_phrase(&significant, THEOREM, End::Statement, "`theorem` clause");
         }
         self.eat_inline_trivia();
         self.builder.finish_node();
     }
 
     /// `given <names> : <type-desc> [with <mappings>]`
+    /// The significant tokens from the cursor to the end of the statement.
+    fn statement_extent(&mut self) -> Vec<usize> {
+        let start = self.pos;
+        let mut significant = Vec::new();
+        while !self.at_eof() && !self.at_stmt_boundary() {
+            if !self.tokens[self.pos].kind.is_trivia() {
+                significant.push(self.pos);
+            }
+            self.pos += 1;
+        }
+        self.pos = start;
+        significant
+    }
+
+    /// Consume the trivia in front of the `taken`-th significant token.
+    fn skip_to(&mut self, significant: &[usize], taken: usize) {
+        if let Some(&at) = significant.get(taken) {
+            while self.pos < at {
+                self.bump();
+            }
+        }
+    }
+
+    fn replay(&mut self, events: &[Event], significant: &[usize]) {
+        let mut taken = 0usize;
+        for event in events {
+            match event {
+                Event::Expr(count) => {
+                    self.skip_to(significant, taken);
+                    taken += count;
+                    let end = significant[taken - 1] + 1;
+                    let rest = self.tokens.split_off(end);
+                    if self.at_bridge() {
+                        self.parse_bridge_expr();
+                    } else {
+                        self.parse_expr();
+                    }
+                    self.eat_all_trivia();
+                    if !self.at_eof() {
+                        self.error_at_current(
+                            DiagCode::E0002,
+                            "expected an operator or the end of the expression",
+                        );
+                        self.builder.start_node(SyntaxKind::ErrorNode);
+                        while !self.at_eof() {
+                            self.bump();
+                        }
+                        self.builder.finish_node();
+                    }
+                    self.tokens.extend(rest);
+                }
+                Event::Open(kind) => {
+                    self.skip_to(significant, taken);
+                    self.builder.start_node(*kind);
+                }
+                Event::Close => self.builder.finish_node(),
+                Event::Token => {
+                    self.skip_to(significant, taken);
+                    taken += 1;
+                    self.bump();
+                }
+            }
+        }
+    }
+
+    /// Parse the phrase whose tokens are `significant` with one production of `table`.
+    /// A phrase that matches none is reported with the closest production and left as
+    /// plain tokens.
+    fn parse_phrase(
+        &mut self,
+        significant: &[usize],
+        table: &'static [Production],
+        end: End,
+        what: &str,
+    ) -> Option<usize> {
+        match recognize(&self.tokens, significant, table, end) {
+            Ok(matched) => {
+                self.skip_to(significant, 0);
+                self.builder.start_node(matched.kind);
+                self.replay(&matched.events, significant);
+                self.builder.finish_node();
+                Some(matched.taken)
+            }
+            Err(mismatch) => {
+                let span = match significant.get(mismatch.accepted) {
+                    Some(&at) => {
+                        let token = self.tokens[at];
+                        Span::new(self.file, token.start as u32, token.end() as u32)
+                    }
+                    None => {
+                        let end = significant.last().map_or_else(
+                            || self.current_span().start,
+                            |&at| self.tokens[at].end() as u32,
+                        );
+                        Span::new(self.file, end, end)
+                    }
+                };
+                let mut diagnostic =
+                    Diagnostic::error(DiagCode::E0002, format!("this is not a known {what}"))
+                        .with_primary_label(span, "no production continues here");
+                if !mismatch.nearest.is_empty() {
+                    diagnostic =
+                        diagnostic.with_help(format!("the closest form is `{}`", mismatch.nearest));
+                }
+                self.diagnostics.push(diagnostic);
+                let end = significant.last().map_or(self.pos, |&at| at + 1);
+                while self.pos < end {
+                    self.bump();
+                }
+                None
+            }
+        }
+    }
+
+    /// A statement that is its keyword followed by one production of `table`.
+    fn parse_statement(&mut self, kind: SyntaxKind, table: &'static [Production], what: &str) {
+        self.builder.start_node(kind);
+        self.bump();
+        let significant = self.statement_extent();
+        self.parse_phrase(&significant, table, End::Statement, what);
+        self.eat_inline_trivia();
+        self.builder.finish_node();
+    }
+
     fn parse_given_stmt(&mut self) {
         self.builder.start_node(SyntaxKind::GivenStmt);
-        self.bump(); // `given`
-        self.eat_stmt_trivia();
-
-        // Parse declared name list up to `:`
-        self.builder.start_node(SyntaxKind::NameList);
-        while !self.at_eof() && !self.at_stmt_boundary() {
+        self.bump();
+        loop {
             self.eat_stmt_trivia();
-            if self.at_stmt_boundary() {
-                break;
-            }
-            match self.raw_kind() {
-                Some(TokenKind::Colon) => break,
-                Some(TokenKind::Comma) => self.bump(),
-                Some(_) => self.parse_postfix_atom(),
-                None => break,
-            }
-        }
-        self.builder.finish_node();
-
-        self.eat_stmt_trivia();
-        if self.raw_kind() == Some(TokenKind::Colon) {
-            self.bump();
-        } else {
-            self.error_at_current(DiagCode::E0002, "expected `:` in `given` declaration");
-        }
-
-        // Parse type description until `with` (at start of clause) or statement boundary.
-        // Note: `with` inside `boundary of Λ at y = 0 with dangling edges d_i` is part of the
-        // type description unless preceded by a newline or followed by `↔`.
-        self.builder.start_node(SyntaxKind::TypeDesc);
-        while !self.at_eof() && !self.at_stmt_boundary() {
-            if self.is_top_level_with_clause() {
-                break;
-            }
-            self.eat_stmt_trivia();
-            if self.at_stmt_boundary() || self.is_top_level_with_clause() {
-                break;
-            }
-            self.bump();
-        }
-        self.builder.finish_node();
-
-        self.eat_stmt_trivia();
-        if self.raw_kind() == Some(TokenKind::KwWith) {
-            self.builder.start_node(SyntaxKind::WithClause);
-            self.bump(); // `with`
+            self.builder.start_node(SyntaxKind::NameList);
             while !self.at_eof() && !self.at_stmt_boundary() {
                 self.eat_stmt_trivia();
                 if self.at_stmt_boundary() {
                     break;
                 }
-                self.bump();
+                match self.raw_kind() {
+                    Some(TokenKind::Colon) => break,
+                    Some(TokenKind::Comma) => self.bump(),
+                    Some(_) => self.parse_postfix_atom(),
+                    None => break,
+                }
             }
             self.builder.finish_node();
-        }
 
+            self.eat_stmt_trivia();
+            if self.raw_kind() == Some(TokenKind::Colon) {
+                self.bump();
+            } else {
+                self.error_at_current(DiagCode::E0002, "expected `:` in `given` declaration");
+            }
+
+            self.builder.start_node(SyntaxKind::TypeDesc);
+            let significant = self.statement_extent();
+            let matched = self
+                .parse_phrase(&significant, GIVEN, End::Declaration, "`given` description")
+                .is_some();
+            self.builder.finish_node();
+
+            self.eat_stmt_trivia();
+            if matched && self.raw_kind() == Some(TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
         self.eat_inline_trivia();
         self.builder.finish_node();
-    }
-
-    fn is_top_level_with_clause(&self) -> bool {
-        // Look ahead past trivia: if we crossed a newline and see `with`, or if `with`
-        // is followed by a mapping containing `↔` on this line.
-        let mut i = self.pos;
-        let mut saw_newline = false;
-        while i < self.tokens.len() && self.tokens[i].kind.is_trivia() {
-            if self.tokens[i].kind == TokenKind::Newline {
-                saw_newline = true;
-            }
-            i += 1;
-        }
-        if i >= self.tokens.len() || self.tokens[i].kind != TokenKind::KwWith {
-            return false;
-        }
-        if saw_newline {
-            return true;
-        }
-        // Check if `↔` appears before newline
-        let mut j = i + 1;
-        while j < self.tokens.len() && self.tokens[j].kind != TokenKind::Newline {
-            if self.tokens[j].kind == TokenKind::BiArrow {
-                return true;
-            }
-            j += 1;
-        }
-        false
     }
 
     fn at_bridge(&self) -> bool {
@@ -844,382 +997,41 @@ impl<'a> Parser<'a> {
         self.builder.finish_node();
     }
 
-    /// `define <lhs> ≔ <rhs> [for <binder> ∈ <domain>]`
+    /// `[define] NAME ≔ BODY`, one production of [`DEFINE`].
     fn parse_define_stmt(&mut self) {
         self.builder.start_node(SyntaxKind::DefineStmt);
         if self.raw_kind() == Some(TokenKind::KwDefine) {
-            self.bump(); // optional `define`
-        }
-        self.eat_stmt_trivia();
-
-        // LHS: PostfixAtom optionally followed by `(args)` like `ω(k)`
-        if !self.at_eof() && !self.at_stmt_boundary() && self.raw_kind() != Some(TokenKind::ColonEq)
-        {
-            self.parse_postfix_atom();
-            if self.raw_kind() == Some(TokenKind::LParen) {
-                self.parse_paren_expr();
-            }
-        }
-
-        self.eat_stmt_trivia();
-        // Multiple bindings, e.g. `define A, O ≔ StringNetPEPS(𝒞)`.
-        while self.raw_kind() == Some(TokenKind::Comma) {
             self.bump();
-            self.eat_stmt_trivia();
-            if self.at_eof()
-                || self.at_stmt_boundary()
-                || self.raw_kind() == Some(TokenKind::ColonEq)
-            {
-                self.error_at_current(DiagCode::E0002, "expected a binding after comma");
-                break;
-            }
-            self.parse_postfix_atom();
-            self.eat_stmt_trivia();
         }
-        if self.raw_kind() == Some(TokenKind::ColonEq) {
-            self.bump();
-        } else {
-            self.error_at_current(DiagCode::E0002, "expected `≔` (or `:=`) in `define`");
-        }
-
-        self.eat_stmt_trivia();
-        if self.at_bridge() {
-            self.parse_bridge_expr();
-        } else if !self.at_eof()
-            && !self.at_stmt_boundary()
-            && self.raw_kind() != Some(TokenKind::KwFor)
-        {
-            self.parse_expr();
-            self.reject_dangling_script("definition");
-            // Handle trailing phrase like `one-particle dispersion of H_eff`
-            while !self.at_eof() && !self.at_stmt_boundary() {
-                let next = self.peek_kind();
-                if matches!(next, Some(TokenKind::KwFor) | None) {
-                    break;
-                }
-                self.eat_stmt_trivia();
-                if self.at_stmt_boundary() || self.raw_kind() == Some(TokenKind::KwFor) {
-                    break;
-                }
-                if self.raw_kind() == Some(TokenKind::KwOf) {
-                    self.builder.start_node(SyntaxKind::Clause);
-                    self.bump();
-                    self.eat_stmt_trivia();
-                    if !self.at_stmt_boundary() {
-                        self.parse_expr();
-                    }
-                    self.builder.finish_node();
-                } else {
-                    self.bump();
-                }
-            }
-        } else {
-            self.error_at_current(DiagCode::E0002, "expected an expression after `≔`");
-        }
-
-        self.eat_stmt_trivia();
-        if self.raw_kind() == Some(TokenKind::KwFor) {
-            self.builder.start_node(SyntaxKind::ForClause);
-            self.bump(); // `for`
-            while !self.at_eof() && !self.at_stmt_boundary() {
-                self.eat_stmt_trivia();
-                if self.at_stmt_boundary() {
-                    break;
-                }
-                self.bump();
-            }
-            self.builder.finish_node();
-        }
-
+        let significant = self.statement_extent();
+        self.parse_phrase(&significant, DEFINE, End::Statement, "definition");
         self.eat_inline_trivia();
         self.builder.finish_node();
     }
 
-    /// `claim ...`
+    /// `claim CLAUSE [[,] and CLAUSE]…`, each clause one production of [`CLAIM`].
     fn parse_claim_stmt(&mut self) {
         self.builder.start_node(SyntaxKind::ClaimStmt);
-        self.bump(); // `claim`
-        self.eat_stmt_trivia();
-
-        if !self.at_eof() && !self.at_stmt_boundary() {
-            self.parse_claim_clause();
-            while !self.at_eof() && !self.at_stmt_boundary() {
-                self.eat_stmt_trivia();
-                if self.at_stmt_boundary() {
-                    break;
-                }
-                if self.raw_kind() == Some(TokenKind::KwAnd) {
-                    self.bump();
-                    self.eat_stmt_trivia();
-                    self.parse_claim_clause();
-                } else if self.raw_kind() == Some(TokenKind::KwAt) {
-                    self.builder.start_node(SyntaxKind::AtClause);
-                    self.bump();
-                    while !self.at_eof() && !self.at_stmt_boundary() {
-                        self.eat_stmt_trivia();
-                        if self.at_stmt_boundary() {
-                            break;
-                        }
-                        self.bump();
-                    }
-                    self.builder.finish_node();
-                } else {
-                    self.bump();
-                }
-            }
-        } else {
-            self.error_at_current(DiagCode::E0002, "expected an expression after `≔`");
-        }
-
-        self.eat_inline_trivia();
-        self.builder.finish_node();
-    }
-
-    // A bare charge after "and" extends the list. An equation or property starts
-    // a separate claim clause, as in "conserves N and H : Hermitian".
-    fn next_is_charge(&self) -> bool {
-        let Some(and) = self.next_non_trivia_index(self.pos) else {
-            return false;
-        };
-        let Some(name) = self.next_non_trivia_index(and + 1) else {
-            return false;
-        };
-        if self.tokens[name].kind != TokenKind::Ident {
-            return false;
-        }
-        let mut next = name + 1;
-        while self
-            .tokens
-            .get(next)
-            .is_some_and(|t| matches!(t.kind, TokenKind::Superscript | TokenKind::Subscript))
-        {
-            next += 1;
-        }
-        if self
-            .tokens
-            .get(next)
-            .is_some_and(|t| t.kind == TokenKind::Underscore)
-            && self
-                .tokens
-                .get(next + 1)
-                .is_some_and(|t| t.kind == TokenKind::Ident)
-        {
-            next += 2;
-        }
-        self.next_non_trivia_index(next).is_none_or(|i| {
-            let kind = self.tokens[i].kind;
-            kind.is_stmt_keyword()
-                || matches!(kind, TokenKind::Comma | TokenKind::KwAnd | TokenKind::KwAt)
-        })
-    }
-
-    fn parse_conserves_clause(&mut self) {
-        self.builder.start_node(SyntaxKind::ConservesClause);
         self.bump();
-        while !self.at_eof() && !self.at_stmt_boundary() {
-            self.eat_stmt_trivia();
-            if self.at_stmt_boundary()
-                || matches!(self.raw_kind(), Some(TokenKind::KwAt) | None)
-                || self.raw_kind() == Some(TokenKind::KwAnd) && !self.next_is_charge()
-            {
+        let significant = self.statement_extent();
+        let mut rest = significant.as_slice();
+        while let Some(taken) = self.parse_phrase(rest, CLAIM, End::Clause, "claim") {
+            rest = &rest[taken..];
+            let separator = rest
+                .iter()
+                .take_while(|&&at| {
+                    matches!(self.tokens[at].kind, TokenKind::Comma | TokenKind::KwAnd)
+                })
+                .count();
+            if separator == 0 {
                 break;
             }
-            match self.raw_kind() {
-                Some(TokenKind::Ident) => self.parse_postfix_atom(),
-                _ => self.bump(),
-            }
-        }
-        self.builder.finish_node();
-    }
-
-    fn parse_claim_clause(&mut self) {
-        if self.at_eof() || self.at_stmt_boundary() {
-            return;
-        }
-        self.parse_expr();
-        self.reject_dangling_script("claim");
-        self.eat_stmt_trivia();
-        match self.raw_kind() {
-            Some(TokenKind::Colon) => {
-                // `claim H : Hermitian, local`
-                self.builder.start_node(SyntaxKind::TypeDesc);
-                self.bump(); // `:`
-                while !self.at_eof() && !self.at_stmt_boundary() {
-                    let next = self.peek_kind();
-                    if matches!(next, Some(TokenKind::KwAnd | TokenKind::KwAt) | None) {
-                        break;
-                    }
-                    self.eat_stmt_trivia();
-                    if self.at_stmt_boundary() {
-                        break;
-                    }
-                    if next == Some(TokenKind::KwConserves) {
-                        self.parse_conserves_clause();
-                        break;
-                    }
+            for &at in &rest[..separator] {
+                while self.pos <= at {
                     self.bump();
                 }
-                self.builder.finish_node();
             }
-            Some(TokenKind::KwCondenses) => {
-                // `claim ∂Λ condenses {1, e} at ...`
-                self.builder.start_node(SyntaxKind::CondenseClause);
-                self.bump(); // `condenses`
-                self.eat_stmt_trivia();
-                if !self.at_eof() && !self.at_stmt_boundary() {
-                    self.parse_expr();
-                }
-                self.builder.finish_node();
-            }
-            Some(TokenKind::KwConserves) => self.parse_conserves_clause(),
-            Some(TokenKind::Eq | TokenKind::Approx | TokenKind::Cohomologous) => {
-                // `claim [A_v, B_p] = 0`
-                self.builder.start_node(SyntaxKind::Clause);
-                self.bump();
-                self.eat_stmt_trivia();
-                if !self.at_eof() && !self.at_stmt_boundary() {
-                    self.parse_expr();
-                    self.reject_dangling_script("claim");
-                }
-                self.builder.finish_node();
-            }
-            _ => {}
-        }
-    }
-
-    /// `expand H_eff ≔ pCUT of H around H₀ to ... in the sector ...`
-    fn parse_expand_stmt(&mut self) {
-        self.builder.start_node(SyntaxKind::ExpandStmt);
-        self.bump(); // `expand`
-        self.eat_stmt_trivia();
-
-        if !self.at_eof() && !self.at_stmt_boundary() && self.raw_kind() != Some(TokenKind::ColonEq)
-        {
-            self.parse_postfix_atom();
-        }
-        self.eat_stmt_trivia();
-        if self.raw_kind() == Some(TokenKind::ColonEq) {
-            self.bump();
-        } else {
-            self.error_at_current(DiagCode::E0002, "expected `≔` (or `:=`) in `expand`");
-        }
-
-        // Method in `SW of H`, or target in `H around … by SW`.
-        self.eat_stmt_trivia();
-        if !self.at_eof() && !self.at_stmt_boundary() && self.raw_kind() != Some(TokenKind::KwOf) {
-            self.parse_postfix_atom();
-        }
-
-        let suffix_method = self.peek_kind() == Some(TokenKind::KwAround);
-
-        // Structured clauses: `of <expr>`, `around <expr>`, `to ...`, `in ...`
-        while !self.at_eof() && !self.at_stmt_boundary() {
-            self.eat_stmt_trivia();
-            if self.at_stmt_boundary() {
-                break;
-            }
-            match self.raw_kind() {
-                Some(k)
-                    if matches!(k, TokenKind::KwOf | TokenKind::KwAround)
-                        || (suffix_method && k == TokenKind::KwBy) =>
-                {
-                    self.builder.start_node(SyntaxKind::Clause);
-                    self.bump();
-                    self.eat_stmt_trivia();
-                    if !self.at_eof() && !self.at_stmt_boundary() {
-                        self.parse_expr();
-                    }
-                    self.builder.finish_node();
-                }
-                Some(TokenKind::KwTo) => {
-                    self.builder.start_node(SyntaxKind::ExpandSpec);
-                    self.bump();
-                    while !self.at_eof() && !self.at_stmt_boundary() {
-                        let next = self.peek_kind();
-                        if matches!(next, Some(TokenKind::KwIn) | None) {
-                            // `in (x, κ₁, κ₂)` is inside `to total order ...`, whereas `in the sector` starts SectorClause!
-                            if self.is_sector_clause_ahead() {
-                                break;
-                            }
-                        }
-                        if next == Some(TokenKind::KwTo)
-                            || (suffix_method && next == Some(TokenKind::KwBy))
-                        {
-                            break;
-                        }
-                        self.eat_stmt_trivia();
-                        if self.at_stmt_boundary() {
-                            break;
-                        }
-                        self.bump();
-                    }
-                    self.builder.finish_node();
-                }
-                Some(TokenKind::KwIn) => {
-                    self.builder.start_node(SyntaxKind::SectorClause);
-                    self.bump();
-                    while !self.at_stmt_boundary() {
-                        self.eat_stmt_trivia();
-                        if self.at_stmt_boundary()
-                            || (suffix_method && self.raw_kind() == Some(TokenKind::KwBy))
-                        {
-                            break;
-                        }
-                        self.bump();
-                    }
-                    self.builder.finish_node();
-                }
-                _ => self.bump(),
-            }
-        }
-
-        self.eat_inline_trivia();
-        self.builder.finish_node();
-    }
-
-    fn is_sector_clause_ahead(&self) -> bool {
-        let Some(i) = self.next_non_trivia_index(self.pos) else {
-            return false;
-        };
-        if self.tokens[i].kind != TokenKind::KwIn {
-            return false;
-        }
-        let Some(j) = self.next_non_trivia_index(i + 1) else {
-            return false;
-        };
-        let text = self.tokens[j].text;
-        text == "the" || text == "sector"
-    }
-
-    /// `estimate (x_c, zν) from Δ by dlog-Padé in x`
-    fn parse_estimate_stmt(&mut self) {
-        self.builder.start_node(SyntaxKind::EstimateStmt);
-        self.bump(); // `estimate`
-        while !self.at_eof() && !self.at_stmt_boundary() {
-            self.eat_stmt_trivia();
-            if self.at_stmt_boundary() {
-                break;
-            }
-            if self.raw_kind() == Some(TokenKind::LParen) {
-                self.parse_paren_expr();
-            } else {
-                self.bump();
-            }
-        }
-        self.eat_inline_trivia();
-        self.builder.finish_node();
-    }
-
-    /// `compare H_eff ... with ...`
-    fn parse_compare_stmt(&mut self) {
-        self.builder.start_node(SyntaxKind::CompareStmt);
-        self.bump(); // `compare`
-        while !self.at_eof() && !self.at_stmt_boundary() {
-            self.eat_stmt_trivia();
-            if self.at_stmt_boundary() {
-                break;
-            }
-            self.bump();
+            rest = &rest[separator..];
         }
         self.eat_inline_trivia();
         self.builder.finish_node();
@@ -1342,6 +1154,7 @@ impl<'a> Parser<'a> {
             "duality" if starts_operand => Some("duality"),
             "integrate" if next_word == Some("out") => Some("integrate"),
             "paramagnet" if next_kind == Some(TokenKind::KwOn) => Some("paramagnet"),
+            "Levin–Gu" | "Levin-Gu" if next_word == Some("SPT") => Some("Levin–Gu"),
             _ => None,
         }
     }
@@ -1378,7 +1191,8 @@ impl<'a> Parser<'a> {
                 ("dual", TokenKind::KwOf | TokenKind::KwUnder) => true,
                 ("duality", TokenKind::Mapsto | TokenKind::Comma) => true,
                 ("integrate", TokenKind::KwIn | TokenKind::KwTo) => true,
-                ("paramagnet", TokenKind::KwOn) => true,
+                ("paramagnet" | "Levin–Gu", TokenKind::KwOn) => true,
+                ("Levin–Gu", TokenKind::Ident) => word == Some("SPT"),
                 ("gauge", TokenKind::Ident) => matches!(word, Some("flux" | "energy")),
                 ("boundary", TokenKind::Ident) => matches!(word, Some("terms" | "condensing")),
                 ("integrate", TokenKind::Ident) => word == Some("out"),
@@ -1398,7 +1212,13 @@ impl<'a> Parser<'a> {
             }
             self.eat_inline_trivia();
             let before = self.pos;
-            self.parse_mul_expr();
+            // A generator or image of a duality is read whole, so that a sum written
+            // there is one operand the duality rule can reject.
+            if head == "duality" {
+                self.parse_additive_expr();
+            } else {
+                self.parse_mul_expr();
+            }
             if self.pos == before {
                 break;
             }
@@ -1661,7 +1481,14 @@ impl<'a> Parser<'a> {
         match self.raw_kind() {
             Some(TokenKind::LBrace) => self.parse_braced_script_body(),
             Some(TokenKind::LAngle) => self.parse_angle_script_body(),
-            Some(TokenKind::Ident | TokenKind::Number) => self.bump(),
+            Some(TokenKind::Ident) => {
+                self.bump();
+                // `Vec_ℤ₂`: the subscript run belongs to the name it follows.
+                if self.raw_kind() == Some(TokenKind::Subscript) {
+                    self.bump();
+                }
+            }
+            Some(TokenKind::Number) => self.bump(),
             _ => {}
         }
         self.builder.finish_node();
@@ -1685,25 +1512,36 @@ impl<'a> Parser<'a> {
         self.builder.finish_node();
     }
 
+    /// `{ … }` after `_` or `^`: expressions separated by commas and relations
+    /// (`{h₁, h₂ ∈ K}`, `{3−i}`, `{l out of v}`). A script that is not an expression
+    /// (`{†}`, `{+}`) keeps its tokens as they are.
     fn parse_braced_script_body(&mut self) {
+        const MAX_EXPR_DEPTH: usize = 256;
         self.bump(); // `{`
-        let mut depth = 1usize;
-        while !self.at_eof() && depth > 0 {
+        let reported = self.diagnostics.len();
+        let outer = std::mem::take(&mut self.braket_operator_depth);
+        while !self.at_eof() {
             match self.raw_kind() {
-                Some(TokenKind::LBrace) => {
-                    depth += 1;
-                    self.bump();
+                Some(TokenKind::RBrace | TokenKind::Newline) | None => break,
+                Some(TokenKind::Whitespace | TokenKind::Comment) => self.bump(),
+                Some(_) => {
+                    let before = self.pos;
+                    if self.expr_depth < MAX_EXPR_DEPTH {
+                        self.expr_depth += 1;
+                        self.parse_expr();
+                        self.expr_depth -= 1;
+                    }
+                    if self.pos == before {
+                        self.bump();
+                    }
                 }
-                Some(TokenKind::RBrace) => {
-                    depth -= 1;
-                    self.bump();
-                }
-                Some(TokenKind::Newline) => break,
-                Some(_) => self.bump(),
-                None => break,
             }
         }
-        if depth > 0 {
+        self.braket_operator_depth = outer;
+        self.diagnostics.truncate(reported);
+        if self.raw_kind() == Some(TokenKind::RBrace) {
+            self.bump();
+        } else {
             self.error_at_current(DiagCode::E0003, "unclosed `{` in script");
         }
     }

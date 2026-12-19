@@ -3,22 +3,23 @@
 //! the static halves of `require … known to O(…)` / `require uncertainty of … < …`.
 
 use smol_str::SmolStr;
-use weyl_syntax::{DiagCode, Diagnostic, Span, SyntaxNode};
+use weyl_syntax::ast::{DimensionFactor, PhysicalClause, VectorSort};
+use weyl_syntax::{DiagCode, Diagnostic, Span};
 use weyl_types::{
     IndexKind, IndexRegistry, IndexVal, Parity, StrictIndices, SymmetrySpec, Ty, VectorKind,
-    check_require_epistemic, check_require_trunc, check_strict_add, check_symmetry_invariance,
-    check_transcendental_arg, synth_select_expectation_with_herm,
+    check_strict_add, check_symmetry_invariance, check_transcendental_arg,
+    synth_select_expectation_with_herm,
 };
 
 use super::Elaborator;
-use crate::hir::{Expr, ExprId, GivenIdentity, Item, ItemId, RequireDecl, RequireKind};
+use crate::hir::{Expr, ExprId, GivenIdentity, Item};
 
 /// Functions whose argument must be a dimensionless scalar.
 pub(super) const TRANSCENDENTALS: [&str; 7] = ["cos", "sin", "tan", "exp", "log", "cosh", "sinh"];
 
-/// Result of parsing a physical identity description in a `given` declaration.
+/// The physical identity a `given` declares, and the clauses that name none.
 #[derive(Debug, Clone)]
-pub(super) struct ParsedPhysicalIdentity {
+pub(super) struct PhysicalIdentity {
     pub strict: Option<StrictIndices>,
     pub unknown_clauses: Vec<String>,
 }
@@ -37,79 +38,55 @@ const BUILTIN_DIMS: [(&str, [i8; 4]); 11] = [
     ("dimensionless", [0, 0, 0, 0]),
 ];
 
-/// The token after the first `spin-` of a lowercase description, up to a separator.
-fn spin_token(lower: &str) -> Option<&str> {
-    let rest = &lower[lower.find("spin-")? + "spin-".len()..];
-    let end = rest
-        .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ')' | '('))
-        .unwrap_or(rest.len());
-    Some(&rest[..end])
+/// The value of a registered strict index written after its name: `valley 1`.
+fn index_value(kind: &IndexKind, raw: &str) -> Option<IndexVal> {
+    match kind {
+        IndexKind::Additive => raw.parse::<i32>().ok().map(IndexVal::Additive),
+        IndexKind::Mod(m) if *m > 0 => raw.parse::<i64>().ok().map(|v| IndexVal::Mod {
+            value: v.rem_euclid(i64::from(*m)) as u32,
+            modulus: *m,
+        }),
+        IndexKind::Mod(_) => None,
+        IndexKind::Tag => Some(IndexVal::Tag(SmolStr::new(raw.to_lowercase()))),
+    }
 }
 
-/// `2S` of the first `spin-S` in a lowercase description: `spin-½`, `spin-1/2`, `spin-1`,
-/// `spin-3/2`, … The whole token must be the label: `spin-1.5` is no spin-1.
-pub(super) fn spin_label(lower: &str) -> Option<u16> {
-    let label = spin_token(lower)?;
-    let two_s = match label {
-        "½" => 1,
-        _ => match label.split_once('/') {
-            Some((num, "2")) if num.bytes().all(|b| b.is_ascii_digit()) => {
-                num.parse::<u16>().ok()?
+/// The dimension of a product of factors, each a builtin or a registered base dimension.
+fn dimension(factors: &[DimensionFactor], registry: &IndexRegistry) -> Option<weyl_types::DimVec> {
+    let mut dim = weyl_types::DimVec::zero();
+    let builtin_count = 4.min(registry.dim_names.len());
+    if factors.is_empty() {
+        return None;
+    }
+    for factor in factors {
+        let power = factor.power?;
+        if let Some((_, base)) = BUILTIN_DIMS.iter().find(|(word, _)| *word == factor.word) {
+            for (slot, &exponent) in base.iter().enumerate() {
+                if exponent != 0 {
+                    let delta = power.checked_mul(i16::from(exponent))?;
+                    dim.set(slot, dim.get(slot).checked_add(delta)?);
+                }
             }
-            Some(_) => return None,
-            None if label.bytes().all(|b| b.is_ascii_digit()) => {
-                label.parse::<u16>().ok()?.checked_mul(2)?
-            }
-            None => return None,
-        },
-    };
-    (two_s >= 1).then_some(two_s)
+        } else {
+            let slot = registry
+                .dim_names
+                .iter()
+                .enumerate()
+                .skip(builtin_count)
+                .find(|(_, name)| name.to_lowercase() == factor.word)
+                .map(|(slot, _)| slot)?;
+            dim.set(slot, dim.get(slot).checked_add(power)?);
+        }
+    }
+    Some(dim)
 }
 
-/// A `spin-…` label that starts like a spin value but is not one (`spin-1.5`, `spin-3/4`,
-/// `spin-0`): the declaration is diagnosed rather than read as some other spin.
-pub(super) fn malformed_spin_label(lower: &str) -> Option<&str> {
-    let label = spin_token(lower)?;
-    (label.starts_with(|c: char| c.is_ascii_digit() || c == '½') && spin_label(lower).is_none())
-        .then_some(label)
-}
-
-/// `N` of `ℤ_N` / `ℤN` / `ℤ₃` / `Z_N` in a lowercase description, `N ≥ 2`.
-pub(super) fn parafermion_order(lower: &str) -> Option<u32> {
-    let at = lower.find('ℤ').map(|i| i + 'ℤ'.len_utf8()).or_else(|| {
-        lower
-            .find("z_")
-            .map(|i| i + 1)
-            .filter(|&i| i == 1 || !lower.as_bytes()[i - 2].is_ascii_alphanumeric())
-    })?;
-    // The whole order token is the integer: `ℤ_3/2` and `ℤ_3.5` are no order.
-    let token = lower[at..]
-        .trim_start_matches('_')
-        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')'))
-        .next()?;
-    let digits = token
-        .chars()
-        .map(|c| match c {
-            '0'..='9' => Some(c),
-            '₀'..='₉' => char::from_digit(c as u32 - '₀' as u32, 10),
-            _ => None,
-        })
-        .collect::<Option<String>>()?;
-    digits.parse::<u32>().ok().filter(|&n| n >= 2)
-}
-
-/// Parse the physical identity written in a `given` type description, e.g.
-/// `energy`, `polar vector, 𝒯-even, 𝒫-odd`, `energy per Θ, valley 1`.
-///
-/// Uses a structured clause-and-token grammar rather than substring matching, and reports
-/// unrecognized clauses when a physical identity contains extra unknown modifiers.
-pub(super) fn parse_physical_identity_checked(
-    desc: &str,
+/// The physical identity written in a `given`: `energy`, `polar vector, 𝒯-even, 𝒫-odd`,
+/// `energy per Θ, valley 1`. Clauses that name no identity are reported back.
+pub(super) fn physical_identity(
+    clauses: &[PhysicalClause],
     registry: &IndexRegistry,
-) -> ParsedPhysicalIdentity {
-    // Strip trailing epistemic annotation (`± σ [from source]`) handled separately by the
-    // error-grade parser.
-    let desc = desc.split_once('±').map_or(desc, |(head, _)| head);
+) -> PhysicalIdentity {
     let mut found = false;
     let mut dim = weyl_types::DimVec::zero();
     let mut vector_kind = VectorKind::Scalar;
@@ -118,181 +95,72 @@ pub(super) fn parse_physical_identity_checked(
     let mut is_spin = false;
     let mut extra = std::collections::BTreeMap::new();
     let mut unknown_clauses = Vec::new();
+    let vector = |sort: VectorSort| match sort {
+        VectorSort::Scalar => VectorKind::Scalar,
+        VectorSort::Pseudoscalar => VectorKind::PseudoScalar,
+        VectorSort::Polar => VectorKind::Polar,
+        VectorSort::Axial => VectorKind::Axial,
+    };
 
-    for raw_clause in desc.split(',') {
-        let clause = raw_clause.trim();
-        if clause.is_empty() {
-            continue;
-        }
-        let lower = clause.to_lowercase();
-        let tokens: Vec<&str> = lower
-            .split(|c: char| c.is_whitespace() || c == '=' || c == '·' || c == '*')
-            .filter(|t| !t.is_empty())
-            .collect();
-        if tokens.is_empty() {
-            continue;
-        }
-
-        // Exact parity clauses (no substring matching).
-        if tokens.len() == 1 {
-            match tokens[0] {
-                "𝒯-odd" | "t-odd" => {
-                    t_parity = Some(Parity::Odd);
-                    found = true;
-                    continue;
+    for clause in clauses {
+        match clause {
+            PhysicalClause::Parity { time, odd } => {
+                let parity = Some(if *odd { Parity::Odd } else { Parity::Even });
+                if *time {
+                    t_parity = parity;
+                } else {
+                    p_parity = parity;
                 }
-                "𝒯-even" | "t-even" => {
-                    t_parity = Some(Parity::Even);
-                    found = true;
-                    continue;
-                }
-                "𝒫-odd" | "p-odd" => {
-                    p_parity = Some(Parity::Odd);
-                    found = true;
-                    continue;
-                }
-                "𝒫-even" | "p-even" => {
-                    p_parity = Some(Parity::Even);
-                    found = true;
-                    continue;
-                }
-                "pseudoscalar" => {
-                    vector_kind = VectorKind::PseudoScalar;
-                    found = true;
-                    continue;
-                }
-                "scalar" => {
-                    vector_kind = VectorKind::Scalar;
-                    found = true;
-                    continue;
-                }
-                _ => {}
-            }
-        }
-
-        // Vector kind phrases.
-        if tokens.as_slice() == ["polar", "vector"] {
-            vector_kind = VectorKind::Polar;
-            found = true;
-            continue;
-        }
-        if tokens.as_slice() == ["axial", "vector"] {
-            vector_kind = VectorKind::Axial;
-            found = true;
-            continue;
-        }
-
-        // `spin-½`, `spin-1`, `spin-3/2`, … (optionally `on sites(Λ)`): a spin is an
-        // axial, 𝒯-odd, 𝒫-even vector.
-        if spin_label(tokens[0]).is_some() {
-            is_spin = true;
-            found = true;
-            continue;
-        }
-
-        // Registered open strict index clause: `<key> [=] <val>`.
-        if tokens.len() == 2
-            && let Some((key, kind)) = registry
-                .slots
-                .iter()
-                .find(|(k, _)| k.to_lowercase() == tokens[0])
-        {
-            let raw = tokens[1];
-            let value = match kind {
-                IndexKind::Additive => raw.parse::<i32>().ok().map(IndexVal::Additive),
-                IndexKind::Mod(m) if *m > 0 => raw.parse::<i64>().ok().map(|v| IndexVal::Mod {
-                    value: v.rem_euclid(i64::from(*m)) as u32,
-                    modulus: *m,
-                }),
-                IndexKind::Mod(_) => None,
-                IndexKind::Tag => Some(IndexVal::Tag(SmolStr::new(raw))),
-            };
-            if let Some(value) = value {
-                extra.insert(key.clone(), value);
                 found = true;
-                continue;
             }
-        }
-
-        // Compound dimension expression: sequence of builtin or registered dimension factors
-        // joined by `per` / `/` (negating the following factor) or multiplication.
-        let mut clause_dim = weyl_types::DimVec::zero();
-        let mut clause_matched = false;
-        let mut clause_ok = true;
-        let mut sign: i16 = 1;
-        let builtin_count = 4.min(registry.dim_names.len());
-
-        for tok in &tokens {
-            if *tok == "per" || *tok == "/" {
-                sign = -1;
-                continue;
+            PhysicalClause::Vector(sort) => {
+                vector_kind = vector(*sort);
+                found = true;
             }
-            let mut matched_tok = false;
-            for (word, d) in &BUILTIN_DIMS {
-                if let Some(exp) = dim_power(tok, word) {
-                    let Some(s) = sign.checked_mul(exp) else {
-                        clause_ok = false;
-                        break;
-                    };
-                    for (slot, &base_e) in d.iter().enumerate() {
-                        if base_e != 0 {
-                            let Some(delta) = s.checked_mul(i16::from(base_e)) else {
-                                clause_ok = false;
-                                break;
-                            };
-                            let Some(next) = clause_dim.get(slot).checked_add(delta) else {
-                                clause_ok = false;
-                                break;
-                            };
-                            clause_dim.set(slot, next);
-                        }
+            PhysicalClause::Spin {
+                label,
+                vector: sort,
+            } => {
+                if label.two_s().is_some() {
+                    is_spin = true;
+                    found = true;
+                    if let Some(sort) = sort {
+                        vector_kind = vector(*sort);
                     }
-                    if !clause_ok {
-                        break;
-                    }
-                    matched_tok = true;
-                    break;
+                } else {
+                    unknown_clauses.push(format!("spin-{}", label.0));
                 }
             }
-            if !clause_ok {
-                break;
-            }
-            if !matched_tok {
-                for (slot, name) in registry.dim_names.iter().enumerate().skip(builtin_count) {
-                    if let Some(exp) = dim_power(tok, &name.to_lowercase()) {
-                        let Some(delta) = sign.checked_mul(exp) else {
-                            clause_ok = false;
-                            break;
-                        };
-                        let Some(next) = clause_dim.get(slot).checked_add(delta) else {
-                            clause_ok = false;
-                            break;
-                        };
-                        clause_dim.set(slot, next);
-                        matched_tok = true;
-                        break;
-                    }
+            PhysicalClause::Quantity {
+                factors,
+                value,
+                text,
+            } => {
+                let indexed = match (factors.as_slice(), value) {
+                    ([key], Some(raw)) => registry
+                        .slots
+                        .iter()
+                        .find(|(k, _)| k.to_lowercase() == key.word)
+                        .and_then(|(k, kind)| Some((k.clone(), index_value(kind, raw)?))),
+                    _ => None,
+                };
+                if let Some((key, value)) = indexed {
+                    extra.insert(key, value);
+                    found = true;
+                } else if let Some(clause_dim) =
+                    dimension(factors, registry).filter(|_| value.is_none())
+                {
+                    dim = dim.add(&clause_dim);
+                    found = true;
+                } else {
+                    unknown_clauses.push(text.to_string());
                 }
             }
-            if matched_tok {
-                clause_matched = true;
-                sign = 1;
-            } else {
-                clause_ok = false;
-                break;
-            }
-        }
-
-        if clause_matched && clause_ok {
-            dim = dim.add(&clause_dim);
-            found = true;
-        } else {
-            unknown_clauses.push(clause.to_string());
         }
     }
 
     if !found {
-        return ParsedPhysicalIdentity {
+        return PhysicalIdentity {
             strict: None,
             unknown_clauses,
         };
@@ -306,7 +174,7 @@ pub(super) fn parse_physical_identity_checked(
         }
     }
 
-    ParsedPhysicalIdentity {
+    PhysicalIdentity {
         strict: Some(StrictIndices {
             dim,
             vector_kind,
@@ -318,92 +186,38 @@ pub(super) fn parse_physical_identity_checked(
     }
 }
 
-/// Parse the physical identity written in a `given` type description, e.g.
-/// `energy`, `polar vector, 𝒯-even, 𝒫-odd`, `axial vector`. `None` if it names none.
-pub(super) fn parse_physical_identity(
-    desc: &str,
-    registry: &IndexRegistry,
-) -> Option<StrictIndices> {
-    parse_physical_identity_checked(desc, registry).strict
-}
-
-/// Exponent of `name` in a token `name`, `name^k`, `name²`, `name⁻¹`.
-fn dim_power(tok: &str, name: &str) -> Option<i16> {
-    let rest = tok.strip_prefix(name)?;
-    if rest.is_empty() {
-        return Some(1);
-    }
-    if let Some(k) = rest.strip_prefix('^') {
-        return k.parse().ok();
-    }
-    let digits: String = rest
-        .chars()
-        .map(|c| match c {
-            '⁻' => Some('-'),
-            '⁰' => Some('0'),
-            '¹' => Some('1'),
-            '²' => Some('2'),
-            '³' => Some('3'),
-            '⁴' => Some('4'),
-            '⁵' => Some('5'),
-            '⁶' => Some('6'),
-            '⁷' => Some('7'),
-            '⁸' => Some('8'),
-            '⁹' => Some('9'),
-            _ => None,
-        })
-        .collect::<Option<String>>()?;
-    digits.parse().ok()
-}
-
-/// Parse the group of `strict index ℤ`, `strict index ℤ₂`, `strict index Z_3`, `strict index tag`.
-pub(super) fn parse_index_kind(rest: &str) -> Option<IndexKind> {
-    let compact: String = rest.split_whitespace().collect();
-    if compact == "tag" || compact == "label" {
+/// The group of `strict index ℤ`, `strict index ℤ₂`, `strict index Z_3`, `strict index tag`.
+pub(super) fn index_kind(group: &str) -> Option<IndexKind> {
+    let lower = group.to_lowercase();
+    if lower == "tag" || lower == "label" {
         return Some(IndexKind::Tag);
     }
-    let after = compact
-        .strip_prefix('ℤ')
-        .or_else(|| compact.strip_prefix('z'))?;
-    let after = after.strip_prefix('_').unwrap_or(after);
-    if after.is_empty() {
-        return Some(IndexKind::Additive);
+    let (head, modulus) = weyl_syntax::ast::numbered(&lower)?;
+    if !matches!(head.as_str(), "ℤ" | "z") {
+        return None;
     }
-    let digits: String = after
-        .chars()
-        .map(|c| match c {
-            '₀'..='₉' => char::from_digit(c as u32 - '₀' as u32, 10),
-            '0'..='9' => Some(c),
-            _ => None,
-        })
-        .collect::<Option<String>>()?;
-    match digits.parse::<u32>().ok()? {
-        0 | 1 => None,
-        m => Some(IndexKind::Mod(m)),
+    match modulus {
+        None => Some(IndexKind::Additive),
+        Some(0 | 1) => None,
+        Some(m) => Some(IndexKind::Mod(m)),
     }
 }
 
-/// Parse `symmetry group with inversion, time reversal`.
-pub(super) fn parse_symmetry(name: &SmolStr, desc: &str) -> Option<SymmetrySpec> {
-    let lower = desc.to_lowercase();
-    if !lower.contains("symmetry") {
-        return None;
-    }
-    let has_inversion = lower.contains("inversion") || lower.contains("parity");
-    let has_time_reversal = lower.contains("time reversal") || lower.contains("time-reversal");
+/// `symmetry group with inversion, time reversal`.
+pub(super) fn symmetry_group(name: &SmolStr, inversion: bool, time_reversal: bool) -> SymmetrySpec {
     let mut generators = Vec::new();
-    if has_inversion {
+    if inversion {
         generators.push(SmolStr::new("𝒫"));
     }
-    if has_time_reversal {
+    if time_reversal {
         generators.push(SmolStr::new("𝒯"));
     }
-    Some(SymmetrySpec {
+    SymmetrySpec {
         name: name.clone(),
-        has_inversion,
-        has_time_reversal,
+        has_inversion: inversion,
+        has_time_reversal: time_reversal,
         generators,
-    })
+    }
 }
 
 /// The coarse view of a spin group: what the 𝒫/𝒯 rules of `StrictIndices` may assume.
@@ -460,31 +274,6 @@ fn strict_pow(a: &StrictIndices, exp: i32) -> StrictIndices {
 }
 
 impl Elaborator {
-    /// `units ℏ = k_B = 1`: every name set to one joins the natural-unit quotient.
-    pub(super) fn collect_units(&mut self, raw: &str, span: Span) {
-        let body = raw.trim().strip_prefix("units").unwrap_or(raw);
-        for part in body.split(',') {
-            let pieces: Vec<&str> = part.split('=').map(str::trim).collect();
-            let Some((value, names)) = pieces.split_last() else {
-                continue;
-            };
-            if *value != "1" || names.is_empty() || names.iter().any(|s| s.is_empty()) {
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        DiagCode::E0101,
-                        format!("invalid natural-unit assignment `{}`", part.trim()),
-                    )
-                    .with_primary_label(span, "expected a quantity set to 1")
-                    .with_help("write `units U = 1` or `units ℏ = k_B = 1`"),
-                );
-                continue;
-            }
-            for name in names {
-                self.units.add_unit_one(name);
-            }
-        }
-    }
-
     /// Record declared physical identities and symmetry groups (pass 1).
     pub(super) fn collect_physical_givens(&mut self) {
         let givens: Vec<_> = self
@@ -521,16 +310,14 @@ impl Elaborator {
                             .insert(name.clone(), strict.clone());
                     }
                 }
-                GivenIdentity::Lattice { description } if !self.indexed_fermions.is_empty() => {
-                    if let Some((name, ty)) = description
-                        .split_once("lattice constant ")
-                        .and_then(|(_, clause)| clause.split(')').next()?.split_once(':'))
-                        && let Some(strict) = parse_physical_identity(ty, &self.index_registry)
+                GivenIdentity::Lattice(spec) if !self.indexed_fermions.is_empty() => {
+                    if let Some(constant) = &spec.constant
+                        && let Some(strict) = &constant.strict
                     {
                         self.module
                             .types
                             .named_strict
-                            .insert(name.trim().into(), strict);
+                            .insert(constant.name.clone(), strict.clone());
                     }
                 }
                 GivenIdentity::Symmetry(spec) => {
@@ -1046,103 +833,5 @@ impl Elaborator {
                 .with_help("claim the model Hamiltonian `Hermitian` before the expectation values it constrains"),
             );
         }
-    }
-
-    /// `require Δ known to O(x¹¹)` and `require uncertainty of x_c < 10⁻³ [otherwise …]`.
-    pub(super) fn elaborate_require(&mut self, stmt: &SyntaxNode, item_id: ItemId) {
-        let span = stmt.span(self.file);
-        let raw = stmt.trimmed_text();
-        let body = raw.trim().strip_prefix("require").unwrap_or(&raw).trim();
-
-        let kind = if let Some((target, spec)) = body.split_once("known to") {
-            let target = SmolStr::new(target.split_whitespace().collect::<String>());
-            let Some(trunc) = super::try_parse_expand_spec_trunc(spec) else {
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        DiagCode::E0412,
-                        format!(
-                            "malformed truncation specification `{}` in `require`",
-                            spec.trim()
-                        ),
-                    )
-                    .with_primary_label(span, "could not parse truncation order"),
-                );
-                return;
-            };
-            match self.module.types.named_types.get(&target).cloned() {
-                Some(typed) => {
-                    if let Err(d) = check_require_trunc(&target, &typed.err, &trunc, span) {
-                        self.diagnostics.push(d);
-                    }
-                }
-                None => self.unknown_require_target(&target, span),
-            }
-            RequireKind::Known { target, trunc }
-        } else if let Some(rest) = body.strip_prefix("uncertainty of") {
-            let (cond, otherwise) = match rest.split_once("otherwise") {
-                Some((c, o)) => (c, Some(o.trim().to_string())),
-                None => (rest, None),
-            };
-            let (target, threshold) = cond.split_once('<').unwrap_or((cond, ""));
-            // `x_c at J = 1, κ₁ = 1/100`: the estimate at that point, `x_c @ J = 1, κ₁ = 1/100`.
-            let target = match target.split_once(" at ") {
-                Some((name, clause)) => match super::parse_point_clause(clause) {
-                    Ok(at) => SmolStr::new(format!(
-                        "{} @ {}",
-                        name.split_whitespace().collect::<String>(),
-                        crate::hir::estimate_point_label(&at)
-                    )),
-                    Err(why) => {
-                        self.diagnostics.push(
-                            Diagnostic::error(
-                                DiagCode::E0101,
-                                format!("malformed `at` clause: {why}"),
-                            )
-                            .with_primary_label(span, "invalid point"),
-                        );
-                        return;
-                    }
-                },
-                None => SmolStr::new(target.split_whitespace().collect::<String>()),
-            };
-            // A Cartesian component `F_x` carries the grade of its vector `F`.
-            let component_of = target
-                .rsplit_once('_')
-                .filter(|(_, c)| matches!(*c, "x" | "y" | "z"))
-                .map(|(base, _)| base);
-            let typed = self
-                .module
-                .types
-                .named_types
-                .get(&target)
-                .or_else(|| component_of.and_then(|b| self.module.types.named_types.get(b)))
-                .cloned();
-            match typed {
-                Some(typed) => {
-                    if let Err(d) = check_require_epistemic(&target, &typed.err, span) {
-                        self.diagnostics.push(d);
-                    }
-                }
-                None => self.unknown_require_target(&target, span),
-            }
-            RequireKind::Uncertainty {
-                target,
-                threshold: threshold.trim().to_string(),
-                otherwise,
-            }
-        } else {
-            RequireKind::Raw
-        };
-        self.module.items[item_id] = Item::Require(RequireDecl { raw, kind });
-    }
-
-    fn unknown_require_target(&mut self, target: &str, span: Span) {
-        self.diagnostics.push(
-            Diagnostic::error(
-                DiagCode::E0101,
-                format!("`require` refers to `{target}`, which is not defined before it"),
-            )
-            .with_primary_label(span, "unknown quantity"),
-        );
     }
 }

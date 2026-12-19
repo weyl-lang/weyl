@@ -19,17 +19,18 @@ use std::sync::Arc;
 
 use smol_str::SmolStr;
 use weyl_num::Rational;
-use weyl_syntax::{DiagCode, Diagnostic, Span, SyntaxNode};
+use weyl_syntax::ast::term;
+use weyl_syntax::{DiagCode, Diagnostic, Span};
 use weyl_topo::PointGroup;
 use weyl_topo::point_group::{Basis, Mat3};
-use weyl_types::{LatticeHarmonic, Quantity, RepTy, Slot, TensorTy, check_irrep_claim};
+use weyl_types::{LatticeHarmonic, Quantity, RepTy, check_irrep_claim};
 
 use super::Elaborator;
 use super::{IndexedFermion, ModeLabel};
 use crate::hir::{
-    BandStructure, ClaimDecl, ClaimKind, DomainExpr, Expr, ExprId, HoppingEntry, Item, ItemId,
-    KFunction, RealSpaceHamiltonian, ScalarExpr, SiteExpr, add_harmonic, add_hopping,
-    part_amplitude,
+    BandStructure, DomainExpr, Expr, ExprId, HoppingEntry, Item, KFunction, Locus, LocusSign,
+    LocusValue, Operator, RealSpaceHamiltonian, ScalarExpr, Script, SiteExpr, Term, add_harmonic,
+    add_hopping, part_amplitude,
 };
 
 /// `given ρ : equilibrium state [of H] invariant under 𝒢`.
@@ -275,105 +276,243 @@ impl QuadraticOperator {
     }
 }
 
-/// Resolve an affine site against the lattice's ordered primitive vectors.
-fn displacement(site: &str, origin: &str, basis: &[SmolStr]) -> Option<[i32; 3]> {
-    let (base, mut tail) = super::affine_site(site);
-    if base != origin {
-        return None;
-    }
-    let mut delta = [0i32; 3];
-    while !tail.is_empty() {
-        let sign = tail.chars().next()?;
-        if !matches!(sign, '+' | '-' | '−') {
-            return None;
-        }
-        tail = &tail[sign.len_utf8()..];
-        let end = tail.find(['+', '-', '−']).unwrap_or(tail.len());
-        let term = &tail[..end];
-        let digits = term.bytes().take_while(u8::is_ascii_digit).count();
-        let count = if digits == 0 {
-            1
-        } else {
-            term[..digits].parse::<i32>().ok()?
+/// Resolve an affine site against the lattice's ordered primitive vectors:
+/// `r+a₁−2a₂` from `r` is (1, −2, 0).
+fn displacement(site: &Term, origin: &str, basis: &[SmolStr]) -> Option<[i32; 3]> {
+    let step = |term: &Term| -> Option<(i32, usize)> {
+        let (count, vector) = match term {
+            Term::Product(factors) => match factors.as_slice() {
+                [count, vector] => (count.integer()?, vector),
+                _ => return None,
+            },
+            Term::Binary {
+                operator: Operator::Dot | Operator::Star,
+                lhs,
+                rhs,
+            } => (lhs.integer()?, rhs.as_ref()),
+            vector => (1, vector),
         };
-        let vector = &term[digits..];
-        let vector = vector.strip_prefix(['*', '·']).unwrap_or(vector);
-        let axis = basis.iter().position(|v| v == vector)?;
-        delta[axis] = delta[axis].checked_add(if sign == '+' { count } else { -count })?;
-        tail = &tail[end..];
+        let axis = basis.iter().position(|v| vector.is_name(v))?;
+        Some((i32::try_from(count).ok()?, axis))
+    };
+    let mut delta = [0i32; 3];
+    let mut at = site.unparenthesized();
+    loop {
+        match at {
+            Term::Binary {
+                operator: operator @ (Operator::Add | Operator::Subtract),
+                lhs,
+                rhs,
+            } => {
+                let (count, axis) = step(rhs)?;
+                let count = if *operator == Operator::Add {
+                    count
+                } else {
+                    count.checked_neg()?
+                };
+                delta[axis] = delta[axis].checked_add(count)?;
+                at = lhs.unparenthesized();
+            }
+            origin_site => return origin_site.is_name(origin).then_some(delta),
+        }
     }
-    Some(delta)
-}
-
-/// A term `[p/q][·] base_indices` (or `baseᶻ`): the factor (`None` if it does not fit
-/// i64), the base and the index text; `None` if it has no indices.
-fn split_term(text: &str) -> Option<(Option<Rational>, String, String)> {
-    let text = text.trim();
-    let digits = text
-        .char_indices()
-        .find(|(_, c)| !c.is_ascii_digit() && *c != '/')
-        .map_or(text.len(), |(at, _)| at);
-    let literal = &text[..digits];
-    let factor = if literal.is_empty() {
-        Some(Rational::one())
-    } else {
-        match literal.split_once('/') {
-            Some((p, q)) => p
-                .parse::<i64>()
-                .ok()
-                .zip(q.parse::<i64>().ok())
-                .and_then(|(p, q)| Rational::new_i64(p, q).ok()),
-            None => literal.parse::<i64>().ok().map(Rational::from_i64),
-        }
-    };
-    let name: String = text[digits..]
-        .trim_start_matches(['·', '*'])
-        .split_whitespace()
-        .collect();
-    let (base, indices) = match name.split_once('_') {
-        Some((b, i)) => (b.to_string(), i.to_string()),
-        None => {
-            let (at, _) = name
-                .char_indices()
-                .rev()
-                .take_while(|(_, c)| matches!(c, 'ˣ' | 'ʸ' | 'ᶻ'))
-                .last()?;
-            (name[..at].to_string(), name[at..].to_string())
-        }
-    };
-    (!base.is_empty()).then_some((factor, base, indices))
 }
 
 /// A bracketed run of tensor indices: `(start, len, antisymmetric)`.
 type IndexGroup = (usize, usize, bool);
 
-/// Indices such as `xy`, `{z[xy]}` or `(xy)z`: the axes, and each bracketed run —
-/// `[…]` antisymmetrizes, `(…)` symmetrizes.
-fn parse_indices(indices: &str) -> Option<(Vec<u8>, Vec<IndexGroup>)> {
-    let mut axes = Vec::new();
-    let mut groups = Vec::new();
-    let mut open: Option<(usize, char)> = None;
-    for c in indices.chars() {
-        match c {
-            '{' | '}' => {}
-            '[' | '(' => {
-                if open.is_some() {
-                    return None;
-                }
-                open = Some((axes.len(), c));
+/// One component of a tensor with its coefficient, as written.
+struct ComponentTerm {
+    /// `None` if the coefficient does not fit i64.
+    factor: Option<Rational>,
+    /// The name of the tensor, by which declared quantities are found.
+    key: String,
+    /// `None` if the indices are not axes with `[…]` or `(…)` groups of at least two.
+    indices: Option<(Vec<u8>, Vec<IndexGroup>)>,
+}
+
+/// The name of a tensor without its indices, in one spelling: `σˢ` and `σ^s` are `σ^s`.
+fn tensor_key(base: &str) -> String {
+    let mut key = String::new();
+    for c in base.chars() {
+        match weyl_syntax::token::superscript_char_to_ascii(c) {
+            Some(plain) => {
+                key.push('^');
+                key.push(plain);
             }
-            ']' | ')' => {
-                let (start, o) = open.take()?;
-                let len = axes.len() - start;
-                if (o == '[') != (c == ']') || len < 2 {
-                    return None;
-                }
-                groups.push((start, len, o == '['));
-            }
-            _ => axes.push(axis_of(c)?),
+            None => key.push(c),
         }
     }
-    open.is_none().then_some((axes, groups))
+    key
+}
+
+fn axes_of(name: &str) -> Option<Vec<u8>> {
+    name.chars().map(axis_of).collect()
+}
+
+/// Indices such as `xy`, `z[xy]` or `(xy)z`: the axes, and each bracketed run —
+/// `[…]` antisymmetrizes, `(…)` symmetrizes.
+fn read_indices(
+    entries: &[Term],
+    grouped: bool,
+    axes: &mut Vec<u8>,
+    groups: &mut Vec<IndexGroup>,
+) -> Option<()> {
+    let mut group = |inner: &[Term], antisymmetric: bool, axes: &mut Vec<u8>| {
+        if grouped {
+            return None;
+        }
+        let start = axes.len();
+        let mut nested = Vec::new();
+        read_indices(inner, true, axes, &mut nested)?;
+        let len = axes.len() - start;
+        (len >= 2).then(|| groups.push((start, len, antisymmetric)))
+    };
+    for entry in entries {
+        match entry {
+            Term::Name(name) => axes.extend(axes_of(name)?),
+            Term::Product(factors) => {
+                for factor in factors {
+                    match factor {
+                        Term::Name(name) => axes.extend(axes_of(name)?),
+                        Term::Paren(inner) => group(inner, false, axes)?,
+                        Term::Bracket { args, anti: false } => group(args, true, axes)?,
+                        Term::Apply { head, square, args } => {
+                            axes.extend(axes_of(head.name()?)?);
+                            group(args, *square, axes)?;
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            Term::Paren(inner) => group(inner, false, axes)?,
+            Term::Bracket { args, anti: false } => group(args, true, axes)?,
+            Term::Apply { head, square, args } => {
+                axes.extend(axes_of(head.name()?)?);
+                group(args, *square, axes)?;
+            }
+            _ => return None,
+        }
+    }
+    Some(())
+}
+
+/// `base_indices`, `base_[xy]` or `baseᶻ`: the name and the indices of one component.
+/// The key of a tensor component and, when written, its index slots and index groups.
+type Component = (String, Option<(Vec<u8>, Vec<IndexGroup>)>);
+
+fn read_component(term: &Term) -> Option<Component> {
+    let (scripted, bracket) = match term {
+        Term::Apply { head, square, args } => (head.as_ref(), Some((*square, args))),
+        other => (other, None),
+    };
+    let Term::Scripted { base, scripts } = scripted else {
+        return None;
+    };
+    let mut key = base.name()?.to_string();
+    let mut subscript: Option<&[Term]> = None;
+    let mut superscripts: Vec<&str> = Vec::new();
+    for script in scripts {
+        match script {
+            Script::Sub(entries) if subscript.is_none() => subscript = Some(entries),
+            Script::Sup(entries) => match entries.as_slice() {
+                [Term::Name(name)] => superscripts.push(name),
+                _ => return None,
+            },
+            _ => return None,
+        }
+    }
+    let mut axes = Vec::new();
+    let mut groups = Vec::new();
+    let indices = match (subscript, bracket) {
+        (Some(entries), None) => {
+            read_indices(entries, false, &mut axes, &mut groups).map(|()| (axes, groups))
+        }
+        (Some([]), Some((square, args))) => {
+            let whole = [if square {
+                Term::Bracket {
+                    args: args.clone(),
+                    anti: false,
+                }
+            } else {
+                Term::Paren(args.clone())
+            }];
+            read_indices(&whole, false, &mut axes, &mut groups).map(|()| (axes, groups))
+        }
+        (None, None) => {
+            let last = superscripts.pop()?;
+            Some((axes_of(last)?, groups))
+        }
+        _ => return None,
+    };
+    for name in superscripts {
+        for c in name.chars() {
+            key.push('^');
+            key.push(c);
+        }
+    }
+    Some((key, indices))
+}
+
+/// A term `[p/q][·] base_indices` (or `baseᶻ`); `None` if it is no component.
+fn read_component_term(term: &Term) -> Option<ComponentTerm> {
+    let (coefficient, component) = match term {
+        Term::Product(factors) => match factors.as_slice() {
+            [coefficient, component] => (Some(coefficient), component),
+            _ => return None,
+        },
+        Term::Binary {
+            operator: Operator::Dot | Operator::Star,
+            lhs,
+            rhs,
+        } => (Some(lhs.as_ref()), rhs.as_ref()),
+        other => (None, other),
+    };
+    let whole = |term: &Term| match term {
+        Term::Number(digits) => Some(digits.parse::<i64>().ok()),
+        _ => None,
+    };
+    let factor = match coefficient {
+        None => Some(Rational::one()),
+        Some(Term::Binary {
+            operator: Operator::Divide,
+            lhs,
+            rhs,
+        }) => whole(lhs)?
+            .zip(whole(rhs)?)
+            .and_then(|(p, q)| Rational::new_i64(p, q).ok()),
+        Some(number) => whole(number)?.map(Rational::from_i64),
+    };
+    let (key, indices) = read_component(component)?;
+    Some(ComponentTerm {
+        factor,
+        key,
+        indices,
+    })
+}
+
+/// The terms of a sum with their signs; parentheses are not opened.
+fn signed_terms<'t>(term: &'t Term, sign: i64, out: &mut Vec<(i64, &'t Term)>) {
+    match term {
+        Term::Binary {
+            operator: Operator::Add,
+            lhs,
+            rhs,
+        } => {
+            signed_terms(lhs, sign, out);
+            signed_terms(rhs, sign, out);
+        }
+        Term::Binary {
+            operator: Operator::Subtract,
+            lhs,
+            rhs,
+        } => {
+            signed_terms(lhs, sign, out);
+            signed_terms(rhs, -sign, out);
+        }
+        Term::Negate(inner) => signed_terms(inner, -sign, out),
+        other => out.push((sign, other)),
+    }
 }
 
 /// All permutations of `0..n` with their parities (`±1`).
@@ -398,7 +537,7 @@ fn permutations(n: usize) -> Vec<(Vec<usize>, i64)> {
     out
 }
 
-fn axis_of(c: char) -> Option<u8> {
+pub(super) fn axis_of(c: char) -> Option<u8> {
     match c {
         'x' | 'ˣ' => Some(0),
         'y' | 'ʸ' => Some(1),
@@ -478,85 +617,6 @@ enum Linear {
 }
 
 impl Elaborator {
-    /// Record `given ρ : equilibrium state invariant under 𝒢` and tensor quantities.
-    /// Returns whether the declaration was one of these.
-    pub(super) fn collect_symmetry_given(&mut self, names: &[SmolStr], desc: &str) -> bool {
-        let lower = desc.to_lowercase();
-        if names.is_empty() {
-            return false;
-        }
-        if lower.contains("equilibrium state") || lower.contains("state invariant") {
-            let Some(group) = desc
-                .split("under")
-                .nth(1)
-                .and_then(|g| g.split_whitespace().next())
-            else {
-                return false;
-            };
-            let equilibrium_of = desc
-                .split_once("state of ")
-                .and_then(|(_, h)| h.split_whitespace().next())
-                .map(SmolStr::new);
-            self.symmetric_states
-                .extend(names.iter().map(|name| DeclaredState {
-                    name: name.clone(),
-                    group: SmolStr::new(group),
-                    equilibrium_of: equilibrium_of.clone(),
-                    equilibrium: lower.contains("equilibrium"),
-                }));
-            return true;
-        }
-        if super::states::response_clause(desc).is_some() {
-            return false;
-        }
-        let has = |word: &str| lower.contains(word);
-        let (quantity, fixed) = if has("conductivity") && has("spin") {
-            let axis = ['x', 'y', 'z']
-                .into_iter()
-                .find(|c| lower.contains(&format!("{c}-spin")))
-                .and_then(axis_of);
-            (
-                Quantity::spin_conductivity(),
-                axis.into_iter().enumerate().collect(),
-            )
-        } else if has("conductivity") {
-            (Quantity::conductivity(), Vec::new())
-        } else if has("magnetization") || has("spin density") || has("spin polarization") {
-            (Quantity::Expectation(TensorTy::spin()), Vec::new())
-        } else if has("electric polarization") {
-            (
-                Quantity::Expectation(TensorTy::new([Slot::Polar])),
-                Vec::new(),
-            )
-        } else if has("orbital moment") {
-            (
-                Quantity::Expectation(TensorTy::new([Slot::Axial])),
-                Vec::new(),
-            )
-        } else {
-            return false;
-        };
-        let state = desc
-            .rsplit_once(" in ")
-            .map(|(_, s)| SmolStr::new(s.split([' ', ',']).find(|w| !w.is_empty()).unwrap_or("")))
-            .unwrap_or_default();
-        let quantity = match super::states::declared_part(desc) {
-            Some(part) => quantity.with_part(part),
-            None => quantity,
-        };
-        for name in names {
-            self.tensor_quantities.push(TensorQuantity {
-                name: name.clone(),
-                base: SmolStr::new(name.split('_').next().unwrap_or(name)),
-                quantity: quantity.clone(),
-                fixed: fixed.clone(),
-                state: state.clone(),
-                description: desc.trim().to_string(),
-            });
-        }
-        true
-    }
-
     /// Whether `name` is a momentum variable: a declared momentum index, the parameter
     /// of a function, or a momentum bound by the quadratic form being read.
     fn is_momentum_var(&self, name: &str) -> bool {
@@ -770,9 +830,10 @@ impl Elaborator {
             return None;
         }
         let bound = |v: &str| binders.iter().any(|b| b.name == v);
-        let (k_c, label_c) = field.split(&sub_c, bound)?;
-        let (k_a, label_a) = field.split(&sub_a, bound)?;
-        let (coordinate, _) = super::affine_site(k_c);
+        let (k_c, label_c) = field.split(&term::read_entries(&sub_c), bound)?;
+        let (k_a, label_a) = field.split(&term::read_entries(&sub_a), bound)?;
+        let coordinate = super::affine_origin(&k_c);
+        let coordinate = coordinate.as_str();
         let momentum = binders.iter().find(|b| b.name == coordinate)?;
         let implicit = momentum.domain == momentum.name;
         // A sum over the field's lattice, or over an undeclared binder that is not a
@@ -784,8 +845,8 @@ impl Elaborator {
         let real = site.is_some();
         let delta = match site {
             Some(site) => {
-                let hop = |s: &str| displacement(s, coordinate, &site.basis);
-                let (first, last) = (hop(k_c)?, hop(k_a)?);
+                let hop = |s: &Term| displacement(s, coordinate, &site.basis);
+                let (first, last) = (hop(&k_c)?, hop(&k_a)?);
                 let mut delta = [0; 3];
                 for ((d, l), f) in delta.iter_mut().zip(last).zip(first) {
                     // The reverse hop −δ must be representable too.
@@ -794,7 +855,7 @@ impl Elaborator {
                 Some(delta)
             }
             None if k_a == k_c
-                && k_c == coordinate
+                && k_c.is_name(coordinate)
                 && (implicit || momentum.domain == field.zone) =>
             {
                 None
@@ -968,13 +1029,12 @@ impl Elaborator {
         if let Some((h, None)) = self.band_functions.get(name) {
             return Some((h.clone(), SmolStr::default()));
         }
-        let (base, label) = name.rsplit_once('_')?;
-        let label = label
-            .strip_prefix('{')
-            .and_then(|l| l.strip_suffix('}'))
-            .unwrap_or(label);
+        let written = weyl_syntax::ast::term::read(name);
+        let (base, [label]) = written.subscripted()? else {
+            return None;
+        };
         match self.band_functions.get(base)? {
-            (h, Some(_)) => Some((h.clone(), SmolStr::new(label))),
+            (h, Some(_)) => Some((h.clone(), SmolStr::new(label.spelled()))),
             (_, None) => None,
         }
     }
@@ -1213,30 +1273,7 @@ impl Elaborator {
     }
 
     fn k_function_named(&self, name: &str) -> Option<KFunction> {
-        let base = name.split('(').next().unwrap_or(name).trim();
-        self.k_function(*self.define_exprs.get(base)?, 0)
-    }
-
-    /// Intercept the symmetry claims; `true` if the statement was one and is settled.
-    pub(super) fn try_symmetry_claim(&mut self, stmt: &SyntaxNode, item_id: ItemId) -> bool {
-        let span = stmt.span(self.file);
-        let raw = super::uncommented(stmt);
-        let body = raw
-            .trim()
-            .strip_prefix("claim")
-            .unwrap_or(&raw)
-            .trim()
-            .to_string();
-        let handled = self.little_irrep_claim(&body, span)
-            || self.irrep_claim(&body, span)
-            || self.node_claim(&body, span)
-            || self.tensor_claim(&body, span);
-        if handled {
-            self.module.items[item_id] = Item::Claim(ClaimDecl {
-                clauses: vec![ClaimKind::Raw(body)],
-            });
-        }
-        handled
+        self.k_function(*self.define_exprs.get(name)?, 0)
     }
 
     fn sym_error(
@@ -1256,19 +1293,12 @@ impl Elaborator {
     }
 
     /// `Δ : B₁g of 4/mmm`.
-    fn irrep_claim(&mut self, body: &str, span: Span) -> bool {
-        let Some((target, rest)) = body.split_once(':') else {
-            return false;
-        };
-        let Some((label, group_text)) = rest.split_once(" of ") else {
-            return false;
-        };
-        let group_text: String = group_text.split_whitespace().collect();
-        let Some(group) = PointGroup::named(&group_text) else {
-            return false;
+    pub(super) fn irrep_claim(&mut self, target: &str, label: &str, group_text: &str, span: Span) {
+        let Some(group) = PointGroup::named(group_text) else {
+            self.unknown_point_group(group_text, span);
+            return;
         };
         let group = Arc::new(group);
-        let (target, label) = (target.trim(), label.trim());
         let Some(claimed) = RepTy::irrep(&group, label) else {
             let known = group.labels.join(", ");
             self.sym_error(
@@ -1282,12 +1312,12 @@ impl Elaborator {
                 "T-Sym",
                 format!("the irreps of {} are {known}", group.name),
             );
-            return true;
+            return;
         };
         let (function, reads_ky) = self.reading_ky(|this| this.k_function_named(target));
         if reads_ky && group.basis == Basis::Hexagonal {
             self.hexagonal_ky_error(span, target, "T-Sym");
-            return true;
+            return;
         }
         let Some(function) = function else {
             self.sym_error(
@@ -1298,7 +1328,7 @@ impl Elaborator {
                 "T-Sym",
                 "only sums and products of cos(n·k a) and sin(n·k a) with real coefficients are classified".into(),
             );
-            return true;
+            return;
         };
         if function.is_empty() {
             self.sym_error(
@@ -1309,11 +1339,21 @@ impl Elaborator {
                 "T-Sym",
                 "the zero function lies in every representation".into(),
             );
-            return true;
+            return;
         }
         let parts: Vec<LatticeHarmonic> = function.into_values().collect();
         self.decide_irrep(target, &parts, &group, &claimed, span);
-        true
+    }
+
+    fn unknown_point_group(&mut self, group_text: &str, span: Span) {
+        self.sym_error(
+            DiagCode::E0520,
+            span,
+            format!("`{group_text}` is not a point group"),
+            "unknown point group",
+            "T-Sym",
+            "point groups are named by their Hermann–Mauguin or Schoenflies symbol in the standard setting (`4/mmm`, `D4h`, `m-3m`, …)".into(),
+        );
     }
 
     /// Check that every part of a function transforms as `claimed`.
@@ -1354,31 +1394,23 @@ impl Elaborator {
     /// `Δ : A₁g at M of 4/mmm`: how `q ↦ Δ(k₀ + q)` transforms under the little group
     /// `G_k₀`, the subduction of the representation of `Δ` from `G` to `G_k₀`. A function
     /// with no `A₁`-type component there vanishes at `k₀`.
-    fn little_irrep_claim(&mut self, body: &str, span: Span) -> bool {
-        let Some((target, rest)) = body.split_once(':') else {
-            return false;
-        };
-        let Some((label, after)) = rest.split_once(" at ") else {
-            return false;
-        };
-        let Some((point, group_text)) = after.rsplit_once(" of ") else {
-            return false;
-        };
-        let (target, label, point) = (target.trim(), label.trim(), point.trim());
-        let group_text: String = group_text.split_whitespace().collect();
+    pub(super) fn little_irrep_claim(
+        &mut self,
+        target: &str,
+        label: &str,
+        at: &Term,
+        group_text: &str,
+        span: Span,
+    ) {
         let fail = |this: &mut Self, message: String, label: &str, why: String| {
             this.sym_error(DiagCode::E0520, span, message, label, "T-Sym", why);
-            true
         };
-        let Some(pg) = PointGroup::named(&group_text) else {
-            return fail(
-                self,
-                format!("`{group_text}` is not a point group"),
-                "unknown point group",
-                "point groups are named by their Hermann–Mauguin or Schoenflies symbol in the standard setting (`4/mmm`, `D4h`, `m-3m`, …)".into(),
-            );
+        let Some(pg) = PointGroup::named(group_text) else {
+            self.unknown_point_group(group_text, span);
+            return;
         };
-        let Some(twice) = trim_point(point, pg.basis) else {
+        let point = at.to_string();
+        let Some(twice) = trim_point(at, pg.basis) else {
             let letters = match pg.basis {
                 Basis::Cartesian => {
                     "Γ, X = (½,0,0), Y = (0,½,0), Z = (0,0,½), M = (½,½,0), R = (½,½,½)"
@@ -1435,7 +1467,7 @@ impl Elaborator {
         let (function, reads_ky) = self.reading_ky(|this| this.k_function_named(target));
         if reads_ky && pg.basis == Basis::Hexagonal {
             self.hexagonal_ky_error(span, target, "T-Sym");
-            return true;
+            return;
         }
         let Some(function) = function else {
             return fail(
@@ -1464,16 +1496,13 @@ impl Elaborator {
             &claimed,
             span,
         );
-        true
     }
 
     /// Each branch `k = k₀ + L s` of a locus `k_a = 0`, `k_a = ± k_b` or the zone-boundary
     /// plane `k_a = π` (`π/a`, `π/c`, `±π`: `k·a_a = π`), as `(Lᵀ, 2k₀)` with `2k₀` in
     /// reciprocal-lattice coordinates; the components belong to a momentum variable.
-    fn locus_branches(&self, locus: &str) -> Option<Vec<(Mat3, [i32; 3])>> {
-        let (lhs, rhs) = locus.split_once('=')?;
-        let a = self.momentum_component(lhs.trim())? as usize;
-        let rhs: String = rhs.chars().filter(|c| !c.is_whitespace()).collect();
+    fn locus_branches(&self, locus: &Locus) -> Option<Vec<(Mat3, [i32; 3])>> {
+        let a = self.momentum_component(&locus.component)? as usize;
         let identity: Mat3 = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
         // Row a of L is `sign · e_b`: column a of Lᵀ.
         let branch = |b: Option<usize>, sign: i8| {
@@ -1486,30 +1515,28 @@ impl Elaborator {
             }
             lt
         };
-        if rhs == "0" {
-            return Some(vec![(branch(None, 0), [0; 3])]);
-        }
+        let (name, over) = match &locus.value {
+            LocusValue::Number(number) => {
+                return (number == "0").then(|| vec![(branch(None, 0), [0; 3])]);
+            }
+            LocusValue::Name { name, over } => (name, over),
+        };
         // `k_a = π` and `k_a = −π` are the same plane modulo a reciprocal lattice vector;
         // `/a` divides by the lattice constant along `a_a` (lengths are in its units).
-        let unsigned = rhs.trim_start_matches(['±', '+', '−', '-']);
-        if let Some(per) = unsigned.strip_prefix('π')
-            && (per.is_empty()
-                || per
-                    .strip_prefix('/')
-                    .is_some_and(|l| self.is_lattice_length(l)))
-        {
+        if name == "π" && over.as_ref().is_none_or(|l| self.is_lattice_length(l)) {
             let mut twice = [0; 3];
             twice[a] = 1;
             return Some(vec![(branch(None, 0), twice)]);
         }
-        let (signs, component): (&[i8], &str) = if let Some(rest) = rhs.strip_prefix('±') {
-            (&[1, -1], rest)
-        } else if let Some(rest) = rhs.strip_prefix('−').or_else(|| rhs.strip_prefix('-')) {
-            (&[-1], rest)
-        } else {
-            (&[1], rhs.strip_prefix('+').unwrap_or(&rhs))
+        if over.is_some() {
+            return None;
+        }
+        let signs: &[i8] = match locus.sign {
+            Some(LocusSign::Both) => &[1, -1],
+            Some(LocusSign::Minus) => &[-1],
+            Some(LocusSign::Plus) | None => &[1],
         };
-        let b = self.momentum_component(component)? as usize;
+        let b = self.momentum_component(name)? as usize;
         (a != b).then(|| {
             signs
                 .iter()
@@ -1532,19 +1559,28 @@ impl Elaborator {
     }
 
     /// `Δ(k) = 0 on k_x = ± k_y`.
-    fn node_claim(&mut self, body: &str, span: Span) -> bool {
-        let Some((equation, locus)) = body.split_once(" on ") else {
-            return false;
-        };
-        let Some((target, rhs)) = equation.split_once('=') else {
-            return false;
-        };
-        if rhs.trim() != "0" {
-            return false;
+    pub(super) fn node_claim(&mut self, target: &str, value: &Term, locus: &Locus, span: Span) {
+        if value.integer() != Some(0) {
+            self.sym_error(
+                DiagCode::E0530,
+                span,
+                format!("`{target}` is claimed equal to `{value}` on {}", locus.text),
+                "not a node",
+                "T-Select",
+                "a claim on a locus states that the function vanishes there: write `= 0`".into(),
+            );
+            return;
         }
-        let target = target.trim();
         let Some(function) = self.k_function_named(target) else {
-            return false;
+            self.sym_error(
+                DiagCode::E0530,
+                span,
+                format!("`{target}` cannot be restricted to {}", locus.text),
+                "not a lattice harmonic",
+                "T-Select",
+                "only sums and products of cos(n·k a) and sin(n·k a) with real coefficients are restricted to a locus".into(),
+            );
+            return;
         };
         let Some(branches) = self.locus_branches(locus) else {
             self.sym_error(
@@ -1552,13 +1588,13 @@ impl Elaborator {
                 span,
                 format!(
                     "the locus `{}` is not one the checker can restrict to",
-                    locus.trim()
+                    locus.text
                 ),
                 "unsupported locus",
                 "T-Select",
                 "supported: a momentum component set to 0 or to the zone boundary π (`k_z = π/c`), or equated to ±, + or − another".into(),
             );
-            return true;
+            return;
         };
         let nonzero = function.values().any(|f| {
             branches
@@ -1569,39 +1605,31 @@ impl Elaborator {
             self.sym_error(
                 DiagCode::E0530,
                 span,
-                format!("`{target}` does not vanish on {}", locus.trim()),
+                format!("`{target}` does not vanish on {}", locus.text),
                 "nonzero on the locus",
                 "T-Select",
                 "the function was restricted to the locus exactly and a harmonic survives".into(),
             );
         }
-        true
     }
 
     /// Components of a declared tensor: `M_z = 0`, `σ_[xy] = 0`, `σˢ_xx − σˢ_yy : allowed`.
-    fn tensor_claim(&mut self, body: &str, span: Span) -> bool {
-        // `lhs : allowed`, `lhs : forbidden`, or the linear relation `lhs = rhs`, which
-        // claims that `lhs − rhs` vanishes.
-        let (lhs, rhs, wants_zero) = if let Some((lhs, verdict)) = body.rsplit_once(':') {
-            match verdict.trim() {
-                "allowed" => (lhs, "", false),
-                "forbidden" => (lhs, "", true),
-                _ => return false,
-            }
-        } else if let Some((lhs, rhs)) = body.split_once('=') {
-            (lhs, if rhs.trim() == "0" { "" } else { rhs }, true)
-        } else {
-            return false;
-        };
-
-        let target = lhs.trim();
-        let shown = if rhs.is_empty() {
-            target.to_string()
-        } else {
-            format!("{target} − ({})", rhs.trim())
+    /// The combination `lhs − rhs` is claimed to vanish (`wants_zero`) or not to be forced
+    /// to; `false` if the claim is about no declared tensor and is left to other rules.
+    pub(super) fn tensor_claim(
+        &mut self,
+        lhs: (&Term, &str),
+        rhs: Option<(&Term, &str)>,
+        wants_zero: bool,
+        span: Span,
+    ) -> bool {
+        let target = lhs.1;
+        let shown = match rhs {
+            None => target.to_string(),
+            Some((_, rhs)) => format!("{target} − ({rhs})"),
         };
         // Any one-body density `Σ_k ⟨c† h c⟩`: only a spin density can be forced to vanish.
-        if rhs.is_empty()
+        if rhs.is_none()
             && let Some(id) = self.define_exprs.get(target)
             && self
                 .summed_expectation(*id)
@@ -1629,55 +1657,29 @@ impl Elaborator {
             return true;
         }
 
-        // Split `lhs − rhs` into signed terms.
-        let mut terms: Vec<(Rational, String)> = Vec::new();
-        for (side, side_sign) in [(lhs, 1i64), (rhs, -1i64)] {
-            let mut sign = side_sign;
-            let mut current = String::new();
-            let mut depth = 0;
-            for c in side.chars() {
-                match c {
-                    '(' | '[' | '{' => {
-                        depth += 1;
-                        current.push(c);
-                    }
-                    ')' | ']' | '}' => {
-                        depth -= 1;
-                        current.push(c);
-                    }
-                    '+' | '−' | '-' if depth == 0 => {
-                        if !current.trim().is_empty() {
-                            terms.push((Rational::from_i64(sign), current.trim().to_string()));
-                        }
-                        current.clear();
-                        sign = if c == '+' { side_sign } else { -side_sign };
-                    }
-                    _ => current.push(c),
-                }
-            }
-            if !current.trim().is_empty() {
-                terms.push((Rational::from_i64(sign), current.trim().to_string()));
-            }
+        let mut terms: Vec<(i64, &Term)> = Vec::new();
+        signed_terms(lhs.0, 1, &mut terms);
+        if let Some((rhs, _)) = rhs {
+            signed_terms(rhs, -1, &mut terms);
         }
-        if terms.is_empty() {
-            return false;
-        }
+        let declared = |this: &Self, key: &str| {
+            this.tensor_quantities
+                .iter()
+                .find(|q| tensor_key(&q.base) == key)
+                .cloned()
+        };
 
         // Once a term names a declared tensor, the claim is a selection rule: a term that
-        // does not parse is an error, not a reason to leave the claim to other checks.
-        let mentions_tensor = terms.iter().any(|(_, text)| {
-            split_term(text).is_some_and(|(_, base, _)| {
-                self.tensor_quantities
-                    .iter()
-                    .any(|q| q.base == base.as_str())
-            })
+        // does not read is an error, not a reason to leave the claim to other checks.
+        let mentions_tensor = terms.iter().any(|(_, term)| {
+            read_component_term(term).is_some_and(|c| declared(self, &c.key).is_some())
         });
         let malformed = |this: &mut Self, why: String| -> bool {
             if mentions_tensor {
                 this.sym_error(
                     DiagCode::E0530,
                     span,
-                    format!("the selection rule `{}` is not well formed: {why}", body.trim()),
+                    format!("the selection rule `{shown}` is not well formed: {why}"),
                     "malformed tensor claim",
                     "T-Select",
                     "write a linear combination of components such as `σ_xx − 1/2 σ_yy`, `σ_[xy]` or `σˢ_{z(xy)}`, then `= 0`, `= <combination>`, `: allowed` or `: forbidden`".into(),
@@ -1687,29 +1689,23 @@ impl Elaborator {
         };
         let mut combination: Vec<(Vec<u8>, Rational)> = Vec::new();
         let mut subject: Option<TensorQuantity> = None;
-        for (coeff, text) in &terms {
-            let Some((factor, base, indices)) = split_term(text) else {
-                return malformed(
-                    self,
-                    format!("`{}` is not `[p/q] base_indices`", text.trim()),
-                );
+        for (sign, text) in &terms {
+            let Some(component) = read_component_term(text) else {
+                return malformed(self, format!("`{text}` is not `[p/q] base_indices`"));
             };
-            let Some(factor) = factor else {
+            let Some(factor) = component.factor else {
                 return malformed(
                     self,
                     format!(
-                        "the coefficient of `{}` is not a rational `p` or `p/q` within i64",
-                        text.trim()
+                        "the coefficient of `{text}` is not a rational `p` or `p/q` within i64"
                     ),
                 );
             };
-            let Some(q) = self
-                .tensor_quantities
-                .iter()
-                .find(|q| q.base == base.as_str())
-                .cloned()
-            else {
-                return malformed(self, format!("`{base}` is not a declared tensor quantity"));
+            let Some(q) = declared(self, &component.key) else {
+                return malformed(
+                    self,
+                    format!("`{}` is not a declared tensor quantity", component.key),
+                );
             };
             if subject.as_ref().is_some_and(|s| s.base != q.base) {
                 self.sym_error(
@@ -1724,15 +1720,16 @@ impl Elaborator {
             }
             // `[xy]` is the antisymmetric part, `(xy)` the symmetric part, anywhere among
             // the indices (`σ_{z[xy]}`).
-            let Some((axes, groups)) = parse_indices(&indices) else {
+            let Some((axes, groups)) = component.indices else {
                 return malformed(
                     self,
                     format!(
-                        "`{indices}` is not a run of axes x, y, z with `[…]` or `(…)` groups of at least two"
+                        "the indices of `{text}` are not a run of axes x, y, z with `[…]` or `(…)` groups of at least two"
                     ),
                 );
             };
-            let weight = coeff * &factor;
+            let coeff = Rational::from_i64(*sign);
+            let weight = &coeff * &factor;
             let full = |axes: &[u8]| -> Vec<u8> {
                 let mut components = axes.to_vec();
                 for &(slot, axis) in &q.fixed {
@@ -1860,39 +1857,43 @@ impl Elaborator {
 /// `2k₀` for a time-reversal-invariant momentum written as a letter of the lattice's
 /// Brillouin zone or a triple of 0 and ½ (`(½, 0, 0)`, `(1/2, 1/2, 0)`), in
 /// reciprocal-lattice coordinates.
-fn trim_point(text: &str, basis: Basis) -> Option<[i32; 3]> {
-    let named = match (text, basis) {
-        ("Γ" | "G" | "Gamma", _) => Some([0, 0, 0]),
-        ("X", Basis::Cartesian) | ("M", Basis::Hexagonal) => Some([1, 0, 0]),
-        ("Y", Basis::Cartesian) => Some([0, 1, 0]),
-        ("Z", Basis::Cartesian) | ("A", Basis::Hexagonal) => Some([0, 0, 1]),
-        ("M", Basis::Cartesian) => Some([1, 1, 0]),
-        ("R", Basis::Cartesian) => Some([1, 1, 1]),
-        ("L", Basis::Hexagonal) => Some([1, 0, 1]),
+fn trim_point(point: &Term, basis: Basis) -> Option<[i32; 3]> {
+    let entries = match point {
+        Term::Name(letter) => {
+            return match (letter.as_str(), basis) {
+                ("Γ" | "G" | "Gamma", _) => Some([0, 0, 0]),
+                ("X", Basis::Cartesian) | ("M", Basis::Hexagonal) => Some([1, 0, 0]),
+                ("Y", Basis::Cartesian) => Some([0, 1, 0]),
+                ("Z", Basis::Cartesian) | ("A", Basis::Hexagonal) => Some([0, 0, 1]),
+                ("M", Basis::Cartesian) => Some([1, 1, 0]),
+                ("R", Basis::Cartesian) => Some([1, 1, 1]),
+                ("L", Basis::Hexagonal) => Some([1, 0, 1]),
+                _ => None,
+            };
+        }
+        Term::Paren(entries) if entries.len() == 3 => entries,
+        _ => return None,
+    };
+    let twice = |entry: &Term| match entry {
+        Term::Number(number) => match number.as_str() {
+            "0" => Some(0),
+            "½" => Some(1),
+            "1" => Some(2),
+            _ => None,
+        },
+        Term::Binary {
+            operator: Operator::Divide,
+            lhs,
+            rhs,
+        } if lhs.integer() == Some(1) && rhs.integer() == Some(2) => Some(1),
         _ => None,
     };
-    if named.is_some() {
-        return named;
-    }
-    let inner = text.strip_prefix('(')?.strip_suffix(')')?;
-    let entries: Vec<&str> = inner.split(',').map(str::trim).collect();
-    if entries.len() != 3 {
-        return None;
-    }
     let mut out = [0; 3];
-    for (slot, e) in out.iter_mut().zip(entries) {
-        let e = e.replace('−', "-").replace('½', "1/2");
-        let (neg, e) = match e.strip_prefix('-') {
-            Some(rest) => (true, rest.trim().to_string()),
-            None => (false, e),
+    for (slot, entry) in out.iter_mut().zip(entries) {
+        *slot = match entry {
+            Term::Negate(inner) => -twice(inner)?,
+            other => twice(other)?,
         };
-        let twice = match e.as_str() {
-            "0" => 0,
-            "1/2" => 1,
-            "1" => 2,
-            _ => return None,
-        };
-        *slot = if neg { -twice } else { twice };
     }
     Some(out)
 }

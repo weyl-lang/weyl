@@ -580,16 +580,12 @@ mod gpu_tests {
         .unwrap();
         let edges = basis.edges(&c, crate::Deadline(None)).unwrap();
         let (gpu, wgpu_timing) = weyl_tilelang::schedule::DeviceTiming::measure(0, || {
-            let gpu = net
-                .gpu_prediction(&basis, &c, &edges, true, crate::Deadline(None))
-                .unwrap();
-            gpu
+            net.gpu_prediction(&basis, &c, &edges, true, crate::Deadline(None))
+                .unwrap()
         });
         let (cpu, cpu_timing) = weyl_tilelang::schedule::DeviceTiming::measure(0, || {
-            let cpu = net
-                .evaluate_edges(&basis, &c, &edges, true, true, crate::Deadline(None))
-                .unwrap();
-            cpu
+            net.evaluate_edges(&basis, &c, &edges, true, true, crate::Deadline(None))
+                .unwrap()
         });
         let mut max_abs_error = 0f64;
         for (a, b) in std::iter::once(&gpu.0)
@@ -649,22 +645,19 @@ mod gpu_tests {
                 ws.upload(&data).unwrap();
                 ws.execute().unwrap();
                 let out = ws.download().unwrap();
-                let pred = net
-                    .evaluate_projected(
-                        &basis,
-                        &c,
-                        &edges,
-                        true,
-                        true,
-                        crate::Deadline(None),
-                        |layer, edge, path, channel| {
-                            let i =
-                                2 * edge * columns + offsets[layer] + path * net.channels + channel;
-                            Some((out[i], out[i + columns]))
-                        },
-                    )
-                    .unwrap();
-                pred
+                net.evaluate_projected(
+                    &basis,
+                    &c,
+                    &edges,
+                    true,
+                    true,
+                    crate::Deadline(None),
+                    |layer, edge, path, channel| {
+                        let i = 2 * edge * columns + offsets[layer] + path * net.channels + channel;
+                        Some((out[i], out[i + columns]))
+                    },
+                )
+                .unwrap()
             });
             let mut delta = 0f64;
             for (x, y) in std::iter::once(&pred.0)

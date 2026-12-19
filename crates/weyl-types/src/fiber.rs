@@ -321,24 +321,29 @@ impl SpinGroup {
     /// about z` stands for the continuous group, represented by its subgroup `C₄z`
     /// (`C₆z` in a hexagonal spin fiber), which has the same invariants on tensors with
     /// fewer than four (six) spin indices; [`Self::decides`] guards the rest.
-    pub fn parse(name: impl Into<SmolStr>, text: &str) -> Result<Self, SpinGroupError> {
+    pub fn declared(
+        name: impl Into<SmolStr>,
+        declared: &[weyl_syntax::ast::SpinGroupGenerator],
+    ) -> Result<Self, SpinGroupError> {
+        use weyl_syntax::ast::SpinGroupGenerator;
         let mut generators = Vec::new();
-        let mut slots = Vec::new();
-        let mut rest = text;
-        while let Some(open) = rest.find('[') {
-            let Some(len) = rest[open..].find(']') else {
-                return Err(SpinGroupError::Syntax(rest[open..].trim().to_string()));
-            };
-            let body = &rest[open + 1..open + len];
-            rest = &rest[open + len + 1..];
-            let Some((spin_text, space_text)) =
-                body.split_once('‖').or_else(|| body.split_once("||"))
-            else {
-                return Err(SpinGroupError::Syntax(format!("[{body}]")));
-            };
-            slots.push((body, spin_text, space_text));
+        let mut slots: Vec<(String, &[SmolStr], &[SmolStr])> = Vec::new();
+        let mut continuous = false;
+        for generator in declared {
+            match generator {
+                SpinGroupGenerator::Pair { spin, space } => slots.push((
+                    format!("{} ‖ {}", spin.join(" "), space.join(" ")),
+                    spin,
+                    space,
+                )),
+                SpinGroupGenerator::RotationsAbout(axis) if axis == "z" => continuous = true,
+                SpinGroupGenerator::RotationsAbout(axis) => {
+                    return Err(SpinGroupError::Syntax(format!(
+                        "spin rotations about {axis}"
+                    )));
+                }
+            }
         }
-        let continuous = text.to_lowercase().contains("spin rotations about z");
         // A hexagonal or trigonal group in any space slot puts every space operation in
         // its basis; a token that names an operation is that operation, not a group.
         // Each group is built once (closing it computes its character table) and kept
@@ -346,7 +351,7 @@ impl SpinGroup {
         let mut groups: std::collections::BTreeMap<&str, PointGroup> = Default::default();
         for token in slots
             .iter()
-            .flat_map(|(_, _, space_text)| space_text.split_whitespace())
+            .flat_map(|(_, _, space)| space.iter().map(SmolStr::as_str))
         {
             let key = normalize(token);
             if !groups.contains_key(token)
@@ -360,7 +365,7 @@ impl SpinGroup {
         let hexagonal_token = |token: &str| hexagonal_operation(&normalize(token)).is_some();
         let space_basis = if slots
             .iter()
-            .flat_map(|(_, _, space_text)| space_text.split_whitespace())
+            .flat_map(|(_, _, space)| space.iter().map(SmolStr::as_str))
             .any(hexagonal_token)
         {
             Basis::Hexagonal
@@ -373,7 +378,7 @@ impl SpinGroup {
         };
         let spin_basis = if slots
             .iter()
-            .flat_map(|(_, spin_text, _)| spin_text.split_whitespace())
+            .flat_map(|(_, spin, _)| spin.iter().map(SmolStr::as_str))
             .any(hexagonal_token)
         {
             Basis::Hexagonal
@@ -396,10 +401,10 @@ impl SpinGroup {
                     Basis::Cartesian => Ok(m),
                 })
             };
-        for (body, spin_text, space_text) in slots {
+        for (body, spin_slot, space_slot) in &slots {
             let mut spin = IDENTITY;
             let mut spin_reversed = false;
-            for token in spin_text.split_whitespace() {
+            for token in spin_slot.iter().map(SmolStr::as_str) {
                 let key = normalize(token);
                 if key == "Ts" {
                     spin = mat_neg(&spin);
@@ -421,7 +426,7 @@ impl SpinGroup {
 
             let mut spaces = vec![IDENTITY];
             let mut antilinear = false;
-            for token in space_text.split_whitespace() {
+            for token in space_slot.iter().map(SmolStr::as_str) {
                 let key = normalize(token);
                 if key == "Tr" {
                     antilinear = !antilinear;
@@ -469,7 +474,7 @@ impl SpinGroup {
             generators.push(SpinGroupElem::new(rotation.0, IDENTITY, false));
         }
         if generators.is_empty() {
-            return Err(SpinGroupError::Syntax(text.trim().to_string()));
+            return Err(SpinGroupError::Syntax(String::new()));
         }
         let mut group = Self::from_generators(name, spin_basis, space_basis, &generators)?;
         group.spin_rotation_order = continuous.then_some(rotation.1);
@@ -1079,8 +1084,25 @@ mod tests {
         vec![(index.to_vec(), q(1))]
     }
 
+    fn parse(name: &str, text: &str) -> Result<SpinGroup, SpinGroupError> {
+        let source = format!("given {name} : spin group generated by {text}\n");
+        let parsed = weyl_syntax::parser::parse(&source, weyl_syntax::FileId(0));
+        let declared = parsed
+            .syntax()
+            .descendants()
+            .into_iter()
+            .find(|n| n.kind() == weyl_syntax::SyntaxKind::SpinGroupDecl)
+            .and_then(|n| weyl_syntax::ast::given(&n));
+        match declared {
+            Some(weyl_syntax::ast::Given::SpinGroup(generators)) => {
+                SpinGroup::declared(name, &generators)
+            }
+            _ => Err(SpinGroupError::Syntax(text.to_string())),
+        }
+    }
+
     fn altermagnet() -> SpinGroup {
-        SpinGroup::parse(
+        parse(
             "𝒢",
             "[E ‖ mmm], [C₂⊥ ‖ C₄z], [𝒯_s C₂⊥ ‖ 𝒯_r], spin rotations about z",
         )
@@ -1109,19 +1131,16 @@ mod tests {
         // 𝒯_s without 𝒯_r would reverse spin linearly; it is rejected, not composed.
         for bad in ["[𝒯_s ‖ E]", "[E ‖ 𝒯_r]", "[𝒯_s C₂x ‖ C₄z]"] {
             assert!(
-                matches!(
-                    SpinGroup::parse("bad", bad),
-                    Err(SpinGroupError::Unphysical(_))
-                ),
+                matches!(parse("bad", bad), Err(SpinGroupError::Unphysical(_))),
                 "{bad}"
             );
         }
         assert!(matches!(
-            SpinGroup::parse("bad", "[E ‖ C₇]"),
+            parse("bad", "[E ‖ C₇]"),
             Err(SpinGroupError::UnknownOperation { slot: "space", .. })
         ));
         assert!(matches!(
-            SpinGroup::parse("bad", "inversion"),
+            parse("bad", "inversion"),
             Err(SpinGroupError::Syntax(_))
         ));
     }
@@ -1178,10 +1197,10 @@ mod tests {
     fn onsager_needs_the_antilinear_element_and_equal_observables() {
         // Without [𝒯_s C₂⊥ ‖ 𝒯_r], and with only a fourfold axis in space, a Hall
         // response is allowed; adding the element forbids it.
-        let linear = SpinGroup::parse("G", "[E ‖ C₄z]").unwrap();
+        let linear = parse("G", "[E ‖ C₄z]").unwrap();
         let hall = vec![(vec![X, Y], q(1)), (vec![Y, X], q(-1))];
         assert!(!linear.forbids(&Quantity::conductivity(), &hall));
-        let with_tr = SpinGroup::parse("G", "[E ‖ C₄z], [𝒯_s C₂x ‖ 𝒯_r]").unwrap();
+        let with_tr = parse("G", "[E ‖ C₄z], [𝒯_s C₂x ‖ 𝒯_r]").unwrap();
         assert!(with_tr.forbids(&Quantity::conductivity(), &hall));
         // The spin Hall conductivity is not constrained by Onsager (a spin current and
         // a charge current are different observables); it survives time reversal.
@@ -1206,7 +1225,7 @@ mod tests {
         };
         // The fourfold stand-in has the invariants of SO(2)_z on spin tensors of rank < 4:
         // Sᶻ; SᶻSᶻ, SˣSˣ + SʸSʸ, SˣSʸ − SʸSˣ.
-        let collinear = SpinGroup::parse("G", "[E ‖ C₄z], spin rotations about z").unwrap();
+        let collinear = parse("G", "[E ‖ C₄z], spin rotations about z").unwrap();
         assert_eq!(collinear.spin_rotation_order, Some(4));
         assert_eq!(collinear.independent_components(&spin_tensor(1)), 1);
         assert_eq!(collinear.independent_components(&spin_tensor(2)), 3);
@@ -1214,7 +1233,7 @@ mod tests {
         // At rank 4, C₄ admits e^{±4iφ} (SˣSˣSˣSˣ + SʸSʸSʸSʸ − …), SO(2) does not.
         assert!(!collinear.decides(&spin_tensor(4)));
         // A hexagonal spin slot puts the stand-in at sixfold order.
-        let hex = SpinGroup::parse("G", "[C₃z ‖ C₃z], spin rotations about z").unwrap();
+        let hex = parse("G", "[C₃z ‖ C₃z], spin rotations about z").unwrap();
         assert_eq!(hex.spin_basis, Basis::Hexagonal);
         assert_eq!(hex.space_basis, Basis::Hexagonal);
         assert_eq!(hex.spin_rotation_order, Some(6));
@@ -1222,19 +1241,19 @@ mod tests {
         assert_eq!(hex.independent_components(&spin_tensor(2)), 3);
         // A threefold spin rotation locked to a threefold space axis: the in-plane spin
         // components rotate with the lattice, so only Sᶻ is a fixed spin vector.
-        let locked = SpinGroup::parse("G", "[C₃z ‖ C₃z]").unwrap();
+        let locked = parse("G", "[C₃z ‖ C₃z]").unwrap();
         assert_eq!(locked.independent_components(&spin_tensor(1)), 1);
         assert!(locked.contains(&SpinGroupElem::new(pg::C3Z_HEX, pg::C3Z_HEX, false)));
         // A sixfold spin axis with a fourfold space axis is fine (separate fibers), but a
         // fourfold spin axis cannot share a fiber with a sixfold one.
-        assert!(SpinGroup::parse("G", "[C₆z ‖ C₄z]").is_ok());
+        assert!(parse("G", "[C₆z ‖ C₄z]").is_ok());
         assert!(matches!(
-            SpinGroup::parse("G", "[C₆z ‖ E], [C₄z ‖ E]"),
+            parse("G", "[C₆z ‖ E], [C₄z ‖ E]"),
             Err(SpinGroupError::MixedBasis(_))
         ));
         // C₂⊥ without the continuous rotations does not say which axis.
         assert!(matches!(
-            SpinGroup::parse("G", "[C₂⊥ ‖ C₄z]"),
+            parse("G", "[C₂⊥ ‖ C₄z]"),
             Err(SpinGroupError::AmbiguousAxis(_))
         ));
     }
@@ -1256,7 +1275,7 @@ mod tests {
         assert_eq!(nonmagnetic.independent_components(&even), 0);
         // Exchange identities: the 𝒯-odd part is symmetric, the 𝒯-even antisymmetric,
         // even with no antilinear element at all.
-        let rotations = SpinGroup::parse("G", "[E ‖ C₄z]").unwrap();
+        let rotations = parse("G", "[E ‖ C₄z]").unwrap();
         assert!(rotations.forbids(&odd, &hall));
         assert!(rotations.forbids(&even, &one(&[X, X])));
         assert!(!rotations.forbids(&even, &hall));
@@ -1409,11 +1428,11 @@ mod tests {
         assert!(d3h.forbids(&rank3, &[(vec![Y, Y, Y], q(1)), (vec![Y, X, X], q(1))]));
         assert_eq!(d3h.independent_components(&rank3), 1);
         // A spin group in the hexagonal basis: a hexagonal space group with spin flips.
-        let g = SpinGroup::parse("G", "[E ‖ 6/mmm], [𝒯_s ‖ 𝒯_r]").unwrap();
+        let g = parse("G", "[E ‖ 6/mmm], [𝒯_s ‖ 𝒯_r]").unwrap();
         assert_eq!((g.order(), g.space_basis), (48, Basis::Hexagonal));
         // A fourfold axis cannot join a hexagonal group.
         assert!(matches!(
-            SpinGroup::parse("bad", "[E ‖ 6/mmm], [E ‖ C₄z]"),
+            parse("bad", "[E ‖ 6/mmm], [E ‖ C₄z]"),
             Err(SpinGroupError::MixedBasis(_))
         ));
         // Nor a Cartesian operation that is no hexagonal isometry: `m_xy` swaps x and y,
@@ -1425,24 +1444,21 @@ mod tests {
             "[E ‖ 6/mmm], [E ‖ 4/mmm]",
         ] {
             assert!(
-                matches!(
-                    SpinGroup::parse("bad", bad),
-                    Err(SpinGroupError::MixedBasis(_))
-                ),
+                matches!(parse("bad", bad), Err(SpinGroupError::MixedBasis(_))),
                 "{bad}"
             );
         }
         // Cartesian operations that preserve the lattice are converted, so redundant
         // generators change nothing: C₂x is C2_100_HEX, mmm the orthohexagonal subgroup.
-        let g = SpinGroup::parse("G", "[E ‖ 6/mmm], [𝒯_s ‖ 𝒯_r m_z], [E ‖ 𝒫 C₂z]").unwrap();
+        let g = parse("G", "[E ‖ 6/mmm], [𝒯_s ‖ 𝒯_r m_z], [E ‖ 𝒫 C₂z]").unwrap();
         assert_eq!(g.space_basis, Basis::Hexagonal);
-        let plain = SpinGroup::parse("G", "[E ‖ 6/mmm]").unwrap();
+        let plain = parse("G", "[E ‖ 6/mmm]").unwrap();
         for redundant in [
             "[E ‖ 6/mmm], [E ‖ C₂x]",
             "[E ‖ C₂x 6/mmm]",
             "[E ‖ 6/mmm], [E ‖ mmm]",
         ] {
-            let g = SpinGroup::parse("G", redundant).unwrap();
+            let g = parse("G", redundant).unwrap();
             assert_eq!(
                 (g.order(), g.space_basis),
                 (plain.order(), Basis::Hexagonal),
@@ -1450,14 +1466,14 @@ mod tests {
             );
         }
         assert!(
-            SpinGroup::parse("G", "[E ‖ 6/mmm]")
+            parse("G", "[E ‖ 6/mmm]")
                 .unwrap()
                 .contains(&SpinGroupElem::new(IDENTITY, pg::C2_100_HEX, false))
         );
         // A token naming an operation is that operation, and a spin slot names no
         // space group: neither moves the space fiber into the hexagonal basis.
         for cartesian in ["[E ‖ C3]", "[C3 ‖ C₂z]"] {
-            let g = SpinGroup::parse("G", cartesian).unwrap();
+            let g = parse("G", cartesian).unwrap();
             assert_eq!(g.space_basis, Basis::Cartesian, "{cartesian}");
         }
     }

@@ -38,6 +38,10 @@ fn is_weyl_ident_continue(c: char) -> bool {
         // Keep `_` separate so subscript syntax (`A_v`, `d_i`, `H_eff`) is parsed uniformly.
         return false;
     }
+    if c == '·' {
+        // The product sign is `XID_Continue`; `S·S` is a product of two names.
+        return false;
+    }
     if superscript_char_to_ascii(c).is_some() || subscript_char_to_ascii(c).is_some() {
         return false;
     }
@@ -371,8 +375,11 @@ pub fn lex(src: &str) -> Vec<LexToken<'_>> {
         // 11. Identifiers & keywords
         if is_weyl_ident_start(first) {
             // Proper name of the group-cohomology fixed point in the surface grammar.
-            if src[start..].starts_with("Levin–Gu") {
-                pos += "Levin–Gu".len();
+            if let Some(name) = ["Levin–Gu", "Levin-Gu"]
+                .into_iter()
+                .find(|name| src[start..].starts_with(name))
+            {
+                pos += name.len();
             } else {
                 pos += first.len_utf8();
             }

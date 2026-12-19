@@ -19,8 +19,8 @@ use weyl_types::{
 
 use super::Elaborator;
 use crate::hir::{
-    CompIdx, ConservedSummary, DefineDecl, DomainExpr, Expr, ExprId, FamilyTemplates,
-    GivenIdentity, Item, ScalarExpr,
+    CompIdx, CondensationPlace, ConservedSummary, DefineDecl, DomainExpr, Expr, ExprId,
+    FamilyTemplates, GivenIdentity, Item, PointValue, ScalarExpr,
 };
 use crate::lattice::{BOTTOM, BULK, Lattice, TOP, extents};
 use crate::query::{self, grade_elems};
@@ -32,7 +32,7 @@ pub(super) type FamilyDef = FamilyTemplates;
 pub(super) struct DeferredCondense {
     pub boundary: SmolStr,
     pub anyons: Vec<SmolStr>,
-    pub at_point: String,
+    pub place: Option<CondensationPlace>,
     pub span: Span,
 }
 
@@ -55,40 +55,6 @@ impl CoeffAt {
     }
 }
 
-/// Parse `at x = 0, κ₁ = κ₂ = 0` into `parameter -> is zero`. Values that are not numbers
-/// leave their parameters unpinned.
-fn parse_point(at_point: &str) -> FxHashMap<SmolStr, bool> {
-    let mut point = FxHashMap::default();
-    let body = at_point.trim();
-    let body = body.strip_prefix("at").unwrap_or(body);
-    for part in body.split(',') {
-        let pieces: Vec<&str> = part.split('=').map(str::trim).collect();
-        let Some((value, names)) = pieces.split_last() else {
-            continue;
-        };
-        if names.is_empty() {
-            continue;
-        }
-        let unsigned = value.trim_start_matches(['-', '−', '+']).trim();
-        let is_zero = if let Some((num, den)) = unsigned.split_once('/') {
-            match (num.trim().parse::<f64>(), den.trim().parse::<f64>()) {
-                (Ok(n), Ok(d)) if d != 0.0 => Some(n == 0.0),
-                _ => None,
-            }
-        } else {
-            unsigned.parse::<f64>().ok().map(|v| v == 0.0)
-        };
-        if let Some(is_zero) = is_zero {
-            for name in names {
-                if !name.is_empty() {
-                    point.insert(SmolStr::new(name), is_zero);
-                }
-            }
-        }
-    }
-    point
-}
-
 impl Elaborator {
     // =========================================================================
     // Stage 2: structure expansion
@@ -102,8 +68,8 @@ impl Elaborator {
             .iter()
             .filter_map(|(id, item)| match item {
                 Item::Given(decl) => match &decl.identity {
-                    crate::hir::GivenIdentity::TopoOrder { group_name, .. } => {
-                        Some((id, group_name.clone()))
+                    crate::hir::GivenIdentity::TopoOrder { group, .. } => {
+                        Some((id, GivenIdentity::topo_group_name(group)))
                     }
                     _ => None,
                 },
@@ -342,14 +308,9 @@ impl Elaborator {
                 .get(&id)
                 .copied()
                 .unwrap_or(Span::dummy());
-            for (anyon, rhs) in excitations {
-                let words: Vec<&str> = rhs.split_whitespace().collect();
-                for alt in words.split(|w| *w == "or") {
-                    let joined: String = alt.concat();
-                    let fam = joined.split('=').next().unwrap_or("").trim();
-                    if !fam.is_empty() {
-                        labelled.push((anyon.clone(), SmolStr::new(fam), span));
-                    }
+            for excitation in excitations {
+                for detector in &excitation.detectors {
+                    labelled.push((excitation.anyon.clone(), detector.family.clone(), span));
                 }
             }
         }
@@ -1177,14 +1138,18 @@ impl Elaborator {
 
         // `at <point> in K` / `at fixed point of K` state the claim about Hamiltonian `K`.
         let default_ham = query::model_hamiltonian(&self.module).unwrap_or_default();
-        let at_text = claim.at_point.trim();
-        let at_text = at_text.strip_prefix("at").map(str::trim).unwrap_or(at_text);
-        let (point_text, scoped) = if let Some(name) = at_text.strip_prefix("fixed point of ") {
-            (String::new(), Some(SmolStr::new(name.trim())))
-        } else if let Some((point, name)) = at_text.rsplit_once(" in ") {
-            (point.to_string(), Some(SmolStr::new(name.trim())))
-        } else {
-            (at_text.to_string(), None)
+        let mut point: FxHashMap<SmolStr, bool> = FxHashMap::default();
+        let scoped = match &claim.place {
+            Some(CondensationPlace::FixedPoint(name)) => Some(name.clone()),
+            Some(CondensationPlace::Point { point: at, within }) => {
+                for (name, value) in at {
+                    if let PointValue::Exact(value) = value {
+                        point.insert(name.clone(), value.is_zero());
+                    }
+                }
+                within.clone()
+            }
+            None => None,
         };
         let ham = scoped.clone().unwrap_or_else(|| default_ham.clone());
         // Only a statement about the model's own Hamiltonian refines later charge checks.
@@ -1214,7 +1179,6 @@ impl Elaborator {
 
         // Evaluate each coefficient at θ and combine signed coefficients of identical
         // stabilizers so cancelled terms such as `H₀ - H₀` do not stay active.
-        let point = parse_point(&point_text);
         let mut active_by_key: Vec<(String, ActivePatchTerm, Option<crate::sir::ParamPoly>)> =
             Vec::new();
         for term in &terms {

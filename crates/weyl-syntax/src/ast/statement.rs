@@ -1,0 +1,909 @@
+//! Typed views of the derivation statements.
+
+use smol_str::SmolStr;
+
+use super::term::{Term, term};
+use super::{
+    GroupExpr, IndexBinding, Number, group_expr, group_exprs, has, index_bindings, is_word, name,
+    names, node, nodes, number, spelled, tokens,
+};
+use crate::cst::{SyntaxKind, SyntaxNode};
+use crate::token::{TokenKind, decode_superscript};
+
+/// `κ₁ = κ₂ = 0`: the names set and the value they are set to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Assignment {
+    pub names: Vec<SmolStr>,
+    pub value: Number,
+}
+
+pub(super) fn assignments(parent: &SyntaxNode) -> Vec<Assignment> {
+    nodes(parent, SyntaxKind::Assignment)
+        .iter()
+        .filter_map(|assignment| {
+            Some(Assignment {
+                names: names(assignment),
+                value: number(&node(assignment, SyntaxKind::NumberLit)?),
+            })
+        })
+        .collect()
+}
+
+fn point(parent: &SyntaxNode) -> Option<Vec<Assignment>> {
+    node(parent, SyntaxKind::AtClause).map(|clause| assignments(&clause))
+}
+
+/// `units ℏ = k_B = 1`.
+pub fn units(stmt: &SyntaxNode) -> Option<Vec<Assignment>> {
+    node(stmt, SyntaxKind::UnitList).map(|list| assignments(&list))
+}
+
+/// The order a series is kept to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Truncation {
+    /// `O(x¹⁵)`: the remainder order in one variable; `None` when the power is not a
+    /// positive whole number.
+    Remainder {
+        variable: SmolStr,
+        order: Option<u32>,
+    },
+    /// `total order 4 in (t, δ)`: the kept total order.
+    Total {
+        variables: Vec<SmolStr>,
+        order: Option<u32>,
+    },
+}
+
+fn exponent(power: &SyntaxNode) -> Option<i32> {
+    let parts = tokens(power);
+    if let [superscript] = parts.as_slice()
+        && superscript.kind() == TokenKind::Superscript
+    {
+        return decode_superscript(superscript.text())
+            .replace('\u{2212}', "-")
+            .parse()
+            .ok();
+    }
+    let magnitude: i32 = parts
+        .iter()
+        .find(|t| t.kind() == TokenKind::Number)?
+        .text()
+        .parse()
+        .ok()?;
+    Some(if parts.iter().any(|t| t.kind() == TokenKind::Minus) {
+        -magnitude
+    } else {
+        magnitude
+    })
+}
+
+fn truncation(parent: &SyntaxNode) -> Option<Truncation> {
+    if let Some(bound) = node(parent, SyntaxKind::OrderBound) {
+        return Some(Truncation::Remainder {
+            variable: name(&bound)?,
+            order: match node(&bound, SyntaxKind::Power) {
+                Some(power) => exponent(&power).and_then(|n| u32::try_from(n).ok()),
+                None => Some(1),
+            },
+        });
+    }
+    let total = node(parent, SyntaxKind::TotalOrder)?;
+    Some(Truncation::Total {
+        variables: names(&total),
+        order: node(&total, SyntaxKind::NumberLit).and_then(|n| spelled(&n).parse().ok()),
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpansionMethod {
+    Pcut,
+    SchriefferWolff,
+}
+
+/// `to O(x¹⁵) at κ₁ = 1/100`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpandSpec {
+    pub truncation: Truncation,
+    pub point: Option<Vec<Assignment>>,
+    pub node: SyntaxNode,
+}
+
+/// The sector an expansion is restricted to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SectorChoice {
+    /// `in the sector Low`.
+    Named(SmolStr),
+    /// `in the sector where every conserved A, B equals +1`.
+    Conserved {
+        charges: Vec<SmolStr>,
+        value: Number,
+    },
+}
+
+/// `expand H_eff ≔ pCUT of H around H₀ …`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Expansion {
+    pub name: SmolStr,
+    pub method: ExpansionMethod,
+    /// The expanded operator and the unperturbed one; `None` where the expression did
+    /// not parse.
+    pub target: Option<SyntaxNode>,
+    pub around: Option<SyntaxNode>,
+    pub specs: Vec<ExpandSpec>,
+    pub sector: Option<SectorChoice>,
+}
+
+fn operand(operand: &SyntaxNode) -> Option<SyntaxNode> {
+    operand
+        .children()
+        .into_iter()
+        .find(|n| n.kind() != SyntaxKind::ErrorNode)
+}
+
+pub fn expansion(stmt: &SyntaxNode) -> Option<Expansion> {
+    let expansion = node(stmt, SyntaxKind::Expansion)?;
+    let method = node(&expansion, SyntaxKind::Method)?;
+    let operands = nodes(&expansion, SyntaxKind::Operand);
+    let [target, around] = operands.as_slice() else {
+        return None;
+    };
+    Some(Expansion {
+        name: name(&expansion)?,
+        method: if has(&method, "pCUT") {
+            ExpansionMethod::Pcut
+        } else {
+            ExpansionMethod::SchriefferWolff
+        },
+        target: operand(target),
+        around: operand(around),
+        specs: nodes(&expansion, SyntaxKind::ExpandSpec)
+            .into_iter()
+            .filter_map(|spec| {
+                Some(ExpandSpec {
+                    truncation: truncation(&spec)?,
+                    point: point(&spec),
+                    node: spec,
+                })
+            })
+            .collect(),
+        sector: node(&expansion, SyntaxKind::SectorClause).and_then(|clause| {
+            Some(if has(&clause, "where") {
+                SectorChoice::Conserved {
+                    charges: names(&clause),
+                    value: number(&node(&clause, SyntaxKind::NumberLit)?),
+                }
+            } else {
+                SectorChoice::Named(name(&clause)?)
+            })
+        }),
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EstimateMethod {
+    DlogPade,
+}
+
+/// `estimate (x_c, zν) from Δ at J = 1 by dlog-Padé in x`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Estimation {
+    pub targets: Vec<SmolStr>,
+    pub source: SmolStr,
+    pub point: Option<Vec<Assignment>>,
+    pub method: EstimateMethod,
+    pub variable: Option<SmolStr>,
+}
+
+pub fn estimation(stmt: &SyntaxNode) -> Option<Estimation> {
+    let estimation = node(stmt, SyntaxKind::Estimation)?;
+    let mut named = names(&estimation).into_iter();
+    Some(Estimation {
+        targets: names(&node(&estimation, SyntaxKind::TargetList)?),
+        source: named.next()?,
+        point: point(&estimation),
+        method: EstimateMethod::DlogPade,
+        variable: named.next(),
+    })
+}
+
+/// The value a sector fixes a symmetry at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SectorValue {
+    Pi,
+    Number(Number),
+}
+
+/// `vacuum sector (k = 0, W_e^top = +1)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComparedSector {
+    /// The one-particle sector, rather than the vacuum sector.
+    pub particle: bool,
+    /// Each stated momentum; `None` for a bare `k`.
+    pub momenta: Vec<Option<SectorValue>>,
+    /// The symmetries the sector fixes, with the stated eigenvalues.
+    pub symmetries: Vec<(SmolStr, SectorValue)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Precision {
+    F64,
+    DoubleDouble,
+}
+
+/// What a `compare` statement compares with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reference {
+    ExactSpectrum,
+    ExactDiagonalization {
+        point: Option<Vec<Assignment>>,
+        sizes: Vec<Assignment>,
+        sectors: Vec<ComparedSector>,
+        precision: Option<Precision>,
+    },
+    FreeFermions {
+        point: Option<Vec<Assignment>>,
+    },
+    /// A method named in words: `quantum Monte Carlo at β = 20`.
+    Method {
+        words: Vec<SmolStr>,
+        point: Option<Vec<Assignment>>,
+    },
+}
+
+/// `compare H_eff through total order 10 with …`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Comparison {
+    pub target: SmolStr,
+    /// The order after `through`, as written.
+    pub order: Option<SmolStr>,
+    pub reference: Reference,
+}
+
+fn sector_value(entry: &SyntaxNode) -> Option<SectorValue> {
+    match node(entry, SyntaxKind::NumberLit) {
+        Some(value) => Some(SectorValue::Number(number(&value))),
+        None => tokens(entry)
+            .iter()
+            .any(|t| t.kind() == TokenKind::Eq)
+            .then_some(SectorValue::Pi),
+    }
+}
+
+fn compared_sector(sector: &SyntaxNode) -> ComparedSector {
+    ComparedSector {
+        particle: has(sector, "particle"),
+        momenta: nodes(sector, SyntaxKind::MomentumEntry)
+            .iter()
+            .map(sector_value)
+            .collect(),
+        symmetries: nodes(sector, SyntaxKind::SectorEntry)
+            .iter()
+            .filter_map(|entry| Some((name(entry)?, sector_value(entry)?)))
+            .collect(),
+    }
+}
+
+pub fn comparison(stmt: &SyntaxNode) -> Option<Comparison> {
+    let comparison = stmt.children().into_iter().find(|n| {
+        matches!(
+            n.kind(),
+            SyntaxKind::SpectrumComparison
+                | SyntaxKind::DiagonalizationComparison
+                | SyntaxKind::FreeFermionComparison
+                | SyntaxKind::MethodComparison
+        )
+    })?;
+    let reference = match comparison.kind() {
+        SyntaxKind::SpectrumComparison => Reference::ExactSpectrum,
+        SyntaxKind::DiagonalizationComparison => Reference::ExactDiagonalization {
+            point: point(&comparison),
+            sizes: node(&comparison, SyntaxKind::SizeClause)
+                .map(|clause| assignments(&clause))
+                .unwrap_or_default(),
+            sectors: nodes(&comparison, SyntaxKind::ComparedSector)
+                .iter()
+                .map(compared_sector)
+                .collect(),
+            precision: node(&comparison, SyntaxKind::PrecisionClause).map(|clause| {
+                if has(&clause, "f64") {
+                    Precision::F64
+                } else {
+                    Precision::DoubleDouble
+                }
+            }),
+        },
+        SyntaxKind::FreeFermionComparison => Reference::FreeFermions {
+            point: point(&comparison),
+        },
+        _ => Reference::Method {
+            words: tokens(&node(&comparison, SyntaxKind::Method)?)
+                .iter()
+                .map(|t| SmolStr::new(t.text()))
+                .collect(),
+            point: point(&comparison),
+        },
+    };
+    Some(Comparison {
+        target: name(&comparison)?,
+        order: node(&comparison, SyntaxKind::ThroughClause)
+            .and_then(|clause| node(&clause, SyntaxKind::NumberLit))
+            .map(|n| spelled(&n)),
+        reference,
+    })
+}
+
+/// `2.5 × 10⁻⁴ eV/atom`: `mantissa × 10^exponent` in `unit`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Threshold {
+    /// The decimal before the power of ten; `None` for a bare power (`10⁻³`).
+    pub mantissa: Option<SmolStr>,
+    /// The power of ten; `None` when it is not a whole number.
+    pub exponent: Option<i32>,
+    pub unit: Option<SmolStr>,
+}
+
+fn threshold(gate: &SyntaxNode) -> Option<Threshold> {
+    let written = node(gate, SyntaxKind::Threshold)?;
+    let parts = tokens(&written);
+    let unit = node(gate, SyntaxKind::Unit).map(|unit| spelled(&unit));
+    let first = SmolStr::new(parts.first()?.text());
+    if let Some(power) = node(&written, SyntaxKind::Power) {
+        return Some(Threshold {
+            mantissa: (parts.len() > 1).then_some(first),
+            exponent: exponent(&power),
+            unit,
+        });
+    }
+    let Some(marker) = parts.get(1) else {
+        return Some(Threshold {
+            mantissa: Some(first),
+            exponent: Some(0),
+            unit,
+        });
+    };
+    let digits = &marker.text()[1..];
+    let exponent = if digits.is_empty() {
+        parts
+            .last()
+            .and_then(|t| t.text().parse::<i32>().ok())
+            .map(|n| {
+                if parts.iter().any(|t| t.kind() == TokenKind::Minus) {
+                    -n
+                } else {
+                    n
+                }
+            })
+    } else {
+        digits.parse().ok()
+    };
+    Some(Threshold {
+        mantissa: Some(first),
+        exponent,
+        unit,
+    })
+}
+
+/// What runs when an uncertainty gate does not hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fallback {
+    ExpandHigherOrder,
+    ExactSolver,
+    Named(SmolStr),
+}
+
+/// A `require` gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Gate {
+    /// `Δ known to O(x¹¹)`.
+    Known {
+        target: SmolStr,
+        truncation: Truncation,
+    },
+    /// `uncertainty of x_c at J = 1 < 10⁻³ otherwise expand to higher order`.
+    Uncertainty {
+        target: SmolStr,
+        /// For a Cartesian component `F_x`: the vector `F` and the axis, counted from 0.
+        component: Option<(SmolStr, u8)>,
+        point: Option<Vec<Assignment>>,
+        threshold: Threshold,
+        fallback: Option<Fallback>,
+    },
+}
+
+pub fn gate(stmt: &SyntaxNode) -> Option<Gate> {
+    if let Some(known) = node(stmt, SyntaxKind::KnownGate) {
+        return Some(Gate::Known {
+            target: name(&known)?,
+            truncation: truncation(&known)?,
+        });
+    }
+    let gate = node(stmt, SyntaxKind::UncertaintyGate)?;
+    let target = name(&gate)?;
+    let component = target.rsplit_once('_').and_then(|(vector, axis)| {
+        let axis = ["x", "y", "z"].iter().position(|a| *a == axis)?;
+        Some((SmolStr::new(vector), axis as u8))
+    });
+    Some(Gate::Uncertainty {
+        target,
+        component,
+        point: point(&gate),
+        threshold: threshold(&gate)?,
+        fallback: node(&gate, SyntaxKind::Fallback).map(|fallback| {
+            let words = tokens(&fallback);
+            if words.first().is_some_and(|t| is_word(t, "expand")) {
+                Fallback::ExpandHigherOrder
+            } else if words.first().is_some_and(|t| is_word(t, "switch")) {
+                Fallback::ExactSolver
+            } else {
+                Fallback::Named(spelled(&fallback))
+            }
+        }),
+    })
+}
+
+/// `LHS = RHS`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Equation {
+    pub lhs: Term,
+    pub rhs: Term,
+    /// The equation as written, on one line.
+    pub text: String,
+}
+
+fn equations(parent: &SyntaxNode) -> Vec<Equation> {
+    nodes(parent, SyntaxKind::Equation)
+        .iter()
+        .filter_map(|equation| {
+            let sides = nodes(equation, SyntaxKind::Operand);
+            let [lhs, rhs] = sides.as_slice() else {
+                return None;
+            };
+            Some(Equation {
+                lhs: term(lhs),
+                rhs: term(rhs),
+                text: on_one_line(equation),
+            })
+        })
+        .collect()
+}
+
+/// What a bound group name ranges over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Range {
+    /// `G = S₃`.
+    One(GroupExpr),
+    /// `G ∈ {ℤ₂, S₃}`.
+    AnyOf(Vec<GroupExpr>),
+    /// `K ∈ subgroups(S₃)`.
+    SubgroupsOf(GroupExpr),
+}
+
+/// `G = S₃`, `G ∈ {ℤ₂, S₃}`, `K ∈ subgroups(S₃)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Binding {
+    pub name: SmolStr,
+    pub range: Range,
+}
+
+fn binding(binding: &SyntaxNode) -> Option<Binding> {
+    let range = if let Some(subgroups) = node(binding, SyntaxKind::SubgroupsOf) {
+        Range::SubgroupsOf(group_expr(&subgroups)?)
+    } else if tokens(binding).iter().any(|t| t.kind() == TokenKind::Eq) {
+        Range::One(group_expr(binding)?)
+    } else {
+        Range::AnyOf(group_exprs(binding))
+    };
+    Some(Binding {
+        name: name(binding)?,
+        range,
+    })
+}
+
+fn bindings(parent: &SyntaxNode) -> Vec<Binding> {
+    node(parent, SyntaxKind::InstanceClause)
+        .map(|clause| {
+            nodes(&clause, SyntaxKind::Binding)
+                .iter()
+                .filter_map(binding)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// One generator of the group a solution set is taken modulo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Generator {
+    /// `K`: a declared group or subgroup, acting by its own action.
+    Named(SmolStr),
+    /// `a ↦ −S[a]`.
+    Map {
+        variable: SmolStr,
+        image: Term,
+        /// The generator as written, on one line.
+        text: String,
+    },
+}
+
+/// `modulo K`, `modulo ⟨K, a ↦ −S[a]⟩`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Modulo {
+    /// The clause as written after `modulo`, on one line.
+    pub text: String,
+    /// Whether the clause is written without `⟨…⟩`.
+    pub bare: bool,
+    pub generators: Vec<Generator>,
+}
+
+fn on_one_line(node: &SyntaxNode) -> String {
+    node.trimmed_text()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `for a such that a a = a, S[a] = a modulo G for G ∈ {ℤ₂, S₃}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EquationSystem {
+    pub unknown: SmolStr,
+    pub equations: Vec<Equation>,
+    pub modulo: Option<Modulo>,
+    pub instances: Vec<Binding>,
+}
+
+pub fn equation_system(stmt: &SyntaxNode) -> Option<EquationSystem> {
+    let system = node(stmt, SyntaxKind::EquationSystem)?;
+    let modulo = node(&system, SyntaxKind::ModuloClause).map(|clause| {
+        let written = on_one_line(&clause);
+        Modulo {
+            text: written
+                .strip_prefix("modulo")
+                .unwrap_or(&written)
+                .trim()
+                .to_string(),
+            bare: !tokens(&clause)
+                .iter()
+                .any(|t| t.kind() == TokenKind::LAngle),
+            generators: nodes(&clause, SyntaxKind::Generator)
+                .iter()
+                .filter_map(|generator| {
+                    let variable = name(generator)?;
+                    Some(match node(generator, SyntaxKind::Operand) {
+                        Some(image) => Generator::Map {
+                            variable,
+                            image: term(&image),
+                            text: on_one_line(generator),
+                        },
+                        None => Generator::Named(variable),
+                    })
+                })
+                .collect(),
+        }
+    });
+    Some(EquationSystem {
+        unknown: name(&system)?,
+        equations: equations(&system),
+        modulo,
+        instances: bindings(&system),
+    })
+}
+
+/// `check all claims [for G = S₃, K ∈ subgroups(S₃)]`: the instances named.
+pub fn claim_check(stmt: &SyntaxNode) -> Option<Vec<Binding>> {
+    node(stmt, SyntaxKind::ClaimCheck).map(|check| bindings(&check))
+}
+
+/// What a parameter of a theorem ranges over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParameterKind {
+    FiniteGroup,
+    SubgroupOf(SmolStr),
+    AbelianSubgroupOf(SmolStr),
+    /// `2-cocycle on H valued in U(1)`.
+    Cocycle(SmolStr),
+    FusionCategory,
+    Topo,
+    LagAlg(SmolStr),
+}
+
+/// `G : finite group`; a bare `G` takes the kind of its declaration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Parameter {
+    pub name: SmolStr,
+    pub kind: Option<ParameterKind>,
+}
+
+fn parameter_kind(kind: &SyntaxNode) -> Option<ParameterKind> {
+    let words = tokens(kind);
+    let of = || name(kind);
+    let first = words.first()?;
+    Some(if is_word(first, "finite") {
+        ParameterKind::FiniteGroup
+    } else if is_word(first, "subgroup") {
+        ParameterKind::SubgroupOf(of()?)
+    } else if is_word(first, "abelian") {
+        ParameterKind::AbelianSubgroupOf(of()?)
+    } else if is_word(first, "fusion") {
+        ParameterKind::FusionCategory
+    } else if is_word(first, "Topo") || is_word(first, "modular") {
+        ParameterKind::Topo
+    } else if is_word(first, "LagAlg") || is_word(first, "Lagrangian") {
+        ParameterKind::LagAlg(of()?)
+    } else {
+        ParameterKind::Cocycle(of()?)
+    })
+}
+
+fn parameters(parent: &SyntaxNode) -> Vec<Parameter> {
+    nodes(parent, SyntaxKind::Parameter)
+        .iter()
+        .filter_map(|parameter| {
+            Some(Parameter {
+                name: name(parameter)?,
+                kind: match node(parameter, SyntaxKind::ParameterKind) {
+                    Some(kind) => Some(parameter_kind(&kind)?),
+                    None => None,
+                },
+            })
+        })
+        .collect()
+}
+
+/// An expression of a definition or claim: its node, and what it says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Written {
+    /// `None` where the expression did not parse.
+    pub node: Option<SyntaxNode>,
+    pub term: Term,
+}
+
+pub(super) fn written(slot: &SyntaxNode) -> Written {
+    Written {
+        node: operand(slot),
+        term: term(slot),
+    }
+}
+
+pub(super) fn all_written(parent: &SyntaxNode) -> Vec<Written> {
+    nodes(parent, SyntaxKind::Operand)
+        .iter()
+        .map(written)
+        .collect()
+}
+
+/// `H³(G, U(1))`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cohomology {
+    pub degree: i32,
+    pub group: GroupExpr,
+}
+
+pub(super) fn cohomology(parent: &SyntaxNode) -> Option<Cohomology> {
+    Some(Cohomology {
+        degree: exponent(&node(parent, SyntaxKind::Power)?)?,
+        group: group_expr(parent)?,
+    })
+}
+
+/// What a definition gives its names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DefinitionBody {
+    Expression(Written),
+    /// `projector onto holonomy(∂p) = 1`.
+    Projector {
+        onto: Written,
+        value: Written,
+    },
+    /// `one-particle dispersion of H_eff`.
+    Dispersion {
+        of: SmolStr,
+    },
+    /// `generator 1 of H³(G, U(1))`, or the trivial class `0 of H³(G, U(1))`.
+    Cocycle {
+        generator: Option<SmolStr>,
+        cohomology: Cohomology,
+    },
+    /// `trivialization of ω on K`.
+    Trivialization {
+        cocycle: SmolStr,
+        on: SmolStr,
+    },
+    /// `LUCircuit([H(0)]; [CNOT(0, 1)])`: the gates of each layer.
+    Circuit {
+        layers: Vec<Vec<Term>>,
+    },
+}
+
+/// `[define] A_v [, O] ≔ BODY [for v ∈ vertices(Λ)]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Definition {
+    pub heads: Vec<Written>,
+    pub body: DefinitionBody,
+    pub family: Option<IndexBinding>,
+}
+
+pub fn definition(stmt: &SyntaxNode) -> Option<Definition> {
+    let production = stmt.children().into_iter().next()?;
+    let operands = all_written(&production);
+    let sign = production
+        .significant_children()
+        .iter()
+        .position(|e| e.as_token().is_some_and(|t| t.kind() == TokenKind::ColonEq))?;
+    let heads = production.significant_children()[..sign]
+        .iter()
+        .filter(|e| e.as_node().is_some_and(|n| n.kind() == SyntaxKind::Operand))
+        .count();
+    let (heads, rest) = operands.split_at(heads);
+    let named = names(&production);
+    let body = match (production.kind(), rest, named.as_slice()) {
+        (SyntaxKind::Definition, [body], _) => DefinitionBody::Expression(body.clone()),
+        (SyntaxKind::ProjectorDefinition, [onto, value], _) => DefinitionBody::Projector {
+            onto: onto.clone(),
+            value: value.clone(),
+        },
+        (SyntaxKind::DispersionDefinition, _, [of]) => {
+            DefinitionBody::Dispersion { of: of.clone() }
+        }
+        (SyntaxKind::CocycleDefinition, _, _) => DefinitionBody::Cocycle {
+            generator: has(&production, "generator")
+                .then(|| node(&production, SyntaxKind::NumberLit).map(|n| spelled(&n)))
+                .flatten(),
+            cohomology: cohomology(&production)?,
+        },
+        (SyntaxKind::TrivializationDefinition, _, [cocycle, on]) => {
+            DefinitionBody::Trivialization {
+                cocycle: cocycle.clone(),
+                on: on.clone(),
+            }
+        }
+        (SyntaxKind::CircuitDefinition, _, _) => DefinitionBody::Circuit {
+            layers: nodes(&production, SyntaxKind::CircuitLayer)
+                .iter()
+                .map(|layer| nodes(layer, SyntaxKind::Operand).iter().map(term).collect())
+                .collect(),
+        },
+        _ => return None,
+    };
+    Some(Definition {
+        heads: heads.to_vec(),
+        body,
+        family: node(&production, SyntaxKind::ForClause)
+            .and_then(|family| index_bindings(&family).into_iter().next()),
+    })
+}
+
+/// `claim for all g, h ∈ G with g h = h g : S[F[g, h]] = F[g, h] and …`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TheoremClaim {
+    /// The element names quantified over, and the group they are taken from.
+    pub elements: Option<(Vec<SmolStr>, SmolStr)>,
+    pub hypotheses: Vec<Equation>,
+    pub conclusions: Vec<Equation>,
+}
+
+/// How a theorem is to be established.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Proof {
+    /// `prove automatically [within 2 h]`; the budget in minutes, saturating.
+    Automatic { minutes: Option<u64> },
+    /// `by axiom cite("…")`.
+    Axiom { cite: SmolStr },
+    /// `by lean "path/Proof.lean"`.
+    Lean { path: SmolStr },
+}
+
+/// One clause of a theorem.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Clause {
+    Quantifier(Vec<Parameter>),
+    Definition {
+        name: SmolStr,
+        value: Term,
+    },
+    Claim(TheoremClaim),
+    Proof(Proof),
+    /// `falsify on G ∈ {S₃, D₄}`.
+    Falsify(Binding),
+}
+
+/// A theorem: its name and its clauses in the order written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Theorem {
+    pub name: Option<SmolStr>,
+    pub clauses: Vec<Clause>,
+}
+
+fn quoted(parent: &SyntaxNode) -> Option<SmolStr> {
+    let literal = node(parent, SyntaxKind::StringLit)?;
+    Some(literal.trimmed_text().trim_matches('"').into())
+}
+
+fn falsify(clause: &SyntaxNode) -> Option<Clause> {
+    node(clause, SyntaxKind::Binding)
+        .as_ref()
+        .and_then(binding)
+        .map(Clause::Falsify)
+}
+
+fn clauses(clause: &SyntaxNode, out: &mut Vec<Clause>) -> Option<()> {
+    match clause.kind() {
+        SyntaxKind::Quantifier => out.push(Clause::Quantifier(parameters(clause))),
+        SyntaxKind::QuantifiedStatement => {
+            out.push(Clause::Quantifier(parameters(clause)));
+            out.push(Clause::Claim(TheoremClaim {
+                elements: None,
+                hypotheses: Vec::new(),
+                conclusions: equations(clause),
+            }));
+            if let Some(inner) = node(clause, SyntaxKind::FalsifyClause) {
+                out.push(falsify(&inner)?);
+            }
+        }
+        SyntaxKind::TheoremDefinition => out.push(Clause::Definition {
+            name: name(clause)?,
+            value: term(&node(clause, SyntaxKind::Operand)?),
+        }),
+        SyntaxKind::TheoremClaim => {
+            let elements = match node(clause, SyntaxKind::ElementQuantifier) {
+                Some(quantifier) => {
+                    let mut all = names(&quantifier);
+                    let group = all.pop()?;
+                    Some((all, group))
+                }
+                None => None,
+            };
+            out.push(Clause::Claim(TheoremClaim {
+                elements,
+                hypotheses: node(clause, SyntaxKind::Hypotheses)
+                    .map(|hypotheses| equations(&hypotheses))
+                    .unwrap_or_default(),
+                conclusions: equations(clause),
+            }));
+        }
+        SyntaxKind::AutomaticProof => {
+            let minutes = match node(clause, SyntaxKind::Budget) {
+                Some(budget) => {
+                    let amount: u64 = spelled(&node(&budget, SyntaxKind::NumberLit)?)
+                        .parse()
+                        .unwrap_or(u64::MAX);
+                    let unit = spelled(&node(&budget, SyntaxKind::Unit)?);
+                    let per = if unit.starts_with('h') { 60 } else { 1 };
+                    Some(amount.saturating_mul(per))
+                }
+                None => None,
+            };
+            out.push(Clause::Proof(Proof::Automatic { minutes }));
+        }
+        SyntaxKind::AxiomProof => out.push(Clause::Proof(Proof::Axiom {
+            cite: quoted(clause)?,
+        })),
+        SyntaxKind::LeanProof => out.push(Clause::Proof(Proof::Lean {
+            path: quoted(clause)?,
+        })),
+        SyntaxKind::FalsifyClause => out.push(falsify(clause)?),
+        _ => {}
+    }
+    Some(())
+}
+
+/// The theorem a `theorem` statement says; `None` when a clause matched no production.
+pub fn theorem(stmt: &SyntaxNode) -> Option<Theorem> {
+    if stmt.kind() != SyntaxKind::TheoremStmt {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut name = None;
+    for element in stmt.significant_children() {
+        match element {
+            crate::cst::SyntaxElement::Node(child) if child.kind() == SyntaxKind::NameRef => {
+                name = Some(spelled(&child));
+            }
+            crate::cst::SyntaxElement::Node(child) => clauses(&child, &mut out)?,
+            crate::cst::SyntaxElement::Token(token) => {
+                if !matches!(token.kind(), TokenKind::KwTheorem | TokenKind::Colon) {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(Theorem { name, clauses: out })
+}

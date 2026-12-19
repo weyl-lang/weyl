@@ -11,11 +11,13 @@ use smol_str::SmolStr;
 use weyl_canonical::{CRational, PauliAxis};
 use weyl_num::Rational;
 use weyl_syntax::Span;
+pub use weyl_syntax::ast::term::{Binder, Operator, Relation, Script, Term};
 use weyl_types::{
     EpiKind, EpiMethod, EpiSource, Err, Kind, LatticeHarmonic, Trunc, TypeInterner, Typed,
 };
 
 use crate::arena::{Arena, Idx};
+use crate::lattice::Extent;
 
 pub type ItemId = Idx<Item>;
 pub type ExprId = Idx<Expr>;
@@ -38,6 +40,22 @@ pub struct SymbolInfo {
     pub is_integer_param: bool,
     pub is_real_param: bool,
     pub boundary_termination: Option<BoundaryTermination>,
+}
+
+/// A lattice direction: `x` runs around the circumference, `y` along the height.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Axis {
+    X,
+    Y,
+}
+
+impl std::fmt::Display for Axis {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::X => "x",
+            Self::Y => "y",
+        })
+    }
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -338,6 +356,10 @@ pub struct HirModule {
     /// Finite-group operators, claims and their normal-form checks.
     pub gauge: Option<std::sync::Arc<crate::gauge_model::GaugeProgram>>,
     pub cohomology: Option<crate::cohomology_model::CohomologyProgram>,
+    /// The tensor-network statements, when the program is one.
+    pub tensor: Option<std::sync::Arc<crate::tensor_model::TensorModel>>,
+    /// The Levin–Wen model, when the program declares a string-net edge space.
+    pub string_net: Option<std::sync::Arc<crate::string_net_model::StringNetModel>>,
     pub model_title: Option<String>,
     /// The Hamiltonian a `claim … : Hermitian` declared, if any.
     pub hamiltonian: Option<SmolStr>,
@@ -369,6 +391,12 @@ pub struct HirModule {
         std::collections::BTreeMap<SmolStr, weyl_types::modular_order::ModularOrder>,
     /// The core program the constructions expand to, when the source uses any.
     pub expanded_source: Option<String>,
+    /// The statements other than definitions and claims in which a high-level construction
+    /// is written.
+    pub stray_constructions: Vec<Span>,
+    /// Every unknown of a ribbon algebra named outside the equations of a `solve`, with
+    /// the statement that names it.
+    pub misplaced_unknowns: Vec<(SmolStr, Span)>,
     /// Lattice geometry produced by structure expansion.
     pub lattice: crate::lattice::Lattice,
     /// Per-region templates of every indexed operator family.
@@ -494,7 +522,8 @@ pub enum Item {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnitsDecl {
-    pub raw: String,
+    /// The quantities set to one.
+    pub names: Vec<SmolStr>,
 }
 
 /// A state, set of states, or functional on states built from a Hamiltonian-context
@@ -583,43 +612,393 @@ impl TheoryMorphism {
     }
 }
 
+/// Which cells of a lattice a set names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CellSet {
+    Sites,
+    Vertices,
+    Edges,
+    Plaquettes,
+    Cells,
+    /// The Brillouin zone `BZ(Λ)`.
+    Zone,
+}
+
+/// `vertices(Λ)`, `edges(∂Λ)`, `BZ(Λ)`, or a lattice by its name.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SiteSet {
+    pub cells: Option<CellSet>,
+    pub lattice: SmolStr,
+}
+
+impl SiteSet {
+    pub fn new(cells: CellSet, lattice: impl Into<SmolStr>) -> Self {
+        Self {
+            cells: Some(cells),
+            lattice: lattice.into(),
+        }
+    }
+
+    /// The lattice whose vertices the set is, or the set itself as written when it is
+    /// another kind of cell: fields on `edges(Λ)` and on `Λ` have different hosts.
+    pub fn host(&self) -> SmolStr {
+        self.site_host()
+            .map_or_else(|| SmolStr::new(self.to_string()), SmolStr::new)
+    }
+
+    /// The lattice whose sites these are: `Λ`, `sites(Λ)` and `vertices(Λ)` name the
+    /// sites of `Λ`; its edges, plaquettes and Brillouin zone are other sets.
+    pub fn site_host(&self) -> Option<&str> {
+        matches!(self.cells, None | Some(CellSet::Sites | CellSet::Vertices))
+            .then_some(self.lattice.as_str())
+    }
+}
+
+impl std::fmt::Display for SiteSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let cells = match self.cells {
+            None => return write!(f, "{}", self.lattice),
+            Some(CellSet::Sites) => "sites",
+            Some(CellSet::Vertices) => "vertices",
+            Some(CellSet::Edges) => "edges",
+            Some(CellSet::Plaquettes) => "plaquettes",
+            Some(CellSet::Cells) => "cells",
+            Some(CellSet::Zone) => "BZ",
+        };
+        write!(f, "{cells}({})", self.lattice)
+    }
+}
+
+/// The unit cell of a two-dimensional lattice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LatticeCell {
+    Square,
+    Honeycomb,
+    Triangular,
+}
+
+/// The surface a lattice is drawn on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LatticeSurface {
+    Torus,
+    Cylinder,
+    Strip,
+    Plane,
+    HalfPlane,
+}
+
+/// The outline of a finite cluster.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ClusterShape {
+    Chain,
+    Ring,
+    Dimer,
+    Trimer,
+    Tetramer,
+    /// A patch of a two-dimensional lattice.
+    Patch,
+    /// A patch periodic along its first direction.
+    Cylinder,
+    /// A patch periodic along both directions.
+    Torus,
+    /// A patch open along both directions.
+    Strip,
+}
+
+/// How far a lattice reaches.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LatticeGeometry {
+    /// A lattice on a surface: `square lattice on a cylinder (circumference L, height W)`.
+    Extended {
+        surface: Option<LatticeSurface>,
+        circumference: Option<Extent>,
+        height: Option<Extent>,
+        width: Option<Extent>,
+        length: Option<Extent>,
+        /// `(L by M)`.
+        size: Option<(Extent, Extent)>,
+    },
+    /// A finite cluster: `open chain of 4 sites`, `periodic triangular cluster of 3×3 sites`.
+    Cluster {
+        /// `open` (`Some(false)`) or `periodic` (`Some(true)`), if written.
+        periodic: Option<bool>,
+        shape: ClusterShape,
+        size: Option<(Extent, Option<Extent>)>,
+        /// Whether the size counts unit cells rather than sites.
+        in_cells: bool,
+    },
+}
+
+/// `lattice constant a : length`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LatticeConstant {
+    pub name: SmolStr,
+    pub strict: Option<weyl_types::StrictIndices>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LatticeSpec {
+    pub oriented: bool,
+    /// The unit cell; a chain has none.
+    pub cell: Option<LatticeCell>,
+    pub geometry: LatticeGeometry,
+    /// The primitive vectors of `with basis (a₁, a₂)`, if written.
+    pub basis: Option<Vec<SmolStr>>,
+    pub constant: Option<LatticeConstant>,
+}
+
+impl LatticeSpec {
+    /// Whether the lattice may close on itself: anything not declared open, or declared
+    /// periodic in some direction.
+    pub fn may_close(&self) -> bool {
+        match &self.geometry {
+            LatticeGeometry::Extended { .. } => true,
+            LatticeGeometry::Cluster {
+                periodic, shape, ..
+            } => {
+                *periodic != Some(false)
+                    || matches!(
+                        shape,
+                        ClusterShape::Ring | ClusterShape::Cylinder | ClusterShape::Torus
+                    )
+            }
+        }
+    }
+}
+
+fn cell_word(cell: LatticeCell) -> &'static str {
+    match cell {
+        LatticeCell::Square => "square",
+        LatticeCell::Honeycomb => "honeycomb",
+        LatticeCell::Triangular => "triangular",
+    }
+}
+
+impl std::fmt::Display for LatticeSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.oriented {
+            write!(f, "oriented ")?;
+        }
+        match &self.geometry {
+            LatticeGeometry::Extended {
+                surface,
+                circumference,
+                height,
+                width,
+                length,
+                size,
+            } => {
+                let cell = self.cell.map_or("square", cell_word);
+                write!(f, "{cell} lattice")?;
+                match surface {
+                    Some(LatticeSurface::Torus) => write!(f, " on a torus")?,
+                    Some(LatticeSurface::Cylinder) => write!(f, " on a cylinder")?,
+                    Some(LatticeSurface::Strip) => write!(f, " on a strip")?,
+                    Some(LatticeSurface::Plane) => write!(f, " on a plane")?,
+                    Some(LatticeSurface::HalfPlane) => write!(f, " on a half-plane")?,
+                    None => {}
+                }
+                let mut params = Vec::new();
+                if let Some(c) = circumference {
+                    params.push(format!("circumference {c}"));
+                }
+                if let Some(h) = height {
+                    params.push(format!("height {h}"));
+                }
+                if let Some(w) = width {
+                    params.push(format!("width {w}"));
+                }
+                if let Some(l) = length {
+                    params.push(format!("length {l}"));
+                }
+                if let Some((l, m)) = size {
+                    params.push(format!("{l} by {m}"));
+                }
+                if let Some(constant) = &self.constant {
+                    params.push(format!("lattice constant {}", constant.name));
+                }
+                if !params.is_empty() {
+                    write!(f, " ({})", params.join(", "))?;
+                }
+            }
+            LatticeGeometry::Cluster {
+                periodic,
+                shape,
+                size,
+                in_cells,
+            } => {
+                match periodic {
+                    Some(true) => write!(f, "periodic ")?,
+                    Some(false) => write!(f, "open ")?,
+                    None => {}
+                }
+                if let Some(cell) = self.cell {
+                    write!(f, "{} ", cell_word(cell))?;
+                }
+                let shape = match shape {
+                    ClusterShape::Chain => "chain",
+                    ClusterShape::Ring => "ring",
+                    ClusterShape::Dimer => "dimer",
+                    ClusterShape::Trimer => "trimer",
+                    ClusterShape::Tetramer => "tetramer",
+                    ClusterShape::Patch => "cluster",
+                    ClusterShape::Cylinder => "cylinder",
+                    ClusterShape::Torus => "torus",
+                    ClusterShape::Strip => "strip",
+                };
+                write!(f, "{shape}")?;
+                let unit = if *in_cells { "cells" } else { "sites" };
+                match size {
+                    Some((x, Some(y))) => write!(f, " of {x}×{y} {unit}")?,
+                    Some((n, None)) => write!(f, " of {n} {unit}")?,
+                    None => {}
+                }
+            }
+        }
+        if let Some(basis) = &self.basis {
+            write!(f, " with basis ({})", basis.join(", "))?;
+        }
+        Ok(())
+    }
+}
+
+/// Where the uncertainty of a declared quantity comes from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UncertaintySource {
+    /// `from neural potential M`.
+    NeuralPotential(String),
+    /// `from instrument`, `from measurement`.
+    External(String),
+}
+
+/// `± σ [from SOURCE]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Uncertainty {
+    pub spread: SmolStr,
+    pub source: Option<UncertaintySource>,
+}
+
+/// `[z-spin conductivity,] response of J to F in ρ [, T-odd part]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResponseSpec {
+    pub observable: SmolStr,
+    pub field: SmolStr,
+    pub state: SmolStr,
+    pub part: weyl_types::ResponsePart,
+}
+
+impl std::fmt::Display for ResponseSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "response of {} to {} in {}",
+            self.observable, self.field, self.state
+        )?;
+        match self.part {
+            weyl_types::ResponsePart::TOdd => write!(f, ", T-odd part"),
+            weyl_types::ResponsePart::TEven => write!(f, ", T-even part"),
+            weyl_types::ResponsePart::Full => Ok(()),
+        }
+    }
+}
+
+/// One way to detect an anyon: an operator family and the value it takes on it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Detector {
+    pub family: SmolStr,
+    /// The value as written (`−1`), if one is.
+    pub value: Option<SmolStr>,
+}
+
+/// `e ↔ A_v = −1 or P_j = −1`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Excitation {
+    pub anyon: SmolStr,
+    pub detectors: Vec<Detector>,
+}
+
+impl Excitation {
+    /// The detectors as written: `A_v = −1 or P_j = −1`.
+    pub fn detectors_text(&self) -> String {
+        self.detectors
+            .iter()
+            .map(|d| match &d.value {
+                Some(value) => format!("{} = {value}", d.family),
+                None => d.family.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(" or ")
+    }
+}
+
+/// `F[a, b, c, d, e, f] = r`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FSymbolEntry {
+    pub labels: Vec<SmolStr>,
+    pub value: Rational,
+}
+
+/// The category a `fusion category` declaration names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FusionCategoryExpr {
+    Fibonacci,
+    /// `Vec(G)`, by the factors of `G`.
+    Pointed(Vec<SmolStr>),
+    /// Another declared category.
+    Named(SmolStr),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GivenIdentity {
     /// A carrier declared directly: a covariant object, a state, or a functional.
     Carrier(weyl_types::Ty),
+    /// An operator known only by name (`O : operator`).
+    Operator,
+    /// A symmetry sector (`S : sector`).
+    Sector,
     /// External correlator family of a lattice model or critical point.
     LatticeModel {
         family: Option<SmolStr>,
     },
     /// Response operands resolve after physical indices and operators are available.
-    Response {
-        clause: String,
+    Response(ResponseSpec),
+    /// A tensor quantity the selection rules speak about (`σ : conductivity in ρ`),
+    /// by its physical name.
+    TensorQuantity {
+        label: SmolStr,
+        state: Option<SmolStr>,
+        part: weyl_types::ResponsePart,
     },
-    Lattice {
-        description: String,
+    /// A physical observable by its name (`J : electric current`).
+    Observable {
+        label: SmolStr,
     },
+    Lattice(LatticeSpec),
     Boundary {
         host: SmolStr,
         termination: BoundaryTermination,
         dangling_edge_prefix: Option<SmolStr>,
-        description: String,
+        /// The cell index written on the dangling edges (`i` of `d_i`).
+        dangling_cell_index: Option<SmolStr>,
+        /// `at y = 0`: the coordinate and its value.
+        position: Option<(Axis, Extent)>,
     },
     /// Fermion modes `c_i`, `c†_i` (`c : fermion on vertices(Λ)`).
     FermionField {
-        on_sites: SmolStr,
+        on_sites: SiteSet,
     },
     /// Boson modes `a_i`, `a†_i` (`a : boson on vertices(Λ)`).
     BosonField {
-        on_sites: SmolStr,
+        on_sites: SiteSet,
     },
     /// Majorana modes `γ_i = γ†_i` (`γ : Majorana on vertices(Λ)`).
     MajoranaField {
-        on_sites: SmolStr,
+        on_sites: SiteSet,
     },
     /// Spin-`S` operators `Sᵃ_i` (`a = x, y, z, +, −`) for `S ≥ 1`
     /// (`S : spin-1 on vertices(Λ)`); spin-½ fields are qubits.
     SpinField {
-        on_sites: SmolStr,
+        on_sites: SiteSet,
         /// `2S`.
         two_s: u16,
         /// Physical identity of the field (axial, 𝒯-odd, 𝒫-even unless declared).
@@ -627,18 +1006,18 @@ pub enum GivenIdentity {
     },
     /// ℤ_N parafermions `χ_i`, `χ_j χ_k = ω χ_k χ_j` (`χ : ℤ_3 parafermion on vertices(Λ)`).
     ParafermionField {
-        on_sites: SmolStr,
+        on_sites: SiteSet,
         n: u32,
     },
     QubitField {
-        on_sites: SmolStr,
+        on_sites: SiteSet,
         /// Physical identity of the field (e.g. a spin: axial, 𝒯-odd, 𝒫-even), if declared.
         identity: Option<weyl_types::StrictIndices>,
     },
     /// A scalar or vector quantity with declared strict indices (`t : energy`).
     Physical {
         strict: weyl_types::StrictIndices,
-        description: String,
+        uncertainty: Option<Uncertainty>,
     },
     /// A symmetry group (`𝒢 : symmetry group with inversion, time reversal`).
     Symmetry(weyl_types::SymmetrySpec),
@@ -655,11 +1034,139 @@ pub enum GivenIdentity {
     Integer,
     RealNumber,
     SmallParameter,
+    /// `topological order D(ℤ₂ × ℤ₂) with e ↔ A_v = −1`.
     TopoOrder {
-        group_name: SmolStr,
-        excitations: Vec<(SmolStr, String)>,
+        /// The factors of the gauge group written inside `D(…)`.
+        group: Vec<SmolStr>,
+        excitations: Vec<Excitation>,
     },
-    Other(String),
+    /// `G : finite group`, or the instance `G : finite group = ℤ₂ × ℤ₂` by its factors.
+    FiniteGroup {
+        instance: Option<Vec<SmolStr>>,
+    },
+    /// `K : subgroup of G`.
+    Subgroup {
+        of: SmolStr,
+    },
+    /// `𝒞 : fusion category Fibonacci`, `Vec(G)`, with the declared F-symbols.
+    FusionCategory {
+        category: FusionCategoryExpr,
+        f_symbols: Vec<FSymbolEntry>,
+    },
+    /// `|g⟩ : basis of ℂ[G] on edges(Λ) for g ∈ G`.
+    EdgeBasis {
+        group: SmolStr,
+        on_sites: SiteSet,
+        index: Option<SmolStr>,
+    },
+    /// `q : Qudit<G> on edges(Λ)`.
+    Qudit {
+        group: SmolStr,
+        on_sites: Option<SiteSet>,
+    },
+    /// `s : StringNet<𝒞> on edges(Λ)`.
+    StringNet {
+        category: SmolStr,
+        on_sites: SiteSet,
+    },
+    /// `c : unknown coefficients of Ribbon(G)`.
+    RibbonCoefficients {
+        group: SmolStr,
+        /// The product multiplies ribbons at their endpoints rather than at a fixed site.
+        endpoint: bool,
+    },
+    /// A description that matches no production; it has been reported.
+    Unrecognized,
+}
+
+impl HirModule {
+    /// Every item in source order, with the span of its statement.
+    pub fn statements(&self) -> impl Iterator<Item = (&Item, Span)> {
+        self.items_in_order().map(|(_, item, span)| (item, span))
+    }
+
+    /// [`Self::statements`] with the id of each.
+    pub fn items_in_order(&self) -> impl Iterator<Item = (ItemId, &Item, Span)> {
+        self.items
+            .iter()
+            .filter_map(|(id, item)| Some((id, item, self.spans.items.get(&id).copied()?)))
+    }
+
+    /// The `given` declarations in source order, each with the span of its statement.
+    pub fn givens(&self) -> impl Iterator<Item = (&GivenDecl, Span)> {
+        self.items.iter().filter_map(|(id, item)| match item {
+            Item::Given(decl) => Some((decl, self.spans.items.get(&id).copied()?)),
+            _ => None,
+        })
+    }
+}
+
+impl Item {
+    /// What a statement of this kind is called in a message.
+    pub fn noun(&self) -> &'static str {
+        match self {
+            Self::Units(_) => "a `units` statement",
+            Self::Given(_) => "a `given` declaration",
+            Self::Define(_) => "a definition",
+            Self::Claim(_) => "a claim",
+            Self::Check(_) => "a `check` statement",
+            Self::Require(_) => "a `require` statement",
+            Self::Expand(_) => "an `expand` statement",
+            Self::Solve(_) => "a `solve` statement",
+            Self::Estimate(_) => "an `estimate` statement",
+            Self::Compare(_) => "a `compare` statement",
+            Self::Theorem(_) => "a theorem",
+        }
+    }
+}
+
+impl GivenIdentity {
+    /// What a declaration of this kind is called in a message.
+    pub fn noun(&self) -> &'static str {
+        match self {
+            Self::Carrier(_) => "a carrier",
+            Self::Operator => "an operator",
+            Self::Sector => "a sector",
+            Self::LatticeModel { .. } => "a lattice model",
+            Self::Response(_) => "a response",
+            Self::TensorQuantity { .. } => "a tensor quantity",
+            Self::Observable { .. } => "an observable",
+            Self::Lattice(_) => "a lattice",
+            Self::Boundary { .. } => "a boundary",
+            Self::FermionField { .. } => "a fermion field",
+            Self::BosonField { .. } => "a boson field",
+            Self::MajoranaField { .. } => "a Majorana field",
+            Self::SpinField { .. } => "a spin field",
+            Self::ParafermionField { .. } => "a parafermion field",
+            Self::QubitField { .. } => "a qubit field",
+            Self::Physical { .. } => "a physical quantity",
+            Self::Symmetry(_) => "a symmetry",
+            Self::StrictIndex { .. } => "a strict index",
+            Self::BaseDimension { .. } => "a base dimension",
+            Self::PositiveInteger => "a positive integer",
+            Self::Integer => "an integer",
+            Self::RealNumber => "a real number",
+            Self::SmallParameter => "a small parameter",
+            Self::TopoOrder { .. } => "a topological order",
+            Self::FiniteGroup { .. } => "a finite group",
+            Self::Subgroup { .. } => "a subgroup",
+            Self::FusionCategory { .. } => "a fusion category",
+            Self::EdgeBasis { .. } => "an edge basis",
+            Self::Qudit { .. } => "a qudit space",
+            Self::StringNet { .. } => "a string-net space",
+            Self::RibbonCoefficients { .. } => "ribbon coefficients",
+            Self::Unrecognized => "an unrecognized declaration",
+        }
+    }
+
+    /// The gauge group of a topological order as one name: `ℤ₂×ℤ₂`.
+    pub fn topo_group_name(group: &[SmolStr]) -> SmolStr {
+        if group.is_empty() {
+            SmolStr::new("G")
+        } else {
+            SmolStr::new(group.join("×"))
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -667,6 +1174,128 @@ pub struct GivenDecl {
     pub names: Vec<SmolStr>,
     pub kind: Kind,
     pub identity: GivenIdentity,
+}
+
+/// `H³(G, U(1))`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CohomologyGroup {
+    pub degree: i32,
+    /// The factors of the group: `ℤ₂ × ℤ₂` is `[ℤ₂, ℤ₂]`.
+    pub group: Vec<SmolStr>,
+}
+
+impl CohomologyGroup {
+    /// The group as one name: `ℤ₂×ℤ₂`.
+    pub fn group_name(&self) -> String {
+        self.group.join("×")
+    }
+}
+
+/// What a definition gives its names, as written.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DefinitionForm {
+    Expression(Term),
+    /// `projector onto holonomy(∂p) = 1`.
+    Projector {
+        onto: Term,
+        value: Term,
+    },
+    /// `one-particle dispersion of H_eff`.
+    Dispersion {
+        of: SmolStr,
+    },
+    /// `generator 1 of H³(G, U(1))`.
+    Cocycle {
+        /// `None` for the trivial class `0 of H³(G, U(1))`.
+        generator: Option<SmolStr>,
+        cohomology: CohomologyGroup,
+    },
+    /// `trivialization of ω on K`.
+    Trivialization {
+        cocycle: SmolStr,
+        on: SmolStr,
+    },
+    /// `LUCircuit([H(0)]; [CNOT(0, 1)])`: the gates of each layer.
+    Circuit {
+        layers: Vec<Vec<Term>>,
+    },
+}
+
+/// What stands between two operands of a construction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Link {
+    MapsTo,
+    Comma,
+}
+
+/// How an operand is put together, as far as a high-level construction looks into it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OperandShape {
+    /// `gauge G in M`, `duality g ↦ g′, h ↦ h′`: the head word, and what separates the
+    /// operands.
+    Construction {
+        head: SmolStr,
+        links: Vec<Link>,
+    },
+    Paren,
+    Signed {
+        negative: bool,
+    },
+    /// `None` where the operator is not one of a term.
+    Binary(Option<Operator>),
+    Juxtaposed,
+    Name,
+    Sum,
+    Other,
+}
+
+/// An expression of a definition or claim where it was written: its text, its place, and
+/// the expressions written directly inside it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Operand {
+    /// The text without the surrounding blanks and comments.
+    pub text: String,
+    pub span: Span,
+    pub shape: OperandShape,
+    pub parts: Vec<Operand>,
+    /// The tokens written directly in it, in order.
+    pub words: Vec<SmolStr>,
+}
+
+impl Operand {
+    /// Whether a high-level construction is written here or inside.
+    pub fn has_construction(&self) -> bool {
+        self.contains(&|operand| matches!(operand.shape, OperandShape::Construction { .. }))
+    }
+
+    /// Whether this operand or one written inside it satisfies `found`.
+    pub fn contains(&self, found: &impl Fn(&Operand) -> bool) -> bool {
+        found(self) || self.parts.iter().any(|part| part.contains(found))
+    }
+
+    /// The operand inside redundant parentheses.
+    pub fn unparenthesized(&self) -> &Operand {
+        match (&self.shape, self.parts.as_slice()) {
+            (OperandShape::Paren, [inner]) => inner.unparenthesized(),
+            _ => self,
+        }
+    }
+}
+
+/// The first name and the expression of `A ≔ BODY`, where they were written.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WrittenDefinition {
+    pub head: SmolStr,
+    pub body: Operand,
+}
+
+/// `for v ∈ vertices(Λ)`, `for σ ∈ {↑, ↓}`: the index of a family and what it ranges over.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FamilyIndex {
+    pub var: SmolStr,
+    /// `None` for a set of labels.
+    pub cells: Option<SiteSet>,
+    pub labels: Vec<SmolStr>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -677,44 +1306,505 @@ pub struct DefineDecl {
     pub is_function: bool,
     pub fn_params: Vec<SmolStr>,
     pub body: ExprId,
+    /// The names defined, as written: `A_v^g`, `ω(k)`, or `A, O`.
+    pub heads: Vec<Term>,
+    pub form: DefinitionForm,
+    pub family: Option<FamilyIndex>,
+    /// `None` unless the body is an expression.
+    pub written: Option<WrittenDefinition>,
 }
 
+/// One property of a property claim.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Property {
+    Hermitian,
+    AntiHermitian,
+    Hamiltonian,
+    Local,
+    Exact,
+    Unitary,
+    Projector,
+    GInjective,
+    Allowed,
+    Forbidden,
+    /// `invariant under 𝒢`.
+    InvariantUnder(SmolStr),
+    /// `depth 2 unitary`.
+    DepthUnitary(u32),
+    /// A word that names no property.
+    Unknown(SmolStr),
+}
+
+impl Property {
+    /// The property a word names, in any capitalization.
+    pub fn named(word: &str) -> Self {
+        match word.to_lowercase().as_str() {
+            "hermitian" => Self::Hermitian,
+            "anti-hermitian" | "antihermitian" => Self::AntiHermitian,
+            "hamiltonian" => Self::Hamiltonian,
+            "local" => Self::Local,
+            "exact" => Self::Exact,
+            "unitary" => Self::Unitary,
+            "projector" => Self::Projector,
+            "g-injective" => Self::GInjective,
+            "allowed" => Self::Allowed,
+            "forbidden" => Self::Forbidden,
+            _ => Self::Unknown(SmolStr::new(word)),
+        }
+    }
+}
+
+impl CohomologyGroup {
+    /// `H³(G, U(1))` as written.
+    pub fn written(&self) -> Term {
+        let name = |text: &str| Term::Name(SmolStr::new(text));
+        Term::Apply {
+            head: Box::new(Term::Scripted {
+                base: Box::new(name("H")),
+                scripts: vec![Script::Sup(vec![Term::Number(SmolStr::new(
+                    self.degree.to_string(),
+                ))])],
+            }),
+            square: false,
+            args: vec![
+                name(&self.group_name()),
+                Term::Apply {
+                    head: Box::new(name("U")),
+                    square: false,
+                    args: vec![Term::Number(SmolStr::new("1"))],
+                },
+            ],
+        }
+    }
+}
+
+impl DefinitionForm {
+    /// The right-hand side of the definition as written.
+    pub fn written(&self) -> Term {
+        let word = |text: &str| Term::Word(SmolStr::new(text));
+        let name = |text: &SmolStr| Term::Name(text.clone());
+        match self {
+            Self::Expression(term) => term.clone(),
+            Self::Projector { onto, value } => Term::Construction(vec![
+                word("projector"),
+                word("onto"),
+                onto.clone(),
+                word("="),
+                value.clone(),
+            ]),
+            Self::Dispersion { of } => Term::Construction(vec![
+                word("one-particle"),
+                word("dispersion"),
+                word("of"),
+                name(of),
+            ]),
+            Self::Cocycle {
+                generator,
+                cohomology,
+            } => {
+                let mut parts = match generator {
+                    Some(index) => vec![word("generator"), Term::Number(index.clone())],
+                    None => vec![Term::Number(SmolStr::new("0"))],
+                };
+                parts.extend([word("of"), cohomology.written()]);
+                Term::Construction(parts)
+            }
+            Self::Trivialization { cocycle, on } => Term::Construction(vec![
+                word("trivialization"),
+                word("of"),
+                name(cocycle),
+                word("on"),
+                name(on),
+            ]),
+            Self::Circuit { layers } => Term::Apply {
+                head: Box::new(Term::Name(SmolStr::new("LUCircuit"))),
+                square: false,
+                args: layers
+                    .iter()
+                    .map(|gates| Term::Bracket {
+                        args: gates.clone(),
+                        anti: false,
+                    })
+                    .collect(),
+            },
+        }
+    }
+}
+
+impl std::fmt::Display for Property {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Hermitian => f.write_str("Hermitian"),
+            Self::AntiHermitian => f.write_str("anti-Hermitian"),
+            Self::Hamiltonian => f.write_str("Hamiltonian"),
+            Self::Local => f.write_str("local"),
+            Self::Exact => f.write_str("exact"),
+            Self::Unitary => f.write_str("unitary"),
+            Self::Projector => f.write_str("projector"),
+            Self::GInjective => f.write_str("G-injective"),
+            Self::Allowed => f.write_str("allowed"),
+            Self::Forbidden => f.write_str("forbidden"),
+            Self::InvariantUnder(group) => write!(f, "invariant under {group}"),
+            Self::DepthUnitary(depth) => write!(f, "depth {depth} unitary"),
+            Self::Unknown(word) => f.write_str(word),
+        }
+    }
+}
+
+/// Where a condensation is claimed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CondensationPlace {
+    /// `at x = 0, κ₁ = 0 [in K]`.
+    Point {
+        point: Vec<(SmolStr, PointValue)>,
+        within: Option<SmolStr>,
+    },
+    /// `at fixed point of K`.
+    FixedPoint(SmolStr),
+}
+
+/// Both signs, or one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LocusSign {
+    Plus,
+    Minus,
+    Both,
+}
+
+/// What a momentum component is set to on a locus.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LocusValue {
+    /// `0`.
+    Number(SmolStr),
+    /// `k_y`, `π`, `π/c`.
+    Name {
+        name: SmolStr,
+        over: Option<SmolStr>,
+    },
+}
+
+/// `k_x = ± k_y`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Locus {
+    pub component: SmolStr,
+    pub sign: Option<LocusSign>,
+    pub value: LocusValue,
+    /// The locus as written.
+    pub text: String,
+}
+
+/// One clause of a claim. Expressions the Hamiltonian elaborator checks are held by
+/// their `ExprId`; every other expression is held as written.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClaimKind {
+    /// `A_v, B_p : Hermitian, local`.
     Property {
-        target: SmolStr,
-        properties: Vec<SmolStr>,
+        targets: Vec<Term>,
+        properties: Vec<Property>,
     },
+    /// `LHS = RHS`, `LHS ≈ RHS`.
     Equation {
-        lhs: ExprId,
-        rhs: ExprId,
+        lhs: Term,
+        rhs: Term,
         approx: bool,
+        /// `within 3σ`: the number of standard deviations the two sides may differ by.
+        tolerance: Option<u32>,
+        /// The two sides as elaborated expressions, once the claim is checked.
+        exprs: Option<(ExprId, ExprId)>,
     },
+    /// `σ_xx = σ_yy`: a linear relation among the components of a tensor, decided by
+    /// the symmetry of the state it is taken in.
+    Vanishing { lhs: Term, rhs: Term },
+    /// `ω ~ ω′`.
+    Cohomologous { lhs: Term, rhs: Term },
+    /// `∂Λ condenses {1, e} at x = 0`.
     Condenses {
-        boundary: SmolStr,
-        anyons: Vec<SmolStr>,
-        at_point: String,
+        boundary: Term,
+        condensate: Term,
+        lagrangian_of: Option<SmolStr>,
+        place: Option<CondensationPlace>,
+        under: Option<SmolStr>,
     },
-    Conserves {
-        target: SmolStr,
-        charges: Vec<SmolStr>,
+    /// `H conserves N, Sᶻ`.
+    Conserves { target: Term, charges: Vec<SmolStr> },
+    /// `all terms of H commute`.
+    Commutation { of: SmolStr, under: Option<SmolStr> },
+    /// `dim ground space of H = 4`.
+    GroundSpace { of: SmolStr, dimension: Term },
+    /// `dim ground space on a cylinder with boundaries K, K′ = …`.
+    CylinderSpace {
+        boundaries: [SmolStr; 2],
+        dimension: Term,
+        under: Option<SmolStr>,
     },
-    Raw(String),
+    /// `boundary K admissible for D^ω(ℤ₂)`.
+    Admissibility { boundary: SmolStr, phase: Term },
+    /// `class of MPO(𝒞) in H³(G, U(1)) = [1]`.
+    Class {
+        of: Term,
+        cohomology: CohomologyGroup,
+        class: Vec<SmolStr>,
+    },
+    /// `cylinder degeneracy of A with boundaries K, K′ = 3`.
+    Degeneracy {
+        tensor: SmolStr,
+        boundaries: [SmolStr; 2],
+        value: SmolStr,
+    },
+    /// `double coset rank of A with boundaries K, K′ = 1`.
+    CosetRank {
+        tensor: SmolStr,
+        boundaries: [SmolStr; 2],
+        value: SmolStr,
+    },
+    /// `PEPS(𝒞) is ground state of LevinWen(𝒞, Λ)`.
+    GroundState { state: Term, of: Term },
+    /// `O[τ] pulls through A`.
+    PullThrough { operator: Term, tensor: SmolStr },
+    /// `D(ℤ₂) ≁_LU D^ω(ℤ₂)`.
+    Inequivalence { lhs: Term, rhs: Term },
+    /// `g ↦ A_v^g : representation of G`.
+    Representation {
+        element: SmolStr,
+        family: Term,
+        group: Vec<SmolStr>,
+    },
+    /// `Δ : B₁g [at M] of 4/mmm`.
+    Irrep {
+        target: Term,
+        label: SmolStr,
+        point: Option<Term>,
+        group: SmolStr,
+    },
+    /// `Δ(k) = 0 on k_x = ± k_y`.
+    Node {
+        target: Term,
+        value: Term,
+        locus: Locus,
+    },
+}
+
+impl std::fmt::Display for CondensationPlace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Point { point, within } => {
+                let pinned: Vec<String> = point
+                    .iter()
+                    .map(|(name, value)| format!("{name} = {value}"))
+                    .collect();
+                write!(f, "at {}", pinned.join(", "))?;
+                match within {
+                    Some(phase) => write!(f, " in {phase}"),
+                    None => Ok(()),
+                }
+            }
+            Self::FixedPoint(of) => write!(f, "at fixed point of {of}"),
+        }
+    }
+}
+
+impl std::fmt::Display for ClaimKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let under = |f: &mut std::fmt::Formatter<'_>, under: &Option<SmolStr>| match under {
+            Some(name) => write!(f, " under {name}"),
+            None => Ok(()),
+        };
+        match self {
+            Self::Property {
+                targets,
+                properties,
+            } => write!(
+                f,
+                "{} : {}",
+                join_displayed(targets),
+                join_displayed(properties)
+            ),
+            Self::Equation {
+                lhs,
+                rhs,
+                approx,
+                tolerance,
+                ..
+            } => {
+                write!(f, "{lhs} {} {rhs}", if *approx { "≈" } else { "=" })?;
+                match tolerance {
+                    Some(sigmas) => write!(f, " within {sigmas}σ"),
+                    None => Ok(()),
+                }
+            }
+            Self::Vanishing { lhs, rhs } => write!(f, "{lhs} = {rhs}"),
+            Self::Cohomologous { lhs, rhs } => write!(f, "{lhs} ~ {rhs}"),
+            Self::Condenses {
+                boundary,
+                condensate,
+                lagrangian_of,
+                place,
+                under: hamiltonian,
+            } => {
+                write!(f, "{boundary} condenses {condensate}")?;
+                if let Some(order) = lagrangian_of {
+                    write!(f, " : Lagrangian algebra of {order}")?;
+                }
+                if let Some(place) = place {
+                    write!(f, " {place}")?;
+                }
+                under(f, hamiltonian)
+            }
+            Self::Conserves { target, charges } => {
+                write!(f, "{target} conserves {}", charges.join(" and "))
+            }
+            Self::Commutation {
+                of,
+                under: hamiltonian,
+            } => {
+                write!(f, "all terms of {of} commute")?;
+                under(f, hamiltonian)
+            }
+            Self::GroundSpace { of, dimension } => {
+                write!(f, "dim ground space of {of} = {dimension}")
+            }
+            Self::CylinderSpace {
+                boundaries: [a, b],
+                dimension,
+                under: hamiltonian,
+            } => {
+                write!(
+                    f,
+                    "dim ground space on a cylinder with boundaries {a}, {b} = {dimension}"
+                )?;
+                under(f, hamiltonian)
+            }
+            Self::Admissibility { boundary, phase } => {
+                write!(f, "boundary {boundary} admissible for {phase}")
+            }
+            Self::Class {
+                of,
+                cohomology,
+                class,
+            } => write!(
+                f,
+                "class of {of} in {} = [{}]",
+                cohomology.written(),
+                class.join(", ")
+            ),
+            Self::Degeneracy {
+                tensor,
+                boundaries: [a, b],
+                value,
+            } => write!(
+                f,
+                "cylinder degeneracy of {tensor} with boundaries {a}, {b} = {value}"
+            ),
+            Self::CosetRank {
+                tensor,
+                boundaries: [a, b],
+                value,
+            } => write!(
+                f,
+                "double coset rank of {tensor} with boundaries {a}, {b} = {value}"
+            ),
+            Self::GroundState { state, of } => write!(f, "{state} is ground state of {of}"),
+            Self::PullThrough { operator, tensor } => {
+                write!(f, "{operator} pulls through {tensor}")
+            }
+            Self::Inequivalence { lhs, rhs } => write!(f, "{lhs} ≁_LU {rhs}"),
+            Self::Representation {
+                element,
+                family,
+                group,
+            } => write!(
+                f,
+                "{element} ↦ {family} : representation of {}",
+                group.join(" × ")
+            ),
+            Self::Irrep {
+                target,
+                label,
+                point,
+                group,
+            } => {
+                write!(f, "{target} : {label}")?;
+                if let Some(point) = point {
+                    write!(f, " at {point}")?;
+                }
+                write!(f, " of {group}")
+            }
+            Self::Node {
+                target,
+                value,
+                locus,
+            } => write!(f, "{target} = {value} on {}", locus.text),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaimDecl {
     pub clauses: Vec<ClaimKind>,
+    /// The expressions the claim relates or qualifies, in the order written.
+    pub operands: Vec<Operand>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckDecl {
-    pub raw: String,
+    /// `for G = S₃, K ∈ subgroups(S₃)`: the instances the claims are checked on.
+    pub instances: Vec<GroupBinding>,
+}
+
+/// What a bound group name ranges over.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GroupRange {
+    /// `G = S₃`.
+    One(String),
+    /// `G ∈ {ℤ₂, S₃}`.
+    AnyOf(Vec<String>),
+    /// `K ∈ subgroups(S₃)`.
+    SubgroupsOf(String),
+}
+
+/// `G = S₃`, `G ∈ {ℤ₂, S₃}`, `K ∈ subgroups(S₃)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupBinding {
+    pub name: SmolStr,
+    pub range: GroupRange,
+}
+
+impl GroupBinding {
+    /// The finite groups `group` is bound to, in the order written; `None` when the
+    /// binding is of another name or of subgroups.
+    pub fn groups_of(&self, group: &str) -> Option<&[String]> {
+        if self.name != group {
+            return None;
+        }
+        match &self.range {
+            GroupRange::One(name) => Some(std::slice::from_ref(name)),
+            GroupRange::AnyOf(names) => Some(names),
+            GroupRange::SubgroupsOf(_) => None,
+        }
+    }
+}
+
+impl std::fmt::Display for GroupBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.range {
+            GroupRange::One(name) => write!(f, "{} = {name}", self.name),
+            GroupRange::AnyOf(names) => write!(f, "{} ∈ {{{}}}", self.name, names.join(", ")),
+            GroupRange::SubgroupsOf(name) => write!(f, "{} ∈ subgroups({name})", self.name),
+        }
+    }
+}
+
+/// `LHS = RHS` between terms.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Equation {
+    pub lhs: Term,
+    pub rhs: Term,
+    /// The equation as written, on one line.
+    pub text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequireDecl {
-    pub raw: String,
     pub kind: RequireKind,
 }
 
@@ -728,10 +1818,79 @@ pub enum RequireKind {
     /// `require uncertainty of x_c < 10⁻³ [otherwise …]`: a runtime threshold gate.
     Uncertainty {
         target: SmolStr,
-        threshold: String,
-        otherwise: Option<String>,
+        /// For a Cartesian component `F_x`: the vector `F` and the axis, counted from 0.
+        component: Option<(SmolStr, u8)>,
+        threshold: Threshold,
+        otherwise: Option<Fallback>,
     },
-    Raw,
+}
+
+/// `2.5 × 10⁻⁴ eV/atom`: the exact value `mantissa · 10^exponent`, in `unit` when one is
+/// written.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Threshold {
+    pub mantissa: Rational,
+    pub exponent: i32,
+    pub unit: Option<SmolStr>,
+}
+
+impl Threshold {
+    pub fn value(&self) -> f64 {
+        self.mantissa.to_f64() * 10f64.powi(self.exponent)
+    }
+}
+
+impl std::fmt::Display for Threshold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (self.exponent, self.mantissa == Rational::one()) {
+            (0, _) => write!(f, "{}", self.mantissa)?,
+            (e, true) => write!(f, "10^{e}")?,
+            (e, false) => write!(f, "{} × 10^{e}", self.mantissa)?,
+        }
+        match &self.unit {
+            Some(unit) => write!(f, " {unit}"),
+            None => Ok(()),
+        }
+    }
+}
+
+/// What runs when an uncertainty gate does not hold.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fallback {
+    ExpandHigherOrder,
+    ExactSolver,
+    Named(SmolStr),
+}
+
+impl std::fmt::Display for Fallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ExpandHigherOrder => f.write_str("expand to higher order"),
+            Self::ExactSolver => f.write_str("switch to the exact solver"),
+            Self::Named(name) => f.write_str(name),
+        }
+    }
+}
+
+impl std::fmt::Display for RequireKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Known { target, trunc } => write!(f, "{target} known to {trunc}"),
+            Self::Uncertainty {
+                target,
+                threshold,
+                otherwise,
+                ..
+            } => {
+                write!(f, "uncertainty of {target} < {threshold}")?;
+                match otherwise {
+                    Some(fallback) => write!(f, " otherwise {fallback}"),
+                    None => Ok(()),
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -773,20 +1932,60 @@ pub struct ExpandDecl {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SolveDecl {
-    pub raw: String,
+    pub unknown: SmolStr,
+    pub equations: Vec<Equation>,
+    pub modulo: Option<ModuloDecl>,
+    /// `for G = S₃`: the finite groups to solve on.
+    pub instances: Vec<GroupBinding>,
+}
+
+/// `modulo K` or `modulo ⟨K, a ↦ −S[a]⟩`: the group acting on the solutions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuloDecl {
+    /// The clause as written, after `modulo`.
+    pub text: String,
+    /// Whether the clause is the bare `modulo K`.
+    pub bare: bool,
+    pub generators: Vec<ModuloGenerator>,
+}
+
+/// One generator of a `modulo` action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ModuloGenerator {
+    /// A group or subgroup, acting by conjugation.
+    Named(SmolStr),
+    /// `a ↦ −S[a]`.
+    Map {
+        variable: SmolStr,
+        image: Term,
+        /// The generator as written.
+        text: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EstimateDecl {
     pub targets: Vec<SmolStr>,
     pub source: SmolStr,
-    pub method: String,
+    pub method: EstimateMethod,
     pub var: SmolStr,
     /// `at J = 1, κ₁ = 1/100`: the integer parameters selecting a computed table and the
     /// exact values of the small parameters fixed in it, as written. Empty for an estimate
     /// from the Stage A series itself.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub at: Vec<(SmolStr, PointValue)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EstimateMethod {
+    #[serde(rename = "dlog-Padé")]
+    DlogPade,
+}
+
+impl std::fmt::Display for EstimateMethod {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("dlog-Padé")
+    }
 }
 
 /// The value a parameter is fixed at in an `at` clause: an exact number, or `∞` for the
@@ -847,14 +2046,170 @@ pub fn estimate_point_label(at: &[(SmolStr, PointValue)]) -> String {
 pub struct CompareDecl {
     pub target: SmolStr,
     pub order: Option<u32>,
-    pub free_fermion_point: Option<Vec<SmolStr>>,
-    pub reference: String,
-    pub raw: String,
+    pub reference: Reference,
+}
+
+/// What a `compare` statement compares with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Reference {
+    ExactSpectrum,
+    ExactDiagonalization(Diagonalization),
+    /// The free-fermion solution, with these auxiliary small parameters at zero.
+    FreeFermions {
+        zero_couplings: Vec<SmolStr>,
+    },
+    /// A method named in words, which no oracle implements.
+    Method {
+        name: String,
+        at: Vec<(SmolStr, PointValue)>,
+    },
+}
+
+/// `exact diagonalization at t = 1/20 on L = 12, W = 2 by vacuum sector (…) …`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Diagonalization {
+    pub at: Vec<(SmolStr, PointValue)>,
+    pub sizes: Vec<(SmolStr, u32)>,
+    pub sectors: Vec<ComparedSector>,
+    pub precision: Option<Arithmetic>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Arithmetic {
+    #[serde(rename = "f64")]
+    F64,
+    #[serde(rename = "double-double")]
+    DoubleDouble,
+}
+
+/// A sector a comparison is made in, as the statement states it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComparedSector {
+    /// The one-particle sector, rather than the vacuum sector.
+    pub particle: bool,
+    /// Each stated momentum; `None` for a bare `k`, every momentum.
+    pub momenta: Vec<Option<SectorValue>>,
+    /// The symmetries the sector fixes, with the stated eigenvalues.
+    pub symmetries: Vec<(SmolStr, SectorValue)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SectorValue {
+    Pi,
+    Exact(Rational),
+}
+
+impl std::fmt::Display for SectorValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Pi => f.write_str("π"),
+            Self::Exact(value) => write!(f, "{value}"),
+        }
+    }
+}
+
+impl std::fmt::Display for Reference {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let at = |f: &mut std::fmt::Formatter<'_>, at: &[(SmolStr, PointValue)]| {
+            if at.is_empty() {
+                Ok(())
+            } else {
+                write!(f, " at {}", estimate_point_label(at))
+            }
+        };
+        match self {
+            Self::ExactSpectrum => f.write_str("exact spectrum"),
+            Self::ExactDiagonalization(ed) => {
+                f.write_str("exact diagonalization")?;
+                at(f, &ed.at)?;
+                if !ed.sizes.is_empty() {
+                    let sizes: Vec<_> =
+                        ed.sizes.iter().map(|(n, v)| format!("{n} = {v}")).collect();
+                    write!(f, " on {}", sizes.join(", "))?;
+                }
+                Ok(())
+            }
+            Self::FreeFermions { zero_couplings } => {
+                f.write_str("free fermions")?;
+                if !zero_couplings.is_empty() {
+                    write!(f, " at {} = 0", zero_couplings.join(" = "))?;
+                }
+                Ok(())
+            }
+            Self::Method { name, at: point } => {
+                f.write_str(name)?;
+                at(f, point)
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TheoremDecl {
-    pub raw: String,
+    pub name: Option<SmolStr>,
+    pub params: Vec<TheoremParam>,
+    /// The definitions and claims, in the order written: a claim sees the definitions
+    /// before it.
+    pub steps: Vec<TheoremStep>,
+    pub proof: Option<ProofSource>,
+    /// `falsify on G ∈ {S₃, D₄}`.
+    pub falsify: Option<GroupBinding>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TheoremStep {
+    /// `define A ≔ …`.
+    Define(SmolStr, Term),
+    Claim(TheoremClaim),
+}
+
+impl TheoremDecl {
+    pub fn claims(&self) -> impl Iterator<Item = &TheoremClaim> {
+        self.steps.iter().filter_map(|step| match step {
+            TheoremStep::Claim(claim) => Some(claim),
+            TheoremStep::Define(..) => None,
+        })
+    }
+}
+
+/// A parameter a theorem quantifies over. Without a kind it is a declared name and has
+/// the kind of its declaration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TheoremParam {
+    pub name: SmolStr,
+    pub kind: Option<ParamKind>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ParamKind {
+    FiniteGroup,
+    SubgroupOf(SmolStr),
+    AbelianSubgroupOf(SmolStr),
+    /// `2-cocycle on H valued in U(1)`.
+    Cocycle(SmolStr),
+    FusionCategory,
+    Topo,
+    LagAlg(SmolStr),
+}
+
+/// `claim for all g, h ∈ G with g h = h g : …`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TheoremClaim {
+    /// The quantified element names and the group they are taken from.
+    pub elements: Option<(Vec<SmolStr>, SmolStr)>,
+    pub hypotheses: Vec<Equation>,
+    pub conclusions: Vec<Equation>,
+}
+
+/// How a theorem is to be established.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProofSource {
+    /// `prove automatically [within 2 h]`, the budget in minutes.
+    Automatic { minutes: Option<u32> },
+    /// `by axiom cite("…")`.
+    Axiom { cite: String },
+    /// `by lean "path/Proof.lean"`.
+    Lean { path: String },
 }
 
 /// Symbolic site/index expression (kept symbolic in HIR).
@@ -905,7 +2260,42 @@ pub enum DomainExpr {
     Bonds {
         partner: SmolStr,
     },
+    /// `Σ_{i ∈ sites(Λ)}`: every site of the lattice.
+    Sites(SmolStr),
+    /// `Σ_{i ∈ {1, 3, 4}}`: the sites listed.
+    Listed(Vec<i64>),
+    /// `Σ_{i ∈ {1..4}}`, `Σ_{i ∈ {1..=4}}`: the sites from `start` up to `end`.
+    Range {
+        start: i64,
+        end: i64,
+        inclusive: bool,
+    },
     Named(SmolStr),
+}
+
+impl std::fmt::Display for DomainExpr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Vertices(host) => write!(f, "vertices({host})"),
+            Self::Edges(host) => write!(f, "edges({host})"),
+            Self::Plaquettes(host) => write!(f, "plaquettes({host})"),
+            Self::Cells(host) => write!(f, "cells({host})"),
+            Self::IncidentEdges { vertex } => write!(f, "∋ {vertex}"),
+            Self::BoundaryEdges { plaquette } => write!(f, "∂{plaquette}"),
+            Self::Bonds { partner } => write!(f, "⟨·, {partner}⟩"),
+            Self::Sites(host) => write!(f, "sites({host})"),
+            Self::Listed(sites) => {
+                let sites: Vec<String> = sites.iter().map(i64::to_string).collect();
+                write!(f, "{{{}}}", sites.join(", "))
+            }
+            Self::Range {
+                start,
+                end,
+                inclusive,
+            } => write!(f, "{{{start}..{}{end}}}", if *inclusive { "=" } else { "" }),
+            Self::Named(name) => f.write_str(name),
+        }
+    }
 }
 
 /// Component index for a generator (e.g. Pauli `X`, `Y`, `Z`).
@@ -990,12 +2380,13 @@ pub enum Expr {
     ScalarRef(SmolStr),
     State(StateExpr),
     Morphism(TheoryMorphism),
-    Phrase(String),
+    /// An expression the Hamiltonian elaborator gives no meaning, as written.
+    Written(Term),
 }
 
 fn format_item(item: &Item, hir: &HirModule) -> String {
     match item {
-        Item::Units(u) => format!("units {}", u.raw),
+        Item::Units(u) => format!("units {} = 1", u.names.join(" = ")),
         Item::Given(g) => format!(
             "given {} : {:?} ({:?})",
             g.names
@@ -1026,9 +2417,22 @@ fn format_item(item: &Item, hir: &HirModule) -> String {
             };
             format!("define {}{idx}{fnp} ≔ {}", d.name, format_expr(d.body, hir))
         }
-        Item::Claim(c) => format!("claim {:?}", c.clauses),
-        Item::Check(c) => format!("check {}", c.raw),
-        Item::Require(r) => format!("require {}", r.raw),
+        Item::Claim(c) => format!(
+            "claim {}",
+            c.clauses
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" and ")
+        ),
+        Item::Check(c) => {
+            let mut out = "check all claims".to_string();
+            if !c.instances.is_empty() {
+                let _ = write!(out, " for {}", join_displayed(&c.instances));
+            }
+            out
+        }
+        Item::Require(r) => format!("require {}", r.kind),
         Item::Expand(e) => format!(
             "expand {} ≔ {} of {} around {} to {}",
             e.name,
@@ -1037,7 +2441,17 @@ fn format_item(item: &Item, hir: &HirModule) -> String {
             format_expr(e.around, hir),
             e.primary_trunc
         ),
-        Item::Solve(s) => format!("solve {}", s.raw),
+        Item::Solve(s) => {
+            let equations: Vec<&str> = s.equations.iter().map(|e| e.text.as_str()).collect();
+            let mut out = format!("solve for {} such that {}", s.unknown, equations.join(", "));
+            if let Some(modulo) = &s.modulo {
+                let _ = write!(out, " modulo {}", modulo.text);
+            }
+            if !s.instances.is_empty() {
+                let _ = write!(out, " for {}", join_displayed(&s.instances));
+            }
+            out
+        }
         Item::Estimate(e) => format!(
             "estimate ({}) from {}{} by {} in {}",
             e.targets
@@ -1053,8 +2467,26 @@ fn format_item(item: &Item, hir: &HirModule) -> String {
             e.var
         ),
         Item::Compare(c) => format!("compare {} with {}", c.target, c.reference),
-        Item::Theorem(t) => format!("theorem {}", t.raw),
+        Item::Theorem(t) => {
+            let claims: Vec<&str> = t
+                .claims()
+                .flat_map(|c| c.conclusions.iter().map(|e| e.text.as_str()))
+                .collect();
+            format!(
+                "theorem {}: {}",
+                t.name.as_deref().unwrap_or("_"),
+                claims.join(" and ")
+            )
+        }
     }
+}
+
+fn join_displayed<T: std::fmt::Display>(items: &[T]) -> String {
+    items
+        .iter()
+        .map(T::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 pub fn format_expr(id: ExprId, hir: &HirModule) -> String {
@@ -1171,6 +2603,6 @@ pub fn format_expr(id: ExprId, hir: &HirModule) -> String {
             }
             text
         }
-        Expr::Phrase(p) => format!("<{p}>"),
+        Expr::Written(written) => format!("<{written}>"),
     }
 }

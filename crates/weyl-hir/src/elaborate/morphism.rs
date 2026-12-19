@@ -1,28 +1,14 @@
 //! Elaborate theory maps and their premises. Grade contracts live on `TheoryMorphism`.
 use super::Elaborator;
-use super::states::{Part, operand_text};
+use super::states::{Part, one_word, operand_text};
+use crate::cohomology_model::construction;
 use crate::hir::{
-    ExpandDecl, Expr, ExprId, FourierDirection, GivenDecl, GivenIdentity, Item, TheoryMorphism,
+    ExpandDecl, Expr, ExprId, FourierDirection, GivenDecl, GivenIdentity, Item, Operand,
+    OperandShape, Term, TheoryMorphism,
 };
 use smol_str::SmolStr;
-use weyl_syntax::{Span, SyntaxElement, SyntaxKind, SyntaxNode, TokenKind};
+use weyl_syntax::{Span, SyntaxNode};
 use weyl_types::{Err, ErrLattice, TheoryTy, Ty, Typed};
-
-/// `given M : lattice model from Critical.Ising` binds M to that Lean
-/// correlator family. Without `from`, the library name is the Weyl name.
-pub(super) fn model_description(desc: &str) -> Option<GivenIdentity> {
-    let (kind, external) = desc
-        .trim()
-        .split_once(" from ")
-        .map_or((desc.trim(), None), |(kind, name)| (kind, Some(name)));
-    matches!(
-        kind,
-        "lattice model" | "critical point" | "lattice critical point"
-    )
-    .then(|| GivenIdentity::LatticeModel {
-        family: external.map(SmolStr::new),
-    })
-}
 
 pub(crate) struct ParsedModelMorphism {
     pub map: TheoryMorphism,
@@ -30,53 +16,47 @@ pub(crate) struct ParsedModelMorphism {
     pub requires_expansion: bool,
 }
 
+fn spaced(text: &str) -> SmolStr {
+    text.split_whitespace().collect::<Vec<_>>().join(" ").into()
+}
+
 /// Read the outer map only. A map nested in a sum or a claim has no binding of its own.
-pub(crate) fn model_morphism(node: &SyntaxNode) -> Option<ParsedModelMorphism> {
-    if node.kind() == SyntaxKind::ParenExpr {
-        return match node.children().as_slice() {
-            [inner] => model_morphism(inner),
-            _ => None,
-        };
-    }
-    if node.kind() != SyntaxKind::CombinatorExpr {
+pub(crate) fn model_morphism(term: &Term, written: &Operand) -> Option<ParsedModelMorphism> {
+    let (term, written) = (term.unparenthesized(), written.unparenthesized());
+    if !matches!(written.shape, OperandShape::Construction { .. }) {
         return None;
     }
-    let parts = node.significant_children();
-    use SyntaxElement::{Node, Token};
-    let (Token(head), rest) = parts.split_first()? else {
+    let (map, model, has_flux) = if let Some([_, word, _, flux @ ..]) = construction(term, "gauge")
+        && word.is_word("in")
+        && let [group, model, ..] = written.parts.as_slice()
+    {
+        (
+            TheoryMorphism::Gauge {
+                group: spaced(&group.text),
+                model: spaced(&model.text),
+            },
+            model,
+            !flux.is_empty(),
+        )
+    } else if let Some([of, _, under, _]) = construction(term, "dual")
+        && of.is_word("of")
+        && under.is_word("under")
+        && let [model, duality] = written.parts.as_slice()
+    {
+        (
+            TheoryMorphism::Dual {
+                model: spaced(&model.text),
+                duality: spaced(&duality.text),
+            },
+            model,
+            false,
+        )
+    } else {
         return None;
     };
-    let (map, model, has_flux) = match (head.text(), rest) {
-        ("gauge", [Node(group), Token(in_kw), Node(model), flux @ ..])
-            if in_kw.kind() == TokenKind::KwIn =>
-        {
-            (
-                TheoryMorphism::Gauge {
-                    group: operand_text(group).into(),
-                    model: operand_text(model).into(),
-                },
-                model,
-                !flux.is_empty(),
-            )
-        }
-        ("dual", [Token(of), Node(model), Token(under), Node(duality)])
-            if of.kind() == TokenKind::KwOf && under.kind() == TokenKind::KwUnder =>
-        {
-            (
-                TheoryMorphism::Dual {
-                    model: operand_text(model).into(),
-                    duality: operand_text(duality).into(),
-                },
-                model,
-                false,
-            )
-        }
-        _ => return None,
-    };
-    let named = matches!(model.kind(), SyntaxKind::PostfixAtom | SyntaxKind::NameRef);
     Some(ParsedModelMorphism {
         map,
-        requires_expansion: has_flux || !named,
+        requires_expansion: has_flux || model.shape != OperandShape::Name,
     })
 }
 
@@ -112,8 +92,10 @@ impl Elaborator {
         if let Some(ParsedModelMorphism {
             map,
             requires_expansion: false,
-        }) = model_morphism(node)
-            && let Some(model) = map.source_name()
+        }) = model_morphism(
+            &weyl_syntax::ast::term::term(node),
+            &super::statement::operand(node, self.file),
+        ) && let Some(model) = map.source_name()
         {
             if let Some(input) = self.module.types.named_types.get(model)
                 && input.ty == Ty::Theory(TheoryTy::Lattice)
@@ -133,7 +115,7 @@ impl Elaborator {
         } else {
             self.construction_error("expected a gauge or dual model construction".into(), span);
         }
-        self.alloc_expr(Expr::Phrase(node.trimmed_text()), span)
+        self.alloc_expr(Expr::Written(weyl_syntax::ast::term::term(node)), span)
     }
 
     pub(super) fn elaborate_sw_morphism(
@@ -225,14 +207,11 @@ impl Elaborator {
     ) -> Result<(TheoryMorphism, Typed), String> {
         let theorem = match rest {
             [] => None,
-            [Part::Word("by"), Part::Word("theorem"), Part::Operand(t)] => {
-                let text = operand_text(t);
-                Some(
-                    (!text.contains(' '))
-                        .then_some(text)
-                        .ok_or("a theorem is named by a Lean name")?,
-                )
-            }
+            [Part::Word("by"), Part::Word("theorem"), Part::Operand(t)] => Some(
+                one_word(t)
+                    .then(|| operand_text(t))
+                    .ok_or("a theorem is named by a Lean name")?,
+            ),
             _ => return Err("expected `scaling_limit of M [by theorem T]`".into()),
         };
         let map = TheoryMorphism::ScalingLimit {
@@ -403,13 +382,16 @@ mod tests {
     fn expand_rejects_missing_method_and_pcut_preserves_input_grade() {
         let example = include_str!("../../../../examples/hubbard_dimer_sw.weyl");
         for bad_rhs in ["H around H₀ to O(t⁵)", "SW around H₀ to O(t⁵)"] {
-            let missing = check(&example.replace("SW of H around H₀ to O(t⁵)", bad_rhs));
+            let missing = parse(
+                &example.replace("SW of H around H₀ to O(t⁵)", bad_rhs),
+                FileId(0),
+            );
             assert!(
                 missing
                     .diagnostics
                     .iter()
-                    .any(|d| d.code == DiagCode::E0101),
-                "expected E0101 for `{bad_rhs}`, got {:?}",
+                    .any(|d| d.code == DiagCode::E0002 && d.message.contains("`expand`")),
+                "expected E0002 for `{bad_rhs}`, got {:?}",
                 missing.diagnostics
             );
         }

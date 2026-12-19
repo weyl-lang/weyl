@@ -2,7 +2,8 @@
 //! mutated programs the parser never panics and never loses a byte, and formatting a legal
 //! program is idempotent.
 
-use weyl_syntax::{FileId, format_cst, parse};
+use weyl_syntax::phrase::grammar;
+use weyl_syntax::{FileId, Severity, SyntaxKind, SyntaxNode, format_cst, lex, parse};
 
 const EXAMPLES: [&str; 2] = [
     include_str!("../../../examples/toric_boundary.weyl"),
@@ -178,9 +179,17 @@ fn exercise(src: &str) -> bool {
 
 #[test]
 fn examples_are_legal_and_format_idempotently() {
-    for src in EXAMPLES {
-        assert!(exercise(src));
+    let examples = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples");
+    let mut seen = 0;
+    for entry in std::fs::read_dir(examples).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "weyl") {
+            let src = std::fs::read_to_string(&path).unwrap();
+            assert!(exercise(&src), "{} does not parse", path.display());
+            seen += 1;
+        }
     }
+    assert!(seen >= EXAMPLES.len());
 }
 
 #[test]
@@ -270,4 +279,46 @@ fn mutated_programs_recover_without_losing_input() {
         legal > 0,
         "some mutations (e.g. inside comments) keep the program legal"
     );
+}
+
+fn holds(node: &SyntaxNode, kind: SyntaxKind) -> bool {
+    node.kind() == kind || node.children().iter().any(|child| holds(child, kind))
+}
+
+#[test]
+fn a_phrase_is_a_production_or_a_reported_error() {
+    let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+    for (keyword, productions) in grammar() {
+        for production in productions {
+            for _ in 0..200 {
+                let cut = (0..=rng.below(production.form.len() + 1))
+                    .rev()
+                    .find(|&at| production.form.is_char_boundary(at))
+                    .unwrap_or(0);
+                let noise: Vec<&str> = (0..rng.below(6))
+                    .map(|_| VOCABULARY[rng.below(VOCABULARY.len())])
+                    .collect();
+                let phrase = format!("{} {}", &production.form[..cut], noise.join(" "));
+                if lex(&phrase).iter().all(|token| token.kind.is_trivia()) {
+                    continue;
+                }
+                let src = match keyword {
+                    "given" => format!("given X : {phrase}\n"),
+                    "theorem" => format!("theorem t:\n  {phrase}\n"),
+                    keyword => format!("{keyword} {phrase}\n"),
+                };
+                let parsed = parse(&src, FileId(0));
+                assert_eq!(parsed.syntax().text(), src);
+                let refused = parsed
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.severity == Severity::Error);
+                let recognized = productions.iter().any(|p| holds(&parsed.syntax(), p.kind));
+                assert!(
+                    recognized || refused,
+                    "accepted outside the grammar:\n{src}"
+                );
+            }
+        }
+    }
 }
