@@ -425,6 +425,75 @@ impl<W: Monomial, F: Fn(usize, &W) -> Poly<W>> Frame<W> for OrbitFrame<W, F> {
     }
 }
 
+/// Threshold on `a.n_terms() * b.n_terms()` above which a commutator is split across
+/// worker threads. Chunks are reduced in fixed index order so results are bit-identical
+/// to single-threaded evaluation regardless of thread count.
+const PARALLEL_COMM_WORK: usize = 16_384;
+
+fn parallel_commutator<W: Monomial>(a: &Poly<W>, b: &Poly<W>) -> Poly<W> {
+    let (na, nb) = (a.n_terms(), b.n_terms());
+    if na == 0 || nb == 0 {
+        return Poly::zero();
+    }
+    if na.saturating_mul(nb) < PARALLEL_COMM_WORK {
+        return a.commutator(b);
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(8);
+    if workers <= 1 {
+        return a.commutator(b);
+    }
+    // Split the larger polynomial across threads so each chunk has roughly equal work.
+    if na >= nb {
+        let terms: Vec<(W, CRational)> = a.terms().map(|(w, c)| (w.clone(), c.clone())).collect();
+        let chunk_size = terms.len().div_ceil(workers);
+        let parts: Vec<Poly<W>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = terms
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        let sub = Poly::from_terms(chunk.iter().cloned());
+                        sub.commutator(b)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("commutator worker panicked"))
+                .collect()
+        });
+        let mut total = Poly::zero();
+        for part in parts {
+            total += part;
+        }
+        total
+    } else {
+        let terms: Vec<(W, CRational)> = b.terms().map(|(w, c)| (w.clone(), c.clone())).collect();
+        let chunk_size = terms.len().div_ceil(workers);
+        let parts: Vec<Poly<W>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = terms
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        let sub = Poly::from_terms(chunk.iter().cloned());
+                        a.commutator(&sub)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("commutator worker panicked"))
+                .collect()
+        });
+        let mut total = Poly::zero();
+        for part in parts {
+            total += part;
+        }
+        total
+    }
+}
+
 fn flatten<W: Monomial>(x: &Spectral<W>) -> Poly<W> {
     x.values().fold(Poly::zero(), |mut acc, op| {
         acc += op;
@@ -446,7 +515,7 @@ fn decompose_in<W: Monomial, Fr: Frame<W>>(
     budget: (u32, usize),
     halted: &dyn Fn() -> Option<SwError>,
 ) -> Result<Spectral<W>, SwError> {
-    let ad = |x: &Poly<W>| frame.reduce(h0.commutator(x), chi);
+    let ad = |x: &Poly<W>| frame.reduce(parallel_commutator(h0, x), chi);
     if v.is_zero() {
         return Ok(Spectral::new());
     }
@@ -972,7 +1041,7 @@ fn transformed<W: Monomial>(
                     }
                     let e: Exponent = a.iter().zip(b).map(|(x, y)| x + y).collect();
                     let entry = level.entry(e).or_insert_with(Poly::zero);
-                    *entry += s_a.commutator(prev);
+                    *entry += parallel_commutator(s_a, prev);
                     if entry.n_terms() > opts.max_terms {
                         stopped = Some(SwError::Budget {
                             order: n,
@@ -1135,7 +1204,7 @@ pub fn schrieffer_wolff_in<W: Monomial, Fr: Frame<W>>(
                 if let Some(b) = exponent_sub(&e, a)
                     && let Some(v_b) = v.get(&b)
                 {
-                    c1 += s_a.commutator(v_b);
+                    c1 += parallel_commutator(s_a, v_b);
                 }
             }
             let c1 = frame.reduce(c1, &chi)?;
@@ -1155,7 +1224,7 @@ pub fn schrieffer_wolff_in<W: Monomial, Fr: Frame<W>>(
                     if let Some(b) = exponent_sub(&e, a)
                         && let Some(prev) = c[k - 1].get(&b)
                     {
-                        ck += s_a.commutator(prev);
+                        ck += parallel_commutator(s_a, prev);
                     }
                 }
                 let ck = frame.reduce(ck, &chi)?;

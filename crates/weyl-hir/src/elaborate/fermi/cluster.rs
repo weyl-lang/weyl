@@ -836,7 +836,8 @@ impl Elaborator {
             .borrow_mut()
             .entry(name.clone())
             .or_insert_with(|| (self.host.expand)(model).map(|eff| (model.clone(), eff)))
-            .clone()?;
+            .clone()
+            .map_err(|d| d.message)?;
         let lift = |terms: &[crate::sir::FermiTerm]| {
             let poly = crate::sir::mixed_poly(terms, &model.spins)
                 .ok_or_else(|| format!("`{name}` names a spin its cluster does not have"))?;
@@ -970,12 +971,19 @@ impl Elaborator {
         let (h0, h) = match (eval(around, &mut table), eval(target, &mut table)) {
             (Ok(h0), Ok(h)) => (h0, h),
             (Err(msg), _) | (_, Err(msg)) => {
-                self.diagnostics.push(fail(
-                    DiagCode::E0412,
-                    format!("the Hamiltonian cannot be written on the cluster: {msg}"),
-                    "no exact cluster normal form",
-                    "supply polynomial matrix elements on the declared sites",
-                ));
+                let reported_by_host = self
+                    .effective
+                    .borrow()
+                    .values()
+                    .any(|res| matches!(res, Err(diag) if diag.message == msg));
+                if !reported_by_host {
+                    self.diagnostics.push(fail(
+                        DiagCode::E0412,
+                        format!("the Hamiltonian cannot be written on the cluster: {msg}"),
+                        "no exact cluster normal form",
+                        "supply polynomial matrix elements on the declared sites",
+                    ));
+                }
                 return;
             }
         };
@@ -1359,10 +1367,17 @@ impl Elaborator {
         let terms = match terms {
             Ok(terms) => terms,
             Err(reason) => {
-                self.diagnostics.push(fail(
-                    format!("the observable `{observable}` cannot be written on the cluster of `{of}`: {reason}"),
-                    "not an operator on the cluster",
-                ));
+                let reported_by_host = self
+                    .effective
+                    .borrow()
+                    .values()
+                    .any(|res| matches!(res, Err(diag) if diag.message == reason));
+                if !reported_by_host {
+                    self.diagnostics.push(fail(
+                        format!("the observable `{observable}` cannot be written on the cluster of `{of}`: {reason}"),
+                        "not an operator on the cluster",
+                    ));
+                }
                 return;
             }
         };

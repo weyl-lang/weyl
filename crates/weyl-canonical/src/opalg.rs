@@ -18,7 +18,7 @@ use crate::algebra::Grade;
 use crate::scalar::CRational;
 
 /// A normal-ordered basis monomial of an operator algebra.
-pub trait Monomial: Clone + Ord {
+pub trait Monomial: Clone + Ord + Send + Sync {
     /// The identity operator.
     fn identity() -> Self;
 

@@ -51,7 +51,8 @@ pub struct TopoDef {
 /// A bare quantum double and an infix Deligne product also produce an order
 /// when no prefix construction appears elsewhere in the file.
 pub(crate) fn needs_expansion(declared: &HirModule) -> bool {
-    !declared.stray_constructions.is_empty()
+    macros::has_parameterized_defs(declared)
+        || !declared.stray_constructions.is_empty()
         || declared.statements().any(|(item, _)| match item {
             Item::Claim(decl) => decl.operands.iter().any(Operand::has_construction),
             Item::Define(decl) => decl.written.as_ref().is_some_and(|written| {
@@ -210,6 +211,7 @@ pub struct Expansion {
     pub modular_orders: BTreeMap<SmolStr, ModularOrder>,
     pub diagnostics: Vec<Diagnostic>,
     chunks: Vec<Chunk>,
+    macro_chunks: Vec<Chunk>,
     models: Vec<(SmolStr, ModelVal, Span)>,
     ops: Vec<(SmolStr, OpVal, Span)>,
     dualities: Vec<(SmolStr, DualityVal, Span)>,
@@ -435,7 +437,26 @@ fn anyon_set_text(names: &[SmolStr]) -> String {
 mod admissible;
 mod duality;
 mod eval;
+mod macros;
 mod stmts;
+
+fn remap_span_through(chunks: &[Chunk], span: Span) -> Span {
+    let Some(chunk) = chunks
+        .iter()
+        .find(|c| c.out_start <= span.start && span.start < c.out_end)
+        .or_else(|| chunks.iter().rev().find(|c| c.out_end <= span.start))
+    else {
+        return span;
+    };
+    match chunk.copied_from {
+        Some(orig) => {
+            let start = orig + span.start.saturating_sub(chunk.out_start);
+            let end = orig + span.end.min(chunk.out_end).saturating_sub(chunk.out_start);
+            Span::new(span.file, start, end.max(start))
+        }
+        None => chunk.origin,
+    }
+}
 
 /// Expand every construction the declarations of `source` hold into core source text.
 pub fn expand(
@@ -444,11 +465,22 @@ pub fn expand(
     declared: &HirModule,
     without_pcut: &BTreeSet<SmolStr>,
 ) -> Expansion {
-    Expander {
+    let macro_stage = macros::expand_macros(source, file, declared);
+    let (active_source, active_declared_owned);
+    let active_declared = if let Some(ref stage) = macro_stage {
+        active_source = stage.source.as_str();
+        let parsed = weyl_syntax::parse(active_source, file);
+        active_declared_owned = crate::elaborate::declarations(&parsed.syntax(), file).module;
+        &active_declared_owned
+    } else {
+        active_source = source;
+        declared
+    };
+    let mut expansion = Expander {
         without_pcut: without_pcut.clone(),
         integrations: BTreeSet::new(),
         file,
-        source: source.to_string(),
+        source: active_source.to_string(),
         out: String::new(),
         chunks: Vec::new(),
         diagnostics: Vec::new(),
@@ -480,5 +512,37 @@ pub fn expand(
         current_name: SmolStr::default(),
         hidden_counter: 0,
     }
-    .run(declared)
+    .run(active_declared);
+    if let Some(stage) = macro_stage {
+        let mut constructs = stage.constructs;
+        constructs.extend(expansion.constructs.into_iter().map(|mut c| {
+            c.span = remap_span_through(&stage.chunks, c.span);
+            c
+        }));
+        expansion.constructs = constructs;
+        for (_, _, sp) in &mut expansion.models {
+            *sp = remap_span_through(&stage.chunks, *sp);
+        }
+        for (_, _, sp) in &mut expansion.ops {
+            *sp = remap_span_through(&stage.chunks, *sp);
+        }
+        for (_, _, sp) in &mut expansion.dualities {
+            *sp = remap_span_through(&stage.chunks, *sp);
+        }
+        let mut diagnostics = stage.diagnostics;
+        diagnostics.extend(expansion.diagnostics.into_iter().map(|mut d| {
+            for l in &mut d.labels {
+                l.span = remap_span_through(&stage.chunks, l.span);
+            }
+            for s in &mut d.reasoning {
+                if let Some(sp) = s.span {
+                    s.span = Some(remap_span_through(&stage.chunks, sp));
+                }
+            }
+            d
+        }));
+        expansion.diagnostics = diagnostics;
+        expansion.macro_chunks = stage.chunks;
+    }
+    expansion
 }

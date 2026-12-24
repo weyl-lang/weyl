@@ -18,6 +18,24 @@
 
 use super::*;
 
+/// Boundary geometry of an operator-graph expansion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenMode {
+    /// Periodic in every direction (infinite lattice).
+    Periodic,
+    /// Open chain of fixed length `L`.
+    FixedOpen,
+    /// Open chain of symbolic length `L`: `E₀(L) = L · e₀ + e_end`, where `mid` is an
+    /// interior anchor cell isolated from both endpoints through `max_order`.
+    SymbolicOpen { mid: i32 },
+}
+
+impl OpenMode {
+    fn is_open(self) -> bool {
+        !matches!(self, Self::Periodic)
+    }
+}
+
 /// The periodic box of an expansion, and where its cells lie relative to the origin cell.
 struct Frame {
     size: StripSize,
@@ -25,7 +43,7 @@ struct Frame {
     rows: i32,
     /// Cells a cluster can extend from the origin, plus the margin around it.
     window: i32,
-    open: bool,
+    mode: OpenMode,
 }
 
 impl Frame {
@@ -54,9 +72,10 @@ impl Frame {
                 size: StripSize { lc, wc: 0 },
                 rows: 1,
                 window: lc,
-                open: true,
+                mode: OpenMode::FixedOpen,
             });
         }
+        let symbolic_open = lattice.symbolic_open_chain();
         let reach = reach_of(sir, roles);
         let span = reach.span();
         let bound = i32::try_from(span.saturating_mul(2).saturating_add(1))
@@ -64,21 +83,26 @@ impl Frame {
         let side = bound.saturating_mul(2).saturating_add(3);
         let probe = StripSize {
             lc: side,
-            wc: side - 1,
+            wc: if symbolic_open { 0 } else { side - 1 },
         };
         let prep = prepare_within(sir, lattice, roles, probe, 1, 1)?;
         let (strip, dyn_) = &prep.models[0];
         let rows = strip.wc + 1;
+        let anchor_cell = if symbolic_open { bound + 1 } else { 0 };
         let mut range = 1;
         for (a, x) in strip.v.iter().enumerate() {
-            if (x.cell, x.row) != (0, 0) {
+            if (x.cell, x.row) != (anchor_cell, 0) {
                 continue;
             }
             for (b, y) in strip.v.iter().enumerate() {
                 if dyn_.interacts(a, b) {
-                    range = range
-                        .max(y.cell.min(side - y.cell))
-                        .max(y.row.min(rows - y.row));
+                    if symbolic_open {
+                        range = range.max((y.cell - anchor_cell).abs());
+                    } else {
+                        range = range
+                            .max(y.cell.min(side - y.cell))
+                            .max(y.row.min(rows - y.row));
+                    }
                 }
             }
         }
@@ -90,12 +114,20 @@ impl Frame {
         let extent = (max_order.max(1) as i32 - 1).saturating_mul(range);
         let window = extent.saturating_add(bound).saturating_add(1);
         let lc = window.saturating_mul(2).saturating_add(1);
+        if symbolic_open {
+            return Ok(Self {
+                size: StripSize { lc, wc: 0 },
+                rows: 1,
+                window: lc,
+                mode: OpenMode::SymbolicOpen { mid: window },
+            });
+        }
         let wc = if lattice.chain { 0 } else { window + bound + 1 };
         Ok(Self {
             size: StripSize { lc, wc },
             rows: wc + 1,
             window,
-            open: false,
+            mode: OpenMode::Periodic,
         })
     }
 
@@ -228,7 +260,7 @@ fn decode_relative_factors(
 
 /// Exact point-group symmetries of the infinite periodic model `(H₀, V)`.
 fn point_group(prep: &Prepared, lattice: &Lattice, frame: &Frame) -> Vec<PointSym> {
-    if frame.open {
+    if frame.mode.is_open() {
         return Vec::new();
     }
     let (strip0, dyn0) = &prep.models[0];
@@ -409,7 +441,7 @@ fn band_point_group(
     frame: &Frame,
     band: &Band,
 ) -> Vec<PointSym> {
-    if group.len() <= 1 || frame.open {
+    if group.len() <= 1 || frame.mode.is_open() {
         return Vec::new();
     }
     let (strip0, _) = &prep.models[0];
@@ -640,7 +672,7 @@ fn clusters(
     }
     for &root in near
         .iter()
-        .filter(|&&o| frame.open || (position[o].0 == 0 && position[o].1 == 0))
+        .filter(|&&o| frame.mode.is_open() || (position[o].0 == 0 && position[o].1 == 0))
     {
         walk.blocked = (0..n).map(|o| position[o] <= position[root]).collect();
         let mut frontier = Vec::new();
@@ -1054,36 +1086,161 @@ pub(super) fn vacuum(
 ) -> Result<VacuumSeries, ClusterError> {
     let max_order = max_order.min(tables.max_order());
     let expansion = Expansion::new(sir, lattice, roles, max_order, opts.unreduced)?;
-    let dyn_ = &expansion.prep.models[0].1;
+    let (strip0, dyn_) = &expansion.prep.models[0];
     let cells = i64::from(expansion.frame.size.lc) * i64::from(expansion.frame.rows);
     let mut sum = VacuumSum::new(dyn_, cells, roles, EvalStats::default())?;
+
+    type EndpointState = (
+        Vec<Rational>,
+        BTreeMap<Vec<u32>, Rational>,
+        Vec<(BTreeMap<SmolStr, i64>, i64)>,
+    );
+    let mut endpoint_state: Option<EndpointState> = if let OpenMode::SymbolicOpen { mid } =
+        expansion.frame.mode
+    {
+        let bulk_e_ref = |strip: &StripModel| -> Result<i64, ClusterError> {
+            let mut acc = 0i64;
+            for (i, term) in strip.h0.iter().enumerate() {
+                if strip.h0_cells[i] == (mid, 0) {
+                    let w = i64::try_from(term.weight)
+                        .map_err(|_| ClusterError::Overflow("unperturbed weight".into()))?;
+                    acc = acc
+                        .checked_sub(w)
+                        .ok_or_else(|| ClusterError::Overflow("bulk reference energy".into()))?;
+                }
+            }
+            Ok(acc)
+        };
+        let base_bulk = bulk_e_ref(strip0)?;
+        let base_bulk_q = Rational::from_i64(base_bulk);
+        let base_end = dyn_
+            .e_ref
+            .checked_sub(
+                cells
+                    .checked_mul(base_bulk)
+                    .ok_or_else(|| ClusterError::Overflow("bulk reference energy".into()))?,
+            )
+            .ok_or_else(|| ClusterError::Overflow("endpoint reference energy".into()))?;
+        let base_end_q = Rational::from_i64(base_end);
+        let zero_mono = vec![0u32; roles.vars.len()];
+        sum.per_cell[0] = base_bulk_q.clone();
+        sum.terms.insert(zero_mono.clone(), base_bulk_q);
+        let mut scaled_e_ref = Vec::with_capacity(expansion.prep.e_ref.len());
+        for ((assign, _), (strip_m, _)) in expansion.prep.e_ref.iter().zip(&expansion.prep.models) {
+            let b = bulk_e_ref(strip_m)?;
+            let total_b = cells
+                .checked_mul(b)
+                .ok_or_else(|| ClusterError::Overflow("bulk reference energy".into()))?;
+            scaled_e_ref.push((assign.clone(), total_b));
+        }
+        Some((
+            vec![base_end_q.clone()],
+            BTreeMap::from([(zero_mono, base_end_q)]),
+            scaled_e_ref,
+        ))
+    } else {
+        None
+    };
+
     if let Some(old) = prefix.filter(|v| {
         OrderLog::resumable(v.reached, &v.primes_per_order, max_order, opts)
             && v.epsilon_0 == dyn_.epsilon_0
+            && (endpoint_state.is_none() || old_has_endpoint(v))
     }) {
+        if let Some((ref mut end_ray, ref mut end_terms, _)) = endpoint_state
+            && let Some(old_end) = old.endpoint.clone()
+        {
+            let c0 = end_ray[0].clone();
+            *end_ray = old_end;
+            end_ray[0] = c0;
+            end_terms.extend(
+                old.endpoint_terms
+                    .clone()
+                    .into_iter()
+                    .filter(|(m, _)| m.iter().any(|e| *e > 0)),
+            );
+        }
         sum.resume(old);
     }
+
+    let symbolic_split = match expansion.frame.mode {
+        OpenMode::SymbolicOpen { mid } => {
+            let mut mid_orbits = Vec::new();
+            let mut other_orbits = Vec::new();
+            for orbit in &expansion.vacuum_orbits {
+                let root_x = orbit.ops.iter().map(|&o| expansion.position[o].1).min();
+                if root_x == Some(mid) {
+                    mid_orbits.push(orbit.clone());
+                } else {
+                    other_orbits.push(orbit.clone());
+                }
+            }
+            Some((mid_orbits, other_orbits))
+        }
+        _ => None,
+    };
+
+    let cells_q = Rational::from_i64(cells);
     for k in sum.log.reached + 1..=max_order {
         if opts.deadline.is_some_and(|d| Instant::now() > d) {
             break;
         }
         let t0 = Instant::now();
-        let Some((plan, order)) =
-            expansion.order(tables, k, None, &expansion.vacuum_orbits, opts)?
-        else {
-            break;
-        };
-        sum.log.stats.absorb(&order.stats);
-        let density = order.vacuum.into_iter().map(|value| {
-            if expansion.frame.open {
-                value / Rational::from_i64(cells)
-            } else {
-                value
+        if let Some((ref mid_orbits, ref other_orbits)) = symbolic_split {
+            let Some((plan, mid_order)) = expansion.order(tables, k, None, mid_orbits, opts)?
+            else {
+                break;
+            };
+            let Some((_, other_order)) = expansion.order(tables, k, None, other_orbits, opts)?
+            else {
+                break;
+            };
+            sum.log.stats.absorb(&mid_order.stats);
+            sum.log.stats.absorb(&other_order.stats);
+            if let Some((ref mut end_ray, ref mut end_terms, _)) = endpoint_state {
+                let mut end_total = Rational::zero();
+                for ((mono, bulk_v), other_v) in plan
+                    .monomials
+                    .iter()
+                    .zip(&mid_order.vacuum)
+                    .zip(&other_order.vacuum)
+                {
+                    let open_v = bulk_v + other_v;
+                    let end_v = &open_v - &(&cells_q * bulk_v);
+                    end_total = &end_total + &end_v;
+                    end_terms.insert(mono.clone(), end_v);
+                }
+                end_ray.push(end_total);
             }
-        });
-        sum.push(k, &plan, density, t0);
+            sum.push(k, &plan, mid_order.vacuum, t0);
+        } else {
+            let Some((plan, order)) =
+                expansion.order(tables, k, None, &expansion.vacuum_orbits, opts)?
+            else {
+                break;
+            };
+            sum.log.stats.absorb(&order.stats);
+            let density = order.vacuum.into_iter().map(|value| {
+                if expansion.frame.mode == OpenMode::FixedOpen {
+                    value / Rational::from_i64(cells)
+                } else {
+                    value
+                }
+            });
+            sum.push(k, &plan, density, t0);
+        }
     }
-    Ok(sum.finish(&expansion.prep, roles, expansion.frame.size, max_order))
+    let mut out = sum.finish(&expansion.prep, roles, expansion.frame.size, max_order);
+    if let Some((end_ray, end_terms, scaled_e_ref)) = endpoint_state {
+        out.endpoint = Some(end_ray);
+        out.endpoint_terms = end_terms;
+        out.e_ref = scaled_e_ref;
+    }
+    Ok(out)
+}
+
+fn old_has_endpoint(v: &VacuumSeries) -> bool {
+    v.endpoint.is_some()
 }
 
 /// The one-particle hopping amplitudes from operator-graph clusters. The vacuum energy the

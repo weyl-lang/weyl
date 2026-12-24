@@ -325,8 +325,36 @@ impl Table {
     }
 }
 
-/// The bytes of a file below the directory of the source, as text, with their SHA-256.
+/// Normalize a safe relative data path (`a/b.csv`), rejecting empty, absolute, or `..` paths.
+pub(crate) fn normalize_data_path(file: &str) -> Result<String, String> {
+    let mut parts = Vec::new();
+    for component in std::path::Path::new(file).components() {
+        match component {
+            std::path::Component::Normal(seg) => {
+                parts.push(seg.to_string_lossy().into_owned());
+            }
+            std::path::Component::CurDir => {}
+            _ => {
+                return Err(format!("`{file}` is not a path below the source directory"));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err("empty data file path".into());
+    }
+    Ok(parts.join("/"))
+}
+
+/// The bytes of a file bundled in the session or below the directory of the source, as
+/// text, with their SHA-256.
 pub(super) fn read(cx: &PassCx, file: &str) -> Result<(String, String), Undecided> {
+    let normalized = normalize_data_path(file).map_err(missing)?;
+    if let Some(bytes) = cx.data_files.get(&normalized) {
+        let sha256 = weyl_syntax::sha256_hex(bytes);
+        let text = String::from_utf8(bytes.clone())
+            .map_err(|_| unsupported(format!("`{file}` is not text in UTF-8")))?;
+        return Ok((text, sha256));
+    }
     let root = cx.data_root.as_deref().ok_or_else(|| {
         missing(
             "the source was not read from a file, so there is no directory to read the data from"

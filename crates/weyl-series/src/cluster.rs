@@ -476,7 +476,7 @@ impl StripModel {
             }
             for &y in &rows {
                 for x in 0..lc {
-                    if open.is_some()
+                    if lattice.open_chain()
                         && site_axes
                             .keys()
                             .any(|(offset, _)| !(0..lc).contains(&x.saturating_add(offset.0[0])))
@@ -2334,6 +2334,13 @@ pub struct VacuumSeries {
     /// i.e. the series along the ray where all variables are equal. With one variable this
     /// is the series itself.
     pub per_cell: Vec<Rational>,
+    /// Endpoint energy `e_end` of a symbolic-length open chain (`E₀(L) = L·e₀ + e_end`),
+    /// by total degree, when the lattice is an open chain of symbolic length.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<Vec<Rational>>,
+    /// Endpoint energy `e_end` by exponent vector, for multi-variable symbolic open chains.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub endpoint_terms: BTreeMap<Vec<u32>, Rational>,
     /// `E_ref` of the whole strip at each tested assignment of the integer parameters.
     pub e_ref: Vec<(BTreeMap<SmolStr, i64>, i64)>,
     pub strip: StripSize,
@@ -2711,6 +2718,8 @@ impl VacuumSum {
             vars: roles.vars.clone(),
             terms: self.terms,
             per_cell: self.per_cell,
+            endpoint: None,
+            endpoint_terms: BTreeMap::new(),
             e_ref: prep.e_ref.clone(),
             strip,
             n_qubits: model.n_qubits,

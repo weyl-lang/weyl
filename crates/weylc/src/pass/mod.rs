@@ -46,6 +46,9 @@ pub enum SeriesKind {
         density: Option<String>,
         reference_shift: Rational,
     },
+    /// The endpoint energy `e_end` of an open chain of symbolic length `L`
+    /// (`E₀(L) = L·e₀ + e_end`).
+    EndpointEnergy { density: Option<String> },
     /// The real or the imaginary part of the hopping amplitude `t_δ` of a one-particle
     /// dispersion `ω(k) = Σ_δ t_δ e^{−ik·δ}`, where `t_δ` moves the particle by `δ`.
     Hopping {
@@ -365,6 +368,9 @@ pub struct PassCx {
     pub spectral_errors: Vec<weyl_oracle::sw::SpectralError>,
     /// The directory data sets are read from: that of the source, when it is a file.
     pub data_root: Option<std::path::PathBuf>,
+    /// Workspace-bundled data files keyed by normalized relative path, used when data
+    /// sets are supplied inline with a session without reading the filesystem.
+    pub data_files: BTreeMap<String, Vec<u8>>,
     pub data_comparisons: Vec<crate::data_compare::DataComparison>,
     pub inferences: Vec<crate::data_compare::Inference>,
     pub model_comparisons: Vec<crate::data_compare::ModelComparison>,
@@ -434,6 +440,7 @@ impl PassCx {
             observables: BTreeMap::new(),
             spectral_errors: Vec::new(),
             data_root: None,
+            data_files: BTreeMap::new(),
             data_comparisons: Vec::new(),
             inferences: Vec::new(),
             model_comparisons: Vec::new(),

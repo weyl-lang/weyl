@@ -652,3 +652,118 @@ fn a_session_reads_declared_data_and_a_replay_checks_the_same_bytes() {
         "{read}"
     );
 }
+
+#[test]
+fn workspace_bundled_data_files_run_and_replay_without_filesystem() {
+    let rows: String = [0.1f64, 0.2, 0.3]
+        .iter()
+        .map(|j| format!("{j} {} 0.002\n", 2.0 * (1.0 - j)))
+        .collect();
+    let source = format!(
+        "{}\ngiven D : data from \"sub/gap.dat\" with columns J, Δ ± σ\ncompare Δ with Δ of D\n",
+        include_str!("../../../examples/ising_chain_pcut.weyl")
+    );
+
+    // Standalone weyl.run with in-memory data_files (no filesystem directory).
+    let mut s = McpSession::new("empty.weyl", "model Empty\n", SessionBudget::default()).unwrap();
+    let standalone = s
+        .call_tool(
+            "weyl.run",
+            &json!({
+                "source": source,
+                "name": "bundled.weyl",
+                "data_files": { "./sub/gap.dat": rows }
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        standalone["data_comparisons"][0]["verdict"], "consistent",
+        "{standalone}"
+    );
+    assert_eq!(
+        standalone["data_comparisons"][0]["sha256"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
+
+    // Path traversal outside workspace is rejected.
+    assert!(
+        s.call_tool(
+            "weyl.run",
+            &json!({
+                "source": source,
+                "data_files": { "../escape.dat": "0.1 1.8 0.01\n" }
+            }),
+        )
+        .is_err()
+    );
+
+    // Workspace load with bundled data_files + schedule.submit + self-contained replay.
+    s.call_tool(
+        "weyl.workspace",
+        &json!({
+            "operation": "load",
+            "files": { "ising_bundled.weyl": source },
+            "active": "ising_bundled.weyl",
+            "data_files": { "sub/gap.dat": rows }
+        }),
+    )
+    .unwrap();
+    let graph = s.graph_id().to_string();
+    let reply = call(
+        &mut s,
+        1,
+        "weyl.schedule.submit",
+        json!({
+            "schema": "weyl.action/v1",
+            "kind": "schedule.submit",
+            "graph": graph,
+            "plan": [{ "node": "pcut.coeffs", "params": {} }],
+            "rationale": "bundled data comparison",
+            "budget": { "wall_minutes": 5 }
+        }),
+    );
+    assert_eq!(reply["isError"], false, "{reply}");
+    assert_eq!(
+        reply["structuredContent"]["result"]["data_comparisons"][0]["verdict"], "consistent",
+        "{reply}"
+    );
+    let log = s
+        .call_tool("weyl.workspace", &json!({ "operation": "log" }))
+        .unwrap();
+    let jsonl = log["jsonl"].as_str().unwrap();
+    let replayed = replay(jsonl.as_bytes()).unwrap();
+    assert!(!replayed.is_empty());
+    assert!(replayed.iter().all(|r| r.matches), "{replayed:?}");
+
+    // Conflicting normalized data_files keys are rejected.
+    assert!(
+        s.call_tool(
+            "weyl.run",
+            &json!({
+                "source": source,
+                "data_files": {
+                    "./sub/gap.dat": rows,
+                    "sub/gap.dat": "0.1 9.9 0.01\n"
+                }
+            }),
+        )
+        .is_err()
+    );
+
+    // Mutating data_files after actions have been recorded on a session is refused so the
+    // replay log remains consistent with recorded actions.
+    assert!(
+        s.call_tool(
+            "weyl.workspace",
+            &json!({
+                "operation": "load",
+                "files": {},
+                "data_files": { "sub/gap.dat": "0.1 9.9 0.01\n" }
+            }),
+        )
+        .is_err()
+    );
+}

@@ -490,6 +490,7 @@ impl Expander {
             modular_orders: self.modular_orders,
             diagnostics: self.diagnostics,
             chunks: self.chunks,
+            macro_chunks: Vec::new(),
             models: self.model_order,
             ops: self.op_order,
             dualities: self.duality_order,

@@ -939,3 +939,116 @@ define ω(k) ≔ one-particle dispersion of H_eff
     .unwrap();
     assert_ne!(rh.terms.get(&[1, 0]), rh.terms.get(&[0, 1]));
 }
+
+/// A symbolic-length open chain returns both bulk energy density `e₀` (matching the
+/// infinite periodic chain) and total endpoint energy `e₀.end`, such that for every
+/// fixed open chain longer than twice the cluster span, `L · e₀ + e₀.end == E_open(L)`.
+#[test]
+fn symbolic_open_chain_separates_bulk_density_and_endpoint_energy() {
+    let symbolic = "
+given Λ : open chain of L sites
+given σ : qubit on vertices(Λ)
+given J : small parameter
+define H₀ ≔ − Σ_i σᶻ_i
+define H  ≔ H₀ − J Σ_i σˣ_i σˣ_{i+1}
+expand K ≔ pCUT of H around H₀ to O(J⁵)
+define e₀ ≔ ⟨vac| K |vac⟩ / L
+";
+    let report = CompileSession::from_source("open_sym.weyl", symbolic)
+        .run_pipeline()
+        .unwrap();
+    let get = |rep: &weylc::PipelineReport, name: &str| -> Vec<Rational> {
+        let s = rep
+            .series
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("missing `{name}` in {:?}", rep.series));
+        let TirKernel::SeriesTable { coeffs, .. } = &s.kernel else {
+            panic!("{name}")
+        };
+        coeffs.clone()
+    };
+    let bulk = get(&report, "e₀");
+    let end = get(&report, "e₀.end");
+    let zero = Rational::zero();
+    assert_eq!(
+        bulk,
+        [
+            ratio(-1, 1),
+            zero.clone(),
+            ratio(-1, 4),
+            zero.clone(),
+            ratio(-1, 64)
+        ]
+    );
+    assert_eq!(
+        end,
+        [zero.clone(), zero.clone(), ratio(1, 4), zero, ratio(3, 64)]
+    );
+
+    // Verify L * bulk + end == L * fixed_density for fixed open chains of length L = 6 and L = 7.
+    for len in [6i64, 7] {
+        let fixed_src = symbolic
+            .replace(
+                "open chain of L sites",
+                &format!("open chain of {len} sites"),
+            )
+            .replace("/ L", &format!("/ {len}"));
+        let fixed = CompileSession::from_source("open_fixed.weyl", fixed_src)
+            .run_pipeline()
+            .unwrap();
+        let fixed_density = get(&fixed, "e₀");
+        let len_q = Rational::from_i64(len);
+        for k in 0..=4 {
+            let predicted = &(&len_q * &bulk[k]) + &end[k];
+            let actual = &len_q * &fixed_density[k];
+            assert_eq!(predicted, actual, "L={len} order={k}");
+        }
+    }
+
+    // Multi-variable symbolic open chain (XY chain in (J, g)) also separates e₀ and e₀.end.
+    let xy_open = "
+given Λ : open chain of L sites
+given σ : qubit on vertices(Λ)
+given J, g : small parameter
+define H₀ ≔ − Σ_i σᶻ_i
+define H  ≔ H₀ − J Σ_i σˣ_i σˣ_{i+1} − g Σ_i σʸ_i σʸ_{i+1}
+expand K ≔ pCUT of H around H₀ to total order 2 in (J, g)
+define e₀ ≔ ⟨vac| K |vac⟩ / L
+";
+    let xy_rep = CompileSession::from_source("xy_open_sym.weyl", xy_open)
+        .run_pipeline()
+        .unwrap();
+    let end_series = xy_rep
+        .series
+        .iter()
+        .find(|s| s.name == "e₀.end")
+        .expect("e₀.end for multi-var symbolic open chain");
+    let TirKernel::MultiSeriesTable { terms, .. } = &end_series.kernel else {
+        panic!("expected MultiSeriesTable")
+    };
+    let nonzero: BTreeMap<_, _> = terms
+        .iter()
+        .filter(|(_, c)| !c.is_zero())
+        .cloned()
+        .collect();
+    assert_eq!(
+        nonzero,
+        BTreeMap::from([
+            (vec![2, 0], ratio(1, 4)),
+            (vec![1, 1], ratio(-1, 2)),
+            (vec![0, 2], ratio(1, 4)),
+        ])
+    );
+
+    // Constant offset `(⟨vac| K |vac⟩ − 1) / L` shifts endpoint energy by -1, not bulk density.
+    let shifted = symbolic.replace("⟨vac| K |vac⟩ / L", "(⟨vac| K |vac⟩ − 1) / L");
+    let shifted_rep = CompileSession::from_source("open_sym_shifted.weyl", shifted)
+        .run_pipeline()
+        .unwrap();
+    let shifted_bulk = get(&shifted_rep, "e₀");
+    let shifted_end = get(&shifted_rep, "e₀.end");
+    assert_eq!(shifted_bulk, bulk);
+    assert_eq!(shifted_end[0], &end[0] - &ratio(1, 1));
+    assert_eq!(shifted_end[1..], end[1..]);
+}

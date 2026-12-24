@@ -118,6 +118,27 @@ fn scaling_proof_revision() -> String {
         .unwrap_or_default()
 }
 
+fn declared_parameter_spreads(hir: &HirModule) -> BTreeMap<smol_str::SmolStr, smol_str::SmolStr> {
+    let mut out = BTreeMap::new();
+    for (_, item) in hir.items.iter() {
+        let weyl_hir::Item::Given(g) = item else {
+            continue;
+        };
+        let spread = match &g.identity {
+            weyl_hir::GivenIdentity::SmallParameter(Some(s)) => s,
+            weyl_hir::GivenIdentity::Physical {
+                uncertainty: Some(u),
+                ..
+            } => &u.spread,
+            _ => continue,
+        };
+        for name in &g.names {
+            out.insert(name.clone(), spread.clone());
+        }
+    }
+    out
+}
+
 /// Output of the frontend type-checking stage (`CompileSession::check`).
 #[derive(Debug, Clone)]
 pub struct CheckOutput {
@@ -211,6 +232,8 @@ pub struct CompileSession {
     pub file_id: FileId,
     /// The directory of the source when it was read from a file: where its data sets are.
     pub data_root: Option<std::path::PathBuf>,
+    /// Inline workspace-bundled data files keyed by normalized relative path.
+    pub data_files: BTreeMap<String, Vec<u8>>,
 }
 
 impl CompileSession {
@@ -222,6 +245,7 @@ impl CompileSession {
             file_id,
             rule_priority: vec![],
             data_root: None,
+            data_files: BTreeMap::new(),
         }
     }
 
@@ -481,6 +505,7 @@ impl CompileSession {
         let mut cx = PassCx::with_priority(checked.hir, sir, budget, &self.rule_priority);
         cx.run_id = run_id.to_string();
         cx.data_root = self.data_root.clone();
+        cx.data_files = self.data_files.clone();
         let scheduler = HeuristicScheduler::new();
         if let Some(last) = previous
             && !targets.is_empty()
@@ -508,6 +533,7 @@ impl CompileSession {
         }
         scheduler.run_selected(&mut graph, &mut cx, targets)?;
 
+        let declared_spreads = declared_parameter_spreads(&cx.hir);
         let budget = crate::budget::error_budget(&crate::budget::BudgetInputs {
             effective: &cx.effective,
             series: &cx.series,
@@ -517,6 +543,7 @@ impl CompileSession {
             inferences: &cx.inferences,
             model_comparisons: &cx.model_comparisons,
             clusters: &cx.sw_clusters,
+            declared_spreads: &declared_spreads,
         });
         let next_steps = crate::budget::next_steps(
             &cx.series,

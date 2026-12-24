@@ -358,7 +358,8 @@ impl McpSession {
 
     /// Append every accepted action to `out` from now on.
     pub fn log_to(&mut self, out: Box<dyn Write + Send>) -> std::io::Result<()> {
-        let header = ReplayHeader::new(&self.source_name, &self.source, self.budget.clone());
+        let header = ReplayHeader::new(&self.source_name, &self.source, self.budget.clone())
+            .with_data_files(workspace::export_data_files(&self.compile.data_files));
         self.log = Some(ReplayWriter::start(out, &header)?);
         Ok(())
     }
@@ -1130,6 +1131,9 @@ fn replay_inner(
                 .join("; ")
         )
     })?;
+    if !header.data_files.is_empty() {
+        session.compile.data_files = workspace::bundle_data_files(&header.data_files)?;
+    }
     if let Some(directory) = data {
         session.read_data_from(directory.to_path_buf());
     }

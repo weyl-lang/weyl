@@ -1,14 +1,15 @@
-//! The vacuum energy and the one-particle hopping amplitudes of a Schrieffer–Wolff
-//! Hamiltonian per unit cell of spins 1/2.
+//! The vacuum energy, one-particle hopping amplitudes (single-band or multi-band), and
+//! one-particle spectral weights of a Schrieffer–Wolff Hamiltonian per unit cell of
+//! spin-1/2 and/or fermion modes.
 //!
 //! The vacuum is the product of the ground states of the cells under `H₀`, and a particle
 //! is a cell in its lowest excited level. That level is the smallest excitation energy of
 //! the lattice, so the states with one particle fill an eigenspace of `H₀`, and `H_eff`,
-//! which commutes with `H₀`, maps it to itself. Every monomial of `H_eff` is a product of
-//! operators on separate cells, so its matrix elements between product states factorize:
-//! a cell left in the vacuum contributes its vacuum expectation value, and the cell the
-//! particle leaves and the one it enters contribute the transition operators between the
-//! two levels.
+//! which commutes with `H₀`, maps it to itself. Every monomial of `H_eff` factorizes into
+//! cell-local operators (accounting for Jordan–Wigner fermion exchange signs across cells):
+//! a spectator cell left in the vacuum contributes its vacuum expectation value, and the
+//! cell the particle leaves and the one it enters contribute the transition operators
+//! between the two levels.
 use std::collections::BTreeMap;
 
 use weyl_canonical::CRational as C;
@@ -16,10 +17,10 @@ use weyl_num::roots::{UniPoly, roots_in_field};
 use weyl_num::{Cyclotomic, Rational as Q};
 use weyl_sir::{CellModes, EffectiveHamiltonian, FermiSwModel, FermiTerm, SpinPower};
 
-/// The largest cell: 4 spins 1/2.
-const MAX_SPINS: usize = 4;
+/// The largest cell Hilbert space: up to 4 fermion modes and/or spins 1/2 (`d <= 16`).
+const MAX_LOCAL_BITS: usize = 4;
 
-type Matrix = Vec<Vec<C>>;
+pub type Matrix = Vec<Vec<C>>;
 /// A displacement in cells, `(x, y)`.
 pub type Hop = (i32, i32);
 
@@ -71,24 +72,59 @@ fn trace(m: &Matrix) -> C {
     total
 }
 
-/// The product of the factors `Π_↑`, `S⁺` and `S⁻` on separate spins of a cell, in the
-/// basis whose bit `k` says that spin `k` is up.
+/// Cell-local normal-ordered factors `(create_fermions, annihilate_fermions, spins)`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct Factors {
+    create: Vec<u32>,
+    annihilate: Vec<u32>,
+    spin: Vec<(u32, i16, i16)>,
+}
+
+/// Matrix of a cell-local normal-ordered fermion ⊗ spin-1/2 operator in the basis whose
+/// low `n_fermi` bits are fermion occupations (with Jordan–Wigner order `0 < 1 < …`) and
+/// next `n_spins` bits indicate spin-up.
 #[allow(clippy::needless_range_loop)]
-fn local(d: usize, factors: &[(u32, i16, i16)]) -> Result<Matrix, String> {
+fn local(d: usize, n_fermi: usize, factors: &Factors) -> Result<Matrix, String> {
     let mut m = zeros(d);
     'states: for state in 0..d {
         let mut image = state;
-        for &(k, shift, m2) in factors {
-            let up = state >> k & 1 == 1;
+        let mut negative = false;
+        // Annihilation operators act right-to-left (highest index first in normal order).
+        for &mode in factors.annihilate.iter().rev() {
+            let bit = 1usize << mode;
+            if image & bit == 0 {
+                continue 'states;
+            }
+            let lower_mask = bit - 1;
+            if (image & lower_mask).count_ones() % 2 == 1 {
+                negative = !negative;
+            }
+            image &= !bit;
+        }
+        // Creation operators act right-to-left.
+        for &mode in factors.create.iter().rev() {
+            let bit = 1usize << mode;
+            if image & bit != 0 {
+                continue 'states;
+            }
+            let lower_mask = bit - 1;
+            if (image & lower_mask).count_ones() % 2 == 1 {
+                negative = !negative;
+            }
+            image |= bit;
+        }
+        for &(k, shift, m2) in &factors.spin {
+            let bit_pos = n_fermi + k as usize;
+            let up = (image >> bit_pos) & 1 == 1;
             match (shift, m2) {
                 (0, 1) if up => {}
-                (1, -1) if !up => image |= 1 << k,
-                (-1, 1) if up => image &= !(1 << k),
+                (1, -1) if !up => image |= 1 << bit_pos,
+                (-1, 1) if up => image &= !(1 << bit_pos),
                 (0, 1) | (1, -1) | (-1, 1) => continue 'states,
                 _ => return Err("the model has a spin above 1/2".into()),
             }
         }
-        m[image][state] = C::one();
+        m[image][state] = if negative { -C::one() } else { C::one() };
     }
     Ok(m)
 }
@@ -147,8 +183,26 @@ fn projector(h: &Matrix, all: &[Q], e: &Q) -> Result<Matrix, String> {
     Ok(p)
 }
 
-/// The factors `(spin, shift, 2m)` of a monomial on one cell.
-type Factors = Vec<(u32, i16, i16)>;
+/// Fermion parity (`0` = even, `1` = odd) of a projector's support, or `None` if it mixes parities.
+fn subspace_parity(p: &Matrix, n_fermi: usize) -> Option<u32> {
+    if n_fermi == 0 {
+        return Some(0);
+    }
+    let fermi_mask = (1usize << n_fermi) - 1;
+    let mut parity = None;
+    for (i, row) in p.iter().enumerate() {
+        if row.iter().all(C::is_zero) {
+            continue;
+        }
+        let par = (i & fermi_mask).count_ones() & 1;
+        match parity {
+            None => parity = Some(par),
+            Some(prev) if prev == par => {}
+            Some(_) => return None,
+        }
+    }
+    parity
+}
 
 /// What one cell contributes to a matrix element of a monomial.
 struct Local {
@@ -195,22 +249,40 @@ impl OneParticle {
     }
 }
 
+/// Multi-band one-particle sector: projected hopping matrices `P₁ T_δ P₁` by order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MultiBand {
+    /// Dimension of the cell's lowest excited level (number of bands).
+    pub multiplicity: usize,
+    /// Projector onto the cell's lowest excited level.
+    pub projector: Matrix,
+    /// The vacuum energy per cell, by order from 0.
+    pub vacuum: Vec<Q>,
+    /// Projected hopping matrices `P₁ T_δ P₁` (in the cell basis), by displacement and order.
+    /// Satisfies `T_{−δ} = T_δ†`.
+    pub blocks: BTreeMap<Hop, Vec<Matrix>>,
+}
+
 /// The levels of one cell under `H₀`: the vacuum and the particle.
 struct Levels {
     /// The dimension of the cell.
     d: usize,
+    /// Number of fermion modes in a cell.
+    n_fermi: usize,
     /// The energies of the vacuum and of the excited level.
     energies: (Q, Q),
     p0: Matrix,
     p1: Matrix,
     multiplicity: usize,
+    /// Whether the one-particle excitation changes the cell's fermion parity.
+    fermionic_excitation: bool,
 }
 
-fn spin_only(term: &FermiTerm) -> Result<(), String> {
-    if term.create.is_empty() && term.annihilate.is_empty() && term.bose.is_empty() {
+fn no_bosons(term: &FermiTerm) -> Result<(), String> {
+    if term.bose.is_empty() {
         Ok(())
     } else {
-        Err("the operator acts on fermion or boson modes".into())
+        Err("the operator acts on unbounded boson modes".into())
     }
 }
 
@@ -221,33 +293,42 @@ fn levels_of(cell: &FermiSwModel, effective: &EffectiveHamiltonian) -> Result<Le
     if effective.vars.len() != 1 {
         return Err("the expansion has several parameters".into());
     }
-    if !cell.modes.is_empty() || !cell.bose_modes.is_empty() || cell.spins.is_empty() {
+    if !cell.bose_modes.is_empty() {
         return Err(
-            "the cell holds fermion or boson modes; the product vacuum is read for spins 1/2"
+            "the cell holds boson modes; single-particle sectors require a finite-dimensional cell"
                 .into(),
         );
+    }
+    if cell.modes.is_empty() && cell.spins.is_empty() {
+        return Err("the cell has no spin or fermion degrees of freedom".into());
     }
     if cell.spins.iter().any(|s| s.two_s != 1) {
         return Err("the model has a spin above 1/2".into());
     }
-    let spins = cell.spins.len();
-    if spins > MAX_SPINS {
+    let n_fermi = cell.modes.len();
+    let n_spins = cell.spins.len();
+    let total_bits = n_fermi + n_spins;
+    if total_bits > MAX_LOCAL_BITS {
         return Err(format!(
-            "a cell holds {spins} spins; at most {MAX_SPINS} are read"
+            "a cell holds {total_bits} fermion/spin-1/2 modes; at most {MAX_LOCAL_BITS} are read"
         ));
     }
-    let d = 1usize << spins;
+    let d = 1usize << total_bits;
     let mut h = zeros(d);
     for term in &cell.h0 {
-        spin_only(term)?;
-        let on: Vec<(u32, i16, i16)> = term
-            .spin
-            .iter()
-            .map(|&SpinPower { spin, shift, m2 }| (spin, shift, m2))
-            .collect();
+        no_bosons(term)?;
+        let factors = Factors {
+            create: term.create.clone(),
+            annihilate: term.annihilate.clone(),
+            spin: term
+                .spin
+                .iter()
+                .map(|&SpinPower { spin, shift, m2 }| (spin, shift, m2))
+                .collect(),
+        };
         add_scaled(
             &mut h,
-            &local(d, &on)?,
+            &local(d, n_fermi, &factors)?,
             &C::new(term.re.clone(), term.im.clone()),
         );
     }
@@ -255,7 +336,7 @@ fn levels_of(cell: &FermiSwModel, effective: &EffectiveHamiltonian) -> Result<Le
         return Err("the unperturbed Hamiltonian of a cell is not Hermitian".into());
     }
     let basis: Vec<_> = (0..d)
-        .filter(|&i| cell.is_physical(|k| i & (1 << k) != 0))
+        .filter(|&i| cell.is_physical(|k| i & (1 << (n_fermi + k)) != 0))
         .collect();
     let restricted: Matrix = basis
         .iter()
@@ -284,19 +365,78 @@ fn levels_of(cell: &FermiSwModel, effective: &EffectiveHamiltonian) -> Result<Le
     let multiplicity = (1..=d)
         .find(|&n| trace(&p1) == C::from_i64(n as i64))
         .ok_or("internal: the projector on the excited level has no integer rank")?;
+    let p0_par = subspace_parity(&p0, n_fermi)
+        .ok_or("the vacuum of a cell does not have definite fermion parity")?;
+    let p1_par = subspace_parity(&p1, n_fermi)
+        .ok_or("the excited level of a cell mixes even and odd fermion parities")?;
+    let fermionic_excitation = p0_par != p1_par;
+    if fermionic_excitation && p0_par == 1 {
+        return Err(
+            "the vacuum of a cell has odd fermion parity; fermionic one-particle hopping requires an even-parity cell vacuum"
+                .into(),
+        );
+    }
     Ok(Levels {
         d,
+        n_fermi,
         energies: (all[0].clone(), all[1].clone()),
         p0,
         p1,
         multiplicity,
+        fermionic_excitation,
     })
 }
 
-/// The factors of a term on each cell it acts on.
-fn by_cell(term: &FermiTerm, at: &CellModes) -> Result<BTreeMap<Hop, Factors>, String> {
-    spin_only(term)?;
+/// Cell ordering key matching `sw_lattice` (`(y, x)` lexicographic).
+fn cell_order((x, y): Hop) -> (i32, i32) {
+    (y, x)
+}
+
+/// The factors of a term grouped by cell in ascending cell order `(y, x)`, together with
+/// whether reordering its fermion operators into cell-grouped order flips the sign.
+fn by_cell(term: &FermiTerm, at: &CellModes) -> Result<(BTreeMap<Hop, Factors>, bool), String> {
+    no_bosons(term)?;
     let mut cells: BTreeMap<Hop, Factors> = BTreeMap::new();
+    let mut fermi_cells: Vec<(i32, i32)> =
+        Vec::with_capacity(term.create.len() + term.annihilate.len());
+    for &mode in &term.create {
+        let &(x, y, _, k) = at
+            .fermion_at
+            .get(mode as usize)
+            .ok_or("the operator names a fermion mode outside its cells")?;
+        fermi_cells.push(cell_order((x, y)));
+        cells.entry((x, y)).or_default().create.push(k);
+    }
+    for &mode in &term.annihilate {
+        let &(x, y, _, k) = at
+            .fermion_at
+            .get(mode as usize)
+            .ok_or("the operator names a fermion mode outside its cells")?;
+        fermi_cells.push(cell_order((x, y)));
+        cells.entry((x, y)).or_default().annihilate.push(k);
+    }
+    // Stable sort inversion parity: sign from grouping fermion operators by cell order.
+    let mut negative = false;
+    for i in 0..fermi_cells.len() {
+        for j in (i + 1)..fermi_cells.len() {
+            if fermi_cells[i] > fermi_cells[j] {
+                negative = !negative;
+            }
+        }
+    }
+    // Within each cell, ensure local create/annihilate indices are sorted in normal order.
+    for factors in cells.values_mut() {
+        for list in [&mut factors.create, &mut factors.annihilate] {
+            for i in 1..list.len() {
+                let mut j = i;
+                while j > 0 && list[j - 1] > list[j] {
+                    list.swap(j - 1, j);
+                    negative = !negative;
+                    j -= 1;
+                }
+            }
+        }
+    }
     for power in &term.spin {
         let &(x, y, _, k) = at
             .spin_at
@@ -305,9 +445,10 @@ fn by_cell(term: &FermiTerm, at: &CellModes) -> Result<BTreeMap<Hop, Factors>, S
         cells
             .entry((x, y))
             .or_default()
+            .spin
             .push((k, power.shift, power.m2));
     }
-    Ok(cells)
+    Ok((cells, negative))
 }
 
 fn conjugate_transpose(m: &Matrix) -> Matrix {
@@ -329,7 +470,9 @@ fn amplitudes(
     dressed: &EffectiveHamiltonian,
     orders: usize,
 ) -> Result<BTreeMap<Hop, Vec<Matrix>>, String> {
-    let Levels { d, p0, p1, .. } = levels_of(cell, dressed)?;
+    let Levels {
+        d, n_fermi, p0, p1, ..
+    } = levels_of(cell, dressed)?;
     let at = dressed.cell.as_ref().expect("checked by `levels_of`");
     let mut cache: BTreeMap<Factors, (C, Matrix)> = BTreeMap::new();
     let mut out: BTreeMap<Hop, Vec<Matrix>> = BTreeMap::new();
@@ -339,15 +482,16 @@ fn amplitudes(
             continue;
         }
         for term in terms {
-            let cells = by_cell(term, at)?;
+            let (cells, group_neg) = by_cell(term, at)?;
             for on in cells.values() {
                 if !cache.contains_key(on) {
-                    let o = local(d, on)?;
+                    let o = local(d, n_fermi, on)?;
                     let entry = (trace(&product(&p0, &o)), product(&product(&p1, &o), &p0));
                     cache.insert(on.clone(), entry);
                 }
             }
             let c = C::new(term.re.clone(), term.im.clone());
+            let c = if group_neg { -c } else { c };
             for (&excited, on) in &cells {
                 let mut weight = c.clone();
                 for (_, other) in cells.iter().filter(|(u, _)| **u != excited) {
@@ -401,47 +545,81 @@ pub fn one_particle_weight(
     Ok(out)
 }
 
-/// The one-particle sector of `effective`, the expansion per unit cell of a lattice whose
-/// cell is the model `cell`.
-pub fn one_particle(
+/// Combine intra-cell site weights and cross-weights `w_{α,β}(Δ)` with G1 unit-cell
+/// fractional/integer site positions `r_α` into the neutron-scattering dynamical structure
+/// factor `S(q) = Σ_{α,β} e^{i q·(r_α − r_β)} Σ_Δ w_{α,β}(Δ) e^{−i q·Δ}`.
+///
+/// Returns exact `f64` series coefficients by perturbation order `0..orders` at momentum
+/// `q` (in reciprocal-lattice radians where lattice vectors have period `2π`).
+pub type PairWeight<'a> = ((usize, usize), &'a BTreeMap<Hop, Vec<C>>);
+
+pub fn structure_factor(
+    positions: &[[f64; 2]],
+    weights: &[PairWeight<'_>],
+    q: [f64; 2],
+    orders: usize,
+) -> Vec<f64> {
+    let mut out = vec![0.0f64; orders];
+    for &((alpha, beta), table) in weights {
+        let Some(&ra) = positions.get(alpha) else {
+            continue;
+        };
+        let Some(&rb) = positions.get(beta) else {
+            continue;
+        };
+        let dr = [ra[0] - rb[0], ra[1] - rb[1]];
+        for (&(dx, dy), series) in table {
+            let phase = q[0] * (dr[0] - f64::from(dx)) + q[1] * (dr[1] - f64::from(dy));
+            let (sin_p, cos_p) = phase.sin_cos();
+            for (dst, c) in out.iter_mut().zip(series) {
+                *dst += c.re.to_f64() * cos_p - c.im.to_f64() * sin_p;
+            }
+        }
+    }
+    out
+}
+
+/// The multi-band one-particle sector of `effective` on a lattice whose cell is `cell`.
+pub fn one_particle_bands(
     cell: &FermiSwModel,
     effective: &EffectiveHamiltonian,
-) -> Result<OneParticle, String> {
+) -> Result<MultiBand, String> {
     let Levels {
         d,
+        n_fermi,
         energies,
         p0,
         p1,
         multiplicity,
+        fermionic_excitation,
     } = levels_of(cell, effective)?;
     let at = effective.cell.as_ref().expect("checked by `levels_of`");
-    let all = [energies.0, energies.1];
-    let per_state = C::real(
-        Q::from_i64(multiplicity as i64)
-            .inv()
-            .map_err(|e| e.to_string())?,
-    );
-
     let orders = effective.order as usize + 1;
     let mut vacuum = vec![Q::zero(); orders];
-    let mut hops: BTreeMap<Hop, Vec<C>> = BTreeMap::new();
-    vacuum[0] = all[0].clone();
-    hops.insert((0, 0), vec![C::zero(); orders]);
-    hops.get_mut(&(0, 0)).expect("just inserted")[0] = C::real(&all[1] - &all[0]);
+    vacuum[0] = energies.0.clone();
 
-    let mut cache: BTreeMap<Vec<(u32, i16, i16)>, Local> = BTreeMap::new();
+    let mut blocks: BTreeMap<Hop, Vec<Matrix>> = BTreeMap::new();
+    let mut zero_series = vec![zeros(d); orders];
+    add_scaled(
+        &mut zero_series[0],
+        &p1,
+        &C::real(&energies.1 - &energies.0),
+    );
+    blocks.insert((0, 0), zero_series);
+
+    let mut cache: BTreeMap<Factors, Local> = BTreeMap::new();
     for (exponents, terms) in &effective.terms {
         let order = exponents.iter().map(|&e| e as usize).sum::<usize>();
         if order == 0 || order >= orders {
             continue;
         }
         let mut energy = C::zero();
-        let mut blocks: BTreeMap<Hop, Matrix> = BTreeMap::new();
+        let mut order_blocks: BTreeMap<Hop, Matrix> = BTreeMap::new();
         for term in terms {
-            let cells = by_cell(term, at)?;
+            let (cells, group_neg) = by_cell(term, at)?;
             for on in cells.values() {
                 if !cache.contains_key(on) {
-                    let o = local(d, on)?;
+                    let o = local(d, n_fermi, on)?;
                     let entry = Local {
                         vacuum: trace(&product(&p0, &o)),
                         stays: product(&product(&p1, &o), &p1),
@@ -452,6 +630,7 @@ pub fn one_particle(
                 }
             }
             let c = C::new(term.re.clone(), term.im.clone());
+            let c = if group_neg { -c } else { c };
             let parts: Vec<(Hop, &Local)> = cells.iter().map(|(&u, on)| (u, &cache[on])).collect();
             let others = |skip: &[usize]| {
                 let mut value = c.clone();
@@ -464,23 +643,26 @@ pub fn one_particle(
             };
             let in_vacuum = others(&[]);
             energy = &energy + &in_vacuum;
-            for (i, (from, leaving)) in parts.iter().enumerate() {
-                // The translate that puts this cell on the particle, less the vacuum
-                // energy the same translate has without the particle.
+            for (i, &(from, leaving)) in parts.iter().enumerate() {
                 let weight = others(&[i]);
-                let stay = blocks.entry((0, 0)).or_insert_with(|| zeros(d));
+                let stay = order_blocks.entry((0, 0)).or_insert_with(|| zeros(d));
                 add_scaled(stay, &leaving.stays, &weight);
                 add_scaled(stay, &p1, &-&in_vacuum);
-                for (j, (to, arriving)) in parts.iter().enumerate() {
+                for (j, &(to, arriving)) in parts.iter().enumerate() {
                     if i == j {
                         continue;
                     }
-                    let weight = others(&[i, j]);
+                    let mut weight = others(&[i, j]);
                     if weight.is_zero() {
                         continue;
                     }
+                    // When a fermionic excitation hops from an earlier cell to a later cell,
+                    // O_to passes the excited cell `from`, contributing (−1).
+                    if fermionic_excitation && cell_order(from) < cell_order(to) {
+                        weight = -weight;
+                    }
                     add_scaled(
-                        blocks
+                        order_blocks
                             .entry((to.0 - from.0, to.1 - from.1))
                             .or_insert_with(|| zeros(d)),
                         &product(&arriving.arrives, &leaving.leaves),
@@ -493,35 +675,412 @@ pub fn one_particle(
             .as_real()
             .cloned()
             .ok_or("the vacuum energy is not real")?;
-        for (delta, block) in blocks {
+        for (delta, block) in order_blocks {
+            if block.iter().flatten().any(|c| !c.is_zero()) {
+                let series = blocks
+                    .entry(delta)
+                    .or_insert_with(|| vec![zeros(d); orders]);
+                series[order] = block;
+            }
+        }
+    }
+    for (&(x, y), series) in &blocks {
+        let mirrored = blocks.get(&(-x, -y)).is_some_and(|m| {
+            m.iter()
+                .zip(series)
+                .all(|(opp, cur)| *opp == conjugate_transpose(cur))
+        });
+        if !mirrored {
+            return Err(format!(
+                "the hopping matrices by ({x}, {y}) and by ({}, {}) are not adjoint",
+                -x, -y
+            ));
+        }
+    }
+    Ok(MultiBand {
+        multiplicity,
+        projector: p1,
+        vacuum,
+        blocks,
+    })
+}
+
+/// The single-band one-particle sector of `effective`, the expansion per unit cell of a
+/// lattice whose cell is the model `cell`.
+pub fn one_particle(
+    cell: &FermiSwModel,
+    effective: &EffectiveHamiltonian,
+) -> Result<OneParticle, String> {
+    let bands = one_particle_bands(cell, effective)?;
+    let multiplicity = bands.multiplicity;
+    let p1 = &bands.projector;
+    let per_state = C::real(
+        Q::from_i64(multiplicity as i64)
+            .inv()
+            .map_err(|e| e.to_string())?,
+    );
+    let orders = bands.vacuum.len();
+    let mut hops: BTreeMap<Hop, Vec<C>> = BTreeMap::new();
+    for (delta, series) in bands.blocks {
+        let mut scalar = vec![C::zero(); orders];
+        for (order, block) in series.into_iter().enumerate() {
             let amplitude = &trace(&block) * &per_state;
             let mut rest = block;
-            add_scaled(&mut rest, &p1, &-&amplitude);
+            add_scaled(&mut rest, p1, &-&amplitude);
             if rest.iter().flatten().any(|c| !c.is_zero()) {
                 return Err(format!(
                     "at order {order} the excited level of a cell, {multiplicity} states, moves by ({}, {}) with amplitudes that differ between its states: the particle has several bands",
                     delta.0, delta.1
                 ));
             }
-            if !amplitude.is_zero() {
-                hops.entry(delta).or_insert_with(|| vec![C::zero(); orders])[order] = amplitude;
-            }
+            scalar[order] = amplitude;
         }
-    }
-    for (&(x, y), series) in &hops {
-        let mirrored = hops
-            .get(&(-x, -y))
-            .is_some_and(|m| m.iter().zip(series).all(|(m, c)| *m == c.conj()));
-        if !mirrored {
-            return Err(format!(
-                "the hopping amplitudes by ({x}, {y}) and by ({}, {}) are not conjugate",
-                -x, -y
-            ));
+        if delta == (0, 0) || scalar.iter().any(|c| !c.is_zero()) {
+            hops.insert(delta, scalar);
         }
     }
     Ok(OneParticle {
         multiplicity,
-        vacuum,
+        vacuum: bands.vacuum,
         hops,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smol_str::SmolStr;
+    use weyl_sir::ClusterGeometry;
+
+    fn q(n: i64, d: i64) -> Q {
+        Q::new_i64(n, d).unwrap()
+    }
+
+    #[test]
+    fn fermion_chain_single_particle_hopping_preserves_exchange_sign() {
+        // 1D tight-binding fermion chain: H₀ = Σ_i c†_i c_i, V = -t Σ_i (c†_i c_{i+1} + c†_{i+1} c_i).
+        // Cell vacuum is |0⟩ (E=0, even), particle is c†|0⟩ (E=1, odd).
+        // Exact hopping: t_{±1} = -1 at order 1, ω(k) = 1 - 2 t cos k.
+        let cell = FermiSwModel {
+            name: SmolStr::new("fermi_chain"),
+            modes: vec![SmolStr::new("c")],
+            h0: vec![FermiTerm {
+                create: vec![0],
+                annihilate: vec![0],
+                bose: Vec::new(),
+                spin: Vec::new(),
+                re: q(1, 1),
+                im: q(0, 1),
+            }],
+            perturbations: vec![(SmolStr::new("t"), Vec::new())],
+            higher: Vec::new(),
+            order: 1,
+            symmetry: None,
+            spin: None,
+            bose_modes: Vec::new(),
+            spins: Vec::new(),
+            geometry: ClusterGeometry {
+                sites: 1,
+                bonds: Vec::new(),
+                fermion_site: vec![0],
+                boson_site: Vec::new(),
+                spin_site: Vec::new(),
+            },
+            lattice: None,
+            probes: Vec::new(),
+            physical: BTreeMap::new(),
+        };
+        // Per-cell H_eff at order 1: -c†_0 c_1 - c†_1 c_0.
+        let effective = EffectiveHamiltonian {
+            name: SmolStr::new("fermi_chain"),
+            vars: vec![SmolStr::new("t")],
+            order: 1,
+            modes: vec![SmolStr::new("c_0"), SmolStr::new("c_1")],
+            bose_modes: Vec::new(),
+            spins: Vec::new(),
+            terms: vec![(
+                vec![1],
+                vec![
+                    FermiTerm {
+                        create: vec![0],
+                        annihilate: vec![1],
+                        bose: Vec::new(),
+                        spin: Vec::new(),
+                        re: q(-1, 1),
+                        im: q(0, 1),
+                    },
+                    FermiTerm {
+                        create: vec![1],
+                        annihilate: vec![0],
+                        bose: Vec::new(),
+                        spin: Vec::new(),
+                        re: q(-1, 1),
+                        im: q(0, 1),
+                    },
+                ],
+            )],
+            transfers: vec![vec!["0".into()]],
+            reduced: None,
+            cell: Some(CellModes {
+                fermion_at: vec![(0, 0, 0, 0), (1, 0, 0, 0)],
+                boson_at: Vec::new(),
+                spin_at: Vec::new(),
+                planar: false,
+            }),
+        };
+        let sector = one_particle(&cell, &effective).expect("fermion one-particle dispersion");
+        assert_eq!(sector.multiplicity, 1);
+        assert_eq!(sector.vacuum, vec![q(0, 1), q(0, 1)]);
+        assert_eq!(sector.hops[&(0, 0)], vec![C::real(q(1, 1)), C::zero()]);
+        assert_eq!(sector.hops[&(1, 0)], vec![C::zero(), C::real(q(-1, 1))]);
+        assert_eq!(sector.hops[&(-1, 0)], vec![C::zero(), C::real(q(-1, 1))]);
+        assert_eq!(sector.omega(false), vec![q(1, 1), q(-2, 1)]);
+        assert_eq!(sector.omega(true), vec![q(1, 1), q(2, 1)]);
+    }
+
+    #[test]
+    fn multi_band_fermion_cell_returns_exact_hopping_matrices() {
+        // Two-orbital fermion cell (a, b) with degenerate excited level E=1 and distinct
+        // hoppings t_a = -1, t_b = -2: single-band `one_particle` rejects, while
+        // `one_particle_bands` returns the exact diagonal 2-band hopping matrix.
+        let cell = FermiSwModel {
+            name: SmolStr::new("two_band"),
+            modes: vec![SmolStr::new("a"), SmolStr::new("b")],
+            h0: vec![
+                FermiTerm {
+                    create: vec![0],
+                    annihilate: vec![0],
+                    bose: Vec::new(),
+                    spin: Vec::new(),
+                    re: q(1, 1),
+                    im: q(0, 1),
+                },
+                FermiTerm {
+                    create: vec![1],
+                    annihilate: vec![1],
+                    bose: Vec::new(),
+                    spin: Vec::new(),
+                    re: q(1, 1),
+                    im: q(0, 1),
+                },
+            ],
+            perturbations: vec![(SmolStr::new("t"), Vec::new())],
+            higher: Vec::new(),
+            order: 1,
+            symmetry: None,
+            spin: None,
+            bose_modes: Vec::new(),
+            spins: Vec::new(),
+            geometry: ClusterGeometry {
+                sites: 1,
+                bonds: Vec::new(),
+                fermion_site: vec![0, 0],
+                boson_site: Vec::new(),
+                spin_site: Vec::new(),
+            },
+            lattice: None,
+            probes: Vec::new(),
+            physical: BTreeMap::new(),
+        };
+        let effective = EffectiveHamiltonian {
+            name: SmolStr::new("two_band"),
+            vars: vec![SmolStr::new("t")],
+            order: 1,
+            modes: vec![
+                SmolStr::new("a_0"),
+                SmolStr::new("b_0"),
+                SmolStr::new("a_1"),
+                SmolStr::new("b_1"),
+            ],
+            bose_modes: Vec::new(),
+            spins: Vec::new(),
+            terms: vec![(
+                vec![1],
+                vec![
+                    FermiTerm {
+                        create: vec![0],
+                        annihilate: vec![2],
+                        bose: Vec::new(),
+                        spin: Vec::new(),
+                        re: q(-1, 1),
+                        im: q(0, 1),
+                    },
+                    FermiTerm {
+                        create: vec![2],
+                        annihilate: vec![0],
+                        bose: Vec::new(),
+                        spin: Vec::new(),
+                        re: q(-1, 1),
+                        im: q(0, 1),
+                    },
+                    FermiTerm {
+                        create: vec![1],
+                        annihilate: vec![3],
+                        bose: Vec::new(),
+                        spin: Vec::new(),
+                        re: q(-2, 1),
+                        im: q(0, 1),
+                    },
+                    FermiTerm {
+                        create: vec![3],
+                        annihilate: vec![1],
+                        bose: Vec::new(),
+                        spin: Vec::new(),
+                        re: q(-2, 1),
+                        im: q(0, 1),
+                    },
+                ],
+            )],
+            transfers: vec![vec!["0".into()]],
+            reduced: None,
+            cell: Some(CellModes {
+                fermion_at: vec![(0, 0, 0, 0), (0, 0, 0, 1), (1, 0, 0, 0), (1, 0, 0, 1)],
+                boson_at: Vec::new(),
+                spin_at: Vec::new(),
+                planar: false,
+            }),
+        };
+        assert!(one_particle(&cell, &effective).is_err());
+        let bands = one_particle_bands(&cell, &effective).expect("multi-band hopping matrices");
+        assert_eq!(bands.multiplicity, 2);
+        // Basis state 1 = |10⟩ (orbital a), basis state 2 = |01⟩ (orbital b).
+        assert_eq!(bands.blocks[&(1, 0)][1][1][1], C::real(q(-1, 1)));
+        assert_eq!(bands.blocks[&(1, 0)][1][2][2], C::real(q(-2, 1)));
+    }
+
+    #[test]
+    fn structure_factor_combines_intra_cell_weights_with_site_positions() {
+        // Two sites in a unit cell at r_0 = (0, 0), r_1 = (0.5, 0) with w_{00} = w_{11} = 1,
+        // w_{01} = w_{10} = -1 (staggered singlet-triplet transition).
+        // S(q) = 2 - 2 cos(q_x / 2): vanishes at q = 0, equals 4 at q_x = 2π.
+        let one = BTreeMap::from([((0, 0), vec![C::one()])]);
+        let neg = BTreeMap::from([((0, 0), vec![-C::one()])]);
+        let positions = [[0.0, 0.0], [0.5, 0.0]];
+        let weights = [
+            ((0, 0), &one),
+            ((1, 1), &one),
+            ((0, 1), &neg),
+            ((1, 0), &neg),
+        ];
+        let at_0 = structure_factor(&positions, &weights, [0.0, 0.0], 1);
+        let at_2pi = structure_factor(&positions, &weights, [2.0 * std::f64::consts::PI, 0.0], 1);
+        assert!(at_0[0].abs() < 1e-14);
+        assert!((at_2pi[0] - 4.0).abs() < 1e-14);
+    }
+
+    #[test]
+    fn mixed_cell_physical_spin_restriction_offsets_past_fermion_bits() {
+        // 1 fermion mode (bit 0) + 2 spin-1/2 bits (bits 1, 2) encoding a 3-state physical
+        // spin space (d = 3 excludes spin bits = 11, i.e., basis indices 6 and 7).
+        // H₀ = c†c + 2 Π_{↑,0} + 2 Π_{↑,1} - 10 Π_{↑,0} Π_{↑,1}:
+        // On the unphysical spin state |11⟩ (indices 6, 7), H₀ has energy -6 and -5.
+        // Restricting to the physical spin subspace (bits 1, 2 != 11) discards indices 6, 7,
+        // leaving unique physical vacuum |0; 00⟩ at E₀ = 0 and lowest excited state |1; 00⟩ at E₁ = 1.
+        let cell = FermiSwModel {
+            name: "mixed_phys".into(),
+            geometry: ClusterGeometry {
+                sites: 1,
+                bonds: Vec::new(),
+                fermion_site: vec![0],
+                boson_site: Vec::new(),
+                spin_site: vec![0, 0],
+            },
+            modes: vec!["c".into()],
+            bose_modes: Vec::new(),
+            spins: vec![
+                weyl_sir::SpinSite {
+                    name: "s0".into(),
+                    two_s: 1,
+                    pauli: false,
+                },
+                weyl_sir::SpinSite {
+                    name: "s1".into(),
+                    two_s: 1,
+                    pauli: false,
+                },
+            ],
+            physical: BTreeMap::from([(0, 3)]),
+            h0: vec![
+                FermiTerm {
+                    create: vec![0],
+                    annihilate: vec![0],
+                    bose: Vec::new(),
+                    spin: Vec::new(),
+                    re: q(1, 1),
+                    im: q(0, 1),
+                },
+                FermiTerm {
+                    create: Vec::new(),
+                    annihilate: Vec::new(),
+                    bose: Vec::new(),
+                    spin: vec![SpinPower {
+                        spin: 0,
+                        shift: 0,
+                        m2: 1,
+                    }],
+                    re: q(2, 1),
+                    im: q(0, 1),
+                },
+                FermiTerm {
+                    create: Vec::new(),
+                    annihilate: Vec::new(),
+                    bose: Vec::new(),
+                    spin: vec![SpinPower {
+                        spin: 1,
+                        shift: 0,
+                        m2: 1,
+                    }],
+                    re: q(2, 1),
+                    im: q(0, 1),
+                },
+                FermiTerm {
+                    create: Vec::new(),
+                    annihilate: Vec::new(),
+                    bose: Vec::new(),
+                    spin: vec![
+                        SpinPower {
+                            spin: 0,
+                            shift: 0,
+                            m2: 1,
+                        },
+                        SpinPower {
+                            spin: 1,
+                            shift: 0,
+                            m2: 1,
+                        },
+                    ],
+                    re: q(-10, 1),
+                    im: q(0, 1),
+                },
+            ],
+            perturbations: vec![("t".into(), Vec::new())],
+            higher: Vec::new(),
+            probes: Vec::new(),
+            symmetry: None,
+            spin: None,
+            lattice: None,
+            order: 1,
+        };
+        let effective = EffectiveHamiltonian {
+            name: "mixed_phys".into(),
+            modes: vec!["c".into()],
+            bose_modes: Vec::new(),
+            spins: cell.spins.clone(),
+            vars: vec!["t".into()],
+            order: 1,
+            terms: vec![(vec![0], cell.h0.clone())],
+            transfers: vec![vec!["0".into()]],
+            reduced: None,
+            cell: Some(CellModes {
+                fermion_at: vec![(0, 0, 0, 0)],
+                boson_at: Vec::new(),
+                spin_at: vec![(0, 0, 0, 0), (0, 0, 0, 1)],
+                planar: false,
+            }),
+        };
+        let bands = one_particle_bands(&cell, &effective).expect("physical excited state");
+        assert_eq!(bands.vacuum[0], q(0, 1));
+        assert_eq!(bands.multiplicity, 1);
+        assert_eq!(bands.blocks[&(0, 0)][0][1][1], C::real(q(1, 1)));
+    }
 }

@@ -2103,10 +2103,162 @@ fn a_one_particle_weight_is_refused_where_it_is_not_defined() {
         ISING_WEIGHT.replace("define M  ≔ Σ_i σˣ_i", "define M  ≔ σˣ_1"),
         "the observable `M` is not invariant under the translations",
     );
-    refused(
-        ISING_WEIGHT.replace("define M  ≔ Σ_i σˣ_i", "define M  ≔ Σ_i σˣ_i σˣ_{i+1}"),
-        "has a term over several groups of sites",
-    );
+}
+
+/// Bond observables whose local part spans multiple `H₀` units (e.g. `σˣ_i σᶻ_{i+1}` and
+/// `σˣ_i σˣ_{i+1}`) are carried into the effective frame via anchored clusters (including
+/// disconnected `V`-components touching the bond) and agree with exact finite-ring SW.
+#[test]
+fn bond_operator_observable_weights_match_exact_ring() {
+    use weyl_canonical::OperatorAlgebra as _;
+    let q = |n, d| Rational::new_i64(n, d).unwrap();
+    // Even-parity bond observable σˣ_i σˣ_{i+1} has identically zero one-particle weight.
+    let even_src = ISING_WEIGHT
+        .replace("to total order 6 in (J)", "to total order 3 in (J)")
+        .replace("define M  ≔ Σ_i σˣ_i", "define M  ≔ Σ_i σˣ_i σˣ_{i+1}");
+    let even = CompileSession::from_source("bond-even.weyl", even_src)
+        .run_pipeline()
+        .unwrap();
+    for s in even.series.iter().filter(|s| s.name.starts_with("I")) {
+        let weyl_tir::TirKernel::SeriesTable { coeffs, .. } = &s.kernel else {
+            panic!()
+        };
+        assert!(
+            coeffs.iter().all(Rational::is_zero),
+            "even bond observable must have zero one-particle weight: {}: {:?}",
+            s.name,
+            coeffs
+        );
+    }
+
+    // Odd-parity bond observable M = Σ_i σˣ_i σᶻ_{i+1} through order 3:
+    // At O(J^0), σˣ_i σᶻ_{i+1} |0⟩ = |i⟩ (same as σˣ_i), so I(0) = I(π) = 1.
+    // Compare exact linked-cluster I.w[Δ] against direct SW on a periodic 8-site ring.
+    let odd_src = ISING_WEIGHT
+        .replace("to total order 6 in (J)", "to total order 3 in (J)")
+        .replace("define M  ≔ Σ_i σˣ_i", "define M  ≔ Σ_i σˣ_i σᶻ_{i+1}");
+    let odd = CompileSession::from_source("bond-odd.weyl", odd_src)
+        .run_pipeline()
+        .unwrap();
+    let get = |name: &str| -> Vec<Rational> {
+        odd.series
+            .iter()
+            .find(|s| s.name == name)
+            .map(|s| match &s.kernel {
+                weyl_tir::TirKernel::SeriesTable { coeffs, .. } => coeffs.clone(),
+                _ => panic!("{name}"),
+            })
+            .unwrap_or_else(|| vec![q(0, 1); 4])
+    };
+    assert_eq!(get("I.w[0]")[0], q(1, 1));
+
+    // Direct 8-site periodic ring check using weyl-series::sw directly.
+    let n = 8usize;
+    let mut h0 = weyl_canonical::PauliPoly::zero();
+    let mut v = weyl_canonical::PauliPoly::zero();
+    for i in 0..n {
+        h0 += weyl_canonical::PauliPoly::monomial(
+            weyl_canonical::PauliWord::single(i as u32, weyl_canonical::PauliAxis::Z),
+            weyl_canonical::CRational::from_i64(-1),
+        );
+        let (_, xx) = weyl_canonical::PauliWord::from_factors([
+            (i as u32, weyl_canonical::PauliAxis::X),
+            (((i + 1) % n) as u32, weyl_canonical::PauliAxis::X),
+        ]);
+        v += weyl_canonical::PauliPoly::monomial(xx, weyl_canonical::CRational::from_i64(-1));
+    }
+    let problem = weyl_series::sw::SwProblem {
+        h0,
+        perturbations: vec![(smol_str::SmolStr::new("J"), v.clone())],
+        higher: Vec::new(),
+    };
+    let opts = weyl_series::sw::SwOptions {
+        order: 3,
+        ..weyl_series::sw::SwOptions::default()
+    };
+    let sw_ring = weyl_series::sw::schrieffer_wolff(&problem, &opts).unwrap();
+    let (_, m0_word) = weyl_canonical::PauliWord::from_factors([
+        (0u32, weyl_canonical::PauliAxis::X),
+        (1u32, weyl_canonical::PauliAxis::Z),
+    ]);
+    let m0 = weyl_canonical::PauliPoly::monomial(m0_word, weyl_canonical::CRational::one());
+    // Compute e^S m0 e^{-S} on the ring using BCH through order 3.
+    let mut ad = vec![std::collections::BTreeMap::<u32, weyl_canonical::PauliPoly>::new(); 4];
+    ad[0].insert(0, m0);
+    let mut dressed = std::collections::BTreeMap::<u32, weyl_canonical::PauliPoly>::new();
+    dressed.insert(0, ad[0][&0].clone());
+    let inv_facts = [q(1, 1), q(1, 1), q(1, 2), q(1, 6)];
+    for deg in 1..=3u32 {
+        for k in 1..=deg as usize {
+            let mut acc = weyl_canonical::PauliPoly::zero();
+            for s_deg in 1..=deg {
+                if let Some(s_op) = sw_ring.generator.get(&vec![s_deg as u8])
+                    && let Some(prev) = ad[k - 1].get(&(deg - s_deg))
+                {
+                    acc += s_op.commutator(prev);
+                }
+            }
+            if !acc.is_zero() {
+                *dressed
+                    .entry(deg)
+                    .or_insert_with(weyl_canonical::PauliPoly::zero) +=
+                    acc.scale(&weyl_canonical::CRational::real(inv_facts[k].clone()));
+                ad[k].insert(deg, acc);
+            }
+        }
+    }
+    // Extract exact one-particle amplitude A_ring(r) = ⟨r| dressed(m0) |0⟩ where |0⟩ = |↑…↑⟩
+    // and |r⟩ = σˣ_r |0⟩: a Pauli word contributes iff its X/Y support is exactly {r}.
+    let mut amp = vec![vec![weyl_canonical::CRational::zero(); 4]; n];
+    for (deg, poly) in &dressed {
+        for (word, coeff) in poly.terms() {
+            let mut flipped = None;
+            let mut valid = true;
+            let mut phase = weyl_canonical::CRational::one();
+            for (site, axis) in word.entries() {
+                match axis {
+                    weyl_canonical::PauliAxis::Z => {}
+                    weyl_canonical::PauliAxis::X => {
+                        if flipped.is_some() {
+                            valid = false;
+                            break;
+                        }
+                        flipped = Some(site as usize);
+                    }
+                    weyl_canonical::PauliAxis::Y => {
+                        if flipped.is_some() {
+                            valid = false;
+                            break;
+                        }
+                        flipped = Some(site as usize);
+                        // Y |↑⟩ = i |↓⟩
+                        phase = &phase * &weyl_canonical::CRational::i();
+                    }
+                }
+            }
+            if valid && let Some(r) = flipped {
+                amp[r][*deg as usize] = &amp[r][*deg as usize] + &(coeff * &phase);
+            }
+        }
+    }
+    // Exact w_Δ = Σ_r A(r)* A((r + Δ) mod n)
+    for delta in 0..=3usize {
+        let mut expected = vec![q(0, 1); 4];
+        for r in 0..n {
+            let r2 = (r + delta) % n;
+            for a in 0..=3 {
+                for b in 0..=(3 - a) {
+                    let prod = &amp[r][a].conj() * &amp[r2][b];
+                    expected[a + b] = &expected[a + b] + &prod.re;
+                }
+            }
+        }
+        assert_eq!(
+            get(&format!("I.w[{delta}]")),
+            expected,
+            "bond observable I.w[{delta}] mismatch vs exact 8-site ring SW"
+        );
+    }
 }
 
 #[test]

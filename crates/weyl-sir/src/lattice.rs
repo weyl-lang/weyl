@@ -397,13 +397,21 @@ impl Lattice {
         self.chain && self.topology == Topology::Plane
     }
 
+    pub fn symbolic_open_chain(&self) -> bool {
+        self.open_chain() && matches!(self.circumference, Some(Extent::Symbol(_)))
+    }
+
     pub fn open_chain_length(&self) -> Result<Option<i32>, String> {
         if !self.open_chain() {
             return Ok(None);
         }
         match self.circumference {
             Some(Extent::Fixed(n)) if n > 0 => Ok(Some(n)),
-            _ => Err("open-chain endpoint corrections require a positive numeric length".into()),
+            Some(Extent::Symbol(_)) => Ok(None),
+            _ => Err(
+                "open-chain endpoint corrections require a positive numeric or symbolic length"
+                    .into(),
+            ),
         }
     }
 

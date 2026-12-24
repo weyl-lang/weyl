@@ -322,6 +322,19 @@ pub struct BudgetInputs<'a> {
     pub inferences: &'a [Inference],
     pub model_comparisons: &'a [ModelComparison],
     pub clusters: &'a BTreeMap<SmolStr, Vec<(FermiSwModel, EffectiveHamiltonian)>>,
+    /// Declared parameter uncertainties (`given J : small parameter ± δ`), propagated to
+    /// standalone series and estimates even when no `compare` statement runs.
+    pub declared_spreads: &'a BTreeMap<SmolStr, SmolStr>,
+}
+
+fn kernel_vars(kernel: &TirKernel) -> Vec<&str> {
+    match kernel {
+        TirKernel::SeriesTable { var, .. } => vec![var.as_str()],
+        TirKernel::MultiSeriesTable { vars, .. } | TirKernel::OperatorSeries { vars, .. } => {
+            vars.iter().map(String::as_str).collect()
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// The budget of every result of a run that is not exact.
@@ -335,11 +348,21 @@ pub fn error_budget(inputs: &BudgetInputs) -> Vec<ErrorBudget> {
         inferences,
         model_comparisons,
         clusters,
+        declared_spreads,
     } = *inputs;
     let mut budgets = Vec::new();
     for eff in effective {
         let vars: Vec<&str> = eff.vars.iter().map(|v| v.as_str()).collect();
         let mut entries = Err::perturbative(Trunc::total_trunc(&vars, eff.order + 1)).budget();
+        for var in &eff.vars {
+            if let Some(spread) = declared_spreads.get(var.as_str()) {
+                entries.push(BudgetEntry {
+                    source: BudgetSource::Input,
+                    detail: format!("declared uncertainty {var} ± {spread}"),
+                    standing: BudgetStanding::Formal,
+                });
+            }
+        }
         if let Some(used) = clusters.get(&eff.name) {
             let largest = used
                 .iter()
@@ -410,7 +433,26 @@ pub fn error_budget(inputs: &BudgetInputs) -> Vec<ErrorBudget> {
             Some(slice) => format!("{} @ {}", s.name, slice.point),
             None => s.name.clone(),
         };
-        push(&mut budgets, target, err.budget());
+        let mut entries = err.budget();
+        for var in kernel_vars(&s.kernel) {
+            if let Some(spread) = declared_spreads.get(var) {
+                entries.push(BudgetEntry {
+                    source: BudgetSource::Input,
+                    detail: format!("declared uncertainty {var} ± {spread}"),
+                    standing: BudgetStanding::Formal,
+                });
+            }
+        }
+        for fixed_var in s.fixed.keys() {
+            if let Some(spread) = declared_spreads.get(fixed_var.as_str()) {
+                entries.push(BudgetEntry {
+                    source: BudgetSource::Input,
+                    detail: format!("declared uncertainty {fixed_var} ± {spread}"),
+                    standing: BudgetStanding::Formal,
+                });
+            }
+        }
+        push(&mut budgets, target, entries);
     }
     for e in estimates {
         let mut entries = vec![BudgetEntry {
@@ -427,6 +469,13 @@ pub fn error_budget(inputs: &BudgetInputs) -> Vec<ErrorBudget> {
                 );
                 entry.standing = BudgetStanding::Diagnostic(e.spread);
             }
+        }
+        if let Some(spread) = declared_spreads.get(e.input.0.as_str()) {
+            entries.push(BudgetEntry {
+                source: BudgetSource::Input,
+                detail: format!("declared uncertainty {} ± {spread}", e.input.0),
+                standing: BudgetStanding::Formal,
+            });
         }
         if e.certified_bound.is_some() {
             budgets.push(ErrorBudget {
@@ -596,6 +645,7 @@ mod tests {
             inferences: &[],
             model_comparisons: &[],
             clusters: &BTreeMap::new(),
+            declared_spreads: &BTreeMap::new(),
         });
         assert_eq!(budgets.len(), 1);
         let b = &budgets[0];
@@ -618,6 +668,7 @@ mod tests {
             inferences: &[],
             model_comparisons: &[],
             clusters: &BTreeMap::new(),
+            declared_spreads: &BTreeMap::new(),
         });
         assert_eq!(
             budgets[0].dominant().unwrap().source,
@@ -668,6 +719,7 @@ mod tests {
             inferences: &[],
             model_comparisons: &[comparison],
             clusters: &BTreeMap::new(),
+            declared_spreads: &BTreeMap::new(),
         });
         assert_eq!(budgets.len(), 2);
         assert_eq!(budgets[0].targets, ["Δ against Δ of D"]);
@@ -715,6 +767,7 @@ mod tests {
             inferences: &[],
             model_comparisons: &[],
             clusters: &BTreeMap::new(),
+            declared_spreads: &BTreeMap::new(),
         });
         assert_eq!(budgets[0].certified, Some(bound));
         assert!(format_budget(&budgets).contains("total ≤ 1.0e-6"));

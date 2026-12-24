@@ -99,7 +99,8 @@ pub struct Host {
     pub verify_scaling: fn(&str, &str) -> bool,
     /// Computes the effective Hamiltonian of an expansion, for the statements that read
     /// it as an operator.
-    pub expand: fn(&crate::sir::FermiSwModel) -> Result<crate::sir::EffectiveHamiltonian, String>,
+    pub expand:
+        fn(&crate::sir::FermiSwModel) -> Result<crate::sir::EffectiveHamiltonian, Diagnostic>,
 }
 
 impl Default for Host {
@@ -108,9 +109,12 @@ impl Default for Host {
             verify_scaling: |_, _| false,
             verify_condensate: None,
             expand: |model| {
-                Err(format!(
-                    "this host computes no expansions, so `{}` cannot be read as an operator",
-                    model.name
+                Err(Diagnostic::error(
+                    DiagCode::E0412,
+                    format!(
+                        "this host computes no expansions, so `{}` cannot be read as an operator",
+                        model.name
+                    ),
                 ))
             },
         }
@@ -294,8 +298,29 @@ fn elaborate_core(
 impl Elaborator {
     fn into_result(mut self) -> ElaborateResult {
         for (name, res) in self.effective.into_inner() {
-            if let Ok(entry) = res {
-                self.module.expanded_sw.insert(name, entry);
+            match res {
+                Ok(entry) => {
+                    self.module.expanded_sw.insert(name, entry);
+                }
+                Err(mut diag) => {
+                    if diag.labels.is_empty()
+                        && let Some((id, _)) = self
+                            .module
+                            .items
+                            .iter()
+                            .find(|(_, item)| matches!(item, Item::Expand(e) if e.name == name))
+                        && let Some(span) = self.module.spans.items.get(&id).copied()
+                    {
+                        diag = diag.with_primary_label(span, "expansion failed during elaboration");
+                    }
+                    if !self
+                        .diagnostics
+                        .iter()
+                        .any(|d| d.code == diag.code && d.message == diag.message)
+                    {
+                        self.diagnostics.push(diag);
+                    }
+                }
             }
         }
         ElaborateResult {
@@ -592,7 +617,7 @@ impl BracketValue {
     }
 }
 
-type CachedSw = Result<(crate::sir::FermiSwModel, crate::sir::EffectiveHamiltonian), String>;
+type CachedSw = Result<(crate::sir::FermiSwModel, crate::sir::EffectiveHamiltonian), Diagnostic>;
 
 struct Elaborator {
     brackets: FxHashMap<ExprId, BracketJudgment>,

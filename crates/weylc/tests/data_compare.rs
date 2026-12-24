@@ -1104,3 +1104,49 @@ compare ω with E of N at J = 1/20 using g estimated with E of M\n"
         "expected transitive data provenance in compare.data out_err: {cmp_epi}"
     );
 }
+
+#[test]
+fn declared_parameter_uncertainty_enters_standalone_series_and_estimate_budgets() {
+    let src = "
+units h = 1
+given Λ : periodic chain of L sites
+given σ : qubit on vertices(Λ)
+given h : energy
+given J : small parameter ± δJ
+define H₀ ≔ − h Σ_i σᶻ_i
+define H  ≔ H₀ − J Σ_i σˣ_i σˣ_{i+1}
+expand H_eff ≔ pCUT of H around H₀ to O(J⁵)
+define e₀   ≔ ⟨vac| H_eff |vac⟩ / L
+define ω(k) ≔ one-particle dispersion of H_eff
+define Δ    ≔ ω(0)
+estimate (x_c, zν) from Δ by dlog-Padé in J
+";
+    let session = CompileSession::from_source("standalone-spread.weyl", src);
+    let report = session
+        .run_pipeline()
+        .unwrap_or_else(|d| panic!("{}", session.render_diagnostics(&d)));
+    let e0_budget = report
+        .budget
+        .iter()
+        .find(|b| b.targets.iter().any(|t| t == "e₀"))
+        .expect("budget for e₀");
+    assert!(
+        e0_budget.entries.iter().any(|e| {
+            e.source == weyl_types::BudgetSource::Input && e.detail.contains("J ± δJ")
+        }),
+        "expected declared spread of J in e₀ budget: {:?}",
+        e0_budget.entries
+    );
+    let xc_budget = report
+        .budget
+        .iter()
+        .find(|b| b.targets.iter().any(|t| t == "x_c"))
+        .expect("budget for x_c");
+    assert!(
+        xc_budget.entries.iter().any(|e| {
+            e.source == weyl_types::BudgetSource::Input && e.detail.contains("J ± δJ")
+        }),
+        "expected declared spread of J in x_c budget: {:?}",
+        xc_budget.entries
+    );
+}

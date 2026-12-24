@@ -10,21 +10,11 @@ impl Expansion {
 
     /// Map a span of the expanded text back to the user's source.
     pub fn remap(&self, span: Span) -> Span {
-        let Some(chunk) = self
-            .chunks
-            .iter()
-            .find(|c| c.out_start <= span.start && span.start < c.out_end)
-            .or_else(|| self.chunks.iter().rev().find(|c| c.out_end <= span.start))
-        else {
-            return span;
-        };
-        match chunk.copied_from {
-            Some(orig) => {
-                let start = orig + span.start.saturating_sub(chunk.out_start);
-                let end = orig + span.end.min(chunk.out_end).saturating_sub(chunk.out_start);
-                Span::new(span.file, start, end.max(start))
-            }
-            None => chunk.origin,
+        let mapped = remap_span_through(&self.chunks, span);
+        if self.macro_chunks.is_empty() {
+            mapped
+        } else {
+            remap_span_through(&self.macro_chunks, mapped)
         }
     }
 

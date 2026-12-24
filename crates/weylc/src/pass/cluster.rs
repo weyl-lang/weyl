@@ -171,6 +171,7 @@ fn limit_series(
             Some(dispersion.clone())
         }
         SeriesKind::VacuumDensity { .. }
+        | SeriesKind::EndpointEnergy { .. }
         | SeriesKind::Weight { .. }
         | SeriesKind::WeightPoint { .. } => None,
     };
@@ -299,6 +300,108 @@ pub(super) fn instantiated_extents(
     }
     let cells = i64::from(strip.lc) * if periodic { rows } else { 1 };
     (cells, at)
+}
+
+/// Split a symbolic open-chain vacuum density offset `offset(L) = a·L + b` into its
+/// extensive per-cell part `a` (which shifts `e₀[0]`) and its constant boundary part `b`
+/// (which shifts `e₀.end[0]`).
+fn symbolic_open_offsets(
+    density: &weyl_hir::query::VacuumDensity,
+    series: &VacuumSeries,
+    lattice: &weyl_hir::Lattice,
+) -> Result<(Rational, Rational, Rational, Rational), String> {
+    let Some(Extent::Symbol(length_var)) = &lattice.circumference else {
+        return Err("expected symbolic length on open chain".into());
+    };
+    if density.per.as_slice() != [length_var.clone()] {
+        return Err(format!(
+            "`{}` divides by `{}`, which is not the length `{length_var}` of the open chain",
+            density.name,
+            density.per.join(" ")
+        ));
+    }
+    let mut bulk_val = None;
+    let mut end_val = None;
+    let mut bulk_shift = None;
+    let mut end_shift = None;
+    for (assignment, _) in &series.e_ref {
+        let mut by_deg: BTreeMap<u32, Rational> = BTreeMap::new();
+        for (mono, c) in &density.offset.terms {
+            let mut deg = 0u32;
+            let mut coeff = c.clone();
+            for (v, &e) in mono {
+                if v == length_var {
+                    deg += e;
+                } else {
+                    let val = assignment.get(v).ok_or_else(|| {
+                        format!(
+                            "the offset of `{}` depends on parameters other than lattice extents and fixed integers",
+                            density.name
+                        )
+                    })?;
+                    let n = Rational::from_i64(*val);
+                    for _ in 0..e {
+                        coeff = &coeff * &n;
+                    }
+                }
+            }
+            let entry = by_deg.entry(deg).or_insert_with(Rational::zero);
+            *entry = &*entry + &coeff;
+        }
+        if by_deg.iter().any(|(&deg, c)| deg >= 2 && !c.is_zero()) {
+            return Err(format!(
+                "the offset of `{}` is not linear in the open-chain length `{length_var}`",
+                density.name
+            ));
+        }
+        let o0 = by_deg.remove(&0).unwrap_or_else(Rational::zero);
+        let slope = by_deg.remove(&1).unwrap_or_else(Rational::zero);
+        let bulk0 = &series
+            .per_cell
+            .first()
+            .cloned()
+            .unwrap_or_else(Rational::zero)
+            - &slope;
+        let end0 = &series
+            .endpoint
+            .as_ref()
+            .and_then(|e| e.first().cloned())
+            .or_else(|| {
+                series
+                    .endpoint_terms
+                    .get(&vec![
+                        0;
+                        series.endpoint_terms.keys().next().map_or(0, Vec::len)
+                    ])
+                    .cloned()
+            })
+            .unwrap_or_else(Rational::zero)
+            - &o0;
+        if let Some(prev) = &bulk_val
+            && prev != &bulk0
+        {
+            return Err(format!(
+                "the order-0 bulk value of `{}` changes from {prev} to {bulk0} at {assignment:?}",
+                density.name
+            ));
+        }
+        if let Some(prev) = &end_val
+            && prev != &end0
+        {
+            return Err(format!(
+                "the order-0 endpoint value of `{}` changes from {prev} to {end0} at {assignment:?}",
+                density.name
+            ));
+        }
+        bulk_val = Some(bulk0);
+        end_val = Some(end0);
+        bulk_shift = Some(-slope);
+        end_shift = Some(-o0);
+    }
+    match (bulk_val, end_val, bulk_shift, end_shift) {
+        (Some(b), Some(e), Some(bs), Some(es)) => Ok((b, e, bs, es)),
+        _ => Err(format!("missing vacuum reference for {}", density.name)),
+    }
 }
 
 pub(super) fn density_constant(
@@ -605,15 +708,29 @@ impl Pass for ClusterEvalPass {
             }
             for (name, density) in &densities {
                 let mut coeffs = series.per_cell.clone();
+                let mut endpoint_coeffs = series.endpoint.clone();
                 let reference_shift = if let Some(d) = density {
-                    coeffs[0] = match density_constant(d, &series, &cx.hir.lattice) {
-                        Ok(value) => value,
-                        Err(e) => return pcut_failure(node, DiagCode::E0412, e),
-                    };
-                    let (cells, mut at) = instantiated_extents(&cx.hir.lattice, series.strip);
-                    at.extend(roles.integers.iter().cloned().map(|n| (n, 0)));
-                    let offset = eval_poly_at(&d.offset, &at).unwrap();
-                    -offset / Rational::from_i64(cells)
+                    if let Some(ref mut end) = endpoint_coeffs {
+                        match symbolic_open_offsets(d, &series, &cx.hir.lattice) {
+                            Ok((bulk0, end0, bulk_shift, _)) => {
+                                coeffs[0] = bulk0;
+                                if let Some(slot) = end.first_mut() {
+                                    *slot = end0;
+                                }
+                                bulk_shift
+                            }
+                            Err(e) => return pcut_failure(node, DiagCode::E0412, e),
+                        }
+                    } else {
+                        coeffs[0] = match density_constant(d, &series, &cx.hir.lattice) {
+                            Ok(value) => value,
+                            Err(e) => return pcut_failure(node, DiagCode::E0412, e),
+                        };
+                        let (cells, mut at) = instantiated_extents(&cx.hir.lattice, series.strip);
+                        at.extend(roles.integers.iter().cloned().map(|n| (n, 0)));
+                        let offset = eval_poly_at(&d.offset, &at).unwrap();
+                        -offset / Rational::from_i64(cells)
+                    }
                 } else {
                     coeffs[0] = Rational::zero();
                     Rational::one()
@@ -636,6 +753,25 @@ impl Pass for ClusterEvalPass {
                     },
                     kernel,
                 });
+                if let Some(end_coeffs) = endpoint_coeffs {
+                    let end_kernel = TirKernel::SeriesTable {
+                        var: var.to_string(),
+                        coeffs: end_coeffs,
+                        err: err.clone(),
+                    };
+                    cx.tir_kernels.push(end_kernel.clone());
+                    cx.series.push(NamedSeries {
+                        coefficient_coverage: Vec::new(),
+                        slice: None,
+                        name: format!("{name}.end"),
+                        source: exp.name.to_string(),
+                        fixed: fixed.clone(),
+                        kind: SeriesKind::EndpointEnergy {
+                            density: density.as_ref().map(|d| d.name.to_string()),
+                        },
+                        kernel: end_kernel,
+                    });
+                }
             }
 
             // One-particle block, when the program defines a dispersion of this operator.
@@ -966,7 +1102,17 @@ impl Pass for ClusterEvalPass {
 
                     for (name, density) in &densities {
                         let mut terms = vac.terms.clone();
+                        let mut end_terms = vac.endpoint_terms.clone();
                         let value = match density {
+                            Some(d) if !end_terms.is_empty() => {
+                                match symbolic_open_offsets(d, &vac, &cx.hir.lattice) {
+                                    Ok((bulk0, end0, _, _)) => {
+                                        end_terms.insert(vec![0; vars.len()], end0);
+                                        bulk0
+                                    }
+                                    Err(e) => return pcut_failure(node, DiagCode::E0412, e),
+                                }
+                            }
                             Some(d) => match density_constant(d, &vac, &cx.hir.lattice) {
                                 Ok(value) => value,
                                 Err(e) => return pcut_failure(node, DiagCode::E0412, e),
@@ -983,6 +1129,16 @@ impl Pass for ClusterEvalPass {
                             terms,
                             reached: vac.reached,
                         });
+                        if !end_terms.is_empty() {
+                            out.push(SampledSeries {
+                                name: format!("{name}.end{suffix}"),
+                                kind: SeriesKind::EndpointEnergy {
+                                    density: density.as_ref().map(|d| d.name.to_string()),
+                                },
+                                terms: end_terms,
+                                reached: vac.reached,
+                            });
+                        }
                     }
 
                     let mut hop_reached = None;

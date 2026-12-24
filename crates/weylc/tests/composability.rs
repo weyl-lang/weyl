@@ -593,3 +593,263 @@ compare Δ with Δ of D
     assert_eq!(report.verification(), "pass");
     assert_eq!(report.data_comparisons.len(), 1);
 }
+
+#[test]
+fn elaboration_time_sw_failure_emits_structured_diagnostic_with_span() {
+    let src = "
+given Λ : dimer
+given c : fermion on vertices(Λ)
+given t : small parameter
+define H₀ ≔ c†_1 c_1
+define H  ≔ H₀ + t (c†_1 c_2 + c†_2 c_1)
+expand TooHigh ≔ SW of H around H₀ to O(t²⁰²)
+define H₂ ≔ TooHigh + H₀
+expand Again ≔ SW of H₂ around H₀ to O(t³)
+";
+    let checked = CompileSession::from_source("sw-elab-fail.weyl", src).check();
+    let diag = checked
+        .diagnostics
+        .iter()
+        .find(|d| {
+            d.code == weyl_syntax::DiagCode::E0412
+                && d.message.contains("exceeds maximum supported order")
+        })
+        .unwrap_or_else(|| panic!("expected structured E0412, got: {:?}", checked.diagnostics));
+    assert!(!diag.labels.is_empty(), "expected span label on {diag:?}");
+    assert!(
+        format!("{:?}", diag.reasoning).contains("T-SW"),
+        "expected T-SW reasoning on {diag:?}"
+    );
+}
+
+#[test]
+fn parameterized_definitions_expand_hygienically_and_reject_recursion_and_bad_arity() {
+    // Two-parameter hopping template reproduces the Hubbard dimer SW expansion exactly.
+    let templated_hubbard = "
+units  U = 1
+given  Λ : open chain of 2 sites
+given  c↑, c↓ : fermion on vertices(Λ)
+given  U : energy
+given  t : small parameter
+given  𝒮 : spin rotations of (c↑, c↓)
+
+define Hop(g, f) ≔ − g (f†_1 f_2 + f†_2 f_1)
+define H₀ ≔ U Σ_i c↑†_i c↑_i c↓†_i c↓_i
+define V  ≔ Hop(t, c↑) + Hop(t, c↓)
+define H  ≔ H₀ + V
+expand H_eff ≔ SW of H around H₀ to O(t⁵)
+define J2 ≔ spin_exchange(H_eff, 1, 2, 2)
+claim  J2 = 4
+compare H_eff with exact spectrum
+";
+    let report = CompileSession::from_source("param-hubbard.weyl", templated_hubbard)
+        .run_pipeline()
+        .unwrap_or_else(|d| {
+            let s = CompileSession::from_source("param-hubbard.weyl", templated_hubbard);
+            panic!("{}", s.render_diagnostics(&d))
+        });
+    assert_eq!(report.status(), "completed");
+    assert_eq!(report.verification(), "pass");
+    assert_eq!(report.observables["J2"], weyl_num::Rational::from_i64(4));
+    assert!(
+        report
+            .hir
+            .constructs
+            .iter()
+            .any(|c| c.name == "V" && c.source.contains("Hop(t, c↑)")),
+        "expected explain --expand provenance for V: {:?}",
+        report.hir.constructs
+    );
+
+    // Lattice + coupling template feeds pCUT cleanly (including nested template calls).
+    let templated_ising = "
+units  h = 1
+given  Λ : periodic chain of L sites
+given  σ : qubit on vertices(Λ)
+given  h : energy
+given  J : small parameter
+
+define Field(g, Lset) ≔ − g Σ_{i ∈ vertices(Lset)} σᶻ_i
+define Ising(g, K, Lset) ≔ Field(g, Lset) − K Σ_i σˣ_i σˣ_{i+1}
+define H₀ ≔ Field(h, Λ)
+define H  ≔ Ising(h, J, Λ)
+expand H_eff ≔ pCUT of H around H₀ to O(J⁵)
+define e₀   ≔ ⟨vac| H_eff |vac⟩ / L
+define ω(k) ≔ one-particle dispersion of H_eff
+define Δ    ≔ ω(0)
+";
+    let ising = CompileSession::from_source("param-ising.weyl", templated_ising)
+        .run_pipeline()
+        .unwrap_or_else(|d| {
+            let s = CompileSession::from_source("param-ising.weyl", templated_ising);
+            panic!("{}", s.render_diagnostics(&d))
+        });
+    assert_eq!(ising.status(), "completed");
+    let gap = ising
+        .series
+        .iter()
+        .find(|s| s.name == "Δ")
+        .expect("Δ series");
+    let weyl_tir::TirKernel::SeriesTable { coeffs, .. } = &gap.kernel else {
+        panic!("expected SeriesTable for Δ");
+    };
+    assert_eq!(coeffs[0], weyl_num::Rational::from_i64(2));
+    assert_eq!(coeffs[1], weyl_num::Rational::from_i64(-2));
+
+    // Direct recursion is rejected with E0101.
+    let direct_rec = "
+given Λ : dimer
+given c : fermion on vertices(Λ)
+given t : small parameter
+define Loop(g, f) ≔ Loop(g, f) + g f†_1 f_2
+define H ≔ Loop(t, c)
+";
+    let rec_diags = CompileSession::from_source("param-rec.weyl", direct_rec)
+        .check()
+        .diagnostics;
+    assert!(
+        rec_diags
+            .iter()
+            .any(|d| d.code == weyl_syntax::DiagCode::E0101 && d.message.contains("recursive")),
+        "{rec_diags:?}"
+    );
+
+    // Mutual recursion is rejected with E0101.
+    let mutual_rec = "
+given Λ : dimer
+given c : fermion on vertices(Λ)
+given t : small parameter
+define A(g, f) ≔ B(g, f)
+define B(g, f) ≔ A(g, f)
+define H ≔ A(t, c)
+";
+    let mut_diags = CompileSession::from_source("param-mutual.weyl", mutual_rec)
+        .check()
+        .diagnostics;
+    assert!(
+        mut_diags
+            .iter()
+            .any(|d| d.code == weyl_syntax::DiagCode::E0101 && d.message.contains("recursive")),
+        "{mut_diags:?}"
+    );
+
+    // Wrong arity is rejected with E0101.
+    let bad_arity = "
+given Λ : dimer
+given c : fermion on vertices(Λ)
+given t : small parameter
+define Hop(g, f) ≔ − g (f†_1 f_2 + f†_2 f_1)
+define H ≔ Hop(t)
+";
+    let arity_diags = CompileSession::from_source("param-arity.weyl", bad_arity)
+        .check()
+        .diagnostics;
+    assert!(
+        arity_diags
+            .iter()
+            .any(|d| d.code == weyl_syntax::DiagCode::E0101 && d.message.contains("expects 2")),
+        "{arity_diags:?}"
+    );
+
+    // Existing momentum-space functions (altermagnet) are untouched and still pass.
+    let altermagnet = include_str!("../../../examples/altermagnet_selection.weyl");
+    let alt = CompileSession::from_source("altermagnet.weyl", altermagnet).check();
+    assert!(!alt.has_errors(), "{:?}", alt.diagnostics);
+
+    // Embedded call preserves precedence: `2 Sum2(X, Y)` expands to `2 (X + Y)`, not `2 X + Y`.
+    let prec_src = "
+units  h = 1
+given  Λ : periodic chain of L sites
+given  σ : qubit on vertices(Λ)
+given  h : energy
+given  J : small parameter
+define Sum2(a, b) ≔ a + b
+define H₀ ≔ − h Σ_i σᶻ_i
+define H  ≔ H₀ − J Sum2(Σ_i σˣ_i σˣ_{i+1}, Σ_i σˣ_i σˣ_{i+1})
+expand H_eff ≔ pCUT of H around H₀ to O(J³)
+define ω(k) ≔ one-particle dispersion of H_eff
+define Δ    ≔ ω(0)
+";
+    let prec_rep = CompileSession::from_source("param-prec.weyl", prec_src)
+        .run_pipeline()
+        .unwrap_or_else(|d| {
+            let s = CompileSession::from_source("param-prec.weyl", prec_src);
+            panic!("{}", s.render_diagnostics(&d))
+        });
+    let prec_gap = prec_rep
+        .series
+        .iter()
+        .find(|s| s.name == "Δ")
+        .expect("Δ series");
+    let weyl_tir::TirKernel::SeriesTable { coeffs, .. } = &prec_gap.kernel else {
+        panic!("expected SeriesTable");
+    };
+    // Perturbation is -2 J Σ σˣ_i σˣ_{i+1}, so Δ = 2 - 4 J.
+    assert_eq!(coeffs[1], weyl_num::Rational::from_i64(-4));
+
+    // Capture-avoiding hygiene: caller index `i` is not captured by macro binder `Σ_{i ∈ ...}`.
+    let hygiene_src = "
+given Λ : open chain of 2 sites
+given σ : qubit on vertices(Λ)
+given J : small parameter
+define Pair(j, Lset) ≔ Σ_{i ∈ vertices(Lset)} σˣ_i σˣ_j
+define H ≔ − Σ_{i ∈ vertices(Λ)} Pair(i, Λ)
+";
+    let hyg = CompileSession::from_source("param-hygiene.weyl", hygiene_src).check();
+    assert!(!hyg.has_errors(), "{:?}", hyg.diagnostics);
+    assert!(
+        hyg.hir
+            .constructs
+            .iter()
+            .any(|c| c.name == "H" && c.expansion.contains("w0")),
+        "expected capture-avoiding α-renaming in H: {:?}",
+        hyg.hir.constructs
+    );
+
+    // Unused unary recursion is rejected with E0101.
+    let unary_rec = "
+given x : real number
+define Loop(a) ≔ Loop(a) + 1
+";
+    let unary_diags = CompileSession::from_source("param-unary-rec.weyl", unary_rec)
+        .check()
+        .diagnostics;
+    assert!(
+        unary_diags
+            .iter()
+            .any(|d| d.code == weyl_syntax::DiagCode::E0101 && d.message.contains("recursive")),
+        "{unary_diags:?}"
+    );
+
+    // Duplicate-parameter-only definition still emits E0101 (not silently dropped).
+    let dup_param = "
+given x : real number
+define Bad(a, a) ≔ a
+";
+    let dup_diags = CompileSession::from_source("param-dup.weyl", dup_param)
+        .check()
+        .diagnostics;
+    assert!(
+        dup_diags
+            .iter()
+            .any(|d| d.code == weyl_syntax::DiagCode::E0101 && d.message.contains("twice")),
+        "{dup_diags:?}"
+    );
+
+    // Deeply nested argument blowup is bounded and rejected with E0101.
+    let mut nested = "x".to_string();
+    for _ in 0..20 {
+        nested = format!("Dup({nested}, x)");
+    }
+    let blowup =
+        format!("given x : real number\ndefine Dup(a, b) ≔ a + a + b\ndefine H ≔ {nested}\n");
+    let blowup_diags = CompileSession::from_source("param-blowup.weyl", &blowup)
+        .check()
+        .diagnostics;
+    assert!(
+        blowup_diags
+            .iter()
+            .any(|d| d.code == weyl_syntax::DiagCode::E0101),
+        "{blowup_diags:?}"
+    );
+}

@@ -106,6 +106,7 @@ impl Pass for FreeFermionOraclePass {
                         series: through_order(&s.kernel, p.order),
                     }),
                     SeriesKind::Hopping { .. }
+                    | SeriesKind::EndpointEnergy { .. }
                     | SeriesKind::DispersionPoint { .. }
                     | SeriesKind::Weight { .. }
                     | SeriesKind::WeightPoint { .. } => None,

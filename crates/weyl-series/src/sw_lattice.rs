@@ -238,8 +238,10 @@ struct Host<'a> {
     links: Vec<Vec<Pos>>,
     /// The local part of each observable, as templates without their constants.
     probes: Vec<(SmolStr, Op)>,
-    /// The words of the observables' templates.
+    /// The words of the single-unit observables' templates.
     probe_words: Vec<Word>,
+    /// The words of observables spanning multiple `H₀` units (bond / multi-unit operators).
+    multi_unit_probe_words: Vec<Word>,
 }
 
 /// One cluster: its sites in canonical position and what its weight subtracts.
@@ -274,6 +276,7 @@ impl<'a> Host<'a> {
             links: Vec::new(),
             probes: Vec::new(),
             probe_words: Vec::new(),
+            multi_unit_probe_words: Vec::new(),
         };
         host.h0 = host.templates(&model.h0, "the Hamiltonian")?;
         host.perturbations = model
@@ -292,6 +295,8 @@ impl<'a> Host<'a> {
         };
         host.ties = supports(&[&host.h0], 2);
         host.links = supports(&host.perturbations.iter().collect::<Vec<_>>(), 1);
+        let mut single_unit_words = BTreeSet::new();
+        let mut multi_unit_words = BTreeSet::new();
         for (name, terms) in &model.probes {
             let mut local = host.templates(terms, &format!("the observable `{name}`"))?;
             local.remove(&Word::default());
@@ -301,21 +306,23 @@ impl<'a> Host<'a> {
                     Some(&p) => host.unit(p)?,
                     None => BTreeSet::new(),
                 };
-                if !sites.is_subset(&unit) {
-                    return Err(format!(
-                        "the observable `{name}` has a term over several groups of sites of the unperturbed Hamiltonian; an observable is carried along when each of its terms acts inside one group"
-                    ));
+                if sites.is_subset(&unit) {
+                    single_unit_words.insert(word.clone());
+                } else {
+                    let closed = host.closed(sites)?;
+                    let units = host.unit_count(&closed)?;
+                    if units > MAX_UNITS {
+                        return Err(format!(
+                            "the observable `{name}` spans {units} H₀ units (at most {MAX_UNITS})"
+                        ));
+                    }
+                    multi_unit_words.insert(word.clone());
                 }
             }
             host.probes.push((name.clone(), local));
         }
-        host.probe_words = host
-            .probes
-            .iter()
-            .flat_map(|(_, op)| op.keys().cloned())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
+        host.probe_words = single_unit_words.into_iter().collect();
+        host.multi_unit_probe_words = multi_unit_words.into_iter().collect();
         for &(a, b) in &model.geometry.bonds {
             let pair: BTreeSet<Pos> = [host.pos(a), host.pos(b)].into();
             if host.fits(&pair) {
@@ -510,6 +517,19 @@ impl<'a> Host<'a> {
         Ok(out)
     }
 
+    fn unit_count(&self, sites: &BTreeSet<Pos>) -> Result<usize, String> {
+        let mut covered = BTreeSet::new();
+        let mut count = 0usize;
+        for &p in sites {
+            if covered.contains(&p) {
+                continue;
+            }
+            covered.extend(self.unit(p)?);
+            count += 1;
+        }
+        Ok(count)
+    }
+
     /// The translations that put `support` inside `sites`.
     fn placements(support: &[Pos], sites: &BTreeSet<Pos>) -> Vec<Shift> {
         let Some(first) = support.first() else {
@@ -578,6 +598,119 @@ impl<'a> Host<'a> {
             frontier = next;
         }
         Ok(steps)
+    }
+
+    /// Partition `sites` into connected components under `H₀` ties and perturbation links
+    /// whose support lies inside `sites`.
+    fn components(&self, sites: &BTreeSet<Pos>) -> Vec<Vec<Pos>> {
+        let list: Vec<Pos> = sites.iter().copied().collect();
+        let index: BTreeMap<Pos, usize> = list.iter().enumerate().map(|(i, &p)| (p, i)).collect();
+        let mut parent: Vec<usize> = (0..list.len()).collect();
+        fn find(parent: &mut [usize], mut i: usize) -> usize {
+            while parent[i] != i {
+                parent[i] = parent[parent[i]];
+                i = parent[i];
+            }
+            i
+        }
+        for group in self.ties.iter().chain(&self.links) {
+            for shift in Self::placements(group, sites) {
+                let mut first = None;
+                for &(y, x, s) in group {
+                    let p = (y + shift.0, x + shift.1, s);
+                    let Some(&i) = index.get(&p) else { continue };
+                    let root = find(&mut parent, i);
+                    match first {
+                        None => first = Some(root),
+                        Some(f) => parent[root] = f,
+                    }
+                }
+            }
+        }
+        let mut by_root: BTreeMap<usize, Vec<Pos>> = BTreeMap::new();
+        for (i, &p) in list.iter().enumerate() {
+            by_root.entry(find(&mut parent, i)).or_default().push(p);
+        }
+        by_root.into_values().collect()
+    }
+
+    /// Transform `word` by `e^{S} word e^{−S}` through `order` on the finite site set `sites`,
+    /// where `generator` is the lattice-coordinate SW generator supported on `sites`.
+    fn transform_word(
+        &self,
+        sites: &[Pos],
+        generator: &Series,
+        word: &Word,
+        order: u32,
+        opts: &SwOptions,
+    ) -> Result<Series, LatticeError> {
+        let n_vars = self.perturbations.len();
+        if generator.is_empty() {
+            return Ok(Series::from([(
+                vec![0u8; n_vars],
+                Op::from([(word.clone(), CRational::one())]),
+            )]));
+        }
+        let site_index: BTreeMap<Pos, u32> = sites
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| (p, i as u32))
+            .collect();
+        let fermion = |(p, k): Mode| site_index[&p] * self.nf + k;
+        let boson = |(p, k): Mode| site_index[&p] * self.nb + k;
+        let spin_at = |(p, k): Mode| site_index[&p] * self.ns + k;
+        let probe_op = Op::from([(word.clone(), CRational::one())]);
+        let probe_terms = Self::terms_in(&probe_op, &fermion, &boson, &spin_at);
+
+        let local_model = self.restricted(sites);
+        if local_model.bose_modes.is_empty() && local_model.spins.is_empty() {
+            let gen_poly: BTreeMap<Exponent, weyl_canonical::FermiPoly> = generator
+                .iter()
+                .map(|(e, op)| {
+                    (
+                        e.clone(),
+                        fermi_poly(&Self::terms_in(op, &fermion, &boson, &spin_at)),
+                    )
+                })
+                .collect();
+            let t = transformed_fermi(&gen_poly, &fermi_poly(&probe_terms), n_vars, order, opts);
+            if let Some(limit) = t.stopped {
+                return Err(LatticeError::Sw(limit));
+            }
+            let mut out = Series::new();
+            for (e, op) in t.series {
+                if degree(&e) <= order {
+                    out.insert(e, self.lifted(sites, &fermi_terms(&op)));
+                }
+            }
+            Ok(out)
+        } else {
+            let poly = |terms: &[FermiTerm]| {
+                mixed_poly(terms, &local_model.spins).ok_or_else(|| {
+                    LatticeError::Model(
+                        "internal: a bond-observable cluster names an undeclared spin".into(),
+                    )
+                })
+            };
+            let mut gen_poly = BTreeMap::new();
+            for (e, op) in generator {
+                gen_poly.insert(
+                    e.clone(),
+                    poly(&Self::terms_in(op, &fermion, &boson, &spin_at))?,
+                );
+            }
+            let t = transformed_mixed(&gen_poly, &poly(&probe_terms)?, n_vars, order, opts);
+            if let Some(limit) = t.stopped {
+                return Err(LatticeError::Sw(limit));
+            }
+            let mut out = Series::new();
+            for (e, op) in t.series {
+                if degree(&e) <= order {
+                    out.insert(e, self.lifted(sites, &local_model.physical_terms(&op)));
+                }
+            }
+            Ok(out)
+        }
     }
 
     fn connected(&self, sites: &BTreeSet<Pos>) -> Result<bool, String> {
@@ -919,6 +1052,8 @@ impl<'a> Host<'a> {
 struct Expanded {
     order: u32,
     terms: Vec<(Exponent, Vec<FermiTerm>)>,
+    /// The anti-Hermitian SW generator `S(C)` on the cluster's site numbering.
+    generator: Vec<(Exponent, Vec<FermiTerm>)>,
     transfers: Vec<Vec<Rational>>,
     /// `e^S u e^{−S}` for each observable word `u` of the model, in their order.
     probes: Vec<Vec<(Exponent, Vec<FermiTerm>)>>,
@@ -981,6 +1116,11 @@ fn expand(model: &FermiSwModel, opts: &SwOptions) -> Result<Expanded, LatticeErr
                 .iter()
                 .map(|(e, op)| (widen(e), fermi_terms(op)))
                 .collect(),
+            generator: r
+                .generator
+                .iter()
+                .map(|(e, op)| (widen(e), fermi_terms(op)))
+                .collect(),
             transfers: spread(r.transfers),
             peak_terms: r.peak_terms,
             stopped,
@@ -1023,6 +1163,11 @@ fn expand(model: &FermiSwModel, opts: &SwOptions) -> Result<Expanded, LatticeErr
         order,
         terms: r
             .h_eff
+            .iter()
+            .map(|(e, op)| (widen(e), model.physical_terms(op)))
+            .collect(),
+        generator: r
+            .generator
             .iter()
             .map(|(e, op)| (widen(e), model.physical_terms(op)))
             .collect(),
@@ -1238,6 +1383,230 @@ pub fn representative_model(
     .ok_or_else(|| "no such finite SW cluster representative".into())
 }
 
+/// Dress observable words whose support spans multiple `H₀` units (bond operators).
+///
+/// For a word `u` spanning units `U(u)`, the generator `S(C) = Σ_a S(C_a)` is additive
+/// over `V`-connected components `C_a`. Any component disjoint from `U(u)` commutes with
+/// `u` and cancels under Möbius subtraction, so only clusters `C ⊇ U(u)` where every
+/// `V`-connected component intersects `U(u)` can have non-zero weight `W(C; u)`.
+fn dress_multi_unit_words(
+    host: &Host<'_>,
+    clusters: &[Cluster],
+    results: &[Option<Expanded>],
+    reached: u32,
+    opts: &SwOptions,
+    dressed: &mut [Series],
+) -> Result<(), LatticeError> {
+    if host.multi_unit_probe_words.is_empty() {
+        return Ok(());
+    }
+    let mut gen_cache: BTreeMap<Vec<Pos>, Series> = BTreeMap::new();
+    for (cluster, result) in clusters.iter().zip(results) {
+        let generator = if let Some((least, g, shift)) = &cluster.image_of {
+            gen_cache
+                .get(least)
+                .map(|src| {
+                    src.iter()
+                        .map(|(e, op)| (e.clone(), transformed(op, g, *shift)))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else if let Some(r) = result {
+            r.generator
+                .iter()
+                .filter(|(e, _)| degree(e) <= reached)
+                .map(|(e, terms)| (e.clone(), host.lifted(&cluster.sites, terms)))
+                .collect()
+        } else {
+            Series::new()
+        };
+        gen_cache.insert(cluster.sites.clone(), generator);
+    }
+
+    let check_deadline = || -> Result<(), LatticeError> {
+        if opts
+            .deadline
+            .is_some_and(|d| std::time::Instant::now() >= d)
+        {
+            return Err(LatticeError::Sw(SwError::Deadline));
+        }
+        Ok(())
+    };
+
+    for word in &host.multi_unit_probe_words {
+        check_deadline()?;
+        let seed = host.closed(word.sites()).map_err(LatticeError::Model)?;
+        let seed_vec: Vec<Pos> = seed.iter().copied().collect();
+        let mut steps_map: BTreeMap<Vec<Pos>, u32> = BTreeMap::from([(seed_vec.clone(), 0)]);
+        let mut frontier = vec![seed_vec];
+        for step in 1..=reached {
+            check_deadline()?;
+            let mut next = Vec::new();
+            for cluster_sites in &frontier {
+                check_deadline()?;
+                let set: BTreeSet<Pos> = cluster_sites.iter().copied().collect();
+                for link in &host.links {
+                    for a in link {
+                        for p in cluster_sites.iter().filter(|p| p.2 == a.2) {
+                            let (dy, dx) = (p.0 - a.0, p.1 - a.1);
+                            let placed: Vec<Pos> =
+                                link.iter().map(|&(y, x, s)| (y + dy, x + dx, s)).collect();
+                            if placed.iter().all(|q| set.contains(q)) {
+                                continue;
+                            }
+                            let mut grown = set.clone();
+                            grown.extend(host.closed(placed).map_err(LatticeError::Model)?);
+                            let units = host.unit_count(&grown).map_err(LatticeError::Model)?;
+                            if units > MAX_UNITS {
+                                return Err(LatticeError::Model(format!(
+                                    "a bond-observable cluster grew to {units} H₀ units (at most {MAX_UNITS})"
+                                )));
+                            }
+                            let key: Vec<Pos> = grown.into_iter().collect();
+                            if !steps_map.contains_key(&key) {
+                                steps_map.insert(key.clone(), step);
+                                next.push(key);
+                            }
+                        }
+                    }
+                }
+            }
+            frontier = next;
+        }
+
+        // Close under all proper anchored subclusters containing `seed`.
+        let is_anchored = |sites: &BTreeSet<Pos>| -> bool {
+            host.components(sites)
+                .into_iter()
+                .all(|comp| comp.iter().any(|p| seed.contains(p)))
+        };
+        let mut all_clusters: BTreeSet<Vec<Pos>> = steps_map.keys().cloned().collect();
+        let mut queue: Vec<Vec<Pos>> = steps_map.keys().cloned().collect();
+        while let Some(c_sites) = queue.pop() {
+            check_deadline()?;
+            let mut extra_units: Vec<BTreeSet<Pos>> = Vec::new();
+            let mut covered = seed.clone();
+            for &p in &c_sites {
+                if covered.contains(&p) {
+                    continue;
+                }
+                let unit = host.unit(p).map_err(LatticeError::Model)?;
+                covered.extend(unit.iter().copied());
+                extra_units.push(unit);
+            }
+            if extra_units.len() > 14 {
+                return Err(LatticeError::Model(format!(
+                    "a bond-observable cluster spans {} extra H₀ units beyond the observable (at most 14)",
+                    extra_units.len()
+                )));
+            }
+            let total_masks = 1usize << extra_units.len();
+            for mask in 0..(total_masks - 1) {
+                if mask % 256 == 0 {
+                    check_deadline()?;
+                }
+                let mut sub = seed.clone();
+                for (bit, unit) in extra_units.iter().enumerate() {
+                    if (mask >> bit) & 1 == 1 {
+                        sub.extend(unit.iter().copied());
+                    }
+                }
+                if is_anchored(&sub) {
+                    let key: Vec<Pos> = sub.into_iter().collect();
+                    if all_clusters.insert(key.clone()) {
+                        queue.push(key);
+                    }
+                }
+            }
+        }
+
+        let mut ordered: Vec<Vec<Pos>> = all_clusters.into_iter().collect();
+        ordered.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+
+        let mut anchored_weights: BTreeMap<Vec<Pos>, Series> = BTreeMap::new();
+        for c_sites in &ordered {
+            check_deadline()?;
+            let c_set: BTreeSet<Pos> = c_sites.iter().copied().collect();
+            let mut gen_c = Series::new();
+            for comp in host.components(&c_set) {
+                let comp_set: BTreeSet<Pos> = comp.into_iter().collect();
+                let (canon_comp, shift) = canonical(&comp_set);
+                if !gen_cache.contains_key(&canon_comp) {
+                    let mut m = host.restricted(&canon_comp);
+                    m.probes.clear();
+                    let generator = if m.perturbations.iter().all(|(_, t)| t.is_empty()) {
+                        Series::new()
+                    } else {
+                        let comp_opts = SwOptions {
+                            order: reached,
+                            ..opts.clone()
+                        };
+                        let r = expand(&m, &comp_opts)?;
+                        if r.order < reached {
+                            return Err(LatticeError::Sw(r.stopped.unwrap_or(SwError::Deadline)));
+                        }
+                        r.generator
+                            .iter()
+                            .filter(|(e, _)| degree(e) <= reached)
+                            .map(|(e, terms)| (e.clone(), host.lifted(&canon_comp, terms)))
+                            .collect()
+                    };
+                    gen_cache.insert(canon_comp.clone(), generator);
+                }
+                if let Some(comp_gen) = gen_cache.get(&canon_comp) {
+                    for (e, op) in comp_gen {
+                        let dst = gen_c.entry(e.clone()).or_default();
+                        for (w, coeff) in op {
+                            add_to(dst, w.shifted(shift), coeff);
+                        }
+                    }
+                }
+            }
+            for op in gen_c.values_mut() {
+                op.retain(|_, c| !c.is_zero());
+            }
+            gen_c.retain(|_, op| !op.is_empty());
+
+            let mut weight = host.transform_word(c_sites, &gen_c, word, reached, opts)?;
+            for (sub, sub_weight) in &anchored_weights {
+                if sub.len() < c_sites.len() && sub.iter().all(|p| c_set.contains(p)) {
+                    for (e, op) in sub_weight {
+                        let target = weight.entry(e.clone()).or_default();
+                        for (w, coeff) in op {
+                            add_to(target, w.clone(), &coeff.scale(&Rational::from_i64(-1)));
+                        }
+                    }
+                }
+            }
+            for op in weight.values_mut() {
+                op.retain(|_, c| !c.is_zero());
+            }
+            weight.retain(|_, op| !op.is_empty());
+            if let Some(&steps) = steps_map.get(c_sites)
+                && let Some(e) = weight.keys().find(|e| degree(e) < steps)
+            {
+                return Err(LatticeError::Model(format!(
+                    "internal: a bond observable on a cluster that {steps} perturbation terms connect has a weight of order {}; the generator is not additive over disconnected clusters",
+                    degree(e)
+                )));
+            }
+            for ((_, local), total) in host.probes.iter().zip(dressed.iter_mut()) {
+                let Some(coefficient) = local.get(word) else {
+                    continue;
+                };
+                for (e, op) in &weight {
+                    let target = total.entry(e.clone()).or_default();
+                    for (w, coeff) in op {
+                        add_to(target, w.clone(), &(coeff * coefficient));
+                    }
+                }
+            }
+            anchored_weights.insert(c_sites.clone(), weight);
+        }
+    }
+    Ok(())
+}
+
 /// The linked-cluster expansion of a lattice model written on its periodic box.
 pub fn expand_lattice(
     model: &FermiSwModel,
@@ -1401,6 +1770,7 @@ pub fn expand_lattice(
         }
         weights.insert(&cluster.sites, weight);
     }
+    dress_multi_unit_words(&host, &clusters, &results, reached, opts, &mut dressed)?;
     check_by_embeddings(&host, &clusters, &results, reached, &per_cell)?;
     // A multiple of the identity commutes with every generator: the expansion carries the
     // constant of each perturbation over at first order, and no cluster holds it.

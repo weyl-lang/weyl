@@ -651,7 +651,7 @@ const CHECK_EXPANSION_SECONDS: u64 = 60;
 
 /// The effective Hamiltonian of a finite cluster model through its full order, for the
 /// statements that read it as an operator while the program is checked.
-pub fn effective_hamiltonian(model: &FermiSwModel) -> Result<EffectiveHamiltonian, String> {
+pub fn effective_hamiltonian(model: &FermiSwModel) -> Result<EffectiveHamiltonian, Diagnostic> {
     expand_finite(
         model,
         Some(Instant::now() + std::time::Duration::from_secs(CHECK_EXPANSION_SECONDS)),
@@ -661,11 +661,11 @@ pub fn effective_hamiltonian(model: &FermiSwModel) -> Result<EffectiveHamiltonia
 fn expand_finite(
     model: &FermiSwModel,
     deadline: Option<Instant>,
-) -> Result<EffectiveHamiltonian, String> {
+) -> Result<EffectiveHamiltonian, Diagnostic> {
     if model.lattice.is_some() {
-        return Err(format!(
-            "`{}` is expanded on a lattice of symbolic size",
-            model.name
+        return Err(Diagnostic::error(
+            DiagCode::E0412,
+            format!("`{}` is expanded on a lattice of symbolic size", model.name),
         ));
     }
     let opts = SwOptions {
@@ -673,7 +673,7 @@ fn expand_finite(
         deadline,
         ..SwOptions::default()
     };
-    let failed = |err: SwError| format!("the expansion of `{}` fails: {err}", model.name);
+    let failed = |err: SwError| sw_diagnostic(model.name.as_str(), &err);
     let (effective, stopped) = if model.bose_modes.is_empty() && model.spins.is_empty() {
         let ground = ground_space_bound(model);
         let result = expand(model, &fermi_problem(model), &opts).map_err(failed)?;
@@ -688,28 +688,40 @@ fn expand_finite(
                 Some(r)
             }
             Some(Err(msg)) => {
-                return Err(format!(
-                    "internal: Schrieffer–Wolff expansion of `{}`: {msg}",
-                    model.name
-                ));
+                return Err(Diagnostic::error(
+                    DiagCode::E0520,
+                    format!(
+                        "internal: Schrieffer–Wolff expansion of `{}`: {msg}",
+                        model.name
+                    ),
+                )
+                .with_help("the expansion broke a symmetry of H₀ and V; please report this"));
             }
         };
         (fermi_effective(model, &result, reduced), result.stopped)
     } else {
         let problem = mixed_problem(model).ok_or_else(|| {
-            format!(
-                "the cluster model of `{}` names a spin or a weight it does not declare",
-                model.name
+            Diagnostic::error(
+                DiagCode::E0520,
+                format!(
+                    "the cluster model of `{}` names a spin or a weight it does not declare",
+                    model.name
+                ),
             )
         })?;
         let result = schrieffer_wolff_mixed(&problem, &opts).map_err(failed)?;
         (mixed_effective(model, &result), result.stopped)
     };
     match stopped {
-        Some(limit) => Err(format!(
-            "the expansion of `{}` stops at order {} of {}: {limit}",
-            model.name, effective.order, model.order
-        )),
+        Some(limit) => Err(Diagnostic::error(
+            DiagCode::E0330,
+            format!(
+                "the expansion of `{}` stops at order {} of {}: {limit}",
+                model.name, effective.order, model.order
+            ),
+        )
+        .with_reasoning("T-SW", None, limit.to_string())
+        .with_help("lower the order or raise the session budget")),
         None => Ok(effective),
     }
 }
@@ -1058,36 +1070,37 @@ fn one_particle_series(
     Ok(())
 }
 
-fn sw_failure(node: &mut PassNode, err: &SwError) -> PassOutcome {
-    node.state = NodeState::Failed;
+fn sw_diagnostic(label: &str, err: &SwError) -> Diagnostic {
     let code = match err {
         SwError::NotHermitian { .. } => DiagCode::E0301,
         SwError::Deadline | SwError::Exhausted(_) | SwError::Budget { .. } => DiagCode::E0330,
         _ => DiagCode::E0412,
     };
-    PassOutcome::Failed(
-        Diagnostic::error(
-            code,
-            match err {
-                SwError::Deadline | SwError::Exhausted(_) | SwError::Budget { .. } => format!(
-                    "Schrieffer–Wolff expansion of `{}`: {err} before the first order completed",
-                    node.label
-                ),
-                _ => format!("Schrieffer–Wolff expansion of `{}`: {err}", node.label),
-            },
-        )
-        .with_reasoning("T-SW", None, err.to_string())
-        .with_help(match err {
-            SwError::OrderLimit(_) => "use a total order of at most 200",
-            SwError::IrrationalSpectrum { .. } => {
-                "choose couplings of H₀ whose level differences are rational"
-            }
-            SwError::Budget { .. } => "lower the order or raise `max_terms`",
-            SwError::Deadline => "increase --wall-minutes or lower the requested order",
-            SwError::Exhausted(_) => "raise the session budget or lower the requested order",
-            _ => "see the premises of T-SW",
-        }),
+    Diagnostic::error(
+        code,
+        match err {
+            SwError::Deadline | SwError::Exhausted(_) | SwError::Budget { .. } => format!(
+                "Schrieffer–Wolff expansion of `{label}`: {err} before the first order completed"
+            ),
+            _ => format!("Schrieffer–Wolff expansion of `{label}`: {err}"),
+        },
     )
+    .with_reasoning("T-SW", None, err.to_string())
+    .with_help(match err {
+        SwError::OrderLimit(_) => "use a total order of at most 200",
+        SwError::IrrationalSpectrum { .. } => {
+            "choose couplings of H₀ whose level differences are rational"
+        }
+        SwError::Budget { .. } => "lower the order or raise `max_terms`",
+        SwError::Deadline => "increase --wall-minutes or lower the requested order",
+        SwError::Exhausted(_) => "raise the session budget or lower the requested order",
+        _ => "see the premises of T-SW",
+    })
+}
+
+fn sw_failure(node: &mut PassNode, err: &SwError) -> PassOutcome {
+    node.state = NodeState::Failed;
+    PassOutcome::Failed(sw_diagnostic(node.label.as_str(), err))
 }
 
 /// The CPU time and the resident memory of the process against the session budget.
@@ -1655,6 +1668,6 @@ pub fn export_cluster(
             return Err("--cluster selects a linked cluster on a periodic lattice".into());
         }
     };
-    let effective = expand_finite(&bare, None)?;
+    let effective = expand_finite(&bare, None).map_err(|d| d.message)?;
     Ok((bare, effective))
 }

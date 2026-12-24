@@ -6,6 +6,7 @@
 //! inputs: the result of an action is a function of the source, the session state before
 //! it, and the action.
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,8 @@ pub struct ReplayHeader {
     pub source: String,
     pub source_sha256: String,
     pub session_budget: SessionBudget,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub data_files: BTreeMap<String, String>,
 }
 
 impl ReplayHeader {
@@ -33,7 +36,13 @@ impl ReplayHeader {
             source: source.to_string(),
             source_sha256: sha256_hex(source.as_bytes()),
             session_budget,
+            data_files: BTreeMap::new(),
         }
+    }
+
+    pub fn with_data_files(mut self, data_files: BTreeMap<String, String>) -> Self {
+        self.data_files = data_files;
+        self
     }
 }
 

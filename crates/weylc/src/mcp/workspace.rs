@@ -9,6 +9,8 @@ enum Workspace {
     Load {
         files: BTreeMap<String, String>,
         active: Option<String>,
+        #[serde(default)]
+        data_files: BTreeMap<String, String>,
     },
     Select {
         name: String,
@@ -32,6 +34,8 @@ struct Run {
     overrides: PlanOverrides,
     #[serde(default)]
     targets: Vec<String>,
+    #[serde(default)]
+    data_files: BTreeMap<String, String>,
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -98,6 +102,29 @@ fn parse<T: serde::de::DeserializeOwned>(args: &Value) -> Result<T, String> {
     serde_json::from_value(args.clone()).map_err(|e| e.to_string())
 }
 
+pub(super) fn bundle_data_files(
+    files: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let mut out = BTreeMap::new();
+    for (name, content) in files {
+        let key = crate::data_compare::normalize_data_path(name)?;
+        if out.contains_key(&key) {
+            return Err(format!(
+                "conflicting data file entries normalize to `{key}`"
+            ));
+        }
+        out.insert(key, content.as_bytes().to_vec());
+    }
+    Ok(out)
+}
+
+pub(super) fn export_data_files(files: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, String> {
+    files
+        .iter()
+        .filter_map(|(k, v)| Some((k.clone(), String::from_utf8(v.clone()).ok()?)))
+        .collect()
+}
+
 impl McpSession {
     fn select(&mut self, name: String) -> Result<(), String> {
         if self.source_name == name {
@@ -137,7 +164,11 @@ impl McpSession {
         match parse(args)? {
             Workspace::List => {}
             Workspace::Select { name } => self.select(name)?,
-            Workspace::Load { files, active } => {
+            Workspace::Load {
+                files,
+                active,
+                data_files,
+            } => {
                 if let Some(name) = &active
                     && !files.contains_key(name)
                     && !self.files.contains_key(name)
@@ -145,16 +176,46 @@ impl McpSession {
                 {
                     return Err(format!("unknown input {name}"));
                 }
+                let bundled = bundle_data_files(&data_files)?;
+                if !bundled.is_empty() && files.is_empty() {
+                    if !self.runs.is_empty() || self.log.is_some() {
+                        return Err(format!(
+                            "cannot modify data_files of `{}` after actions or logging have started",
+                            self.source_name
+                        ));
+                    }
+                    for existing in self.files.values() {
+                        if !existing.runs.is_empty() || existing.log.is_some() {
+                            return Err(format!(
+                                "cannot modify data_files of `{}` after actions or logging have started",
+                                existing.source_name
+                            ));
+                        }
+                    }
+                }
                 let mut pending = BTreeMap::new();
                 for (name, source) in files {
                     if name.is_empty() || name == self.source_name || self.files.contains_key(&name)
                     {
                         return Err(format!("empty or duplicate input name {name}"));
                     }
-                    let session = Self::new(&name, &source, self.budget.clone()).map_err(|d| {
-                        CompileSession::from_source(&name, &source).render_diagnostics(&d)
-                    })?;
+                    let mut session =
+                        Self::new(&name, &source, self.budget.clone()).map_err(|d| {
+                            CompileSession::from_source(&name, &source).render_diagnostics(&d)
+                        })?;
+                    session.compile.data_files = self.compile.data_files.clone();
+                    session.compile.data_files.extend(bundled.clone());
                     pending.insert(name, session);
+                }
+                if !bundled.is_empty() {
+                    if self.runs.is_empty() && self.log.is_none() {
+                        self.compile.data_files.extend(bundled.clone());
+                    }
+                    for existing in self.files.values_mut() {
+                        if existing.runs.is_empty() && existing.log.is_none() {
+                            existing.compile.data_files.extend(bundled.clone());
+                        }
+                    }
                 }
                 self.files.extend(pending);
                 if let Some(name) = active {
@@ -163,7 +224,8 @@ impl McpSession {
             }
             Workspace::Log => {
                 let header =
-                    ReplayHeader::new(&self.source_name, &self.source, self.budget.clone());
+                    ReplayHeader::new(&self.source_name, &self.source, self.budget.clone())
+                        .with_data_files(export_data_files(&self.compile.data_files));
                 let mut bytes = vec![];
                 {
                     let mut writer =
@@ -231,9 +293,11 @@ fn execute(name: &str, args: &Value, budget: SessionBudget) -> Result<Value, Str
                 name,
                 overrides,
                 targets,
+                data_files,
             } = parse(args)?;
-            let compiler =
+            let mut compiler =
                 CompileSession::from_source(name.as_deref().unwrap_or("input.weyl"), &source);
+            compiler.data_files = bundle_data_files(&data_files)?;
             let (_, graph) = match compiler.lower_sir() {
                 Ok(lowered) => lowered,
                 Err(errors) => return Ok(result_document("standalone", &Err(errors))),

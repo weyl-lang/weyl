@@ -342,6 +342,7 @@ pub use infer::{Inference, InferredParameter};
 use infer::{STARTS, infer};
 use model_compare::weigh;
 pub use model_compare::{ModelComparison, WeighedPrediction};
+pub(crate) use predict::normalize_data_path;
 use predict::*;
 use stats::*;
 pub use stats::{parse_rows, tail, upper_gamma};
