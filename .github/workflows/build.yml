@@ -38,16 +38,40 @@ jobs:
           set -o pipefail
           cargo +stable metadata --locked --no-deps --format-version 1 |
             jq -r --rawfile paths "$RUNNER_TEMP/changes" '
-              .workspace_root as $root | .packages[] |
-              (.manifest_path | ltrimstr($root + "/") | rtrimstr("Cargo.toml")) as $dir |
-              select(any($paths | split("\n")[]; startswith($dir))) | .name
+              .workspace_root as $root
+              | ([.workspace_members[]] | map({(.): true}) | add) as $ws_ids
+              | [.packages[] | select($ws_ids[.id])] as $ws_pkgs
+              | ($ws_pkgs | map({(.name): true}) | add) as $ws_names
+              | ($paths | split("\n") | map(select(length > 0))) as $changed
+              | (
+                  if any($changed[]; . == "Cargo.toml" or . == "Cargo.lock") then
+                    $ws_pkgs | map(.name)
+                  else
+                    [
+                      $ws_pkgs[]
+                      | (.manifest_path | ltrimstr($root + "/") | rtrimstr("Cargo.toml")) as $dir
+                      | select(any($changed[]; startswith($dir)))
+                      | .name
+                    ]
+                    + (if any($changed[]; startswith("lean/")) then ["weyl-lean", "weylc"] else [] end)
+                  end
+                ) as $direct
+              | ($ws_pkgs | map({key: .name, value: [.dependencies[] | select($ws_names[.name]) | .name]}) | from_entries) as $deps
+              | {set: (($direct | map({(.): true}) | add) // {}), done: false}
+              | until(
+                  .done;
+                  .set as $cur
+                  | [ $ws_pkgs[].name | select(($cur[.] | not) and any($deps[.][]; $cur[.])) ] as $added
+                  | if ($added | length) == 0 then
+                      .done = true
+                    else
+                      .set += ($added | map({(.): true}) | add)
+                    end
+                )
+              | .set | keys[]
             ' > "$RUNNER_TEMP/packages"
-          if grep -q '^lean/' "$RUNNER_TEMP/changes"; then
-            echo weyl-lean >> "$RUNNER_TEMP/packages"
-          fi
-          sort -u -o "$RUNNER_TEMP/packages" "$RUNNER_TEMP/packages"
           if [[ -s "$RUNNER_TEMP/packages" ]]; then echo "rust=true" >> "$GITHUB_OUTPUT"; fi
-          if grep -qx weyl-lean "$RUNNER_TEMP/packages"; then echo "lean=true" >> "$GITHUB_OUTPUT"; fi
+          if grep -Eq '^(weyl-lean|weylc)$' "$RUNNER_TEMP/packages"; then echo "lean=true" >> "$GITHUB_OUTPUT"; fi
 
       - name: Free disk space
         if: steps.affected.outputs.rust == 'true'
@@ -60,27 +84,9 @@ jobs:
         if: steps.affected.outputs.rust == 'true'
         run: |
           rustup update stable --no-self-update
-          # The `mlir` feature's native-artifact tests drive mlir-opt, mlir-translate and
-          # clang; Toolchain::discover finds them under /usr/lib/llvm-<N>/bin.
-          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-snapshot.gpg
-          echo "deb [signed-by=/usr/share/keyrings/llvm-snapshot.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" | sudo tee /etc/apt/sources.list.d/llvm-23.list
           sudo apt-get update
-          # libmlir-23-dev and llvm-23-dev: the `melior` feature's in-process MLIR; ARPACK,
-          # HDF5 and CSDP: weyl-ffi's `arpack` and `hdf5` features and the SDP cross-check.
-          sudo apt-get install -y --no-install-recommends libeigen3-dev libclang-dev liblapack-dev libblas-dev python3-dev python3-numpy python3-scipy python3-venv clang-23 mlir-23-tools libmlir-23-dev llvm-23-dev libarpack2-dev libhdf5-dev coinor-csdp
-          /usr/lib/llvm-23/bin/mlir-opt --version
-          echo "MLIR_SYS_230_PREFIX=/usr/lib/llvm-23" >> "$GITHUB_ENV"
-          echo "TABLEGEN_230_PREFIX=/usr/lib/llvm-23" >> "$GITHUB_ENV"
+          sudo apt-get install -y --no-install-recommends libeigen3-dev libclang-dev liblapack-dev libblas-dev python3-dev python3-numpy python3-scipy python3-venv libhdf5-dev coinor-csdp msolve
           echo "WEYL_CSDP=$(command -v csdp)" >> "$GITHUB_ENV"
-
-      # The `onnx` feature loads ONNX Runtime 1.23 at run time; Ubuntu 24.04 does not
-      # package it.
-      - name: Install ONNX Runtime
-        if: steps.affected.outputs.rust == 'true'
-        run: |
-          mkdir -p "$RUNNER_TEMP/onnxruntime"
-          curl -fsSL https://github.com/microsoft/onnxruntime/releases/download/v1.23.2/onnxruntime-linux-x64-1.23.2.tgz | tar -xz -C "$RUNNER_TEMP/onnxruntime" --strip-components=1
-          echo "ORT_DYLIB_PATH=$RUNNER_TEMP/onnxruntime/lib/libonnxruntime.so" >> "$GITHUB_ENV"
 
       # The `itensor` feature links a built ITensor v3 tree.
       - name: Restore ITensor build
@@ -164,7 +170,16 @@ jobs:
         if: steps.affected.outputs.rust == 'true'
         uses: mozilla-actions/sccache-action@v0.0.11
 
-      - name: Run affected package tests
+      - name: Check formatting, compiler layers, and syntax access
+        if: steps.affected.outputs.rust == 'true'
+        env:
+          RUSTC_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: "true"
+        run: |
+          cargo +stable fmt --all -- --check
+          cargo +stable run --locked -p xtask -- check-layers
+
+      - name: Lint and test affected packages
         if: steps.affected.outputs.rust == 'true'
         env:
           RUSTC_WRAPPER: sccache
@@ -173,4 +188,5 @@ jobs:
         run: |
           packages=()
           while read -r package; do packages+=(-p "$package"); done < "$RUNNER_TEMP/packages"
+          cargo +stable clippy --locked --all-targets --all-features "${packages[@]}" -- -D warnings
           cargo +stable test --locked --all-features "${packages[@]}"
