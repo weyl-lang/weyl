@@ -22,8 +22,15 @@ pub struct WeighedPrediction {
     pub p_data: f64,
     pub p_total: f64,
     pub largest_diagnostic: f64,
+    /// Number of free parameters fitted by generalized least squares before weighing.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub free_params: usize,
     /// The verdict of the data on this prediction alone.
     pub verdict: String,
+}
+
+fn is_zero_usize(n: &usize) -> bool {
+    *n == 0
 }
 
 /// Two predictions without free parameters weighed by one data set. The support for the
@@ -66,8 +73,33 @@ impl ModelComparison {
                 w.name, w.chi2_data, w.p_data, w.chi2_total, w.p_total, w.verdict
             )
         };
+        let aic = self.first.free_params > 0 || self.second.free_params > 0;
+        let metric = if aic {
+            format!(
+                "ΔAIC (second minus first, with 2k parameter penalty) is {:.3} with the uncertainty of the data and {:.3} with the theory diagnostics added; {} (threshold ΔAIC ≥ {:.0})",
+                self.support_data,
+                self.support_total,
+                match &self.preferred {
+                    Some(name) => format!("AIC prefers {name}"),
+                    None => "AIC prefers neither".to_string(),
+                },
+                self.threshold
+            )
+        } else {
+            format!(
+                "support for the first, −2 ln of the likelihood ratio, is {:.3} with the uncertainty of the data and {:.3} with the theory diagnostics added; {} at {}σ (a difference of {:.0})",
+                self.support_data,
+                self.support_total,
+                match &self.preferred {
+                    Some(name) => format!("the data prefer {name}"),
+                    None => "the data prefer neither".to_string(),
+                },
+                self.sigmas,
+                self.threshold
+            )
+        };
         format!(
-            "{} against {} with {} of {} ({} row(s) of {}, sha256 {}): {}; {}; support for the first, −2 ln of the likelihood ratio, is {:.3} with the uncertainty of the data and {:.3} with the theory diagnostics added; {} at {}σ (a difference of {:.0})",
+            "{} against {} with {} of {} ({} row(s) of {}, sha256 {}): {}; {}; {metric}",
             self.first.name,
             self.second.name,
             self.column,
@@ -77,14 +109,6 @@ impl ModelComparison {
             &self.sha256[..12],
             side(&self.first),
             side(&self.second),
-            self.support_data,
-            self.support_total,
-            match &self.preferred {
-                Some(name) => format!("the data prefer {name}"),
-                None => "the data prefer neither".to_string(),
-            },
-            self.sigmas,
-            self.threshold
         )
     }
 
@@ -140,20 +164,107 @@ pub(super) fn weigh(cx: &PassCx, p: &Params) -> Result<(ModelComparison, Err), U
     let mut trunc: Option<weyl_types::Trunc> = None;
     let mut largest_uncertainty = 0.0_f64;
     for (name, order) in [(p.target.as_str(), p.order), (rival, p.rival_order)] {
+        check_column_dim(cx, name, p)?;
         let (mut prediction, theory) = prediction(cx, name).map_err(missing)?;
         let available = prediction.top();
         if let Some(order) = order {
             prediction.truncate(order);
         }
-        let bound = bind(&prediction, &table, p, &[], &given)?;
-        let found = bound.residuals(&prediction, &[])?;
-        for (input, contribution) in given.iter_mut().zip(&found.contributions) {
+        let free: Vec<String> = prediction
+            .vars()
+            .iter()
+            .filter(|v| {
+                !table.names.iter().any(|c| c == *v)
+                    && !p.at.iter().any(|(k, _)| k == *v)
+                    && !given.iter().any(|g| g.parameter == **v)
+            })
+            .cloned()
+            .collect();
+        if free.len() > 5 {
+            return Err(unsupported(format!(
+                "`{name}` has {} free parameters (at most 5 supported in model comparison)",
+                free.len()
+            )));
+        }
+        if !free.is_empty() && table.rows.len() <= free.len() {
+            return Err(unsupported(format!(
+                "{} row(s) do not determine {} free parameter(s) of `{name}`",
+                table.rows.len(),
+                free.len()
+            )));
+        }
+        let bound = bind(&prediction, &table, p, &free, &given)?;
+        let (found_data, found_total) = if free.is_empty() {
+            let r = bound.residuals(&prediction, &[])?;
+            (r, None)
+        } else {
+            let minima = bound.minima(&prediction, free.len());
+            let starts: Vec<Vec<f64>> = minima.iter().map(|(x, _)| x.clone()).collect();
+            if starts.is_empty() {
+                return Err((
+                    InconclusiveCause::Arithmetic,
+                    format!("`{name}` is not finite at any starting value"),
+                ));
+            }
+            let (best_data, _) = bound
+                .minimize_objective(&starts, |x| {
+                    bound
+                        .residuals(&prediction, x)
+                        .ok()
+                        .map(|r| r.chi2_data + r.spread)
+                })
+                .ok_or((
+                    InconclusiveCause::Arithmetic,
+                    format!("`{name}` has no finite data likelihood optimum"),
+                ))?;
+            if !bound.identifiable(&prediction, &best_data) {
+                return Err((
+                    InconclusiveCause::Comparison,
+                    format!(
+                        "free parameter(s) {} of `{name}` are not identifiable from `{}` of `{}`",
+                        free.join(", "),
+                        p.column,
+                        p.dataset
+                    ),
+                ));
+            }
+            let r_data = bound.residuals(&prediction, &best_data)?;
+            let (best_total, _) = bound
+                .minimize_objective(&starts, |x| {
+                    bound
+                        .residuals(&prediction, x)
+                        .ok()
+                        .map(|r| r.chi2_total + r.widening)
+                })
+                .ok_or((
+                    InconclusiveCause::Arithmetic,
+                    format!("`{name}` has no finite widened likelihood optimum"),
+                ))?;
+            let r_total = bound.residuals(&prediction, &best_total)?;
+            (r_data, Some(r_total))
+        };
+        let (chi2_total, widening, largest_diagnostic, side_uncertainty) = match &found_total {
+            Some(rt) => (
+                rt.chi2_total,
+                rt.widening,
+                found_data.largest_diagnostic.max(rt.largest_diagnostic),
+                found_data.largest_uncertainty.max(rt.largest_uncertainty),
+            ),
+            None => (
+                found_data.chi2_total,
+                found_data.widening,
+                found_data.largest_diagnostic,
+                found_data.largest_uncertainty,
+            ),
+        };
+        for (input, contribution) in given.iter_mut().zip(&found_data.contributions) {
             input.contribution = input.contribution.max(*contribution);
         }
-        let p_data = upper_gamma(half, found.chi2_data / 2.0);
-        let p_total = upper_gamma(half, found.chi2_total / 2.0);
+        let dof_half = (table.rows.len() - free.len()) as f64 / 2.0;
+        let p_data = upper_gamma(dof_half, found_data.chi2_data / 2.0);
+        let p_total = upper_gamma(dof_half, chi2_total / 2.0);
         sides.push(WeighedPrediction {
-            spread: found.spread,
+            spread: found_data.spread,
             name: match order {
                 Some(order) => format!("{name} through order {order}"),
                 None => name.to_string(),
@@ -162,12 +273,13 @@ pub(super) fn weigh(cx: &PassCx, p: &Params) -> Result<(ModelComparison, Err), U
             extrapolated: matches!(prediction, Prediction::Number { .. }),
             order: prediction.top(),
             available,
-            chi2_data: found.chi2_data,
-            chi2_total: found.chi2_total,
-            widening: found.widening,
+            chi2_data: found_data.chi2_data,
+            chi2_total,
+            widening,
             p_data,
             p_total,
-            largest_diagnostic: found.largest_diagnostic,
+            largest_diagnostic,
+            free_params: free.len(),
             verdict: judge(p_data, p_total, level).to_string(),
         });
         epi = Some(match epi {
@@ -178,12 +290,16 @@ pub(super) fn weigh(cx: &PassCx, p: &Params) -> Result<(ModelComparison, Err), U
             Some(seen) => theory.trunc.join(&seen),
             None => theory.trunc,
         });
-        largest_uncertainty = largest_uncertainty.max(found.largest_uncertainty);
+        largest_uncertainty = largest_uncertainty.max(side_uncertainty);
     }
     let [first, second] = <[WeighedPrediction; 2]>::try_from(sides)
         .unwrap_or_else(|_| unreachable!("two predictions are weighed"));
-    let support_data = (second.chi2_data + second.spread) - (first.chi2_data + first.spread);
-    let support_total = (second.chi2_total + second.widening) - (first.chi2_total + first.widening);
+    let _ = half;
+    let penalty = |w: &WeighedPrediction| 2.0 * w.free_params as f64;
+    let support_data = (second.chi2_data + second.spread + penalty(&second))
+        - (first.chi2_data + first.spread + penalty(&first));
+    let support_total = (second.chi2_total + second.widening + penalty(&second))
+        - (first.chi2_total + first.widening + penalty(&first));
     let threshold = f64::from(p.sigmas).powi(2);
     let preferred = if support_data >= threshold && support_total >= threshold {
         Some(first.name.clone())

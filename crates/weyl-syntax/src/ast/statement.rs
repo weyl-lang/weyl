@@ -836,6 +836,16 @@ pub enum DefinitionBody {
         partner: Option<SmolStr>,
         of: SmolStr,
     },
+    /// `structure factor of M in H_eff`, or `structure factor of (M₁, M₂, …) in H_eff`.
+    StructureFactor {
+        observables: Vec<SmolStr>,
+        of: SmolStr,
+    },
+    /// `project H to S_z = M` or `project H to no double occupancy`.
+    Project {
+        operator: SmolStr,
+        constraint: ProjectionConstraint,
+    },
     /// `generator 1 of H³(G, U(1))`, or the trivial class `0 of H³(G, U(1))`.
     Cocycle {
         generator: Option<SmolStr>,
@@ -850,6 +860,66 @@ pub enum DefinitionBody {
     Circuit {
         layers: Vec<Vec<Term>>,
     },
+}
+
+/// Constraint of `project H to …`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProjectionConstraint {
+    NoDoubleOccupancy,
+    /// `S_z = M` or `Sᶻ = M`, storing `2M` so half-integer values are exact.
+    SpinZ {
+        two_m: i64,
+    },
+    /// `N = k` (total particle number).
+    ParticleNumber {
+        n: i64,
+    },
+    /// Any other constraint `O = v`.
+    Other {
+        operator: Term,
+        value: Term,
+    },
+}
+
+fn parse_half_int(term: &Term) -> Option<i64> {
+    let text: String = term.spelled().split_whitespace().collect();
+    let (neg, rest) = match text.strip_prefix('−').or_else(|| text.strip_prefix('-')) {
+        Some(r) => (true, r),
+        None => (false, text.as_str()),
+    };
+    let val = if let Some((num, den)) = rest.split_once('/') {
+        let n = num.parse::<i64>().ok()?;
+        let d = den.parse::<i64>().ok()?;
+        if d == 1 {
+            n.checked_mul(2)?
+        } else if d == 2 {
+            n
+        } else {
+            return None;
+        }
+    } else {
+        rest.parse::<i64>().ok()?.checked_mul(2)?
+    };
+    Some(if neg { -val } else { val })
+}
+
+fn projection_constraint(op: &Term, value: &Term) -> ProjectionConstraint {
+    let op_text: String = op.spelled().split_whitespace().collect();
+    if matches!(op_text.as_str(), "S_z" | "Sᶻ" | "Sz")
+        && let Some(two_m) = parse_half_int(value)
+    {
+        return ProjectionConstraint::SpinZ { two_m };
+    }
+    if op_text == "N"
+        && let Some(two_n) = parse_half_int(value)
+        && two_n % 2 == 0
+    {
+        return ProjectionConstraint::ParticleNumber { n: two_n / 2 };
+    }
+    ProjectionConstraint::Other {
+        operator: op.clone(),
+        value: value.clone(),
+    }
 }
 
 /// `[define] A_v [, O] ≔ BODY [for v ∈ vertices(Λ)]`.
@@ -892,6 +962,24 @@ pub fn definition(stmt: &SyntaxNode) -> Option<Definition> {
             partner: Some(partner.clone()),
             of: of.clone(),
         },
+        (SyntaxKind::StructureFactorDefinition, _, [observables @ .., of])
+            if !observables.is_empty() =>
+        {
+            DefinitionBody::StructureFactor {
+                observables: observables.to_vec(),
+                of: of.clone(),
+            }
+        }
+        (SyntaxKind::ProjectDefinition, [], [operator]) => DefinitionBody::Project {
+            operator: operator.clone(),
+            constraint: ProjectionConstraint::NoDoubleOccupancy,
+        },
+        (SyntaxKind::ProjectDefinition, [charge_op, value], [operator]) => {
+            DefinitionBody::Project {
+                operator: operator.clone(),
+                constraint: projection_constraint(&charge_op.term, &value.term),
+            }
+        }
         (SyntaxKind::CocycleDefinition, _, _) => DefinitionBody::Cocycle {
             generator: has(&production, "generator")
                 .then(|| node(&production, SyntaxKind::NumberLit).map(|n| spelled(&n)))

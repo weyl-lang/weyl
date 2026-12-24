@@ -320,6 +320,10 @@ pub struct DataComparison {
     pub inputs: Vec<EstimatedInput>,
     /// What the theory diagnostic is the size of.
     pub diagnostic: String,
+    /// Whether the comparison's theory error is backed by a certified bound rather than a
+    /// heuristic diagnostic.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bound_backed: bool,
     /// Whether the diagnostic comes from an extrapolation rather than a truncation.
     pub extrapolated: bool,
     /// The total order of the last terms the comparison used, and of the last terms the
@@ -401,6 +405,7 @@ fn judge(p_data: f64, p_total: f64, level: f64) -> &'static str {
 }
 
 fn compare(cx: &PassCx, p: &Params) -> Result<(DataComparison, Err), Undecided> {
+    check_column_dim(cx, &p.target, p)?;
     let (mut prediction, theory_err) = prediction(cx, &p.target).map_err(missing)?;
     let available = prediction.top();
     if let Some(order) = p.order {
@@ -418,7 +423,15 @@ fn compare(cx: &PassCx, p: &Params) -> Result<(DataComparison, Err), Undecided> 
     let p_data = upper_gamma(half, found.chi2_data / 2.0);
     let p_total = upper_gamma(half, found.chi2_total / 2.0);
     let extrapolated = matches!(prediction, Prediction::Number { .. });
-    let diagnostic = if extrapolated {
+    let certified_note = cx
+        .estimates
+        .iter()
+        .find(|e| e.name == p.target)
+        .and_then(|e| e.certified_bound.as_ref().map(|b| b.source.clone()));
+    let bound_backed = certified_note.is_some();
+    let diagnostic = if let Some(source) = certified_note {
+        format!("certified bound ({source})")
+    } else if extrapolated {
         "spread of the approximants".to_string()
     } else {
         format!(
@@ -446,6 +459,7 @@ fn compare(cx: &PassCx, p: &Params) -> Result<(DataComparison, Err), Undecided> 
             largest_uncertainty: found.largest_uncertainty,
             largest_diagnostic: found.largest_diagnostic,
             diagnostic,
+            bound_backed,
             extrapolated,
             order: prediction.top(),
             available,

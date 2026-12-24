@@ -11,7 +11,7 @@ use weyl_syntax::Span;
 pub use weyl_syntax::ast::claim::{Locus, LocusSign, LocusValue};
 pub use weyl_syntax::ast::statement::{
     Arithmetic, Equation, EstimateMethod, ExpansionMethod, Fallback, ModuloDecl, ModuloGenerator,
-    ParamKind, TheoremClaim, TheoremParam,
+    ParamKind, ProjectionConstraint, TheoremClaim, TheoremParam,
 };
 pub use weyl_syntax::ast::term::{Binder, Operator, Relation, Script, Term};
 pub use weyl_syntax::ast::{
@@ -454,9 +454,11 @@ pub enum GivenIdentity {
     FermionField {
         on_sites: SiteSet,
     },
-    /// Boson modes `a_i`, `a†_i` (`a : boson on vertices(Λ)`).
+    /// Boson modes `a_i`, `a†_i` (`a : boson on vertices(Λ) [with max occupation N]`).
     BosonField {
         on_sites: SiteSet,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_occupation: Option<u16>,
     },
     /// Majorana modes `γ_i = γ†_i` (`γ : Majorana on vertices(Λ)`).
     MajoranaField {
@@ -667,6 +669,16 @@ pub enum DefinitionForm {
         partner: Option<SmolStr>,
         of: SmolStr,
     },
+    /// `structure factor of M in H_eff` or `structure factor of (M₁, M₂, …) in H_eff`.
+    StructureFactor {
+        observables: Vec<SmolStr>,
+        of: SmolStr,
+    },
+    /// `project H to S_z = M` or `project H to no double occupancy`.
+    Project {
+        operator: SmolStr,
+        constraint: ProjectionConstraint,
+    },
     /// `generator 1 of H³(G, U(1))`.
     Cocycle {
         /// `None` for the trivial class `0 of H³(G, U(1))`.
@@ -876,6 +888,47 @@ impl DefinitionForm {
                     parts.extend([word("with"), name(partner)]);
                 }
                 parts.extend([word("in"), name(of)]);
+                Term::Construction(parts)
+            }
+            Self::StructureFactor { observables, of } => {
+                let mut parts = vec![word("structure"), word("factor"), word("of")];
+                for obs in observables {
+                    parts.push(name(obs));
+                }
+                parts.extend([word("in"), name(of)]);
+                Term::Construction(parts)
+            }
+            Self::Project {
+                operator,
+                constraint,
+            } => {
+                let mut parts = vec![word("project"), name(operator), word("to")];
+                match constraint {
+                    ProjectionConstraint::NoDoubleOccupancy => {
+                        parts.extend([word("no"), word("double"), word("occupancy")]);
+                    }
+                    ProjectionConstraint::SpinZ { two_m } => {
+                        let rhs = if two_m % 2 == 0 {
+                            format!("{}", two_m / 2)
+                        } else {
+                            format!("{two_m}/2")
+                        };
+                        parts.extend([word("Sᶻ"), word("="), Term::Number(SmolStr::new(rhs))]);
+                    }
+                    ProjectionConstraint::ParticleNumber { n } => {
+                        parts.extend([
+                            word("N"),
+                            word("="),
+                            Term::Number(SmolStr::new(n.to_string())),
+                        ]);
+                    }
+                    ProjectionConstraint::Other {
+                        operator: op,
+                        value,
+                    } => {
+                        parts.extend([op.clone(), word("="), value.clone()]);
+                    }
+                }
                 Term::Construction(parts)
             }
             Self::Cocycle {
@@ -1912,6 +1965,17 @@ pub fn definition_form(body: &ast::statement::DefinitionBody) -> DefinitionForm 
             observable: observable.clone(),
             partner: partner.clone(),
             of: of.clone(),
+        },
+        DefinitionBody::StructureFactor { observables, of } => DefinitionForm::StructureFactor {
+            observables: observables.clone(),
+            of: of.clone(),
+        },
+        DefinitionBody::Project {
+            operator,
+            constraint,
+        } => DefinitionForm::Project {
+            operator: operator.clone(),
+            constraint: constraint.clone(),
         },
         DefinitionBody::Cocycle {
             generator,

@@ -113,6 +113,16 @@ pub static DEFINE: &[Production] = &[
         parse: weight_definition,
     },
     Production {
+        kind: SyntaxKind::StructureFactorDefinition,
+        form: "S(q) ≔ structure factor of M in H_eff | S(q) ≔ structure factor of (M₁, M₂, …) in H_eff",
+        parse: structure_factor_definition,
+    },
+    Production {
+        kind: SyntaxKind::ProjectDefinition,
+        form: "H_p ≔ project H to S_z = M | H_p ≔ project H to no double occupancy",
+        parse: project_definition,
+    },
+    Production {
         kind: SyntaxKind::CocycleDefinition,
         form: "ω ≔ generator 1 of H³(G, U(1)) | ω ≔ 0 of H³(G, U(1))",
         parse: cocycle_definition,
@@ -952,6 +962,38 @@ fn weight_definition(p: &mut Phrase<'_, '_>) -> bool {
         && (!p.word("with") || p.name())
         && p.word("in")
         && p.name()
+}
+
+fn structure_factor_definition(p: &mut Phrase<'_, '_>) -> bool {
+    if !(definition_head(p) && p.words(&["structure", "factor", "of"])) {
+        return false;
+    }
+    if p.eat(TokenKind::LParen) {
+        if !p.name() {
+            return false;
+        }
+        while p.eat(TokenKind::Comma) {
+            if !p.name() {
+                return false;
+            }
+        }
+        if !p.eat(TokenKind::RParen) {
+            return false;
+        }
+    } else if !p.name() {
+        return false;
+    }
+    p.word("in") && p.name()
+}
+
+fn project_definition(p: &mut Phrase<'_, '_>) -> bool {
+    if !(definition_head(p) && p.word("project") && p.name() && p.word("to")) {
+        return false;
+    }
+    if p.words(&["no", "double", "occupancy"]) {
+        return true;
+    }
+    p.expr_before(&[TokenKind::Eq]) && p.eat(TokenKind::Eq) && p.expr_until(|_| false)
 }
 
 /// `H³(G, U(1))`.

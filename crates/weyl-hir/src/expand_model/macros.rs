@@ -57,7 +57,9 @@ fn collect_momentum_context(declared: &HirModule) -> (BTreeSet<SmolStr>, BTreeSe
             Item::Define(d)
                 if matches!(
                     d.form,
-                    DefinitionForm::Dispersion { .. } | DefinitionForm::Weight { .. }
+                    DefinitionForm::Dispersion { .. }
+                        | DefinitionForm::Weight { .. }
+                        | DefinitionForm::StructureFactor { .. }
                 ) =>
             {
                 dispersion_heads.insert(d.name.clone());

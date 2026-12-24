@@ -48,7 +48,7 @@ pub static GIVEN: &[Production] = &[
     },
     Production {
         kind: SyntaxKind::FieldDecl,
-        form: "fermion|boson|Majorana|qubit|spin-S|ℤ_N parafermion [on vertices(Λ)|edges(Λ)]",
+        form: "fermion|boson|Majorana|qubit|spin-S|ℤ_N parafermion [on vertices(Λ)|edges(Λ)] [with max occupation N]",
         parse: field,
     },
     Production {
@@ -526,6 +526,12 @@ fn field(p: &mut Phrase<'_, '_>) -> bool {
     if p.is_word("on") && !on_sites(p) {
         return false;
     }
+    if p.is_word("with")
+        && !(p.words(&["with", "max", "occupation"])
+            && p.node(SyntaxKind::NumberLit, |p| p.eat(TokenKind::Number)))
+    {
+        return false;
+    }
     while p.list_comma() {
         if !physical_clause(p) {
             return false;
@@ -568,6 +574,22 @@ fn subgroup(p: &mut Phrase<'_, '_>) -> bool {
     p.words(&["subgroup", "of"]) && p.name()
 }
 
+fn unit_expr(p: &mut Phrase<'_, '_>) -> bool {
+    if !p.eat(TokenKind::Ident) {
+        return false;
+    }
+    if !p.eat(TokenKind::Superscript) && p.eat(TokenKind::Caret) {
+        let _ = p.eat(TokenKind::Minus);
+        if !p.eat(TokenKind::Number) {
+            return false;
+        }
+    }
+    if p.eat(TokenKind::Slash) {
+        return p.eat(TokenKind::Ident);
+    }
+    true
+}
+
 fn data_column(p: &mut Phrase<'_, '_>) -> bool {
     p.node(SyntaxKind::DataColumn, |p| {
         if !p.name() {
@@ -577,7 +599,7 @@ fn data_column(p: &mut Phrase<'_, '_>) -> bool {
         if measured && !p.name() {
             return false;
         }
-        if p.word("in") && !p.node(SyntaxKind::Unit, |p| p.eat(TokenKind::Ident)) {
+        if p.word("in") && !p.node(SyntaxKind::Unit, unit_expr) {
             return false;
         }
         !p.is_word("with")

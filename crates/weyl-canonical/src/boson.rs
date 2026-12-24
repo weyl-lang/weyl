@@ -14,11 +14,13 @@ use crate::opalg::{Monomial, Poly};
 use crate::scalar::CRational;
 
 /// One mode's factor `(a†)^cre a^ann`, not both zero.
+/// When `max_occ > 0`, the mode is truncated to Fock states `|0⟩, …, |max_occ⟩`.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BoseFactor {
     pub mode: u32,
     pub cre: u16,
     pub ann: u16,
+    pub max_occ: u16,
 }
 
 /// A normal-ordered boson word.
@@ -28,11 +30,21 @@ pub struct BoseWord {
 }
 
 impl BoseWord {
-    /// `(a†_mode)^cre (a_mode)^ann`.
+    /// `(a†_mode)^cre (a_mode)^ann` in the untruncated CCR algebra.
     pub fn power(mode: u32, cre: u16, ann: u16) -> Self {
+        Self::power_truncated(mode, cre, ann, 0)
+    }
+
+    /// `(a†_mode)^cre (a_mode)^ann`, truncated to `0..=max_occ` when `max_occ > 0`.
+    pub fn power_truncated(mode: u32, cre: u16, ann: u16, max_occ: u16) -> Self {
         let mut factors = SmallVec::new();
         if cre != 0 || ann != 0 {
-            factors.push(BoseFactor { mode, cre, ann });
+            factors.push(BoseFactor {
+                mode,
+                cre,
+                ann,
+                max_occ,
+            });
         }
         Self { factors }
     }
@@ -79,6 +91,68 @@ fn binomial(n: u16, k: u16) -> Rational {
     out
 }
 
+fn factorial_q(n: u16) -> Rational {
+    let mut out = Rational::one();
+    for j in 2..=n {
+        out = &out * &Rational::from_i64(i64::from(j));
+    }
+    out
+}
+
+/// Exact rational multiplication of `(a†)^p a^q · (a†)^r a^s` on the truncated Fock space
+/// `span{|0⟩, …, |n_max⟩}`, expressed in the normal-ordered basis `{(a†)^{p'} a^{q'}}`.
+///
+/// The square roots in the Fock matrix elements cancel identically between the product and
+/// the basis operators of the same charge change `Δ = (p − q) + (r − s)`, yielding a
+/// unit-diagonal lower-triangular rational system solved by forward substitution.
+fn mul_truncated_mode(l: BoseFactor, r: BoseFactor, n_max: u16) -> Vec<(u16, u16, Rational)> {
+    if l.cre > n_max || l.ann > n_max || r.cre > n_max || r.ann > n_max {
+        return Vec::new();
+    }
+    let delta = (i32::from(l.cre) - i32::from(l.ann)) + (i32::from(r.cre) - i32::from(r.ann));
+    let p0 = delta.max(0) as u16;
+    let q0 = (-delta).max(0) as u16;
+    let base = p0.max(q0);
+    if base > n_max {
+        return Vec::new();
+    }
+    let steps = (n_max - base) as usize;
+    let mut coeffs: Vec<Rational> = Vec::with_capacity(steps + 1);
+    for u in 0..=steps {
+        let u16_u = u as u16;
+        let n = q0 + u16_u;
+        let v = if n >= r.ann {
+            let rem_r = n - r.ann;
+            let m = rem_r.checked_add(r.cre);
+            if let Some(m) = m
+                && m <= n_max
+                && m >= l.ann
+                && m - l.ann + l.cre <= n_max
+            {
+                let denom = &factorial_q(rem_r) * &factorial_q(m - l.ann);
+                &factorial_q(m) / &denom
+            } else {
+                Rational::zero()
+            }
+        } else {
+            Rational::zero()
+        };
+        let mut c = v;
+        for (t, prev) in coeffs.iter().enumerate() {
+            if !prev.is_zero() {
+                c = &c - &(prev / &factorial_q((u - t) as u16));
+            }
+        }
+        coeffs.push(c);
+    }
+    coeffs
+        .into_iter()
+        .enumerate()
+        .filter(|(_, c)| !c.is_zero())
+        .map(|(u, c)| (p0 + u as u16, q0 + u as u16, c))
+        .collect()
+}
+
 impl Monomial for BoseWord {
     fn known_commuting(&self, rhs: &Self) -> bool {
         self.factors
@@ -90,6 +164,15 @@ impl Monomial for BoseWord {
     }
 
     fn mul_into(&self, rhs: &Self, out: &mut Vec<(Self, CRational)>) {
+        // Any factor exceeding its own occupation cutoff annihilates the word.
+        if self
+            .factors
+            .iter()
+            .chain(rhs.factors.iter())
+            .any(|f| f.max_occ > 0 && (f.cre > f.max_occ || f.ann > f.max_occ))
+        {
+            return;
+        }
         // Partial products over the merged mode list.
         let mut partial: Vec<(SmallVec<[BoseFactor; 4]>, Rational)> =
             vec![(SmallVec::new(), Rational::one())];
@@ -99,33 +182,58 @@ impl Monomial for BoseWord {
             let right = rhs.factors.get(j);
             match (left, right) {
                 (Some(l), Some(r)) if l.mode == r.mode => {
+                    let cap = match (l.max_occ, r.max_occ) {
+                        (0, c) | (c, 0) => c,
+                        (a, b) => a.min(b),
+                    };
                     let mut next = Vec::with_capacity(partial.len() * 2);
-                    let mut factorial = Rational::one();
-                    for k in 0..=l.ann.min(r.cre) {
-                        if k > 0 {
-                            factorial = &factorial * &Rational::from_i64(i64::from(k));
-                        }
-                        let weight = &(&factorial * &binomial(l.ann, k)) * &binomial(r.cre, k);
-                        let cre = l
-                            .cre
-                            .checked_add(r.cre - k)
-                            .expect("boson creation exponent overflow");
-                        let ann = (l.ann - k)
-                            .checked_add(r.ann)
-                            .expect("boson annihilation exponent overflow");
-                        for (factors, c) in &partial {
-                            let mut factors = factors.clone();
-                            if cre != 0 || ann != 0 {
-                                factors.push(BoseFactor {
-                                    mode: l.mode,
-                                    cre,
-                                    ann,
-                                });
+                    if cap > 0 {
+                        for (cre, ann, weight) in mul_truncated_mode(*l, *r, cap) {
+                            for (factors, c) in &partial {
+                                let mut factors = factors.clone();
+                                if cre != 0 || ann != 0 {
+                                    factors.push(BoseFactor {
+                                        mode: l.mode,
+                                        cre,
+                                        ann,
+                                        max_occ: cap,
+                                    });
+                                }
+                                next.push((factors, c * &weight));
                             }
-                            next.push((factors, c * &weight));
+                        }
+                    } else {
+                        let mut factorial = Rational::one();
+                        for k in 0..=l.ann.min(r.cre) {
+                            if k > 0 {
+                                factorial = &factorial * &Rational::from_i64(i64::from(k));
+                            }
+                            let weight = &(&factorial * &binomial(l.ann, k)) * &binomial(r.cre, k);
+                            let cre = l
+                                .cre
+                                .checked_add(r.cre - k)
+                                .expect("boson creation exponent overflow");
+                            let ann = (l.ann - k)
+                                .checked_add(r.ann)
+                                .expect("boson annihilation exponent overflow");
+                            for (factors, c) in &partial {
+                                let mut factors = factors.clone();
+                                if cre != 0 || ann != 0 {
+                                    factors.push(BoseFactor {
+                                        mode: l.mode,
+                                        cre,
+                                        ann,
+                                        max_occ: 0,
+                                    });
+                                }
+                                next.push((factors, c * &weight));
+                            }
                         }
                     }
                     partial = next;
+                    if partial.is_empty() {
+                        return;
+                    }
                     i += 1;
                     j += 1;
                 }
@@ -159,6 +267,7 @@ impl Monomial for BoseWord {
                 mode: f.mode,
                 cre: f.ann,
                 ann: f.cre,
+                max_occ: f.max_occ,
             })
             .collect();
         out.push((Self { factors }, CRational::one()));
@@ -313,6 +422,49 @@ mod tests {
                 y.adjoint().mul(&x.adjoint()),
                 "case {case}"
             );
+        }
+    }
+
+    #[test]
+    fn truncated_boson_algebra_is_exact_associative_and_hermitian() {
+        // Hard-core boson (max_occ = 1): a a† = 1 - a†a, (a†)^2 = 0.
+        let ad1 = BosePoly::monomial(BoseWord::power_truncated(0, 1, 0, 1), CRational::one());
+        let a1 = BosePoly::monomial(BoseWord::power_truncated(0, 0, 1, 1), CRational::one());
+        let n1 = ad1.mul(&a1);
+        assert_eq!(a1.mul(&ad1), BosePoly::scalar(CRational::one()).sub(&n1));
+        assert!(ad1.mul(&ad1).is_zero());
+        assert!(a1.mul(&a1).is_zero());
+
+        // max_occ = 2: a a† = 1 + a†a - (3/2)(a†)^2 a^2, (a†)^3 = 0, and exact associativity
+        // across all 9 basis monomials (a†)^p a^q (0 <= p, q <= 2).
+        let ad2 = BosePoly::monomial(BoseWord::power_truncated(0, 1, 0, 2), CRational::one());
+        let a2 = BosePoly::monomial(BoseWord::power_truncated(0, 0, 1, 2), CRational::one());
+        let expected_aa_dag = BosePoly::scalar(CRational::one())
+            .add(&BosePoly::monomial(
+                BoseWord::power_truncated(0, 1, 1, 2),
+                CRational::one(),
+            ))
+            .add(&BosePoly::monomial(
+                BoseWord::power_truncated(0, 2, 2, 2),
+                CRational::real(Rational::new_i64(-3, 2).unwrap()),
+            ));
+        assert_eq!(a2.mul(&ad2), expected_aa_dag);
+        assert!(ad2.mul(&ad2).mul(&ad2).is_zero());
+
+        let basis: Vec<BosePoly> = (0..=2u16)
+            .flat_map(|p| {
+                (0..=2u16).map(move |q| {
+                    BosePoly::monomial(BoseWord::power_truncated(0, p, q, 2), CRational::one())
+                })
+            })
+            .collect();
+        for x in &basis {
+            for y in &basis {
+                assert_eq!(x.mul(y).adjoint(), y.adjoint().mul(&x.adjoint()));
+                for z in &basis {
+                    assert_eq!(x.mul(y).mul(z), x.mul(&y.mul(z)));
+                }
+            }
         }
     }
 }

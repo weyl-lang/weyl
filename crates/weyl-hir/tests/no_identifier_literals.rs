@@ -26,8 +26,8 @@ const LIBRARY: &[&str] = &[
     "X", "Y", "Z", "Γ", "G", "Gamma", "½", "sites", "edges", "cells", "gauge", "dual", "stack",
     "local", "exact", "E", "P", "I", "C3z", "3z", "C6z", "6z", "C2z", "2z", "C2x", "2x", "C2p",
     "C2y", "2y", "C4z", "4z", "C2xy", "C3", "C3111", "mx", "my", "mz", "mxy", "Ts", "Tr", "ℏ",
-    "eV", "meV", "μeV", "µeV", "ueV", "rad", "deg", "hbar", "h_bar", "c", "q_e", "k_B", "kB",
-    "k_b", "log", "tan", "sinh", "cosh",
+    "eV", "meV", "μeV", "µeV", "ueV", "K", "THz", "GHz", "rad", "deg", "rlu", "hbar", "h_bar", "c",
+    "q_e", "k_B", "kB", "k_b", "log", "tan", "sinh", "cosh",
 ];
 
 /// Words only `weylc` meets: the library's gates and modular data, and the host

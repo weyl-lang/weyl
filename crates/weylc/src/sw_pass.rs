@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use weyl_canonical::{CRational, FermiPoly, OperatorAlgebra};
 use weyl_hir::{
     EffectiveHamiltonian, FermiSwModel, NodeState, PassNode, ReducedForm, fermi_poly as to_poly,
-    fermi_terms, format_fermi_terms, mixed_poly, mixed_terms,
+    fermi_terms, format_fermi_terms, mixed_poly_with_bose_caps, mixed_terms,
 };
 use weyl_mcp::{OracleTelemetry, TelemetryRecord};
 use weyl_num::Rational;
@@ -608,7 +608,9 @@ fn fermi_effective(
 
 /// `None` when a term names a spin or a weight the cluster does not declare.
 fn mixed_problem(model: &FermiSwModel) -> Option<SwProblem<weyl_hir::MixedWord>> {
-    let poly = |terms: &[weyl_hir::FermiTerm]| mixed_poly(terms, &model.spins);
+    let poly = |terms: &[weyl_hir::FermiTerm]| {
+        mixed_poly_with_bose_caps(terms, &model.spins, &model.bose_max_occ)
+    };
     Some(SwProblem {
         h0: poly(&model.h0)?,
         perturbations: model
@@ -890,11 +892,16 @@ fn one_particle_series(
         .into_iter()
         .filter(|w| w.operator == model.name)
         .collect();
+    let struct_factors: Vec<_> = weyl_hir::query::structure_factors(&cx.hir)
+        .into_iter()
+        .filter(|s| s.operator == model.name)
+        .collect();
     let Some(asked) = dispersions
         .first()
         .map(|d| &d.name)
         .or(densities.first().map(|d| &d.name))
         .or(weights.first().map(|w| &w.name))
+        .or(struct_factors.first().map(|s| &s.name))
     else {
         return Ok(());
     };
@@ -1029,6 +1036,120 @@ fn one_particle_series(
                     format!("{}{suffix}", pt.name),
                     SeriesKind::WeightPoint {
                         weight: w.name.to_string(),
+                        momentum: match pt.momentum {
+                            Momentum::Zero => "0",
+                            Momentum::Pi => "π",
+                        }
+                        .to_string(),
+                        imaginary,
+                    },
+                    part,
+                ));
+            }
+        }
+    }
+    let cell_positions: Vec<[i32; 2]> = model
+        .host
+        .as_ref()
+        .and_then(|host| {
+            cx.hir.items.iter().find_map(|(_, item)| {
+                if let weyl_hir::Item::Given(g) = item
+                    && g.names.iter().any(|n| n == host)
+                    && let weyl_hir::GivenIdentity::Lattice(spec) = &g.identity
+                    && let Some(c) = &spec.cell
+                    && !c.positions.is_empty()
+                {
+                    Some(
+                        c.positions
+                            .iter()
+                            .map(|p| {
+                                [
+                                    p.first().copied().unwrap_or(0),
+                                    p.get(1).copied().unwrap_or(0),
+                                ]
+                            })
+                            .collect(),
+                    )
+                } else {
+                    None
+                }
+            })
+        })
+        .unwrap_or_default();
+    for sf in &struct_factors {
+        let dressed =
+            |name: &smol_str::SmolStr| probes.iter().find(|(n, _)| n == name).map(|(_, d)| d);
+        let mut ops = Vec::with_capacity(sf.observables.len());
+        for obs in &sf.observables {
+            if let Some(d) = dressed(obs) {
+                ops.push(d);
+            }
+        }
+        if ops.len() != sf.observables.len() {
+            continue;
+        }
+        let orders = ops.iter().map(|d| d.order as usize).min().unwrap_or(0) + 1;
+        let positions: Vec<[i32; 2]> = if cell_positions.len() == ops.len() {
+            cell_positions.clone()
+        } else {
+            vec![[0, 0]; ops.len()]
+        };
+        let mut combined: std::collections::BTreeMap<(i32, i32), Vec<weyl_canonical::CRational>> =
+            std::collections::BTreeMap::new();
+        for (a, left) in ops.iter().enumerate() {
+            for (b, right) in ops.iter().enumerate() {
+                let pair_table =
+                    weyl_series::sw_particle::one_particle_weight(cell, left, right)
+                        .map_err(|reason| format!("`{}` of `{}`: {reason}", sf.name, model.name))?;
+                let dr = [
+                    positions[a][0] - positions[b][0],
+                    positions[a][1] - positions[b][1],
+                ];
+                for (&(dx, dy), coeffs) in &pair_table {
+                    let shifted = (dx - dr[0], dy - dr[1]);
+                    let entry = combined
+                        .entry(shifted)
+                        .or_insert_with(|| vec![weyl_canonical::CRational::zero(); orders]);
+                    for (dst, src) in entry.iter_mut().zip(coeffs) {
+                        *dst = &*dst + src;
+                    }
+                }
+            }
+        }
+        combined
+            .entry((0, 0))
+            .or_insert_with(|| vec![weyl_canonical::CRational::zero(); orders]);
+        for (&(x, y), coeffs) in combined.iter().filter(|(d, _)| forward(&[d.0, d.1])) {
+            for (imaginary, part) in parts(coeffs) {
+                let Some(part) = part else { continue };
+                let suffix = if imaginary { ".im" } else { "" };
+                series.push((
+                    format!("{}.w[{}]{suffix}", sf.name, shift_index([x, y], planar)),
+                    SeriesKind::Weight {
+                        weight: sf.name.to_string(),
+                        delta: x,
+                        row: y,
+                        imaginary,
+                    },
+                    part,
+                ));
+            }
+        }
+        for pt in points.iter().filter(|pt| pt.function == sf.name) {
+            let mut coeffs = vec![weyl_canonical::CRational::zero(); orders];
+            for (&(x, y), part) in &combined {
+                let odd = pt.momentum == Momentum::Pi && (x + y).rem_euclid(2) == 1;
+                for (total, c) in coeffs.iter_mut().zip(part) {
+                    *total = if odd { &*total - c } else { &*total + c };
+                }
+            }
+            for (imaginary, part) in parts(&coeffs) {
+                let Some(part) = part else { continue };
+                let suffix = if imaginary { ".im" } else { "" };
+                series.push((
+                    format!("{}{suffix}", pt.name),
+                    SeriesKind::WeightPoint {
+                        weight: sf.name.to_string(),
                         momentum: match pt.momentum {
                             Momentum::Zero => "0",
                             Momentum::Pi => "π",

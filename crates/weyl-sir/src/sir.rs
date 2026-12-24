@@ -225,6 +225,12 @@ pub struct FermiSwModel {
     /// Readable name of each boson mode (`a_1`), indexed by boson mode number.
     #[serde(default)]
     pub bose_modes: Vec<SmolStr>,
+    /// Optional explicit occupation cutoff (`> 0`) per boson mode; `0` means untruncated.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bose_max_occ: Vec<u16>,
+    /// Name of the host lattice declaration this model lives on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<SmolStr>,
     /// The spins of the cluster, indexed by spin number.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spins: Vec<SpinSite>,
@@ -446,8 +452,23 @@ pub fn fermi_terms(poly: &FermiPoly) -> Vec<FermiTerm> {
 /// `None` when a term names a spin the cluster does not have or a weight outside its
 /// range.
 pub fn mixed_poly(terms: &[FermiTerm], spins: &[SpinSite]) -> Option<MixedPoly> {
+    mixed_poly_with_bose_caps(terms, spins, &[])
+}
+
+/// Convert SIR `FermiTerm`s into a `MixedPoly`, attaching per-mode boson occupation cutoffs.
+pub fn mixed_poly_with_bose_caps(
+    terms: &[FermiTerm],
+    spins: &[SpinSite],
+    bose_max_occ: &[u16],
+) -> Option<MixedPoly> {
     let mut out = MixedPoly::zero();
     for term in terms {
+        if term.bose.iter().any(|b| {
+            let cap = bose_max_occ.get(b.mode as usize).copied().unwrap_or(0);
+            cap > 0 && (b.create > cap || b.annihilate > cap)
+        }) {
+            continue;
+        }
         let fermi = fermi_poly(&[FermiTerm {
             bose: Vec::new(),
             spin: Vec::new(),
@@ -463,6 +484,7 @@ pub fn mixed_poly(terms: &[FermiTerm], spins: &[SpinSite]) -> Option<MixedPoly> 
             mode: b.mode,
             cre: b.create,
             ann: b.annihilate,
+            max_occ: bose_max_occ.get(b.mode as usize).copied().unwrap_or(0),
         }))
         .expect("boson factors of a term are on distinct modes");
         for (w, c) in fermi.terms() {

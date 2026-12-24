@@ -394,26 +394,47 @@ fn cell_order((x, y): Hop) -> (i32, i32) {
 
 /// The factors of a term grouped by cell in ascending cell order `(y, x)`, together with
 /// whether reordering its fermion operators into cell-grouped order flips the sign.
-fn by_cell(term: &FermiTerm, at: &CellModes) -> Result<(BTreeMap<Hop, Factors>, bool), String> {
+fn cell_strides(cell: &FermiSwModel) -> (u32, u32) {
+    let sites = cell.geometry.sites.max(1);
+    (
+        (cell.modes.len() as u32) / sites,
+        (cell.spins.len() as u32) / sites,
+    )
+}
+
+fn by_cell(
+    term: &FermiTerm,
+    at: &CellModes,
+    nf_per_site: u32,
+    ns_per_site: u32,
+) -> Result<(BTreeMap<Hop, Factors>, bool), String> {
     no_bosons(term)?;
     let mut cells: BTreeMap<Hop, Factors> = BTreeMap::new();
     let mut fermi_cells: Vec<(i32, i32)> =
         Vec::with_capacity(term.create.len() + term.annihilate.len());
     for &mode in &term.create {
-        let &(x, y, _, k) = at
+        let &(x, y, s, k) = at
             .fermion_at
             .get(mode as usize)
             .ok_or("the operator names a fermion mode outside its cells")?;
         fermi_cells.push(cell_order((x, y)));
-        cells.entry((x, y)).or_default().create.push(k);
+        cells
+            .entry((x, y))
+            .or_default()
+            .create
+            .push(s * nf_per_site + k);
     }
     for &mode in &term.annihilate {
-        let &(x, y, _, k) = at
+        let &(x, y, s, k) = at
             .fermion_at
             .get(mode as usize)
             .ok_or("the operator names a fermion mode outside its cells")?;
         fermi_cells.push(cell_order((x, y)));
-        cells.entry((x, y)).or_default().annihilate.push(k);
+        cells
+            .entry((x, y))
+            .or_default()
+            .annihilate
+            .push(s * nf_per_site + k);
     }
     // Stable sort inversion parity: sign from grouping fermion operators by cell order.
     let mut negative = false;
@@ -438,7 +459,7 @@ fn by_cell(term: &FermiTerm, at: &CellModes) -> Result<(BTreeMap<Hop, Factors>, 
         }
     }
     for power in &term.spin {
-        let &(x, y, _, k) = at
+        let &(x, y, s, k) = at
             .spin_at
             .get(power.spin as usize)
             .ok_or("the operator names a spin outside its cells")?;
@@ -446,7 +467,7 @@ fn by_cell(term: &FermiTerm, at: &CellModes) -> Result<(BTreeMap<Hop, Factors>, 
             .entry((x, y))
             .or_default()
             .spin
-            .push((k, power.shift, power.m2));
+            .push((s * ns_per_site + k, power.shift, power.m2));
     }
     Ok((cells, negative))
 }
@@ -474,6 +495,7 @@ fn amplitudes(
         d, n_fermi, p0, p1, ..
     } = levels_of(cell, dressed)?;
     let at = dressed.cell.as_ref().expect("checked by `levels_of`");
+    let (nf_per_site, ns_per_site) = cell_strides(cell);
     let mut cache: BTreeMap<Factors, (C, Matrix)> = BTreeMap::new();
     let mut out: BTreeMap<Hop, Vec<Matrix>> = BTreeMap::new();
     for (exponents, terms) in &dressed.terms {
@@ -482,7 +504,7 @@ fn amplitudes(
             continue;
         }
         for term in terms {
-            let (cells, group_neg) = by_cell(term, at)?;
+            let (cells, group_neg) = by_cell(term, at, nf_per_site, ns_per_site)?;
             for on in cells.values() {
                 if !cache.contains_key(on) {
                     let o = local(d, n_fermi, on)?;
@@ -607,6 +629,7 @@ pub fn one_particle_bands(
     );
     blocks.insert((0, 0), zero_series);
 
+    let (nf_per_site, ns_per_site) = cell_strides(cell);
     let mut cache: BTreeMap<Factors, Local> = BTreeMap::new();
     for (exponents, terms) in &effective.terms {
         let order = exponents.iter().map(|&e| e as usize).sum::<usize>();
@@ -616,7 +639,7 @@ pub fn one_particle_bands(
         let mut energy = C::zero();
         let mut order_blocks: BTreeMap<Hop, Matrix> = BTreeMap::new();
         for term in terms {
-            let (cells, group_neg) = by_cell(term, at)?;
+            let (cells, group_neg) = by_cell(term, at, nf_per_site, ns_per_site)?;
             for on in cells.values() {
                 if !cache.contains_key(on) {
                     let o = local(d, n_fermi, on)?;
@@ -778,6 +801,8 @@ mod tests {
             symmetry: None,
             spin: None,
             bose_modes: Vec::new(),
+            bose_max_occ: Vec::new(),
+            host: None,
             spins: Vec::new(),
             geometry: ClusterGeometry {
                 sites: 1,
@@ -870,6 +895,8 @@ mod tests {
             symmetry: None,
             spin: None,
             bose_modes: Vec::new(),
+            bose_max_occ: Vec::new(),
+            host: None,
             spins: Vec::new(),
             geometry: ClusterGeometry {
                 sites: 1,
@@ -987,6 +1014,8 @@ mod tests {
             },
             modes: vec!["c".into()],
             bose_modes: Vec::new(),
+            bose_max_occ: Vec::new(),
+            host: None,
             spins: vec![
                 weyl_sir::SpinSite {
                     name: "s0".into(),

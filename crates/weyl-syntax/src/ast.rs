@@ -467,6 +467,8 @@ pub struct Field {
     /// The `N` of a `ℤ_N` parafermion, when it is a whole number.
     pub order: Option<u32>,
     pub sites: Option<SiteSet>,
+    /// Optional explicit occupation cutoff `with max occupation N` on a boson field (raw literal).
+    pub max_occupation: Option<SmolStr>,
     pub clauses: Vec<PhysicalClause>,
 }
 
@@ -488,6 +490,7 @@ fn field(decl: &SyntaxNode) -> Field {
             .and_then(|n| numbered(&spelled(&n)))
             .and_then(|(_, order)| order),
         sites: sites(decl),
+        max_occupation: node(decl, SyntaxKind::NumberLit).map(|n| spelled(&n)),
         clauses: physical_clauses(decl),
     }
 }

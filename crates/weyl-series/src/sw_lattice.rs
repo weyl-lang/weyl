@@ -34,7 +34,8 @@ use weyl_canonical::CRational;
 use weyl_num::Rational;
 use weyl_sir::{
     BosePower, CellModes, ClusterGeometry, EffectiveHamiltonian, FermiSwModel, FermiTerm,
-    SpinPower, SpinRotations, SpinSite, SwLattice, fermi_poly, fermi_terms, mixed_poly,
+    SpinPower, SpinRotations, SpinSite, SwLattice, fermi_poly, fermi_terms,
+    mixed_poly_with_bose_caps,
 };
 
 /// A site of the infinite lattice: row, column and sublattice, in the order of the
@@ -686,11 +687,12 @@ impl<'a> Host<'a> {
             Ok(out)
         } else {
             let poly = |terms: &[FermiTerm]| {
-                mixed_poly(terms, &local_model.spins).ok_or_else(|| {
-                    LatticeError::Model(
-                        "internal: a bond-observable cluster names an undeclared spin".into(),
-                    )
-                })
+                mixed_poly_with_bose_caps(terms, &local_model.spins, &local_model.bose_max_occ)
+                    .ok_or_else(|| {
+                        LatticeError::Model(
+                            "internal: a bond-observable cluster names an undeclared spin".into(),
+                        )
+                    })
             };
             let mut gen_poly = BTreeMap::new();
             for (e, op) in generator {
@@ -914,6 +916,20 @@ impl<'a> Host<'a> {
             symmetry: None,
             spin,
             bose_modes: names(&self.model.bose_modes, self.nb),
+            host: self.model.host.clone(),
+            bose_max_occ: if self.model.bose_max_occ.is_empty() {
+                Vec::new()
+            } else {
+                (0..sites.len())
+                    .flat_map(|_| {
+                        self.model
+                            .bose_max_occ
+                            .iter()
+                            .take(self.nb as usize)
+                            .copied()
+                    })
+                    .collect()
+            },
             spins: sites
                 .iter()
                 .flat_map(|&p| {
@@ -1127,7 +1143,7 @@ fn expand(model: &FermiSwModel, opts: &SwOptions) -> Result<Expanded, LatticeErr
         });
     }
     let poly = |terms: &[FermiTerm]| {
-        mixed_poly(terms, &model.spins).ok_or_else(|| {
+        mixed_poly_with_bose_caps(terms, &model.spins, &model.bose_max_occ).ok_or_else(|| {
             LatticeError::Model(
                 "internal: a cluster model names a spin or a weight it does not declare".into(),
             )
@@ -1878,23 +1894,27 @@ pub fn expand_lattice(
             Some((m, effective))
         })
         .collect();
-    let cell = clusters
-        .iter()
-        .find(|c| lattice.per_cell == 1 && c.sites.len() == 1)
-        .map(|c| {
-            let mut cell = host.restricted(&c.sites);
-            if let Some(c) = host.h0.get(&Word::default()) {
-                cell.h0.push(FermiTerm {
-                    re: c.re.clone(),
-                    im: c.im.clone(),
-                    create: Vec::new(),
-                    annihilate: Vec::new(),
-                    bose: Vec::new(),
-                    spin: Vec::new(),
-                });
-            }
-            cell
-        });
+    let h0_in_cell = host.h0.keys().all(|w| {
+        let sites = w.sites();
+        sites
+            .first()
+            .is_none_or(|&(y, x, _)| sites.iter().all(|&(y2, x2, _)| (y2, x2) == (y, x)))
+    });
+    let cell = h0_in_cell.then(|| {
+        let sites: Vec<Pos> = (0..lattice.per_cell).map(|s| (0, 0, s)).collect();
+        let mut cell = host.restricted(&sites);
+        if let Some(c) = host.h0.get(&Word::default()) {
+            cell.h0.push(FermiTerm {
+                re: c.re.clone(),
+                im: c.im.clone(),
+                create: Vec::new(),
+                annihilate: Vec::new(),
+                bose: Vec::new(),
+                spin: Vec::new(),
+            });
+        }
+        cell
+    });
     Ok(LatticeExpansion {
         effective,
         clusters: finite,
@@ -1938,6 +1958,8 @@ mod tests {
             symmetry: None,
             spin: None,
             bose_modes: Vec::new(),
+            bose_max_occ: Vec::new(),
+            host: None,
             spins: Vec::new(),
             geometry: ClusterGeometry {
                 sites: 4,

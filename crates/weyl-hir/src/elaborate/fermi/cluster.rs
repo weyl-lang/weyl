@@ -14,6 +14,8 @@ pub(in crate::elaborate) struct Cluster {
     pub(super) species: Vec<SmolStr>,
     /// Boson fields, in declaration order: boson mode `site0·|bosons| + b`.
     pub(super) bosons: Vec<SmolStr>,
+    /// Explicit max occupation per boson field (`0` = untruncated).
+    pub(super) boson_caps: Vec<u16>,
     /// The fields of `species` that are Majorana: `γ = c + c†` on the mode.
     majoranas: Vec<SmolStr>,
     /// Spin and qubit fields with `2S`, in declaration order: spin `site0·|spins| + s`.
@@ -118,6 +120,7 @@ impl Cluster {
             n_sites,
             species: species.to_vec(),
             bosons: bosons.to_vec(),
+            boson_caps: vec![0; bosons.len()],
             majoranas: Vec::new(),
             spins: Vec::new(),
             bonds: Vec::new(),
@@ -189,6 +192,7 @@ impl Cluster {
             n_sites,
             species: species.to_vec(),
             bosons: bosons.to_vec(),
+            boson_caps: vec![0; bosons.len()],
             majoranas: Vec::new(),
             spins: Vec::new(),
             bonds: Vec::new(),
@@ -289,15 +293,26 @@ impl Cluster {
         .ok()
     }
 
-    /// The boson mode of `field` at the 1-based site `site`.
-    fn boson_mode(&self, field: &SmolStr, site: i64) -> Option<u32> {
-        let b = self.bosons.iter().position(|x| x == field)? as i64;
-        u32::try_from(
+    /// The boson mode of `field` at the 1-based site `site`, with its explicit occupation cap (`0` = untruncated).
+    fn boson_mode(&self, field: &SmolStr, site: i64) -> Option<(u32, u16)> {
+        let b = self.bosons.iter().position(|x| x == field)?;
+        let cap = self.boson_caps.get(b).copied().unwrap_or(0);
+        let mode = u32::try_from(
             self.site0(site)?
                 .checked_mul(i64::try_from(self.bosons.len()).ok()?)?
-                .checked_add(b)?,
+                .checked_add(b as i64)?,
         )
-        .ok()
+        .ok()?;
+        Some((mode, cap))
+    }
+
+    fn boson_max_occ(&self) -> Vec<u16> {
+        if self.boson_caps.iter().all(|&c| c == 0) {
+            return Vec::new();
+        }
+        (1..=self.n_sites)
+            .flat_map(|_| self.boson_caps.iter().copied())
+            .collect()
     }
 
     /// The spin of `field` at the 1-based site `site`, with `2S` and whether the field is
@@ -418,12 +433,13 @@ fn terms_of(poly: &SymFermi) -> Result<Vec<crate::sir::FermiTerm>, String> {
         .collect()
 }
 
-/// The largest number of boson operators in a term.
-fn bose_operators(poly: &SymFermi) -> u32 {
+/// The largest number of uncapped (`max_occ == 0`) boson operators in a term.
+fn uncapped_bose_operators(poly: &SymFermi) -> u32 {
     poly.terms()
         .map(|(Tensor(_, Tensor(_, Tensor(bose, _))), _)| {
             bose.factors()
                 .iter()
+                .filter(|f| f.max_occ == 0)
                 .map(|f| u32::from(f.cre) + u32::from(f.ann))
                 .sum()
         })
@@ -458,12 +474,12 @@ fn transfer_is_unbounded(h0: &SymFermi, v: &SymFermi) -> bool {
     if !occupation_diagonal(h0) {
         return false;
     }
-    let degree = bose_operators(v);
+    let degree = uncapped_bose_operators(v);
     let mut x = v.clone();
     for _ in 0..=degree / 2 {
         x = h0.commutator(&x);
     }
-    bose_operators(&x) > degree
+    uncapped_bose_operators(&x) > degree
 }
 
 impl Elaborator {
@@ -621,7 +637,7 @@ impl Elaborator {
                     }
                 } else if cluster.bosons.contains(generator) {
                     match cluster.boson_mode(generator, at) {
-                        Some(mode) => bose(BoseWord::power(mode, 0, 1)),
+                        Some((mode, cap)) => bose(BoseWord::power_truncated(mode, 0, 1, cap)),
                         None if boundary => SymFermi::zero(),
                         None => return Err(format!("site {at} is not on the cluster")),
                     }
@@ -765,6 +781,11 @@ impl Elaborator {
                 total
             }
             Expr::Ref { name, indices, .. } if indices.is_empty() => {
+                if let Some((op_name, constraint)) = self.projected_defs.get(name) {
+                    let h = self.resolve_named_op_nf(op_name, cluster, table, d)?;
+                    let p = self.projector_nf(constraint, cluster)?;
+                    return within_nf(p.mul(&h)).ok_or_else(|| OVER_BUDGET.to_owned());
+                }
                 let Some(&body) = self.define_exprs.get(name) else {
                     return self.effective_nf(name, cluster, table);
                 };
@@ -839,8 +860,9 @@ impl Elaborator {
             .clone()
             .map_err(|d| d.message)?;
         let lift = |terms: &[crate::sir::FermiTerm]| {
-            let poly = crate::sir::mixed_poly(terms, &model.spins)
-                .ok_or_else(|| format!("`{name}` names a spin its cluster does not have"))?;
+            let poly =
+                crate::sir::mixed_poly_with_bose_caps(terms, &model.spins, &model.bose_max_occ)
+                    .ok_or_else(|| format!("`{name}` names a spin its cluster does not have"))?;
             Ok::<_, String>(SymFermi::from_terms(poly.terms().map(
                 |(Tensor(fermi, Tensor(bose, spin)), c)| {
                     let word = Tensor(
@@ -862,6 +884,312 @@ impl Elaborator {
             total = within_nf(total.add(&term)).ok_or(OVER_BUDGET)?;
         }
         Ok(total)
+    }
+
+    fn resolve_named_op_nf(
+        &self,
+        name: &SmolStr,
+        cluster: &Cluster,
+        table: &mut ModeTable,
+        depth: u32,
+    ) -> Result<SymFermi, String> {
+        if let Some((inner_op, constraint)) = self.projected_defs.get(name) {
+            let h = self.resolve_named_op_nf(inner_op, cluster, table, depth + 1)?;
+            let p = self.projector_nf(constraint, cluster)?;
+            return within_nf(p.mul(&h)).ok_or_else(|| OVER_BUDGET.to_owned());
+        }
+        if let Some(&body) = self.define_exprs.get(name) {
+            self.cluster_nf(body, &mut Vec::new(), cluster, table, depth + 1)
+        } else {
+            self.effective_nf(name, cluster, table)
+        }
+    }
+
+    fn doublet_pairs(&self, cluster: &Cluster) -> Option<Vec<(u32, u32)>> {
+        for (group, _, _) in &self.spin_rotations {
+            if let Some(Ok(doublets)) = self.spin_doublets(group, cluster) {
+                return Some(doublets.0);
+            }
+        }
+        if cluster.species.len() == 2 && cluster.majoranas.is_empty() {
+            let mut pairs = Vec::with_capacity(cluster.n_sites as usize);
+            for site in 1..=cluster.n_sites {
+                let u = cluster.mode(&cluster.species[0], site)?;
+                let d = cluster.mode(&cluster.species[1], site)?;
+                pairs.push((u, d));
+            }
+            return Some(pairs);
+        }
+        None
+    }
+
+    /// Construct the exact normal-form projector `P` (`P² = P = P†`) for a declared
+    /// constraint on `cluster`.
+    fn projector_nf(
+        &self,
+        constraint: &crate::hir::ProjectionConstraint,
+        cluster: &Cluster,
+    ) -> Result<SymFermi, String> {
+        use crate::hir::ProjectionConstraint;
+        let num_fermi = |m: u32| -> SymFermi {
+            let c_dag = fermi(FermiWord::create(m));
+            let c = fermi(FermiWord::annihilate(m));
+            c_dag.mul(&c)
+        };
+        let lagrange = |op: &SymFermi,
+                        spec: &std::collections::BTreeSet<i64>,
+                        target: i64|
+         -> Result<SymFermi, String> {
+            let mut proj = scalar(CRational::one());
+            for &k in spec {
+                if k == target {
+                    continue;
+                }
+                let inv = weyl_num::Rational::new_i64(1, target - k).expect("distinct eigenvalues");
+                let factor = op
+                    .sub(&scalar(CRational::from_i64(k)))
+                    .scale(&CRational::real(inv));
+                proj = within_nf(proj.mul(&factor)).ok_or_else(|| OVER_BUDGET.to_owned())?;
+            }
+            Ok(proj)
+        };
+        match constraint {
+            ProjectionConstraint::NoDoubleOccupancy => {
+                let pairs = self.doublet_pairs(cluster).ok_or_else(|| {
+                    "no spin doublet declared on the cluster for `no double occupancy`".to_owned()
+                })?;
+                let one = scalar(CRational::one());
+                let mut proj = one.clone();
+                for (u, d) in pairs {
+                    let docc = num_fermi(u).mul(&num_fermi(d));
+                    let factor = one.sub(&docc);
+                    proj = within_nf(proj.mul(&factor)).ok_or_else(|| OVER_BUDGET.to_owned())?;
+                }
+                Ok(proj)
+            }
+            ProjectionConstraint::SpinZ { two_m } => {
+                let mut z_op = SymFermi::zero();
+                let mut spec: std::collections::BTreeSet<i64> = [0].into_iter().collect();
+                let mut convolve = |vals: &[i64]| {
+                    let mut next = std::collections::BTreeSet::new();
+                    for &s in &spec {
+                        for &v in vals {
+                            next.insert(s + v);
+                        }
+                    }
+                    spec = next;
+                };
+                if let Some(pairs) = self.doublet_pairs(cluster) {
+                    for (u, d) in pairs {
+                        z_op = z_op.add(&num_fermi(u).sub(&num_fermi(d)));
+                        convolve(&[-1, 0, 1]);
+                    }
+                }
+                for site in 1..=cluster.n_sites {
+                    for (field, _, _) in &cluster.spins {
+                        let base = field.split('#').next().unwrap_or(field.as_str());
+                        if self.module.spaces.contains_key(base)
+                            || matches!(
+                                self.species_of(base),
+                                Some(Species::Parafermion(_) | Species::Finite)
+                            )
+                        {
+                            continue;
+                        }
+                        if let Some((idx, two_s, _)) = cluster.spin(field, site) {
+                            let sz2 = spin(&SpinPoly::spin(
+                                idx,
+                                two_s,
+                                weyl_canonical::SpinComponent::Z,
+                            ))
+                            .scale(&CRational::from_i64(2));
+                            z_op = z_op.add(&sz2);
+                            let mut vals = Vec::new();
+                            let mut m = -i64::from(two_s);
+                            while m <= i64::from(two_s) {
+                                vals.push(m);
+                                m += 2;
+                            }
+                            convolve(&vals);
+                        }
+                    }
+                }
+                if z_op.is_zero() {
+                    return Err("no spin or spin-doublet field on the cluster for `S_z`".into());
+                }
+                if !spec.contains(two_m) {
+                    return Err(format!(
+                        "projected value 2 S_z = {two_m} is outside the cluster spectrum {spec:?}"
+                    ));
+                }
+                lagrange(&z_op, &spec, *two_m)
+            }
+            ProjectionConstraint::ParticleNumber { n } => {
+                let mut modes = Vec::new();
+                for site in 1..=cluster.n_sites {
+                    for field in &cluster.species {
+                        if cluster.majoranas.contains(field) {
+                            continue;
+                        }
+                        if let Some(m) = cluster.mode(field, site) {
+                            modes.push(m);
+                        }
+                    }
+                }
+                let n_modes = modes.len() as i64;
+                if n_modes == 0 {
+                    return Err("no complex fermion field on the cluster for `N`".into());
+                }
+                if *n < 0 || *n > n_modes {
+                    return Err(format!(
+                        "particle number N = {n} is outside 0..={n_modes} on this cluster"
+                    ));
+                }
+                let mut num = SymFermi::zero();
+                for m in modes {
+                    num = num.add(&num_fermi(m));
+                }
+                let spec: std::collections::BTreeSet<i64> = (0..=n_modes).collect();
+                lagrange(&num, &spec, *n)
+            }
+            ProjectionConstraint::Other { .. } => Err(
+                "unsupported projection constraint; supported constraints are `S_z = M`, `N = k`, and `no double occupancy`".into(),
+            ),
+        }
+    }
+
+    /// Type-check `define name ≔ project operator to constraint`: build the exact cluster
+    /// projector `P`, verify `[operator, P] = 0` (exact subspace preservation), and register
+    /// `name` as a projected operator usable in downstream claims and expansions.
+    pub(in crate::elaborate) fn check_projection(
+        &mut self,
+        name: &SmolStr,
+        operator: &SmolStr,
+        constraint: &crate::hir::ProjectionConstraint,
+        body_id: ExprId,
+        span: weyl_syntax::Span,
+    ) {
+        use weyl_syntax::{DiagCode, Diagnostic};
+        let fail = |code: DiagCode, msg: String, label: &str, help: &str| {
+            let mut d = Diagnostic::error(code, msg)
+                .with_primary_label(span, label)
+                .with_reasoning("T-Project", Some(span), label.to_owned());
+            if !help.is_empty() {
+                d = d.with_help(help);
+            }
+            d
+        };
+        let Some(input_ty) = self.module.types.named_types.get(operator).cloned() else {
+            self.diagnostics.push(fail(
+                DiagCode::E0101,
+                format!("`{name}`: projected operator `{operator}` is not defined"),
+                "undefined operator",
+                "",
+            ));
+            return;
+        };
+        if input_ty.ty.outside_operators() {
+            self.diagnostics.push(fail(
+                DiagCode::E0101,
+                format!("`{name}`: `{operator}` is not an operator"),
+                "expected an operator",
+                "",
+            ));
+            return;
+        }
+        // Follow chained `project` definitions back to the underlying expression or SW roots.
+        let mut root_op = operator;
+        let mut hops = 0usize;
+        while let Some((inner, _)) = self.projected_defs.get(root_op) {
+            root_op = inner;
+            hops += 1;
+            if hops > 64 {
+                break;
+            }
+        }
+        let roots: Vec<ExprId> = if let Some(&(t, a)) = self.expansion_roots.get(root_op) {
+            vec![t, a]
+        } else if let Some(&expr_id) = self.define_exprs.get(root_op) {
+            vec![expr_id]
+        } else {
+            Vec::new()
+        };
+        let cluster = match self.cluster_in(&roots, None) {
+            Ok(c) if c.lattice.is_none() => c,
+            Ok(_) => {
+                self.diagnostics.push(fail(
+                    DiagCode::E0412,
+                    format!("`{name}`: `project` requires a finite cluster"),
+                    "finite cluster required",
+                    "declare a finite cluster such as `open chain of 2 sites`",
+                ));
+                return;
+            }
+            Err(why) => {
+                self.diagnostics.push(fail(
+                    DiagCode::E0412,
+                    format!("`{name}`: {why}"),
+                    "no cluster normal form",
+                    "",
+                ));
+                return;
+            }
+        };
+        if let Err(why) = cluster.check_modes() {
+            self.diagnostics.push(fail(
+                DiagCode::E0412,
+                format!("`{name}`: {why}"),
+                "cluster exceeds exact check budget",
+                "",
+            ));
+            return;
+        }
+        let mut table = ModeTable::default();
+        let h = match self.resolve_named_op_nf(operator, &cluster, &mut table, 0) {
+            Ok(h) => h,
+            Err(msg) => {
+                let reported_by_host = self
+                    .effective
+                    .borrow()
+                    .values()
+                    .any(|res| matches!(res, Err(diag) if diag.message == msg));
+                if !reported_by_host {
+                    self.diagnostics.push(fail(
+                        DiagCode::E0412,
+                        format!("`{name}`: cannot evaluate `{operator}` on the cluster: {msg}"),
+                        "cannot evaluate operator",
+                        "",
+                    ));
+                }
+                return;
+            }
+        };
+        let p = match self.projector_nf(constraint, &cluster) {
+            Ok(p) => p,
+            Err(msg) => {
+                self.diagnostics.push(fail(
+                    DiagCode::E0412,
+                    format!("`{name}`: {msg}"),
+                    "invalid projection constraint",
+                    "",
+                ));
+                return;
+            }
+        };
+        if !h.commutator(&p).is_zero() {
+            self.diagnostics.push(fail(
+                DiagCode::E0305,
+                format!(
+                    "`{name}`: operator `{operator}` does not preserve the projected subspace"
+                ),
+                "subspace not preserved",
+                "ensure the operator commutes with the constraint projector, or apply `integrate out` before projecting",
+            ));
+            return;
+        }
+        self.projected_defs
+            .insert(name.clone(), (operator.clone(), constraint.clone()));
+        self.module.types.set_expr(body_id, input_ty);
     }
 
     /// `expand X ≔ SW of H around H₀ to O(…)`: check the premises of the expansion
@@ -1314,6 +1642,8 @@ impl Elaborator {
             higher,
             order,
             bose_modes: cluster.boson_names(),
+            bose_max_occ: cluster.boson_max_occ(),
+            host: Some(cluster.host.clone()),
             spins: cluster.spin_sites(),
             geometry: cluster.geometry(),
             lattice: cluster.lattice,
@@ -1422,7 +1752,7 @@ impl Elaborator {
         self.module.items.iter().any(|(_, item)| match item {
             crate::hir::Item::Given(g) => match &g.identity {
                 G::FermionField { on_sites }
-                | G::BosonField { on_sites }
+                | G::BosonField { on_sites, .. }
                 | G::MajoranaField { on_sites }
                 | G::SpaceField { on_sites, .. }
                 | G::SpinField { on_sites, .. }
@@ -1485,7 +1815,7 @@ impl Elaborator {
                     use crate::hir::GivenIdentity as G;
                     let on_sites = match &g.identity {
                         G::FermionField { on_sites }
-                        | G::BosonField { on_sites }
+                        | G::BosonField { on_sites, .. }
                         | G::MajoranaField { on_sites }
                         | G::SpaceField { on_sites, .. }
                         | G::SpinField { on_sites, .. }
@@ -1524,7 +1854,7 @@ impl Elaborator {
             let Item::Given(g) = item else { continue };
             let on_sites = match &g.identity {
                 G::FermionField { on_sites }
-                | G::BosonField { on_sites }
+                | G::BosonField { on_sites, .. }
                 | G::MajoranaField { on_sites }
                 | G::SpaceField { on_sites, .. }
                 | G::SpinField { on_sites, .. }
@@ -1590,6 +1920,7 @@ impl Elaborator {
         }
         let mut fields = Vec::new();
         let mut lattices = HashMap::new();
+        let mut boson_caps = HashMap::new();
         for (_, item) in self.module.items.iter() {
             let Item::Given(g) = item else { continue };
             for name in &g.names {
@@ -1599,6 +1930,13 @@ impl Elaborator {
                         continue;
                     }
                     G::QubitField { on_sites, .. } => (Kind::Spin(1, true), on_sites),
+                    G::BosonField {
+                        on_sites,
+                        max_occupation,
+                    } => {
+                        boson_caps.insert(name.clone(), max_occupation.unwrap_or(0));
+                        (Kind::Boson, on_sites)
+                    }
                     identity => {
                         let Some((species, sites)) = Species::field(identity) else {
                             continue;
@@ -1651,6 +1989,10 @@ impl Elaborator {
             .or_else(|| Cluster::host_box(spec, side?, &fermions, &bosons))
             .ok_or_else(|| format!("lattice {host} needs finite site counts and bond translations to enumerate the cluster"))?;
         cluster.host = host.clone();
+        cluster.boson_caps = bosons
+            .iter()
+            .map(|b| boson_caps.get(b).copied().unwrap_or(0))
+            .collect();
         cluster.majoranas = on_host(&|k| k == Kind::Majorana);
         for &(field, kind, ref h) in &fields {
             if h != host {

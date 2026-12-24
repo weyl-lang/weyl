@@ -7,10 +7,7 @@ pub(super) type Terms = Vec<(Vec<u32>, f64)>;
 #[derive(Clone)]
 pub(super) enum Prediction {
     /// A polynomial in `vars`, as `(exponents, coefficient)`.
-    Series {
-        vars: Vec<String>,
-        terms: Terms,
-    },
+    Series { vars: Vec<String>, terms: Terms },
     /// `t_0 + 2 Σ_δ (Re t_δ cos k·δ + Im t_δ sin k·δ)` with each `t_δ` a polynomial in
     /// `vars`: the sum runs over one displacement of each pair `±δ`, and `t_{−δ}` is the
     /// conjugate of `t_δ`. A displacement counts cells along the two translations of the
@@ -25,6 +22,9 @@ pub(super) enum Prediction {
     Number {
         value: f64,
         spread: f64,
+        /// When `Some(r)`, `r` is a deterministic certified error radius (`value ± r`)
+        /// shared across all rows rather than an independent per-row Gaussian variance.
+        bound: Option<f64>,
     },
 }
 
@@ -139,7 +139,7 @@ impl Prediction {
                 });
                 (all, last.abs())
             }
-            Self::Number { value, spread } => (*value, *spread),
+            Self::Number { value, spread, .. } => (*value, *spread),
         }
     }
 
@@ -191,6 +191,7 @@ pub(super) fn prediction(cx: &PassCx, target: &str) -> Result<(Prediction, Err),
             Prediction::Number {
                 value: estimate.value,
                 spread: estimate.spread,
+                bound: estimate.certified_bound.as_ref().map(|b| b.bound),
             },
             estimate.err.clone(),
         ));
@@ -435,33 +436,134 @@ pub(super) fn correlated(cx: &PassCx, file: &str, rows: usize) -> Result<Correla
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ColumnDim {
+    Angle,
+    Energy,
+    EnergyPerCell,
+    Dimensionless,
+}
+
 pub(super) fn angular_scale(unit: &str) -> Option<f64> {
     match unit {
         "rad" => Some(1.),
         "deg" => Some(std::f64::consts::PI / 180.),
+        "rlu" => Some(2.0 * std::f64::consts::PI),
         _ => None,
     }
+}
+
+fn energy_scale_ev(unit: &str) -> Option<(f64, bool)> {
+    let (base, per_cell) = if let Some(b) = unit
+        .strip_suffix("/atom")
+        .or_else(|| unit.strip_suffix("/site"))
+        .or_else(|| unit.strip_suffix("/cell"))
+    {
+        (b, true)
+    } else {
+        (unit, false)
+    };
+    let ev = match base {
+        "eV" => 1.0,
+        "meV" => 1e-3,
+        "μeV" | "µeV" | "ueV" => 1e-6,
+        "K" => 8.617_333_262e-5,
+        "THz" => 4.135_667_696e-3,
+        "GHz" => 4.135_667_696e-6,
+        "cm⁻¹" | "cm^-1" => 1.239_841_984e-4,
+        _ => return None,
+    };
+    Some((ev, per_cell))
+}
+
+pub(super) fn unit_dim(unit: &str) -> Option<ColumnDim> {
+    if angular_scale(unit).is_some() {
+        return Some(ColumnDim::Angle);
+    }
+    energy_scale_ev(unit).map(|(_, per_cell)| {
+        if per_cell {
+            ColumnDim::EnergyPerCell
+        } else {
+            ColumnDim::Energy
+        }
+    })
+}
+
+/// Infer the expected physical dimension of a target observable from its series kind.
+pub(super) fn target_dim(cx: &PassCx, target: &str) -> Option<ColumnDim> {
+    for s in cx.series.iter().filter(|s| s.slice.is_none()) {
+        if s.name == target {
+            return Some(match &s.kind {
+                SeriesKind::VacuumDensity { .. } => ColumnDim::EnergyPerCell,
+                SeriesKind::EndpointEnergy { .. }
+                | SeriesKind::DispersionPoint { .. }
+                | SeriesKind::Hopping { .. } => ColumnDim::Energy,
+                SeriesKind::Weight { .. } | SeriesKind::WeightPoint { .. } => {
+                    ColumnDim::Dimensionless
+                }
+            });
+        }
+        match &s.kind {
+            SeriesKind::Hopping { dispersion, .. } if dispersion == target => {
+                return Some(ColumnDim::Energy);
+            }
+            SeriesKind::Weight { weight, .. } if weight == target => {
+                return Some(ColumnDim::Dimensionless);
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 pub(super) fn column_scale(name: &str, unit: &str, units: &[String]) -> Result<f64, Undecided> {
     if let Some(factor) = angular_scale(unit) {
         return Ok(factor);
     }
-    let energy = |u: &str| match u {
-        "eV" => Some(1.),
-        "meV" => Some(1e-3),
-        "μeV" | "µeV" | "ueV" => Some(1e-6),
-        _ => None,
-    };
-    let source = energy(unit)
-        .ok_or_else(|| unsupported(format!("unsupported energy unit {unit} for {name}")))?;
-    let scales: Vec<_> = units.iter().filter_map(|u| energy(u)).collect();
+    let (source, _) = energy_scale_ev(unit)
+        .ok_or_else(|| unsupported(format!("unsupported unit `{unit}` for {name}")))?;
+    let scales: Vec<_> = units
+        .iter()
+        .filter_map(|u| energy_scale_ev(u).map(|(ev, _)| ev))
+        .collect();
     let [target] = scales.as_slice() else {
         return Err(unsupported(format!(
             "declare one energy scale in units for {name} ({unit})"
         )));
     };
     Ok(source / target)
+}
+
+pub(super) fn check_column_dim(cx: &PassCx, target: &str, p: &Params) -> Result<(), Undecided> {
+    let Some(expected) = target_dim(cx, target) else {
+        return Ok(());
+    };
+    let Some(col) = p.columns.iter().find(|c| c.name == p.column) else {
+        return Ok(());
+    };
+    let Some(unit) = col.unit.as_deref() else {
+        return Ok(());
+    };
+    let Some(actual) = unit_dim(unit) else {
+        return Ok(());
+    };
+    let compatible = matches!(
+        (expected, actual),
+        (ColumnDim::Energy, ColumnDim::Energy)
+            | (
+                ColumnDim::EnergyPerCell,
+                ColumnDim::Energy | ColumnDim::EnergyPerCell
+            )
+            | (ColumnDim::Angle, ColumnDim::Angle)
+            | (ColumnDim::Dimensionless, ColumnDim::Dimensionless)
+    );
+    if !compatible {
+        return Err(unsupported(format!(
+            "column `{}` of `{}` has unit `{unit}`, which does not match the dimension of `{target}`",
+            p.column, p.dataset
+        )));
+    }
+    Ok(())
 }
 
 pub(super) fn load(cx: &PassCx, p: &Params) -> Result<Table, Undecided> {
@@ -753,6 +855,60 @@ impl Bound<'_> {
         prediction: &Prediction,
         theta: &[f64],
     ) -> Result<Residuals, Undecided> {
+        // For a single scalar prediction backed by a deterministic certified error radius
+        // `R` (`value ± R`), profile `χ²(μ) = (y − μ·1)ᵀ C⁻¹ (y − μ·1)` over the shared
+        // admissible interval `μ ∈ [value − R, value + R]` instead of treating `R` as
+        // independent per-row Gaussian noise.
+        if let Prediction::Number {
+            value,
+            bound: Some(radius),
+            ..
+        } = *prediction
+        {
+            let mut pulls_raw = Vec::with_capacity(self.rows.len());
+            let mut inv_sigma = Vec::with_capacity(self.rows.len());
+            let mut largest_uncertainty = 0.0_f64;
+            let mut worst_row = 0usize;
+            let mut worst_pull = 0.0_f64;
+            for (index, row) in self.rows.iter().enumerate() {
+                let sigma = row[self.uncertainty];
+                let pull = (row[self.measured] - value) / sigma;
+                if !pull.is_finite() {
+                    return Err((
+                        InconclusiveCause::Arithmetic,
+                        format!("residual is not finite at row {}", index + 1),
+                    ));
+                }
+                pulls_raw.push(pull);
+                inv_sigma.push(1.0 / sigma);
+                largest_uncertainty = largest_uncertainty.max(sigma);
+                if pull.abs() > worst_pull.abs() {
+                    (worst_row, worst_pull) = (index + 1, pull);
+                }
+            }
+            let p = self.whiten(pulls_raw);
+            let u = self.whiten(inv_sigma);
+            let chi2_data: f64 = p.iter().map(|x| x * x).sum();
+            let uu: f64 = u.iter().map(|x| x * x).sum();
+            let pu: f64 = p.iter().zip(&u).map(|(a, b)| a * b).sum();
+            let delta = if uu > 0.0 {
+                (pu / uu).clamp(-radius, radius)
+            } else {
+                0.0
+            };
+            let chi2_total: f64 = p.iter().zip(&u).map(|(a, b)| (a - delta * b).powi(2)).sum();
+            return Ok(Residuals {
+                chi2_data,
+                chi2_total,
+                widening: 0.0,
+                spread: 0.0,
+                largest_uncertainty,
+                largest_diagnostic: radius,
+                contributions: vec![0.0; self.given.len()],
+                worst_row,
+                worst_pull,
+            });
+        }
         let top = prediction.top();
         let mut out = Residuals {
             chi2_data: 0.0,
@@ -1010,6 +1166,83 @@ impl Bound<'_> {
             .collect();
         let vector = slopes.iter().map(|a| dot(a, &pulls)).collect();
         (matrix, vector)
+    }
+
+    /// Whether every free parameter in `theta` is locally identifiable (the Gauss–Newton
+    /// normal matrix `JᵀJ` is strictly positive definite with scale-relative Cholesky pivots).
+    pub(super) fn identifiable(&self, prediction: &Prediction, theta: &[f64]) -> bool {
+        if theta.is_empty() {
+            return true;
+        }
+        let (matrix, _) = self.normal(prediction, theta);
+        let max_diag = matrix
+            .iter()
+            .enumerate()
+            .map(|(i, row)| row[i])
+            .fold(0.0_f64, f64::max);
+        if !max_diag.is_finite() || max_diag <= 1e-12 {
+            return false;
+        }
+        let tol = 1e-10 * max_diag;
+        if matrix
+            .iter()
+            .enumerate()
+            .any(|(i, row)| !row[i].is_finite() || row[i] <= tol)
+        {
+            return false;
+        }
+        let Some(factor) = cholesky(&matrix) else {
+            return false;
+        };
+        factor
+            .iter()
+            .enumerate()
+            .all(|(i, row)| row[i].is_finite() && row[i] * row[i] > tol)
+    }
+
+    /// Coordinate pattern-search optimization of a general smooth objective `obj(theta)`
+    /// (such as `chi2_data + spread` or `chi2_total + widening`), seeded from `starts`.
+    pub(super) fn minimize_objective(
+        &self,
+        starts: &[Vec<f64>],
+        obj: impl Fn(&[f64]) -> Option<f64>,
+    ) -> Option<(Vec<f64>, f64)> {
+        let mut best: Option<(Vec<f64>, f64)> = None;
+        for start in starts {
+            let Some(mut val) = obj(start) else {
+                continue;
+            };
+            if !val.is_finite() {
+                continue;
+            }
+            let mut x = start.clone();
+            let mut step = 0.25_f64;
+            while step >= 1e-9 {
+                let mut improved = false;
+                for j in 0..x.len() {
+                    let base = x[j];
+                    for dir in [-1.0, 1.0] {
+                        x[j] = base + dir * step;
+                        if let Some(cand) = obj(&x)
+                            && cand.is_finite()
+                            && cand < val - 1e-14
+                        {
+                            val = cand;
+                            improved = true;
+                            break;
+                        }
+                        x[j] = base;
+                    }
+                }
+                if !improved {
+                    step *= 0.5;
+                }
+            }
+            if best.as_ref().is_none_or(|(_, b)| val < *b) {
+                best = Some((x, val));
+            }
+        }
+        best
     }
 
     /// A local minimum of χ² reached from `start` by damped Gauss–Newton steps, with the

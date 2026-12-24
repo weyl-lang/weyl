@@ -435,12 +435,34 @@ impl Elaborator {
             );
         }
         match field.species {
-            Some(ast::Species::Boson) => (
-                Kind::Algebra,
-                GivenIdentity::BosonField {
-                    on_sites: written.unwrap_or_else(|| self.default_sites()),
-                },
-            ),
+            Some(ast::Species::Boson) => {
+                let max_occupation = match &field.max_occupation {
+                    None => None,
+                    Some(raw) => match raw.parse::<u16>() {
+                        Ok(n @ 1..=256) => Some(n),
+                        _ => {
+                            self.diagnostics.push(
+                                Diagnostic::error(
+                                    DiagCode::E0412,
+                                    format!(
+                                        "`{name}`: boson `max occupation {raw}` must be an integer between 1 and 256"
+                                    ),
+                                )
+                                .with_primary_label(span, "invalid occupation cutoff")
+                                .with_help("write e.g. `with max occupation 2`"),
+                            );
+                            None
+                        }
+                    },
+                };
+                (
+                    Kind::Algebra,
+                    GivenIdentity::BosonField {
+                        on_sites: written.unwrap_or_else(|| self.default_sites()),
+                        max_occupation,
+                    },
+                )
+            }
             Some(ast::Species::Majorana) => (
                 Kind::Algebra,
                 GivenIdentity::MajoranaField {

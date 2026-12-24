@@ -340,6 +340,7 @@ impl Elaborator {
             without_pcut: BTreeSet::new(),
             host,
             effective: Default::default(),
+            projected_defs: FxHashMap::default(),
             expansion_roots: Default::default(),
             expanded_models,
             file,
@@ -631,6 +632,8 @@ struct Elaborator {
     /// The effective Hamiltonians the host computed alongside their producing models, by
     /// the name of their expansion.
     effective: std::cell::RefCell<FxHashMap<SmolStr, CachedSw>>,
+    /// Definitions written `define H_p ≔ project H to …`, resolved on the cluster.
+    projected_defs: FxHashMap<SmolStr, (SmolStr, crate::hir::ProjectionConstraint)>,
     expanded_morphisms: BTreeMap<u32, TheoryMorphism>,
     expanded_models: Vec<SmolStr>,
     file: FileId,
@@ -1423,22 +1426,39 @@ impl Elaborator {
                 Expr::Written(decl_clone.form.written()),
                 stmt.span(self.file),
             );
-            // Dispersion is derived from the named Hamiltonian expansion.
+            // Dispersion, weight, or structure factor derived from a named Hamiltonian expansion.
             let source = match &decl_clone.form {
-                DefinitionForm::Dispersion { of } | DefinitionForm::Weight { of, .. } => {
-                    Some(of.clone())
-                }
+                DefinitionForm::Dispersion { of }
+                | DefinitionForm::Weight { of, .. }
+                | DefinitionForm::StructureFactor { of, .. } => Some(of.clone()),
                 _ => None,
             };
-            let weighs = match &decl_clone.form {
+            let weighs: Option<Vec<SmolStr>> = match &decl_clone.form {
                 DefinitionForm::Weight {
                     observable,
                     partner,
                     ..
-                } => Some((observable.clone(), partner.clone())),
+                } => Some(
+                    std::iter::once(observable.clone())
+                        .chain(partner.iter().cloned())
+                        .collect(),
+                ),
+                DefinitionForm::StructureFactor { observables, .. } => Some(observables.clone()),
                 _ => None,
             };
-            if let Some(source) = &source
+            if let DefinitionForm::Project {
+                operator,
+                constraint,
+            } = &decl_clone.form
+            {
+                self.check_projection(
+                    &decl_clone.name,
+                    operator,
+                    constraint,
+                    id,
+                    stmt.span(self.file),
+                );
+            } else if let Some(source) = &source
                 && weighs.is_none()
                 && let Some(bands) = self.module.band_structures.get(source.as_str())
             {
@@ -1507,8 +1527,8 @@ impl Elaborator {
                         err,
                     ),
                 );
-                if let Some((observable, partner)) = &weighs {
-                    for probe in std::iter::once(observable).chain(partner) {
+                if let Some(probes) = &weighs {
+                    for probe in probes {
                         self.add_sw_probe(source, probe, stmt.span(self.file));
                     }
                 }

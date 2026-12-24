@@ -250,6 +250,10 @@ pub enum SyntaxKind {
     DispersionDefinition,
     /// `I(k) ≔ one-particle weight of M [with N] in H_eff`.
     WeightDefinition,
+    /// `S(q) ≔ structure factor of M | (M₁, M₂, …) in H_eff`.
+    StructureFactorDefinition,
+    /// `H_p ≔ project H to S_z = M | no double occupancy`.
+    ProjectDefinition,
     /// `ω ≔ generator 1 of H³(G, U(1))`.
     CocycleDefinition,
     /// `μ ≔ trivialization of ω on K`.

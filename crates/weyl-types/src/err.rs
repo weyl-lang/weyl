@@ -651,6 +651,11 @@ pub enum EpiSource {
         accumulation: String,
     },
     External(String),
+    /// Explicit boson occupation truncation `n ≤ max_occupation`.
+    BosonTruncation {
+        field: String,
+        max_occupation: u16,
+    },
     /// Continuum extrapolation without a proof of convergence.
     ScalingLimit,
 }
@@ -733,6 +738,10 @@ impl fmt::Display for EpiKind {
                 EpiSource::TruncationAt { var, order } => format!("TruncationAt({var}^{order})"),
                 EpiSource::MonteCarlo { samples } => format!("MonteCarlo({samples})"),
                 EpiSource::NeuralPotential { model } => format!("Neural({model})"),
+                EpiSource::BosonTruncation {
+                    field,
+                    max_occupation,
+                } => format!("BosonTruncation({field} ≤ {max_occupation})"),
                 EpiSource::ScalingLimit => "ScalingLimit".to_string(),
                 EpiSource::FloatingPoint {
                     input,
@@ -880,6 +889,13 @@ impl Err {
                 EpiSource::PadeSpread { family } => {
                     formal(BudgetSource::Extrapolation, family.clone())
                 }
+                EpiSource::BosonTruncation {
+                    field,
+                    max_occupation,
+                } => formal(
+                    BudgetSource::Truncation,
+                    format!("boson occupation truncation {field} ≤ {max_occupation}"),
+                ),
                 EpiSource::ScalingLimit => {
                     formal(BudgetSource::Extrapolation, "scaling limit".to_string())
                 }

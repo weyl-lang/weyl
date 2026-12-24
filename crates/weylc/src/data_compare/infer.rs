@@ -68,6 +68,7 @@ pub(super) fn single(covariance: &[Vec<f64>]) -> bool {
 pub(super) const STARTS: [f64; 9] = [0.0, 0.1, -0.1, 0.3, -0.3, 1.0, -1.0, 3.0, -3.0];
 
 pub(super) fn infer(cx: &PassCx, p: &Params) -> Result<(Inference, Err), Undecided> {
+    check_column_dim(cx, &p.target, p)?;
     let undetermined = |why: String| (InconclusiveCause::Comparison, why);
     let (mut prediction, theory_err) = prediction(cx, &p.target).map_err(missing)?;
     let available = prediction.top();

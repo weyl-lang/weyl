@@ -853,3 +853,108 @@ define Bad(a, a) ≔ a
         "{blowup_diags:?}"
     );
 }
+
+#[test]
+fn projection_operators_verify_subspace_preservation_and_compose_with_sw() {
+    // Heisenberg dimer conserves S_z: `project H to S_z = 0` succeeds and preserves Hermiticity.
+    let ok_sz = "
+units J = 1
+given Λ : open chain of 2 sites
+given σ : qubit on vertices(Λ)
+given J : energy
+define H ≔ (J / 4) (σˣ_1 σˣ_2 + σʸ_1 σʸ_2 + σᶻ_1 σᶻ_2)
+define H_sz0 ≔ project H to S_z = 0
+claim H_sz0 : Hermitian
+";
+    let checked = CompileSession::from_source("proj-sz-ok.weyl", ok_sz).check();
+    assert!(!checked.has_errors(), "{:?}", checked.diagnostics);
+
+    // Transverse field breaks S_z conservation: `project H to S_z = 0` is rejected with E0305.
+    let bad_sz = "
+given Λ : open chain of 2 sites
+given σ : qubit on vertices(Λ)
+define H ≔ σᶻ_1 σᶻ_2 + σˣ_1
+define H_sz0 ≔ project H to S_z = 0
+";
+    let bad = CompileSession::from_source("proj-sz-bad.weyl", bad_sz).check();
+    assert!(
+        bad.diagnostics.iter().any(|d| {
+            d.code == weyl_syntax::DiagCode::E0305
+                && d.message
+                    .contains("does not preserve the projected subspace")
+                && format!("{:?}", d.reasoning).contains("T-Project")
+        }),
+        "{:?}",
+        bad.diagnostics
+    );
+
+    // Hubbard dimer: raw hopping V does NOT preserve `no double occupancy`, whereas
+    // the SW effective Hamiltonian H_eff DOES preserve `no double occupancy`!
+    let hubbard = include_str!("../../../examples/hubbard_dimer_sw.weyl");
+    let ok_nodocc = format!(
+        "{hubbard}\n\
+define H_tj ≔ project H_eff to no double occupancy
+claim H_tj : Hermitian
+"
+    );
+    let rep = CompileSession::from_source("proj-nodocc-ok.weyl", &ok_nodocc)
+        .run_pipeline()
+        .unwrap_or_else(|d| {
+            let s = CompileSession::from_source("proj-nodocc-ok.weyl", &ok_nodocc);
+            panic!("{}", s.render_diagnostics(&d))
+        });
+    assert_eq!(rep.status(), "completed");
+
+    let bad_nodocc = format!(
+        "{hubbard}\n\
+define V_bad ≔ project V to no double occupancy
+"
+    );
+    let bad_nd = CompileSession::from_source("proj-nodocc-bad.weyl", &bad_nodocc).check();
+    assert!(
+        bad_nd
+            .diagnostics
+            .iter()
+            .any(|d| d.code == weyl_syntax::DiagCode::E0305),
+        "{:?}",
+        bad_nd.diagnostics
+    );
+
+    // Chained projections (`project A to S_z = 0` where `A = project H to N = 2`) resolve recursively.
+    let chained_proj = format!(
+        "{hubbard}\n\
+define H_n2 ≔ project H_eff to N = 2
+define H_n2_sz0 ≔ project H_n2 to S_z = 0
+claim H_n2_sz0 : Hermitian
+"
+    );
+    let chained_rep = CompileSession::from_source("proj-chain.weyl", &chained_proj).check();
+    assert!(!chained_rep.has_errors(), "{:?}", chained_rep.diagnostics);
+
+    // Truncated boson symbolic claim respects the cutoff: `[a_1, a†_1] = 1` is FALSE for max occupation 1!
+    let false_ccr = "
+given Λ : open chain of 2 sites
+given a : boson on vertices(Λ) with max occupation 1
+claim [a_1, a†_1] = 1
+";
+    let false_ccr_check = CompileSession::from_source("trunc-ccr-false.weyl", false_ccr).check();
+    assert!(
+        false_ccr_check.has_errors(),
+        "expected [a_1, a†_1] = 1 to be rejected for max occupation 1"
+    );
+
+    // Invalid max occupation (0 or 65536) is rejected with E0412 rather than silently uncapped.
+    for bad_cap in ["0", "65536"] {
+        let bad_src = format!(
+            "given Λ : open chain of 2 sites\ngiven a : boson on vertices(Λ) with max occupation {bad_cap}\n"
+        );
+        let c = CompileSession::from_source("bad-cap.weyl", &bad_src).check();
+        assert!(
+            c.diagnostics
+                .iter()
+                .any(|d| d.code == weyl_syntax::DiagCode::E0412),
+            "expected E0412 for max occupation {bad_cap}: {:?}",
+            c.diagnostics
+        );
+    }
+}

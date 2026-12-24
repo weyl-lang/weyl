@@ -142,7 +142,27 @@ impl Elaborator {
             alt_trunc: decl.alt_trunc.clone(),
             sector,
         };
-        let err = map.error_contract(input_err, false);
+        let mut err = map.error_contract(input_err, false);
+        if let Some(model) = self.module.sw_models.iter().find(|m| m.name == decl.name) {
+            let mut recorded = std::collections::BTreeSet::new();
+            for (mode_name, &cap) in model.bose_modes.iter().zip(&model.bose_max_occ) {
+                if cap > 0 {
+                    let field = mode_name
+                        .rsplit_once('_')
+                        .map_or(mode_name.as_str(), |(f, _)| f)
+                        .to_string();
+                    if recorded.insert((field.clone(), cap)) {
+                        err.epi = err.epi.join(&weyl_types::EpiKind::from_source(
+                            weyl_types::EpiSource::BosonTruncation {
+                                field,
+                                max_occupation: cap,
+                            },
+                            weyl_types::EpiMethod::ConservativeBound,
+                        ));
+                    }
+                }
+            }
+        }
         self.module.morphisms.insert(decl.name.clone(), map);
         err
     }

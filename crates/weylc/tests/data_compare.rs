@@ -1150,3 +1150,107 @@ estimate (x_c, zν) from Δ by dlog-Padé in J
         xc_budget.entries
     );
 }
+
+#[test]
+fn composite_units_dimension_mismatch_certified_exclusion_and_free_param_model_compare() {
+    let ising = include_str!("../../../examples/ising_chain_pcut.weyl");
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("wave3-data-compare");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Composite unit `meV/atom` (with `units h = 1 meV` -> `e₀` in meV/atom, 1:1 scale).
+    // e₀(J=0.2) = -1 - 0.01 - ... ≈ -1.0101.
+    std::fs::write(dir.join("e0_mev.dat"), "0.2 -1.0101 0.005\n").unwrap();
+    let comp_src = format!(
+        "{}\ngiven D : data from \"e0_mev.dat\" with columns J, E ± s in meV/atom\ncompare e₀ with E of D\n",
+        ising.replace("units  h = 1", "units  h = meV = 1")
+    );
+    let mut s1 = CompileSession::from_source("comp-unit.weyl", comp_src);
+    s1.data_root = Some(dir.clone());
+    let r1 = s1
+        .run_pipeline()
+        .unwrap_or_else(|d| panic!("{}", s1.render_diagnostics(&d)));
+    assert_eq!(r1.data_comparisons[0].verdict, "consistent");
+
+    // 2. Column-dimension mismatch: comparing energy gap Δ against an angular column `in deg`.
+    std::fs::write(dir.join("bad_dim.dat"), "0.2 1.6 0.01\n").unwrap();
+    let bad_dim = format!(
+        "{ising}\ngiven D : data from \"bad_dim.dat\" with columns J, E ± s in deg\ncompare Δ with E of D\n"
+    );
+    let mut s2 = CompileSession::from_source("bad-dim.weyl", bad_dim);
+    s2.data_root = Some(dir.clone());
+    let r2 = s2.run_pipeline().unwrap();
+    assert!(
+        r2.verdicts.iter().any(|(_, v)| matches!(
+            v,
+            weyl_oracle::Verdict::Inconclusive { reason, .. }
+                if reason.contains("does not match the dimension")
+        )),
+        "{:?}",
+        r2.verdicts
+    );
+
+    // 3. Certified bound-backed exclusion: Ising chain x_c = 1 has a free-fermion certified bound (0.0).
+    std::fs::write(dir.join("xc_wrong.dat"), "0.5 0.01\n").unwrap();
+    let cert_src = format!(
+        "{ising}\ngiven D : data from \"xc_wrong.dat\" with columns x ± s\ncompare x_c with x of D\n"
+    );
+    let mut s3 = CompileSession::from_source("cert-excl.weyl", cert_src);
+    s3.data_root = Some(dir.clone());
+    let r3 = s3.run_pipeline().unwrap();
+    assert_eq!(r3.data_comparisons[0].verdict, "excluded");
+    assert!(
+        r3.data_comparisons[0].bound_backed,
+        "expected bound_backed=true: {:?}",
+        r3.data_comparisons[0]
+    );
+    assert!(
+        r3.data_comparisons[0]
+            .diagnostic
+            .contains("certified bound"),
+        "{:?}",
+        r3.data_comparisons[0]
+    );
+
+    // 4. Model comparison with a free parameter: compare ω(k) (with free J fitted by GLS)
+    // against fixed-J ω(k) (or wrong fixed J = 0.5) on data generated at J = 0.2.
+    let omega_rows: String = [0.0f64, 0.7, 1.4, 2.1, 2.8]
+        .iter()
+        .map(|&k| format!("{k} {} 0.005\n", 2.0 - 2.0 * 0.2 * k.cos()))
+        .collect();
+    std::fs::write(dir.join("free_mc.dat"), omega_rows).unwrap();
+    let mc_src = format!(
+        "{ising}\n\
+given D : data from \"free_mc.dat\" with columns k, E ± s\n\
+compare ω against Δ with E of D\n"
+    );
+    let mut s4 = CompileSession::from_source("free-mc.weyl", mc_src);
+    s4.data_root = Some(dir);
+    let r4 = s4
+        .run_pipeline()
+        .unwrap_or_else(|d| panic!("{}", s4.render_diagnostics(&d)));
+    assert_eq!(r4.model_comparisons.len(), 1);
+    let mc = &r4.model_comparisons[0];
+    assert_eq!(mc.first.free_params, 1);
+    assert_eq!(mc.second.free_params, 1);
+    assert_eq!(mc.preferred.as_deref(), Some("ω"), "{mc:?}");
+    assert!(mc.summary().contains("ΔAIC"), "{}", mc.summary());
+
+    // 5. Unidentifiable free parameter (`e₀ through order 1` has zero J¹ coefficient) is rejected as undecided.
+    let unident_src = format!(
+        "{ising}\n\
+given D : data from \"free_mc.dat\" with columns k, E ± s\n\
+compare ω against e₀ through order 1 with E of D\n"
+    );
+    let mut s5 = CompileSession::from_source("unident-mc.weyl", unident_src);
+    s5.data_root =
+        Some(std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("wave3-data-compare"));
+    let r5 = s5.run_pipeline().unwrap();
+    assert!(
+        r5.verdicts.iter().any(|(_, v)| matches!(
+            v,
+            weyl_oracle::Verdict::Inconclusive { reason, .. } if reason.contains("not identifiable")
+        )),
+        "{:?}",
+        r5.verdicts
+    );
+}

@@ -325,6 +325,8 @@ pub struct BudgetInputs<'a> {
     /// Declared parameter uncertainties (`given J : small parameter ± δ`), propagated to
     /// standalone series and estimates even when no `compare` statement runs.
     pub declared_spreads: &'a BTreeMap<SmolStr, SmolStr>,
+    /// Explicit boson occupation cutoffs attached to SW expansions (`expansion_name -> [(field, max_occ)]`).
+    pub boson_truncations: &'a BTreeMap<SmolStr, Vec<(String, u16)>>,
 }
 
 fn kernel_vars(kernel: &TirKernel) -> Vec<&str> {
@@ -349,11 +351,21 @@ pub fn error_budget(inputs: &BudgetInputs) -> Vec<ErrorBudget> {
         model_comparisons,
         clusters,
         declared_spreads,
+        boson_truncations,
     } = *inputs;
     let mut budgets = Vec::new();
     for eff in effective {
         let vars: Vec<&str> = eff.vars.iter().map(|v| v.as_str()).collect();
         let mut entries = Err::perturbative(Trunc::total_trunc(&vars, eff.order + 1)).budget();
+        if let Some(caps) = boson_truncations.get(&eff.name) {
+            for (field, cap) in caps {
+                entries.push(BudgetEntry {
+                    source: BudgetSource::Truncation,
+                    detail: format!("boson occupation truncation {field} ≤ {cap}"),
+                    standing: BudgetStanding::Formal,
+                });
+            }
+        }
         for var in &eff.vars {
             if let Some(spread) = declared_spreads.get(var.as_str()) {
                 entries.push(BudgetEntry {
@@ -646,6 +658,7 @@ mod tests {
             model_comparisons: &[],
             clusters: &BTreeMap::new(),
             declared_spreads: &BTreeMap::new(),
+            boson_truncations: &BTreeMap::new(),
         });
         assert_eq!(budgets.len(), 1);
         let b = &budgets[0];
@@ -669,6 +682,7 @@ mod tests {
             model_comparisons: &[],
             clusters: &BTreeMap::new(),
             declared_spreads: &BTreeMap::new(),
+            boson_truncations: &BTreeMap::new(),
         });
         assert_eq!(
             budgets[0].dominant().unwrap().source,
@@ -691,6 +705,7 @@ mod tests {
             p_data: 0.5,
             p_total: 0.5,
             largest_diagnostic: diagnostic,
+            free_params: 0,
             verdict: "consistent".to_string(),
         };
         let comparison = ModelComparison {
@@ -720,6 +735,7 @@ mod tests {
             model_comparisons: &[comparison],
             clusters: &BTreeMap::new(),
             declared_spreads: &BTreeMap::new(),
+            boson_truncations: &BTreeMap::new(),
         });
         assert_eq!(budgets.len(), 2);
         assert_eq!(budgets[0].targets, ["Δ against Δ of D"]);
@@ -768,6 +784,7 @@ mod tests {
             model_comparisons: &[],
             clusters: &BTreeMap::new(),
             declared_spreads: &BTreeMap::new(),
+            boson_truncations: &BTreeMap::new(),
         });
         assert_eq!(budgets[0].certified, Some(bound));
         assert!(format_budget(&budgets).contains("total ≤ 1.0e-6"));

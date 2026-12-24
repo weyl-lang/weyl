@@ -534,6 +534,26 @@ impl CompileSession {
         scheduler.run_selected(&mut graph, &mut cx, targets)?;
 
         let declared_spreads = declared_parameter_spreads(&cx.hir);
+        let mut boson_truncations: BTreeMap<smol_str::SmolStr, Vec<(String, u16)>> =
+            BTreeMap::new();
+        for model in &cx.hir.sw_models {
+            let mut seen = std::collections::BTreeSet::new();
+            let mut list = Vec::new();
+            for (mode_name, &cap) in model.bose_modes.iter().zip(&model.bose_max_occ) {
+                if cap > 0 {
+                    let field = mode_name
+                        .rsplit_once('_')
+                        .map_or(mode_name.as_str(), |(f, _)| f)
+                        .to_string();
+                    if seen.insert((field.clone(), cap)) {
+                        list.push((field, cap));
+                    }
+                }
+            }
+            if !list.is_empty() {
+                boson_truncations.insert(model.name.clone(), list);
+            }
+        }
         let budget = crate::budget::error_budget(&crate::budget::BudgetInputs {
             effective: &cx.effective,
             series: &cx.series,
@@ -544,6 +564,7 @@ impl CompileSession {
             model_comparisons: &cx.model_comparisons,
             clusters: &cx.sw_clusters,
             declared_spreads: &declared_spreads,
+            boson_truncations: &boson_truncations,
         });
         let next_steps = crate::budget::next_steps(
             &cx.series,

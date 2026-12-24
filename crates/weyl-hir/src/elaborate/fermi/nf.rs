@@ -151,7 +151,27 @@ impl Elaborator {
                     Species::Majorana => {
                         fermi(FermiWord::annihilate(mode)).add(&fermi(FermiWord::create(mode)))
                     }
-                    Species::Boson => bose(BoseWord::power(mode, 0, 1)),
+                    Species::Boson => {
+                        let cap = self
+                            .module
+                            .items
+                            .iter()
+                            .find_map(|(_, item)| {
+                                if let crate::hir::Item::Given(g) = item
+                                    && g.names.iter().any(|n| n == generator)
+                                    && let crate::hir::GivenIdentity::BosonField {
+                                        max_occupation,
+                                        ..
+                                    } = &g.identity
+                                {
+                                    Some(max_occupation.unwrap_or(0))
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        bose(BoseWord::power_truncated(mode, 0, 1, cap))
+                    }
                     Species::Parafermion(n) => para(ParaWord::generator(n, mode)),
                     Species::Spin(two_s) => {
                         let crate::hir::CompIdx::Named(c) = comp else {
@@ -1184,15 +1204,36 @@ impl Elaborator {
             Expr::Gen {
                 generator, comp, ..
             } => wanted(generator, Some(comp)),
-            Expr::Ref { name, .. } => match self.define_exprs.get(name) {
-                Some(&body) => any(&[body]),
-                None => {
-                    wanted(name, None)
-                        || self
-                            .expansion_roots(name)
-                            .is_some_and(|(target, around)| any(&[target, around]))
+            Expr::Ref { name, .. } => {
+                let mut root = name;
+                let mut hops = 0usize;
+                while let Some((inner, _)) = self.projected_defs.get(root) {
+                    root = inner;
+                    hops += 1;
+                    if hops > 64 {
+                        break;
+                    }
                 }
-            },
+                if root != name {
+                    if let Some(&(target, around)) = self.expansion_roots.get(root) {
+                        any(&[target, around])
+                    } else if let Some(&body) = self.define_exprs.get(root) {
+                        any(&[body])
+                    } else {
+                        wanted(root, None)
+                    }
+                } else {
+                    match self.define_exprs.get(name) {
+                        Some(&body) => any(&[body]),
+                        None => {
+                            wanted(name, None)
+                                || self
+                                    .expansion_roots(name)
+                                    .is_some_and(|(target, around)| any(&[target, around]))
+                        }
+                    }
+                }
+            }
             Expr::Number(_)
             | Expr::ScalarRef(_)
             | Expr::State(_)

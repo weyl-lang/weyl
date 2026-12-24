@@ -49,7 +49,7 @@ impl Species {
         use crate::hir::GivenIdentity as G;
         Some(match identity {
             G::FermionField { on_sites } => (Self::Fermion, on_sites),
-            G::BosonField { on_sites } => (Self::Boson, on_sites),
+            G::BosonField { on_sites, .. } => (Self::Boson, on_sites),
             G::MajoranaField { on_sites } => (Self::Majorana, on_sites),
             G::SpaceField { on_sites, .. } => (Self::Finite, on_sites),
             G::SpinField {

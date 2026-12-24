@@ -237,8 +237,13 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
                 let mut read = std::collections::BTreeSet::new();
                 query::collect_refs(hir, d.body, &mut read);
                 match &d.form {
-                    DefinitionForm::Dispersion { of } | DefinitionForm::Weight { of, .. } => {
+                    DefinitionForm::Dispersion { of }
+                    | DefinitionForm::Weight { of, .. }
+                    | DefinitionForm::StructureFactor { of, .. } => {
                         read.insert(of.clone());
+                    }
+                    DefinitionForm::Project { operator, .. } => {
+                        read.insert(operator.clone());
                     }
                     _ => {}
                 }

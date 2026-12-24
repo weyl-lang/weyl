@@ -2380,3 +2380,83 @@ define Δ ≔ ω(0)
     assert_eq!(matrix, solve("qubit"));
     assert_eq!(matrix.0[4], Rational::new_i64(-1, 64).unwrap());
 }
+
+#[test]
+fn truncated_boson_bose_hubbard_dimer_sw_passes_oracle_and_records_cutoff_in_error_tag() {
+    // Untruncated Bose-Hubbard dimer is rejected with E0412 (unbounded energy transfer).
+    // Declaring `with max occupation 2` bounds the Fock space to |0⟩,|1⟩,|2⟩ per site,
+    // closes the exact rational SW Krylov recursion, passes the exact manifold spectrum
+    // oracle, and records `BosonTruncation(a ≤ 2)` in both static error type and ErrorBudget.
+    let src = "
+units  U = 1
+given  Λ : open chain of 2 sites
+given  a : boson on vertices(Λ) with max occupation 2
+given  U : energy
+given  t : small parameter
+define H₀ ≔ (U / 2) Σ_i a†_i a†_i a_i a_i
+define V  ≔ − t (a†_1 a_2 + a†_2 a_1)
+define H  ≔ H₀ + V
+expand H_eff ≔ SW of H around H₀ to O(t³)
+compare H_eff with exact spectrum
+";
+    let session = CompileSession::from_source("bose-hubbard-trunc.weyl", src);
+    let report = session
+        .run_pipeline()
+        .unwrap_or_else(|d| panic!("{}", session.render_diagnostics(&d)));
+    assert_eq!(report.status(), "completed");
+    assert_eq!(report.verification(), "pass", "{:?}", report.verdicts);
+    let ty = &report.hir.types.named_types["H_eff"];
+    assert!(
+        ty.err.epi.sources.iter().any(|s| matches!(
+            s,
+            weyl_types::EpiSource::BosonTruncation { field, max_occupation: 2 } if field == "a"
+        )),
+        "expected BosonTruncation in static error tag: {:?}",
+        ty.err
+    );
+    let budget = report
+        .budget
+        .iter()
+        .find(|b| b.targets.iter().any(|t| t == "H_eff"))
+        .expect("budget for H_eff");
+    assert!(
+        budget.entries.iter().any(|e| {
+            e.source == weyl_types::BudgetSource::Truncation
+                && e.detail.contains("boson occupation truncation a ≤ 2")
+        }),
+        "expected boson truncation in ErrorBudget: {:?}",
+        budget.entries
+    );
+}
+
+#[test]
+fn structure_factor_syntax_matches_weights_and_composes_multi_observable_pairs() {
+    let example = include_str!("../../../examples/sw_dispersion_symmetry.weyl");
+    let session = CompileSession::from_source("sw_dispersion_symmetry.weyl", example);
+    let report = session
+        .run_pipeline()
+        .unwrap_or_else(|d| panic!("{}", session.render_diagnostics(&d)));
+    assert_eq!(report.status(), "completed");
+    let s0 = series(&report, "S0");
+    let spi = series(&report, "Spi");
+    // Transverse-field Ising chain σˣ structure factor: S(0) = 1 + J + J²/2 + ..., S(π) = 1 - J + J²/2 - ...
+    assert_eq!(s0[0], Rational::from_i64(1));
+    assert_eq!(s0[1], Rational::from_i64(1));
+    assert_eq!(spi[0], Rational::from_i64(1));
+    assert_eq!(spi[1], Rational::from_i64(-1));
+
+    // Multi-observable structure factor S(q) = Σ_{α,β} w_{α,β}(q) for (σˣ, σˣ) equals 4 * w_{σˣ,σˣ}(q).
+    let multi = format!(
+        "{example}\n\
+define S2(q) ≔ structure factor of (M, M) in H_eff
+define S2_0  ≔ S2(0)
+"
+    );
+    let rep2 = CompileSession::from_source("sf-multi.weyl", &multi)
+        .run_pipeline()
+        .unwrap();
+    let s2_0 = series(&rep2, "S2_0");
+    for k in 0..=4 {
+        assert_eq!(s2_0[k], &Rational::from_i64(4) * &s0[k], "order {k}");
+    }
+}

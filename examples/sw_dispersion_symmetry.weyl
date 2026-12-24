@@ -1,0 +1,24 @@
+model  Transverse-field Ising chain: chained SW, dispersion, structure factor, and symmetry claims
+
+units  h = 1
+given  Λ : periodic chain of L sites
+given  σ : qubit on vertices(Λ)
+given  h : energy
+given  J : small parameter
+
+define H₀ ≔ − h Σ_i σᶻ_i
+define V  ≔ − J Σ_i σˣ_i σˣ_{i+1}
+define H  ≔ H₀ + V
+define M  ≔ Σ_i σˣ_i
+
+claim  H : Hermitian
+
+expand H_eff ≔ SW of H around H₀ to O(J⁵)
+
+define e₀   ≔ ⟨vac| H_eff |vac⟩ / L
+define ω(k) ≔ one-particle dispersion of H_eff
+define Δ    ≔ ω(0)
+define S(q) ≔ structure factor of M in H_eff
+define S0   ≔ S(0)
+define Spi  ≔ S(π)
+estimate (x_c, zν) from Δ by dlog-Padé in J

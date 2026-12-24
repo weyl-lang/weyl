@@ -31,7 +31,7 @@ pub use sir::{
     LocalFactor, LocalOp, MixedPoly, MixedWord, NodeId, NodeState, OrbitSpec, ParamPoly, PassNode,
     ReducedForm, SirModel, SpinPower, SpinRotations, SpinSite, SwLattice, SymmetryGenerator,
     TermTags, TermTemplate, TopoData, ValueKind, dump_sir, fermi_poly, fermi_terms,
-    format_fermi_terms, mixed_poly, mixed_terms,
+    format_fermi_terms, mixed_poly, mixed_poly_with_bose_caps, mixed_terms,
 };
 
 #[cfg(test)]

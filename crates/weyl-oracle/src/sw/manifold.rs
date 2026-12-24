@@ -114,11 +114,13 @@ struct Unrepresentable;
 
 const UNREPRESENTABLE: &str = "a boson occupation past 65535, or an undeclared boson mode or spin";
 
-/// `term |s) = ± k |image)` with `k` the multiplicity; `Ok(None)` if it annihilates `s`.
+/// `term |s) = ± k |image)` with `k` the multiplicity; `Ok(None)` if it annihilates `s`
+/// or exceeds an explicit boson occupation cutoff in `bose_max_occ`.
 fn act_mixed(
     term: &FermiTerm,
     s: &State,
     two_s: &[u16],
+    bose_max_occ: &[u16],
 ) -> Result<Option<(State, bool, Multiplicity)>, Unrepresentable> {
     let mut b = s.b.clone();
     let mut spins = s.s.clone();
@@ -136,13 +138,17 @@ fn act_mixed(
     }
     for bp in &term.bose {
         let n = b.get_mut(bp.mode as usize).ok_or(Unrepresentable)?;
-        if *n < bp.annihilate {
+        let cap = bose_max_occ.get(bp.mode as usize).copied().unwrap_or(0);
+        if *n < bp.annihilate || (cap > 0 && *n > cap) {
             return Ok(None);
         }
         k.extend((0..bp.annihilate).map(|j| *n - j));
         *n = (*n - bp.annihilate)
             .checked_add(bp.create)
             .ok_or(Unrepresentable)?;
+        if cap > 0 && *n > cap {
+            return Ok(None);
+        }
     }
     let Some((f, negative)) = act(term, s.f) else {
         return Ok(None);
@@ -157,6 +163,7 @@ fn energy_fn<'a>(
     h0: &'a [FermiTerm],
     bose_modes: usize,
     two_s: &'a [u16],
+    bose_max_occ: &'a [u16],
 ) -> Option<impl Fn(&State) -> Rational + 'a> {
     let diagonal = |t: &FermiTerm| {
         let mut c = t.create.clone();
@@ -175,7 +182,7 @@ fn energy_fn<'a>(
     h0.iter().all(diagonal).then_some(move |s: &State| {
         let mut e = Rational::zero();
         for t in h0 {
-            if let Ok(Some((_, negative, k))) = act_mixed(t, s, two_s) {
+            if let Ok(Some((_, negative, k))) = act_mixed(t, s, two_s, bose_max_occ) {
                 let x = &t.re * &k.rational();
                 e = if negative { &e - &x } else { &e + &x };
             }
@@ -199,7 +206,7 @@ fn reach(
         let mut next = Vec::new();
         for s in &frontier {
             for t in terms {
-                let Some((image, _, _)) = act_mixed(t, s, two_s)? else {
+                let Some((image, _, _)) = act_mixed(t, s, two_s, &model.bose_max_occ)? else {
                     continue;
                 };
                 if model.is_physical(|k| image.s[k] == 0) && seen.insert(image.clone()) {
@@ -397,7 +404,7 @@ fn check_one(
                 return Outcome::BadPrime;
             };
             for (col, s) in all.iter().enumerate() {
-                let Ok(image) = act_mixed(t, s, cx.two_s) else {
+                let Ok(image) = act_mixed(t, s, cx.two_s, &cx.model.bose_max_occ) else {
                     return Outcome::Unrepresentable;
                 };
                 let Some((image, negative, k)) = image else {
@@ -424,7 +431,7 @@ fn check_one(
                 return Outcome::BadPrime;
             };
             for (col, s) in d.iter().enumerate() {
-                let Ok(image) = act_mixed(t, s, cx.two_s) else {
+                let Ok(image) = act_mixed(t, s, cx.two_s, &cx.model.bose_max_occ) else {
                     return Outcome::Unrepresentable;
                 };
                 let Some((image, negative, k)) = image else {
@@ -576,7 +583,7 @@ pub(super) fn check_manifolds(
     let nb = model.bose_modes.len();
     let two_s: Vec<u16> = model.spins.iter().map(|s| s.two_s).collect();
     let two_s = two_s.as_slice();
-    let Some(energy) = energy_fn(&model.h0, nb, two_s) else {
+    let Some(energy) = energy_fn(&model.h0, nb, two_s, &model.bose_max_occ) else {
         return Verdict::Inconclusive {cause:crate::InconclusiveCause::ManifoldDimension,
             reason: "H₀ is not diagonal in the occupation basis, so the manifold-local check does not apply".into(),
         };
@@ -624,7 +631,13 @@ pub(super) fn check_manifolds(
         .chain(v.iter().copied())
         .chain(effective_terms)
     {
-        if let Some(s) = removed(t).filter(|s| model.is_physical(|k| s.s[k] == 0)) {
+        if let Some(s) = removed(t).filter(|s| {
+            model.is_physical(|k| s.s[k] == 0)
+                && s.b.iter().enumerate().all(|(m, &occ)| {
+                    let cap = model.bose_max_occ.get(m).copied().unwrap_or(0);
+                    cap == 0 || occ <= cap
+                })
+        }) {
             seeds.insert((s.occupation(), s));
         }
     }
@@ -756,7 +769,9 @@ mod tests {
             b: vec![30u16].into(),
             s: Box::default(),
         };
-        let (image, negative, k) = act_mixed(&boson_term(0, 0, 25), &s, &[]).unwrap().unwrap();
+        let (image, negative, k) = act_mixed(&boson_term(0, 0, 25), &s, &[], &[])
+            .unwrap()
+            .unwrap();
         assert_eq!((image.b[0], negative), (5, false));
         let exact = (6..=30u64).fold(Rational::one(), |acc, n| &acc * &Rational::from_u64(n));
         assert_eq!(k.rational(), exact);
@@ -765,8 +780,12 @@ mod tests {
         assert_eq!(k.residue(p), by_hand);
         // Too few quanta annihilate; an occupation past u16 or an undeclared mode is an
         // error, never a silent zero.
-        assert!(act_mixed(&boson_term(0, 0, 31), &s, &[]).unwrap().is_none());
-        assert!(act_mixed(&boson_term(0, u16::MAX, 0), &s, &[]).is_err());
-        assert!(act_mixed(&boson_term(1, 1, 0), &s, &[]).is_err());
+        assert!(
+            act_mixed(&boson_term(0, 0, 31), &s, &[], &[])
+                .unwrap()
+                .is_none()
+        );
+        assert!(act_mixed(&boson_term(0, u16::MAX, 0), &s, &[], &[]).is_err());
+        assert!(act_mixed(&boson_term(1, 1, 0), &s, &[], &[]).is_err());
     }
 }

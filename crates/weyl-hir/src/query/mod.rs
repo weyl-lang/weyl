@@ -493,6 +493,30 @@ pub fn weights(hir: &HirModule) -> Vec<Weight> {
     out
 }
 
+/// A structure factor `S(q) ≔ structure factor of M | (M₁, M₂, …) in H_eff`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructureFactorDecl {
+    pub name: SmolStr,
+    pub observables: Vec<SmolStr>,
+    pub operator: SmolStr,
+}
+
+/// Every definition of the form `S(q) ≔ structure factor of … in H`.
+pub fn structure_factors(hir: &HirModule) -> Vec<StructureFactorDecl> {
+    let mut out = Vec::new();
+    for (_, item) in hir.items.iter() {
+        let Item::Define(d) = item else { continue };
+        if let DefinitionForm::StructureFactor { observables, of } = &d.form {
+            out.push(StructureFactorDecl {
+                name: d.name.clone(),
+                observables: observables.clone(),
+                operator: of.clone(),
+            });
+        }
+    }
+    out
+}
+
 /// A momentum at which a dispersion has an exact rational series.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Momentum {
@@ -517,6 +541,7 @@ pub fn dispersion_points(hir: &HirModule) -> Vec<DispersionPoint> {
         .into_iter()
         .map(|d| d.name)
         .chain(weights(hir).into_iter().map(|w| w.name))
+        .chain(structure_factors(hir).into_iter().map(|s| s.name))
         .collect();
     let mut out = Vec::new();
     for (_, item) in hir.items.iter() {
