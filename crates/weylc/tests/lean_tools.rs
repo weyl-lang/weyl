@@ -182,7 +182,7 @@ fn lean_checks_pauli_products_and_hadamard_duality() {
     let source: weyl_egraph::SirModel =
         serde_json::from_value(inspect(&mut s)["sir"].clone()).unwrap();
     let submit = |s: &mut McpSession, rule| {
-        s.call_tool("weyl.rewrite.propose",&json!({"schema":"weyl.action","kind":"rewrite.propose","graph":graph,"budget":{},"candidate":{"rule":rule}})).unwrap()["result"].clone()
+        s.call_tool("weyl.rewrite.propose",&json!({"schema":"weyl.action/v1","kind":"rewrite.propose","graph":graph,"budget":{},"candidate":{"rule":rule}})).unwrap()["result"].clone()
     };
     let t = source
         .terms
@@ -223,4 +223,113 @@ fn lean_checks_pauli_products_and_hadamard_duality() {
             .accept_candidate(&source, &dual)
             .is_ok()
     );
+}
+
+const ISING: &str = include_str!("../../../examples/ising_chain_pcut.weyl");
+
+#[test]
+fn the_selection_rule_tool_is_listed_and_refuses_programs_without_pcut() {
+    let tools = tool_descriptors();
+    assert!(
+        tools
+            .iter()
+            .any(|t| t["name"] == weylc::lean_tools::SELECTION_RULE_TOOL)
+    );
+    let mut s = McpSession::new(
+        "heisenberg_dimer_sw.weyl",
+        include_str!("../../../examples/heisenberg_dimer_sw.weyl"),
+        SessionBudget::default(),
+    )
+    .unwrap();
+    let err = s.call_tool("lean_selection_rule", &json!({})).unwrap_err();
+    assert!(err.contains("the program has no pCUT expansion"), "{err}");
+    let mut s = McpSession::new("ising_chain_pcut.weyl", ISING, SessionBudget::default()).unwrap();
+    let err = s
+        .call_tool("lean_selection_rule", &json!({ "expansion": "nope" }))
+        .unwrap_err();
+    assert!(err.contains("no pCUT expansion named `nope`"), "{err}");
+}
+
+#[test]
+fn lean_checks_the_selection_rule_of_the_ising_chain() {
+    if !lean_available() {
+        return;
+    }
+    let mut s = McpSession::new("ising_chain_pcut.weyl", ISING, SessionBudget::default()).unwrap();
+    let doc = s.call_tool("lean_selection_rule", &json!({})).unwrap();
+    assert_eq!(doc["status"], "proved", "{doc}");
+    assert_eq!(doc["expansion"], "H_eff");
+    assert_eq!(doc["delta_q"], json!([-2, 0, 2]));
+    assert_eq!(doc["epsilon_0"], 2);
+    assert_eq!(doc["transfers"], json!(["-2", "0", "2"]));
+    assert_eq!(doc["instances"], 5);
+
+    let log = s
+        .call_tool("weyl.workspace", &json!({ "operation": "log" }))
+        .unwrap();
+    let (runs, evidence) =
+        weylc::mcp::replay_evidence(log["jsonl"].as_str().unwrap().as_bytes(), None).unwrap();
+    assert!(runs.iter().all(|r| r.matches));
+    assert_eq!(evidence["runs"][0]["proof"]["result"], doc, "{evidence}");
+}
+
+#[test]
+fn lean_checks_the_selection_rule_of_the_toric_boundary_for_every_coupling() {
+    if !lean_available() {
+        return;
+    }
+    let mut s = session();
+    let doc = s.call_tool("lean_selection_rule", &json!({})).unwrap();
+    assert_eq!(doc["status"], "proved", "{doc}");
+    assert_eq!(doc["for_every_value_of"], json!(["J"]));
+    assert_eq!(doc["n_qubits"], 40);
+    assert_eq!(doc["variables"], json!(["x", "κ₁", "κ₂"]));
+    assert_eq!(doc["instances"], 12);
+    assert_eq!(doc["delta_q"], json!([-2, -1, 0, 1, 2]));
+    let changes = doc["energy_changes"].as_array().unwrap();
+    assert!(changes.contains(&json!([0, 2])), "{doc}");
+}
+
+#[test]
+fn lean_checks_the_selection_rule_for_every_value_of_two_couplings() {
+    if !lean_available() {
+        return;
+    }
+    let source = TORIC
+        .replace(
+            "given  J  : positive integer",
+            "given  J, K : positive integer",
+        )
+        .replace("− Σ_i P_i", "− K Σ_i P_i");
+    assert_ne!(source, TORIC);
+    let mut s = McpSession::new("toric_two.weyl", &source, SessionBudget::default()).unwrap();
+    let doc = s.call_tool("lean_selection_rule", &json!({})).unwrap();
+    assert_eq!(doc["status"], "proved", "{doc}");
+    assert_eq!(doc["for_every_value_of"], json!(["J", "K"]));
+    let changes = doc["energy_changes"].as_array().unwrap();
+    assert!(changes.iter().all(|c| c.as_array().unwrap().len() == 3));
+    assert!(changes.iter().all(|c| c[0] == 0), "{doc}");
+    assert!(changes.contains(&json!([0, 2, 0])), "{doc}");
+    assert!(changes.contains(&json!([0, 0, 4])), "{doc}");
+}
+
+#[test]
+fn lean_elaborates_exact_model_data() {
+    let project = weyl_lean::lean::LeanProject::discover();
+    for file in [
+        "fibonacci_string_net",
+        "string_net_peps_mpo",
+        "double_semion_czx",
+        "quantum_double_boundary",
+    ] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../../examples/{file}.weyl"));
+        let checked = weylc::CompileSession::from_file(&path).unwrap().check();
+        let source = weylc::model_data::lean(&checked)
+            .unwrap_or_else(|e| panic!("{file}: {e} {:?}", checked.diagnostics));
+        if lean_available() {
+            let out = project.run(&source).unwrap();
+            assert!(out.success, "{file}: {:?}", out.first_error());
+        }
+    }
 }

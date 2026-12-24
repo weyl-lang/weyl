@@ -1,6 +1,7 @@
 //! Typed views of the phrase productions: what each production says, read from its
 //! nodes and tokens.
 
+use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
 pub mod claim;
@@ -98,10 +99,10 @@ pub fn numbered(name: &str) -> Option<(SmolStr, Option<u32>)> {
     Some((head.into(), Some(number)))
 }
 
-/// A size: a whole number or a named parameter.
+/// A size: a number as written, or a named parameter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Extent {
-    Fixed(i64),
+    Fixed(SmolStr),
     Symbol(SmolStr),
 }
 
@@ -110,11 +111,7 @@ fn extents(parent: &SyntaxNode) -> Vec<Extent> {
         .children()
         .iter()
         .filter_map(|n| match n.kind() {
-            SyntaxKind::NumberLit => Some(
-                spelled(n)
-                    .parse()
-                    .map_or_else(|_| Extent::Symbol(spelled(n)), Extent::Fixed),
-            ),
+            SyntaxKind::NumberLit => Some(Extent::Fixed(spelled(n))),
             SyntaxKind::NameRef => Some(Extent::Symbol(spelled(n))),
             _ => None,
         })
@@ -143,8 +140,8 @@ fn number(node: &SyntaxNode) -> Number {
 }
 
 /// Which cells of a lattice a set names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Cells {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CellSet {
     Sites,
     Vertices,
     Edges,
@@ -155,21 +152,59 @@ pub enum Cells {
 }
 
 /// `vertices(Λ)`, `edges(∂Λ)`, `BZ(Λ)`, or a lattice by its name.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SiteSet {
-    pub cells: Option<Cells>,
+    pub cells: Option<CellSet>,
     pub lattice: SmolStr,
+}
+
+impl SiteSet {
+    pub fn new(cells: CellSet, lattice: impl Into<SmolStr>) -> Self {
+        Self {
+            cells: Some(cells),
+            lattice: lattice.into(),
+        }
+    }
+
+    /// The lattice whose vertices the set is, or the set itself as written when it is
+    /// another kind of cell: fields on `edges(Λ)` and on `Λ` have different hosts.
+    pub fn host(&self) -> SmolStr {
+        self.site_host()
+            .map_or_else(|| SmolStr::new(self.to_string()), SmolStr::new)
+    }
+
+    /// The lattice whose sites these are: `Λ`, `sites(Λ)` and `vertices(Λ)` name the
+    /// sites of `Λ`; its edges, plaquettes and Brillouin zone are other sets.
+    pub fn site_host(&self) -> Option<&str> {
+        matches!(self.cells, None | Some(CellSet::Sites | CellSet::Vertices))
+            .then_some(self.lattice.as_str())
+    }
+}
+
+impl std::fmt::Display for SiteSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let cells = match self.cells {
+            None => return write!(f, "{}", self.lattice),
+            Some(CellSet::Sites) => "sites",
+            Some(CellSet::Vertices) => "vertices",
+            Some(CellSet::Edges) => "edges",
+            Some(CellSet::Plaquettes) => "plaquettes",
+            Some(CellSet::Cells) => "cells",
+            Some(CellSet::Zone) => "BZ",
+        };
+        write!(f, "{cells}({})", self.lattice)
+    }
 }
 
 fn site_set(node: &SyntaxNode) -> SiteSet {
     let cells = tokens(node).first().and_then(|t| {
         Some(match t.text().to_ascii_lowercase().as_str() {
-            "sites" => Cells::Sites,
-            "vertices" => Cells::Vertices,
-            "edges" => Cells::Edges,
-            "plaquettes" => Cells::Plaquettes,
-            "cells" => Cells::Cells,
-            "bz" => Cells::Zone,
+            "sites" => CellSet::Sites,
+            "vertices" => CellSet::Vertices,
+            "edges" => CellSet::Edges,
+            "plaquettes" => CellSet::Plaquettes,
+            "cells" => CellSet::Cells,
+            "bz" => CellSet::Zone,
             _ => return None,
         })
     });
@@ -183,26 +218,26 @@ fn sites(parent: &SyntaxNode) -> Option<SiteSet> {
     node(parent, SyntaxKind::SiteSet).map(|n| site_set(&n))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LatticeCell {
-    Square,
-    Honeycomb,
-    Triangular,
-}
+pub type LatticeCell = &'static str;
 
 fn lattice_cell(parent: &SyntaxNode) -> Option<LatticeCell> {
-    tokens(parent).iter().find_map(|t| {
-        Some(match t.text().to_ascii_lowercase().as_str() {
-            "square" => LatticeCell::Square,
-            "honeycomb" | "hexagonal" | "graphene" => LatticeCell::Honeycomb,
-            "triangular" => LatticeCell::Triangular,
-            _ => return None,
+    tokens(parent)
+        .iter()
+        .find_map(|t| {
+            crate::given::LATTICE_KINDS
+                .iter()
+                .copied()
+                .find(|w| is_word(t, w))
         })
-    })
+        .map(|name| match name {
+            "hexagonal" | "graphene" => "honeycomb",
+            other => other,
+        })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Topology {
+/// The surface a lattice is drawn on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LatticeSurface {
     Torus,
     Cylinder,
     Strip,
@@ -221,7 +256,7 @@ pub struct LatticeConstant {
 pub struct Lattice {
     pub oriented: bool,
     pub cell: LatticeCell,
-    pub topology: Option<Topology>,
+    pub topology: Option<LatticeSurface>,
     pub circumference: Option<Extent>,
     pub height: Option<Extent>,
     pub width: Option<Extent>,
@@ -239,15 +274,15 @@ fn lattice(decl: &SyntaxNode) -> Option<Lattice> {
         cell: lattice_cell(decl)?,
         topology: node(decl, SyntaxKind::LatticeTopology).map(|n| {
             if has(&n, "half") {
-                Topology::HalfPlane
+                LatticeSurface::HalfPlane
             } else if has(&n, "torus") {
-                Topology::Torus
+                LatticeSurface::Torus
             } else if has(&n, "cylinder") {
-                Topology::Cylinder
+                LatticeSurface::Cylinder
             } else if has(&n, "strip") {
-                Topology::Strip
+                LatticeSurface::Strip
             } else {
-                Topology::Plane
+                LatticeSurface::Plane
             }
         }),
         circumference: None,
@@ -343,10 +378,19 @@ fn cluster(decl: &SyntaxNode) -> Option<Cluster> {
 }
 
 /// A lattice direction: `x` runs around the circumference, `y` along the height.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Axis {
     X,
     Y,
+}
+
+impl std::fmt::Display for Axis {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::X => "x",
+            Self::Y => "y",
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -992,17 +1036,29 @@ fn physical_clauses(parent: &SyntaxNode) -> Vec<PhysicalClause> {
         .collect()
 }
 
-/// Where an uncertainty comes from.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Where the uncertainty of a declared quantity comes from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UncertaintySource {
-    /// `from neural potential MODEL`.
+    /// `from neural potential M`.
     NeuralPotential(SmolStr),
-    /// `from SOURCE`, its words joined by spaces.
+    /// `from instrument`, `from measurement`.
     External(SmolStr),
 }
 
+/// A column of a data set. A column with an uncertainty takes two columns of the file: the
+/// value, then its standard uncertainty. `correlations` is the file of the correlation
+/// matrix of the values over the rows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DataColumn {
+    pub unit: Option<SmolStr>,
+    pub name: SmolStr,
+    pub uncertainty: Option<SmolStr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlations: Option<SmolStr>,
+}
+
 /// `± σ [from SOURCE]`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Uncertainty {
     pub spread: SmolStr,
     pub source: Option<UncertaintySource>,
@@ -1032,17 +1088,135 @@ fn physical(decl: &SyntaxNode) -> Physical {
         clauses: physical_clauses(decl),
         uncertainty: node(decl, SyntaxKind::Uncertainty).and_then(|n| {
             let words = names(&n);
+            let number = node(&n, SyntaxKind::NumberLit);
+            let offset = usize::from(number.is_none());
             Some(Uncertainty {
-                spread: words.first()?.clone(),
-                source: uncertainty_source(&words[1..]),
+                spread: number
+                    .map(|v| v.trimmed_text().into())
+                    .or_else(|| words.first().cloned())?,
+                source: uncertainty_source(&words[offset..]),
             })
         }),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PatchSurface {
+    Torus,
+    Cylinder,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Geometry {
+    pub surface: Option<PatchSurface>,
+    pub vertex_labels: Vec<SmolStr>,
+    pub edge_labels: Vec<SmolStr>,
+    pub vertices: Option<i32>,
+    pub vectors: Vec<Vec<i32>>,
+    pub sites: Vec<Vec<i32>>,
+    pub bonds: Vec<Vec<i32>>,
+    pub faces: Vec<Vec<i32>>,
+    pub hyperedges: Vec<Vec<i32>>,
+    pub boundary: Vec<i32>,
+    pub patch: Vec<i32>,
+}
+
+fn integer_rows(section: &SyntaxNode) -> Vec<Vec<i32>> {
+    nodes(section, SyntaxKind::IntegerRow)
+        .iter()
+        .map(|row| {
+            nodes(row, SyntaxKind::SignedInteger)
+                .iter()
+                .map(|n| {
+                    let t = tokens(n);
+                    let v = t.last().unwrap().text().parse::<i32>().unwrap();
+                    if t.len() == 2 { -v } else { v }
+                })
+                .collect()
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MatrixGenerator {
+    pub name: SmolStr,
+    pub entries: Vec<Vec<i32>>,
+    pub adjoint: SmolStr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Space {
+    pub basis: Vec<SmolStr>,
+    pub roots: u32,
+    pub statistics: u32,
+    pub grades: Vec<i32>,
+    pub generators: Vec<MatrixGenerator>,
+    pub relations: Vec<Vec<SmolStr>>,
+}
+
+fn space(decl: &SyntaxNode) -> Option<Space> {
+    let numbers = tokens(decl);
+    let mut orders = numbers
+        .iter()
+        .filter(|t| t.kind() == TokenKind::Number)
+        .filter_map(|t| t.text().parse::<u32>().ok());
+    Some(Space {
+        basis: names(&node(decl, SyntaxKind::StateBasis)?),
+        roots: orders.next()?,
+        statistics: orders.next()?,
+        grades: integer_rows(&node(decl, SyntaxKind::StateGrades)?).pop()?,
+        generators: nodes(decl, SyntaxKind::MatrixGenerator)
+            .iter()
+            .map(|g| {
+                let n = names(g);
+                MatrixGenerator {
+                    name: n[0].clone(),
+                    adjoint: n[1].clone(),
+                    entries: integer_rows(g),
+                }
+            })
+            .collect(),
+        relations: nodes(decl, SyntaxKind::MatrixRelation)
+            .iter()
+            .map(names)
+            .collect(),
+    })
+}
+
+fn geometry(decl: &SyntaxNode) -> Geometry {
+    use SyntaxKind::*;
+    let rows = |k| node(decl, k).map(|n| integer_rows(&n)).unwrap_or_default();
+    Geometry {
+        surface: tokens(decl).last().and_then(|t| match t.text() {
+            "torus" => Some(PatchSurface::Torus),
+            "cylinder" => Some(PatchSurface::Cylinder),
+            _ => None,
+        }),
+        vertices: tokens(decl)
+            .iter()
+            .find(|t| t.kind() == TokenKind::Number)
+            .and_then(|t| t.text().parse().ok()),
+        vertex_labels: node(decl, VertexLabels)
+            .map(|n| names(&n))
+            .unwrap_or_default(),
+        edge_labels: node(decl, EdgeLabels)
+            .map(|n| names(&n))
+            .unwrap_or_default(),
+        vectors: rows(PrimitiveVectors),
+        sites: rows(SitePositions),
+        bonds: rows(BondOrbits),
+        faces: rows(FaceOrbits),
+        hyperedges: rows(Hyperedges),
+        boundary: rows(BoundaryVertices).pop().unwrap_or_default(),
+        patch: rows(PatchSize).pop().unwrap_or_default(),
     }
 }
 
 /// What the description after `given NAME :` declares.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Given {
+    Geometry(Geometry),
+    Space(Space, SiteSet),
     Lattice(Lattice),
     Cluster(Cluster),
     Boundary(Boundary),
@@ -1064,6 +1238,11 @@ pub enum Given {
     FiniteGroup(Option<GroupExpr>),
     Subgroup {
         of: SmolStr,
+    },
+    /// `data from "gap.csv" with columns J, Δ ± σ`.
+    Dataset {
+        file: SmolStr,
+        columns: Vec<DataColumn>,
     },
     FusionCategory {
         theory: Theory,
@@ -1090,6 +1269,7 @@ pub enum Given {
     SpinGroup(Vec<SpinGroupGenerator>),
     State {
         equilibrium: bool,
+        sector: Option<SmolStr>,
         hamiltonian: Option<SmolStr>,
         group: SmolStr,
     },
@@ -1098,7 +1278,7 @@ pub enum Given {
     Model(Model),
     Carrier(Carrier),
     Sector,
-    Number(NumberSort),
+    Number(NumberSort, Option<SmolStr>),
     StrictIndex(SmolStr),
     BaseDimension,
     Physical(Physical),
@@ -1112,6 +1292,8 @@ pub fn given_production(type_desc: &SyntaxNode) -> Option<SyntaxNode> {
 /// Read the declaration of a production node of the `given` table.
 pub fn given(decl: &SyntaxNode) -> Option<Given> {
     Some(match decl.kind() {
+        SyntaxKind::SpaceDecl => Given::Space(space(decl)?, sites(decl)?),
+        SyntaxKind::CrystalDecl | SyntaxKind::GraphDecl => Given::Geometry(geometry(decl)),
         SyntaxKind::LatticeDecl => Given::Lattice(lattice(decl)?),
         SyntaxKind::ClusterDecl => Given::Cluster(cluster(decl)?),
         SyntaxKind::BoundaryDecl => Given::Boundary(boundary(decl)?),
@@ -1132,6 +1314,25 @@ pub fn given(decl: &SyntaxNode) -> Option<Given> {
         },
         SyntaxKind::FiniteGroupDecl => Given::FiniteGroup(group_expr(decl)),
         SyntaxKind::SubgroupDecl => Given::Subgroup { of: name(decl)? },
+        SyntaxKind::DatasetDecl => Given::Dataset {
+            file: node(decl, SyntaxKind::StringLit)?
+                .trimmed_text()
+                .trim_matches('"')
+                .into(),
+            columns: nodes(decl, SyntaxKind::DataColumn)
+                .iter()
+                .filter_map(|column| {
+                    let mut written = names(column).into_iter();
+                    Some(DataColumn {
+                        unit: node(column, SyntaxKind::Unit).map(|n| n.trimmed_text().into()),
+                        name: written.next()?,
+                        uncertainty: written.next(),
+                        correlations: node(column, SyntaxKind::StringLit)
+                            .map(|file| file.trimmed_text().trim_matches('"').into()),
+                    })
+                })
+                .collect(),
+        },
         SyntaxKind::FusionCategoryDecl => Given::FusionCategory {
             theory: theory(decl)?,
             f_symbols: nodes(decl, SyntaxKind::FSymbol)
@@ -1165,8 +1366,14 @@ pub fn given(decl: &SyntaxNode) -> Option<Given> {
         SyntaxKind::SpinGroupDecl => Given::SpinGroup(spin_group_generators(decl)),
         SyntaxKind::StateDecl => {
             let mut written = names(decl);
+            let sector = if has(decl, "sector") {
+                Some(written.pop()?)
+            } else {
+                None
+            };
             let group = written.pop()?;
             Given::State {
+                sector,
                 equilibrium: has(decl, "equilibrium"),
                 hamiltonian: written.pop(),
                 group,
@@ -1195,15 +1402,20 @@ pub fn given(decl: &SyntaxNode) -> Option<Given> {
             Carrier::Operator
         }),
         SyntaxKind::SectorDecl => Given::Sector,
-        SyntaxKind::NumberDecl => Given::Number(if has(decl, "positive") {
-            NumberSort::PositiveInteger
-        } else if has(decl, "integer") {
-            NumberSort::Integer
-        } else if has(decl, "small") {
-            NumberSort::SmallParameter
-        } else {
-            NumberSort::Real
-        }),
+        SyntaxKind::NumberDecl => Given::Number(
+            if has(decl, "positive") {
+                NumberSort::PositiveInteger
+            } else if has(decl, "integer") {
+                NumberSort::Integer
+            } else if has(decl, "small") {
+                NumberSort::SmallParameter
+            } else {
+                NumberSort::Real
+            },
+            node(decl, SyntaxKind::NumberLit)
+                .map(|n| n.trimmed_text().into())
+                .or_else(|| name(decl)),
+        ),
         SyntaxKind::StrictIndexDecl => Given::StrictIndex(name(decl)?),
         SyntaxKind::BaseDimensionDecl => Given::BaseDimension,
         SyntaxKind::PhysicalDecl => Given::Physical(physical(decl)),
@@ -1245,10 +1457,10 @@ mod tests {
         ) else {
             panic!()
         };
-        assert_eq!(lattice.cell, LatticeCell::Honeycomb);
-        assert_eq!(lattice.topology, Some(Topology::Torus));
+        assert_eq!(lattice.cell, "honeycomb");
+        assert_eq!(lattice.topology, Some(LatticeSurface::Torus));
         assert_eq!(lattice.circumference, Some(Extent::Symbol("L".into())));
-        assert_eq!(lattice.height, Some(Extent::Fixed(2)));
+        assert_eq!(lattice.height, Some(Extent::Fixed("2".into())));
         assert_eq!(lattice.constant.unwrap().name, "a");
         assert_eq!(lattice.basis.unwrap(), ["a₁", "a₂"]);
     }
@@ -1259,10 +1471,10 @@ mod tests {
             panic!()
         };
         assert_eq!(cluster.periodic, Some(true));
-        assert_eq!(cluster.shape, ClusterShape::Patch(LatticeCell::Triangular));
+        assert_eq!(cluster.shape, ClusterShape::Patch("triangular"));
         assert_eq!(
             cluster.size,
-            Some((Extent::Fixed(3), Some(Extent::Fixed(3))))
+            Some((Extent::Fixed("3".into()), Some(Extent::Fixed("3".into()))))
         );
     }
 
@@ -1276,7 +1488,7 @@ mod tests {
         assert_eq!(
             field.sites,
             Some(SiteSet {
-                cells: Some(Cells::Vertices),
+                cells: Some(CellSet::Vertices),
                 lattice: "Λ".into()
             })
         );

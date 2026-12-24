@@ -1,4 +1,4 @@
-import WeylLib.DoubleDual
+import WeylLib.DoubleBraiding
 import Mathlib.Algebra.Category.ModuleCat.Monoidal.Basic
 
 namespace WeylLib.Topo
@@ -135,6 +135,20 @@ abbrev unit (G : Type) [Group G] [Fintype G] [DecidableEq G] : DoubleRep G where
         rw [source,mul_eq_one_iff_eq_inv,inv_mul_eq_iff_eq_mul,mul_inv_cancel]
       simp [h] }
   full := rfl
+
+def fromUnit {Y : DoubleRep G} (v : Y.carrier) (h : Y.data.Fixed v) : unit G ⟶ Y :=
+  ⟨LinearMap.toSpanSingleton ℂ Y.carrier v, by
+    constructor
+    · intro a c
+      change (if a = 1 then (LinearMap.id : Module.End ℂ ℂ) else 0) c • v =
+        Y.data.grade a (c • v)
+      have e := Y.data.orthogonal a 1 v h.1
+      rw [h.2.1] at e
+      rw [grade_scalar,map_smul,e]
+      split <;> simp
+    · intro t c
+      change c • v = Y.data.act t (c • v)
+      rw [map_smul,h.2.2]⟩
 
 abbrev pair (X Y : DoubleRep G) : DoubleRep G where
   carrier := X.carrier ⊗[ℂ] Y.carrier

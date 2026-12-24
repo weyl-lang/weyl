@@ -15,8 +15,8 @@ use std::collections::BTreeMap;
 
 use weyl_num::Cyclotomic;
 
-use crate::group::FinGroup;
-use crate::qudit::{QuditOp, average, sum};
+use weyl_group::group::FinGroup;
+use weyl_group::qudit::{QuditOp, average, sum};
 
 /// An oriented cell complex with marked boundary components.
 #[derive(Debug, Clone)]

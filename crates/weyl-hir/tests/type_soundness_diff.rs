@@ -27,34 +27,33 @@ fn cmul(a: C, b: C) -> C {
 
 /// Dense row-major matrix.
 #[derive(Clone, PartialEq, Eq)]
-struct Mat(Vec<C>);
+struct Mat<const D: usize = DIM>(Vec<C>);
 
-impl Mat {
+impl<const D: usize> Mat<D> {
     fn zero() -> Self {
-        Mat(vec![(0, 0); DIM * DIM])
+        Mat(vec![(0, 0); D * D])
     }
 
-    fn add_scaled(&mut self, other: &Mat, c: C) {
+    fn add_scaled(&mut self, other: &Self, c: C) {
         for (a, b) in self.0.iter_mut().zip(&other.0) {
             let p = cmul(*b, c);
             *a = (a.0 + p.0, a.1 + p.1);
         }
     }
 
-    fn mul(&self, rhs: &Mat) -> Mat {
-        // Every factor here is a Pauli word or a short sum of them, so rows are sparse.
-        let mut out = Mat::zero();
-        for i in 0..DIM {
-            for k in 0..DIM {
-                let a = self.0[i * DIM + k];
+    fn mul(&self, rhs: &Self) -> Self {
+        let mut out = Self::zero();
+        for i in 0..D {
+            for k in 0..D {
+                let a = self.0[i * D + k];
                 if a == (0, 0) {
                     continue;
                 }
-                for j in 0..DIM {
-                    let b = rhs.0[k * DIM + j];
+                for j in 0..D {
+                    let b = rhs.0[k * D + j];
                     if b != (0, 0) {
                         let p = cmul(a, b);
-                        let slot = &mut out.0[i * DIM + j];
+                        let slot = &mut out.0[i * D + j];
                         *slot = (slot.0 + p.0, slot.1 + p.1);
                     }
                 }
@@ -63,18 +62,18 @@ impl Mat {
         out
     }
 
-    fn dagger(&self) -> Mat {
-        let mut out = Mat::zero();
-        for i in 0..DIM {
-            for j in 0..DIM {
-                let (re, im) = self.0[i * DIM + j];
-                out.0[j * DIM + i] = (re, -im);
+    fn dagger(&self) -> Self {
+        let mut out = Self::zero();
+        for i in 0..D {
+            for j in 0..D {
+                let (re, im) = self.0[i * D + j];
+                out.0[j * D + i] = (re, -im);
             }
         }
         out
     }
 
-    fn neg(&self) -> Mat {
+    fn neg(&self) -> Self {
         Mat(self.0.iter().map(|&(a, b)| (-a, -b)).collect())
     }
 
@@ -82,7 +81,7 @@ impl Mat {
         self.0.iter().all(|&c| c == (0, 0))
     }
 
-    fn commutator(&self, rhs: &Mat) -> Mat {
+    fn commutator(&self, rhs: &Self) -> Self {
         let mut out = self.mul(rhs);
         out.add_scaled(&rhs.mul(self), (-1, 0));
         out
@@ -297,7 +296,7 @@ claim  K conserves A_v, B_p, P_j
         let unexpected: Vec<_> = res
             .diagnostics
             .iter()
-            .filter(|d| !matches!(d.code, DiagCode::E0340 | DiagCode::E0320))
+            .filter(|d| !matches!(d.code, DiagCode::E0341 | DiagCode::E0320))
             .collect();
         assert!(
             unexpected.is_empty(),
@@ -350,7 +349,7 @@ claim  K conserves A_v, B_p, P_j
         }
 
         // 2. `[Ta_j, Tb_j] = 0`: accepted means zero, refuted means non-zero.
-        let refuted = res.diagnostics.iter().any(|d| d.code == DiagCode::E0340);
+        let refuted = res.diagnostics.iter().any(|d| d.code == DiagCode::E0341);
         let zero = (0..L as usize).all(|j| ma[j].commutator(&mb[j]).is_zero());
         assert_eq!(
             !refuted, zero,
@@ -467,4 +466,249 @@ claim  K conserves A_v, B_p, P_j
     assert!(tally.comm_zero > 10 && tally.comm_nonzero > 10);
     assert!(tally.neutral > 0 && tally.charged > 20);
     assert!(tally.conserved_rows > 20 && tally.broken_rows > 20);
+}
+
+impl<const D: usize> Mat<D> {
+    fn diagonal(entries: [i64; D]) -> Self {
+        let mut m = Self::zero();
+        for (i, v) in entries.into_iter().enumerate() {
+            m.0[i * D + i] = (v, 0);
+        }
+        m
+    }
+
+    fn raising() -> Self {
+        let mut m = Self::zero();
+        for col in 0..D - 1 {
+            m.0[(col + 1) * D + col] = (1, 0);
+        }
+        m
+    }
+
+    fn tensor<const R: usize, const OUT: usize>(&self, other: &Mat<R>) -> Mat<OUT> {
+        assert_eq!(OUT, D * R);
+        let mut product = Mat::zero();
+        for (i, &x) in self.0.iter().enumerate() {
+            for (j, &y) in other.0.iter().enumerate() {
+                let row = i / D * R + j / R;
+                let col = i % D * R + j % R;
+                product.0[row * OUT + col] = cmul(x, y);
+            }
+        }
+        product
+    }
+
+    fn adjoint_in_basis(&self, gram: &Self) -> Self {
+        let mut out = self.dagger();
+        for (i, z) in out.0.iter_mut().enumerate() {
+            let (row, col) = (i / D, i % D);
+            let from = gram.0[col * D + col].0;
+            let to = gram.0[row * D + row].0;
+            *z = (z.0 * from / to, z.1 * from / to);
+        }
+        assert!(gram.mul(&out) == self.dagger().mul(gram));
+        out
+    }
+}
+
+#[test]
+fn mode_types_and_conservation_agree_with_occupation_matrices() {
+    const BOSE: usize = 5;
+    const SPIN: usize = 3;
+    const FERMI: usize = 2 * 2;
+    type Modes = Mat<{ FERMI * BOSE * SPIN }>;
+    let product = |left: &Mat<2>, right: &Mat<2>, bose: &Mat<BOSE>, spin: &Mat<SPIN>| -> Modes {
+        let fermions: Mat<FERMI> = left.tensor(right);
+        let rest: Mat<{ BOSE * SPIN }> = bose.tensor(spin);
+        fermions.tensor(&rest)
+    };
+    let unit = Mat::diagonal([1, 1]);
+    let ib = Mat::diagonal([1; BOSE]);
+    let is = Mat::diagonal([1; SPIN]);
+    let sign = Mat::diagonal([1, -1]);
+    let destroy = Mat::raising().dagger();
+    let c1 = product(&destroy, &unit, &ib, &is);
+    let c2 = product(&sign, &destroy, &ib, &is);
+    let parity = product(&sign, &sign, &ib, &is);
+    let bose_norms = Mat::diagonal(std::array::from_fn(|n| (1..=n as i64).product()));
+    let spin_norms = Mat::diagonal(std::array::from_fn(|level| {
+        (1..=level).map(|j| (j * (SPIN - j)) as i64).product()
+    }));
+    let gram = product(&unit, &unit, &bose_norms, &spin_norms);
+    let bose_create = Mat::<BOSE>::raising();
+    let bose_destroy = bose_create.adjoint_in_basis(&bose_norms);
+    let pair = bose_destroy
+        .mul(&bose_destroy)
+        .commutator(&bose_create.mul(&bose_create));
+    let diagonal = |n: usize| pair.0[n * BOSE + n].0;
+    let offset = diagonal(0);
+    let slope = diagonal(1) - offset;
+    for n in 0..BOSE - 2 {
+        assert_eq!(diagonal(n), slope * n as i64 + offset);
+    }
+    let relation = format!(
+        "given Λ : dimer\ngiven a : boson on vertices(Λ)\nclaim [a_1 a_1, a†_1 a†_1] = {slope} a†_1 a_1 + {offset}\n"
+    );
+    let parsed = parse(&relation, FileId(0));
+    assert!(parsed.diagnostics.is_empty(), "{relation}");
+    let checked = elaborate(&parsed.syntax(), FileId(0));
+    assert!(
+        checked.diagnostics.is_empty(),
+        "{relation}{:?}",
+        checked.diagnostics
+    );
+    let create = product(&unit, &unit, &bose_create, &is);
+    let a = create.adjoint_in_basis(&gram);
+    let up = product(&unit, &unit, &ib, &Mat::raising());
+    let hop = c1.dagger().mul(&c2);
+    let mut charge = product(&unit, &unit, &ib, &Mat::diagonal([-1, 0, 1]));
+    charge.add_scaled(&c1.dagger().mul(&c1), (1, 0));
+    charge.add_scaled(&create.mul(&a), (1, 0));
+    for (term, adjoint, matrix) in [
+        ("c_2", "c†_2", c2),
+        ("c†_1 c_2", "c†_2 c_1", hop.clone()),
+        ("a_1", "a†_1", a.clone()),
+        ("a_1 a_1", "a†_1 a†_1", a.mul(&a)),
+        ("S⁺_1", "S⁻_1", up.clone()),
+        ("a_1 S⁺_1", "S⁻_1 a†_1", a.mul(&up)),
+        ("c†_1 c_2 a_1", "a†_1 c†_2 c_1", hop.mul(&a)),
+        (
+            "c†_1 c_2 a_1 S⁺_1",
+            "S⁻_1 a†_1 c†_2 c_1",
+            hop.mul(&a).mul(&up),
+        ),
+    ] {
+        for (suffix, factor) in [
+            (String::new(), (0, 0)),
+            (format!(" + {adjoint}"), (1, 0)),
+            (format!(" − {adjoint}"), (-1, 0)),
+            (format!(" + i {adjoint}"), (0, 1)),
+        ] {
+            let src = format!(
+                "given Λ : dimer
+given c : fermion on vertices(Λ)
+given a : boson on vertices(Λ)
+given S : spin-1 on vertices(Λ)
+define Q ≔ c†_1 c_1 + a†_1 a_1 + Sᶻ_1
+define K ≔ {term}{suffix}
+claim [K, Q] = 0
+"
+            );
+            let parsed = parse(&src, FileId(0));
+            assert!(
+                parsed.diagnostics.is_empty(),
+                "{src}{:?}",
+                parsed.diagnostics
+            );
+            let result = elaborate(&parsed.syntax(), FileId(0));
+            let mut k = matrix.clone();
+            k.add_scaled(&matrix.adjoint_in_basis(&gram), factor);
+            let expected = if k.commutator(&charge).is_zero() {
+                vec![]
+            } else {
+                vec![DiagCode::E0341]
+            };
+            assert_eq!(
+                result
+                    .diagnostics
+                    .iter()
+                    .map(|d| d.code)
+                    .collect::<Vec<_>>(),
+                expected,
+                "{src}{:?}",
+                result.diagnostics
+            );
+            let hir = &result.module;
+            let op = hir
+                .interner
+                .get_op(hir.types.named_types["K"].ty.as_op().unwrap());
+            let adjoint_k = k.adjoint_in_basis(&gram);
+            let herm = if adjoint_k == k {
+                Herm::Herm
+            } else if adjoint_k == k.neg() {
+                Herm::AntiHerm
+            } else {
+                Herm::Gen
+            };
+            assert_eq!(op.herm, herm, "{src}");
+            let conjugated = parity.mul(&k).mul(&parity);
+            assert_eq!(op.reps.parity.is_even(), conjugated == k, "{src}");
+            assert_eq!(op.reps.parity.is_odd(), conjugated == k.neg(), "{src}");
+        }
+    }
+}
+
+#[test]
+fn declared_matrices_obey_the_same_identities_as_builtin_operators() {
+    let base = "given Λ : dimer\n";
+    let fields = [
+        ("given a : fermion on vertices(Λ)", "a_1", "a_2"),
+        (
+            "given T : space basis (empty,occupied) roots 4 statistics 2 grades (0,1) generators (x ((1,2,1)) adjoint y,y ((2,1,1)) adjoint x,z ((2,2,1)) adjoint z) relations ((y,x,z)) on vertices(Λ)",
+            "Tˣ_1",
+            "Tˣ_2",
+        ),
+    ];
+    for (field, a, b) in fields {
+        let src = format!(
+            "{base}{field}\nclaim [{a}, {a}†]₊ = 1\nclaim [{a}, {b}]₊ = 0\nclaim [{a}, {b}†]₊ = 0\n"
+        );
+        let parsed = parse(&src, FileId(0));
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "{src}{:?}",
+            parsed.diagnostics
+        );
+        let result = elaborate(&parsed.syntax(), FileId(0));
+        assert!(
+            result.diagnostics.is_empty(),
+            "{src}{:?}",
+            result.diagnostics
+        );
+    }
+    let clock = format!(
+        "{base}given T : space basis (a,b,c) roots 3 statistics 1 grades (0,0,0) generators (z ((1,1,1),(2,2,1,1,1),(3,3,1,1,2)) adjoint y, y ((1,1,1),(2,2,1,1,2),(3,3,1,1,1)) adjoint z) relations ((z,z,y)) on vertices(Λ)\nclaim Tᶻ_1 Tᶻ_1 Tᶻ_1 = 1\n"
+    );
+    let parsed = parse(&clock, FileId(0));
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let result = elaborate(&parsed.syntax(), FileId(0));
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    for invalid in [
+        clock.replace("(z,z,y)", "(z,z,z)"),
+        clock.replace("adjoint y", "adjoint z"),
+    ] {
+        let parsed = parse(&invalid, FileId(0));
+        let result = elaborate(&parsed.syntax(), FileId(0));
+        assert!(
+            result.diagnostics.iter().any(|d| d.code == DiagCode::E0101),
+            "{invalid}"
+        );
+    }
+    let cyclic = "given T : space basis (a,b,c) roots 4 statistics 3 grades (0,1,2) generators (x ((2,1,1,1,1),(3,2,1),(1,3,1)) adjoint y, y ((1,2,1,1,−1),(2,3,1),(3,1,1)) adjoint x) on vertices(Λ)";
+    for (op, neutral) in [
+        ("Tˣ_1 + Tʸ_1", false),
+        ("Tˣ_1 Tʸ_2 + Tˣ_2 Tʸ_1", true),
+        ("Tˣ_1 χ_2† + χ_2 Tʸ_1", true),
+        ("Tˣ_1 χ_2 + χ_2† Tʸ_1", false),
+    ] {
+        let src = format!(
+            "{base}{cyclic}\ngiven χ : ℤ_3 parafermion on vertices(Λ)\ndefine H ≔ {op}\nclaim H : Hamiltonian\n"
+        );
+        let parsed = parse(&src, FileId(0));
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "{src}{:?}",
+            parsed.diagnostics
+        );
+        let result = elaborate(&parsed.syntax(), FileId(0));
+        assert!(
+            if neutral {
+                result.diagnostics.is_empty()
+            } else {
+                result.diagnostics.iter().any(|d| d.code == DiagCode::E0305)
+            },
+            "{src}{:?}",
+            result.diagnostics
+        );
+    }
 }

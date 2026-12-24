@@ -5,7 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-tempfile = { workspace = true, optional = true }
+num-integer.workspace = true
+weyl-models = { path = "../weyl-models" }
 anyhow.workspace = true
 clap.workspace = true
 schemars.workspace = true
@@ -16,37 +17,23 @@ tokio.workspace = true
 weyl-canonical = { path = "../weyl-canonical" }
 weyl-egraph = { path = "../weyl-egraph" }
 weyl-hir = { path = "../weyl-hir" }
-weyl-jit-clif = { path = "../weyl-jit-clif", optional = true }
 weyl-mcp = { path = "../weyl-mcp" }
-weyl-mlir = { path = "../weyl-mlir", optional = true }
-weyl-ffi = { path = "../weyl-ffi", features = ["native"] }
+weyl-ffi = { path = "../weyl-ffi" }
 weyl-num = { path = "../weyl-num" }
-weyl-neural-rt = { path = "../weyl-neural-rt" }
 weyl-oracle = { path = "../weyl-oracle" }
 weyl-rep = { path = "../weyl-rep" }
 weyl-series = { path = "../weyl-series" }
 weyl-syntax = { path = "../weyl-syntax" }
 weyl-tir = { path = "../weyl-tir" }
-weyl-tilelang = { path = "../weyl-tilelang", optional = true }
 weyl-lean = { path = "../weyl-lean" }
+weyl-group = { path = "../weyl-group" }
 weyl-topo = { path = "../weyl-topo" }
 weyl-types = { path = "../weyl-types" }
-
-[features]
-default = ["jit"]
-# Cranelift matvec for the unreduced ED control of the pCUT pipeline.
-jit = ["dep:weyl-jit-clif"]
-# Native compilation and MLIR / LLVM IR emission.
-mlir = ["dep:weyl-mlir", "dep:tempfile"]
-tilelang = ["dep:weyl-tilelang", "weyl-ffi/gpu"]
-# Neural potentials whose atomic networks are ONNX models.
-onnx = ["weyl-neural-rt/onnx"]
 
 [dev-dependencies]
 criterion.workspace = true
 num-bigint.workspace = true
 weyl-cas = { path = "../weyl-cas" }
-insta.workspace = true
 
 [[bench]]
 name = "kernel"

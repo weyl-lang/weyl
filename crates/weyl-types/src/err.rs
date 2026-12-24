@@ -805,6 +805,108 @@ impl fmt::Display for Err {
     }
 }
 
+/// Where a contribution to the error of a result comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetSource {
+    Truncation,
+    FiniteCluster,
+    Extrapolation,
+    Sampling,
+    Backend,
+    Input,
+}
+
+impl fmt::Display for BudgetSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Truncation => "truncation",
+            Self::FiniteCluster => "finite cluster",
+            Self::Extrapolation => "extrapolation",
+            Self::Sampling => "sampling",
+            Self::Backend => "numerical back end",
+            Self::Input => "input",
+        })
+    }
+}
+
+/// What is known about the size of a contribution.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetStanding {
+    /// A bound with an independent justification.
+    Bound(f64),
+    /// A measured number that bounds nothing: the spread of an approximant family, the
+    /// discrepancy from a reference on a finite cluster.
+    Diagnostic(f64),
+    /// Only the form of the remainder is known.
+    Formal,
+}
+
+/// One contribution to the error of a result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BudgetEntry {
+    pub source: BudgetSource,
+    pub detail: String,
+    pub standing: BudgetStanding,
+}
+
+impl fmt::Display for BudgetEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.source, self.detail)?;
+        match self.standing {
+            BudgetStanding::Bound(b) => write!(f, " ≤ {b:.1e} (bound)"),
+            BudgetStanding::Diagnostic(d) => write!(f, " ~ {d:.1e} (diagnostic, not a bound)"),
+            BudgetStanding::Formal => write!(f, " (form of the remainder only)"),
+        }
+    }
+}
+
+impl Err {
+    /// The sources of error the tag records, one entry each. A tag carries no numbers, so
+    /// every entry stands as [`BudgetStanding::Formal`].
+    pub fn budget(&self) -> Vec<BudgetEntry> {
+        let formal = |source, detail: String| BudgetEntry {
+            source,
+            detail,
+            standing: BudgetStanding::Formal,
+        };
+        let mut entries = Vec::new();
+        if !self.trunc.is_exact() {
+            entries.push(formal(BudgetSource::Truncation, self.trunc.to_string()));
+        }
+        for s in &self.epi.sources {
+            entries.push(match s {
+                EpiSource::PadeSpread { family } => {
+                    formal(BudgetSource::Extrapolation, family.clone())
+                }
+                EpiSource::ScalingLimit => {
+                    formal(BudgetSource::Extrapolation, "scaling limit".to_string())
+                }
+                EpiSource::TruncationAt { var, order } => formal(
+                    BudgetSource::Truncation,
+                    format!("of the input series at {var}^{order}"),
+                ),
+                EpiSource::MonteCarlo { samples } => {
+                    formal(BudgetSource::Sampling, format!("{samples} samples"))
+                }
+                EpiSource::NeuralPotential { model } => {
+                    formal(BudgetSource::Backend, format!("neural potential {model}"))
+                }
+                EpiSource::FloatingPoint {
+                    input,
+                    accumulation,
+                } => formal(
+                    BudgetSource::Backend,
+                    format!("roundoff, input {input}, accumulation {accumulation}"),
+                ),
+                EpiSource::External(name) => formal(BudgetSource::Backend, name.clone()),
+            });
+        }
+        entries
+    }
+}
+
 /// Runtime uncertainty payload carried alongside numeric values (not part of static type identity).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RuntimeUncertainty {
@@ -951,17 +1053,21 @@ pub fn add_err(a: &ValueInfo, b: &ValueInfo) -> Err {
 /// Arithmetic error propagation for multiplication `a * b`.
 ///
 /// Remainder ideal is $I \cdot \mathrm{Supp}(b) + J \cdot \mathrm{Supp}(a) + I \cdot J$.
-/// Exact zero annihilates truncation remainder; $I \cdot J$ is always preserved even when
+/// Exact zero annihilates the truncation remainder and keeps the epistemic sources of both
+/// factors; $I \cdot J$ is always preserved even when
 /// known parts vanish.
 pub fn mul_err(a: &ValueInfo, b: &ValueInfo) -> Err {
+    let epi = a.err.epi.join(&b.err.epi);
     if (a.is_exact_zero && a.err.is_exact()) || (b.is_exact_zero && b.err.is_exact()) {
-        return Err::exact();
+        return Err {
+            trunc: Trunc::exact(),
+            epi,
+        };
     }
     let term1 = a.err.trunc.mul_ideal(&b.valuation.support_ideal);
     let term2 = b.err.trunc.mul_ideal(&a.valuation.support_ideal);
     let term3 = a.err.trunc.mul_ideal(&b.err.trunc);
     let trunc = term1.join(&term2).join(&term3);
-    let epi = a.err.epi.join(&b.err.epi);
     Err { trunc, epi }
 }
 
@@ -970,8 +1076,12 @@ pub fn mul_err(a: &ValueInfo, b: &ValueInfo) -> Err {
 /// Unlike multiplication, dividing by a positive-valuation quantity `b` shifts the
 /// truncation remainder *downward* (decreasing precision), never upward.
 pub fn div_err(a: &ValueInfo, b: &ValueInfo) -> Err {
+    let epi = a.err.epi.join(&b.err.epi);
     if a.is_exact_zero && a.err.is_exact() {
-        return Err::exact();
+        return Err {
+            trunc: Trunc::exact(),
+            epi,
+        };
     }
     let term1 = a.err.trunc.div_by_valuation(&b.valuation);
     let b_rel = b
@@ -982,6 +1092,5 @@ pub fn div_err(a: &ValueInfo, b: &ValueInfo) -> Err {
     let term2 = b_rel.mul_ideal(&a.valuation.support_ideal);
     let term3 = term1.mul_ideal(&b_rel);
     let trunc = term1.join(&term2).join(&term3);
-    let epi = a.err.epi.join(&b.err.epi);
     Err { trunc, epi }
 }

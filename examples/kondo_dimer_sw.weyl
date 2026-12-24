@@ -1,0 +1,18 @@
+model  Kondo dimer: strong exchange
+
+units  K = 1
+given  Λ : open chain of 2 sites
+given  c↑, c↓ : fermion on vertices(Λ)
+given  σ : spin-1/2 on vertices(Λ)
+given  K : energy
+given  t : small parameter
+
+define H₀ ≔ (K/4) Σ_j (σˣ_j (c↑†_j c↓_j + c↓†_j c↑_j) + i σʸ_j (c↓†_j c↑_j − c↑†_j c↓_j) + σᶻ_j (c↑†_j c↑_j − c↓†_j c↓_j))
+define V  ≔ − t (c↑†_1 c↑_2 + c↑†_2 c↑_1 + c↓†_1 c↓_2 + c↓†_2 c↓_1)
+define H  ≔ H₀ + V
+
+claim  H : Hermitian
+
+expand H_eff ≔ SW of H around H₀ to O(t³)
+
+compare H_eff with exact spectrum

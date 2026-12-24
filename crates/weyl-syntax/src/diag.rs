@@ -50,6 +50,9 @@ pub enum DiagCode {
     E0330,
     E0331,
     E0340,
+    E0341,
+    E0342,
+    E0343,
     E0350,
     E0360,
     E0370,
@@ -88,6 +91,9 @@ impl DiagCode {
             Self::E0330 => "E0330",
             Self::E0331 => "E0331",
             Self::E0340 => "E0340",
+            Self::E0341 => "E0341",
+            Self::E0342 => "E0342",
+            Self::E0343 => "E0343",
             Self::E0350 => "E0350",
             Self::E0360 => "E0360",
             Self::E0370 => "E0370",
@@ -116,6 +122,8 @@ impl DiagCode {
             Self::E0320 => "Conserves",
             Self::E0330 | Self::E0331 => "Err-Lattice",
             Self::E0340 => "T-Braid",
+            Self::E0341 => "ClaimEq",
+            Self::E0342 | Self::E0343 => "Claim",
             Self::E0350 => "Cocycle",
             Self::E0360 => "Lagrangian",
             Self::E0370 | Self::E0371 | Self::E0372 | Self::E0373 => "NonAbelian-Topo",
@@ -150,11 +158,61 @@ pub struct ReasoningStep {
     pub detail: String,
 }
 
+pub type ClaimDecision = Result<(), ClaimFailure>;
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaimCause {
+    ExchangePhase,
+    NormalForm,
+    SiteOrder,
+    SymmetryCoverage,
+    ResourceLimit,
+    InvalidAction,
+    MissingInput,
+    Unsupported,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaimFailure {
+    Refuted(DiagCode),
+    Undecided(ClaimCause),
+}
+
+impl ClaimFailure {
+    fn classification(self) -> (DiagCode, &'static str) {
+        match self {
+            Self::Refuted(code) => (code, "refuted"),
+            Self::Undecided(ClaimCause::Unsupported) => (DiagCode::E0343, "unsupported"),
+            Self::Undecided(ClaimCause::InvalidAction) => (DiagCode::E0342, "prerequisite"),
+            Self::Undecided(ClaimCause::ResourceLimit) => (DiagCode::E0342, "resource_limit"),
+            Self::Undecided(ClaimCause::MissingInput) => (DiagCode::E0342, "missing_input"),
+            Self::Undecided(ClaimCause::SymmetryCoverage) => (DiagCode::E0342, "symmetry_coverage"),
+            Self::Undecided(
+                ClaimCause::NormalForm | ClaimCause::ExchangePhase | ClaimCause::SiteOrder,
+            ) => (DiagCode::E0342, "undecided"),
+        }
+    }
+
+    pub fn diagnostic(self, message: impl Into<String>) -> Diagnostic {
+        let mut diagnostic = Diagnostic::error(self.classification().0, message);
+        diagnostic.claim = Some(self);
+        diagnostic
+    }
+
+    pub fn obligation_kind(self) -> &'static str {
+        self.classification().1
+    }
+}
+
 /// Structured compiler diagnostic.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Diagnostic {
     pub severity: Severity,
     pub code: DiagCode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claim: Option<ClaimFailure>,
     pub message: String,
     pub labels: Vec<DiagLabel>,
     pub reasoning: Vec<ReasoningStep>,
@@ -167,6 +225,7 @@ impl Diagnostic {
         Self {
             severity: Severity::Error,
             code,
+            claim: None,
             message: message.into(),
             labels: Vec::new(),
             reasoning: Vec::new(),
@@ -179,6 +238,7 @@ impl Diagnostic {
         Self {
             severity: Severity::Warning,
             code,
+            claim: None,
             message: message.into(),
             labels: Vec::new(),
             reasoning: Vec::new(),
@@ -368,6 +428,7 @@ impl Diagnostic {
             "severity": self.severity,
             "code": self.code.as_str(),
             "rule": self.code.rule(),
+            "claim": self.claim,
             "message": self.message,
             "labels": labels,
             "reasoning": reasoning,

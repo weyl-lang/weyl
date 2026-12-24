@@ -1,14 +1,15 @@
 //! Two-pass type-guided `CST → HIR` elaborator and physical type checker.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use smol_str::SmolStr;
-use weyl_canonical::{Grade, PauliAxis, SpinComponent};
+use weyl_canonical::{CRational, PauliAxis};
 use weyl_num::Rational;
 use weyl_syntax::ast;
 use weyl_syntax::ast::term;
+use weyl_syntax::{ClaimCause, ClaimDecision, ClaimFailure};
 use weyl_syntax::{
     DiagCode, Diagnostic, FileId, Span, SyntaxElement, SyntaxKind, SyntaxNode, TokenKind,
 };
@@ -21,16 +22,19 @@ use weyl_types::{
 };
 
 use crate::hir::{
-    CellSet, ClaimDecl, ClaimKind, CohomologyGroup, CompIdx, CompareDecl, DefineDecl,
-    DefinitionForm, DomainExpr, ExpandDecl, ExpansionMethod, Expr, ExprId, FamilyIndex,
-    GivenIdentity, HirModule, Item, ItemId, Property, Reference, ScalarExpr, Script, SiteExpr,
-    SymbolInfo, Term, TheoryMorphism, WrittenDefinition,
+    CellSet, ClaimDecl, ClaimKind, CompIdx, CompareDecl, DefineDecl, DefinitionForm, DomainExpr,
+    ExpandDecl, ExpansionMethod, Expr, ExprId, FamilyIndex, GivenIdentity, HirModule, InferDecl,
+    Item, ItemId, Property, Reference, ScalarExpr, Script, SiteExpr, SymbolInfo, Term,
+    TheoryMorphism, WrittenDefinition, cohomology_group, definition_form, family_index,
 };
 
 mod action;
+mod claim;
+mod expr;
 mod fermi;
 mod given;
 mod global;
+mod helpers;
 pub(crate) mod incremental;
 pub(crate) mod morphism;
 mod pauli;
@@ -38,6 +42,9 @@ pub(crate) mod statement;
 mod states;
 mod strict;
 mod symmetry;
+
+pub use helpers::get_op_ty;
+use helpers::*;
 
 use crate::lattice::Lattice;
 use global::DeferredCondense;
@@ -51,7 +58,7 @@ pub struct ElaborateResult {
 
 fn modular_module(
     declared: HirModule,
-    orders: &BTreeMap<String, weyl_types::modular_order::ModularOrder>,
+    orders: &BTreeMap<String, weyl_models::modular_order::ModularOrder>,
     has_model: impl Fn(&str) -> bool,
 ) -> HirModule {
     let morphisms: Vec<(SmolStr, TheoryMorphism)> = declared
@@ -80,24 +87,49 @@ fn modular_module(
     module
 }
 
-/// Run the two-pass CST → HIR elaborator and static type checker.
-pub fn elaborate(root: &SyntaxNode, file: FileId) -> ElaborateResult {
-    elaborate_with_scaling_proofs(root, file, |_, _| false)
+pub type CondensateVerifier =
+    fn(&weyl_group::AbelianDouble, &weyl_group::AnyonSubgroup) -> Result<(), String>;
+
+/// What elaboration asks of the program that runs it.
+#[derive(Clone, Copy)]
+pub struct Host {
+    pub verify_condensate: Option<CondensateVerifier>,
+    /// Checks the proof cited by `scaling_limit … by theorem` against the convergence
+    /// proposition for the named external model: `(model, theorem)`.
+    pub verify_scaling: fn(&str, &str) -> bool,
+    /// Computes the effective Hamiltonian of an expansion, for the statements that read
+    /// it as an operator.
+    pub expand: fn(&crate::sir::FermiSwModel) -> Result<crate::sir::EffectiveHamiltonian, String>,
 }
 
-/// Elaborate with the host's theorem verifier. The callback must check the cited
-/// proof against the convergence proposition for the specified external model.
-pub fn elaborate_with_scaling_proofs(
-    root: &SyntaxNode,
-    file: FileId,
-    verify: fn(&str, &str) -> bool,
-) -> ElaborateResult {
-    elaborate_incremental(root, file, verify, None)
+impl Default for Host {
+    fn default() -> Self {
+        Self {
+            verify_scaling: |_, _| false,
+            verify_condensate: None,
+            expand: |model| {
+                Err(format!(
+                    "this host computes no expansions, so `{}` cannot be read as an operator",
+                    model.name
+                ))
+            },
+        }
+    }
+}
+
+/// Run the two-pass CST → HIR elaborator and static type checker.
+pub fn elaborate(root: &SyntaxNode, file: FileId) -> ElaborateResult {
+    elaborate_with_host(root, file, Host::default())
+}
+
+/// Elaborate with the services of `host`.
+pub fn elaborate_with_host(root: &SyntaxNode, file: FileId, host: Host) -> ElaborateResult {
+    elaborate_incremental(root, file, host, None)
 }
 pub(crate) fn elaborate_incremental(
     root: &SyntaxNode,
     file: FileId,
-    verify: fn(&str, &str) -> bool,
+    host: Host,
     mut graph: Option<&mut incremental::ItemGraph>,
 ) -> ElaborateResult {
     let declared = declared_elaborator(root, file);
@@ -108,7 +140,7 @@ pub(crate) fn elaborate_incremental(
         module: declared.module,
         diagnostics: declared.diagnostics,
     };
-    let (result, expansion) = elaborate_family(root, file, declared, verify, graph.as_deref_mut());
+    let (result, expansion) = elaborate_family(root, file, declared, host, graph.as_deref_mut());
     if let Some(g) = graph {
         match &expansion {
             Some(expansion) => g.commit(&result.module, false, |span| expansion.remap(span)),
@@ -136,117 +168,106 @@ fn elaborate_family(
     root: &SyntaxNode,
     file: FileId,
     declared: ElaborateResult,
-    verify: fn(&str, &str) -> bool,
+    host: Host,
     mut graph: Option<&mut incremental::ItemGraph>,
 ) -> (ElaborateResult, Option<crate::expand_model::Expansion>) {
+    let input = declared.module.declarations();
     let mut batch = incremental::ModelSteps::default();
     let steps = match graph.as_deref_mut() {
         Some(g) => &mut g.models,
         None => &mut batch,
     };
-    let tensor = crate::tensor_model::recognise(&declared.module, steps);
-    if tensor.active {
-        return (
-            ElaborateResult {
-                diagnostics: merged(&declared.diagnostics, &tensor.diagnostics),
-                module: HirModule {
-                    tensor: Some(std::sync::Arc::new(tensor)),
-                    ..declared.module
-                },
-            },
-            None,
-        );
+    use weyl_models::Model;
+    let selected = weyl_models::read(&input, steps);
+    let mut result = declared;
+    match selected {
+        Err(d) => result.diagnostics.push(d),
+        Ok(Model::Hamiltonian) => {
+            return elaborate_hamiltonian(root, file, &result.module, host, graph);
+        }
+        Ok(Model::Tensor(model)) => {
+            result.diagnostics = merged(&result.diagnostics, &model.diagnostics);
+            result.module.tensor = Some(model.into());
+        }
+        Ok(Model::StringNet(model)) => {
+            result.diagnostics = merged(&result.diagnostics, &model.diagnostics);
+            result.module.string_net = Some(model.into());
+        }
+        Ok(Model::Cohomology(model)) => {
+            result.diagnostics = merged(&result.diagnostics, &model.diagnostics);
+            result.module = modular_module(result.module, &model.orders, |n| {
+                model.gauged_models.contains_key(n)
+            });
+            result.module.cohomology = Some(*model);
+        }
+        Ok(Model::Gauge(model)) if !model.active => {
+            let (mut core, expansion) =
+                elaborate_hamiltonian(root, file, &result.module, host, graph);
+            if !model.diagnostics.is_empty() {
+                core.diagnostics = merged(&core.diagnostics, &model.diagnostics);
+                core.module.gauge = Some(model.into());
+            }
+            return (core, expansion);
+        }
+        Ok(Model::Gauge(model)) => {
+            result.diagnostics = merged(&result.diagnostics, &model.diagnostics);
+            result.module = modular_module(result.module, &model.orders, |n| {
+                model.model_types.contains_key(n)
+            });
+            result.module.types.named_types = model
+                .model_types
+                .iter()
+                .map(|(name, ty)| (name.as_str().into(), Typed::exact(Ty::model(ty.clone()))))
+                .collect();
+            result.module.constructs = model.constructions.clone();
+            result.module.gauge = Some(model.into());
+        }
     }
-    let cohomology = crate::cohomology_model::analyze(&declared.module, steps);
-    if cohomology.active {
-        let module = modular_module(declared.module, &cohomology.orders, |n| {
-            cohomology.gauged_models.contains_key(n)
-        });
-        return (
-            ElaborateResult {
-                diagnostics: merged(&declared.diagnostics, &cohomology.diagnostics),
-                module: HirModule {
-                    cohomology: Some(cohomology),
-                    ..module
-                },
-            },
-            None,
-        );
-    }
-    let string_net = crate::string_net_model::recognise(&declared.module, steps);
-    if string_net.active {
-        return (
-            ElaborateResult {
-                diagnostics: merged(&declared.diagnostics, &string_net.diagnostics),
-                module: HirModule {
-                    string_net: Some(std::sync::Arc::new(string_net)),
-                    ..declared.module
-                },
-            },
-            None,
-        );
-    }
-    let gauge = crate::gauge_model::elaborate(&declared.module, steps);
-    if gauge.active {
-        let module = modular_module(declared.module, &gauge.orders, |n| {
-            gauge.model_types.contains_key(n)
-        });
-        return (
-            ElaborateResult {
-                diagnostics: merged(&declared.diagnostics, &gauge.diagnostics),
-                module: HirModule {
-                    types: crate::hir::TypeTable {
-                        named_types: gauge
-                            .model_types
-                            .iter()
-                            .map(|(name, ty)| {
-                                (name.as_str().into(), Typed::exact(Ty::model(ty.clone())))
-                            })
-                            .collect(),
-                        ..Default::default()
-                    },
-                    constructs: gauge.constructions.clone(),
-                    gauge: Some(std::sync::Arc::new(gauge)),
-                    ..module
-                },
-            },
-            None,
-        );
-    }
-    let (mut result, expansion) =
-        elaborate_hamiltonian(root, file, &declared.module, verify, graph);
-    if !gauge.diagnostics.is_empty() {
-        result.diagnostics.extend(gauge.diagnostics.iter().cloned());
-        result.module.gauge = Some(std::sync::Arc::new(gauge));
-    }
-    (result, expansion)
+    (result, None)
 }
 
 fn elaborate_hamiltonian(
     root: &SyntaxNode,
     file: FileId,
     declared: &HirModule,
-    verify: fn(&str, &str) -> bool,
+    host: Host,
     graph: Option<&mut incremental::ItemGraph>,
 ) -> (ElaborateResult, Option<crate::expand_model::Expansion>) {
     if !crate::expand_model::needs_expansion(declared) {
         return (
-            elaborate_core(root, file, verify, Vec::new(), BTreeMap::new(), graph),
+            elaborate_core(root, file, host, Vec::new(), BTreeMap::new(), graph),
             None,
         );
     }
     // High-level constructions are derived forms: expand them to core terms,
     // type-check the expansion with the ordinary rules, and compare with the rules' types.
-    let mut expansion = crate::expand_model::expand(&root.text(), file, declared);
-    let parsed = weyl_syntax::parse(&expansion.source, file);
-    let mut result = elaborate_core(
-        &parsed.syntax(),
-        file,
-        verify,
-        expansion.model_names(),
-        std::mem::take(&mut expansion.morphisms),
-        None,
-    );
+    // `integrate out` is pCUT where the unperturbed part meets its preconditions and SW
+    // otherwise. The preconditions are typing judgements, so the expansion is typed with
+    // pCUT first and written again with SW for the definitions the checker refused.
+    let source = root.text();
+    let mut without_pcut = BTreeSet::new();
+    let (expansion, parsed, mut result) = loop {
+        let mut expansion = crate::expand_model::expand(&source, file, declared, &without_pcut);
+        let parsed = weyl_syntax::parse(&expansion.source, file);
+        let mut elab = Elaborator::new(
+            file,
+            host,
+            expansion.model_names(),
+            std::mem::take(&mut expansion.morphisms),
+        );
+        elab.integrations = expansion.integrations.clone();
+        elab.run(&parsed.syntax(), None);
+        // Every further pass needs a definition the checker newly refused pCUT for.
+        let refused = without_pcut.len();
+        without_pcut.append(&mut elab.without_pcut);
+        if without_pcut.len() == refused {
+            let result = ElaborateResult {
+                module: elab.module,
+                diagnostics: elab.diagnostics,
+            };
+            break (expansion, parsed, result);
+        }
+    };
     let mut diagnostics = expansion.diagnostics.clone();
     diagnostics.extend(
         parsed
@@ -264,12 +285,12 @@ fn elaborate_hamiltonian(
 fn elaborate_core(
     root: &SyntaxNode,
     file: FileId,
-    verify: fn(&str, &str) -> bool,
+    host: Host,
     expanded_models: Vec<SmolStr>,
     expanded_morphisms: BTreeMap<u32, TheoryMorphism>,
     graph: Option<&mut incremental::ItemGraph>,
 ) -> ElaborateResult {
-    let mut elab = Elaborator::new(file, verify, expanded_models, expanded_morphisms);
+    let mut elab = Elaborator::new(file, host, expanded_models, expanded_morphisms);
     elab.run(root, graph);
     ElaborateResult {
         module: elab.module,
@@ -280,12 +301,17 @@ fn elaborate_core(
 impl Elaborator {
     fn new(
         file: FileId,
-        verify: fn(&str, &str) -> bool,
+        host: Host,
         expanded_models: Vec<SmolStr>,
         expanded_morphisms: BTreeMap<u32, TheoryMorphism>,
     ) -> Self {
         Self {
-            verify_scaling: verify,
+            brackets: FxHashMap::default(),
+            integrations: BTreeSet::new(),
+            without_pcut: BTreeSet::new(),
+            host,
+            effective: Default::default(),
+            expansion_roots: Default::default(),
             expanded_models,
             file,
             expanded_morphisms,
@@ -321,12 +347,43 @@ impl Elaborator {
             indexed_fermions: FxHashMap::default(),
             primary_qubit: None,
             band_functions: FxHashMap::default(),
+            sw_clusters: FxHashMap::default(),
             momentum_binders: std::cell::RefCell::default(),
             cartesian_ky: std::cell::Cell::default(),
             cartesian_ky_bands: rustc_hash::FxHashSet::default(),
             mode_fields: Vec::new(),
             sites_wrap: std::cell::RefCell::default(),
+            pauli_nf: std::cell::RefCell::default(),
         }
+    }
+
+    pub(super) fn pauli_normalize(
+        &self,
+        id: ExprId,
+    ) -> Option<std::rc::Rc<pauli::PauliPolynomial>> {
+        let key = self.module.items.len();
+        let mut slot = self.pauli_nf.borrow_mut();
+        if slot.as_ref().is_none_or(|(n, _)| *n != key) {
+            *slot = Some((key, pauli::PauliNormalForms::new(self.sites_wrap())));
+        }
+        slot.as_mut().unwrap().1.normalize(&self.module, id)
+    }
+
+    pub(super) fn pauli_bracket_scalar(
+        &self,
+        lhs: ExprId,
+        rhs: ExprId,
+        anti: bool,
+    ) -> Option<Option<CRational>> {
+        let key = self.module.items.len();
+        let mut slot = self.pauli_nf.borrow_mut();
+        if slot.as_ref().is_none_or(|(n, _)| *n != key) {
+            *slot = Some((key, pauli::PauliNormalForms::new(self.sites_wrap())));
+        }
+        slot.as_mut()
+            .unwrap()
+            .1
+            .bracket_scalar(&self.module, lhs, rhs, anti)
     }
 }
 
@@ -341,7 +398,7 @@ pub fn declarations(root: &SyntaxNode, file: FileId) -> ElaborateResult {
 }
 
 fn declared_elaborator(root: &SyntaxNode, file: FileId) -> Elaborator {
-    let mut elab = Elaborator::new(file, |_, _| false, Vec::new(), BTreeMap::new());
+    let mut elab = Elaborator::new(file, Host::default(), Vec::new(), BTreeMap::new());
     elab.collect(root);
     elab
 }
@@ -486,8 +543,63 @@ impl IndexedFermion {
     }
 }
 
+enum BracketValue {
+    Zero,
+    Exact {
+        values: Vec<Option<CRational>>,
+        approximate: bool,
+    },
+    Nonzero,
+    Undecided(ClaimCause),
+}
+
+enum BracketJudgment {
+    IllTyped,
+    Typed {
+        anti: bool,
+        zero: ClaimDecision,
+        value: BracketValue,
+    },
+}
+
+impl BracketValue {
+    fn equals(&self, n: i64) -> ClaimDecision {
+        let refuted = Err(ClaimFailure::Refuted(DiagCode::E0341));
+        match self {
+            Self::Zero if n == 0 => Ok(()),
+            Self::Zero => refuted,
+            Self::Nonzero if n == 0 => refuted,
+            Self::Nonzero => Err(ClaimFailure::Undecided(ClaimCause::NormalForm)),
+            Self::Undecided(cause) => Err(ClaimFailure::Undecided(*cause)),
+            Self::Exact {
+                values,
+                approximate,
+            } => {
+                let expected = Some(CRational::from_i64(n));
+                if values.iter().all(|v| v == &expected) {
+                    Ok(())
+                } else if *approximate && values.contains(&expected) {
+                    Err(ClaimFailure::Undecided(ClaimCause::SiteOrder))
+                } else {
+                    refuted
+                }
+            }
+        }
+    }
+}
+
 struct Elaborator {
-    verify_scaling: fn(&str, &str) -> bool,
+    brackets: FxHashMap<ExprId, BracketJudgment>,
+    /// The expansions written `integrate out S in M`: their method follows the preconditions.
+    integrations: BTreeSet<SmolStr>,
+    /// The integrations whose unperturbed part fails the preconditions of pCUT.
+    without_pcut: BTreeSet<SmolStr>,
+    host: Host,
+    /// Target and unperturbed part of every expansion.
+    expansion_roots: FxHashMap<SmolStr, (crate::hir::ExprId, crate::hir::ExprId)>,
+    /// The effective Hamiltonians the host computed, by the name of their expansion.
+    effective:
+        std::cell::RefCell<FxHashMap<SmolStr, Result<crate::sir::EffectiveHamiltonian, String>>>,
     expanded_morphisms: BTreeMap<u32, TheoryMorphism>,
     expanded_models: Vec<SmolStr>,
     file: FileId,
@@ -553,6 +665,8 @@ struct Elaborator {
     /// `define E_σ(k) ≔ one-particle dispersion of H`: band functions by family base,
     /// with the operator whose bands they are and the subscript they are indexed by.
     band_functions: FxHashMap<SmolStr, (SmolStr, Option<SmolStr>)>,
+    /// The cluster each Schrieffer–Wolff model is written on, by the name of its expansion.
+    sw_clusters: FxHashMap<SmolStr, fermi::Cluster>,
     /// Momenta bound by the quadratic form being read (`Σ_q` over a Brillouin zone).
     momentum_binders: std::cell::RefCell<Vec<SmolStr>>,
     /// Set while reading a momentum function that names a Cartesian `k_y`. Harmonics are
@@ -569,6 +683,7 @@ struct Elaborator {
     /// at: items are only appended, and those replaced in place are never lattices or
     /// fields, so an unchanged count means unchanged shapes.
     sites_wrap: std::cell::RefCell<Option<(usize, fermi::Wrap)>>,
+    pauli_nf: std::cell::RefCell<Option<(usize, pauli::PauliNormalForms)>>,
 }
 
 impl Elaborator {
@@ -691,6 +806,37 @@ impl Elaborator {
                     self.stmt_item_ids.push((stmt.clone(), Some(id)));
                 }
                 SyntaxKind::EstimateStmt => {
+                    if let Some(inference) = ast::statement::inference(stmt) {
+                        let decl = InferDecl {
+                            targets: inference.targets,
+                            source: inference.source,
+                            order: inference.order.and_then(|n| n.parse().ok()),
+                            column: inference.column,
+                            dataset: inference.dataset,
+                            at: Vec::new(),
+                            sigmas: 2,
+                        };
+                        let targets = decl.qualified_targets();
+                        let span = stmt.span(self.file);
+                        let id = self.alloc_item(Item::Infer(decl), span);
+                        for t in targets {
+                            self.module.symbols.insert(SymbolInfo {
+                                name: t,
+                                kind: Kind::Real,
+                                item: id,
+                                span,
+                                is_generator: false,
+                                is_function: false,
+                                is_indexed_family: false,
+                                is_small_param: false,
+                                is_integer_param: false,
+                                is_real_param: true,
+                                boundary_termination: None,
+                            });
+                        }
+                        self.stmt_item_ids.push((stmt.clone(), Some(id)));
+                        continue;
+                    }
                     let Some(estimation) = ast::statement::estimation(stmt) else {
                         self.stmt_item_ids.push((stmt.clone(), None));
                         continue;
@@ -1021,13 +1167,13 @@ impl Elaborator {
                 Some(crate::hir::UncertaintySource::NeuralPotential(model)) => {
                     EpiKind::from_source(
                         EpiSource::NeuralPotential {
-                            model: model.clone(),
+                            model: model.to_string(),
                         },
                         EpiMethod::JointEnsemble,
                     )
                 }
                 Some(crate::hir::UncertaintySource::External(source)) => EpiKind::from_source(
-                    EpiSource::External(source.clone()),
+                    EpiSource::External(source.to_string()),
                     EpiMethod::ConservativeBound,
                 ),
                 None => EpiKind::from_source(
@@ -1046,19 +1192,15 @@ impl Elaborator {
             // A field whose ℤ_N clashes with an earlier one keeps its generator type
             // but gets no normal form: its products with the others are undefined.
             let mut clash = false;
-            let species = match decl.identity {
-                GivenIdentity::FermionField { .. } => Some(fermi::Species::Fermion),
-                GivenIdentity::BosonField { .. } => Some(fermi::Species::Boson),
-                GivenIdentity::MajoranaField { .. } => Some(fermi::Species::Majorana),
-                GivenIdentity::SpinField { two_s, .. } => Some(fermi::Species::Spin(two_s)),
-                GivenIdentity::ParafermionField { n, .. } => {
-                    // One ℤ_N per program: parafermions of different orders have no
-                    // common exchange phase.
-                    if let Some((other, m)) = self.mode_fields.iter().find_map(|(f, s)| match s {
-                        fermi::Species::Parafermion(m) if *m != n => Some((f.clone(), *m)),
-                        _ => None,
-                    }) {
-                        self.diagnostics.push(
+            let species = fermi::Species::field(&decl.identity).map(|(s, _)| s);
+            if let Some(fermi::Species::Parafermion(n)) = species {
+                // One ℤ_N per program: parafermions of different orders have no
+                // common exchange phase.
+                if let Some((other, m)) = self.mode_fields.iter().find_map(|(f, s)| match s {
+                    fermi::Species::Parafermion(m) if *m != n => Some((f.clone(), *m)),
+                    _ => None,
+                }) {
+                    self.diagnostics.push(
                             Diagnostic::error(
                                 DiagCode::E0101,
                                 format!(
@@ -1067,18 +1209,15 @@ impl Elaborator {
                             )
                             .with_primary_label(span, "parafermion order differs"),
                         );
-                        clash = true;
-                    }
-                    Some(fermi::Species::Parafermion(n))
+                    clash = true;
                 }
-                _ => None,
-            };
+            }
             let is_gen =
                 species.is_some() || matches!(decl.identity, GivenIdentity::QubitField { .. });
             if let Some(species) = species.filter(|_| !clash) {
                 self.mode_fields.push((name.clone(), species));
             }
-            let is_small = matches!(decl.identity, GivenIdentity::SmallParameter);
+            let is_small = matches!(decl.identity, GivenIdentity::SmallParameter(_));
             let is_int = matches!(
                 decl.identity,
                 GivenIdentity::PositiveInteger | GivenIdentity::Integer
@@ -1131,7 +1270,7 @@ impl Elaborator {
                     );
                 }
                 GivenIdentity::RealNumber
-                | GivenIdentity::SmallParameter
+                | GivenIdentity::SmallParameter(_)
                 | GivenIdentity::Physical { .. } => {
                     let typed = match &declared_epi {
                         Some(epi) => {
@@ -1182,21 +1321,7 @@ impl Elaborator {
             }
             _ => None,
         };
-        let family = definition
-            .family
-            .as_ref()
-            .map(|binding| match &binding.domain {
-                ast::IndexDomain::Sites(set) => FamilyIndex {
-                    var: binding.var.clone(),
-                    cells: Some(given::site_set(set)),
-                    labels: Vec::new(),
-                },
-                ast::IndexDomain::Labels(labels) => FamilyIndex {
-                    var: binding.var.clone(),
-                    cells: None,
-                    labels: labels.clone(),
-                },
-            });
+        let family = definition.family.as_ref().map(family_index);
         let domain = family.as_ref().map(|family| self.family_domain(family));
         // Without a `for` clause a subscript is part of the name (`H_eff`, `E_bulk`).
         let (name, index_param) = match (subscript, &domain) {
@@ -1268,10 +1393,21 @@ impl Elaborator {
             );
             // Dispersion is derived from the named Hamiltonian expansion.
             let source = match &decl_clone.form {
-                DefinitionForm::Dispersion { of } => Some(of.clone()),
+                DefinitionForm::Dispersion { of } | DefinitionForm::Weight { of, .. } => {
+                    Some(of.clone())
+                }
+                _ => None,
+            };
+            let weighs = match &decl_clone.form {
+                DefinitionForm::Weight {
+                    observable,
+                    partner,
+                    ..
+                } => Some((observable.clone(), partner.clone())),
                 _ => None,
             };
             if let Some(source) = &source
+                && weighs.is_none()
                 && let Some(bands) = self.module.band_structures.get(source.as_str())
             {
                 // The bands of a quadratic momentum-space operator, one per internal label.
@@ -1303,12 +1439,18 @@ impl Elaborator {
                     .types
                     .set_expr(id, Typed::new(Ty::Scalar(ScalarTy::Real), err));
             } else if let Some(source) = &source {
+                if self.geom.open_chain() && self.module.items.iter().any(|(_, item)| matches!(item, Item::Expand(e) if e.name == *source && e.method == crate::hir::ExpansionMethod::Pcut)) {
+                    self.diagnostics.push(Diagnostic::error(DiagCode::E0412, "momentum dispersion requires translation symmetry").with_primary_label(stmt.span(self.file), "an open chain has endpoints").with_help("use a periodic chain for a momentum dispersion"));
+                }
                 let input = self.module.types.named_types.get(source);
                 if input.is_some_and(|t| t.ty.outside_operators()) {
                     self.diagnostics.push(
                         Diagnostic::error(
                             DiagCode::E0101,
-                            format!("dispersion requires a Hamiltonian expansion, got `{source}`"),
+                            format!(
+                                "a one-particle {} requires a Hamiltonian expansion, got `{source}`",
+                                if weighs.is_some() { "weight" } else { "dispersion" }
+                            ),
                         )
                         .with_primary_label(
                             stmt.span(self.file),
@@ -1333,6 +1475,11 @@ impl Elaborator {
                         err,
                     ),
                 );
+                if let Some((observable, partner)) = &weighs {
+                    for probe in std::iter::once(observable).chain(partner) {
+                        self.add_sw_probe(source, probe, stmt.span(self.file));
+                    }
+                }
             }
             id
         };
@@ -1376,6 +1523,7 @@ impl Elaborator {
             d.body = body_id;
         }
         self.define_exprs.insert(decl_clone.name.clone(), body_id);
+        self.pauli_nf.borrow_mut().take();
 
         self.module.morphisms.remove(&decl_clone.name);
         if let Some(mut typed) = self.module.types.get_expr(body_id).cloned() {
@@ -1431,6 +1579,7 @@ impl Elaborator {
                 typed.ty = Ty::scalar_zero(strict);
                 self.module.types.set_expr(body_id, typed.clone());
             } else if typed.ty.is_op()
+                && !self.brackets.contains_key(&body_id)
                 && let Some(class) = self.mode_class(body_id, true, &[])
             {
                 typed = weyl_types::refine_herm_grade(
@@ -1463,3070 +1612,4 @@ impl Elaborator {
                 .set_item(item_id, decl_clone.name.clone(), typed);
         }
     }
-
-    fn elaborate_expr(&mut self, node: &SyntaxNode) -> ExprId {
-        let span = node.span(self.file);
-        match node.kind() {
-            SyntaxKind::CombinatorExpr => self.elaborate_model_morphism(node),
-            SyntaxKind::NumberLit => {
-                let raw = node.trimmed_text();
-                if let Ok(n) = raw.parse::<i64>() {
-                    let id = self.alloc_expr(Expr::Number(n), span);
-                    self.module
-                        .types
-                        .set_expr(id, Typed::exact(Ty::Scalar(ScalarTy::Int)));
-                    id
-                } else if let Some((num, den)) = term::term(node).decimal() {
-                    let num_id = self.alloc_expr(Expr::Number(num), span);
-                    self.module
-                        .types
-                        .set_expr(num_id, Typed::exact(Ty::Scalar(ScalarTy::Int)));
-                    let den_id = self.alloc_expr(Expr::Number(den), span);
-                    self.module
-                        .types
-                        .set_expr(den_id, Typed::exact(Ty::Scalar(ScalarTy::Int)));
-                    let id = self.alloc_expr(Expr::Div(num_id, den_id), span);
-                    self.module
-                        .types
-                        .set_expr(id, Typed::exact(Ty::Scalar(ScalarTy::Real)));
-                    id
-                } else {
-                    self.diagnostics.push(
-                        Diagnostic::error(
-                            DiagCode::E0101,
-                            format!("numeric literal `{raw}` is out of range or unsupported"),
-                        )
-                        .with_primary_label(span, "invalid numeric literal"),
-                    );
-                    let id = self.alloc_expr(Expr::Written(Term::Number(SmolStr::new(raw))), span);
-                    self.module
-                        .types
-                        .set_expr(id, Typed::exact(Ty::Scalar(ScalarTy::Real)));
-                    id
-                }
-            }
-            SyntaxKind::NameRef => {
-                let name = SmolStr::new(node.trimmed_text());
-                // A bare field name is its generator at the default site.
-                if self.is_site_field(&name) {
-                    let elems = [SyntaxElement::Node(node.clone())];
-                    return self.elaborate_postfix_head(&elems, name.to_string(), span);
-                }
-                self.elaborate_name_ref(name, SmallVec::new(), span)
-            }
-            SyntaxKind::PostfixAtom => self.elaborate_postfix_atom(node),
-            SyntaxKind::ParenExpr => {
-                let inner_nodes: Vec<SyntaxNode> = node.children();
-                if let Some(first) = inner_nodes.first() {
-                    self.elaborate_expr(first)
-                } else {
-                    self.alloc_expr(Expr::Number(0), span)
-                }
-            }
-            SyntaxKind::UnaryExpr => {
-                let sig = node.significant_children();
-                let is_neg = matches!(
-                    sig.first(),
-                    Some(SyntaxElement::Token(t)) if t.kind() == TokenKind::Minus
-                );
-                let operand = sig
-                    .iter()
-                    .find_map(|e| e.as_node().cloned())
-                    .map(|n| self.elaborate_expr(&n))
-                    .unwrap_or_else(|| self.alloc_expr(Expr::Number(0), span));
-                if !is_neg {
-                    return operand;
-                }
-                let id = self.alloc_expr(Expr::Neg(operand), span);
-                if let Some(op_ty) = self.module.types.get_expr(operand).cloned() {
-                    let scaled = if op_ty.ty.is_op() {
-                        synth_scale(
-                            &mut self.module.interner,
-                            ScalarClass::Real,
-                            &ValueInfo::exact_nonzero(),
-                            &op_ty,
-                        )
-                    } else {
-                        op_ty
-                    };
-                    self.module.types.set_expr(id, scaled);
-                }
-                id
-            }
-            SyntaxKind::BinaryExpr => {
-                let sig = node.significant_children();
-                let (Some(lhs_node), Some(op_tok), Some(rhs_node)) = (
-                    sig.first().and_then(|e| e.as_node()),
-                    sig.get(1).and_then(|e| e.as_token()),
-                    sig.get(2).and_then(|e| e.as_node()),
-                ) else {
-                    return self
-                        .alloc_expr(Expr::Written(weyl_syntax::ast::term::term(node)), span);
-                };
-                let lhs = self.elaborate_expr(lhs_node);
-                let rhs = self.elaborate_expr(rhs_node);
-                let lhs_ty = self.module.types.get_expr(lhs).cloned();
-                let rhs_ty = self.module.types.get_expr(rhs).cloned();
-
-                match op_tok.kind() {
-                    TokenKind::Plus => {
-                        let id = self.alloc_expr(Expr::Add(lhs, rhs), span);
-                        if let (Some(lt), Some(rt)) = (lhs_ty, rhs_ty) {
-                            let res = self.combine_add(&lt, &rt, span);
-                            self.module.types.set_expr(id, res);
-                        }
-                        id
-                    }
-                    TokenKind::Minus => {
-                        let id = self.alloc_expr(Expr::Sub(lhs, rhs), span);
-                        if let (Some(lt), Some(rt)) = (lhs_ty, rhs_ty) {
-                            let res = self.combine_add(&lt, &rt, span);
-                            self.module.types.set_expr(id, res);
-                        }
-                        id
-                    }
-                    TokenKind::Slash => {
-                        let id = self.alloc_expr(Expr::Div(lhs, rhs), span);
-                        if is_literal_zero(&self.module.exprs, rhs) {
-                            self.diagnostics.push(
-                                Diagnostic::error(DiagCode::E0530, "division by literal zero")
-                                    .with_primary_label(span, "divisor is 0"),
-                            );
-                        }
-                        if let Some(lt) = lhs_ty {
-                            let typed = if let Some(rt) = &rhs_ty {
-                                if let Err(d) = weyl_types::check_div_operand(rt, span) {
-                                    self.diagnostics.push(d);
-                                }
-                                let l_val = self.expr_valuation(lhs, &lt);
-                                let r_val = self.expr_valuation(rhs, rt);
-                                let l_info = if lt.ty.is_zero() && lt.err.is_exact() {
-                                    ValueInfo::exact_zero()
-                                } else {
-                                    ValueInfo::with_err(lt.err.clone(), l_val.clone())
-                                };
-                                let r_info = ValueInfo::with_err(rt.err.clone(), r_val.clone());
-                                let err = weyl_types::div_err(&l_info, &r_info);
-
-                                match (&lt.ty, &rt.ty) {
-                                    (Ty::Scalar(a), Ty::Scalar(b)) => {
-                                        Typed::new(Ty::Scalar(promote_scalar(*a, *b)), err)
-                                    }
-                                    (_, Ty::Scalar(st) | Ty::Series { base: st, .. })
-                                        if lt.ty.is_op() =>
-                                    {
-                                        let sclass = self.scalar_class(rhs, *st);
-                                        let mut scaled = synth_scale(
-                                            &mut self.module.interner,
-                                            sclass,
-                                            &r_info,
-                                            &lt,
-                                        );
-                                        scaled.err = err;
-                                        let inv_strict = self.strict_of(rhs).inv();
-                                        let mut mul_diags = Vec::new();
-                                        let scaled = self.with_strict(&scaled, |s| {
-                                            strict::strict_mul(&inv_strict, s, span, &mut mul_diags)
-                                        });
-                                        self.diagnostics.extend(mul_diags);
-                                        scaled
-                                    }
-                                    _ if rt.ty.is_op() => {
-                                        let is_scalar_comm = !lt.ty.is_op()
-                                            && matches!(self.module.exprs[rhs], Expr::Comm { .. })
-                                            && get_op_ty(&self.module, rhs).is_some_and(|op| {
-                                                matches!(&op.reps.pauli, weyl_types::GradeSet::Single(g) if g.factors.is_empty())
-                                            });
-                                        if is_scalar_comm {
-                                            Typed::new(lt.ty, err)
-                                        } else {
-                                            self.diagnostics.push(
-                                                Diagnostic::error(
-                                                    DiagCode::E0530,
-                                                    "cannot divide by an operator; division requires a scalar or series denominator",
-                                                )
-                                                .with_primary_label(span, "operator denominator"),
-                                            );
-                                            if lt.ty.is_op() {
-                                                let mut combined = self.combine_mul_with_val(
-                                                    &lt, l_val, rt, r_val, span,
-                                                );
-                                                if let Some(op_id) = combined.ty.as_op() {
-                                                    let mut op =
-                                                        self.module.interner.get_op(op_id).clone();
-                                                    op.herm = weyl_types::Herm::Gen;
-                                                    combined.ty =
-                                                        Ty::op(self.module.interner.intern_op(op));
-                                                }
-                                                combined.err = err;
-                                                combined
-                                            } else {
-                                                Typed::new(lt.ty, err)
-                                            }
-                                        }
-                                    }
-                                    _ => Typed::new(lt.ty, err),
-                                }
-                            } else {
-                                lt
-                            };
-                            self.module.types.set_expr(id, typed);
-                        }
-                        id
-                    }
-                    TokenKind::Star | TokenKind::Cdot => {
-                        let id = self.alloc_expr(Expr::Mul(lhs, rhs), span);
-                        if let (Some(lt), Some(rt)) = (lhs_ty, rhs_ty) {
-                            let l_val = self.expr_valuation(lhs, &lt);
-                            let r_val = self.expr_valuation(rhs, &rt);
-                            let res = match (&lt.ty, &rt.ty) {
-                                (Ty::Scalar(_), _) if rt.ty.is_op() => {
-                                    self.scale_op(lhs, &lt, l_val, &rt, r_val, span)
-                                }
-                                (_, Ty::Scalar(_)) if lt.ty.is_op() => {
-                                    self.scale_op(rhs, &rt, r_val, &lt, l_val, span)
-                                }
-                                _ => self.combine_mul_with_val(&lt, l_val, &rt, r_val, span),
-                            };
-                            self.module.types.set_expr(id, res);
-                        }
-                        id
-                    }
-                    TokenKind::Act => {
-                        let sym = SmolStr::new(lhs_node.trimmed_text());
-                        let id = self.alloc_expr(Expr::Act { sym, on: rhs }, span);
-                        if let Some(rt) = rhs_ty {
-                            self.module.types.set_expr(id, rt);
-                        }
-                        id
-                    }
-                    _ => {
-                        let id = self.alloc_expr(Expr::Mul(lhs, rhs), span);
-                        if let (Some(lt), Some(rt)) = (lhs_ty, rhs_ty) {
-                            let res = self.combine_mul(&lt, &rt, span);
-                            self.module.types.set_expr(id, res);
-                        }
-                        id
-                    }
-                }
-            }
-            SyntaxKind::SumExpr | SyntaxKind::ProdExpr => self.elaborate_big_op(node),
-            SyntaxKind::JuxtaposeExpr => self.elaborate_juxtapose(node),
-            SyntaxKind::CommExpr => self.elaborate_comm(node),
-            SyntaxKind::BraketExpr => self.elaborate_braket(node),
-            _ => self.alloc_expr(Expr::Written(weyl_syntax::ast::term::term(node)), span),
-        }
-    }
-
-    /// Pass 2 disambiguation of `PostfixAtom`:
-    /// - Generator with component & site (`σˣ_l`, `σᶻ_{d_i}`, `σᶻ_{d_{i+1}}`) -> `Expr::Gen`
-    /// - Small parameter with numeric superscript (`x¹⁵`, `x²`) -> `Expr::Pow`
-    /// - Named symbol (`H₀`, `H_eff`, `κ₁`, `κ₂`, `E_bulk`) -> `Expr::Ref` / `Expr::ScalarRef`
-    /// - Indexed operator family (`A_v`, `B_p`, `P_i`) -> `Expr::Ref { indices }`
-    ///
-    /// Integer powers and daggers that close the atom (`Sˣ_1 ^ 2`, `H₀²`, `χ_1 ^ 2 ^ 2`)
-    /// apply in order to the operator named before them, unless the whole atom is a
-    /// declared name.
-    fn elaborate_postfix_atom(&mut self, node: &SyntaxNode) -> ExprId {
-        let span = node.span(self.file);
-        let elems = node.significant_children();
-        if let Some(SyntaxElement::Node(paren)) = elems.first()
-            && paren.kind() == SyntaxKind::ParenExpr
-        {
-            return self.elaborate_paren_postfix(node, paren, span);
-        }
-        let full_name = undaggered_name(&elems);
-        if self.module.symbols.get(&full_name).is_some() {
-            return self.elaborate_postfix_head(&elems, full_name, span);
-        }
-        // Strip trailing powers one at a time, stopping at the longest declared
-        // prefix: with `A²` declared, `A² ^ 3` is `(A²)³`, not `A⁶`.
-        let prefix_name = |cut: usize| undaggered_name(&elems[..cut]);
-        let mut cut = elems.len();
-        while cut > 1 && Self::is_power_script(&elems[cut - 1]) {
-            cut -= 1;
-            if self.module.symbols.get(&prefix_name(cut)).is_some() {
-                break;
-            }
-        }
-        if cut == elems.len() {
-            return self.elaborate_postfix_head(&elems, full_name, span);
-        }
-        let id = self.elaborate_postfix_head(&elems[..cut], prefix_name(cut), span);
-        self.apply_scripts(&elems[cut..], id, span)
-    }
-
-    /// A script that is an integer power or a dagger.
-    fn is_power_script(elem: &SyntaxElement) -> bool {
-        match elem {
-            SyntaxElement::Token(t) => t.kind() == TokenKind::Dagger,
-            SyntaxElement::Node(n) if n.kind() == SyntaxKind::SuperscriptArg => {
-                let word = script_word(&term::script(n));
-                word == "†" || word.parse::<i32>().is_ok()
-            }
-            SyntaxElement::Node(_) => false,
-        }
-    }
-
-    /// The atom named by `elems` (no trailing powers split off), as `full_name`.
-    fn elaborate_postfix_head(
-        &mut self,
-        elems: &[SyntaxElement],
-        full_name: String,
-        span: Span,
-    ) -> ExprId {
-        // Extract base name, superscripts, subscripts, dagger
-        let mut base = String::new();
-        let mut sups: Vec<String> = Vec::new();
-        let mut subs: Vec<Vec<Term>> = Vec::new();
-        let mut has_dagger = false;
-
-        for elem in elems.iter().cloned() {
-            match elem {
-                SyntaxElement::Node(n) if n.kind() == SyntaxKind::NameRef => {
-                    base = n.trimmed_text();
-                }
-                SyntaxElement::Node(n) if n.kind() == SyntaxKind::NumberLit => {
-                    base = n.trimmed_text();
-                }
-                SyntaxElement::Node(n) if n.kind() == SyntaxKind::SuperscriptArg => {
-                    match script_word(&term::script(&n)) {
-                        // Each dagger adjoins once more: `χ^{†}^{†}` is `χ`.
-                        sup if sup == "†" => has_dagger = !has_dagger,
-                        sup => sups.push(sup),
-                    }
-                }
-                SyntaxElement::Node(n) if n.kind() == SyntaxKind::SubscriptArg => {
-                    subs.push(term::script(&n));
-                }
-                SyntaxElement::Token(t) if t.kind() == TokenKind::Dagger => {
-                    has_dagger = !has_dagger;
-                }
-                _ => {}
-            }
-        }
-
-        let base_sym = self.module.symbols.get(&base).cloned();
-
-        // 1. Indexed operator family (`A_v`, `B_p`, `P_i`) takes priority over full-name alias
-        if base_sym.as_ref().is_some_and(|s| s.is_indexed_family) && !subs.is_empty() {
-            let mut indices = SmallVec::new();
-            for entries in &subs {
-                let site = site_of(entries);
-                self.note_index_use(&site);
-                indices.push(site);
-            }
-            let mut id = self.elaborate_name_ref(SmolStr::new(&base), indices, span);
-            if has_dagger {
-                id = self.wrap_adjoint(id, span);
-            }
-            if let Some(exp) = self.script_power(&sups, &full_name, span) {
-                id = self.wrap_pow(id, exp, span);
-            }
-            return id;
-        }
-
-        // 2. Check if the exact full name is a known symbol (e.g. `H₀`, `H_eff`, `κ₁`, `E_bulk`, `e₀`)
-        // Its superscripts are part of the name. A field's own name is its generator.
-        if self.module.symbols.get(&full_name).is_some() && !self.is_site_field(&full_name) {
-            let id = self.elaborate_name_ref(SmolStr::new(full_name), SmallVec::new(), span);
-            return if has_dagger {
-                self.wrap_adjoint(id, span)
-            } else {
-                id
-            };
-        }
-
-        if let Some(info) = &base_sym
-            && matches!(info.kind, Kind::Covariant | Kind::State | Kind::Theory)
-        {
-            self.diagnostics.push(
-                Diagnostic::error(
-                    DiagCode::E0101,
-                    format!("no component or power rule is defined for `{full_name}`"),
-                )
-                .with_primary_label(span, "invalid use of a context carrier"),
-            );
-            return self.elaborate_name_ref(base.into(), SmallVec::new(), span);
-        }
-
-        // 3a. A mode on one site: fermion `c_i` / `c†_i`, boson `a_i`, Majorana `γ_i`,
-        // parafermion `χ_i` (a superscript is a power), spin `Sᶻ_i`, `S⁺_i` (a superscript
-        // is the component, a second one a power).
-        if subs.len() > 1 && self.is_site_field(&base) {
-            self.diagnostics.push(
-                Diagnostic::error(
-                    DiagCode::E0201,
-                    format!("`{full_name}` takes one site subscript, not {}", subs.len()),
-                )
-                .with_primary_label(span, "a generator acts on one site")
-                .with_help("write the site as one subscript, e.g. `σᶻ_{d_i}`"),
-            );
-        }
-        if let Some(species) = self.species_of(base.as_str()) {
-            let (comp, power) = match species {
-                fermi::Species::Spin(_) => {
-                    // One superscript run may carry the component and a power: `Sᶻ²_i`.
-                    // A run of digits alone is a power of the default `z` component, as
-                    // `S²_i` is `(S_i)²`.
-                    let default_power = sups
-                        .first()
-                        .is_some_and(|c| !c.is_empty() && c.bytes().all(|b| b.is_ascii_digit()));
-                    let comp_text = sups.first().filter(|_| !default_power).map(|c| {
-                        let at = c.char_indices().nth(1).map_or(c.len(), |(at, _)| at);
-                        c.split_at(at)
-                    });
-                    let comp =
-                        comp_text.map_or(Some(SpinComponent::Z), |(c, _)| SpinComponent::parse(c));
-                    let Some(comp) = comp else {
-                        self.diagnostics.push(
-                            Diagnostic::error(
-                                DiagCode::E0101,
-                                format!(
-                                    "unknown spin component `{}` on `{base}`",
-                                    sups.first().map_or("", String::as_str)
-                                ),
-                            )
-                            .with_primary_label(span, "expected x, y, z, + or −"),
-                        );
-                        return self.elaborate_name_ref(base.into(), SmallVec::new(), span);
-                    };
-                    let name = match comp {
-                        SpinComponent::X => "x",
-                        SpinComponent::Y => "y",
-                        SpinComponent::Z => "z",
-                        SpinComponent::Plus => "+",
-                        SpinComponent::Minus => "-",
-                    };
-                    // The rest of the first run, then every later superscript.
-                    let powers: Vec<String> = comp_text
-                        .map(|(_, rest)| rest)
-                        .filter(|rest| !rest.is_empty())
-                        .map(str::to_string)
-                        .into_iter()
-                        .chain(sups.iter().skip(usize::from(!default_power)).cloned())
-                        .collect();
-                    (name, powers)
-                }
-                _ => ("c", sups.clone()),
-            };
-            // An explicit power is an integer, never ignored.
-            let power = self.script_power(&power, &full_name, span);
-            let site = subs
-                .first()
-                .cloned()
-                .unwrap_or_else(|| vec![Term::Name("i".into())]);
-            let site_expr = if self.indexed_fermions.contains_key(base.as_str()) {
-                SiteExpr::Var(SmolStr::new(spelled_list(&site)))
-            } else {
-                site_of(&site)
-            };
-            let split = self.indexed_fermions.get(base.as_str()).and_then(|field| {
-                field
-                    .split(&site, |v| self.bound_indices.iter().any(|b| b == v))
-                    .map(|(k, label)| (SmolStr::new(affine_origin(&k)), label))
-            });
-            if let Some((k, label)) = split {
-                self.note_index_use(&SiteExpr::Var(k));
-                if let ModeLabel::Var(v) = label {
-                    self.note_index_use(&SiteExpr::Var(v));
-                }
-            } else {
-                self.note_index_use(&site_expr);
-            }
-            let (offset, label) = site_expr_to_cell_site(&site_expr);
-            let id = self.alloc_expr(
-                Expr::Gen {
-                    generator: SmolStr::new(&base),
-                    comp: CompIdx::Named(SmolStr::new(comp)),
-                    site: site_expr,
-                },
-                span,
-            );
-            let reps = match species {
-                fermi::Species::Fermion => weyl_types::Reps::fermion_mode(),
-                fermi::Species::Majorana => weyl_types::Reps::majorana_mode(),
-                fermi::Species::Boson => weyl_types::Reps::boson_mode(),
-                fermi::Species::Spin(_) => weyl_types::Reps::spin_mode(),
-                fermi::Species::Parafermion(_) => weyl_types::Reps::parafermion_mode(),
-            };
-            let typed = weyl_types::synth_mode_gen(
-                &mut self.module.interner,
-                AlgId(0),
-                reps,
-                offset,
-                label,
-                crate::lattice::BULK,
-            );
-            // Each species carries its own algebra factor; Hermiticity and parity are
-            // refined below.
-            let refined = match species {
-                fermi::Species::Fermion => None,
-                fermi::Species::Majorana => Some((weyl_types::Herm::Herm, Grade::Odd)),
-                // χ† = χ in ℤ₂: a Majorana.
-                fermi::Species::Parafermion(2) => Some((weyl_types::Herm::Herm, Grade::Odd)),
-                fermi::Species::Boson | fermi::Species::Parafermion(_) => {
-                    Some((weyl_types::Herm::Gen, Grade::Even))
-                }
-                fermi::Species::Spin(_) if matches!(comp, "+" | "-") => {
-                    Some((weyl_types::Herm::Gen, Grade::Even))
-                }
-                fermi::Species::Spin(_) => Some((weyl_types::Herm::Herm, Grade::Even)),
-            };
-            let typed = match refined {
-                Some((herm, grade)) => weyl_types::refine_herm_grade(
-                    &mut self.module.interner,
-                    &typed,
-                    herm,
-                    Some(grade),
-                ),
-                None => typed,
-            };
-            // 𝒯 maps S⁺ to −S⁻: a ladder component has no 𝒯 parity of its own.
-            let typed = match (species, self.component_strict(&base)) {
-                (fermi::Species::Spin(_), Some(mut strict)) => {
-                    if matches!(comp, "+" | "-") {
-                        strict.t_parity = None;
-                    }
-                    self.with_strict(&typed, |_| strict)
-                }
-                _ => typed,
-            };
-            self.module.types.set_expr(id, typed);
-            let mut id = if has_dagger {
-                self.wrap_adjoint(id, span)
-            } else {
-                id
-            };
-            if let Some(exp) = power {
-                // χᴺ = 1: a parafermion power is its residue, so any exponent normalizes.
-                let exp = match species {
-                    fermi::Species::Parafermion(n) => {
-                        i32::try_from(n).map_or(exp, |n| exp.rem_euclid(n))
-                    }
-                    _ => exp,
-                };
-                id = self.wrap_pow(id, exp, span);
-            }
-            return id;
-        }
-
-        // 3. Generator with component superscript + site subscript (`σˣ_l`, `σᶻ_{d_i}`, `σᶻ_{d_{i+1}}`)
-        if base_sym.as_ref().is_some_and(|s| s.is_generator) {
-            let axis = match sups.first().map(String::as_str) {
-                Some("x" | "X") => PauliAxis::X,
-                Some("y" | "Y") => PauliAxis::Y,
-                Some("z" | "Z") | None => PauliAxis::Z,
-                Some(other) => {
-                    self.diagnostics.push(
-                        Diagnostic::error(
-                            DiagCode::E0101,
-                            format!("unknown Pauli component `{other}` on generator `{base}`"),
-                        )
-                        .with_primary_label(span, "expected x, y, or z"),
-                    );
-                    PauliAxis::Z
-                }
-            };
-            let site_expr = subs
-                .first()
-                .map_or_else(|| SiteExpr::Var("l".into()), |entries| site_of(entries));
-            self.note_index_use(&site_expr);
-            // On a ring of known period a site has one representative (`σʸ_5` is `σʸ_1`
-            // on four sites), so grades, charges and normal forms agree on coincidences.
-            let site_expr = match self.sites_wrap().period(&base) {
-                Some(period) => reduce_ring_site(site_expr, period),
-                None => site_expr,
-            };
-            let (offset, label) = site_expr_to_cell_site(&site_expr);
-            let grade_label = self.qubit_site_label(&base, &label);
-
-            let id = self.alloc_expr(
-                Expr::Gen {
-                    generator: SmolStr::new(&base),
-                    comp: CompIdx::Pauli(axis),
-                    site: site_expr,
-                },
-                span,
-            );
-            // T-Gen: the charge is the local syndrome against the registered stabilizers.
-            let region = self.gen_region(&label);
-            let charge = self.gen_charge(
-                axis,
-                offset,
-                grade_label.as_ref().unwrap_or(&label),
-                region,
-                span,
-            );
-            let mut typed = synth_gen(
-                &mut self.module.interner,
-                AlgId(0),
-                axis,
-                offset,
-                label,
-                region,
-                charge,
-            );
-            if let Some(grade_label) = grade_label
-                && let Some(op_id) = typed.ty.as_op()
-            {
-                let mut op = self.module.interner.get_op(op_id).clone();
-                op.reps.pauli = weyl_types::GradeSet::Single(weyl_types::PauliGrade::single(
-                    offset,
-                    grade_label,
-                    axis,
-                ));
-                typed.ty = Ty::op(self.module.interner.intern_op(op));
-            }
-            let typed = match self.component_strict(&base) {
-                Some(strict) => self.with_strict(&typed, |_| strict),
-                None => typed,
-            };
-            self.module.types.set_expr(id, typed);
-            let id = if has_dagger {
-                self.wrap_adjoint(id, span)
-            } else {
-                id
-            };
-            // Superscripts after the axis are powers.
-            let power = self.script_power(sups.get(1..).unwrap_or_default(), &full_name, span);
-            return match power {
-                Some(exp) => self.wrap_pow(id, exp, span),
-                None => id,
-            };
-        }
-
-        // 4. Power of a numeric literal, scalar, small parameter (`2³`, `x¹⁵`, `x²`), or Pauli operator (`A²`)
-        if sups.first().is_some_and(|sup| sup.parse::<i32>().is_ok())
-            && let Some(exp) = self.script_power(&sups, &full_name, span)
-        {
-            let base_id = if let Ok(n) = base.parse::<i64>() {
-                let lit = self.alloc_expr(Expr::Number(n), span);
-                self.module
-                    .types
-                    .set_expr(lit, Typed::exact(Ty::Scalar(ScalarTy::Real)));
-                lit
-            } else {
-                self.elaborate_name_ref(SmolStr::new(&base), SmallVec::new(), span)
-            };
-            return self.wrap_pow(base_id, exp, span);
-        }
-
-        // A bare numeric literal, whose powers were split off (`2 ^ 3`).
-        if sups.is_empty()
-            && subs.is_empty()
-            && let Ok(n) = base.parse::<i64>()
-        {
-            let lit = self.alloc_expr(Expr::Number(n), span);
-            self.module
-                .types
-                .set_expr(lit, Typed::exact(Ty::Scalar(ScalarTy::Real)));
-            return lit;
-        }
-        // Fallback: treat full compact name as reference
-        let id = self.elaborate_name_ref(SmolStr::new(full_name), SmallVec::new(), span);
-        if has_dagger {
-            self.wrap_adjoint(id, span)
-        } else {
-            id
-        }
-    }
-
-    /// The power of superscripts read as successive integer powers (`χ^{2}^{2}_1` is
-    /// `χ⁴_1`); `None` without one. A superscript that is no integer is an error, never
-    /// dropped.
-    fn script_power(&mut self, sups: &[String], full_name: &str, span: Span) -> Option<i32> {
-        let mut power: Option<i32> = None;
-        for sup in sups {
-            let Ok(exp) = sup.parse::<i32>() else {
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        DiagCode::E0101,
-                        format!("`{full_name}`: the superscript `{sup}` is not an integer power"),
-                    )
-                    .with_primary_label(span, "expected an integer power"),
-                );
-                return None;
-            };
-            let Some(total) = power.map_or(Some(exp), |p| p.checked_mul(exp)) else {
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        DiagCode::E0101,
-                        format!("`{full_name}`: the power overflows"),
-                    )
-                    .with_primary_label(span, "power too large"),
-                );
-                return None;
-            };
-            power = Some(total);
-        }
-        power
-    }
-
-    /// `(A B)²`, `(A B)^3`, `(A B)†`: the scripts on a parenthesized expression, applied
-    /// left to right. Only powers and daggers attach to a parenthesis.
-    fn elaborate_paren_postfix(
-        &mut self,
-        node: &SyntaxNode,
-        paren: &SyntaxNode,
-        span: Span,
-    ) -> ExprId {
-        let id = self.elaborate_expr(paren);
-        self.apply_paren_scripts(node, id, span)
-    }
-
-    /// The powers and daggers that follow the parenthesized primary of `node`, applied
-    /// to `id`: the parenthesized expression itself, or the call it is the argument of.
-    fn apply_paren_scripts(&mut self, node: &SyntaxNode, id: ExprId, span: Span) -> ExprId {
-        let elems = node.significant_children();
-        self.apply_scripts(elems.get(1..).unwrap_or_default(), id, span)
-    }
-
-    /// Powers and daggers applied to `id` left to right. A parafermion generator's power
-    /// is its residue (`χᴺ = 1`).
-    fn apply_scripts(&mut self, elems: &[SyntaxElement], mut id: ExprId, span: Span) -> ExprId {
-        for elem in elems {
-            match elem {
-                SyntaxElement::Token(t) if t.kind() == TokenKind::Dagger => {
-                    id = self.wrap_adjoint(id, span);
-                }
-                SyntaxElement::Node(n) if n.kind() == SyntaxKind::SuperscriptArg => {
-                    let decoded = script_word(&term::script(n));
-                    if decoded == "†" {
-                        id = self.wrap_adjoint(id, span);
-                    } else if let Ok(exp) = decoded.parse::<i32>() {
-                        let exp = self
-                            .parafermion_order(id)
-                            .map_or(exp, |n| exp.rem_euclid(n));
-                        id = self.wrap_pow(id, exp, span);
-                    } else {
-                        self.diagnostics.push(
-                            Diagnostic::error(
-                                DiagCode::E0002,
-                                format!("`^{decoded}` is not a power: a parenthesized expression takes an integer power or `†`"),
-                            )
-                            .with_primary_label(n.span(self.file), "expected an integer power"),
-                        );
-                    }
-                }
-                _ => {}
-            }
-        }
-        id
-    }
-
-    /// The `N` of a ℤ_N parafermion generator, its adjoint or a power of either, whose
-    /// `N`-th power is 1, so that a power of it reduces modulo `N`.
-    fn parafermion_order(&self, mut id: ExprId) -> Option<i32> {
-        loop {
-            match &self.module.exprs[id] {
-                Expr::Adjoint(inner) | Expr::Pow { base: inner, .. } => id = *inner,
-                Expr::Gen { generator, .. } => {
-                    return match self.species_of(generator) {
-                        Some(fermi::Species::Parafermion(n)) => i32::try_from(n).ok(),
-                        _ => None,
-                    };
-                }
-                _ => return None,
-            }
-        }
-    }
-
-    fn wrap_pow(&mut self, base_id: ExprId, exp: i32, span: Span) -> ExprId {
-        let id = self.alloc_expr(Expr::Pow { base: base_id, exp }, span);
-        if let Some(mut bt) = self.module.types.get_expr(base_id).cloned() {
-            if let Some(op_id) = bt.ty.as_op() {
-                let mut op = self.module.interner.get_op(op_id).clone();
-                if exp % 2 == 0 && op.herm == weyl_types::Herm::AntiHerm {
-                    op.herm = weyl_types::Herm::Herm;
-                }
-                if exp > 0 && exp % 2 == 0 {
-                    if let weyl_types::GradeSet::Single(grade) = &op.reps.pauli {
-                        // A Pauli string squares to a scalar; a factor off the Pauli grade
-                        // (a spin, mode or parafermion generator) keeps acting on its site.
-                        // Only a purely Pauli operator: `σˣ_i Sᶻ_i` squares to `(Sᶻ_i)²`.
-                        // A Majorana generator squares to 1 as well. Support keys a site by
-                        // its label, the Pauli grade of a secondary qubit field by
-                        // `label·field`.
-                        let majorana = matches!(
-                            &self.module.exprs[base_id],
-                            Expr::Gen { generator, .. }
-                                if self.species_of(generator) == Some(fermi::Species::Majorana)
-                        );
-                        let scalar = majorana
-                            || !op.reps.has_modes()
-                                && op.supp.sites.iter().all(|(offset, label)| {
-                                    // A secondary qubit field grades `label·field`.
-                                    grade.factors.keys().any(|(o, l)| {
-                                        o == offset
-                                            && l.strip_prefix(label.as_str()).is_some_and(|rest| {
-                                                rest.is_empty() || rest.starts_with('·')
-                                            })
-                                    })
-                                });
-                        op.reps.pauli =
-                            weyl_types::GradeSet::Single(weyl_types::PauliGrade::identity());
-                        if scalar {
-                            op.supp.sites.clear();
-                            op.reps.anyon = weyl_types::ChargeSet::trivial();
-                        }
-                    } else {
-                        op.reps.pauli = weyl_types::GradeSet::unknown();
-                    }
-                    op.reps.parity = weyl_types::ParitySet::Even;
-                }
-                if exp == 0 {
-                    op.reps = weyl_types::Reps::trivial();
-                    op.supp.sites.clear();
-                    op.herm = weyl_types::Herm::Herm;
-                }
-                // T-Idx-Pow: dimension, parities and O(3) character all follow the power.
-                if op.reps.spacetime.dim.try_scale(exp).is_some() {
-                    op.reps.spacetime = op.reps.spacetime.pow(exp);
-                }
-                let new_op = self.module.interner.intern_op(op);
-                bt.ty = Ty::op(new_op);
-            }
-            if exp == 0 {
-                bt.err = Err::exact();
-                match bt.ty {
-                    Ty::Zero(weyl_types::ZeroOf::Op { alg, .. }) => {
-                        let identity = OpTy {
-                            alg,
-                            supp: weyl_types::SuppTemplate {
-                                region: RegionClassId(0),
-                                sites: Default::default(),
-                            },
-                            herm: weyl_types::Herm::Herm,
-                            reps: weyl_types::Reps::trivial(),
-                        };
-                        bt.ty = Ty::op(self.module.interner.intern_op(identity));
-                    }
-                    Ty::Scalar(_) | Ty::Series { .. } | Ty::Zero(_) => {
-                        bt.ty = Ty::Scalar(ScalarTy::Int)
-                    }
-                    _ => {}
-                }
-            } else if exp < 0 && !self.expr_valuation(base_id, &bt).has_constant_term() {
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        DiagCode::E0530,
-                        "negative power of a quantity vanishing at the expansion point",
-                    )
-                    .with_primary_label(span, "singular inverse"),
-                );
-            }
-            self.module.types.set_expr(id, bt);
-        }
-        id
-    }
-
-    fn wrap_adjoint(&mut self, inner: ExprId, span: Span) -> ExprId {
-        let id = self.alloc_expr(Expr::Adjoint(inner), span);
-        if let Some(t) = self.module.types.get_expr(inner).cloned() {
-            self.module.types.set_expr(id, t);
-        }
-        id
-    }
-
-    /// `i` is the imaginary unit unless a declaration or an enclosing binder claims it.
-    fn is_imaginary_unit(&self, name: &str) -> bool {
-        name == "i"
-            && !self.bound_indices.iter().any(|v| v == name)
-            && self.module.symbols.get(name).is_none()
-    }
-
-    fn elaborate_name_ref(
-        &mut self,
-        name: SmolStr,
-        indices: SmallVec<[SiteExpr; 2]>,
-        span: Span,
-    ) -> ExprId {
-        if self.is_imaginary_unit(&name) {
-            let id = self.alloc_expr(Expr::ScalarRef(name), span);
-            self.module
-                .types
-                .set_expr(id, Typed::exact(Ty::Scalar(ScalarTy::Complex)));
-            return id;
-        }
-
-        let sym = self.module.symbols.get(&name).cloned();
-        if let Some(info) = sym {
-            if matches!(
-                info.kind,
-                Kind::Nat | Kind::Int | Kind::Real | Kind::Complex
-            ) {
-                let id = self.alloc_expr(Expr::ScalarRef(name.clone()), span);
-                let typed = self
-                    .module
-                    .types
-                    .named_types
-                    .get(&name)
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        let st = match info.kind {
-                            Kind::Nat => ScalarTy::Nat,
-                            Kind::Int => ScalarTy::Int,
-                            Kind::Complex => ScalarTy::Complex,
-                            _ => ScalarTy::Real,
-                        };
-                        Typed::exact(Ty::Scalar(st))
-                    });
-                self.module.types.set_expr(id, typed);
-                return id;
-            }
-            let id = self.alloc_expr(
-                Expr::Ref {
-                    item: Some(info.item),
-                    name: name.clone(),
-                    indices,
-                },
-                span,
-            );
-            if let Some(typed) = self
-                .module
-                .types
-                .get_item(info.item)
-                .or_else(|| self.module.types.named_types.get(&name))
-                .cloned()
-            {
-                self.module.types.set_expr(id, typed);
-            }
-            id
-        } else {
-            // A summation index used as a scalar is the integer site it stands for; any
-            // other undeclared name (a lattice size `L`) is a real parameter.
-            let scalar = if self.bound_indices.contains(&name) {
-                ScalarTy::Int
-            } else {
-                ScalarTy::Real
-            };
-            let id = self.alloc_expr(Expr::ScalarRef(name), span);
-            self.module
-                .types
-                .set_expr(id, Typed::exact(Ty::Scalar(scalar)));
-            id
-        }
-    }
-
-    /// Consume a function and its argument list as one factor in a juxtaposed product.
-    fn elaborate_factor(&mut self, factors: &mut &[SyntaxNode]) -> ExprId {
-        let (head, tail) = factors.split_first().expect("nonempty product");
-        *factors = tail;
-        // The argument list, bare or carrying the call's powers (`sin(t)²`).
-        let Some((arg_node, rest)) = tail.split_first().filter(|(n, _)| {
-            n.kind() == SyntaxKind::ParenExpr || Self::scripted_paren(n).is_some()
-        }) else {
-            return self.elaborate_expr(head);
-        };
-        let scripted = (arg_node.kind() == SyntaxKind::PostfixAtom).then_some(arg_node);
-        let paren = &scripted
-            .and_then(Self::scripted_paren)
-            .unwrap_or_else(|| arg_node.clone());
-        let name = compact_atom_name(head);
-        let symbol = self.module.symbols.get(&name);
-        let declared = symbol.is_some_and(|s| s.is_function);
-        let trig = symbol.is_none() && strict::TRANSCENDENTALS.contains(&name.as_str());
-        let band = if symbol.is_none() {
-            self.band_call(&name)
-        } else {
-            None
-        };
-        if !declared && !trig && band.is_none() && name != "spin_exchange" {
-            return self.elaborate_expr(head);
-        }
-        *factors = rest;
-        let span = head.span(self.file).merge(paren.span(self.file));
-        let args: SmallVec<[_; 2]> = paren
-            .children()
-            .iter()
-            .map(|n| self.elaborate_expr(n))
-            .collect();
-        if let Some((h, label)) = &band {
-            let exact = self
-                .module
-                .band_structures
-                .get(h)
-                .and_then(|b| b.band(label))
-                .is_some();
-            if !exact || !self.is_momentum_argument(&args) {
-                let why = if exact {
-                    "the argument must be the momentum".to_string()
-                } else {
-                    format!(
-                        "`{label}` lies in a block of {h} larger than 1×1, or is not a label of it"
-                    )
-                };
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        DiagCode::E0101,
-                        format!("`{name}` is not an exact band of {h}"),
-                    )
-                    .with_primary_label(span, "unresolved band")
-                    .with_help(why),
-                );
-            }
-        }
-        // A series coefficient below the truncation order is exact; at or above
-        // it the coefficient is part of the remainder.
-        let below = |trunc: &weyl_types::Trunc| match args.get(3).map(|id| &self.module.exprs[*id])
-        {
-            Some(Expr::Number(n))
-                if name == "spin_exchange" && *n >= 0 && trunc.vars.len() == 1 =>
-            {
-                let order = weyl_types::ExponentVector([*n as u32].into_iter().collect());
-                !trunc.contains(&order)
-            }
-            _ => false,
-        };
-        let arg_err = args
-            .iter()
-            .filter_map(|id| self.module.types.get_expr(*id))
-            .map(|arg| {
-                let mut err = arg.err.clone();
-                if below(&err.trunc) {
-                    err.trunc = weyl_types::Trunc::exact();
-                }
-                err
-            })
-            .fold(Err::exact(), |acc, arg| acc.join(&arg));
-        if trig && args.len() != 1 {
-            self.diagnostics.push(
-                Diagnostic::error(
-                    DiagCode::E0101,
-                    format!("`{name}` expects exactly 1 argument, got {}", args.len()),
-                )
-                .with_primary_label(span, "invalid arity"),
-            );
-        }
-        let typed = if declared {
-            self.module
-                .types
-                .named_types
-                .get(name.as_str())
-                .cloned()
-                .map(|mut t| {
-                    t.err = t.err.join(&arg_err);
-                    t
-                })
-        } else {
-            let source = if let Some((h, _)) = &band {
-                self.module
-                    .types
-                    .named_types
-                    .get(h.as_str())
-                    .map(|t| t.err.clone())
-                    .unwrap_or_else(Err::exact)
-            } else {
-                Err::exact()
-            };
-            let ret_scalar = if trig
-                && args.iter().any(|id| {
-                    self.module.types.get_expr(*id).is_some_and(|t| {
-                        matches!(
-                            t.ty,
-                            Ty::Scalar(ScalarTy::Complex)
-                                | Ty::Series {
-                                    base: ScalarTy::Complex,
-                                    ..
-                                }
-                        )
-                    })
-                }) {
-                ScalarTy::Complex
-            } else {
-                ScalarTy::Real
-            };
-            Some(Typed::new(Ty::Scalar(ret_scalar), source.join(&arg_err)))
-        };
-        let id = self.alloc_expr(
-            Expr::Call {
-                callee: name.into(),
-                args,
-            },
-            span,
-        );
-        if let Some(t) = typed {
-            self.module.types.set_expr(id, t);
-        }
-        if trig {
-            self.strict_of(id);
-        }
-        match scripted {
-            Some(node) => {
-                let span = span.merge(node.span(self.file));
-                self.apply_paren_scripts(node, id, span)
-            }
-            None => id,
-        }
-    }
-
-    /// The parenthesized primary of a `PostfixAtom` such as `(t)²`.
-    fn scripted_paren(node: &SyntaxNode) -> Option<SyntaxNode> {
-        if node.kind() != SyntaxKind::PostfixAtom {
-            return None;
-        }
-        match node.significant_children().first() {
-            Some(SyntaxElement::Node(paren)) if paren.kind() == SyntaxKind::ParenExpr => {
-                Some(paren.clone())
-            }
-            _ => None,
-        }
-    }
-
-    fn elaborate_juxtapose(&mut self, node: &SyntaxNode) -> ExprId {
-        let span = node.span(self.file);
-        let children = node.children();
-        let mut factors = children.as_slice();
-        if factors.is_empty() {
-            return self.alloc_expr(Expr::Number(0), span);
-        }
-        let mut acc = self.elaborate_factor(&mut factors);
-        while !factors.is_empty() {
-            let rhs = self.elaborate_factor(&mut factors);
-            let lhs_ty = self.module.types.get_expr(acc).cloned();
-            let rhs_ty = self.module.types.get_expr(rhs).cloned();
-
-            match (&lhs_ty, &rhs_ty) {
-                (Some(lt), Some(rt))
-                    if matches!(lt.ty, Ty::Scalar(_)) && rt.ty.is_op()
-                        || lt.ty.is_op() && matches!(rt.ty, Ty::Scalar(_)) =>
-                {
-                    let (scalar, st, op, ot) = if lt.ty.is_op() {
-                        (rhs, rt, acc, lt)
-                    } else {
-                        (acc, lt, rhs, rt)
-                    };
-                    let scalar_expr = expr_to_scalar(
-                        &self.module.exprs[scalar],
-                        scalar,
-                        matches!(st.ty, Ty::Scalar(ScalarTy::Complex)),
-                    );
-                    let id = self.alloc_expr(Expr::Scale(scalar_expr, op), span);
-                    let scaled = self.scale_op(
-                        scalar,
-                        st,
-                        self.expr_valuation(scalar, st),
-                        ot,
-                        self.expr_valuation(op, ot),
-                        span,
-                    );
-                    self.module.types.set_expr(id, scaled);
-                    acc = id;
-                }
-                (Some(lt), Some(rt)) => {
-                    // `a† a` is Hermitian for every operator `a`.
-                    let adjoint_pair = matches!(
-                        &self.module.exprs[acc],
-                        Expr::Adjoint(inner) if self.module.exprs[*inner] == self.module.exprs[rhs]
-                    );
-                    let id = self.alloc_expr(Expr::Mul(acc, rhs), span);
-                    let mut combined = self.combine_mul_with_val(
-                        lt,
-                        self.expr_valuation(acc, lt),
-                        rt,
-                        self.expr_valuation(rhs, rt),
-                        span,
-                    );
-                    if adjoint_pair && let Some(op_id) = combined.ty.as_op() {
-                        let mut op = self.module.interner.get_op(op_id).clone();
-                        op.herm = weyl_types::Herm::Herm;
-                        let herm_id = self.module.interner.intern_op(op);
-                        combined = Typed::new(Ty::op(herm_id), combined.err.clone());
-                    }
-                    self.module.types.set_expr(id, combined);
-                    acc = id;
-                }
-                _ => {
-                    let id = self.alloc_expr(Expr::Mul(acc, rhs), span);
-                    acc = id;
-                }
-            }
-        }
-        acc
-    }
-
-    /// The domain of a binder written without one: the declared domain of a family it
-    /// indexes (`A_v` with `A_v ≔ … for v ∈ vertices(Λ)`), or the boundary owning a site
-    /// label it indexes (`d_i` for the dangling edges `d` of `∂Λ`).
-    /// The first declared lattice: the host of a domain written without one.
-    fn declared_lattice(&self) -> Option<SmolStr> {
-        self.module.items.iter().find_map(|(_, item)| match item {
-            Item::Given(g) if g.kind == Kind::Lattice => g.names.first().cloned(),
-            _ => None,
-        })
-    }
-
-    /// `for v ∈ vertices(L)`, `plaquettes(L)`, `edges(L)`, `cells(∂L)`: the host is the
-    /// name written in parentheses, else the declared lattice.
-    fn family_domain(&self, family: &FamilyIndex) -> DomainExpr {
-        let Some(set) = &family.cells else {
-            return DomainExpr::Named(family.var.clone());
-        };
-        let host = || {
-            if set.lattice.is_empty() {
-                self.declared_lattice().unwrap_or_default()
-            } else {
-                set.lattice.clone()
-            }
-        };
-        match set.cells {
-            Some(CellSet::Vertices) => DomainExpr::Vertices(host()),
-            Some(CellSet::Plaquettes) => DomainExpr::Plaquettes(host()),
-            Some(CellSet::Edges) => DomainExpr::Edges(host()),
-            Some(CellSet::Cells) if set.lattice.is_empty() => DomainExpr::Cells(SmolStr::new(
-                format!("∂{}", self.declared_lattice().unwrap_or_default()),
-            )),
-            Some(CellSet::Cells) => DomainExpr::Cells(set.lattice.clone()),
-            Some(CellSet::Sites) => DomainExpr::Sites(host()),
-            Some(CellSet::Zone) | None => DomainExpr::Named(set.lattice.clone()),
-        }
-    }
-
-    fn implicit_domain(&self, binder: &str, body: &SyntaxNode) -> Option<DomainExpr> {
-        let mut owners = Vec::new();
-        let summand = term::term(body);
-        subscript_owners(&summand, binder, &mut owners);
-        owners
-            .iter()
-            .find_map(|owner| {
-                self.module.items.iter().find_map(|(_, item)| match item {
-                    Item::Define(d) if d.name == *owner && d.index_param.is_some() => {
-                        d.domain.clone()
-                    }
-                    _ => None,
-                })
-            })
-            .or_else(|| {
-                owners.iter().find_map(|owner| {
-                    let region = self.geom.region_of_label(owner)?;
-                    let boundary = self.geom.boundary_name(region)?;
-                    Some(DomainExpr::Cells(boundary.clone()))
-                })
-            })
-            // The boundary declaration that names its cells by this index.
-            .or_else(|| {
-                self.geom
-                    .boundary_of_index(binder)
-                    .map(|b| DomainExpr::Cells(b.clone()))
-            })
-    }
-
-    fn elaborate_big_op(&mut self, node: &SyntaxNode) -> ExprId {
-        let span = node.span(self.file);
-        let is_prod = node.kind() == SyntaxKind::ProdExpr;
-        let mut binder = SmolStr::new("i");
-        let mut domain = None;
-        let mut body_node: Option<SyntaxNode> = None;
-
-        let prev_bound_len = self.bound_indices.len();
-        let prev_big_op_len = self.big_op_binders.len();
-        for child in node.children() {
-            if child.kind() == SyntaxKind::SubscriptArg {
-                let (b, d) = big_op_binder(&term::script(&child));
-                binder = b;
-                domain = d;
-                // Both endpoints of a bond binder are bound indices.
-                let partner = match &domain {
-                    Some(DomainExpr::Bonds { partner }) => Some(partner.clone()),
-                    _ => None,
-                };
-                for bound in std::iter::once(&binder).chain(partner.as_ref()) {
-                    if let Some(sym) = self.module.symbols.get(bound)
-                        && let Item::Given(g) = &self.module.items[sym.item]
-                        && matches!(
-                            g.identity,
-                            GivenIdentity::Physical { .. }
-                                | GivenIdentity::PositiveInteger
-                                | GivenIdentity::Integer
-                                | GivenIdentity::RealNumber
-                                | GivenIdentity::SmallParameter
-                        )
-                    {
-                        self.diagnostics.push(
-                            Diagnostic::error(
-                                DiagCode::E0210,
-                                format!("bound index `{bound}` shadows declared parameter `{bound}`"),
-                            )
-                            .with_primary_label(
-                                span,
-                                format!("index `{bound}` collides with declared scalar `{bound}`"),
-                            )
-                            .with_help(
-                                "use a fresh index variable that does not shadow a `given` parameter",
-                            ),
-                        );
-                    }
-                }
-                self.bound_indices.push(binder.clone());
-                self.big_op_binders.push(binder.clone());
-                if let Some(DomainExpr::Bonds { partner }) = &domain {
-                    self.bound_indices.push(partner.clone());
-                    self.big_op_binders.push(partner.clone());
-                }
-            } else {
-                body_node = Some(child);
-            }
-        }
-        // A bare binder ranges over what it indexes in the summand, never over a domain
-        // chosen by its spelling.
-        let domain = domain.unwrap_or_else(|| {
-            body_node
-                .as_ref()
-                .and_then(|body| self.implicit_domain(&binder, body))
-                .unwrap_or_else(|| DomainExpr::Named(binder.clone()))
-        });
-
-        let ctx = match &domain {
-            DomainExpr::Cells(b) => self.geom.region_of(b),
-            _ => None,
-        };
-        self.region_ctx.push(ctx);
-        let body_id = body_node
-            .as_ref()
-            .map(|n| self.elaborate_expr(n))
-            .unwrap_or_else(|| self.alloc_expr(Expr::Number(0), span));
-        self.region_ctx.pop();
-        self.bound_indices.truncate(prev_bound_len);
-        self.big_op_binders.truncate(prev_big_op_len);
-
-        // Specialize symbolic star `∏_{l ∋ v} σˣ_l` and plaquette `∏_{l ∈ ∂p} σᶻ_l`
-        // onto canonical 4-edge representative unit-cell supports so T-Comm and T-Pcut
-        // verify `[A_v, B_p] = 0` via the genuine Pauli symplectic bicharacter!
-        let synth_ty = if is_prod {
-            self.synthesize_canonical_product(&binder, &domain, body_id, span)
-        } else {
-            self.module.types.get_expr(body_id).cloned()
-        };
-
-        let expr = if is_prod {
-            Expr::Prod {
-                binder,
-                domain,
-                body: body_id,
-            }
-        } else {
-            Expr::Sum {
-                binder,
-                domain,
-                body: body_id,
-            }
-        };
-        let id = self.alloc_expr(expr, span);
-        if let Some(t) = synth_ty {
-            self.module.types.set_expr(id, t);
-        }
-        id
-    }
-
-    /// Synthesize `∏_{l ∋ v} σˣ_l` (4 star edges) and `∏_{l ∈ ∂p} σᶻ_l` (4 plaquette edges)
-    /// using real `synth_gen` + `synth_mul` folds so overlaps (`{h_i, u_i}` -> 2 edges, ω = 0)
-    /// are verified algebraically by `weyl-types`!
-    /// The Pauli-grade site label of `generator` at `label`: qualified by the field when
-    /// it is not the primary qubit field, so two fields at one site are distinct qubits.
-    pub(super) fn qubit_site_label(&self, generator: &str, label: &str) -> Option<SmolStr> {
-        match &self.primary_qubit {
-            Some(primary) if primary.as_str() != generator => {
-                Some(SmolStr::new(format!("{label}·{generator}")))
-            }
-            _ => None,
-        }
-    }
-
-    fn synthesize_canonical_product(
-        &mut self,
-        binder: &str,
-        domain: &DomainExpr,
-        body_id: ExprId,
-        span: Span,
-    ) -> Option<Typed> {
-        let (axis, generator) = match &self.module.exprs[body_id] {
-            Expr::Gen {
-                comp: CompIdx::Pauli(ax),
-                site,
-                generator,
-            } => {
-                let uses_binder = match site {
-                    SiteExpr::Var(v) | SiteExpr::Raw(v) => v == binder,
-                    SiteExpr::Indexed { var, .. } => var == binder,
-                };
-                if !uses_binder {
-                    return self.module.types.get_expr(body_id).cloned();
-                }
-                (*ax, generator.clone())
-            }
-            _ => return self.module.types.get_expr(body_id).cloned(),
-        };
-
-        let sites: Vec<(CellOffset, &str)> = match domain {
-            DomainExpr::IncidentEdges { .. } => vec![
-                // Star around vertex v_{0,0}: d_0, h_0, h_{-1}, u_0
-                (CellOffset::new(0, 0), "d"),
-                (CellOffset::new(0, 0), "h"),
-                (CellOffset::new(-1, 0), "h"),
-                (CellOffset::new(0, 0), "u"),
-            ],
-            DomainExpr::BoundaryEdges { .. } => vec![
-                // Plaquette p_{0,0}: h_0, u_0, h_{0,1}, u_{1,0}
-                // Overlaps with star v_{0,0} on exactly 2 edges {h_0, u_0} -> ω = 2 ≡ 0!
-                (CellOffset::new(0, 0), "h"),
-                (CellOffset::new(0, 0), "u"),
-                (CellOffset::new(0, 1), "h"),
-                (CellOffset::new(1, 0), "u"),
-            ],
-            _ => return self.module.types.get_expr(body_id).cloned(),
-        };
-
-        let mut acc: Option<Typed> = None;
-        for (off, lbl) in sites {
-            let lbl = self
-                .qubit_site_label(&generator, lbl)
-                .unwrap_or_else(|| SmolStr::new(lbl));
-            let factor = synth_gen(
-                &mut self.module.interner,
-                AlgId(0),
-                axis,
-                off,
-                lbl,
-                RegionClassId(0),
-                AnyonCharge::trivial(),
-            );
-            acc = Some(match acc {
-                None => factor,
-                Some(prev) => synth_mul(&mut self.module.interner, &prev, &factor, span).ok()?,
-            });
-        }
-        acc
-    }
-
-    /// A bracket of mode operators is decided by the fermion normal form, never by the Pauli
-    /// bicharacter: `Zero` when the normal form vanishes, otherwise the operator type with
-    /// the Hermiticity and parity of the normal form. Without a normal form (sums, mixed
-    /// constructions) the conservative type from `T-Comm` stands.
-    fn refine_mode_bracket(&mut self, id: ExprId, lt: &Typed, rt: &Typed, ty: Typed) -> Typed {
-        let has_modes = |t: &Typed, interner: &weyl_types::TypeInterner| {
-            t.ty.as_op()
-                .is_some_and(|op| interner.get_op(op).reps.has_modes())
-        };
-        let interner = &self.module.interner;
-        if !(has_modes(lt, interner) || has_modes(rt, interner)) || !ty.ty.is_op() {
-            return ty;
-        }
-        let Some(class) = self.mode_class(id, false, &self.big_op_binders) else {
-            return ty;
-        };
-        if class.zero {
-            let (alg, spacetime) = ty
-                .ty
-                .as_op()
-                .map(|op_id| {
-                    let op = self.module.interner.get_op(op_id);
-                    (op.alg, op.reps.spacetime.clone())
-                })
-                .unwrap_or_else(|| (AlgId(0), weyl_types::StrictIndices::default()));
-            return Typed::new(Ty::op_zero(alg, spacetime), ty.err);
-        }
-        weyl_types::refine_herm_grade(&mut self.module.interner, &ty, class.herm, class.grade)
-    }
-
-    fn elaborate_comm(&mut self, node: &SyntaxNode) -> ExprId {
-        let span = node.span(self.file);
-        let anti = node
-            .significant_children()
-            .iter()
-            .any(|e| matches!(e, SyntaxElement::Token(t) if t.kind() == TokenKind::RBracketPlus));
-        let operands: Vec<SyntaxNode> = node.children();
-        let lhs = operands
-            .first()
-            .map(|n| self.elaborate_expr(n))
-            .unwrap_or_else(|| self.alloc_expr(Expr::Number(0), span));
-        let rhs = operands
-            .get(1)
-            .map(|n| self.elaborate_expr(n))
-            .unwrap_or_else(|| self.alloc_expr(Expr::Number(0), span));
-
-        let id = self.alloc_expr(Expr::Comm { lhs, rhs, anti }, span);
-        if let (Some(lt), Some(rt)) = (
-            self.module.types.get_expr(lhs).cloned(),
-            self.module.types.get_expr(rhs).cloned(),
-        ) {
-            match synth_comm_in(&mut self.module.interner, &self.topo, &lt, &rt, anti, span) {
-                Ok((ty, _)) => {
-                    let ty = self.refine_mode_bracket(id, &lt, &rt, ty);
-                    self.module.types.set_expr(id, ty);
-                }
-                Err(d) => self.diagnostics.push(d),
-            }
-        }
-        id
-    }
-
-    fn elaborate_braket(&mut self, node: &SyntaxNode) -> ExprId {
-        let span = node.span(self.file);
-        let mut bra_parts = String::new();
-        let mut ket_parts = String::new();
-        let mut op = None;
-        let mut pipe_count = 0usize;
-        let has_pipes = node
-            .children_with_tokens()
-            .into_iter()
-            .any(|e| matches!(e, SyntaxElement::Token(t) if t.kind() == TokenKind::Pipe));
-
-        for elem in node.children_with_tokens() {
-            match elem {
-                SyntaxElement::Token(t) if t.kind() == TokenKind::Pipe => {
-                    pipe_count += 1;
-                }
-                SyntaxElement::Token(t)
-                    if has_pipes
-                        && !t.kind().is_trivia()
-                        && !matches!(t.kind(), TokenKind::LAngle | TokenKind::RAngle) =>
-                {
-                    if pipe_count == 0 {
-                        bra_parts.push_str(t.text());
-                    } else if pipe_count >= 2 {
-                        ket_parts.push_str(t.text());
-                    }
-                }
-                SyntaxElement::Node(n) => {
-                    if !has_pipes {
-                        op = Some(self.elaborate_expr(&n));
-                    } else if pipe_count == 0 {
-                        bra_parts.push_str(n.trimmed_text().trim());
-                    } else if pipe_count == 1 {
-                        op = Some(self.elaborate_expr(&n));
-                    } else if pipe_count >= 2 {
-                        ket_parts.push_str(n.trimmed_text().trim());
-                    }
-                }
-                _ => {}
-            }
-        }
-        let bra = (!bra_parts.is_empty()).then(|| SmolStr::new(bra_parts));
-        let ket = (!ket_parts.is_empty()).then(|| SmolStr::new(ket_parts));
-
-        let err = op
-            .and_then(|o| self.module.types.get_expr(o))
-            .map(|t| t.err.clone())
-            .unwrap_or_else(Err::exact);
-        let id = self.alloc_expr(
-            Expr::Braket {
-                bra: bra.clone(),
-                op,
-                ket: ket.clone(),
-            },
-            span,
-        );
-        let same_state = pipe_count >= 2 && bra.is_some() && bra == ket;
-        // `⟨O⟩` without pipes is the expectation in the equilibrium state; `⟨ψ|O|ψ⟩` names it.
-        let expectation_state = if has_pipes { bra.as_deref() } else { None };
-        let forbidden = (same_state || !has_pipes)
-            && err.epi.is_exact()
-            && op.is_some_and(|o| {
-                self.module.types.get_expr(o).is_some_and(|t| t.ty.is_op())
-                    && self.expectation_is_forbidden(o, expectation_state, span)
-            });
-        let is_real_expectation = (!has_pipes || same_state)
-            && op.is_none_or(|o| match self.module.types.get_expr(o).map(|t| &t.ty) {
-                Some(Ty::Scalar(st) | Ty::Series { base: st, .. }) => {
-                    self.scalar_class(o, *st) == ScalarClass::Real
-                }
-                Some(Ty::Zero(_)) => true,
-                _ => get_op_ty(&self.module, o)
-                    .is_some_and(|op_ty| op_ty.herm == weyl_types::Herm::Herm),
-            });
-        let base = if is_real_expectation {
-            ScalarTy::Real
-        } else {
-            ScalarTy::Complex
-        };
-        let ty = if forbidden {
-            // T-Select: the symmetry of the state forbids this expectation value.
-            // Preserve the operator's strict indices so Zero cannot bypass dimensional/polar checks.
-            let strict = op.map(|o| self.strict_of(o)).unwrap_or_default();
-            Ty::scalar_zero(strict)
-        } else if !err.trunc.is_exact() {
-            Ty::Series {
-                base,
-                vars: err.trunc.vars.clone(),
-                val: Valuation::constant(),
-            }
-        } else {
-            Ty::Scalar(base)
-        };
-        self.module.types.set_expr(id, Typed::new(ty, err));
-        id
-    }
-
-    /// Reliable lower-bound valuation of an expression (for `mul_err` / `Div` / `log`).
-    fn expr_valuation(&self, id: ExprId, typed: &Typed) -> Valuation {
-        self.valuation_inner(id, typed, &mut FxHashMap::default())
-    }
-
-    fn valuation_inner(
-        &self,
-        id: ExprId,
-        typed: &Typed,
-        memo: &mut FxHashMap<ExprId, Valuation>,
-    ) -> Valuation {
-        if let Some(value) = memo.get(&id) {
-            return value.clone();
-        }
-        if typed.ty.is_zero() && typed.err.is_exact() {
-            return Valuation::zero();
-        }
-        memo.insert(id, Valuation::constant());
-        let mut child = |x: ExprId| {
-            self.module
-                .types
-                .get_expr(x)
-                .map_or_else(Valuation::constant, |t| self.valuation_inner(x, t, memo))
-        };
-        let mut named = |name: &SmolStr| {
-            if self
-                .module
-                .symbols
-                .get(name)
-                .is_some_and(|sym| sym.is_small_param)
-            {
-                Valuation::of_var(name, 1)
-            } else {
-                self.define_exprs
-                    .get(name)
-                    .copied()
-                    .map_or_else(Valuation::constant, &mut child)
-            }
-        };
-        let value = match &self.module.exprs[id] {
-            Expr::Number(0) => Valuation::zero(),
-            Expr::ScalarRef(name) | Expr::Ref { name, .. }
-                if self.define_exprs.contains_key(name)
-                    || self
-                        .module
-                        .symbols
-                        .get(name)
-                        .is_some_and(|sym| sym.is_small_param) =>
-            {
-                named(name)
-            }
-            Expr::Neg(x) | Expr::Adjoint(x) | Expr::Sum { body: x, .. } => child(*x),
-            Expr::Mul(a, b) => {
-                Valuation::from_ideal(child(*a).support_ideal.mul_ideal(&child(*b).support_ideal))
-            }
-            Expr::Scale(s, b) => {
-                let mut scalar = s;
-                while let ScalarExpr::Neg(inner) = scalar {
-                    scalar = inner;
-                }
-                let a = match scalar {
-                    ScalarExpr::Int(0) => Valuation::zero(),
-                    ScalarExpr::Expr(x) => child(*x),
-                    ScalarExpr::Var(name) => named(name),
-                    _ => Valuation::constant(),
-                };
-                Valuation::from_ideal(a.support_ideal.mul_ideal(&child(*b).support_ideal))
-            }
-            Expr::Div(a, b) => {
-                Valuation::from_ideal(child(*a).support_ideal.div_by_valuation(&child(*b)))
-            }
-            Expr::Add(a, b) | Expr::Sub(a, b) => {
-                Valuation::from_ideal(child(*a).support_ideal.join(&child(*b).support_ideal))
-            }
-            Expr::Pow { base, exp } if *exp > 0 => {
-                let mut n = *exp as u32;
-                let mut factor = child(*base).support_ideal;
-                let mut result = Valuation::constant().support_ideal;
-                while n > 0 {
-                    if n & 1 == 1 {
-                        result = result.mul_ideal(&factor);
-                    }
-                    n >>= 1;
-                    if n > 0 {
-                        factor = factor.mul_ideal(&factor);
-                    }
-                }
-                Valuation::from_ideal(result)
-            }
-            _ => match &typed.ty {
-                Ty::Series { val, .. } => val.clone(),
-                _ => Valuation::constant(),
-            },
-        };
-        memo.insert(id, value.clone());
-        value
-    }
-
-    fn combine_add(&mut self, lt: &Typed, rt: &Typed, span: Span) -> Typed {
-        if lt.ty.is_op() && rt.ty.is_op() {
-            match synth_add_in_units(&mut self.module.interner, &self.units, lt, rt, span) {
-                Ok(t) => t,
-                Err(d) => {
-                    self.diagnostics.push(d);
-                    lt.clone()
-                }
-            }
-        } else if let Some((op_id, alg, spacetime)) = match (&lt.ty, &rt.ty) {
-            (
-                Ty::Ham(weyl_types::HamTy::Op(op_id)),
-                Ty::Zero(weyl_types::ZeroOf::Op { alg, spacetime }),
-            )
-            | (
-                Ty::Zero(weyl_types::ZeroOf::Op { alg, spacetime }),
-                Ty::Ham(weyl_types::HamTy::Op(op_id)),
-            ) => Some((*op_id, *alg, spacetime)),
-            _ => None,
-        } {
-            let op = self.module.interner.get_op(op_id);
-            if op.alg != alg {
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        DiagCode::E0101,
-                        "cannot add operators from incompatible algebras",
-                    )
-                    .with_primary_label(span, "algebra mismatch"),
-                );
-            } else if let Err(d) =
-                weyl_types::check_strict_add(&self.units, &op.reps.spacetime, spacetime, span)
-            {
-                self.diagnostics.push(d);
-            }
-            let err = weyl_types::add_err(
-                &ValueInfo::with_err(lt.err.clone(), Valuation::constant()),
-                &ValueInfo::with_err(rt.err.clone(), Valuation::constant()),
-            );
-            Typed::new(Ty::op(op_id), err)
-        } else {
-            let err = weyl_types::add_err(
-                &ValueInfo::with_err(lt.err.clone(), Valuation::constant()),
-                &ValueInfo::with_err(rt.err.clone(), Valuation::constant()),
-            );
-            let ty = if lt.ty.is_op() {
-                lt.ty.clone()
-            } else if rt.ty.is_op() {
-                rt.ty.clone()
-            } else if matches!(lt.ty, Ty::Series { .. }) {
-                lt.ty.clone()
-            } else if matches!(rt.ty, Ty::Series { .. }) || lt.ty.is_zero() {
-                rt.ty.clone()
-            } else if rt.ty.is_zero() {
-                lt.ty.clone()
-            } else if let (Ty::Scalar(a), Ty::Scalar(b)) = (&lt.ty, &rt.ty) {
-                Ty::Scalar(promote_scalar(*a, *b))
-            } else {
-                lt.ty.clone()
-            };
-            Typed::new(ty, err)
-        }
-    }
-
-    fn scalar_class(&self, scalar_id: ExprId, scalar_ty: ScalarTy) -> ScalarClass {
-        match scalar_ty {
-            ScalarTy::Complex => match self.imaginary_parity(scalar_id, 0) {
-                Some(true) => ScalarClass::PureImaginary,
-                Some(false) => ScalarClass::Real,
-                None => ScalarClass::Complex,
-            },
-            _ => ScalarClass::Real,
-        }
-    }
-
-    /// Whether scalar `id` is real (`Some(false)`) or purely imaginary (`Some(true)`):
-    /// a product, quotient or integer power of real factors and the imaginary unit `i`.
-    /// `None` for a general complex number.
-    fn imaginary_parity(&self, id: ExprId, depth: u32) -> Option<bool> {
-        if depth > 64 {
-            return None;
-        }
-        let d = depth + 1;
-        match &self.module.exprs[id] {
-            Expr::ScalarRef(s) if self.is_imaginary_unit(s) => Some(true),
-            Expr::Number(_) => Some(false),
-            Expr::Neg(x) => self.imaginary_parity(*x, d),
-            Expr::Mul(a, b) | Expr::Div(a, b) => {
-                Some(self.imaginary_parity(*a, d)? ^ self.imaginary_parity(*b, d)?)
-            }
-            Expr::Pow { base, exp } => Some(self.imaginary_parity(*base, d)? && exp % 2 != 0),
-            _ => match self.module.types.get_expr(id).map(|t| &t.ty) {
-                Some(Ty::Scalar(ScalarTy::Complex)) | None => None,
-                Some(Ty::Scalar(_)) => Some(false),
-                Some(_) => None,
-            },
-        }
-    }
-
-    fn scale_op(
-        &mut self,
-        scalar_id: ExprId,
-        scalar_typed: &Typed,
-        scalar_val: Valuation,
-        op_typed: &Typed,
-        op_val: Valuation,
-        span: Span,
-    ) -> Typed {
-        let scalar_ty = match scalar_typed.ty {
-            Ty::Scalar(st) => st,
-            _ => ScalarTy::Real,
-        };
-        let sclass = self.scalar_class(scalar_id, scalar_ty);
-        let s_info = if scalar_typed.ty.is_zero() && scalar_typed.err.is_exact() {
-            ValueInfo::exact_zero()
-        } else {
-            ValueInfo::with_err(scalar_typed.err.clone(), scalar_val)
-        };
-        let mut scaled = synth_scale(&mut self.module.interner, sclass, &s_info, op_typed);
-        scaled.err =
-            weyl_types::mul_err(&s_info, &ValueInfo::with_err(op_typed.err.clone(), op_val));
-        let coeff_strict = self.strict_of(scalar_id);
-        let mut mul_diags = Vec::new();
-        let scaled = self.with_strict(&scaled, |s| {
-            strict::strict_mul(&coeff_strict, s, span, &mut mul_diags)
-        });
-        self.diagnostics.extend(mul_diags);
-        scaled
-    }
-
-    fn combine_mul(&mut self, lt: &Typed, rt: &Typed, span: Span) -> Typed {
-        self.combine_mul_with_val(lt, Valuation::constant(), rt, Valuation::constant(), span)
-    }
-
-    fn combine_mul_with_val(
-        &mut self,
-        lt: &Typed,
-        l_val: Valuation,
-        rt: &Typed,
-        r_val: Valuation,
-        span: Span,
-    ) -> Typed {
-        if lt.ty.is_op() && rt.ty.is_op() {
-            match synth_mul_in(&mut self.module.interner, &self.topo, lt, rt, span) {
-                Ok(mut t) => {
-                    t.err = weyl_types::mul_err(
-                        &ValueInfo::with_err(lt.err.clone(), l_val),
-                        &ValueInfo::with_err(rt.err.clone(), r_val),
-                    );
-                    t
-                }
-                Err(d) => {
-                    self.diagnostics.push(d);
-                    lt.clone()
-                }
-            }
-        } else {
-            let l_info = if lt.ty.is_zero() && lt.err.is_exact() {
-                ValueInfo::exact_zero()
-            } else {
-                ValueInfo::with_err(lt.err.clone(), l_val)
-            };
-            let r_info = if rt.ty.is_zero() && rt.err.is_exact() {
-                ValueInfo::exact_zero()
-            } else {
-                ValueInfo::with_err(rt.err.clone(), r_val)
-            };
-            let err = weyl_types::mul_err(&l_info, &r_info);
-            let ty = if rt.ty.is_op() {
-                rt.ty.clone()
-            } else if lt.ty.is_op() {
-                lt.ty.clone()
-            } else if let (Ty::Scalar(a), Ty::Scalar(b)) = (&lt.ty, &rt.ty) {
-                Ty::Scalar(promote_scalar(*a, *b))
-            } else {
-                lt.ty.clone()
-            };
-            Typed::new(ty, err)
-        }
-    }
-
-    // =========================================================================
-    // Pass 2: Global Rules (`claim`, `expand`, `estimate`, `compare`)
-    // =========================================================================
-
-    fn elaborate_claim(&mut self, stmt: &SyntaxNode, item_id: ItemId) {
-        let span = stmt.span(self.file);
-        let mut clauses = Vec::new();
-        for clause in ast::claim::clauses(stmt) {
-            if let Some(claim) = clause.claim {
-                self.elaborate_clause(claim, span, &mut clauses);
-            }
-        }
-        let operands = match &mut self.module.items[item_id] {
-            Item::Claim(decl) => std::mem::take(&mut decl.operands),
-            _ => Vec::new(),
-        };
-        self.module.items[item_id] = Item::Claim(ClaimDecl { clauses, operands });
-    }
-
-    fn elaborate_clause(
-        &mut self,
-        claim: ast::claim::Claim,
-        span: Span,
-        clauses: &mut Vec<ClaimKind>,
-    ) {
-        use ast::claim::Claim;
-        let mut kinds = statement::claim_kinds(&claim);
-        match &claim {
-            Claim::Irrep {
-                target,
-                label,
-                point,
-                group,
-            } => {
-                let name = written_text(target);
-                match point {
-                    Some(at) => self.little_irrep_claim(&name, label, at, group, span),
-                    None => self.irrep_claim(&name, label, group, span),
-                }
-            }
-            Claim::Node { target, value, .. } => {
-                if let Some(ClaimKind::Node { locus, .. }) = kinds.first() {
-                    let locus = locus.clone();
-                    self.node_claim(&defined_name(target), &value.term, &locus, span);
-                }
-            }
-            Claim::Property { targets, .. } => {
-                let mut props = Vec::new();
-                for kind in &kinds {
-                    match kind {
-                        ClaimKind::Conserves { target, charges } => self.deferred_conserves.push((
-                            SmolStr::new(target.to_string()),
-                            charges.clone(),
-                            span,
-                        )),
-                        ClaimKind::Property { properties, .. } => props = properties.clone(),
-                        _ => {}
-                    }
-                }
-                for property in &props {
-                    if let Property::Unknown(word) = property {
-                        self.diagnostics.push(
-                            Diagnostic::error(
-                                DiagCode::E0101,
-                                format!("`{word}` is not a property that can be claimed"),
-                            )
-                            .with_primary_label(span, "unknown property")
-                            .with_help(
-                                "the properties are Hermitian, anti-Hermitian, Hamiltonian, local, \
-                                 exact, unitary, projector, G-injective, allowed, forbidden, \
-                                 `invariant under 𝒢`, `depth n unitary` and `conserves Q`",
-                            ),
-                        );
-                    }
-                }
-                let verdict = props.iter().find_map(|p| match p {
-                    Property::Allowed => Some(false),
-                    Property::Forbidden => Some(true),
-                    _ => None,
-                });
-                for target in targets {
-                    let name = written_text(target);
-                    if let Some(wants_zero) = verdict
-                        && self.tensor_claim((&target.term, &name), None, wants_zero, span)
-                    {
-                        continue;
-                    }
-                    self.property_claim(target, &name, &props, span);
-                }
-            }
-            Claim::Relation { lhs, rhs, .. } => {
-                if let Some(ClaimKind::Equation { approx, exprs, .. }) = kinds.first_mut() {
-                    let approx = *approx;
-                    let (lhs_text, rhs_text) = (written_text(lhs), written_text(rhs));
-                    let subtracted =
-                        (rhs.term.integer() != Some(0)).then_some((&rhs.term, rhs_text.as_str()));
-                    if !approx && self.tensor_claim((&lhs.term, &lhs_text), subtracted, true, span)
-                    {
-                        kinds = vec![ClaimKind::Vanishing {
-                            lhs: lhs.term.clone(),
-                            rhs: rhs.term.clone(),
-                        }];
-                    } else if let (Some(lhs_node), Some(rhs_node)) = (&lhs.node, &rhs.node) {
-                        let lhs_id = self.elaborate_expr(lhs_node);
-                        let rhs_id = self.elaborate_expr(rhs_node);
-                        self.check_claim_equation(lhs_id, rhs_id, approx, span);
-                        self.check_equation_indices(lhs_id, rhs_id, span);
-                        *exprs = Some((lhs_id, rhs_id));
-                    } else {
-                        return;
-                    }
-                }
-            }
-            Claim::Conservation { target, charges } => {
-                self.deferred_conserves
-                    .push((written_text(target), charges.clone(), span));
-            }
-            Claim::Condensation {
-                boundary,
-                condensate,
-                ..
-            } => {
-                // `T-Bdy` is a global rule: a condensate given by its anyons is checked
-                // after every definition is elaborated.
-                if let Term::Set(anyons) = &condensate.term
-                    && let Some(ClaimKind::Condenses { place, .. }) = kinds.first()
-                {
-                    self.deferred_condenses.push(DeferredCondense {
-                        boundary: written_text(boundary),
-                        anyons: anyons.iter().map(|a| SmolStr::new(a.to_string())).collect(),
-                        place: place.clone(),
-                        span,
-                    });
-                }
-            }
-            _ => {}
-        }
-        clauses.extend(kinds);
-    }
-
-    /// `H : Hermitian, local, invariant under 𝒢`: the properties of one target.
-    fn property_claim(
-        &mut self,
-        target: &ast::statement::Written,
-        name: &SmolStr,
-        props: &[Property],
-        span: Span,
-    ) {
-        let subject = self.claim_subject(name, target.node.as_ref(), props);
-        let hamiltonian_ok = self.check_claim_property(name, subject, props, span);
-        if let Some(sym) = props.iter().find_map(|p| match p {
-            Property::InvariantUnder(group) => Some(group),
-            _ => None,
-        }) {
-            // A verified group is recorded against the named operator, so that
-            // `T-Select` uses it only for that operator's equilibrium state; a
-            // bare expression is checked but names no state.
-            match subject {
-                ClaimSubject::Named => {
-                    if let Some(group) = self.check_invariance(name, None, sym, span) {
-                        self.verified_symmetries.push((name.clone(), group));
-                    }
-                }
-                ClaimSubject::Expr(root) => {
-                    self.check_invariance(name, Some(root), sym, span);
-                }
-                ClaimSubject::Undefined | ClaimSubject::Unchecked => {}
-            }
-        }
-        // Only a named operator shown Hermitian becomes the model's Hamiltonian:
-        // neither an undefined name, a bare expression, a scalar nor a refuted
-        // claim displaces the one declared.
-        if subject == ClaimSubject::Named
-            && hamiltonian_ok
-            && props
-                .iter()
-                .any(|p| matches!(p, Property::Hermitian | Property::Hamiltonian))
-        {
-            self.hamiltonian = Some(name.clone());
-            self.deferred_ham.push((name.clone(), span));
-        }
-    }
-
-    /// What a property claim is about. Only the properties checked here (`exact`,
-    /// `Hermitian`, `local`, `invariant`) need the target resolved; a target that is not a
-    /// declared name is then elaborated, and an undeclared name (`Missing`, `Missing₀`,
-    /// `Missing_eff`), which as an expression would stand for a free real parameter, is
-    /// told apart from an operator expression (`c_0`, `Σ_i S⁺_i`).
-    fn claim_subject(
-        &mut self,
-        target: &str,
-        lhs_node: Option<&SyntaxNode>,
-        props: &[Property],
-    ) -> ClaimSubject {
-        let checked = props.iter().any(|p| {
-            matches!(
-                p,
-                Property::Exact
-                    | Property::Hermitian
-                    | Property::Hamiltonian
-                    | Property::Local
-                    | Property::InvariantUnder(_)
-            )
-        });
-        let Some(lhs_node) = lhs_node.filter(|_| checked) else {
-            return ClaimSubject::Unchecked;
-        };
-        // A defined name is claimed by its name, whether or not a type was inferred for it.
-        // `B₀` is a subscripted name rather than a `NameRef`, but is as much a name.
-        if self.module.types.named_types.contains_key(target)
-            || self.define_exprs.contains_key(target)
-        {
-            return ClaimSubject::Named;
-        }
-        // A bare name that is neither defined nor declared, nor the imaginary unit, is
-        // undefined; a declared one (`i`, a coupling) is elaborated as the expression it is.
-        if lhs_node.kind() == SyntaxKind::NameRef
-            && self.module.symbols.get(target).is_none()
-            && !self.is_imaginary_unit(target)
-        {
-            return ClaimSubject::Undefined;
-        }
-        let id = self.elaborate_expr(lhs_node);
-        match &self.module.exprs[id] {
-            Expr::ScalarRef(name)
-                if !self.module.symbols.get(name).is_some() && !self.is_imaginary_unit(name) =>
-            {
-                ClaimSubject::Undefined
-            }
-            _ => ClaimSubject::Expr(id),
-        }
-    }
-
-    /// Check the claimed `exact`, `Hermitian` and `local` of a named operator by its
-    /// definition's type, and of an expression target (`Σ_i i Sᶻ_i`) by the type and
-    /// normal form of the expression itself. An undefined name is reported as E0101.
-    /// Returns whether the target was shown a Hermitian, fermion-parity-even and
-    /// charge-neutral operator, the conditions on a model Hamiltonian.
-    fn check_claim_property(
-        &mut self,
-        target: &str,
-        subject: ClaimSubject,
-        props: &[Property],
-        span: Span,
-    ) -> bool {
-        let (typed, body) = match subject {
-            ClaimSubject::Unchecked => return false,
-            ClaimSubject::Undefined => {
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        DiagCode::E0101,
-                        format!("`{target}` is not defined, so it has no properties to claim"),
-                    )
-                    .with_primary_label(span, "undefined name"),
-                );
-                return false;
-            }
-            ClaimSubject::Named => (
-                self.module.types.named_types.get(target).cloned(),
-                self.define_exprs.get(target).copied(),
-            ),
-            ClaimSubject::Expr(id) => (self.module.types.get_expr(id).cloned(), Some(id)),
-        };
-        let wants_exact = props.contains(&Property::Exact);
-        let hamiltonian = props.contains(&Property::Hamiltonian);
-        let wants_herm = hamiltonian || props.contains(&Property::Hermitian);
-        let wants_local = props.contains(&Property::Local);
-        let Some(mut typed) = typed else {
-            // An expression no type was inferred for: the claim is undecided, and an
-            // undecided claim is not accepted.
-            if wants_exact || wants_herm || wants_local {
-                let help = if matches!(subject, ClaimSubject::Named) {
-                    "fix the errors in its definition, from which its type is inferred"
-                } else {
-                    "define the operator and claim the property of its name"
-                };
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        DiagCode::E0101,
-                        format!(
-                            "`{target}` has no inferred type, so its properties are not decided"
-                        ),
-                    )
-                    .with_primary_label(span, "claim not decided")
-                    .with_help(help),
-                );
-            }
-            return false;
-        };
-        if wants_exact && !typed.err.is_exact() {
-            self.diagnostics.push(
-                Diagnostic::error(
-                    DiagCode::E0330,
-                    format!(
-                        "`{target}` carries {} and cannot be claimed exact",
-                        typed.err
-                    ),
-                )
-                .with_primary_label(span, "error grades are inferred"),
-            );
-        }
-        if wants_herm || wants_local {
-            // A definition's type is refined by its normal form when it is elaborated
-            // (overlapping-support clause of T-Mul); an expression target is refined here.
-            if let ClaimSubject::Expr(id) = subject
-                && typed.ty.is_op()
-                && let Some(class) = self.mode_class(id, true, &[])
-            {
-                typed = weyl_types::refine_herm_grade(
-                    &mut self.module.interner,
-                    &typed,
-                    class.herm,
-                    class.grade,
-                );
-            }
-            if let Some(body) = body
-                && typed.ty.is_op()
-                && let Some(poly) =
-                    pauli::PauliNormalForms::new(self.sites_wrap()).normalize(&self.module, body)
-            {
-                typed = weyl_types::refine_herm_grade(
-                    &mut self.module.interner,
-                    &typed,
-                    weyl_types::herm_of(poly.as_ref()),
-                    Some(weyl_canonical::Grade::Even),
-                );
-            }
-            let def_span = self.define_spans.get(target).copied();
-            let parity_even = typed
-                .ty
-                .as_op()
-                .is_some_and(|op| self.module.interner.get_op(op).reps.parity.is_even());
-            let hermitian = typed
-                .ty
-                .as_op()
-                .is_some_and(|op| self.module.interner.get_op(op).herm == weyl_types::Herm::Herm);
-            let locality = typed.ty.as_op().filter(|_| wants_local).map(|op| {
-                let supp = &self.module.interner.get_op(op).supp;
-                (4, self.support_diameter(supp, body))
-            });
-            let properties = check_operator_properties(
-                &self.module.interner,
-                target,
-                &typed,
-                weyl_types::OperatorClaim {
-                    hermitian: wants_herm,
-                    hamiltonian,
-                    locality,
-                },
-                span,
-                def_span,
-            );
-            let hermitian = hermitian && properties.is_ok();
-            if let Err(diags) = properties {
-                self.diagnostics.extend(diags);
-            }
-            // A ℤ_N-charged term is the parafermion analogue of odd fermion parity, and is
-            // refused for the same reason under either claim: a charged operator fails to
-            // commute with charged operators arbitrarily far away, so it is not local.
-            if !parity_even {
-                return false;
-            }
-            if let Some(body) = body {
-                let (message, label) = match self.mode_charge(body) {
-                    fermi::ModeCharge::Neutral => return hermitian,
-                    _ if !wants_local && !hamiltonian => return false,
-                    fermi::ModeCharge::Charged(n) => (
-                        format!("`{target}` contains a ℤ_{n}-charged term"),
-                        format!("nonzero ℤ_{n} charge"),
-                    ),
-                    fermi::ModeCharge::Undecided(n) => (
-                        format!("`{target}` cannot be shown ℤ_{n}-neutral in every site order"),
-                        format!("ℤ_{n} charge undecided"),
-                    ),
-                };
-                self.diagnostics.push(
-                    Diagnostic::error(DiagCode::E0305, message)
-                        .with_primary_label(span, label)
-                        .with_help(
-                            "a Hamiltonian and a local operator are both ℤ_N-neutral: a \
-                             charged operator fails to commute with charged operators \
-                             arbitrarily far away",
-                        ),
-                );
-                return false;
-            }
-            return hermitian;
-        }
-        false
-    }
-
-    /// Both sides of an equation carry the same strict indices (`T-Idx-Add`).
-    fn check_equation_indices(&mut self, lhs: ExprId, rhs: ExprId, span: Span) {
-        if matches!(self.module.exprs[rhs], Expr::Number(0)) {
-            return;
-        }
-        let (sl, sr) = (self.strict_of(lhs), self.strict_of(rhs));
-        if let Err(d) = weyl_types::check_strict_add(&self.units, &sl, &sr, span) {
-            self.diagnostics.push(d);
-        }
-    }
-
-    fn check_claim_equation(&mut self, lhs: ExprId, rhs: ExprId, approx: bool, span: Span) {
-        if !approx {
-            // Exact equality `=` forbids non-Exact values (E0330), which then leave
-            // nothing for a normal form to decide.
-            let mut inexact = false;
-            for eid in [lhs, rhs] {
-                if let Some(t) = self.module.types.get_expr(eid)
-                    && !t.err.is_exact()
-                {
-                    self.diagnostics.push(
-                        Diagnostic::error(
-                            DiagCode::E0330,
-                            "uncertain or truncated value used where an exact value is required",
-                        )
-                        .with_primary_label(span, format!("value carries error grade {}", t.err))
-                        .with_help("write `claim ... ≈ ... within 3σ` for approximate comparisons"),
-                    );
-                    inexact = true;
-                }
-            }
-            if inexact {
-                return;
-            }
-
-            if self.check_band_equation(lhs, rhs, span) {
-                return;
-            }
-            // ClaimEq uses the complete set of operator definitions.
-            self.deferred_equations.push((lhs, rhs, span));
-        }
-    }
-
-    /// Check a numerical bracket not decided by the finite Pauli normal form.
-    fn check_numeric_bracket_claim(&mut self, lhs: ExprId, rhs: ExprId, span: Span) {
-        // Fermion-odd operators obey anticommutation relations (E0306).
-        if let (
-            Expr::Comm {
-                lhs: a,
-                rhs: b,
-                anti,
-            },
-            Expr::Number(0),
-        ) = (&self.module.exprs[lhs], &self.module.exprs[rhs])
-        {
-            let (a, b, anti) = (*a, *b, *anti);
-            let odd =
-                |id: ExprId| get_op_ty(&self.module, id).is_some_and(|op| op.reps.parity.is_odd());
-            if odd(a) && odd(b) {
-                if !anti {
-                    // Any operator commutes with itself (`[c_i, c_i] = 0`); check the exact
-                    // mode normal form (and syntactic identity) before diagnosing E0306.
-                    if self.mode_bracket_equals(a, b, false, 0) == Some(true)
-                        || self.module.exprs[a] == self.module.exprs[b]
-                    {
-                        return;
-                    }
-                    self.diagnostics.push(
-                        Diagnostic::error(
-                            DiagCode::E0306,
-                            "a commutator of two fermion-odd operators is claimed to vanish",
-                        )
-                        .with_primary_label(span, "fermion modes anticommute")
-                        .with_reasoning(
-                            "T-Ham",
-                            Some(span),
-                            "parity-odd operators satisfy canonical anticommutation relations: {c_i, c_j} = 0 and {c_i, c†_j} = δ_ij".to_string(),
-                        )
-                        .with_help("claim the anticommutator instead: `[c_i, c_j]₊ = 0`"),
-                    );
-                    return;
-                } else {
-                    // {c_i, c†_i} = 1: decided by the normal form where there is one,
-                    // otherwise by recognizing an adjoint pair on the same mode.
-                    let strip = |id: ExprId| match &self.module.exprs[id] {
-                        Expr::Adjoint(inner) => (true, self.module.exprs[*inner].clone()),
-                        other => (false, other.clone()),
-                    };
-                    let ((da, ea), (db, eb)) = (strip(a), strip(b));
-                    // Neither decided nor an adjoint pair: the claim goes on to the rules
-                    // below, which leave a mode bracket undecided rather than accept it.
-                    let nonzero = match self.fermion_bracket_vanishes(a, b, true) {
-                        Some(zero) => Some(!zero),
-                        None => (da != db && ea == eb).then_some(true),
-                    };
-                    if let Some(nonzero) = nonzero {
-                        if nonzero {
-                            self.diagnostics.push(
-                                Diagnostic::error(
-                                    DiagCode::E0340,
-                                    "claimed anticommutator is zero, but the two odd operators share a mode",
-                                )
-                                .with_primary_label(span, "anticommutator is non-zero"),
-                            );
-                        }
-                        return;
-                    }
-                }
-            }
-        }
-
-        // Fermion operators of any parity: the bracket is computed in normal form
-        // (`[n_i, c†_i] = c†_i` is not zero, whatever the grades say).
-        if let (
-            Expr::Comm {
-                lhs: a,
-                rhs: b,
-                anti,
-            },
-            Expr::Number(value),
-        ) = (&self.module.exprs[lhs], &self.module.exprs[rhs])
-            && let Some(zero) = self.mode_bracket_equals(*a, *b, *anti, *value)
-        {
-            if !zero {
-                let kind = if *anti {
-                    "anticommutator"
-                } else {
-                    "commutator"
-                };
-                let claimed = if *value == 0 {
-                    "zero".to_string()
-                } else {
-                    value.to_string()
-                };
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        DiagCode::E0340,
-                        format!("claimed {kind} is {claimed}, but its normal form is not"),
-                    )
-                    .with_primary_label(span, format!("{kind} differs from the claim"))
-                    .with_reasoning(
-                        "T-Comm",
-                        Some(span),
-                        "the operands overlap, so the bracket was normal-ordered with the canonical (anti)commutation relations and compared with zero".to_string(),
-                    ),
-                );
-            }
-            return;
-        }
-
-        // Two mode operands are invisible to the Pauli bicharacter, which besides decides
-        // only a vanishing bracket: without a normal form (past the expansion budget, or
-        // outside the supported algebras) the claim is undecided, and an undecided claim
-        // is not accepted.
-        if let (Expr::Comm { lhs: a, rhs: b, .. }, Expr::Number(value)) =
-            (&self.module.exprs[lhs], &self.module.exprs[rhs])
-        {
-            let modes =
-                |id: ExprId| get_op_ty(&self.module, id).is_some_and(|op| op.reps.has_modes());
-            if (modes(*a) && modes(*b)) || *value != 0 {
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        DiagCode::E0340,
-                        "the bracket has no normal form here, so the claim is not decided",
-                    )
-                    .with_primary_label(span, "bracket not decided")
-                    .with_help("the expansion exceeds the normal-form budget or keeps a sum symbolic; claim it on smaller operators, a lower spin or a lattice of known length"),
-                );
-                return;
-            }
-        }
-
-        // Verify commutator / anticommutator zero claims `[A, B] = 0` or `[A, B]₊ = 0`
-        if let (
-            Expr::Comm {
-                lhs: a,
-                rhs: b,
-                anti,
-            },
-            Expr::Number(0),
-        ) = (&self.module.exprs[lhs], &self.module.exprs[rhs])
-            && let (Some(ta), Some(tb)) = (
-                self.module.types.get_expr(*a).cloned(),
-                self.module.types.get_expr(*b).cloned(),
-            )
-            && let Ok((_, Some(false))) =
-                synth_comm_in(&mut self.module.interner, &self.topo, &ta, &tb, *anti, span)
-        {
-            let kind = if *anti {
-                "anticommutator"
-            } else {
-                "commutator"
-            };
-            self.diagnostics.push(
-                Diagnostic::error(
-                    DiagCode::E0340,
-                    format!(
-                        "claimed {kind} is zero, but the Pauli symplectic bicharacter disagrees"
-                    ),
-                )
-                .with_primary_label(span, format!("{kind} is non-zero")),
-            );
-        }
-    }
-
-    /// Recursively collect additive terms of `around` expression (expanding top-level `Ref`
-    /// such as `H₀`) for `T-Pcut` commutativity and integer-coupling checks.
-    fn collect_pcut_terms(&self, expr_id: ExprId, out: &mut Vec<PcutTermInfo>) {
-        let span = self
-            .module
-            .spans
-            .exprs
-            .get(&expr_id)
-            .copied()
-            .unwrap_or(Span::dummy());
-        match &self.module.exprs[expr_id] {
-            Expr::Add(a, b) | Expr::Sub(a, b) => {
-                self.collect_pcut_terms(*a, out);
-                self.collect_pcut_terms(*b, out);
-            }
-            Expr::Neg(inner) => self.collect_pcut_terms(*inner, out),
-            Expr::Ref { name, .. } => {
-                if let Some(&body) = self.define_exprs.get(name) {
-                    // Only expand composite Hamiltonian definitions (sums/diffs), keep leaf stabilizers
-                    match &self.module.exprs[body] {
-                        Expr::Add(_, _) | Expr::Sub(_, _) | Expr::Neg(_) | Expr::Scale(_, _) => {
-                            self.collect_pcut_terms(body, out);
-                            return;
-                        }
-                        _ => {}
-                    }
-                }
-                if let Some(op_ty) = self.expr_op_ty_id(expr_id) {
-                    out.push(PcutTermInfo {
-                        name: name.clone(),
-                        op_ty,
-                        coeff_is_integer: true,
-                        coeff_desc: SmolStr::new("1"),
-                        span,
-                    });
-                }
-            }
-            Expr::Scale(scalar, inner) => {
-                let (is_int, desc) = self.classify_pcut_scalar(scalar);
-                let term_name = self.short_term_label(*inner);
-                if let Some(op_ty) = self.expr_op_ty_id(*inner) {
-                    out.push(PcutTermInfo {
-                        name: term_name,
-                        op_ty,
-                        coeff_is_integer: is_int,
-                        coeff_desc: desc,
-                        span,
-                    });
-                }
-            }
-            Expr::Sum { body, .. } => {
-                let term_name = self.short_term_label(*body);
-                if let Some(op_ty) = self.expr_op_ty_id(*body) {
-                    out.push(PcutTermInfo {
-                        name: term_name,
-                        op_ty,
-                        coeff_is_integer: true,
-                        coeff_desc: SmolStr::new("1"),
-                        span,
-                    });
-                }
-            }
-            _ => {
-                if let Some(op_ty) = self.expr_op_ty_id(expr_id) {
-                    out.push(PcutTermInfo {
-                        name: self.short_term_label(expr_id),
-                        op_ty,
-                        coeff_is_integer: true,
-                        coeff_desc: SmolStr::new("1"),
-                        span,
-                    });
-                }
-            }
-        }
-    }
-
-    fn classify_pcut_scalar(&self, scalar: &ScalarExpr) -> (bool, SmolStr) {
-        match scalar {
-            ScalarExpr::Int(n) => (true, SmolStr::new(n.to_string())),
-            ScalarExpr::Neg(inner) => self.classify_pcut_scalar(inner),
-            ScalarExpr::Var(name) => {
-                if let Some(sym) = self.module.symbols.get(name) {
-                    if sym.is_integer_param {
-                        (true, name.clone())
-                    } else if sym.is_real_param || sym.is_small_param {
-                        (false, SmolStr::new(format!("{name} (continuous real)")))
-                    } else {
-                        (true, name.clone())
-                    }
-                } else {
-                    (false, name.clone())
-                }
-            }
-            ScalarExpr::ImagUnit => (false, SmolStr::new("i")),
-            ScalarExpr::Expr(_) => (false, SmolStr::new("<expr>")),
-        }
-    }
-
-    fn expr_op_ty_id(&self, expr_id: ExprId) -> Option<OpTyId> {
-        self.module.types.get_expr(expr_id)?.ty.as_op()
-    }
-
-    fn short_term_label(&self, expr_id: ExprId) -> SmolStr {
-        match &self.module.exprs[expr_id] {
-            Expr::Sum { body, .. } => self.short_term_label(*body),
-            Expr::Ref { name, .. } => name.clone(),
-            Expr::Gen {
-                generator,
-                comp,
-                site,
-            } => SmolStr::new(format!("{generator}^{comp}_{{{}}}", site.display_str())),
-            _ => SmolStr::new("term"),
-        }
-    }
-
-    /// The label of the one-variable slice of `source`'s multivariate table at `at`: the
-    /// table's total-order truncation with every small parameter fixed at zero substituted
-    /// formally, and a truncation source for each one fixed at a nonzero value, whose
-    /// missing orders the slice cannot see. Checks that every name is an integer parameter
-    /// at a positive integer or at `∞` (the exact large-parameter limit of its family), or a
-    /// small parameter of the table other than `var` at an exact value.
-    fn estimate_point_err(
-        &self,
-        source: &str,
-        var: &str,
-        at: &[(SmolStr, crate::hir::PointValue)],
-    ) -> Result<Err, String> {
-        // The expansion of `source` itself, else the one multivariate expansion of the
-        // program that derived observables such as `Δ ≔ ω(0)` of `H_eff` come from.
-        let own = self.module.items.iter().find_map(|(_, item)| match item {
-            Item::Expand(e) if e.name == source => Some(e.alt_trunc.clone()),
-            _ => None,
-        });
-        let multi = own.unwrap_or_else(|| {
-            let mut all = self.module.items.iter().filter_map(|(_, item)| match item {
-                Item::Expand(e) => e.alt_trunc.clone(),
-                _ => None,
-            });
-            match (all.next(), all.next()) {
-                (Some(only), None) => Some(only),
-                _ => None,
-            }
-        });
-        let Some(multi) = multi else {
-            return Err(format!(
-                "`{source}` has no multivariate expansion to take a slice of; \
-                 an `at` clause needs one expansion with a total-order truncation in several variables"
-            ));
-        };
-        let order = multi.minimum_degree().unwrap_or(0);
-        let mut fixed = Vec::new();
-        let mut seen = std::collections::BTreeSet::new();
-        for (name, value) in at {
-            if !seen.insert(name.clone()) {
-                return Err(format!("`{name}` is fixed twice"));
-            }
-            if name == var {
-                return Err(format!(
-                    "`{name}` is the extrapolation variable; it cannot be fixed"
-                ));
-            }
-            let sym = self.module.symbols.get(name);
-            if sym.is_some_and(|s| s.is_integer_param) {
-                let Some(value) = value.exact() else {
-                    continue;
-                };
-                if !value.is_integer() || *value <= Rational::zero() {
-                    return Err(format!(
-                        "`{name}` is a positive integer parameter, got {value}"
-                    ));
-                }
-            } else if sym.is_some_and(|s| s.is_small_param) {
-                let Some(value) = value.exact() else {
-                    return Err(format!(
-                        "`{name}` is a small parameter; only an integer parameter can be taken to `∞`"
-                    ));
-                };
-                if multi.vars.index_of(name).is_none() {
-                    return Err(format!(
-                        "`{name}` is not a variable of the multivariate expansion of `{source}`"
-                    ));
-                }
-                if !value.is_zero() {
-                    fixed.push(name.as_str());
-                }
-            } else {
-                return Err(format!(
-                    "`{name}` is neither a positive integer parameter nor a small parameter"
-                ));
-            }
-        }
-        if multi.vars.index_of(var).is_none() {
-            return Err(format!(
-                "`{var}` is not a variable of the multivariate expansion of `{source}`"
-            ));
-        }
-        Ok(Err::sliced_total(Some(var), &fixed, order))
-    }
-}
-
-// =============================================================================
-// CST extraction helpers
-// =============================================================================
-
-/// The target of a `claim <target> : <properties>`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ClaimSubject {
-    /// None of the claimed properties is checked against the target here.
-    Unchecked,
-    /// A declared name, checked by its type and definition.
-    Named,
-    /// An expression, checked by its own type and normal form.
-    Expr(ExprId),
-    /// A name that nothing declares.
-    Undefined,
-}
-
-fn compact_atom_name(node: &SyntaxNode) -> String {
-    node.text().trim().to_string()
-}
-
-/// An expression as it is written in the source.
-fn written_text(written: &ast::statement::Written) -> SmolStr {
-    match &written.node {
-        Some(node) => SmolStr::new(node.trimmed_text()),
-        None => SmolStr::new(written.term.to_string()),
-    }
-}
-
-/// The name a head defines or a claim is about: `ω` of `ω(k)`, `A_v^g` of `A_v^g`.
-fn defined_name(written: &ast::statement::Written) -> SmolStr {
-    match (&written.term, &written.node) {
-        (Term::Apply { square: false, .. }, Some(node)) => node
-            .children()
-            .first()
-            .map(|applied| SmolStr::new(applied.trimmed_text()))
-            .unwrap_or_default(),
-        _ => written_text(written),
-    }
-}
-
-fn cohomology_group(cohomology: &ast::statement::Cohomology) -> CohomologyGroup {
-    CohomologyGroup {
-        degree: cohomology.degree,
-        group: cohomology.group.factors.clone(),
-    }
-}
-
-fn definition_form(body: &ast::statement::DefinitionBody) -> DefinitionForm {
-    use ast::statement::DefinitionBody;
-    match body {
-        DefinitionBody::Expression(written) => DefinitionForm::Expression(written.term.clone()),
-        DefinitionBody::Projector { onto, value } => DefinitionForm::Projector {
-            onto: onto.term.clone(),
-            value: value.term.clone(),
-        },
-        DefinitionBody::Dispersion { of } => DefinitionForm::Dispersion { of: of.clone() },
-        DefinitionBody::Cocycle {
-            generator,
-            cohomology,
-        } => DefinitionForm::Cocycle {
-            generator: generator.clone(),
-            cohomology: cohomology_group(cohomology),
-        },
-        DefinitionBody::Trivialization { cocycle, on } => DefinitionForm::Trivialization {
-            cocycle: cocycle.clone(),
-            on: on.clone(),
-        },
-        DefinitionBody::Circuit { layers } => DefinitionForm::Circuit {
-            layers: layers.clone(),
-        },
-    }
-}
-
-/// The binder and, when written, its domain.
-/// The binder of a big operator and the domain its subscript gives it: `⟨i,j⟩` a bond,
-/// `l ∋ v` the edges at a vertex, `l ∈ ∂p` the edges around a plaquette, `i ∈ D` a named
-/// domain, and a bare `i` none.
-fn big_op_binder(entries: &[Term]) -> (SmolStr, Option<DomainExpr>) {
-    let opened = |t: &Term| match t {
-        Term::Product(factors) => match factors.as_slice() {
-            [open, name] if open.is_word("⟨") || open.is_word("<") => Some(name.spelled()),
-            _ => None,
-        },
-        _ => None,
-    };
-    let closed = |t: &Term| match t {
-        Term::Product(factors) => match factors.as_slice() {
-            [name, close] if close.is_word("⟩") || close.is_word(">") => Some(name.spelled()),
-            _ => None,
-        },
-        _ => None,
-    };
-    match entries {
-        [first, second] if let (Some(i), Some(j)) = (opened(first), closed(second)) => (
-            SmolStr::new(i),
-            Some(DomainExpr::Bonds {
-                partner: SmolStr::new(j),
-            }),
-        ),
-        [
-            Term::Relation {
-                relation: term::Relation::Contains,
-                lhs,
-                rhs,
-            },
-        ] => (
-            SmolStr::new(lhs.spelled()),
-            Some(DomainExpr::IncidentEdges {
-                vertex: SmolStr::new(rhs.spelled()),
-            }),
-        ),
-        [
-            Term::Relation {
-                relation: term::Relation::In,
-                lhs,
-                rhs,
-            },
-        ] => (
-            SmolStr::new(lhs.spelled()),
-            Some(match rhs.boundary_of() {
-                Some(plaquette) => DomainExpr::BoundaryEdges {
-                    plaquette: SmolStr::new(plaquette),
-                },
-                None => written_domain(rhs),
-            }),
-        ),
-        _ => (SmolStr::new(spelled_list(entries)), None),
-    }
-}
-
-/// The cells a set function names: `vertices` of `vertices(Λ)`.
-fn cells_of(head: &Term) -> Option<fn(SmolStr) -> DomainExpr> {
-    let Term::Name(name) = head else {
-        return None;
-    };
-    Some(match name.as_str() {
-        "sites" => DomainExpr::Sites,
-        "vertices" => DomainExpr::Vertices,
-        "edges" => DomainExpr::Edges,
-        "plaquettes" => DomainExpr::Plaquettes,
-        "cells" => DomainExpr::Cells,
-        _ => return None,
-    })
-}
-
-/// A domain written after `∈`: a set of sites, a range of sites, or a named domain.
-fn written_domain(domain: &Term) -> DomainExpr {
-    let signed = |t: &Term| match t {
-        Term::Negate(inner) => inner
-            .integer()
-            .and_then(|n| i64::try_from(n).ok())
-            .map(|n| -n),
-        other => other.integer().and_then(|n| i64::try_from(n).ok()),
-    };
-    let dots = |factors: &[Term]| factors.len() == 2 && factors.iter().all(|f| f.is_word("."));
-    let range = |entry: &Term| match entry {
-        Term::Product(factors) => match factors.as_slice() {
-            [start, rest @ .., end] if dots(rest) => Some((signed(start)?, signed(end)?, false)),
-            _ => None,
-        },
-        Term::Relation {
-            relation: term::Relation::Equal,
-            lhs,
-            rhs,
-        } => match lhs.as_ref() {
-            Term::Product(factors) => match factors.as_slice() {
-                [start, rest @ ..] if dots(rest) => Some((signed(start)?, signed(rhs)?, true)),
-                _ => None,
-            },
-            _ => None,
-        },
-        _ => None,
-    };
-    match domain {
-        Term::Set(entries) => {
-            if let [entry] = entries.as_slice()
-                && let Some((start, end, inclusive)) = range(entry)
-            {
-                return DomainExpr::Range {
-                    start,
-                    end,
-                    inclusive,
-                };
-            }
-            match entries.iter().map(signed).collect::<Option<Vec<i64>>>() {
-                Some(sites) if !sites.is_empty() => DomainExpr::Listed(sites),
-                _ => DomainExpr::Named(SmolStr::new(domain.spelled())),
-            }
-        }
-        Term::Apply {
-            head,
-            square: false,
-            args,
-        } if let [host] = args.as_slice()
-            && let Some(cells) = cells_of(head) =>
-        {
-            cells(SmolStr::new(host.spelled()))
-        }
-        written => match (signed(written), cells_of(written)) {
-            (Some(site), _) => DomainExpr::Listed(vec![site]),
-            (None, Some(cells)) => cells(SmolStr::default()),
-            (None, None) => DomainExpr::Named(SmolStr::new(written.spelled())),
-        },
-    }
-}
-
-/// The names whose subscript starts with `binder`, in written order: `d` of `σᶻ_{d_{i+1}}`
-/// for `i`.
-fn subscript_owners<'t>(written: &'t Term, binder: &str, owners: &mut Vec<&'t str>) {
-    if let Term::Scripted { base, scripts } = written {
-        let starts = scripts.iter().any(|script| match script {
-            term::Script::Sub(entries) => entries
-                .first()
-                .is_some_and(|first| affine_origin(first) == binder),
-            _ => false,
-        });
-        if starts && let Some(owner) = base.base_name() {
-            owners.push(owner);
-        }
-    }
-    for part in written.parts() {
-        subscript_owners(part, binder, owners);
-    }
-}
-
-/// The name an atom spells without its daggers: `c_k` of `c†_k`, `A` of `A^{†}`.
-fn undaggered_name(elements: &[SyntaxElement]) -> String {
-    elements
-        .iter()
-        .filter_map(|element| match element {
-            SyntaxElement::Token(t) if t.kind() == TokenKind::Dagger => None,
-            SyntaxElement::Token(t) => Some(t.text().to_string()),
-            SyntaxElement::Node(n)
-                if n.kind() == SyntaxKind::SuperscriptArg
-                    && script_word(&term::script(n)) == "†" =>
-            {
-                None
-            }
-            SyntaxElement::Node(n) => Some(n.trimmed_text()),
-        })
-        .collect()
-}
-
-/// A site written as script entries: one entry is read as a site, several are kept as
-/// written (`k, σ`).
-fn site_of(entries: &[Term]) -> SiteExpr {
-    match entries {
-        [one] => site_term(one),
-        _ => SiteExpr::Var(SmolStr::new(spelled_list(entries))),
-    }
-}
-
-/// Script entries as one word, comma-separated: `k+q,σ`.
-fn spelled_list(entries: &[Term]) -> String {
-    entries
-        .iter()
-        .map(Term::spelled)
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
-/// A superscript as the word it spells: `⁻¹` and `^{-1}` are `-1`, `ᶻ²` is `z2`.
-fn script_word(entries: &[Term]) -> String {
-    entries
-        .iter()
-        .map(|entry| match entry {
-            Term::Negate(inner) => format!("-{}", inner.spelled()),
-            other => other.spelled(),
-        })
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
-/// `i+1` → (`i`, 1), `i−2` → (`i`, −2): an index displaced by a literal count.
-fn shifted(site: &Term) -> Option<(&Term, i64)> {
-    match site.unparenthesized() {
-        Term::Binary {
-            operator: operator @ (term::Operator::Add | term::Operator::Subtract),
-            lhs,
-            rhs,
-        } => {
-            let count = i64::try_from(rhs.integer()?).ok()?;
-            Some((
-                lhs,
-                if *operator == term::Operator::Add {
-                    count
-                } else {
-                    -count
-                },
-            ))
-        }
-        _ => None,
-    }
-}
-
-/// The site a subscript entry names: `d_{i+1}` is the family site `d` at `i` shifted by
-/// one, `i−1` the site one cell before `i`, `1+1` the site `2`.
-fn site_term(site: &Term) -> SiteExpr {
-    if let Some((prefix, [inner])) = site.subscripted() {
-        let (var, delta) = shifted(inner).map_or_else(
-            || (inner.spelled(), 0),
-            |(var, delta)| (var.spelled(), delta),
-        );
-        return SiteExpr::Indexed {
-            prefix: SmolStr::new(prefix),
-            var: SmolStr::new(var),
-            delta: i32::try_from(delta).unwrap_or(0),
-        };
-    }
-    if let Some((var, delta)) = shifted(site) {
-        if let Some(base) = var.integer().and_then(|b| i64::try_from(b).ok())
-            && let Some(folded) = base.checked_add(delta)
-        {
-            return SiteExpr::Var(SmolStr::new(folded.to_string()));
-        }
-        if let Ok(delta) = i32::try_from(delta) {
-            let var = SmolStr::new(var.spelled());
-            return SiteExpr::Indexed {
-                prefix: var.clone(),
-                var,
-                delta,
-            };
-        }
-    }
-    SiteExpr::Var(SmolStr::new(site.spelled()))
-}
-
-/// `site` reduced to its representative on a ring of `period` sites numbered
-/// `1..=period`: a literal site modulo the period, a shifted index `i+δ` to the
-/// displacement nearest zero.
-fn reduce_ring_site(site: SiteExpr, period: i64) -> SiteExpr {
-    match &site {
-        SiteExpr::Var(v) if let Ok(n) = v.parse::<i64>() => n.checked_sub(1).map_or(site, |m| {
-            SiteExpr::Var(SmolStr::new((m.rem_euclid(period) + 1).to_string()))
-        }),
-        SiteExpr::Indexed { prefix, var, delta } if prefix == var => {
-            let d = i64::from(*delta).rem_euclid(period);
-            let d = if d > period / 2 { d - period } else { d };
-            match i32::try_from(d) {
-                Ok(0) => SiteExpr::Var(var.clone()),
-                Ok(delta) => SiteExpr::Indexed {
-                    prefix: prefix.clone(),
-                    var: var.clone(),
-                    delta,
-                },
-                Err(_) => site,
-            }
-        }
-        _ => site,
-    }
-}
-
-fn site_expr_to_cell_site(site: &SiteExpr) -> (CellOffset, SmolStr) {
-    match site {
-        SiteExpr::Indexed { prefix, delta, .. } => (CellOffset::new(*delta, 0), prefix.clone()),
-        SiteExpr::Var(v) => (CellOffset::new(0, 0), v.clone()),
-        SiteExpr::Raw(r) => (CellOffset::new(0, 0), r.clone()),
-    }
-}
-
-fn expr_to_scalar(expr: &Expr, id: ExprId, complex: bool) -> ScalarExpr {
-    match expr {
-        Expr::Number(n) => ScalarExpr::Int(*n),
-        Expr::ScalarRef(s) if complex && s == "i" => ScalarExpr::ImagUnit,
-        Expr::ScalarRef(s) => ScalarExpr::Var(s.clone()),
-        Expr::Neg(inner) => ScalarExpr::Neg(Box::new(ScalarExpr::Expr(*inner))),
-        _ => ScalarExpr::Expr(id),
-    }
-}
-
-/// Promote two scalar types to their common supertype (`Complex > Real > Int > Nat`).
-fn promote_scalar(a: ScalarTy, b: ScalarTy) -> ScalarTy {
-    match (a, b) {
-        (ScalarTy::Complex, _) | (_, ScalarTy::Complex) => ScalarTy::Complex,
-        (ScalarTy::Real, _) | (_, ScalarTy::Real) => ScalarTy::Real,
-        (ScalarTy::Int, _) | (_, ScalarTy::Int) => ScalarTy::Int,
-        (ScalarTy::Nat, _) | (_, ScalarTy::Nat) => ScalarTy::Nat,
-        (ScalarTy::Bool, ScalarTy::Bool) => ScalarTy::Bool,
-    }
-}
-
-/// True iff `id` is a syntactic literal zero (`0`, `-0`, `0.0` lowered to `0 / 1`, etc.).
-pub(super) fn is_literal_zero(exprs: &crate::Arena<Expr>, id: ExprId) -> bool {
-    match &exprs[id] {
-        Expr::Number(0) => true,
-        Expr::Neg(inner) => is_literal_zero(exprs, *inner),
-        Expr::Div(num, _) => is_literal_zero(exprs, *num),
-        _ => false,
-    }
-}
-
-/// Parse a decimal literal (e.g. `0.5`, `1.25`) into a reduced `(numerator, denominator)` pair.
-/// Helper accessor for SIR lowering to inspect an interned `OpTy`.
-pub fn get_op_ty(hir: &HirModule, id: ExprId) -> Option<OpTy> {
-    let op_id = hir.types.get_expr(id)?.ty.as_op()?;
-    Some(hir.interner.get_op(op_id).clone())
 }

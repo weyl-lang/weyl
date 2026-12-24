@@ -45,7 +45,7 @@ pub struct Param {
     pub kind: Kind,
 }
 
-pub use weyl_topo::group::GroupTerm;
+pub use weyl_group::group::GroupTerm;
 
 /// The two sorts of ribbon terms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

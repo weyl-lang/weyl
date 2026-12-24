@@ -37,11 +37,11 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
-use weyl_num::Rational;
-use weyl_topo::PointGroup;
-use weyl_topo::point_group::{
+use weyl_group::PointGroup;
+use weyl_group::point_group::{
     self as pg, Basis, IDENTITY, Mat3, close_under_products, mat_det, mat_mul, mat_neg,
 };
+use weyl_num::Rational;
 
 use crate::irrep::LatticeHarmonic;
 use crate::ty::{Parity, StrictIndices, VectorKind};
@@ -563,6 +563,36 @@ impl SpinGroup {
         })
     }
 
+    /// Whether the group acts on spin alone and every element maps the product of spin
+    /// components along `axes` (0, 1, 2 for x, y, z) to itself: each axis goes to itself up
+    /// to a sign and the signs multiply to `+1`. Such a group moves no site, so the answer
+    /// holds wherever the components sit. Antilinear elements are judged as in
+    /// [`Self::fixes_axis`].
+    pub fn fixes_spin_monomial(&self, axes: &[u8], time_reversal_fixed: bool) -> bool {
+        self.elements.iter().all(|g| {
+            let g = match (g.antilinear, time_reversal_fixed) {
+                (false, _) => *g,
+                (true, true) => g.compose(&SpinGroupElem::time_reversal()),
+                (true, false) => return false,
+            };
+            if g.space != IDENTITY {
+                return false;
+            }
+            let m = self.cartesian_spin(&g);
+            let one = Rational::from_i64(1);
+            let mut sign = 1;
+            for &a in axes {
+                let (entry, root) = &m[usize::from(a)][usize::from(a)];
+                match (root, entry == &one, entry == &-one.clone()) {
+                    (false, true, _) => {}
+                    (false, _, true) => sign = -sign,
+                    _ => return false,
+                }
+            }
+            sign == 1
+        })
+    }
+
     /// The spin matrix of `g` on Cartesian components: entry `(ν, μ)` is `(r, root)`,
     /// meaning `r · √3` when `root` and `r` otherwise. In the hexagonal basis the matrix
     /// is `D Ĥ S Ĥ⁻¹ D⁻¹` with `Ĥ` rational and `D = diag(1, √3, 1)`, so `√3` appears
@@ -1067,7 +1097,7 @@ impl Quantity {
 mod tests {
     use std::sync::Arc;
 
-    use weyl_topo::point_group::{C2X, C4Z, MX};
+    use weyl_group::point_group::{C2X, C4Z, MX};
 
     use super::*;
     use crate::rules::{SymmetrySpec, synth_select_expectation};

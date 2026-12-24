@@ -27,13 +27,15 @@ pub mod pade;
 pub mod pcut;
 pub mod slice;
 pub mod sw;
+pub mod sw_lattice;
+pub mod sw_particle;
 
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use weyl_cas::TermSink;
-use weyl_hir::SirModel;
 use weyl_num::{BoundInputs, Field, NumError, PrimePlan, PriorBound, Rational};
+use weyl_sir::SirModel;
 use weyl_syntax::Diagnostic;
 use weyl_types::Trunc;
 
@@ -401,7 +403,7 @@ impl Expansion for PcutExpansion {
 
 #[cfg(test)]
 mod tests {
-    use weyl_hir::{Geometry, SirModel};
+    use weyl_sir::{Geometry, SirModel};
 
     use super::*;
 

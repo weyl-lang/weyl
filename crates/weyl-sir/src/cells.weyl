@@ -1,0 +1,4 @@
+given square : crystal vectors ((1,0),(0,1)) sites ((0,0)) labels (v) bonds ((1,1,1,0),(1,1,0,1)) labels (h,u) faces ((1,2,−1,−2))
+given honeycomb : crystal vectors ((3,−3,0),(3,0,−3)) sites ((0,0,0),(2,−1,−1)) labels (A,B) bonds ((1,2,0,0),(1,2,−1,0),(1,2,0,−1)) labels (x,y,z) faces ((1,−2,3,−1,2,−3))
+given triangular : crystal vectors ((1,−1,0),(0,1,−1)) sites ((0,0,0)) bonds ((1,1,1,0),(1,1,0,1),(1,1,1,1)) faces ((1,2,−3),(3,−1,−2))
+given cubic : crystal vectors ((1,0,0),(0,1,0),(0,0,1)) sites ((0,0,0)) labels (v) bonds ((1,1,1,0,0),(1,1,0,1,0),(1,1,0,0,1)) labels (x,y,z) faces ((1,2,−1,−2),(2,3,−2,−3),(1,3,−1,−3))

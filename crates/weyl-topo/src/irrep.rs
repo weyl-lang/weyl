@@ -17,9 +17,9 @@
 
 use weyl_num::{Cyclotomic, Rational};
 
-use crate::character::CharacterTable;
-use crate::group::FinGroup;
 use crate::linalg::{Echelon, Frame, Matrix, identity, multiply};
+use weyl_group::character::CharacterTable;
+use weyl_group::group::FinGroup;
 
 /// An irreducible representation `G → GL_d(Q(ζ_n))`.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1,0 +1,21 @@
+model  Alternating Heisenberg chain: triplet dispersion around exchange-coupled dimers
+
+units  J = 1
+given  Λ : periodic chain of L sites
+given  σ, τ : spin-1/2 on vertices(Λ)
+given  J : energy
+given  λ : small parameter
+
+define H₀ ≔ (J/4) Σ_i (σˣ_i τˣ_i + σʸ_i τʸ_i + σᶻ_i τᶻ_i)
+define V  ≔ (λ/4) Σ_i (τˣ_i σˣ_{i+1} + τʸ_i σʸ_{i+1} + τᶻ_i σᶻ_{i+1})
+define H  ≔ H₀ + V
+
+claim  H : Hermitian
+
+expand H_eff ≔ SW of H around H₀ to total order 3 in (λ)
+
+define e₀   ≔ ⟨vac| H_eff |vac⟩ / L
+define ω(k) ≔ one-particle dispersion of H_eff
+define Δ    ≔ ω(0)
+define W    ≔ ω(π)
+compare H_eff with exact spectrum

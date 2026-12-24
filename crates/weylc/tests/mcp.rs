@@ -28,147 +28,9 @@ fn session() -> McpSession {
     McpSession::new("toric_boundary.weyl", TORIC, SessionBudget::default()).unwrap()
 }
 
-#[test]
-fn neural_session_keeps_policy_fixed_and_replays_evaluator_provenance() {
-    let mut runtime: Value =
-        serde_json::from_str(include_str!("../../../examples/neural_runtime.json")).unwrap();
-    runtime["fallback"]["args"] = json!([std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../examples/neural_morse.py")
-        .to_string_lossy()]);
-    let configurations: Value =
-        serde_json::from_str(include_str!("../../../examples/neural_configurations.json")).unwrap();
-    let source =
-        json!({ "neural": { "runtime": runtime, "configurations": configurations } }).to_string();
-    let mut session = McpSession::new(
-        "neural.json",
-        &source,
-        SessionBudget {
-            wall_minutes: 1,
-            ..SessionBudget::default()
-        },
-    )
-    .unwrap();
-    let log = Shared::default();
-    session.log_to(Box::new(log.clone())).unwrap();
-    let graph = session.call_tool("weyl.graph.inspect", &json!({})).unwrap();
-    assert_eq!(graph["neural"]["model"], "radial-demo");
-    let passes = session.call_tool("weyl.passes.list", &json!({})).unwrap();
-    assert_eq!(passes["passes"].as_array().unwrap().len(), 1);
-    assert_eq!(passes["passes"][0]["name"], "neural.evaluate");
-    let mut action = json!({ "schema": "weyl.action", "kind": "schedule.submit", "graph": session.graph_id(),
-        "budget": { "wall_minutes": 1 }, "plan": [{ "node": "neural.evaluate", "params": { "indices": [1,0], "gate": {} } }] });
-    assert!(
-        session
-            .call_tool("weyl.schedule.submit", &action)
-            .unwrap_err()
-            .contains("gate")
-    );
-    action["plan"][0]["params"]
-        .as_object_mut()
-        .unwrap()
-        .remove("gate");
-    let response = session.call_tool("weyl.schedule.submit", &action).unwrap();
-    assert_eq!(response["result"]["status"], "ok");
-    assert_eq!(response["result"]["indices"], json!([1, 0]));
-    assert_eq!(
-        response["result"]["neural"]["tally"],
-        json!({ "neural": 1, "fallback": 1, "rejected": 0 })
-    );
-    for sample in response["result"]["neural"]["results"].as_array().unwrap() {
-        let grade: weyl_types::Err =
-            serde_json::from_value(sample["evaluation"]["err"].clone()).unwrap();
-        assert!(!grade.is_exact());
-    }
-    let telemetry = session
-        .call_tool(
-            "weyl.run.telemetry",
-            &json!({ "run_id": response["run_id"] }),
-        )
-        .unwrap();
-    assert_eq!(
-        telemetry["neural"]["results"][0]["evaluation"]["provenance"]["Fallback"]["name"],
-        "morse-reference"
-    );
-    // A sub-minute remainder can still run another action with the default budget.
-    action["budget"] = json!({});
-    action["plan"][0]["params"]["indices"] = json!([0]);
-    assert_eq!(
-        session.call_tool("weyl.schedule.submit", &action).unwrap()["result"]["status"],
-        "ok"
-    );
-    let replayed = replay(log.0.lock().unwrap().as_slice()).unwrap();
-    assert_eq!(replayed[0].result, response["result"]);
-}
-
-#[test]
-fn ibp_session_selects_a_pivot_plan_and_replays_the_fixed_input() {
-    let source = include_str!("../../../examples/tadpole_ibp.json");
-    let search: Value =
-        serde_json::from_str(include_str!("../../../examples/tadpole_ibp_search.json")).unwrap();
-    let mut session =
-        McpSession::new("tadpole_ibp.json", source, SessionBudget::default()).unwrap();
-    let log = Shared::default();
-    session.log_to(Box::new(log.clone())).unwrap();
-    let graph = session.call_tool("weyl.graph.inspect", &json!({})).unwrap();
-    assert_eq!(graph["ibp"]["integrals"], json!(["I1", "I2", "I3", "I4"]));
-    let preview = session
-        .call_tool(
-            "weyl.query",
-            &json!({"kind":"plan_preview","node":"ibp.reduce","params":{
-                "pivot_weights":{"incidence":1,"complexity":0}
-            }}),
-        )
-        .unwrap();
-    assert_eq!(
-        preview["estimate"]["pivot_order"],
-        json!(["I4", "I1", "I2", "I3"])
-    );
-    let passes = session.call_tool("weyl.passes.list", &json!({})).unwrap();
-    assert!(
-        passes["passes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|p| p["name"] == "ibp.optimize")
-    );
-    let mut action = json!({
-        "schema": "weyl.action", "kind": "schedule.submit", "graph": session.graph_id(), "budget": {},
-        "plan": [{"node": "ibp.optimize", "params": search}],
-    });
-    action["plan"][0]["params"]["relations"] = json!([]);
-    assert!(
-        session
-            .call_tool("weyl.schedule.submit", &action)
-            .unwrap_err()
-            .contains("relations")
-    );
-    action["plan"][0]["params"]
-        .as_object_mut()
-        .unwrap()
-        .remove("relations");
-    let response = session.call_tool("weyl.schedule.submit", &action).unwrap();
-    assert_eq!(response["result"]["status"], "ok");
-    assert_eq!(response["result"]["ibp"]["masters"], json!(["I1"]));
-    let telemetry = session
-        .call_tool("weyl.run.telemetry", &json!({"run_id": response["run_id"]}))
-        .unwrap();
-    assert_eq!(
-        telemetry["ibp"]["measurements"].as_array().unwrap().len(),
-        2
-    );
-    let bytes = log.0.lock().unwrap().clone();
-    let header: Value =
-        serde_json::from_slice(bytes.split(|b| *b == b'\n').next().unwrap()).unwrap();
-    assert_eq!(header["source"], source);
-    let replayed = replay(bytes.as_slice()).unwrap();
-    assert_eq!(replayed.len(), 1);
-    assert_eq!(replayed[0].result, response["result"]);
-}
-
-/// A quick schedule: Stage A to order 4, Stage B to total order 2, ED on a ring of 4.
 fn quick_plan(graph: &str) -> Value {
     json!({
-        "schema": "weyl.action",
+        "schema": "weyl.action/v1",
         "kind": "schedule.submit",
         "graph": graph,
         "plan": [
@@ -215,6 +77,7 @@ fn the_tool_surface_is_the_listed_tools_and_none_writes_coefficients() {
             "lean_apply_tactic",
             "lean_search_lemma",
             "lean_check",
+            "lean_selection_rule",
         ]
     );
     for t in tool_descriptors() {
@@ -226,7 +89,7 @@ fn the_tool_surface_is_the_listed_tools_and_none_writes_coefficients() {
         .unwrap();
     assert_eq!(
         submit_tool["inputSchema"]["properties"]["schema"]["enum"],
-        json!(["weyl.action/v1", "weyl.action"])
+        json!(["weyl.action/v1"])
     );
     assert!(
         submit_tool["description"]
@@ -286,7 +149,7 @@ async fn stdio_transport_speaks_json_rpc() {
     )
     .await;
     let listed = recv(&mut reader).await;
-    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 18);
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 19);
 
     send(
         &mut writer,
@@ -411,7 +274,7 @@ fn action_quota_is_enforced() {
     let graph = s.graph_id().to_string();
     // A rejected rewrite still spends the action.
     let mut proposal = json!({
-        "schema": "weyl.action", "kind": "rewrite.propose", "graph": graph,
+        "schema": "weyl.action/v1", "kind": "rewrite.propose", "graph": graph,
         "budget": {}, "candidate": { "not": "a model" }
     });
     let reply = call(&mut s, 1, "weyl.rewrite.propose", proposal.clone());
@@ -450,7 +313,7 @@ fn rewrites_take_effect_only_when_proved_equivalent() {
             1,
             "weyl.rewrite.propose",
             json!({
-                "schema": "weyl.action", "kind": "rewrite.propose", "graph": graph,
+                "schema": "weyl.action/v1", "kind": "rewrite.propose", "graph": graph,
                 "budget": {}, "candidate": candidate
             }),
         );
@@ -561,7 +424,7 @@ fn accepted_actions_replay_byte_for_byte() {
         .clone();
     sir["terms"].as_array_mut().unwrap().reverse();
     let rewrite = json!({
-        "schema": "weyl.action", "kind": "rewrite.propose", "graph": graph,
+        "schema": "weyl.action/v1", "kind": "rewrite.propose", "graph": graph,
         "budget": {}, "candidate": sir
     });
     assert_eq!(
@@ -658,7 +521,7 @@ fn queries_leave_replay_and_subgraph_execution_unchanged() {
         "{preview}"
     );
     assert_eq!(*log.0.lock().unwrap(), bytes);
-    let plan = json!({"schema":"weyl.action","kind":"schedule.submit","graph":queried.graph_id(),"targets":["pcut.coeffs"],"plan":[{"node":"pcut.coeffs","params":{"max_order":2}}],"budget":{}});
+    let plan = json!({"schema":"weyl.action/v1","kind":"schedule.submit","graph":queried.graph_id(),"targets":["pcut.coeffs"],"plan":[{"node":"pcut.coeffs","params":{"max_order":2}}],"budget":{}});
     for s in [&mut queried, &mut direct] {
         s.call_tool("weyl.schedule.submit", &plan).unwrap();
     }
@@ -672,7 +535,7 @@ fn queries_leave_replay_and_subgraph_execution_unchanged() {
 fn workspace_keeps_logs_and_runs_per_input_and_replays_statelessly() {
     let mut s = session();
     let initial = s.graph_id().to_owned();
-    let plan = json!({"schema":"weyl.action","kind":"schedule.submit","graph":initial,"targets":["pcut.coeffs"],"plan":[{"node":"pcut.coeffs","params":{"max_order":2}}],"budget":{}});
+    let plan = json!({"schema":"weyl.action/v1","kind":"schedule.submit","graph":initial,"targets":["pcut.coeffs"],"plan":[{"node":"pcut.coeffs","params":{"max_order":2}}],"budget":{}});
     s.call_tool("weyl.schedule.submit", &plan).unwrap();
     let log = s
         .call_tool("weyl.workspace", &json!({"operation":"log"}))
@@ -699,59 +562,93 @@ fn workspace_keeps_logs_and_runs_per_input_and_replays_statelessly() {
     assert_eq!(s.runs()[0].result, stateless["results"][0]);
 }
 
-#[cfg(feature = "mlir")]
 #[test]
-fn queries_follow_selected_kernels() {
-    use weyl_tir::{SectorBasis, TirKernel, tensor::MpoApply};
-    let tensor = MpoApply {
-        left_bond: 1,
-        right_bond: 1,
-        physical: 2,
-        mpo_left: 1,
-        mpo_right: 1,
-    }
-    .program()
-    .unwrap();
-    let kernels = [
-        TirKernel::MatVec {
-            basis: SectorBasis::full(1),
-            terms: vec![],
-            precision: Default::default(),
-        },
-        TirKernel::Tensor(tensor),
-    ];
-    let mut s = McpSession::new(
-        "mixed.json",
-        &serde_json::to_string(&kernels).unwrap(),
-        SessionBudget::default(),
-    )
-    .unwrap();
-    let passes = s
-        .call_tool("weyl.passes.list", &json!({"kernels":[1]}))
-        .unwrap()
-        .to_string();
+fn a_session_reads_declared_data_and_a_replay_checks_the_same_bytes() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("mcp-data");
+    std::fs::create_dir_all(&dir).unwrap();
+    let rows = |shift: f64| -> String {
+        [0.1f64, 0.2, 0.3]
+            .iter()
+            .map(|j| format!("{j} {} 0.002\n", 2.0 * (1.0 - j) + shift))
+            .collect()
+    };
+    std::fs::write(dir.join("gap.dat"), rows(0.0)).unwrap();
+    let source = format!(
+        "{}\ngiven D : data from \"gap.dat\" with columns J, Δ ± σ\ncompare Δ with Δ of D\n",
+        include_str!("../../../examples/ising_chain_pcut.weyl")
+    );
+    let action = |graph: &str| {
+        json!({
+            "schema": "weyl.action/v1", "kind": "schedule.submit", "graph": graph,
+            "plan": [{ "node": "pcut.coeffs", "params": {} }],
+            "rationale": "compare with the data", "budget": { "wall_minutes": 5 }
+        })
+    };
+
+    let mut without = McpSession::new("ising.weyl", &source, SessionBudget::default()).unwrap();
+    let graph = without.graph_id().to_string();
+    let undecided = call(&mut without, 1, "weyl.schedule.submit", action(&graph));
+    assert_eq!(undecided["isError"], false, "{undecided}");
     assert!(
-        passes.contains("tensor_plan")
-            && !passes.contains("matvec_order")
-            && !passes.contains("permutation")
+        undecided["structuredContent"]["result"]["data_comparisons"].is_null(),
+        "{undecided}"
     );
-    let preview=s.call_tool("weyl.query",&json!({"kind":"plan_preview","node":"aot.optimize","params":{"kernels":[0,1],"search":{"machine_profile":weyl_tir::tensor::MachineProfile::default(),"workloads":[{"kernel":0,"seed":1},{"kernel":1,"seed":2}],"objective":"execution_time","repetitions":10,"wall_seconds":30}}})).unwrap();
+
+    let log = Shared::default();
+    let mut session = McpSession::new("ising.weyl", &source, SessionBudget::default()).unwrap();
+    session.read_data_from(dir.clone());
+    session.log_to(Box::new(log.clone())).unwrap();
+    let compared = call(&mut session, 1, "weyl.schedule.submit", action(&graph));
+    assert_eq!(compared["isError"], false, "{compared}");
+    let comparison = &compared["structuredContent"]["result"]["data_comparisons"][0];
+    assert_eq!(comparison["verdict"], "consistent", "{compared}");
+    assert_eq!(comparison["sha256"].as_str().unwrap().len(), 64);
+
+    let bytes = log.0.lock().unwrap().clone();
+    let same = weylc::mcp::replay_with_data(&bytes[..], &dir).unwrap();
+    assert!(same.iter().all(|r| r.matches));
+    assert!(replay(&bytes[..]).unwrap().iter().all(|r| !r.matches));
+    let (_, evidence) = weylc::mcp::replay_evidence_with_data(&bytes, &dir).unwrap();
     assert_eq!(
-        preview["reason"], "machine search requires one tensor kernel",
-        "{preview}"
+        evidence["runs"][0]["data_files"]["gap.dat"], comparison["sha256"],
+        "{evidence}"
     );
-    let plan = s
+    assert!(weylc::mcp::replay_evidence(&bytes, None).is_err());
+    std::fs::write(dir.join("gap.dat"), rows(1e-9)).unwrap();
+    let changed = weylc::mcp::replay_with_data(&bytes[..], &dir).unwrap();
+    assert!(changed.iter().all(|r| !r.matches));
+
+    // A program the client loads reads no files, whatever the session itself may read; a
+    // file the host adds reads its data from its own directory.
+    std::fs::write(dir.join("gap.dat"), rows(0.0)).unwrap();
+    std::fs::write(dir.join("added.weyl"), &source).unwrap();
+    let mut workspace =
+        McpSession::new("empty.weyl", "model Empty\n", SessionBudget::default()).unwrap();
+    workspace.read_data_from(dir.clone());
+    workspace
         .call_tool(
-            "weyl.query",
-            &json!({"kind":"plan_preview","node":"tensor.replan","params":{}}),
+            "weyl.workspace",
+            &json!({"operation":"load","files":{"loaded.weyl":source},"active":"loaded.weyl"}),
         )
         .unwrap();
-    let explain = s
-        .call_tool("weyl.query", &json!({"kind":"explain_decision"}))
+    let graph = workspace.graph_id().to_string();
+    let loaded = call(&mut workspace, 1, "weyl.schedule.submit", action(&graph));
+    assert_eq!(loaded["isError"], false, "{loaded}");
+    assert!(
+        loaded["structuredContent"]["result"]["data_comparisons"].is_null(),
+        "{loaded}"
+    );
+    let added = dir.join("added.weyl");
+    workspace.load_file(&added).unwrap();
+    let name = added.to_string_lossy();
+    workspace
+        .call_tool("weyl.workspace", &json!({"operation":"select","name":name}))
         .unwrap();
-    assert!(plan["estimate"][0]["step_schedules"].is_array(), "{plan}");
+    let graph = workspace.graph_id().to_string();
+    let read = call(&mut workspace, 2, "weyl.schedule.submit", action(&graph));
+    assert_eq!(read["isError"], false, "{read}");
     assert_eq!(
-        plan["estimate"][0]["step_schedules"], explain["schedules"][0]["selected"],
-        "{explain}"
+        read["structuredContent"]["result"]["data_comparisons"][0]["verdict"], "consistent",
+        "{read}"
     );
 }

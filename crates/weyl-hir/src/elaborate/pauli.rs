@@ -1,8 +1,9 @@
 //! Exact polynomial normal forms for finite Pauli expressions.
 
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
 use weyl_canonical::{CRational, Monomial, OperatorAlgebra, ParamWord, PauliWord, Poly, Tensor};
 
@@ -11,7 +12,9 @@ use super::fermi::{
 };
 use crate::hir::{CompIdx, Expr, ExprId, GivenIdentity, HirModule, Item, ScalarExpr, SiteExpr};
 
-type PauliPolynomial = Poly<Tensor<ParamWord, PauliWord>>;
+pub(super) type PauliPolynomial = Poly<Tensor<ParamWord, PauliWord>>;
+
+const MAX_FACTORED_GROUPS: usize = 256;
 
 /// The expressions of a claim share site and parameter numbering. Caching across claims
 /// avoids expanding the same named operator, such as a plaquette projector, repeatedly.
@@ -70,6 +73,60 @@ fn finite_site(site: &SiteExpr) -> Option<i32> {
     }
 }
 
+/// Split a canonical Pauli word into `(private_sites, shared_sites)`.
+fn split_pauli_word(word: &PauliWord, shared: &FxHashSet<u32>) -> (PauliWord, PauliWord) {
+    let mut priv_factors = Vec::new();
+    let mut shared_factors = Vec::new();
+    for (site, axis) in word.entries() {
+        if shared.contains(&site) {
+            shared_factors.push((site, axis));
+        } else {
+            priv_factors.push((site, axis));
+        }
+    }
+    let (p1, priv_w) = PauliWord::from_factors(priv_factors);
+    let (p2, shared_w) = PauliWord::from_factors(shared_factors);
+    debug_assert_eq!(p1, weyl_canonical::Phase::One);
+    debug_assert_eq!(p2, weyl_canonical::Phase::One);
+    (priv_w, shared_w)
+}
+
+/// Normalize a nonzero polynomial by its leading coefficient for scalar-multiple deduplication.
+fn normalize_leading(poly: &PauliPolynomial) -> PauliPolynomial {
+    let Some((_, first)) = poly.terms().next() else {
+        return PauliPolynomial::zero();
+    };
+    if let Some(inv) = first.inv() {
+        let scaled = poly.scale(&inv);
+        if coeff_bits(&scaled) <= MAX_COEFF_BITS / 2 {
+            return scaled;
+        }
+    }
+    poly.clone()
+}
+
+fn dedup_factored_groups(
+    groups: &BTreeMap<PauliWord, PauliPolynomial>,
+) -> Option<(Option<&PauliPolynomial>, Vec<PauliPolynomial>)> {
+    let id = PauliWord::identity();
+    let mut id_poly = None;
+    let mut non_id_unique: Vec<PauliPolynomial> = Vec::new();
+    for (priv_w, poly) in groups {
+        if *priv_w == id {
+            id_poly = Some(poly);
+            continue;
+        }
+        let norm = normalize_leading(poly);
+        if !non_id_unique.contains(&norm) {
+            if non_id_unique.len() >= MAX_FACTORED_GROUPS {
+                return None;
+            }
+            non_id_unique.push(norm);
+        }
+    }
+    Some((id_poly, non_id_unique))
+}
+
 impl PauliNormalForms {
     pub(super) fn new(wrap: Wrap) -> Self {
         Self {
@@ -84,6 +141,21 @@ impl PauliNormalForms {
         id: ExprId,
     ) -> Option<Rc<PauliPolynomial>> {
         self.expression(module, id, 0)
+    }
+
+    /// Decide whether `[lhs, rhs]` (or `[lhs, rhs]₊`) equals a scalar `c · 𝟙`.
+    /// Returns `Some(Some(c))` if scalar, `Some(None)` if guaranteed non-scalar,
+    /// and `None` if undecided or outside budget.
+    pub(super) fn bracket_scalar(
+        &mut self,
+        module: &HirModule,
+        lhs: ExprId,
+        rhs: ExprId,
+        anti: bool,
+    ) -> Option<Option<CRational>> {
+        let x = self.normalize(module, lhs)?;
+        let y = self.normalize(module, rhs)?;
+        bracket_scalar_polys(&x, &y, anti)
     }
 
     fn expression(
@@ -201,7 +273,7 @@ impl PauliNormalForms {
                     GivenIdentity::PositiveInteger
                         | GivenIdentity::Integer
                         | GivenIdentity::RealNumber
-                        | GivenIdentity::SmallParameter
+                        | GivenIdentity::SmallParameter(_)
                         | GivenIdentity::Physical { .. }
                 ) && matches!(
                     symbol.kind,
@@ -232,5 +304,194 @@ impl PauliNormalForms {
             ScalarExpr::Expr(id) => self.expression(module, *id, depth),
             ScalarExpr::Neg(inner) => Some(Rc::new(self.coefficient(module, inner, depth)?.neg())),
         }
+    }
+}
+
+fn bracket_scalar_polys(
+    x: &PauliPolynomial,
+    y: &PauliPolynomial,
+    anti: bool,
+) -> Option<Option<CRational>> {
+    if within_budget(x, y) {
+        let poly = within_nf(if anti {
+            x.anticommutator(y)
+        } else {
+            x.commutator(y)
+        })?;
+        let c = poly.constant();
+        return Some((poly == Poly::scalar(c.clone())).then_some(c));
+    }
+    if param_degree(x) + param_degree(y) > MAX_PARAM_POWER
+        || coeff_bits(x).saturating_add(coeff_bits(y)) > MAX_COEFF_BITS
+    {
+        return None;
+    }
+    if x.is_zero() || y.is_zero() {
+        return Some(Some(CRational::zero()));
+    }
+    let sites_x: FxHashSet<u32> = x
+        .terms()
+        .flat_map(|(Tensor(_, w), _)| w.entries().map(|(s, _)| s))
+        .collect();
+    let shared: FxHashSet<u32> = y
+        .terms()
+        .flat_map(|(Tensor(_, w), _)| w.entries().map(|(s, _)| s))
+        .filter(|s| sites_x.contains(s))
+        .collect();
+    if shared.is_empty() {
+        if !anti {
+            return Some(Some(CRational::zero()));
+        }
+        let cx = x.constant();
+        let cy = y.constant();
+        if *x == Poly::scalar(cx.clone()) && *y == Poly::scalar(cy.clone()) {
+            let value = &(&CRational::from_i64(2) * &cx) * &cy;
+            let poly = within_nf(PauliPolynomial::scalar(value))?;
+            return Some(Some(poly.constant()));
+        }
+        return Some(None);
+    }
+    let split = |poly: &PauliPolynomial| -> BTreeMap<PauliWord, PauliPolynomial> {
+        let mut groups: BTreeMap<PauliWord, PauliPolynomial> = BTreeMap::new();
+        for (Tensor(param, word), coeff) in poly.terms() {
+            let (priv_w, shared_w) = split_pauli_word(word, &shared);
+            groups
+                .entry(priv_w)
+                .or_default()
+                .add_term(Tensor(param.clone(), shared_w), coeff);
+        }
+        groups.retain(|_, p| !p.is_zero());
+        groups
+    };
+    let groups_x = split(x);
+    let groups_y = split(y);
+    let (x_id, x_non_id) = dedup_factored_groups(&groups_x)?;
+    let (y_id, y_non_id) = dedup_factored_groups(&groups_y)?;
+    let mut work = 0usize;
+    let mut check_pair = |a: &PauliPolynomial, b: &PauliPolynomial| -> Option<()> {
+        if param_degree(a) + param_degree(b) > MAX_PARAM_POWER
+            || coeff_bits(a).saturating_add(coeff_bits(b)) > MAX_COEFF_BITS
+        {
+            return None;
+        }
+        work = work.checked_add(a.n_terms().checked_mul(b.n_terms())?)?;
+        (work <= MAX_NF_TERMS).then_some(())
+    };
+    if let (Some(a), Some(b)) = (x_id, y_id) {
+        check_pair(a, b)?;
+    }
+    if let Some(a) = x_id {
+        for b in &y_non_id {
+            check_pair(a, b)?;
+        }
+    }
+    if let Some(b) = y_id {
+        for a in &x_non_id {
+            check_pair(a, b)?;
+        }
+    }
+    for a in &x_non_id {
+        for b in &y_non_id {
+            check_pair(a, b)?;
+        }
+    }
+    let bracket = |a: &PauliPolynomial, b: &PauliPolynomial| -> Option<PauliPolynomial> {
+        within_nf(if anti {
+            a.anticommutator(b)
+        } else {
+            a.commutator(b)
+        })
+    };
+    if let Some(a) = x_id {
+        for b in &y_non_id {
+            if !bracket(a, b)?.is_zero() {
+                return Some(None);
+            }
+        }
+    }
+    if let Some(b) = y_id {
+        for a in &x_non_id {
+            if !bracket(a, b)?.is_zero() {
+                return Some(None);
+            }
+        }
+    }
+    for a in &x_non_id {
+        for b in &y_non_id {
+            if !bracket(a, b)?.is_zero() {
+                return Some(None);
+            }
+        }
+    }
+    match (x_id, y_id) {
+        (Some(a), Some(b)) => {
+            let poly = bracket(a, b)?;
+            let c = poly.constant();
+            Some((poly == Poly::scalar(c.clone())).then_some(c))
+        }
+        _ => Some(Some(CRational::zero())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use weyl_canonical::PauliAxis;
+
+    fn poly_on(sites: &[u32], shared_site: u32, shared_axis: PauliAxis) -> PauliPolynomial {
+        let mut out = PauliPolynomial::scalar(CRational::one());
+        let shared = PauliPolynomial::monomial(
+            Tensor(
+                ParamWord::identity(),
+                PauliWord::single(shared_site, shared_axis),
+            ),
+            CRational::one(),
+        );
+        for &s in sites {
+            let term = PauliPolynomial::scalar(CRational::one()).add(&PauliPolynomial::monomial(
+                Tensor(ParamWord::identity(), PauliWord::single(s, PauliAxis::X)),
+                CRational::one(),
+            ));
+            out = out.mul(&term);
+        }
+        out.mul(&shared)
+    }
+
+    #[test]
+    fn factored_bracket_decides_large_shared_support_polynomials() {
+        let a = poly_on(&[1, 2, 3, 4, 5, 6, 7, 8, 9], 0, PauliAxis::Z);
+        let b_comm = poly_on(&[11, 12, 13, 14, 15, 16, 17, 18, 19], 0, PauliAxis::Z);
+        let b_anti = poly_on(&[11, 12, 13, 14, 15, 16, 17, 18, 19], 0, PauliAxis::X);
+        assert!(a.n_terms() * b_comm.n_terms() > MAX_NF_TERMS);
+        assert_eq!(
+            bracket_scalar_polys(&a, &b_comm, false),
+            Some(Some(CRational::zero()))
+        );
+        assert_eq!(bracket_scalar_polys(&a, &b_anti, false), Some(None));
+        assert_eq!(
+            bracket_scalar_polys(&a, &b_anti, true),
+            Some(Some(CRational::zero()))
+        );
+    }
+
+    #[test]
+    fn bracket_enforces_result_coefficient_bit_budget() {
+        let half = (MAX_COEFF_BITS / 2) as u32;
+        let mut r = weyl_num::Rational::from_i64(2);
+        let mut big = weyl_num::Rational::from_i64(1);
+        let mut e = half;
+        while e > 0 {
+            if e & 1 == 1 {
+                big = &big * &r;
+            }
+            r = &r * &r;
+            e >>= 1;
+        }
+        let coeff = CRational::real(big);
+        let p = PauliPolynomial::monomial(
+            Tensor(ParamWord::identity(), PauliWord::single(0, PauliAxis::X)),
+            coeff,
+        );
+        assert_eq!(bracket_scalar_polys(&p, &p, true), None);
     }
 }

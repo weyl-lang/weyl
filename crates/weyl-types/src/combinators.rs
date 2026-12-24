@@ -10,10 +10,13 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
+use weyl_group::{AnyonId, AnyonSubgroup, AnyonTheory, FusionResult, RootOfUnity};
 use weyl_syntax::{DiagCode, Diagnostic, Span};
-use weyl_topo::{AnyonId, AnyonSubgroup, AnyonTheory, FusionResult, RootOfUnity};
 
-use crate::ty::{GradeSet, Herm, ModelTy, OpTy, TopoIndex};
+use crate::ty::{
+    BoundaryCondensate, FixedPointCondition, GradeSet, Herm, ModelAlgebra, ModelGroup, ModelOrder,
+    ModelSymmetry, ModelTy, OpTy, TopoIndex,
+};
 
 /// A finite abelian anyon theory given by its fusion group and topological spins.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,7 +54,38 @@ impl std::fmt::Display for CondenseError {
     }
 }
 
-const SUBSCRIPTS: [&str; 10] = ["₀", "₁", "₂", "₃", "₄", "₅", "₆", "₇", "₈", "₉"];
+fn layer_name(name: &SmolStr, layer: usize) -> String {
+    weyl_group::AbelianDouble::layer_label(name, layer - 1)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToricLayer {
+    pub field: SmolStr,
+    pub charges: Option<[SmolStr; 2]>,
+}
+
+impl ToricLayer {
+    pub fn gauged(field: SmolStr) -> Self {
+        Self {
+            field,
+            charges: Some(["e".into(), "m".into()]),
+        }
+    }
+
+    pub fn product(mut left: Vec<Self>, mut right: Vec<Self>) -> Vec<Self> {
+        for (side, layers) in [(1, &mut left), (2, &mut right)] {
+            for layer in layers {
+                if let Some(charges) = &mut layer.charges {
+                    for charge in charges {
+                        *charge = layer_name(charge, side).into();
+                    }
+                }
+            }
+        }
+        left.extend(right);
+        left
+    }
+}
 
 impl AbelianTheory {
     /// Copy the data of any abelian [`AnyonTheory`].
@@ -118,14 +152,6 @@ impl AbelianTheory {
     pub fn deligne(&self, other: &Self) -> Self {
         let (n1, n2) = (self.dim(), other.dim());
         let (u1, u2) = (self.unit() as usize, other.unit() as usize);
-        let layer_name = |name: &SmolStr, layer: usize| {
-            let digits: String = layer
-                .to_string()
-                .chars()
-                .map(|c| SUBSCRIPTS[c.to_digit(10).unwrap_or(0) as usize])
-                .collect();
-            format!("{name}{digits}")
-        };
         let mut names = Vec::with_capacity(n1 * n2);
         let mut spins = Vec::with_capacity(n1 * n2);
         for a in 0..n1 {
@@ -418,6 +444,99 @@ pub fn erase_model_to_op(model: &ModelTy) -> OpTy {
     model.op.clone()
 }
 
+impl ModelOrder {
+    pub fn abelian_theory(&self) -> Result<AbelianTheory, String> {
+        match self {
+            Self::Double(group) => {
+                let g = group
+                    .resolve()
+                    .filter(|g| g.is_abelian())
+                    .ok_or_else(|| format!("expected a concrete abelian group, found {group}"))?;
+                let double = weyl_group::AbelianDouble::from_group(g);
+                Ok(AbelianTheory::from_theory(self.to_string(), &double))
+            }
+            Self::Deligne(a, b) => Ok(a.abelian_theory()?.deligne(&b.abelian_theory()?)),
+            Self::Condensed { parent, algebra } => parent
+                .abelian_theory()?
+                .condense(algebra)
+                .map_err(|e| e.to_string()),
+        }
+    }
+}
+
+/// A condensed model and, when one layer is polarized, its field and whether the
+/// condensate is the electric one.
+pub type Condensed = (ModelTy, Option<(SmolStr, bool)>);
+
+pub fn rule_condense(
+    model: &ModelTy,
+    layers: &mut [ToricLayer],
+    algebra: &[SmolStr],
+    span: Span,
+) -> Result<Condensed, Box<Diagnostic>> {
+    let Some(index) = &model.topo else {
+        return Err(rule_error(
+            span,
+            "Condense",
+            "the model has no topological order".into(),
+        ));
+    };
+    let theory = index
+        .theory
+        .abelian_theory()
+        .map_err(|e| rule_error(span, "Condense", e))?;
+    let quotient = theory.condense(algebra).map_err(|e| {
+        Box::new(
+            Diagnostic::error(DiagCode::E0360, e.to_string())
+                .with_primary_label(span, "condensation"),
+        )
+    })?;
+    if quotient.dim() == theory.dim() {
+        return Ok((model.clone(), None));
+    }
+    let target = layers.iter_mut().find_map(|layer| {
+        let [e, m] = layer.charges.as_ref()?;
+        let electric = algebra.contains(e);
+        (electric || algebra.contains(m)).then_some((layer, electric))
+    });
+    let Some((layer, electric)) =
+        target.filter(|_| quotient.dim() * 4 == theory.dim() && model.condensates.is_empty())
+    else {
+        return Err(rule_error(span, "Condense", "a polarized-edge realization needs the electric or magnetic condensate of one bulk D(ℤ₂) layer".into()));
+    };
+    let field = layer.field.clone();
+    layer.charges = None;
+    let symmetry = layers
+        .iter()
+        .map(|l| {
+            if l.charges.is_some() {
+                ModelSymmetry::OneForm(ModelGroup::Z2)
+            } else {
+                ModelSymmetry::OnSite(ModelGroup::Z2)
+            }
+        })
+        .reduce(ModelSymmetry::product);
+    let algebra = theory
+        .names
+        .iter()
+        .filter(|n| algebra.contains(n))
+        .cloned()
+        .collect();
+    let ty = ModelTy {
+        symmetry,
+        topo: Some(TopoIndex {
+            theory: ModelOrder::Condensed {
+                parent: Box::new(index.theory.clone()),
+                algebra,
+            },
+            fixed_point: index.fixed_point.clone(),
+        }),
+        op: hermitian_op_skeleton(),
+        ..model.clone()
+    };
+    Ok((ty, Some((field, electric))))
+}
+
 /// `Stack`: two uncoupled systems on the same lattice. The algebra is the graded tensor
 /// product, the symmetry the direct product, the topological order the Deligne product at
 /// the joint fixed point.
@@ -432,21 +551,22 @@ pub fn rule_stack(m1: &ModelTy, m2: &ModelTy, span: Span) -> Result<ModelTy, Box
             ),
         ));
     }
-    let join = |a: &Option<SmolStr>, b: &Option<SmolStr>, op: &str| match (a, b) {
-        (Some(x), Some(y)) => Some(SmolStr::new(format!("{x} {op} {y}"))),
+    let symmetry = match (&m1.symmetry, &m2.symmetry) {
+        (Some(x), Some(y)) => Some(x.clone().product(y.clone())),
         (Some(x), None) | (None, Some(x)) => Some(x.clone()),
         (None, None) => None,
     };
     let topo = match (&m1.topo, &m2.topo) {
-        (Some(a), Some(b)) => Some(TopoIndex {
-            theory: SmolStr::new(format!("{} ⊠ {}", a.theory, b.theory)),
-            fixed_point: a
-                .fixed_point
-                .iter()
-                .chain(&b.fixed_point)
-                .cloned()
-                .collect(),
-        }),
+        (Some(a), Some(b)) => {
+            let mut combined = TopoIndex {
+                theory: ModelOrder::Deligne(Box::new(a.theory.clone()), Box::new(b.theory.clone())),
+                fixed_point: a.fixed_point.clone(),
+            };
+            for condition in &b.fixed_point {
+                combined.require(condition.clone());
+            }
+            Some(combined)
+        }
         (Some(a), None) | (None, Some(a)) => Some(a.clone()),
         (None, None) => None,
     };
@@ -457,9 +577,8 @@ pub fn rule_stack(m1: &ModelTy, m2: &ModelTy, span: Span) -> Result<ModelTy, Box
     op.supp = m1.op.supp.union(&m2.op.supp);
     Ok(ModelTy {
         lattice: m1.lattice.clone(),
-        alg: m1.alg,
-        algebra: SmolStr::new(format!("{} ⊗̂ {}", m1.algebra, m2.algebra)),
-        symmetry: join(&m1.symmetry, &m2.symmetry, "×"),
+        algebra: ModelAlgebra::Tensor(Box::new(m1.algebra.clone()), Box::new(m2.algebra.clone())),
+        symmetry,
         topo,
         condensates: m1
             .condensates
@@ -477,7 +596,7 @@ pub fn rule_couple(
     m: &ModelTy,
     v: &OpTy,
     v_name: &str,
-    stabilizer: Option<SmolStr>,
+    stabilizer: Option<ModelSymmetry>,
     max_diam: i32,
     span: Span,
 ) -> Result<ModelTy, Box<Diagnostic>> {
@@ -504,14 +623,9 @@ pub fn rule_couple(
     op.supp = m.op.supp.union(&v.supp);
     Ok(ModelTy {
         symmetry: stabilizer,
-        topo: m.topo.as_ref().map(|t| TopoIndex {
-            theory: t.theory.clone(),
-            fixed_point: t
-                .fixed_point
-                .iter()
-                .cloned()
-                .chain([SmolStr::new(format!("{v_name} = 0"))])
-                .collect(),
+        topo: m.topo.clone().map(|mut t| {
+            t.require(FixedPointCondition::CouplingZero(v_name.into()));
+            t
         }),
         // A boundary refinement proven at the fixed point does not survive the coupling.
         condensates: Vec::new(),
@@ -524,7 +638,7 @@ pub fn rule_couple(
 /// qudits carry vertex and plaquette projectors with fixed-point order `D(G)`.
 pub fn rule_gauge(
     matter: &ModelTy,
-    group: &str,
+    group: &ModelGroup,
     gauged_op: OpTy,
     span: Span,
 ) -> Result<ModelTy, Box<Diagnostic>> {
@@ -535,7 +649,7 @@ pub fn rule_gauge(
             format!("the model has no on-site symmetry to gauge by `{group}`"),
         ));
     };
-    if symmetry != group {
+    if !matches!(symmetry, ModelSymmetry::OnSite(g) if g == group) {
         return Err(rule_error(
             span,
             "Gauge",
@@ -552,18 +666,15 @@ pub fn rule_gauge(
     }
     Ok(ModelTy {
         lattice: matter.lattice.clone(),
-        alg: matter.alg,
-        algebra: SmolStr::new(format!("Qudit⟨{group}⟩ on edges({})", matter.lattice)),
+        algebra: ModelAlgebra::EdgeQudit(group.clone()),
         // Electric Wilson lines fuse as Rep(G). For abelian G they form the dual group.
-        symmetry: Some(
-            if weyl_topo::FinGroup::named(group).is_some_and(|g| g.is_abelian()) {
-                SmolStr::new(format!("{group}^(1)"))
-            } else {
-                SmolStr::new(format!("Rep({group})"))
-            },
-        ),
+        symmetry: Some(if group.resolve().is_some_and(|g| g.is_abelian()) {
+            ModelSymmetry::OneForm(group.clone())
+        } else {
+            ModelSymmetry::Rep(group.clone())
+        }),
         topo: Some(TopoIndex {
-            theory: SmolStr::new(format!("D({group})")),
+            theory: ModelOrder::Double(group.clone()),
             fixed_point: Vec::new(),
         }),
         condensates: Vec::new(),
@@ -575,19 +686,22 @@ pub fn rule_gauge(
 /// result carries the refinement "condenses `L` on this boundary".
 pub fn rule_boundary_terms(
     bulk: &ModelTy,
-    theory: &AbelianTheory,
     boundary: &str,
     algebra: &[SmolStr],
     terms_op: OpTy,
     span: Span,
 ) -> Result<ModelTy, Box<Diagnostic>> {
-    if bulk.topo.is_none() {
+    let Some(index) = &bulk.topo else {
         return Err(rule_error(
             span,
             "BoundaryTerms",
             "the model has no topological order whose anyons could condense".to_string(),
         ));
-    }
+    };
+    let theory = index
+        .theory
+        .abelian_theory()
+        .map_err(|e| rule_error(span, "BoundaryTerms", e))?;
     if !theory.is_lagrangian(algebra) {
         let names: Vec<&str> = algebra.iter().map(SmolStr::as_str).collect();
         return Err(Box::new(
@@ -603,7 +717,15 @@ pub fn rule_boundary_terms(
         ));
     }
     Ok(ModelTy {
-        condensates: vec![(SmolStr::new(boundary), algebra.to_vec())],
+        condensates: vec![BoundaryCondensate {
+            boundary: boundary.into(),
+            anyons: theory
+                .names
+                .iter()
+                .filter(|n| algebra.contains(n))
+                .cloned()
+                .collect(),
+        }],
         op: terms_op,
         ..bulk.clone()
     })
@@ -985,7 +1107,7 @@ pub fn check_op_admissible(
 #[cfg(test)]
 mod tests {
     use weyl_canonical::{PauliAxis, Phase};
-    use weyl_topo::AbelianDouble;
+    use weyl_group::AbelianDouble;
 
     use crate::ty::CellOffset;
 
@@ -1030,7 +1152,7 @@ mod tests {
         // D(ℤ₂) ⊠ D(ℤ₂) is not D(ℤ₄), although both have 16 anyons.
         let dz4 = AbelianTheory::from_theory(
             "D(ℤ₄)",
-            &AbelianDouble::from_group(weyl_topo::FinGroup::cyclic(4)),
+            &AbelianDouble::from_group(weyl_group::FinGroup::cyclic(4)),
         );
         assert_eq!(dz4.dim(), 16);
         assert!(!dd.is_isomorphic(&dz4));
@@ -1040,8 +1162,7 @@ mod tests {
     fn admissibility_check_catches_a_rule_that_disagrees_with_its_expansion() {
         let model = ModelTy {
             lattice: SmolStr::new("Λ"),
-            alg: crate::ty::AlgId(0),
-            algebra: SmolStr::new("Qubit on edges(Λ)"),
+            algebra: ModelAlgebra::EdgeQudit(ModelGroup::Z2),
             symmetry: None,
             topo: None,
             condensates: Vec::new(),
@@ -1061,7 +1182,13 @@ mod tests {
         assert!(rule_stack(&model, &other, span).is_err());
         assert!(rule_couple(&model, &expansion, "V", None, 4, span).is_err());
         let stacked = rule_stack(&model, &model, span).unwrap();
-        assert_eq!(stacked.algebra, "Qubit on edges(Λ) ⊗̂ Qubit on edges(Λ)");
+        assert_eq!(
+            stacked.algebra,
+            ModelAlgebra::Tensor(
+                Box::new(model.algebra.clone()),
+                Box::new(model.algebra.clone())
+            )
+        );
     }
 
     #[test]

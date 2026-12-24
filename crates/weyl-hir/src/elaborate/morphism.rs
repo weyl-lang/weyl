@@ -1,12 +1,12 @@
 //! Elaborate theory maps and their premises. Grade contracts live on `TheoryMorphism`.
 use super::Elaborator;
 use super::states::{Part, one_word, operand_text};
-use crate::cohomology_model::construction;
 use crate::hir::{
     ExpandDecl, Expr, ExprId, FourierDirection, GivenDecl, GivenIdentity, Item, Operand,
     OperandShape, Term, TheoryMorphism,
 };
 use smol_str::SmolStr;
+use weyl_models::cohomology_model::construction;
 use weyl_syntax::{Span, SyntaxNode};
 use weyl_types::{Err, ErrLattice, TheoryTy, Ty, Typed};
 
@@ -239,7 +239,7 @@ impl Elaborator {
         let verified = theorem
             .as_deref()
             .zip(external)
-            .is_some_and(|(proof, data)| (self.verify_scaling)(data, proof));
+            .is_some_and(|(proof, data)| (self.host.verify_scaling)(data, proof));
         let input_err = input.map_or_else(Err::exact, |t| t.err.clone());
         let typed = Typed::new(
             Ty::Theory(TheoryTy::Conformal),
@@ -252,7 +252,7 @@ impl Elaborator {
 #[cfg(test)]
 mod tests {
     use crate::hir::{Expr, Item, TheoryMorphism};
-    use crate::{ElaborateResult, elaborate_with_scaling_proofs};
+    use crate::{ElaborateResult, Host, elaborate_with_host};
     use weyl_syntax::{DiagCode, FileId, parse};
     use weyl_types::{EpiSource, TheoryTy, Ty};
 
@@ -260,9 +260,14 @@ mod tests {
         let parsed = parse(src, FileId(0));
         assert!(parsed.is_ok(), "{:?}", parsed.diagnostics);
         // Model the verifier boundary. Only this particular proposition is proven.
-        elaborate_with_scaling_proofs(&parsed.syntax(), FileId(0), |data, theorem| {
-            data == "Critical.Ising" && theorem == "IsingLimit"
-        })
+        elaborate_with_host(
+            &parsed.syntax(),
+            FileId(0),
+            Host {
+                verify_scaling: |data, theorem| data == "Critical.Ising" && theorem == "IsingLimit",
+                ..Host::default()
+            },
+        )
     }
 
     fn morphism_of<'a>(result: &'a ElaborateResult, name: &str) -> &'a TheoryMorphism {
@@ -296,6 +301,35 @@ mod tests {
             );
             assert!(hir.types.named_types[name].err.is_exact());
         }
+    }
+
+    #[test]
+    fn reading_an_expansion_as_an_operator_asks_the_host_for_it() {
+        let result = check(
+            "model  Dimers
+units  J = 1
+given  Λ : open chain of 4 sites
+given  σ : spin-1/2 on vertices(Λ)
+given  J : energy
+given  λ : small parameter
+define H₀ ≔ (J/4) (σᶻ_1 σᶻ_2 + σᶻ_3 σᶻ_4)
+define V  ≔ (λ/4) (σˣ_2 σˣ_3)
+define H  ≔ H₀ + V
+expand H_eff ≔ SW of H around H₀ to total order 2 in (λ)
+define K ≔ integrate out H₀ in H_eff to O(λ³)
+",
+        );
+        let messages: Vec<&str> = result
+            .diagnostics
+            .iter()
+            .map(|d| d.message.as_str())
+            .collect();
+        assert_eq!(result.diagnostics.len(), 1, "{messages:?}");
+        assert_eq!(result.diagnostics[0].code, DiagCode::E0412);
+        assert!(
+            messages[0].contains("this host computes no expansions"),
+            "{messages:?}"
+        );
     }
 
     #[test]

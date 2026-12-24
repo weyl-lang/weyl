@@ -13,9 +13,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use weyl_canonical::OperatorAlgebra;
 use weyl_num::Cyclotomic;
 
-use crate::{FinGroup, FusionData, GaugeLattice, MatrixUnitOp};
+use crate::{FusionData, GaugeLattice, MatrixUnitOp};
+use weyl_group::FinGroup;
 
 type Configuration = Vec<u32>;
+pub(crate) type State = BTreeMap<Configuration, Cyclotomic>;
 type Column = Vec<(Configuration, Cyclotomic)>;
 type Columns = BTreeMap<Configuration, Column>;
 
@@ -57,6 +59,14 @@ pub struct Face {
 pub struct PlaquetteBlocks {
     pub sectors: BTreeMap<Configuration, MatrixUnitOp>,
     columns: BTreeMap<Configuration, Columns>,
+}
+
+pub enum ContractionStep<'a> {
+    Projectors(&'a PlaquetteBlocks),
+    Product(&'a [u32], &'a Cyclotomic, &'a Cyclotomic),
+    Column(&'a State),
+    Diagonal(&'a Cyclotomic),
+    Trace(&'a Cyclotomic),
 }
 
 impl PlaquetteBlocks {
@@ -103,7 +113,7 @@ pub(crate) fn configurations(dim: u32, size: usize) -> Vec<Configuration> {
     })
 }
 
-fn add(into: &mut BTreeMap<Configuration, Cyclotomic>, key: Configuration, value: Cyclotomic) {
+pub(crate) fn add(into: &mut State, key: Configuration, value: Cyclotomic) {
     let sum = into
         .get(&key)
         .map_or_else(|| value.clone(), |old| old + &value);
@@ -165,6 +175,23 @@ impl Face {
 }
 
 impl StringNet {
+    pub(crate) fn apply_column(
+        &self,
+        blocks: &PlaquetteBlocks,
+        face: &Face,
+        column: &State,
+        emit: &mut impl FnMut(ContractionStep<'_>),
+    ) -> State {
+        let mut next = State::new();
+        for (input, c) in column {
+            for (output, d) in self.apply(blocks, face, input) {
+                emit(ContractionStep::Product(&output, c, &d));
+                add(&mut next, output, c * &d);
+            }
+        }
+        next
+    }
+
     pub fn new(category: FusionData) -> Result<Self, String> {
         let (n, size) = (category.n, category.simples());
         if category.has_multiplicities() {
@@ -517,7 +544,7 @@ impl StringNet {
 
     /// The column of B_p at a lattice configuration, in canonical vertex frames.
     /// Outer legs are never boundary edges, so the loop leaves the sector unchanged.
-    pub(crate) fn apply(&self, blocks: &PlaquetteBlocks, face: &Face, config: &[u32]) -> Column {
+    pub fn apply(&self, blocks: &PlaquetteBlocks, face: &Face, config: &[u32]) -> Column {
         let (inner, outer) = self.read(face, config);
         let Some(column) = blocks.columns.get(&outer).and_then(|b| b.get(&inner)) else {
             return vec![];
@@ -681,6 +708,15 @@ impl StringNet {
     /// pair whose loops touch, and the ordinary trace of the product of all commuting
     /// idempotents on Q_v = 1, which is the ground-space dimension in any order.
     pub fn verify_torus(&self, lx: u32, ly: u32) -> Result<StringNetReport, String> {
+        self.torus_contractions(lx, ly, |_| {})
+    }
+
+    pub fn torus_contractions(
+        &self,
+        lx: u32,
+        ly: u32,
+        mut emit: impl FnMut(ContractionStep<'_>),
+    ) -> Result<StringNetReport, String> {
         if lx < 2 || ly < 2 {
             return Err("string-net torus periods must be at least two".into());
         }
@@ -715,22 +751,20 @@ impl StringNet {
                 ));
             }
         }
+        emit(ContractionStep::Projectors(&blocks));
         let mut trace = Cyclotomic::zero(self.category.n);
         for state in &states {
             let mut column = BTreeMap::from([(state.clone(), self.one())]);
             for face in &faces {
-                let mut next = BTreeMap::new();
-                for (input, c) in column {
-                    for (output, d) in self.apply(&blocks, face, &input) {
-                        add(&mut next, output, &c * &d);
-                    }
-                }
-                column = next;
+                column = self.apply_column(&blocks, face, &column, &mut emit);
+                emit(ContractionStep::Column(&column));
             }
             if let Some(c) = column.get(state) {
+                emit(ContractionStep::Diagonal(c));
                 trace = &trace + c;
             }
         }
+        emit(ContractionStep::Trace(&trace));
         Ok(StringNetReport {
             vertices: lattice.n_vertices,
             edges: lattice.edges.len(),
@@ -876,17 +910,22 @@ mod tests {
         }
     }
 
-    fn group_operator(op: &MatrixUnitOp, g: &FinGroup) -> crate::QuditOp {
+    fn group_operator(op: &MatrixUnitOp, g: &FinGroup) -> weyl_group::QuditOp {
         op.terms()
             .iter()
-            .fold(crate::QuditOp::zero(op.order()), |sum, (key, c)| {
+            .fold(weyl_group::QuditOp::zero(op.order()), |sum, (key, c)| {
                 let word = op.sites().iter().zip(key).fold(
-                    crate::QuditOp::identity(op.order()),
+                    weyl_group::QuditOp::identity(op.order()),
                     |a, (&site, &(i, j))| {
                         a.mul(
                             g,
-                            &crate::QuditOp::left(g, op.order(), site, g.multiply(i, g.inverse(j)))
-                                .mul(g, &crate::QuditOp::delta(op.order(), site, j)),
+                            &weyl_group::QuditOp::left(
+                                g,
+                                op.order(),
+                                site,
+                                g.multiply(i, g.inverse(j)),
+                            )
+                            .mul(g, &weyl_group::QuditOp::delta(op.order(), site, j)),
                         )
                     },
                 );

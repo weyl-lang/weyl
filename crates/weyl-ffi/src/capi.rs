@@ -24,93 +24,6 @@ pub const WEYL_E_PANIC: c_int = -6;
 /// The opaque handle of the C interface.
 pub struct WeylKernels(Kernels);
 
-pub struct WeylNeuralRuntime(weyl_neural_rt::Runtime);
-
-fn neural_error(error: *mut *mut c_char, message: &str) {
-    if !error.is_null() {
-        // SAFETY: neural entry points require writable error storage when non-null.
-        unsafe { *error = to_c(message) };
-    }
-}
-
-/// Load a neural runtime, including its optional configured reference command.
-/// # Safety
-/// `json` must be null or NUL-terminated; `error` null or valid for a pointer write.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn weyl_neural_from_json(
-    json: *const c_char,
-    error: *mut *mut c_char,
-) -> *mut WeylNeuralRuntime {
-    let result = catch_unwind(AssertUnwindSafe(|| -> Result<_, String> {
-        if json.is_null() {
-            return Err("null neural runtime JSON".into());
-        }
-        // SAFETY: caller promises a NUL-terminated input.
-        let text = unsafe { CStr::from_ptr(json) }
-            .to_str()
-            .map_err(|error| error.to_string())?;
-        weyl_neural_rt::Runtime::from_json(text).map_err(|error| error.to_string())
-    }));
-    match result {
-        Ok(Ok(runtime)) => Box::into_raw(Box::new(WeylNeuralRuntime(runtime))),
-        Ok(Err(message)) => {
-            neural_error(error, &message);
-            std::ptr::null_mut()
-        }
-        Err(_) => {
-            neural_error(error, "neural runtime panicked");
-            std::ptr::null_mut()
-        }
-    }
-}
-
-/// Evaluate one configuration. Returned JSON includes uncertainty and provenance.
-/// # Safety
-/// `runtime` must be null or a live handle; `configuration` null or NUL-terminated;
-/// `error` null or valid for a pointer write. Free returned text with `weyl_string_free`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn weyl_neural_evaluate_json(
-    runtime: *const WeylNeuralRuntime,
-    configuration: *const c_char,
-    error: *mut *mut c_char,
-) -> *mut c_char {
-    let result = catch_unwind(AssertUnwindSafe(|| -> Result<_, String> {
-        if runtime.is_null() || configuration.is_null() {
-            return Err("null neural handle or configuration".into());
-        }
-        // SAFETY: caller promises a live handle and a NUL-terminated input.
-        let (runtime, text) = unsafe { (&*runtime, CStr::from_ptr(configuration)) };
-        let configuration =
-            serde_json::from_slice(text.to_bytes()).map_err(|error| error.to_string())?;
-        let evaluation = runtime
-            .0
-            .evaluate(&configuration)
-            .map_err(|error| error.to_string())?;
-        serde_json::to_string(&evaluation).map_err(|error| error.to_string())
-    }));
-    match result {
-        Ok(Ok(text)) => to_c(&text),
-        Ok(Err(message)) => {
-            neural_error(error, &message);
-            std::ptr::null_mut()
-        }
-        Err(_) => {
-            neural_error(error, "neural evaluation panicked");
-            std::ptr::null_mut()
-        }
-    }
-}
-
-/// # Safety
-/// `runtime` must be null or an owned handle returned by `weyl_neural_from_json`, freed once.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn weyl_neural_free(runtime: *mut WeylNeuralRuntime) {
-    if !runtime.is_null() {
-        // SAFETY: caller transfers ownership of the handle.
-        drop(unsafe { Box::from_raw(runtime) });
-    }
-}
-
 fn code(error: &FfiError) -> c_int {
     match error {
         FfiError::Index { .. } => WEYL_E_INDEX,
@@ -212,7 +125,6 @@ pub unsafe extern "C" fn weyl_kernel_kind(kernels: *const WeylKernels, index: us
     match unsafe { handle(kernels) }.and_then(|k| k.get(index).map_err(|e| code(&e))) {
         Ok(TirKernel::MatVec { .. }) => 0,
         Ok(TirKernel::AffineMap(_)) => 3,
-        Ok(TirKernel::Tensor(_)) => 4,
         Ok(TirKernel::SeriesTable { .. }) => 1,
         Ok(TirKernel::MultiSeriesTable { .. } | TirKernel::OperatorSeries { .. }) => 2,
         Err(code) => code,

@@ -37,6 +37,10 @@ pub trait Monomial: Clone + Ord {
 
     /// The local modes or sites the monomial acts on, ascending.
     fn support(&self) -> Vec<u32>;
+
+    fn known_commuting(&self, rhs: &Self) -> bool {
+        self == rhs
+    }
 }
 
 /// Exact operator algebra: a ring with an adjoint in which equality is decidable.
@@ -280,6 +284,31 @@ impl<W: Monomial> OperatorAlgebra for Poly<W> {
         out
     }
 
+    fn commutator(&self, rhs: &Self) -> Self {
+        let mut out = Self::zero();
+        let mut terms = Vec::new();
+        for (a, ca) in &self.terms {
+            for (b, cb) in &rhs.terms {
+                if a.known_commuting(b) {
+                    continue;
+                }
+                a.mul_into(b, &mut terms);
+                let forward = terms.len();
+                b.mul_into(a, &mut terms);
+                if terms.is_empty() {
+                    continue;
+                }
+                let scale = ca * cb;
+                for (i, (word, factor)) in terms.drain(..).enumerate() {
+                    let c = &scale * &factor;
+                    let c = if i < forward { c } else { -c };
+                    out.add_term(word, &c);
+                }
+            }
+        }
+        out
+    }
+
     fn adjoint(&self) -> Self {
         let mut out = Self::zero();
         let mut scratch = Vec::new();
@@ -322,33 +351,14 @@ impl<W: Monomial + fmt::Debug> fmt::Debug for Poly<W> {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Tensor<A, B>(pub A, pub B);
 
-impl<A: Monomial, B: Monomial> Monomial for Tensor<A, B> {
-    fn identity() -> Self {
-        Self(A::identity(), B::identity())
-    }
-
-    fn mul_into(&self, rhs: &Self, out: &mut Vec<(Self, CRational)>) {
-        let odd = self.1.grade() == Grade::Odd && rhs.0.grade() == Grade::Odd;
-        let mut left = Vec::new();
-        let mut right = Vec::new();
-        self.0.mul_into(&rhs.0, &mut left);
-        self.1.mul_into(&rhs.1, &mut right);
-        for (a, ca) in &left {
-            for (b, cb) in &right {
-                let c = ca * cb;
-                out.push((Self(a.clone(), b.clone()), if odd { -c } else { c }));
-            }
-        }
-    }
-
-    fn adjoint_into(&self, out: &mut Vec<(Self, CRational)>) {
-        // (a ⊗ b)† = b† a† = (−1)^{|a||b|} a† ⊗ b†.
-        let (mut left, mut right) = (Vec::new(), Vec::new());
-        self.0.adjoint_into(&mut left);
-        self.1.adjoint_into(&mut right);
-        let odd = self.0.grade() == Grade::Odd && self.1.grade() == Grade::Odd;
+impl<A: Monomial, B: Monomial> Tensor<A, B> {
+    fn collect_product(
+        mut left: Vec<(A, CRational)>,
+        mut right: Vec<(B, CRational)>,
+        odd: bool,
+        out: &mut Vec<(Self, CRational)>,
+    ) {
         if left.len() == 1 && right.len() == 1 {
-            // Every species but ℤ_N parafermions: one term, moved rather than cloned.
             let (a, ca) = left.pop().expect("one term");
             let (b, cb) = right.pop().expect("one term");
             let c = &ca * &cb;
@@ -361,6 +371,37 @@ impl<A: Monomial, B: Monomial> Monomial for Tensor<A, B> {
                 out.push((Self(a.clone(), b.clone()), if odd { -c } else { c }));
             }
         }
+    }
+}
+
+impl<A: Monomial, B: Monomial> Monomial for Tensor<A, B> {
+    fn identity() -> Self {
+        Self(A::identity(), B::identity())
+    }
+
+    fn known_commuting(&self, rhs: &Self) -> bool {
+        self.0.known_commuting(&rhs.0)
+            && self.1.known_commuting(&rhs.1)
+            && (self.1.grade() == Grade::Odd && rhs.0.grade() == Grade::Odd)
+                == (rhs.1.grade() == Grade::Odd && self.0.grade() == Grade::Odd)
+    }
+
+    fn mul_into(&self, rhs: &Self, out: &mut Vec<(Self, CRational)>) {
+        let odd = self.1.grade() == Grade::Odd && rhs.0.grade() == Grade::Odd;
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        self.0.mul_into(&rhs.0, &mut left);
+        self.1.mul_into(&rhs.1, &mut right);
+        Self::collect_product(left, right, odd, out);
+    }
+
+    fn adjoint_into(&self, out: &mut Vec<(Self, CRational)>) {
+        // (a ⊗ b)† = b† a† = (−1)^{|a||b|} a† ⊗ b†.
+        let (mut left, mut right) = (Vec::new(), Vec::new());
+        self.0.adjoint_into(&mut left);
+        self.1.adjoint_into(&mut right);
+        let odd = self.0.grade() == Grade::Odd && self.1.grade() == Grade::Odd;
+        Self::collect_product(left, right, odd, out);
     }
 
     fn grade(&self) -> Grade {

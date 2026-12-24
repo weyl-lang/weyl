@@ -109,17 +109,8 @@ impl LadderWord {
         self.factors.is_empty()
     }
 
-    /// Number of sites the word acts on.
-    pub fn support_len(&self) -> usize {
-        self.factors.len()
-    }
-
     pub fn min_site(&self) -> Option<i32> {
         self.factors.first().map(|f| f.0)
-    }
-
-    pub fn max_site(&self) -> Option<i32> {
-        self.factors.last().map(|f| f.0)
     }
 
     /// `true` when the word is a product of occupations only (diagonal in the occupation

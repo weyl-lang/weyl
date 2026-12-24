@@ -6,7 +6,18 @@ const INVALID: &str = include_str!("../../../examples/fibonacci_string_net_inval
 
 #[test]
 fn fibonacci_source_expands_and_computes_its_ground_space() {
-    let session = CompileSession::from_source("fibonacci.weyl", MODEL);
+    let cell = include_str!("../../weyl-sir/src/cells.weyl")
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split_once(" : ")
+        .unwrap()
+        .1;
+    let source = MODEL.replace(
+        "honeycomb lattice on a torus (circumference 2, height 2)",
+        &format!("{cell} patch (2,2) on a torus"),
+    );
+    let session = CompileSession::from_source("fibonacci.weyl", source);
     let checked = session.check();
     assert!(
         !checked.has_errors(),
@@ -14,7 +25,7 @@ fn fibonacci_source_expands_and_computes_its_ground_space() {
         session.render_diagnostics(&checked.diagnostics)
     );
     let report = weylc::exact::execute(&checked.exact, false);
-    assert!(report.ok());
+    assert!(report.ok(), "{:?}", report.diagnostics);
     let text = weylc::exact::render(&checked.exact, &report);
     assert!(text.contains("19-edge adjacent patch:"));
     assert!(text.contains("GSD = tr(∏_v Q_v ∏_p B_p) = 4"));
@@ -67,7 +78,7 @@ fn wrong_ground_space_claim_is_refuted() {
         checked
             .diagnostics
             .iter()
-            .any(|d| d.code == DiagCode::E0340)
+            .any(|d| d.code == DiagCode::E0341)
     );
 }
 

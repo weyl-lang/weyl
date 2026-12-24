@@ -115,11 +115,37 @@ fn the_design_action_is_a_valid_plan() {
             .validate_step("cluster.eval", &json!({ "coefficients": [1, 2] }))
             .is_err()
     );
+    let listed = scheduler.available_passes();
+    for pass in ["compare.data", "compare.models", "infer.least_squares"] {
+        assert!(listed.iter().any(|d| d.name == pass), "{pass}");
+        scheduler.validate_step(pass, &json!({})).unwrap();
+        for param in ["file", "column", "sigmas"] {
+            let refused = scheduler
+                .validate_step(pass, &json!({ param: null }))
+                .unwrap_err();
+            assert!(refused.contains(param), "{refused}");
+        }
+    }
+    scheduler
+        .validate_step("gate.uncertainty", &json!({}))
+        .unwrap();
+    for params in [
+        json!({ "threshold": 1.0 }),
+        json!({ "target": "x_c" }),
+        json!({ "on_violation": "fallback" }),
+    ] {
+        assert!(
+            scheduler
+                .validate_step("gate.uncertainty", &params)
+                .is_err(),
+            "{params}"
+        );
+    }
 }
 
 fn submit(session: &mut McpSession, plan: serde_json::Value) -> serde_json::Value {
     let action = serde_json::from_value(json!({
-        "schema": "weyl.action",
+        "schema": "weyl.action/v1",
         "kind": "schedule.submit",
         "graph": session.graph_id(),
         "plan": plan,
@@ -128,6 +154,40 @@ fn submit(session: &mut McpSession, plan: serde_json::Value) -> serde_json::Valu
     }))
     .unwrap();
     session.submit(action).unwrap().result.clone()
+}
+
+#[test]
+fn partial_ed_coverage_is_independent_of_cluster_scheduling() {
+    let mut session =
+        McpSession::new("toric_boundary.weyl", TORIC, SessionBudget::default()).unwrap();
+    let mut run = |params| {
+        let result = submit(
+            &mut session,
+            json!([
+                {"node":"cluster.eval","params":params},
+                {"node":"oracle.ed","params":{"size_l":6}}
+            ]),
+        );
+        assert_eq!(result["status"], "inconclusive");
+        let verdicts = result["verdicts"].as_array().unwrap();
+        let verdict = |name: &str| verdicts.iter().find(|v| v["oracle"] == name).unwrap();
+        assert_eq!(verdict("oracle.free_fermion")["verdict"], "pass");
+        let ed = verdict("oracle.ed");
+        assert_eq!(ed["verdict"], "inconclusive");
+        let reason = ed["reason"].as_str().unwrap();
+        assert!(
+            reason.contains("order 10") && reason.contains("order 4"),
+            "{reason}"
+        );
+        result
+    };
+    let linked = run(json!({"order":8,"alt_order":4}));
+    let sharded =
+        run(json!({"order":8,"alt_order":4,"primes":6,"shard":"by_cluster_length","threads":3}));
+    for key in ["series", "estimates"] {
+        assert!(!linked[key].as_array().unwrap().is_empty());
+        assert_eq!(linked[key], sharded[key]);
+    }
 }
 
 /// The same action at an order the routine suite affords, run end to end.

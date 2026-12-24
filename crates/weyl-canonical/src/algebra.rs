@@ -5,7 +5,6 @@ use std::hash::Hash;
 use std::ops::Mul;
 
 use serde::{Deserialize, Serialize};
-use weyl_num::Rational;
 
 /// $\mathbb{Z}_2$ fermion/boson grading parity.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -63,15 +62,6 @@ impl Phase {
 
     pub const fn neg(self) -> Self {
         Self::from_quarter_turns((self.quarter_turns() + 2) & 3)
-    }
-
-    /// Real sign (+1 or -1) if `self.is_real()`, else `None`.
-    pub fn as_real_rational(self) -> Option<Rational> {
-        match self {
-            Self::One => Some(Rational::from_i64(1)),
-            Self::MinusOne => Some(Rational::from_i64(-1)),
-            _ => None,
-        }
     }
 }
 

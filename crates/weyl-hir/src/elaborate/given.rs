@@ -9,10 +9,9 @@ use weyl_types::{CovTy, FunctionalTy, Kind, Quantity, ResponsePart, Slot, Tensor
 use super::symmetry::{DeclaredState, TensorQuantity, axis_of};
 use super::{Elaborator, IndexedFermion, SiteIndex, action, compact_atom_name, states, strict};
 use crate::hir::{
-    Axis, BoundaryTermination, CellSet, ClusterShape, Detector, Excitation, FSymbolEntry,
+    BoundaryTermination, CellSet, ClusterShape, Detector, Excitation, FSymbolEntry,
     FusionCategoryExpr, GivenDecl, GivenIdentity, HirModule, Item, LatticeCell, LatticeConstant,
-    LatticeGeometry, LatticeSpec, LatticeSurface, ResponseSpec, SiteSet, Uncertainty,
-    UncertaintySource,
+    LatticeGeometry, LatticeSpec, ResponseSpec, SiteSet,
 };
 use crate::lattice::Extent;
 
@@ -35,36 +34,19 @@ fn declared_names(list: &SyntaxNode) -> Vec<SmolStr> {
     names
 }
 
-fn extent(extent: ast::Extent) -> Extent {
+fn extent(extent: ast::Extent) -> Result<Extent, String> {
     match extent {
-        ast::Extent::Fixed(n) => Extent::Fixed(i32::try_from(n).unwrap_or(i32::MAX)),
-        ast::Extent::Symbol(name) => Extent::Symbol(name),
-    }
-}
-
-pub(super) fn site_set(set: &ast::SiteSet) -> SiteSet {
-    SiteSet {
-        cells: set.cells.map(|cells| match cells {
-            ast::Cells::Sites => CellSet::Sites,
-            ast::Cells::Vertices => CellSet::Vertices,
-            ast::Cells::Edges => CellSet::Edges,
-            ast::Cells::Plaquettes => CellSet::Plaquettes,
-            ast::Cells::Cells => CellSet::Cells,
-            ast::Cells::Zone => CellSet::Zone,
+        ast::Extent::Fixed(written) => written.parse().map(Extent::Fixed).map_err(|_| {
+            format!(
+                "the size `{written}` is not a whole number up to {}",
+                i32::MAX
+            )
         }),
-        lattice: set.lattice.clone(),
+        ast::Extent::Symbol(name) => Ok(Extent::Symbol(name)),
     }
 }
 
-fn lattice_cell(cell: ast::LatticeCell) -> LatticeCell {
-    match cell {
-        ast::LatticeCell::Square => LatticeCell::Square,
-        ast::LatticeCell::Honeycomb => LatticeCell::Honeycomb,
-        ast::LatticeCell::Triangular => LatticeCell::Triangular,
-    }
-}
-
-fn cluster_spec(cluster: ast::Cluster) -> LatticeSpec {
+fn cluster_spec(cluster: ast::Cluster) -> Result<LatticeSpec, String> {
     let (shape, cell) = match cluster.shape {
         ast::ClusterShape::Chain => (ClusterShape::Chain, None),
         ast::ClusterShape::Ring => (ClusterShape::Ring, None),
@@ -76,18 +58,22 @@ fn cluster_spec(cluster: ast::Cluster) -> LatticeSpec {
         ast::ClusterShape::Torus(cell) => (ClusterShape::Torus, Some(cell)),
         ast::ClusterShape::Strip(cell) => (ClusterShape::Strip, Some(cell)),
     };
-    LatticeSpec {
+    let size = match cluster.size {
+        Some((x, y)) => Some((extent(x)?, y.map(extent).transpose()?)),
+        None => None,
+    };
+    Ok(LatticeSpec {
         oriented: false,
-        cell: cell.map(lattice_cell),
+        cell: cell.map(LatticeCell::library).map(Box::new),
         geometry: LatticeGeometry::Cluster {
             periodic: cluster.periodic,
             shape,
-            size: cluster.size.map(|(x, y)| (extent(x), y.map(extent))),
+            size,
             in_cells: cluster.in_cells,
         },
         basis: None,
         constant: None,
-    }
+    })
 }
 
 fn number_text(number: &ast::Number) -> SmolStr {
@@ -124,18 +110,6 @@ fn response_part(parts: &[ast::ResponsePart]) -> Option<ResponsePart> {
         ast::ResponsePart::TimeOdd => ResponsePart::TOdd,
         ast::ResponsePart::TimeEven => ResponsePart::TEven,
     })
-}
-
-fn uncertainty(declared: ast::Uncertainty) -> Uncertainty {
-    Uncertainty {
-        spread: declared.spread,
-        source: declared.source.map(|source| match source {
-            ast::UncertaintySource::NeuralPotential(model) => {
-                UncertaintySource::NeuralPotential(model.into())
-            }
-            ast::UncertaintySource::External(source) => UncertaintySource::External(source.into()),
-        }),
-    }
 }
 
 /// The tensor a labelled expectation value or conductivity is, and the indices its
@@ -175,7 +149,7 @@ impl IndexedFermion {
         for binding in bindings {
             match &binding.domain {
                 ast::IndexDomain::Sites(set) => {
-                    let set = site_set(set);
+                    let set = set.clone();
                     if set.cells == Some(CellSet::Zone) {
                         if module.symbols.get(&set.lattice)?.kind != Kind::Lattice
                             || momentum.replace((binding.var.clone(), set)).is_some()
@@ -306,30 +280,44 @@ impl Elaborator {
         items
     }
 
-    fn lattice_spec(&self, lattice: ast::Lattice) -> LatticeSpec {
-        LatticeSpec {
+    fn lattice_spec(&self, lattice: ast::Lattice) -> Result<LatticeSpec, String> {
+        let size = match lattice.size {
+            Some((l, m)) => Some((extent(l)?, extent(m)?)),
+            None => None,
+        };
+        Ok(LatticeSpec {
             oriented: lattice.oriented,
-            cell: Some(lattice_cell(lattice.cell)),
+            cell: Some(Box::new(LatticeCell::library(lattice.cell))),
             geometry: LatticeGeometry::Extended {
-                surface: lattice.topology.map(|topology| match topology {
-                    ast::Topology::Torus => LatticeSurface::Torus,
-                    ast::Topology::Cylinder => LatticeSurface::Cylinder,
-                    ast::Topology::Strip => LatticeSurface::Strip,
-                    ast::Topology::Plane => LatticeSurface::Plane,
-                    ast::Topology::HalfPlane => LatticeSurface::HalfPlane,
-                }),
-                circumference: lattice.circumference.map(extent),
-                height: lattice.height.map(extent),
-                width: lattice.width.map(extent),
-                length: lattice.length.map(extent),
-                size: lattice.size.map(|(l, m)| (extent(l), extent(m))),
+                surface: lattice.topology,
+                circumference: lattice.circumference.map(extent).transpose()?,
+                height: lattice.height.map(extent).transpose()?,
+                width: lattice.width.map(extent).transpose()?,
+                length: lattice.length.map(extent).transpose()?,
+                size,
             },
             basis: lattice.basis,
             constant: lattice.constant.map(|constant| LatticeConstant {
                 strict: strict::physical_identity(&constant.quantity, &self.index_registry).strict,
                 name: constant.name,
             }),
-        }
+        })
+    }
+
+    fn geometry_identity(
+        &mut self,
+        kind: Kind,
+        identity: Result<GivenIdentity, String>,
+        span: Span,
+    ) -> (Kind, GivenIdentity) {
+        let identity = identity.unwrap_or_else(|message| {
+            self.diagnostics.push(
+                Diagnostic::error(DiagCode::E0002, message)
+                    .with_primary_label(span, "invalid geometry"),
+            );
+            GivenIdentity::Unrecognized
+        });
+        (kind, identity)
     }
 
     fn default_sites(&self) -> SiteSet {
@@ -349,7 +337,7 @@ impl Elaborator {
         span: Span,
     ) -> (Kind, GivenIdentity) {
         let name = names.first().cloned().unwrap_or_default();
-        let written = field.sites.as_ref().map(site_set);
+        let written = field.sites.clone();
         let mut clauses = Vec::new();
         if let Some(label) = &field.spin {
             clauses.push(PhysicalClause::Spin {
@@ -517,7 +505,7 @@ impl Elaborator {
             Kind::Real,
             GivenIdentity::Physical {
                 strict,
-                uncertainty: declared.map(uncertainty),
+                uncertainty: declared,
             },
         )
     }
@@ -531,12 +519,41 @@ impl Elaborator {
     ) -> (Kind, GivenIdentity) {
         let name = names.first().cloned().unwrap_or_default();
         match given {
-            Given::Lattice(lattice) => (
-                Kind::Lattice,
-                GivenIdentity::Lattice(self.lattice_spec(lattice)),
-            ),
+            Given::Space(space, sites) => match weyl_types::space::FiniteSpace::declare(&space) {
+                Ok(family) => {
+                    for field in names {
+                        self.module.spaces.insert(field.clone(), family.clone());
+                    }
+                    (
+                        Kind::Algebra,
+                        GivenIdentity::SpaceField {
+                            on_sites: sites,
+                            space,
+                        },
+                    )
+                }
+                Err(e) => {
+                    self.diagnostics.push(
+                        Diagnostic::error(DiagCode::E0101, e)
+                            .with_primary_label(span, "invalid local representation"),
+                    );
+                    (Kind::Real, GivenIdentity::Unrecognized)
+                }
+            },
+            Given::Geometry(data) => {
+                let surface = data.surface.clone();
+                let identity = LatticeCell::declared(name, data)
+                    .map(|cell| GivenIdentity::Lattice(cell.spec(surface)))
+                    .map_err(String::from);
+                self.geometry_identity(Kind::Lattice, identity, span)
+            }
+            Given::Lattice(lattice) => {
+                let identity = self.lattice_spec(lattice).map(GivenIdentity::Lattice);
+                self.geometry_identity(Kind::Lattice, identity, span)
+            }
             Given::Cluster(cluster) => {
-                (Kind::Lattice, GivenIdentity::Lattice(cluster_spec(cluster)))
+                let identity = cluster_spec(cluster).map(GivenIdentity::Lattice);
+                self.geometry_identity(Kind::Lattice, identity, span)
             }
             Given::Boundary(boundary) => {
                 let host = Some(boundary.host)
@@ -547,26 +564,22 @@ impl Elaborator {
                     Some((prefix, cell)) => (Some(prefix), cell),
                     None => (None, None),
                 };
-                (
-                    Kind::SiteSet,
-                    GivenIdentity::Boundary {
-                        host,
-                        termination: if boundary.smooth {
-                            BoundaryTermination::Smooth
-                        } else {
-                            BoundaryTermination::Rough
-                        },
-                        dangling_edge_prefix,
-                        dangling_cell_index,
-                        position: boundary.position.map(|(axis, row)| {
-                            let axis = match axis {
-                                ast::Axis::X => Axis::X,
-                                ast::Axis::Y => Axis::Y,
-                            };
-                            (axis, extent(row))
-                        }),
+                let position = boundary
+                    .position
+                    .map(|(axis, row)| extent(row).map(|row| (axis, row)))
+                    .transpose();
+                let identity = position.map(|position| GivenIdentity::Boundary {
+                    host,
+                    termination: if boundary.smooth {
+                        BoundaryTermination::Smooth
+                    } else {
+                        BoundaryTermination::Rough
                     },
-                )
+                    dangling_edge_prefix,
+                    dangling_cell_index,
+                    position,
+                });
+                self.geometry_identity(Kind::SiteSet, identity, span)
             }
             Given::Field(field) => self.field_identity(names, field, span),
             Given::IndexedField(bindings) => {
@@ -608,7 +621,7 @@ impl Elaborator {
                 Kind::Real,
                 GivenIdentity::EdgeBasis {
                     group,
-                    on_sites: site_set(&sites),
+                    on_sites: sites,
                     index: index.map(|binding| binding.var),
                 },
             ),
@@ -616,14 +629,14 @@ impl Elaborator {
                 Kind::Real,
                 GivenIdentity::Qudit {
                     group,
-                    on_sites: sites.as_ref().map(site_set),
+                    on_sites: sites.clone(),
                 },
             ),
             Given::StringNet { category, sites } => (
                 Kind::Real,
                 GivenIdentity::StringNet {
                     category,
-                    on_sites: site_set(&sites),
+                    on_sites: sites,
                 },
             ),
             Given::FiniteGroup(instance) => (
@@ -633,6 +646,47 @@ impl Elaborator {
                 },
             ),
             Given::Subgroup { of } => (Kind::Real, GivenIdentity::Subgroup { of }),
+            Given::Dataset { file, columns } => {
+                let mut seen: Vec<&SmolStr> = Vec::new();
+                for written in columns
+                    .iter()
+                    .flat_map(|column| std::iter::once(&column.name).chain(&column.uncertainty))
+                {
+                    if seen.contains(&written) {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                DiagCode::E0101,
+                                format!("the data set `{name}` names the column `{written}` twice"),
+                            )
+                            .with_primary_label(span, "repeated column"),
+                        );
+                    }
+                    seen.push(written);
+                }
+                for read in std::iter::once(&file).chain(
+                    columns
+                        .iter()
+                        .filter_map(|column| column.correlations.as_ref()),
+                ) {
+                    let path = std::path::Path::new(read.as_str());
+                    if read.is_empty()
+                        || !path
+                            .components()
+                            .all(|part| matches!(part, std::path::Component::Normal(_)))
+                    {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                DiagCode::E0101,
+                                format!(
+                                    "the data set `{name}` is read from `{read}`, which is not a path below the directory of the source"
+                                ),
+                            )
+                            .with_primary_label(span, "path outside the directory of the source"),
+                        );
+                    }
+                }
+                (Kind::Real, GivenIdentity::Dataset { file, columns })
+            }
             Given::FusionCategory { theory, f_symbols } => {
                 let category = if theory.is_fibonacci() {
                     FusionCategoryExpr::Fibonacci
@@ -776,6 +830,7 @@ impl Elaborator {
                 (Kind::Group, GivenIdentity::Symmetry(spec))
             }
             Given::State {
+                sector,
                 equilibrium,
                 hamiltonian,
                 group,
@@ -786,7 +841,8 @@ impl Elaborator {
                     equilibrium_of: hamiltonian,
                     equilibrium,
                 };
-                let ty = state.ty();
+                let mut ty = state.ty();
+                ty.sector = sector;
                 self.symmetric_states
                     .extend(names.iter().map(|name| DeclaredState {
                         name: name.clone(),
@@ -870,10 +926,12 @@ impl Elaborator {
                 ast::Carrier::Operator => (Kind::Real, GivenIdentity::Operator),
             },
             Given::Sector => (Kind::Sector, GivenIdentity::Sector),
-            Given::Number(sort) => match sort {
+            Given::Number(sort, spread) => match sort {
                 ast::NumberSort::PositiveInteger => (Kind::Nat, GivenIdentity::PositiveInteger),
                 ast::NumberSort::Integer => (Kind::Int, GivenIdentity::Integer),
-                ast::NumberSort::SmallParameter => (Kind::Real, GivenIdentity::SmallParameter),
+                ast::NumberSort::SmallParameter => {
+                    (Kind::Real, GivenIdentity::SmallParameter(spread))
+                }
                 ast::NumberSort::Real => (Kind::Real, GivenIdentity::RealNumber),
             },
             Given::StrictIndex(group) => match strict::index_kind(&group) {

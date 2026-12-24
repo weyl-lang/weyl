@@ -1,31 +1,9 @@
-//! Little groups and the star of a wavevector, for symmorphic space groups.
-//!
-//! A point operation `R` sends a Bloch state at `k` to one at `R k` (with `R` acting on
-//! reciprocal coordinates as `(R⁻¹)ᵀ`). The little group `G_k = {R : R k ≡ k}` (modulo
-//! reciprocal lattice vectors) fixes the momentum; the star of `k` is its orbit, of size
-//! `|G| / |G_k|`. In a symmorphic space group the small representations at `k` are the
-//! irreps of `G_k`, and the irreps of the space group are labelled by (star, small irrep).
-
+use weyl_group::point_group::{Basis, IDENTITY, mat_mul};
+use weyl_group::{Mat3, PointGroup};
 use weyl_num::Rational;
-use weyl_topo::point_group::{Basis, IDENTITY, mat_mul};
-use weyl_topo::{CharacterTable, FinGroup, Mat3, PointGroup};
 
 /// A wavevector in reciprocal-lattice coordinates.
 pub type Wavevector = [Rational; 3];
-
-/// The little group of a wavevector.
-#[derive(Debug, Clone)]
-pub struct LittleGroup {
-    pub k: Wavevector,
-    /// Elements of the point group fixing `k`, as indices into its `mats`.
-    pub elements: Vec<u32>,
-    /// `G_k` as an abstract group, element `i` being `elements[i]`.
-    pub group: FinGroup,
-    /// The small representations (symmorphic case): the irreps of `G_k`.
-    pub characters: CharacterTable,
-    /// The star of `k`: its distinct images, `k` first.
-    pub star: Vec<Wavevector>,
-}
 
 fn reduce(k: &Wavevector) -> Wavevector {
     k.clone().map(|x| x.fract_euclid())
@@ -38,47 +16,6 @@ fn act(pg: &PointGroup, g: u32, k: &Wavevector) -> Wavevector {
         (0..3).fold(Rational::zero(), |acc, j| {
             &acc + &(&Rational::from_i64(i64::from(m[j][i])) * &k[j])
         })
-    })
-}
-
-/// The little group and star of `k` in the symmorphic space group with point group `pg`.
-pub fn little_group(pg: &PointGroup, k: &Wavevector) -> Result<LittleGroup, String> {
-    let k0 = reduce(k);
-    let mut elements = Vec::new();
-    let mut star: Vec<Wavevector> = vec![k0.clone()];
-    for g in 0..pg.group.order {
-        let image = reduce(&act(pg, g, &k0));
-        if image == k0 {
-            elements.push(g);
-        } else if !star.contains(&image) {
-            star.push(image);
-        }
-    }
-    let index = |g: u32| {
-        elements
-            .iter()
-            .position(|&e| e == g)
-            .expect("G_k is a subgroup") as u32
-    };
-    let table: Vec<Vec<u32>> = elements
-        .iter()
-        .map(|&a| {
-            elements
-                .iter()
-                .map(|&b| index(pg.group.multiply(a, b)))
-                .collect()
-        })
-        .collect();
-    let group = FinGroup::from_table(format!("{}_k", pg.name), &table)
-        .ok_or("the little group is not closed")?;
-    let characters = CharacterTable::compute(&group, group.exponent())?;
-    debug_assert_eq!(star.len() * elements.len(), pg.group.order as usize);
-    Ok(LittleGroup {
-        k: k0,
-        elements,
-        group,
-        characters,
-        star,
     })
 }
 
@@ -104,7 +41,6 @@ fn standard_groups() -> &'static [PointGroup] {
 /// A little group identified with a point group in its standard setting.
 #[derive(Debug, Clone)]
 pub struct NamedLittleGroup {
-    pub little: LittleGroup,
     /// `P G_k P⁻¹` in the standard setting, whose irreps give the labels.
     pub standard: PointGroup,
     /// The integer change of frame `P` that brings `G_k` to the standard setting (the
@@ -198,11 +134,10 @@ fn conjugate(p: &Mat3, m: &Mat3) -> Option<Mat3> {
 /// `P` that makes them so (e.g. the `D_4h` at `X = (½, 0, 0)` of `m-3m`, whose four-fold
 /// axis is `x`, or the `D_2h` at `M = (½, 0, 0)` of `6/mmm`, in an orthohexagonal frame).
 pub fn named_little_group(pg: &PointGroup, k: &Wavevector) -> Result<NamedLittleGroup, String> {
-    let little = little_group(pg, k)?;
-    let mats: Vec<Mat3> = little
-        .elements
-        .iter()
-        .map(|&g| pg.mats[g as usize])
+    let k = reduce(k);
+    let mats: Vec<Mat3> = (0..pg.group.order)
+        .filter(|&g| reduce(&act(pg, g, &k)) == k)
+        .map(|g| pg.mats[g as usize])
         .collect();
     let candidates: Vec<&PointGroup> = standard_groups()
         .iter()
@@ -221,7 +156,6 @@ pub fn named_little_group(pg: &PointGroup, k: &Wavevector) -> Result<NamedLittle
             .find(|g| image.iter().all(|m| g.contains(m)))
         {
             return Ok(NamedLittleGroup {
-                little,
                 standard: (*standard).clone(),
                 frame,
             });
@@ -252,23 +186,18 @@ mod tests {
     fn little_groups_of_the_simple_cubic_lattice() {
         let oh = PointGroup::named("m-3m").unwrap();
         let cases = [
-            // (k, |G_k|, number of small irreps, |star|)
-            (k((0, 1), (0, 1), (0, 1)), 48, 10, 1), // Γ: O_h
-            (k((0, 1), (0, 1), (1, 2)), 16, 10, 3), // X: D_4h
-            (k((1, 2), (1, 2), (0, 1)), 16, 10, 3), // M: D_4h
-            (k((1, 2), (1, 2), (1, 2)), 48, 10, 1), // R: O_h
-            (k((0, 1), (0, 1), (1, 4)), 8, 5, 6),   // Δ: C_4v
-            (k((1, 4), (1, 4), (1, 4)), 6, 3, 8),   // Λ: C_3v
+            (k((0, 1), (0, 1), (0, 1)), 48), // Γ: O_h
+            (k((0, 1), (0, 1), (1, 2)), 16), // X: D_4h
+            (k((1, 2), (1, 2), (0, 1)), 16), // M: D_4h
+            (k((1, 2), (1, 2), (1, 2)), 48), // R: O_h
+            (k((0, 1), (0, 1), (1, 4)), 8),  // Δ: C_4v
         ];
-        for (kv, order, irreps, star) in cases {
-            let lg = little_group(&oh, &kv).unwrap();
-            assert_eq!(lg.elements.len(), order, "{kv:?}");
-            assert_eq!(lg.characters.n_irreps(), irreps, "{kv:?}");
-            assert_eq!(lg.star.len(), star, "{kv:?}");
+        for (kv, order) in cases {
+            assert_eq!(
+                named_little_group(&oh, &kv).unwrap().standard.mats.len(),
+                order
+            );
         }
-        // −k ≡ k at X: (0, 0, −½) reduces to (0, 0, ½).
-        let lg = little_group(&oh, &k((0, 1), (0, 1), (-1, 2))).unwrap();
-        assert_eq!(lg.k, k((0, 1), (0, 1), (1, 2)));
     }
 
     #[test]
@@ -292,18 +221,16 @@ mod tests {
     fn little_groups_of_the_hexagonal_lattice() {
         let d6h = PointGroup::named("6/mmm").unwrap();
         let cases = [
-            // (k, |G_k|, |star|, standard name)
-            (k((0, 1), (0, 1), (0, 1)), 24, 1, "6/mmm"), // Γ
-            (k((0, 1), (0, 1), (1, 2)), 24, 1, "6/mmm"), // A
-            (k((1, 2), (0, 1), (0, 1)), 8, 3, "mmm"),    // M
-            (k((1, 2), (0, 1), (1, 2)), 8, 3, "mmm"),    // L
-            (k((1, 3), (1, 3), (0, 1)), 12, 2, "-62m"),  // K ‖ a₁ + a₂: 2 ‖ [100]
-            (k((1, 3), (1, 3), (1, 2)), 12, 2, "-62m"),  // H
+            (k((0, 1), (0, 1), (0, 1)), 24, "6/mmm"), // Γ
+            (k((0, 1), (0, 1), (1, 2)), 24, "6/mmm"), // A
+            (k((1, 2), (0, 1), (0, 1)), 8, "mmm"),    // M
+            (k((1, 2), (0, 1), (1, 2)), 8, "mmm"),    // L
+            (k((1, 3), (1, 3), (0, 1)), 12, "-62m"),  // K ‖ a₁ + a₂: 2 ‖ [100]
+            (k((1, 3), (1, 3), (1, 2)), 12, "-62m"),  // H
         ];
-        for (kv, order, star, name) in cases {
+        for (kv, order, name) in cases {
             let named = named_little_group(&d6h, &kv).unwrap();
-            assert_eq!(named.little.elements.len(), order, "{kv:?}");
-            assert_eq!(named.little.star.len(), star, "{kv:?}");
+            assert_eq!(named.standard.mats.len(), order, "{kv:?}");
             assert_eq!(named.standard.name, name, "{kv:?}");
         }
         // At M the rectangular little group needs the orthohexagonal frame.

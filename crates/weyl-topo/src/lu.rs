@@ -61,9 +61,14 @@ impl LuCircuit {
     /// circuit must pass [`Self::verify`]; metric witnesses conjugate by the metric
     /// adjoint inside [`Self::verify_hamiltonian_equivalence`].
     pub fn conjugate_term(&self, term: &MatrixUnitOp) -> MatrixUnitOp {
-        self.conjugate(term, None)
+        self.conjugate(term, None, &mut |_, _, _| {})
     }
-    fn conjugate(&self, term: &MatrixUnitOp, metric: Option<&[Cyclotomic]>) -> MatrixUnitOp {
+    fn conjugate(
+        &self,
+        term: &MatrixUnitOp,
+        metric: Option<&[Cyclotomic]>,
+        emit: &mut impl FnMut(&MatrixUnitOp, &MatrixUnitOp, &MatrixUnitOp),
+    ) -> MatrixUnitOp {
         let mut out = term.clone();
         for layer in &self.layers {
             for gate in &layer.gates {
@@ -72,7 +77,10 @@ impl LuCircuit {
                 }
                 let adjoint =
                     metric.map_or_else(|| gate.op.adjoint(), |m| gate.op.metric_adjoint(m));
-                out = gate.op.mul(&out).mul(&adjoint);
+                let step = gate.op.mul(&out);
+                emit(&gate.op, &out, &step);
+                out = step.mul(&adjoint);
+                emit(&step, &adjoint, &out);
             }
         }
         out
@@ -82,6 +90,7 @@ impl LuCircuit {
         h_from: &[MatrixUnitOp],
         h_to: &[MatrixUnitOp],
         metric: Option<&[Cyclotomic]>,
+        mut emit: impl FnMut(&MatrixUnitOp, &MatrixUnitOp, &MatrixUnitOp),
     ) -> Result<(), String> {
         self.verify(metric)?;
         let Some(first) = h_from.first().or(h_to.first()) else {
@@ -100,10 +109,11 @@ impl LuCircuit {
             return Err("Hamiltonian and circuit fields or local dimensions differ".into());
         }
         let lhs = h_from.iter().fold(first.zero_like(), |sum, h| {
-            sum.add(&self.conjugate(h, metric))
+            sum.add(&self.conjugate(h, metric, &mut emit))
         });
         let rhs = h_to.iter().fold(first.zero_like(), |sum, h| sum.add(h));
         if lhs == rhs {
+            emit(&lhs, &lhs.identity_like(), &rhs);
             Ok(())
         } else {
             let difference = lhs.sub(&rhs);
@@ -254,11 +264,16 @@ mod tests {
         let negative = z(0).scale(&Cyclotomic::from_i64(4, -1));
         assert_eq!(circuit.conjugate_term(&z(0)), negative);
         circuit
-            .verify_hamiltonian_equivalence(&[z(0), z(1)], &[negative.add(&z(1))], None)
+            .verify_hamiltonian_equivalence(
+                &[z(0), z(1)],
+                &[negative.add(&z(1))],
+                None,
+                |_, _, _| {},
+            )
             .unwrap();
         assert!(
             circuit
-                .verify_hamiltonian_equivalence(&[z(0)], &[z(0)], None)
+                .verify_hamiltonian_equivalence(&[z(0)], &[z(0)], None, |_, _, _| {})
                 .is_err()
         );
         let overlap = LuCircuit {
@@ -329,6 +344,7 @@ mod tests {
                 &[MatrixUnitOp::ket_bra(4, 2, 0, 0, 1)],
                 &[MatrixUnitOp::ket_bra(4, 2, 0, 1, 0).scale(&(&half * &half))],
                 Some(&metric),
+                |_, _, _| {},
             )
             .unwrap();
     }

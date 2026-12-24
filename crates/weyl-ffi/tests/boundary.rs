@@ -235,7 +235,6 @@ fn a_c_program_uses_the_library() {
     let dir = std::env::temp_dir().join(format!("weyl-ffi-c-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let json = fixture().to_json();
-    let neural_json = include_str!("../../../examples/neural_runtime.json");
     let affine_json = Kernels::new(vec![TirKernel::AffineMap(weyl_tir::AffineMap {
         sdp: None,
         name: "rectangular".into(),
@@ -257,7 +256,6 @@ fn a_c_program_uses_the_library() {
 #include <string.h>
 
 static const char *JSON = {json:?};
-static const char *NEURAL = {neural_json:?};
 static const char *AFFINE = {affine_json:?};
 
 int main(void) {{
@@ -297,13 +295,6 @@ int main(void) {{
   if (weyl_kernel_apply(ks, 0, &scalar, 1, pair, 1) != WEYL_E_LENGTH) return 20;
   weyl_kernels_free(ks);
   weyl_kernels_free(NULL);
-  weyl_neural_runtime *runtime = weyl_neural_from_json(NEURAL, &error);
-  if (runtime == NULL) return 21;
-  char *evaluation = weyl_neural_evaluate_json(runtime, "{{\"species\":[0,0],\"positions\":[[0,0,0],[1,0,0]]}}", &error);
-  if (evaluation == NULL || strstr(evaluation, "\"provenance\":\"Neural\"") == NULL || strstr(evaluation, "radial-demo") == NULL) return 22;
-  weyl_string_free(evaluation);
-  weyl_neural_free(runtime);
-  weyl_neural_free(NULL);
   weyl_string_free(NULL);
   puts("ok");
   return 0;

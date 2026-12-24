@@ -57,6 +57,24 @@ pub enum SyntaxKind {
     // --- `given` productions ---
     /// `[oriented] KIND lattice [on a TOPOLOGY] [(PARAM, …)] [with basis (a₁, a₂)]`
     LatticeDecl,
+    CrystalDecl,
+    GraphDecl,
+    SpaceDecl,
+    StateBasis,
+    StateGrades,
+    MatrixGenerator,
+    MatrixRelation,
+    PrimitiveVectors,
+    SitePositions,
+    VertexLabels,
+    EdgeLabels,
+    BondOrbits,
+    FaceOrbits,
+    Hyperedges,
+    BoundaryVertices,
+    PatchSize,
+    IntegerRow,
+    SignedInteger,
     /// `[open | periodic] SHAPE [of SIZE sites]`
     ClusterDecl,
     /// `boundary of Λ [at y = 0] [with dangling edges d_i]`, `smooth termination of Λ at y = W`
@@ -75,6 +93,10 @@ pub enum SyntaxKind {
     FiniteGroupDecl,
     /// `subgroup of G`
     SubgroupDecl,
+    /// `data from "FILE" with columns J, Δ ± σ`
+    DatasetDecl,
+    /// `Δ [± σ]`: a column of a data set, with the column of its standard uncertainty.
+    DataColumn,
     /// `fusion category 𝒞 [with F[a, b, c, d, e, f] = r, …]`
     FusionCategoryDecl,
     /// `topological order D(G) [with e ↔ A_v = −1, …]`
@@ -179,10 +201,24 @@ pub enum SyntaxKind {
     // --- Statement productions ---
     Expansion,
     Estimation,
+    /// `(J, h) from Δ with gap of D [at g = 1/2] [within 2σ] by least squares`.
+    Inference,
     SpectrumComparison,
     DiagonalizationComparison,
     FreeFermionComparison,
     MethodComparison,
+    DataComparison,
+    /// `Δ against Δ' with gap of D [at J = 1/2] [within 2σ]`.
+    ModelComparison,
+    /// `against Δ' [through [total] order N]`: the second prediction the data weigh.
+    Rival,
+    /// `gap of D`: a column of a declared data set.
+    DataRef,
+    /// `using J estimated with E of K [through [total] order N], …`: parameters taken
+    /// from estimates.
+    EstimatedClause,
+    /// `J estimated with E of K [through [total] order N]`.
+    EstimatedValue,
     KnownGate,
     UncertaintyGate,
     UnitList,
@@ -212,6 +248,8 @@ pub enum SyntaxKind {
     ProjectorDefinition,
     /// `ε(k) ≔ one-particle dispersion of H_eff`.
     DispersionDefinition,
+    /// `I(k) ≔ one-particle weight of M [with N] in H_eff`.
+    WeightDefinition,
     /// `ω ≔ generator 1 of H³(G, U(1))`.
     CocycleDefinition,
     /// `μ ≔ trivialization of ω on K`.
@@ -232,6 +270,7 @@ pub enum SyntaxKind {
     DegeneracyClaim,
     /// `double coset rank of A with boundaries K, K′ = 1`.
     CosetRankClaim,
+    MembershipClaim,
     /// `PEPS(𝒞) is ground state of LevinWen(𝒞, Λ)`.
     GroundStateClaim,
     /// `O[τ] pulls through A`.

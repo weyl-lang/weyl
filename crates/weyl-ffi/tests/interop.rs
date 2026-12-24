@@ -1,4 +1,3 @@
-//! The numerical libraries and codes a kernel is handed to: ARPACK's Lanczos and
 //! ITensor's DMRG against the built-in dense reference, HDF5 files read back exactly as
 //! they were written, and the generated TeNPy / ITensors.jl scripts, run where their
 //! interpreter is installed (`WEYL_TENPY_PYTHON`, default `python3`; `WEYL_JULIA`).
@@ -31,78 +30,6 @@ fn ising(n: u32) -> TirKernel {
         basis: SectorBasis::full(n),
         terms,
         precision: Precision::F64,
-    }
-}
-
-#[cfg(feature = "arpack")]
-mod arpack {
-    use super::*;
-    use weyl_ffi::dense::{Jacobi, SymmetricEigen, dense_matrix};
-
-    #[test]
-    fn lanczos_matches_the_dense_reference() {
-        let kernels = Kernels::new(vec![ising(8)]);
-        let (n, a) = dense_matrix(&kernels, 0).unwrap();
-        let exact = Jacobi.eigenvalues(n, &a).unwrap();
-        let found = kernels.lowest_eigenpairs(0, 3, 0.0).unwrap();
-        assert_eq!(found.values.len(), 3);
-        for (got, want) in found.values.iter().zip(&exact) {
-            assert!((got - want).abs() < 1e-9, "{got} vs {want}");
-        }
-        // Every vector is a unit eigenvector of the kernel's own action.
-        for (value, vector) in found.values.iter().zip(&found.vectors) {
-            let norm: f64 = vector.iter().map(|x| x * x).sum();
-            assert!((norm - 1.0).abs() < 1e-10);
-            let image = kernels.apply(0, vector).unwrap();
-            let residual: f64 = image
-                .iter()
-                .zip(vector)
-                .map(|(y, x)| (y - value * x).powi(2))
-                .sum::<f64>()
-                .sqrt();
-            assert!(residual < 1e-8, "residual {residual}");
-        }
-        assert!(found.applications > 0);
-    }
-
-    #[test]
-    fn lanczos_reaches_sizes_dense_cannot() {
-        // 2^14 states: dense would need 2 GiB; Lanczos needs a few vectors.
-        let kernels = Kernels::new(vec![ising(14)]);
-        let found = kernels.lowest_eigenpairs(0, 2, 1e-12).unwrap();
-        assert!(found.values[0] < found.values[1]);
-        // The ground energy lies below that of the all-up product state, −(n − 1).
-        assert!(found.values[0] < -13.0);
-    }
-
-    #[test]
-    fn requests_that_make_no_sense_are_errors() {
-        let kernels = Kernels::new(vec![ising(3)]);
-        assert!(kernels.lowest_eigenpairs(0, 0, 0.0).is_err());
-        assert!(kernels.lowest_eigenpairs(0, 8, 0.0).is_err());
-        assert!(kernels.lowest_eigenpairs(0, 1, f64::NAN).is_err());
-        // An anti-Hermitian term makes the operator unsymmetric.
-        let TirKernel::MatVec {
-            basis,
-            mut terms,
-            precision,
-        } = ising(3)
-        else {
-            unreachable!()
-        };
-        terms[0].phase = Phase::I;
-        let skew = Kernels::new(vec![TirKernel::MatVec {
-            basis,
-            terms,
-            precision,
-        }]);
-        assert!(skew.lowest_eigenpairs(0, 1, 0.0).is_err());
-        let series = Kernels::new(vec![TirKernel::SeriesTable {
-            var: "x".to_string(),
-            coeffs: vec![Rational::new_i64(1, 1).unwrap()],
-            err: Default::default(),
-        }]);
-        assert!(series.lowest_eigenpairs(0, 1, 0.0).is_err());
     }
 }
 

@@ -215,11 +215,6 @@ impl FermiWord {
         &self.ann
     }
 
-    /// Change of particle number: creators minus annihilators.
-    pub fn number_change(&self) -> i32 {
-        self.cre.len() as i32 - self.ann.len() as i32
-    }
-
     /// Change of a U(1) charge that assigns `charge(mode)` to each mode, accumulated in `i128`.
     pub fn charge_change_i128(&self, charge: impl Fn(u32) -> i64) -> i128 {
         self.cre
@@ -267,6 +262,11 @@ impl FermiWord {
 }
 
 impl Monomial for FermiWord {
+    fn known_commuting(&self, rhs: &Self) -> bool {
+        (self.grade() == Grade::Even || rhs.grade() == Grade::Even)
+            && self.ann.iter().all(|i| !rhs.cre.contains(i))
+            && rhs.ann.iter().all(|i| !self.cre.contains(i))
+    }
     fn identity() -> Self {
         Self::default()
     }

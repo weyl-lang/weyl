@@ -10,7 +10,7 @@ pub mod micro;
 pub mod protocol;
 pub mod sw;
 
-/// Double-double arithmetic, shared with the JIT backend through `weyl-num`.
+/// Double-double arithmetic.
 pub use weyl_num::dd;
 
 use std::collections::BTreeMap;
@@ -18,8 +18,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 use weyl_canonical::{PauliAxis, PauliWord};
-use weyl_hir::HirModule;
 use weyl_num::Rational;
+use weyl_sir::{Lattice, SirModel};
 use weyl_syntax::{DiagCode, Diagnostic};
 use weyl_tir::{PauliTerm, Precision, SectorBasis, TirKernel};
 
@@ -187,33 +187,7 @@ pub enum Claim {
         delta: i32,
         series: TirKernel,
     },
-    /// Stage B finite-size ED residual check: the oracle lowers the microscopic `H` from
-    /// the `HirModule` itself and compares along rays.
-    ExactDiagonalization(Box<EdRequest>),
-}
-
-/// What an ED comparison is asked to check.
-#[derive(Debug, Clone)]
-pub struct EdRequest {
-    pub hir: HirModule,
-    /// Optional `expand` item name whose Hamiltonian split should be lowered.
-    /// `None` lowers the primary (first) `expand` item.
-    pub expand_name: Option<String>,
-    pub size_l: u32,
-    pub height_w: u32,
-    /// Expansion variables, in the order of the series' exponent vectors.
-    pub vars: Vec<SmolStr>,
-    /// Every other model parameter at its value.
-    pub fixed: BTreeMap<SmolStr, Rational>,
-    pub observables: Vec<protocol::EdObservable>,
-    /// The particle of the gap observables; `None` lets the oracle find the single `H₀`
-    /// excitation that a symmetry separates from the vacuum.
-    pub band: Option<SmolStr>,
-    pub rays: Vec<Vec<Rational>>,
-    pub t_values: Vec<Rational>,
-    pub precision: Precision,
-    /// Named loops whose eigenvalue in each sector the report states.
-    pub z_loops: Vec<micro::ZLoop>,
+    ExactDiagonalization(Box<protocol::EdClaim>),
 }
 
 /// Independent oracle interface.
@@ -392,29 +366,14 @@ impl EdOracle {
     /// matrix-free `MatVec` kernel over the full computational basis. This is the
     /// unreduced control and is confined to small sizes (`N ≤ 24`).
     pub fn build_microscopic_matvec(
-        hir: &HirModule,
+        sir: &SirModel,
+        lattice: &Lattice,
         l: u32,
         w: u32,
         at: &BTreeMap<SmolStr, Rational>,
         precision: Precision,
     ) -> Result<TirKernel, String> {
-        Self::build_microscopic_matvec_for_expand(hir, None, l, w, at, precision)
-    }
-
-    /// Same as [`Self::build_microscopic_matvec`], optionally selecting a specific `expand` item.
-    pub fn build_microscopic_matvec_for_expand(
-        hir: &HirModule,
-        expand_name: Option<&str>,
-        l: u32,
-        w: u32,
-        at: &BTreeMap<SmolStr, Rational>,
-        precision: Precision,
-    ) -> Result<TirKernel, String> {
-        let sir = match expand_name {
-            Some(name) => weyl_hir::lower_sir_for_expand(hir, name),
-            None => weyl_hir::lower_to_sir(hir).0,
-        };
-        let model = micro::MicroModel::place(&sir, &hir.lattice, l as i32, w as i32)?;
+        let model = micro::MicroModel::place(sir, lattice, l as i32, w as i32)?;
         if model.n_qubits > 24 {
             return Err(format!(
                 "{} qubits: the unreduced basis is limited to 24",
@@ -446,28 +405,11 @@ impl EdOracle {
     }
 
     /// The protocol's own form of an ED claim, or why it is not one.
-    fn ed_claim(claim: &Claim) -> Result<protocol::EdClaim, String> {
+    fn ed_claim(claim: &Claim) -> Result<&protocol::EdClaim, String> {
         let Claim::ExactDiagonalization(req) = claim else {
             return Err("claim is not an ED comparison".to_string());
         };
-        let sir = match req.expand_name.as_deref() {
-            Some(name) => weyl_hir::lower_sir_for_expand(&req.hir, name),
-            None => weyl_hir::lower_to_sir(&req.hir).0,
-        };
-        Ok(protocol::EdClaim {
-            sir,
-            lattice: req.hir.lattice.clone(),
-            size_l: req.size_l,
-            height_w: req.height_w,
-            vars: req.vars.clone(),
-            fixed: req.fixed.clone(),
-            observables: req.observables.clone(),
-            band: req.band.clone(),
-            rays: req.rays.clone(),
-            t_values: req.t_values.clone(),
-            precision: req.precision,
-            z_loops: req.z_loops.clone(),
-        })
+        Ok(req)
     }
 
     /// Run the protocol and return the full report next to the verdict.
@@ -477,7 +419,7 @@ impl EdOracle {
         budget: &Budget,
     ) -> (Verdict, Option<protocol::EdReport>) {
         match Self::ed_claim(claim) {
-            Ok(ed_claim) => protocol::check_ed(&ed_claim, budget),
+            Ok(ed_claim) => protocol::check_ed(ed_claim, budget),
             Err(reason) => (
                 Verdict::Inconclusive {
                     cause: crate::InconclusiveCause::Unsupported,
@@ -497,7 +439,7 @@ impl EdOracle {
         work: &mut protocol::EdWork,
     ) -> (Verdict, Option<protocol::EdReport>) {
         match Self::ed_claim(claim) {
-            Ok(ed_claim) => cache.check(&ed_claim, budget, work),
+            Ok(ed_claim) => cache.check(ed_claim, budget, work),
             Err(reason) => (
                 Verdict::Inconclusive {
                     cause: crate::InconclusiveCause::Unsupported,
@@ -511,7 +453,7 @@ impl EdOracle {
     /// The reduced models of an ED claim for an external solver, one document per ray
     /// (schema [`export::MODEL_SCHEMA`]); see [`export::export_claim`].
     pub fn export_external(&self, claim: &Claim) -> Result<Vec<serde_json::Value>, String> {
-        export::export_claim(&Self::ed_claim(claim)?)
+        export::export_claim(Self::ed_claim(claim)?)
     }
 
     /// Run the protocol on the eigenvalues an external solver found in the documents of
@@ -523,7 +465,7 @@ impl EdOracle {
         budget: &Budget,
     ) -> (Verdict, Option<protocol::EdReport>) {
         match Self::ed_claim(claim) {
-            Ok(ed_claim) => protocol::check_ed_external(&ed_claim, budget, external),
+            Ok(ed_claim) => protocol::check_ed_external(ed_claim, budget, external),
             Err(reason) => (
                 Verdict::Inconclusive {
                     cause: crate::InconclusiveCause::Unsupported,

@@ -49,26 +49,8 @@ noncomputable def channels : DoubleModule G (LocalOp H) where
   space := channelSpace H ω
   grade := flux H
   act := rightAction H
-  grade_mem a X hx := by
-    induction hx using Submodule.span_induction with
-    | zero => simp
-    | add _ _ _ _ ha hb => rw [map_add]; exact Submodule.add_mem _ ha hb
-    | smul _ _ _ ha => rw [map_smul]; exact Submodule.smul_mem _ _ ha
-    | mem _ h =>
-      obtain ⟨⟨x,g⟩,rfl⟩ := h
-      rw [flux_channel H ω c]
-      split
-      · exact Submodule.subset_span ⟨(x,g),rfl⟩
-      · exact Submodule.zero_mem _
-  act_mem t X hx := by
-    induction hx using Submodule.span_induction with
-    | zero => simp
-    | add _ _ _ _ ha hb => rw [map_add]; exact Submodule.add_mem _ ha hb
-    | smul _ _ _ ha => rw [map_smul]; exact Submodule.smul_mem _ _ ha
-    | mem _ h =>
-      obtain ⟨⟨x,g⟩,rfl⟩ := h
-      rw [right_channel H ω c]
-      exact Submodule.subset_span ⟨(x,g*t),rfl⟩
+  grade_mem a _ hx := flux_closed H ω c a hx
+  act_mem t _ hx := right_closed H ω c t hx
   total X _ := by
     ext q p
     simp [Matrix.sum_apply,flux_apply,mask]

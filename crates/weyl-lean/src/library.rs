@@ -1,7 +1,7 @@
 //! The theorems Weyl ships with (milestones L1 and L2) and the named
 //! groups `falsify` clauses refer to.
 
-use weyl_topo::FinGroup;
+use weyl_group::FinGroup;
 
 use crate::ir::{Claim, GroupTerm, Kind, Param, ProofSource, Prop, Term, Theorem};
 

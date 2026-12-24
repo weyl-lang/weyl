@@ -1,5 +1,6 @@
 //! Typed views of the clauses of a `claim`.
 
+use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
 use super::statement::{Assignment, Cohomology, Written, all_written, assignments, cohomology};
@@ -42,7 +43,7 @@ pub enum ClaimRelation {
 }
 
 /// Both signs, or one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum LocusSign {
     Plus,
     Minus,
@@ -50,7 +51,7 @@ pub enum LocusSign {
 }
 
 /// What a momentum component is set to on a locus.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum LocusValue {
     /// `0`.
     Number(SmolStr),
@@ -62,7 +63,7 @@ pub enum LocusValue {
 }
 
 /// `k_x = ± k_y`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Locus {
     pub component: SmolStr,
     pub sign: Option<LocusSign>,
@@ -105,6 +106,10 @@ pub enum Claim {
         tensor: SmolStr,
         boundaries: [SmolStr; 2],
         value: SmolStr,
+    },
+    Membership {
+        state: SmolStr,
+        set: SmolStr,
     },
     GroundState {
         state: Written,
@@ -286,6 +291,10 @@ fn claim(clause: &SyntaxNode) -> Option<Claim> {
                 }
             }
         }
+        SyntaxKind::MembershipClaim => Claim::Membership {
+            state: named.first()?.clone(),
+            set: named.get(1)?.clone(),
+        },
         SyntaxKind::GroundStateClaim => Claim::GroundState {
             state: side(0)?,
             of: side(1)?,

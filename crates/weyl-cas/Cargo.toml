@@ -13,7 +13,7 @@ smol_str.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 weyl-canonical = { path = "../weyl-canonical" }
-weyl-hir = { path = "../weyl-hir" }
+weyl-sir = { path = "../weyl-sir" }
 weyl-num = { path = "../weyl-num" }
 weyl-types = { path = "../weyl-types" }
 

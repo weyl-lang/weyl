@@ -80,6 +80,11 @@ fn binomial(n: u16, k: u16) -> Rational {
 }
 
 impl Monomial for BoseWord {
+    fn known_commuting(&self, rhs: &Self) -> bool {
+        self.factors
+            .iter()
+            .all(|a| rhs.factors.iter().all(|b| a.mode != b.mode || a == b))
+    }
     fn identity() -> Self {
         Self::default()
     }

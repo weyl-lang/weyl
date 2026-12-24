@@ -198,7 +198,7 @@ pub fn irrep_label<W: Generators>(group: &SymmetryGroup<W>, i: usize) -> String 
     }
 }
 
-fn galois_orbits(table: &weyl_topo::CharacterTable) -> Vec<Vec<usize>> {
+fn galois_orbits(table: &weyl_group::CharacterTable) -> Vec<Vec<usize>> {
     let n = table.n as i64;
     let mut seen = vec![false; table.n_irreps()];
     let mut out = Vec::new();
@@ -207,7 +207,7 @@ fn galois_orbits(table: &weyl_topo::CharacterTable) -> Vec<Vec<usize>> {
             continue;
         }
         let mut orbit = Vec::new();
-        for k in (1..=n.max(1)).filter(|k| gcd(*k, n) == 1) {
+        for k in (1..=n.max(1)).filter(|k| num_integer::gcd(*k, n) == 1) {
             let Some(row) = table.chars[i]
                 .iter()
                 .map(|c| c.galois(k))
@@ -226,10 +226,6 @@ fn galois_orbits(table: &weyl_topo::CharacterTable) -> Vec<Vec<usize>> {
         out.push(orbit);
     }
     out
-}
-
-fn gcd(a: i64, b: i64) -> i64 {
-    if b == 0 { a.abs() } else { gcd(b, a % b) }
 }
 
 // ---------------------------------------------------------------------------------------

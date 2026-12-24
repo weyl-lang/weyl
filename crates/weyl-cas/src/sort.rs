@@ -1531,29 +1531,6 @@ impl<F: WireCoeff> SortedStream<F> {
     pub fn n_primes(&self) -> usize {
         self.n_primes
     }
-
-    /// Materialize the remaining records into an in-memory [`Stream`].
-    pub fn collect_stream(self) -> Result<Stream<F>, CasError> {
-        let n_primes = self.n_primes;
-        let mut coeffs = Vec::new();
-        let mut monos = Vec::new();
-        let mut mono_offsets = vec![0u32];
-        let mut flags = Vec::new();
-        for item in self {
-            let rec = item?;
-            coeffs.extend_from_slice(&rec.coeff);
-            monos.extend_from_slice(&rec.mono);
-            mono_offsets.push(monos.len() as u32);
-            flags.push(rec.header.flags as u8);
-        }
-        Ok(Stream::from_sorted_parts(
-            coeffs,
-            monos,
-            mono_offsets,
-            flags,
-            n_primes,
-        ))
-    }
 }
 
 impl<F: WireCoeff> Iterator for SortedStream<F> {

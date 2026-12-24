@@ -68,59 +68,6 @@ theorem crossing_degree (x : V) (hx : x ∈ A.space) (y : W) (hy : y ∈ B.space
   rw [hb] at e
   exact ⟨e,by rw [A.covariance a b x hx,ha],by simp [source,mul_assoc]⟩
 
-noncomputable def readColumn (p : G × G) : V ⊗[ℂ] RegularSpace G →ₗ[ℂ] V :=
-  (TensorProduct.rid ℂ V).toLinearMap.comp
-    (TensorProduct.map LinearMap.id (LinearMap.proj p))
-
-omit [Group G] [Fintype G] [DecidableEq G] in
-theorem read_apply (p : G × G) (x : V) (f : RegularSpace G) :
-    readColumn p (x ⊗ₜ[ℂ] f) = f p • x := by
-  simp [readColumn]
-
-def Transparent : Prop :=
-  ∀ x ∈ A.space, ∀ y : RegularSpace G,
-    crossing (regular G) A (crossing A (regular G) (x ⊗ₜ[ℂ] y)) = x ⊗ₜ[ℂ] y
-
-theorem detect (transparent : A.Transparent) (x : V) (hx : x ∈ A.space)
-    (a : G) (ha : A.grade a x = x) (b : G) :
-    (if source a b = 1 then A.act b x else 0) = x := by
-  let y := ket G (b,1)
-  have hy : y ∈ (regular G).space := Submodule.mem_top
-  have hb : (regular G).grade b y = y := by
-    change projection G b y = y
-    funext p
-    by_cases e : p = (b,1)
-    · subst p; simp [project_apply,source]
-    · simp [project_apply,y,ket,e]
-  obtain ⟨first,next,_⟩ := crossing_degree A (regular G) x hx y hy a b ha hb
-  have second := cross_grade (regular G) A y _ (A.act_mem b x hx) (source a b)
-  rw [next] at second
-  have e := transparent x hx y
-  rw [first,second] at e
-  have h := congrArg (readColumn (V := V) (b,1)) e
-  rw [read_apply,read_apply] at h
-  change translation G (source a b) y (b,1) • A.act b x = y (b,1) • x at h
-  simpa [translate_apply,y,ket,ite_smul] using h
-
-theorem transparent_iff : A.Transparent ↔ ∀ x ∈ A.space, A.Fixed x := by
-  constructor
-  · intro h x hx
-    have disappear (a : G) (ne : a ≠ 1) : A.grade a x = 0 := by
-      have e := A.detect h _ (A.grade_mem a x hx) a
-        ((A.orthogonal a a x hx).trans (ite_eq_left rfl)) 1
-      simpa [source,ne] using e.symm
-    have neutral := A.total x hx
-    rw [Finset.sum_eq_single_of_mem 1 (Finset.mem_univ _) (fun a _ ne => disappear a ne)] at neutral
-    exact ⟨hx,neutral,fun b => by simpa [source] using A.detect h x hx 1 neutral b⟩
-  · intro h x hx y
-    obtain ⟨_,ne,fix⟩ := h x hx
-    have first : crossing A (regular G) (x ⊗ₜ[ℂ] y) = y ⊗ₜ[ℂ] x := by
-      rw [crossing_apply]
-      simp only [fix,← TensorProduct.sum_tmul,(regular G).total y Submodule.mem_top]
-    have second := cross_grade (regular G) A y x hx 1
-    rw [ne,(regular G).identity y Submodule.mem_top] at second
-    rw [first,second]
-
 def pureSpace := Submodule.span ℂ
   {z : V ⊗[ℂ] W | ∃ x ∈ A.space, ∃ y ∈ B.space, z = x ⊗ₜ[ℂ] y}
 
@@ -275,23 +222,6 @@ theorem twist_grade (x : V) (hx : x ∈ A.space) {a : G} (ha : A.grade a x = x) 
     rw [ha,ite_eq_right ne] at e
     rw [LinearMap.comp_apply,e,map_zero]
 
-theorem balance (x : V) (hx : x ∈ A.space) (y : W) (hy : y ∈ B.space)
-    (a b : G) (ha : A.grade a x = x) (hb : B.grade b y = y) :
-    twist (tensor A B) (x ⊗ₜ[ℂ] y) =
-      crossing B A (crossing A B (twist A x ⊗ₜ[ℂ] twist B y)) := by
-  have pair : (tensor A B).grade (a*b) (x ⊗ₜ[ℂ] y) = x ⊗ₜ[ℂ] y :=
-    (pairGrade_apply A B hx hy ha hb _).trans (ite_eq_left rfl)
-  have ax : A.grade a (A.act a x) = A.act a x := by
-    simpa [source,ha] using A.covariance a a x hx
-  have by' : B.grade b (B.act b y) = B.act b y := by
-    simpa [source,hb] using B.covariance b b y hy
-  obtain ⟨first,e,r⟩ := crossing_degree A B _ (A.act_mem a x hx) _ (B.act_mem b y hy) a b ax by'
-  have second := cross_grade B A (B.act b y) _ (A.act_mem b _ (A.act_mem a x hx)) (source a b)
-  rw [e] at second
-  rw [twist_grade _ _ (pure_mem A B hx hy) pair,twist_grade A x hx ha,twist_grade B y hy hb,
-    first,second,A.product _ _ x hx,B.product _ _ y hy,r]
-  exact TensorProduct.map_tmul _ _ _ _
-
 variable {Z : Type w} [AddCommGroup Z] [Module ℂ Z] (C : DoubleModule G Z)
 
 theorem hexagon_left (x : V) (hx : x ∈ A.space) (y : W) (hy : y ∈ B.space)
@@ -333,26 +263,5 @@ theorem hexagon_right (x : V) (y : W) (z : Z) (hz : z ∈ C.space) :
   rw [cross_grade _ C _ z hz d,cross_grade B C _ z hz d,TensorProduct.assoc_symm_tmul,
     TensorProduct.map_tmul,cross_grade A C _ z hz d,TensorProduct.assoc_tmul]
   exact congrArg (fun v => C.grade d z ⊗ₜ[ℂ] v) (TensorProduct.map_tmul _ _ _ _)
-
-theorem transparent_simple (transparent : A.Transparent) (simple : A.Simple A.space) :
-    Module.finrank ℂ A.space = 1 := by
-  obtain ⟨x,hx,ne⟩ := Submodule.exists_mem_ne_zero_of_ne_bot simple.2.1
-  have e := ((A.transparent_iff).mp transparent) x hx
-  have s : A.Stable (Submodule.span ℂ {x}) := by
-    refine ⟨Submodule.span_le.mpr (Set.singleton_subset_iff.mpr hx),?_,?_⟩
-    · intro a y hy
-      obtain ⟨d,rfl⟩ := Submodule.mem_span_singleton.mp hy
-      have eq := A.orthogonal a 1 x hx
-      rw [e.2.1] at eq
-      rw [map_smul,eq]
-      split
-      · exact Submodule.smul_mem _ _ (Submodule.subset_span (Set.mem_singleton _))
-      · simp
-    · intro t y hy
-      obtain ⟨d,rfl⟩ := Submodule.mem_span_singleton.mp hy
-      rw [map_smul,e.2.2]
-      exact Submodule.smul_mem _ _ (Submodule.subset_span (Set.mem_singleton _))
-  have eq := (simple.2.2 _ s s.sub).resolve_left (by simpa using ne)
-  rw [← eq,finrank_span_singleton ne]
 
 end WeylLib.Topo.DoubleModule

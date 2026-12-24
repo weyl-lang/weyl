@@ -1,0 +1,18 @@
+model  Holstein dimer: polaron shift, bipolaron attraction and band narrowing
+
+units  ω = 1
+given  Λ : open chain of 2 sites
+given  c↑, c↓ : fermion on vertices(Λ)
+given  a : boson on vertices(Λ)
+given  ω : energy
+given  t, g : small parameter
+
+define H₀ ≔ ω Σ_j a†_j a_j
+define V  ≔ − t (c↑†_1 c↑_2 + c↑†_2 c↑_1 + c↓†_1 c↓_2 + c↓†_2 c↓_1) + g Σ_j (c↑†_j c↑_j + c↓†_j c↓_j) (a_j + a†_j)
+define H  ≔ H₀ + V
+
+claim  H : Hermitian
+
+expand H_eff ≔ SW of H around H₀ to total order 3 in (t, g)
+
+compare H_eff with exact spectrum

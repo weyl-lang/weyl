@@ -54,7 +54,11 @@ fn layer4(
         observable: "e₀".into(),
         series: series(e0),
     }];
-    for (&delta, coeffs) in hs.hops.iter().filter(|(d, _)| **d >= 0) {
+    for (delta, coeffs) in hs
+        .hops
+        .iter()
+        .filter_map(|(d, c)| (d[0] >= 0).then_some((d[0], c)))
+    {
         claims.push(Claim::FreeFermionHopping {
             observable: format!("t[{delta}]"),
             delta,
@@ -112,7 +116,7 @@ const VARS: [&str; 3] = ["x", "κ₁", "κ₂"];
 fn layer5(hir: &weyl_hir::HirModule, j: i64, series: &[Terms; 3]) -> Option<u32> {
     use weyl_oracle::ed::Momentum;
     use weyl_oracle::protocol::{EdObservable, EdQuantity, default_t_values};
-    use weyl_oracle::{EdOracle, EdRequest};
+    use weyl_oracle::{EdOracle, protocol::EdClaim};
     let kernel = |terms: &Terms| {
         TirKernel::multi_series(
             VARS.iter().map(ToString::to_string).collect(),
@@ -126,9 +130,9 @@ fn layer5(hir: &weyl_hir::HirModule, j: i64, series: &[Terms; 3]) -> Option<u32>
         quantity: EdQuantity::Gap { momentum },
         series: kernel(terms),
     };
-    let claim = Claim::ExactDiagonalization(Box::new(EdRequest {
-        hir: hir.clone(),
-        expand_name: None,
+    let claim = Claim::ExactDiagonalization(Box::new(EdClaim {
+        sir: weyl_hir::lower_to_sir(hir).0,
+        lattice: hir.lattice.clone(),
         z_loops: Vec::new(),
         size_l: 8,
         height_w: 2,

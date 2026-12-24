@@ -26,7 +26,6 @@ pub fn dense_matrix(kernels: &Kernels, index: usize) -> Result<(usize, Vec<f64>)
                     TirKernel::MultiSeriesTable { .. } => "multi_series",
                     TirKernel::OperatorSeries { .. } => "operator_series",
                     TirKernel::AffineMap { .. } => "affine_map",
-                    TirKernel::Tensor(_) => "tensor",
                     TirKernel::MatVec { .. } => unreachable!(),
                 },
             });

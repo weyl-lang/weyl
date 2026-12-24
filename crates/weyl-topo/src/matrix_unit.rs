@@ -362,7 +362,8 @@ impl OperatorAlgebra for MatrixUnitOp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{FinGroup, FusionData, QuditOp};
+    use crate::FusionData;
+    use weyl_group::{FinGroup, QuditOp};
 
     #[test]
     fn matrix_units_form_an_exact_operator_algebra() {

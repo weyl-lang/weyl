@@ -23,8 +23,6 @@ use smol_str::SmolStr;
 use weyl_canonical::{PauliAxis, Phase};
 use weyl_types::CellOffset;
 
-mod gpu;
-
 /// Identifier of an e-class.
 pub use egg::Id;
 
@@ -656,10 +654,6 @@ impl EGraph {
         Self::default()
     }
 
-    pub fn n_nodes(&self) -> usize {
-        self.graph.total_number_of_nodes()
-    }
-
     /// Canonical representative of a class.
     pub fn find(&self, id: Id) -> Id {
         self.graph.find(id)
@@ -730,9 +724,6 @@ impl EGraph {
     }
 
     pub(crate) fn extract_batch(roots: &[(&Self, Id)]) -> Vec<Option<Extracted>> {
-        if let Some(results) = gpu::extract(roots) {
-            return results;
-        }
         roots.iter().map(|(g, id)| g.extract_cpu(*id)).collect()
     }
 

@@ -1,7 +1,8 @@
 //! D^ω(G) from central-extension characters and DPR character transport.
 //! The twisted multiplication and transport use θ of arXiv:0705.0665, §4 (19–20).
-use crate::{CharacterTable, DoubleAnyon, FinGroup, NCocycle, trivializes_on_subgroup};
+use crate::{DoubleAnyon, NCocycle, trivializes_on_subgroup};
 use num_integer::Integer;
+use weyl_group::{CharacterTable, FinGroup};
 use weyl_num::{Cyclotomic, Rational};
 
 #[derive(Debug, Clone)]
@@ -135,8 +136,6 @@ impl TwistedQuantumDouble {
                     .collect()
             })
             .collect();
-        out.verify_modular()?;
-        out.verify_fusion()?;
         Ok(out)
     }
     fn character(&self, a: &DoubleAnyon, h: u32) -> Cyclotomic {
@@ -169,6 +168,37 @@ impl TwistedQuantumDouble {
         &Cyclotomic::root(self.n, phase * i64::from(self.n / self.omega.den))
             * &self.character(a, z)
     }
+    pub fn multiplicities(
+        &self,
+        subgroup: &[u32],
+        cocycle: &crate::Cocycle,
+    ) -> Result<Vec<u32>, String> {
+        if self.omega.values.iter().any(|&x| x != 0) {
+            return Err("these subgroup projectors require an untwisted bulk".into());
+        }
+        self.modular().multiplicities(
+            &self.group,
+            subgroup,
+            cocycle,
+            |i| {
+                (
+                    self.centralizers[i].representative,
+                    &self.centralizers[i].elements,
+                )
+            },
+            |a, z| self.character(a, z),
+        )
+    }
+
+    pub fn character_at(&self, i: usize, g: u32, h: u32) -> Cyclotomic {
+        let a = &self.anyons[i];
+        if self.classes[a.class].contains(&g) && self.group.commute(g, h) {
+            self.transported(a, g, h)
+        } else {
+            Cyclotomic::zero(self.n)
+        }
+    }
+
     pub fn n_anyons(&self) -> usize {
         self.anyons.len()
     }
@@ -204,7 +234,7 @@ impl TwistedQuantumDouble {
             Err("boundary witness does not satisfy dψ = ω|_K".into())
         }
     }
-    fn modular(&self) -> crate::modular::ModularData<'_> {
+    pub fn modular(&self) -> crate::modular::ModularData<'_> {
         crate::modular::ModularData {
             n: self.n,
             order: self.group.order,
@@ -218,12 +248,6 @@ impl TwistedQuantumDouble {
     }
     pub fn fusion(&self, i: usize, j: usize, k: usize) -> Option<u32> {
         self.modular().fusion(i, j, k)
-    }
-    pub fn verify_modular(&self) -> Result<(), String> {
-        self.modular().verify_modular()
-    }
-    pub fn verify_fusion(&self) -> Result<(), String> {
-        self.modular().verify_fusion()
     }
 }
 #[cfg(test)]

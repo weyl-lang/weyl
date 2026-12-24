@@ -1,3 +1,4 @@
+mod syntax_policy;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::process::Command;
 
@@ -12,6 +13,7 @@ struct Metadata {
 
 #[derive(Debug, Deserialize)]
 struct Package {
+    manifest_path: std::path::PathBuf,
     id: String,
     name: String,
     dependencies: Vec<Dependency>,
@@ -35,16 +37,15 @@ fn crate_layer(name: &str) -> Option<u8> {
         // Layer 0 · Atomic foundation (zero internal dependencies)
         "weyl-num" | "weyl-syntax" => Some(0),
         // Layer 1 · Algebraic & topological primitives
-        "weyl-canonical" | "weyl-topo" => Some(1),
+        "weyl-canonical" | "weyl-group" | "weyl-topo" => Some(1),
         // Layer 2 · Type system, representation layer & error lattice
         "weyl-types" | "weyl-rep" => Some(2),
         // Layer 3 · Frontend IR (HIR + SIR)
-        "weyl-hir" => Some(3),
+        "weyl-hir" | "weyl-models" | "weyl-sir" => Some(3),
         // Layer 4 · Symbolic middle-end
         "weyl-cas" | "weyl-series" | "weyl-egraph" => Some(4),
-        // Layer 5 · Numerical backend & independent oracle (+ Phase 2/3 backend stubs)
-        "weyl-tir" | "weyl-oracle" | "weyl-jit-clif" | "weyl-mlir" | "weyl-neural-rt"
-        | "weyl-ffi" | "weyl-tilelang" => Some(5),
+        // Layer 5 · Numerical backend & independent oracle
+        "weyl-tir" | "weyl-oracle" | "weyl-ffi" => Some(5),
         // Layer 6 · Orchestration & CLI driver
         "weyl-mcp" | "weyl-lean" | "weylc" => Some(6),
         _ => None,
@@ -55,21 +56,65 @@ fn crate_layer(name: &str) -> Option<u8> {
 fn intra_layer_allowed(from: &str, to: &str) -> bool {
     matches!(
         (from, to),
-        ("weyl-topo", "weyl-canonical")
+        ("weyl-group", "weyl-canonical")
+            | ("weyl-topo", "weyl-canonical")
+            | ("weyl-hir", "weyl-models")
+            | ("weyl-hir" | "weyl-models", "weyl-sir")
+            | ("weyl-topo", "weyl-group")
             | ("weyl-series", "weyl-cas")
             | ("weyl-oracle", "weyl-tir")
-            | ("weyl-jit-clif", "weyl-tir")
-            | ("weyl-mlir", "weyl-tir")
-            | ("weyl-tilelang", "weyl-tir")
             | ("weyl-ffi", "weyl-tir")
-            | ("weyl-ffi", "weyl-neural-rt")
-            | ("weyl-lean", "weyl-mcp")
             | ("weylc", "weyl-mcp")
             | ("weylc", "weyl-lean")
     )
 }
 
+fn grammar_table(write: bool) -> Result<()> {
+    use std::fmt::Write;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../DESIGN.md");
+    let design = match std::fs::read_to_string(&path) {
+        Err(error) if !write && error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        result => result?,
+    };
+    let (_, appendix) = design.split_once("### B.2 ").context("missing B.2")?;
+    let (_, table) = appendix
+        .split_once("**产生式表**")
+        .context("missing phrase table")?;
+    let (_, body) = table.split_once('\n').context("missing table body")?;
+    let (rows, _) = body.split_once("### B.3 ").context("missing B.3")?;
+    let mut generated = String::from("\n");
+    for (keyword, productions) in weyl_syntax::phrase::grammar() {
+        writeln!(generated, "- `{keyword}`")?;
+        for p in productions {
+            writeln!(generated, "  - `{:?}`：`{}`", p.kind, p.form)?;
+        }
+    }
+    generated.push('\n');
+    if write {
+        let start = design.len() - body.len();
+        let end = start + rows.len();
+        let mut updated = design;
+        updated.replace_range(start..end, &generated);
+        std::fs::write(path, updated)?;
+    } else {
+        let entries = |s: &str| {
+            s.split('`')
+                .skip(1)
+                .step_by(2)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        if entries(rows) != entries(&generated) {
+            bail!(
+                "DESIGN.md B.2 differs from phrase::grammar(). Run cargo run -p xtask -- write-grammar"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn check_layers() -> Result<()> {
+    grammar_table(false)?;
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
     let output = Command::new(cargo)
         .args(["metadata", "--no-deps", "--format-version", "1"])
@@ -98,6 +143,11 @@ fn check_layers() -> Result<()> {
         .collect();
 
     let mut violations = Vec::new();
+    for pkg in &workspace_pkgs {
+        if pkg.name != "weyl-syntax" {
+            syntax_policy::check(pkg.manifest_path.parent().unwrap(), &mut violations)?;
+        }
+    }
 
     // 1. Verify all 18 compiler crates are assigned a layer
     for name in &compiler_names {
@@ -208,22 +258,24 @@ fn check_layers() -> Result<()> {
 
     // 4. Verify oracle isolation: `weyl-oracle` must not depend (directly or transitively)
     //    on `weyl-series` or `weyl-cas` (Invariant 3: verification isolated from derivation).
-    let mut oracle_reachable: BTreeSet<&str> = BTreeSet::new();
-    let mut stack = vec!["weyl-oracle"];
-    while let Some(curr) = stack.pop() {
-        if let Some(deps) = adj.get(curr) {
-            for &d in deps {
-                if oracle_reachable.insert(d) {
-                    stack.push(d);
+    for root in ["weyl-oracle", "weyl-series", "weyl-egraph"] {
+        let mut reachable = BTreeSet::new();
+        let mut stack = vec![root];
+        while let Some(curr) = stack.pop() {
+            for &dep in adj.get(curr).into_iter().flatten() {
+                if reachable.insert(dep) {
+                    stack.push(dep);
                 }
             }
         }
-    }
-    for forbidden in ["weyl-series", "weyl-cas"] {
-        if oracle_reachable.contains(forbidden) {
-            violations.push(format!(
-                "oracle isolation violation: `weyl-oracle` transitively depends on `{forbidden}`"
-            ));
+        for dep in reachable {
+            if dep == "weyl-topo"
+                || (root == "weyl-oracle" && matches!(dep, "weyl-series" | "weyl-cas"))
+            {
+                violations.push(format!(
+                    "isolation violation: `{root}` transitively depends on `{dep}`"
+                ));
+            }
         }
     }
 
@@ -253,6 +305,17 @@ fn check_layers() -> Result<()> {
         }
     }
 
+    // 6. The approximate-derivation path (Schrieffer–Wolff, pCUT, linked clusters, the
+    //    oracle and the back ends) builds on `weyl-group`; the topological-order data
+    //    generators of `weyl-topo` are named only by the crates that read those models.
+    for (&from, deps) in &adj {
+        if deps.contains(&"weyl-topo") && !matches!(from, "weyl-models" | "weyl-lean" | "weylc") {
+            violations.push(format!(
+                "`{from}` depends on `weyl-topo`; the groups, characters and stabilizer formalism it needs are in `weyl-group`"
+            ));
+        }
+    }
+
     if !violations.is_empty() {
         eprintln!("Layer check FAILED ({} violation(s)):", violations.len());
         for v in &violations {
@@ -262,7 +325,7 @@ fn check_layers() -> Result<()> {
     }
 
     println!(
-        "Layer check PASSED: {} compiler crates verified across 7 strict layers (weylc sole bin, weyl-oracle isolated from weyl-cas/weyl-series, weylc reads HIR only).",
+        "Layer check PASSED: {} compiler crates verified across 7 strict layers (weylc sole bin, weyl-oracle isolated from weyl-cas/weyl-series, weylc reads HIR only, weyl-topo isolated from weyl-series/weyl-oracle/weyl-egraph).",
         compiler_names.len()
     );
     Ok(())
@@ -598,9 +661,11 @@ fn bench_gate(update: bool, reference: BenchReference) -> Result<()> {
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    const USAGE: &str = "check-layers | bench-gate [--update | --against <git-ref>]";
+    const USAGE: &str =
+        "check-layers | write-grammar | bench-gate [--update | --against <git-ref>]";
     match args.next().as_deref() {
         Some("check-layers") => check_layers(),
+        Some("write-grammar") => grammar_table(true),
         Some("bench-gate") => match args.next().as_deref() {
             None => bench_gate(false, BenchReference::File),
             Some("--update") => bench_gate(true, BenchReference::File),

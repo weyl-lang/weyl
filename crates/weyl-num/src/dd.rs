@@ -2,9 +2,6 @@
 //! numerical kernels are generic over (matrix elements, vectors, inner
 //! products, the Ritz problem and the final energy differences all run at one precision).
 //!
-//! Nothing in the exact symbolic path uses this module; it serves the ED oracle and the
-//! JIT backend, which must agree on the arithmetic bit for bit.
-//!
 //! A [`Dd`] is an unevaluated sum `hi + lo` with `|lo| ≤ ulp(hi)/2`. The algorithms are the
 //! classical error-free transformations (Knuth's two-sum, the FMA two-product) and the
 //! accurate ("IEEE-style") double-double sum and product of Hida, Li and Bailey.
@@ -133,8 +130,7 @@ impl Dd {
     }
 
     /// The double-double nearest to a rational: exact nearest `hi = q.to_f64()` plus the
-    /// exact nearest `lo = (q - hi).to_f64()` computed from the rational residual, matching
-    /// MLIR's lowering bit-for-bit without truncating intermediate bits.
+    /// exact nearest `lo = (q - hi).to_f64()` computed from the rational residual.
     pub fn from_rational(q: &Rational) -> Self {
         let hi = q.to_f64();
         if !hi.is_finite() || hi == 0.0 {

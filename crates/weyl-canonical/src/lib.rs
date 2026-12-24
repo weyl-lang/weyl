@@ -4,6 +4,7 @@
 pub mod algebra;
 pub mod boson;
 pub mod fermion;
+pub mod finite;
 pub mod opalg;
 pub mod parafermion;
 pub mod pauli;

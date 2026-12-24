@@ -3,9 +3,10 @@
 //! declarations, `for` clauses), so renaming `H`, `ρ`, `k` or a summation index
 //! cannot change what a program means.
 //!
-//! This is a static check over the non-test source of `weyl-hir`: a string literal
-//! that looks like an identifier must not be compared with a name, nor used to look
-//! a name up, unless it is part of the language's own vocabulary.
+//! This is a static check over the non-test source of `weyl-hir`, `weyl-types` and
+//! `weylc`: a string literal that looks like an identifier must not be compared with a
+//! name, matched against one, nor used to look a name up, unless it is part of the
+//! language's own vocabulary.
 
 use std::path::{Path, PathBuf};
 
@@ -15,6 +16,25 @@ use std::path::{Path, PathBuf};
 const VOCABULARY: &[&str] = &[
     "i", "π", "pi", "cos", "sin", "exp", "sw", "or", "of", "in", "to", "by", "per", "tag", "label",
     "sum", "site", "0", "1", "e", "m", "h", "u", "d",
+];
+
+/// Words that only a `match` arm or a comparison in `weyl-types` and `weylc` meets: the
+/// library's states, groups, the twist of a double, point-group operations, momenta, units and functions, the two quantities a dlog-Padé estimate binds, and the conserved charges
+/// every quadratic fermion operator has.
+const LIBRARY: &[&str] = &[
+    "vac", "GS", "Ω", "ω", "x_c", "zν", "N", "Sᶻ", "Z2", "Z₂", "ℤ₂", "ℤ_2", "ℤ", "z", "x", "y",
+    "X", "Y", "Z", "Γ", "G", "Gamma", "½", "sites", "edges", "cells", "gauge", "dual", "stack",
+    "local", "exact", "E", "P", "I", "C3z", "3z", "C6z", "6z", "C2z", "2z", "C2x", "2x", "C2p",
+    "C2y", "2y", "C4z", "4z", "C2xy", "C3", "C3111", "mx", "my", "mz", "mxy", "Ts", "Tr", "ℏ",
+    "eV", "meV", "μeV", "µeV", "ueV", "rad", "deg", "hbar", "h_bar", "c", "q_e", "k_B", "kB",
+    "k_b", "log", "tan", "sinh", "cosh",
+];
+
+/// Words only `weylc` meets: the library's gates and modular data, and the host
+/// interface's backends, modes, verdicts and JSON keys.
+const HOST: &[&str] = &[
+    "alt", "S", "T", "F", "H", "CNOT", "query", "grid", "ok", "pass", "fail", "done", "weyl",
+    "ping", "limit", "file", "error", "rule", "node", "id", "name", "f64", "none",
 ];
 
 /// Functions whose string argument is a user-level name.
@@ -27,6 +47,10 @@ const LOOKUPS: &[&str] = &[
     "band_structures.get(",
     "real_space_hoppings.get(",
     "indexed_fermions.get(",
+    ".get(",
+    ".contains_key(",
+    ".contains(",
+    ".remove(",
 ];
 
 fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -57,13 +81,13 @@ fn literals(line: &str) -> Vec<(usize, usize, &str)> {
 
 fn identifier_like(text: &str) -> bool {
     !text.is_empty()
-        && text.chars().count() <= 4
+        && text.chars().count() <= 5
         && text
             .chars()
             .all(|c| c.is_alphanumeric() || "₀₁₂₃₄₅₆₇₈₉ᶻˣʸ′_∂".contains(c))
 }
 
-fn violations(source: &str) -> Vec<(usize, String)> {
+fn violations(source: &str, vocabulary: &[&[&str]]) -> Vec<(usize, String)> {
     let code = source.split("#[cfg(test)]").next().unwrap_or(source);
     let mut out = Vec::new();
     for (n, line) in code.lines().enumerate() {
@@ -72,7 +96,7 @@ fn violations(source: &str) -> Vec<(usize, String)> {
             continue;
         }
         for (start, end, text) in literals(line) {
-            if !identifier_like(text) || VOCABULARY.contains(&text) {
+            if !identifier_like(text) || vocabulary.iter().any(|words| words.contains(&text)) {
                 continue;
             }
             let before = line[..start].trim_end();
@@ -86,8 +110,13 @@ fn violations(source: &str) -> Vec<(usize, String)> {
                     .rfind(f)
                     .is_some_and(|at| !line[at + f.len()..start].contains(')'))
             });
-            if compared || looked_up {
+            let matched = after.starts_with("=>")
+                || after.starts_with('|')
+                || before.ends_with('|')
+                || before.contains("matches!(");
+            if compared || looked_up || matched {
                 out.push((n + 1, line.trim().to_owned()));
+                break;
             }
         }
     }
@@ -96,19 +125,25 @@ fn violations(source: &str) -> Vec<(usize, String)> {
 
 #[test]
 fn elaborator_never_branches_on_identifier_spelling() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    sources(&root, &mut files);
-    files.sort();
-    let found: Vec<String> = files
-        .iter()
-        .flat_map(|path| {
-            let source = std::fs::read_to_string(path).unwrap();
-            violations(&source)
-                .into_iter()
-                .map(move |(line, text)| format!("{}:{line}: {text}", path.display()))
-        })
-        .collect();
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut found = Vec::new();
+    for (name, vocabulary) in [
+        ("weyl-hir", &[VOCABULARY, LIBRARY][..]),
+        ("weyl-sir", &[VOCABULARY, LIBRARY][..]),
+        ("weyl-models", &[VOCABULARY, LIBRARY][..]),
+        ("weyl-types", &[VOCABULARY, LIBRARY][..]),
+        ("weylc", &[VOCABULARY, LIBRARY, HOST][..]),
+    ] {
+        let mut files = Vec::new();
+        sources(&crates.join(name).join("src"), &mut files);
+        files.sort();
+        for path in files {
+            let source = std::fs::read_to_string(&path).unwrap();
+            for (line, text) in violations(&source, vocabulary) {
+                found.push(format!("{}:{line}: {text}", path.display()));
+            }
+        }
+    }
     assert!(
         found.is_empty(),
         "user identifiers spelled out in the elaborator:\n{}",
@@ -123,14 +158,21 @@ fn the_check_catches_spelled_identifiers() {
         r#"if name == "H" {"#,
         r#"if "ρ" != state {"#,
         r#"self.module.symbols.get("Λ")"#,
+        r#"if let Some(&node) = produced_by.get("H_eff") {"#,
+        r#""H₀" => unperturbed(hir),"#,
+        r#""H₁" | "K" => true,"#,
+        r#"if matches!(name.as_str(), "ρ") {"#,
     ] {
-        assert_eq!(violations(bad).len(), 1, "{bad}");
+        assert_eq!(violations(bad, &[VOCABULARY, LIBRARY]).len(), 1, "{bad}");
     }
     for fine in [
         r#"if name == "i" && self.module.symbols.get("i").is_none() {"#,
         r#"let s = format!("{name} == H");"#,
         r#"let x = "electric current";"#,
     ] {
-        assert!(violations(fine).is_empty(), "{fine}");
+        assert!(
+            violations(fine, &[VOCABULARY, LIBRARY]).is_empty(),
+            "{fine}"
+        );
     }
 }

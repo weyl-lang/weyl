@@ -1,4 +1,5 @@
-import WeylLib.DoubleRigid
+import WeylLib.Split
+import WeylLib.DoubleCategory
 
 namespace WeylLib.Topo.DoubleRep
 
@@ -25,12 +26,6 @@ def incl (h : X.data.Stable U) : subrep h ⟶ X :=
 def cut (h : X.data.Stable U) (f : Y ⟶ X) (into : ∀ x, lin f x ∈ U) : Y ⟶ subrep h :=
   ⟨(lin f).codRestrict U into,fun a x => Subtype.ext (f.property.1 a x),
     fun t x => Subtype.ext (f.property.2 t x)⟩
-
-theorem mono_of_injective (f : X ⟶ Y) (h : Function.Injective (lin f)) : Mono f where
-  right_cancellation _ _ e := hom_ext fun x => h (congrArg (fun m => lin m x) e)
-
-instance (h : X.data.Stable U) : Mono (incl h) :=
-  mono_of_injective _ Subtype.val_injective
 
 theorem retract (h : X.data.Stable U) : ∃ r : X ⟶ subrep h, incl h ≫ r = 𝟙 _ := by
   obtain ⟨p,hp,fix,grade,act⟩ := X.data.equivariant_projection h
@@ -91,62 +86,6 @@ theorem splitEnd (p : X ⟶ X) (h : p ≫ p = p) :
   rintro ⟨_,x,rfl⟩
   exact Subtype.ext (congrArg (fun m => lin m x) h)
 
-theorem injective (f : X ⟶ Y) [Mono f] : Function.Injective (lin f) := by
-  obtain ⟨g,h⟩ := inverse f
-  have e : f ≫ g = 𝟙 _ := (cancel_mono f).mp (by rw [Category.assoc,h,Category.id_comp])
-  exact Function.LeftInverse.injective (g := lin g) (fun x => congrArg (fun m => lin m x) e)
-
-instance : HasKernels (DoubleRep G) where
-  has_limit f := by
-    let i := incl (stableKer f)
-    have e : i ≫ f = 0 := hom_ext fun x => x.property
-    refine ⟨⟨KernelFork.ofι i e,KernelFork.IsLimit.ofι' i e ?_⟩⟩
-    intro W k hk
-    exact ⟨cut (stableKer f) k (fun x => LinearMap.mem_ker.mpr
-      (congrArg (fun m => lin m x) hk)),rfl⟩
-
-instance : HasCokernels (DoubleRep G) where
-  has_colimit {X Y} f := by
-    obtain ⟨g,h⟩ := inverse f
-    let p := 𝟙 Y - g ≫ f
-    have annih : f ≫ p = 0 := by simp [p,Preadditive.comp_sub,h]
-    have idem : p ≫ p = p := by
-      rw [show p = 𝟙 Y - g ≫ f from rfl,Preadditive.sub_comp,Category.id_comp,
-        Category.assoc,show f ≫ (𝟙 Y - g ≫ f) = 0 from annih,comp_zero,sub_zero]
-    obtain ⟨T,i,r,ir,ri⟩ := splitEnd p idem
-    have : Epi r := by
-      constructor
-      intro W a b eq
-      simpa only [← Category.assoc,ir,Category.id_comp] using congrArg (i ≫ ·) eq
-    have e : f ≫ r = 0 := by
-      calc
-        _ = f ≫ (r ≫ i) ≫ r := by rw [Category.assoc r,ir,Category.comp_id]
-        _ = 0 := by rw [ri,← Category.assoc,annih,zero_comp]
-    refine ⟨⟨CokernelCofork.ofπ r e,CokernelCofork.IsColimit.ofπ' r e ?_⟩⟩
-    intro W k hk
-    refine ⟨i ≫ k,?_⟩
-    rw [← Category.assoc,ri,show p = 𝟙 Y - g ≫ f from rfl,Preadditive.sub_comp,
-      Category.id_comp,Category.assoc,hk,comp_zero,sub_zero]
-
-instance : IsNormalMonoCategory (DoubleRep G) where
-  normalMonoOfMono {X Y} f _ := by
-    obtain ⟨g,h⟩ := inverse f
-    have e : f ≫ (𝟙 Y - g ≫ f) = 0 := by rw [Preadditive.comp_sub,Category.comp_id,h,sub_self]
-    refine ⟨⟨Y,_,e,KernelFork.IsLimit.ofι' f e ?_⟩⟩
-    intro W k hk
-    rw [Preadditive.comp_sub,Category.comp_id,sub_eq_zero] at hk
-    exact ⟨k ≫ g,(Category.assoc _ _ _).trans hk.symm⟩
-
-instance : IsNormalEpiCategory (DoubleRep G) where
-  normalEpiOfEpi {X Y} f _ := by
-    obtain ⟨g,h⟩ := inverse f
-    have e : (𝟙 X - f ≫ g) ≫ f = 0 := by
-      rw [Preadditive.sub_comp,Category.id_comp,Category.assoc,h,sub_self]
-    refine ⟨⟨X,_,e,CokernelCofork.IsColimit.ofπ' f e ?_⟩⟩
-    intro W k hk
-    rw [Preadditive.sub_comp,Category.id_comp,Category.assoc,sub_eq_zero] at hk
-    exact ⟨g ≫ k,hk.symm⟩
-
 variable {I : Type} [Fintype I] [DecidableEq I] (F : I → DoubleRep G)
 
 abbrev direct : DoubleRep G where
@@ -206,7 +145,7 @@ theorem total : ∑ i, (cone F).π i ≫ (cone F).ι i = 𝟙 (cone F).pt := by
 instance : HasFiniteBiproducts (DoubleRep G) where
   out _ := ⟨fun f => hasBiproduct_of_total (cone f) (total f)⟩
 
-instance : Abelian (DoubleRep G) where
+instance : Abelian (DoubleRep G) := Split.abelian inverse splitEnd
 
 end
 end WeylLib.Topo.DoubleRep

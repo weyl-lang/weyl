@@ -1,0 +1,18 @@
+[package]
+name = "weyl-sir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rustc-hash.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+smallvec.workspace = true
+smol_str.workspace = true
+weyl-canonical = { path = "../weyl-canonical" }
+weyl-num = { path = "../weyl-num" }
+weyl-rep = { path = "../weyl-rep" }
+weyl-syntax = { path = "../weyl-syntax" }
+weyl-types = { path = "../weyl-types" }
+

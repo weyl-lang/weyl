@@ -21,9 +21,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
 use smol_str::SmolStr;
-use weyl_hir::SirModel;
-use weyl_hir::lattice::{Extent, Lattice};
 use weyl_num::Rational;
+use weyl_sir::SirModel;
+use weyl_sir::lattice::{Extent, Lattice};
 
 use crate::ed::{
     BlockHamiltonian, LanczosOpts, Momentum, MomentumBasis, Reference, Sector, lowest_eigenvalue,
@@ -442,4 +442,178 @@ pub(crate) fn claim_document(
         &points,
         extra,
     )
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SwSector {
+    pub particles: Option<usize>,
+    pub levels: usize,
+    pub boson_cutoff: Option<u32>,
+}
+
+fn sw_terms(terms: &[weyl_sir::FermiTerm]) -> Vec<Value> {
+    terms
+        .iter()
+        .map(|term| {
+            json!({
+                "re":term.re.to_string(),"im":term.im.to_string(),
+                "create":term.create,"annihilate":term.annihilate,
+                "spin":term.spin,"bose":term.bose
+            })
+        })
+        .collect()
+}
+
+pub fn export_sw(
+    model: &weyl_sir::FermiSwModel,
+    effective: &weyl_sir::EffectiveHamiltonian,
+    at: &BTreeMap<SmolStr, Rational>,
+    sector: SwSector,
+) -> Result<Value, String> {
+    let vars = &effective.vars;
+    if model.lattice.is_some()
+        || effective.cell.is_some()
+        || model.modes != effective.modes
+        || model.spins != effective.spins
+        || model.bose_modes != effective.bose_modes
+        || model.perturbations.iter().map(|(v, _)| v).ne(vars.iter())
+    {
+        return Err(
+            "SW export needs a finite cluster and its matching effective Hamiltonian".into(),
+        );
+    }
+    if sector.levels == 0
+        || sector
+            .particles
+            .is_some_and(|n| model.modes.is_empty() || n > model.modes.len())
+    {
+        return Err("invalid SW level count or particle sector".into());
+    }
+    if model.bose_modes.is_empty() != sector.boson_cutoff.is_none()
+        || sector.boson_cutoff == Some(0)
+    {
+        return Err(
+            "specify a positive --boson-cutoff exactly for clusters with boson modes".into(),
+        );
+    }
+    if !at.is_empty() && (at.len() != vars.len() || vars.iter().any(|v| !at.contains_key(v))) {
+        return Err(format!(
+            "--at must assign every SW parameter: {}",
+            vars.join(", ")
+        ));
+    }
+    let ts = crate::protocol::default_t_values();
+    let scale = ts.last().unwrap().inv().map_err(|e| e.to_string())?;
+    let ray: Vec<_> = vars
+        .iter()
+        .map(|v| at.get(v).map_or_else(Rational::one, |x| x * &scale))
+        .collect();
+    if ray.iter().all(Rational::is_zero) {
+        return Err("SW comparison needs a nonzero ray".into());
+    }
+    let mut bare = Vec::new();
+    for (i, (_, terms)) in model.perturbations.iter().enumerate() {
+        let mut powers = vec![0; vars.len()];
+        powers[i] = 1;
+        bare.push(json!([powers, sw_terms(terms)]));
+    }
+    let blocks = |series: &[(Vec<u8>, Vec<weyl_sir::FermiTerm>)]| {
+        series
+            .iter()
+            .map(|(powers, terms)| json!([powers, sw_terms(terms)]))
+            .collect::<Vec<_>>()
+    };
+    bare.extend(blocks(&model.higher));
+    Ok(json!({
+        "schema":"weyl.sw-ed-model","name":model.name,"order":effective.order,
+        "geometry":model.geometry,"modes":model.modes,"spins":model.spins,"physical":model.physical,
+        "bosons":model.bose_modes,"boson_cutoff":sector.boson_cutoff,
+        "particles":sector.particles,"levels":sector.levels,
+        "variables":vars,"ray":ray.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "points":ts.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "h0":sw_terms(&model.h0),"bare":bare,"effective":blocks(&effective.terms)
+    }))
+}
+
+#[derive(serde::Deserialize)]
+struct SwEnergies {
+    model: Value,
+    dimension: usize,
+    spectra: Vec<SwSample>,
+}
+
+#[derive(serde::Deserialize)]
+struct SwSample {
+    t: String,
+    bare: Vec<[f64; 2]>,
+    effective: Vec<[f64; 2]>,
+}
+
+pub fn check_sw_energies(
+    model: &Value,
+    result: &[u8],
+) -> Result<Vec<crate::protocol::RayOutcome>, String> {
+    let data: SwEnergies = serde_json::from_slice(result).map_err(|e| e.to_string())?;
+    if data.model != *model {
+        return Err("QuSpin returned energies for a different SW model".into());
+    }
+    let levels = model["levels"].as_u64().ok_or("missing level count")? as usize;
+    let order = u32::try_from(model["order"].as_u64().ok_or("missing SW order")?)
+        .map_err(|e| e.to_string())?;
+    let ray = model["ray"]
+        .as_array()
+        .ok_or("missing SW ray")?
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .and_then(|s| s.parse::<Rational>().ok())
+                .ok_or("invalid SW ray")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let ts = crate::protocol::default_t_values();
+    if data.spectra.len() != ts.len() || data.dimension < levels {
+        return Err("incomplete QuSpin spectrum".into());
+    }
+    let mut residuals = vec![Vec::new(); levels];
+    for (sample, t) in data.spectra.iter().zip(ts) {
+        if sample.t != t.to_string() {
+            return Err("QuSpin parameter points do not match".into());
+        }
+        for spectrum in [&sample.bare, &sample.effective] {
+            if spectrum.len() != levels
+                || spectrum
+                    .iter()
+                    .any(|[v, e]| !v.is_finite() || !e.is_finite() || *e < 0.)
+                || spectrum.windows(2).any(|w| w[0][0] > w[1][0])
+            {
+                return Err("invalid ordered QuSpin eigenvalues or residual norms".into());
+            }
+        }
+        for (i, row) in residuals.iter_mut().enumerate() {
+            let [a, ea] = sample.bare[i];
+            let [b, eb] = sample.effective[i];
+            row.push((
+                t.to_f64(),
+                a - b,
+                ea + eb + f64::EPSILON * (a.abs() + b.abs()),
+            ));
+        }
+    }
+    Ok(residuals
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let mut outcome =
+                crate::protocol::judge_residuals(&format!("SW level {i}"), &ray, order, None, r);
+            if !model["boson_cutoff"].is_null() {
+                outcome.status = crate::protocol::RayStatus::Inconclusive;
+                outcome.first_bad_order = None;
+                outcome.note = format!(
+                    "finite boson cutoff {} without a truncation bound",
+                    model["boson_cutoff"]
+                );
+            }
+            outcome
+        })
+        .collect())
 }

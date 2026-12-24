@@ -4,19 +4,22 @@
 //! and translates `expand`, `estimate`, and `compare` declarations into a topologically
 //! ordered [`DeriveGraph`].
 
+use std::collections::BTreeMap;
+
 use rustc_hash::FxHashMap;
 use serde_json::json;
 use smol_str::SmolStr;
+use weyl_group::AnyonTheory;
 use weyl_num::Rational;
-use weyl_topo::AnyonTheory;
-use weyl_types::{Err, GradeSet, Herm, RegionClassId, Ty, Typed};
+use weyl_types::{Err, GradeSet, Herm, RegionClassId, Ty};
 
 use crate::elaborate::get_op_ty;
-use crate::hir::{DomainExpr, Expr, ExprId, GivenIdentity, HirModule, Item};
+use crate::hir::{DefinitionForm, DomainExpr, Expr, ExprId, GivenIdentity, HirModule, Item};
 use crate::query::{self, HamTerm};
 use crate::sir::{
     BoundarySpec, DeriveGraph, Geometry, LocalFactor, LocalOp, NodeId, NodeState, OrbitSpec,
-    ParamPoly, PassNode, SirModel, TermTags, TermTemplate, TopoData, ValueKind,
+    ParamPoly, PassNode, SirModel, TermTags, TermTemplate, TopoData, ValueKind, poly_scale,
+    poly_sub,
 };
 
 /// Lower a specific `expand <expand_name> ≔ … of H around H₀` declaration to its own
@@ -112,6 +115,21 @@ fn lower_sir_model(hir: &HirModule, expand_name: Option<&str>) -> SirModel {
         push_templates(hir, term, override_coeff, false, &dq, &mut terms);
     }
 
+    let units: Vec<&SmolStr> = hir
+        .items
+        .iter()
+        .filter_map(|(_, item)| match item {
+            Item::Units(u) => Some(u.names.iter()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    if !units.is_empty() {
+        for t in &mut terms {
+            t.coeff = in_units(&t.coeff, &units);
+        }
+    }
+
     // Fermion terms have no Pauli template; their model is `SirModel::fermi`.
     if !hir.sw_models.is_empty() {
         terms.retain(|t| !t.local.factors.is_empty());
@@ -164,7 +182,7 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
                     .unwrap_or_else(|| Err::perturbative(exp.primary_trunc.clone()));
                 // A Schrieffer–Wolff expansion runs on the fermion cluster model the
                 // elaborator built; it has no pCUT coefficient table and no cluster sum.
-                if exp.method == crate::hir::ExpansionMethod::Sw {
+                if exp.method == crate::hir::ExpansionMethod::SchriefferWolff {
                     let Some(model) = hir.sw_models.iter().find(|m| m.name == exp.name) else {
                         continue;
                     };
@@ -214,12 +232,23 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
                 produced_by.insert(exp.name.clone(), eval_node);
             }
             Item::Define(d) => {
-                // Track derived observables like `e₀`, `ω`, `Δ` that depend on `H_eff`
-                if let Some(&eff_node) = produced_by.get("H_eff")
-                    && let Some(Typed { err, .. }) = hir.types.get_item(item_id)
-                    && !err.is_exact()
-                {
-                    produced_by.insert(d.name.clone(), eff_node);
+                // A definition is produced by the latest derivation step among the names
+                // it reads: the expansion a dispersion is taken of, an estimate it uses.
+                let mut read = std::collections::BTreeSet::new();
+                query::collect_refs(hir, d.body, &mut read);
+                match &d.form {
+                    DefinitionForm::Dispersion { of } | DefinitionForm::Weight { of, .. } => {
+                        read.insert(of.clone());
+                    }
+                    _ => {}
+                }
+                let source = read
+                    .iter()
+                    .filter_map(|name| produced_by.get(name).copied())
+                    .filter(|node| *node != model_node)
+                    .max();
+                if let Some(source) = source {
+                    produced_by.insert(d.name.clone(), source);
                 }
             }
             Item::Estimate(est) => {
@@ -254,14 +283,51 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
                     out_err,
                     state: NodeState::Pending,
                 });
-                let src_node = produced_by
-                    .get(&est.source)
-                    .or_else(|| produced_by.get("H_eff"))
-                    .copied()
-                    .unwrap_or(model_node);
+                let src_node = produced_by.get(&est.source).copied().unwrap_or(model_node);
                 graph.add_edge(src_node, est_node, ValueKind::Series);
                 for t in names {
                     produced_by.insert(t, est_node);
+                }
+            }
+            Item::Infer(infer) => {
+                let names = infer.qualified_targets();
+                let mut params = json!({
+                    "target": infer.source,
+                    "targets": infer.targets,
+                    "order": infer.order,
+                    "column": infer.column,
+                    "dataset": infer.dataset,
+                    "sigmas": infer.sigmas,
+                    "label": infer.label(),
+                    "at": infer
+                        .at
+                        .iter()
+                        .map(|(n, v)| json!([n, v.to_string()]))
+                        .collect::<Vec<_>>(),
+                });
+                if let Some((file, columns)) = dataset_of(hir, &infer.dataset) {
+                    params["file"] = json!(file);
+                    params["columns"] = json!(columns);
+                    data_scales(hir, &mut params);
+                }
+                let node = graph.add_node(PassNode {
+                    pass: SmolStr::new("infer.least_squares"),
+                    label: SmolStr::new(format!("{} @ {}", infer.targets.join(","), infer.label())),
+                    params,
+                    out_err: names
+                        .first()
+                        .and_then(|t| hir.types.named_types.get(t))
+                        .map(|t| t.err.clone())
+                        .unwrap_or_else(Err::exact),
+                    state: NodeState::Pending,
+                });
+                let src_node = produced_by
+                    .get(&infer.source)
+                    .copied()
+                    .unwrap_or(model_node);
+                graph.add_edge(src_node, node, ValueKind::Series);
+                for t in names {
+                    produced_by.insert(t, node);
                 }
             }
             Item::Require(req) => match &req.kind {
@@ -323,6 +389,8 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
                     }
                     Reference::ExactDiagonalization(_) => "oracle.ed",
                     Reference::ExactSpectrum | Reference::Method { .. } => "oracle.check",
+                    Reference::Data { rival: None, .. } => "compare.data",
+                    Reference::Data { .. } => "compare.models",
                 };
                 let mut params = json!({
                     "target": cmp.target,
@@ -364,6 +432,34 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
                         params["zero_couplings"] = json!(zero_couplings);
                     }
                     Reference::Method { at, .. } => params["at"] = pairs(at),
+                    Reference::Data {
+                        column,
+                        dataset,
+                        at,
+                        sigmas,
+                        rival,
+                        estimated,
+                    } => {
+                        params["estimated"] = json!(
+                            estimated
+                                .iter()
+                                .map(|e| json!([e.parameter, e.estimate]))
+                                .collect::<Vec<_>>()
+                        );
+                        if let Some(rival) = rival {
+                            params["rival"] = json!(rival.target);
+                            params["rival_order"] = json!(rival.order);
+                        }
+                        params["at"] = pairs(at);
+                        params["column"] = json!(column);
+                        params["dataset"] = json!(dataset);
+                        params["sigmas"] = json!(sigmas);
+                        if let Some((file, columns)) = dataset_of(hir, dataset) {
+                            params["file"] = json!(file);
+                            params["columns"] = json!(columns);
+                            data_scales(hir, &mut params);
+                        }
+                    }
                 }
                 let cmp_node = graph.add_node(PassNode {
                     pass: SmolStr::new(pass_name),
@@ -375,19 +471,32 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
                 let src_node = produced_by.get(&cmp.target).copied().unwrap_or(model_node);
                 graph.add_edge(model_node, cmp_node, ValueKind::Model);
                 graph.add_edge(src_node, cmp_node, ValueKind::EffectiveOp);
+                if let Reference::Data {
+                    rival: Some(rival), ..
+                } = &cmp.reference
+                    && let Some(rival_node) = produced_by.get(&rival.target)
+                    && *rival_node != src_node
+                {
+                    graph.add_edge(*rival_node, cmp_node, ValueKind::Series);
+                }
+                if let Reference::Data { estimated, .. } = &cmp.reference {
+                    for e in estimated {
+                        if let Some(source) = produced_by.get(&e.estimate) {
+                            graph.add_edge(*source, cmp_node, ValueKind::Series);
+                        }
+                    }
+                }
             }
             _ => {}
         }
     }
 
-    if hir
-        .exprs
-        .iter()
-        .any(|(_, e)| matches!(e, Expr::Call { callee, .. } if callee == "spin_exchange"))
-    {
+    if hir.exprs.iter().any(
+        |(_, e)| matches!(e, Expr::Call { callee, .. } if crate::hir::is_spin_coefficient(callee)),
+    ) {
         let node = graph.add_node(PassNode {
             pass: "sw.observables".into(),
-            label: "spin exchange coefficients".into(),
+            label: "spin coupling coefficients".into(),
             params: json!({}),
             out_err: Err::exact(),
             state: NodeState::Pending,
@@ -401,29 +510,20 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
     (model, graph)
 }
 
-fn poly_sub(a: &ParamPoly, b: &ParamPoly) -> ParamPoly {
-    let mut map: std::collections::BTreeMap<std::collections::BTreeMap<SmolStr, u32>, Rational> =
-        std::collections::BTreeMap::new();
-    for (m, c) in &a.terms {
-        let slot = map.entry(m.clone()).or_insert_with(Rational::zero);
-        *slot = slot.clone() + c.clone();
-    }
-    for (m, c) in &b.terms {
-        let slot = map.entry(m.clone()).or_insert_with(Rational::zero);
-        *slot = slot.clone() - c.clone();
-    }
-    ParamPoly {
-        terms: map.into_iter().filter(|(_, c)| !c.is_zero()).collect(),
-    }
-}
-
-fn poly_neg(p: &ParamPoly) -> ParamPoly {
-    ParamPoly {
-        terms: p
-            .terms
+/// `p` with every quantity chosen as a unit set to one.
+fn in_units(p: &ParamPoly, units: &[&SmolStr]) -> ParamPoly {
+    let mut merged: BTreeMap<BTreeMap<SmolStr, u32>, Rational> = BTreeMap::new();
+    for (mono, c) in &p.terms {
+        let mono: BTreeMap<SmolStr, u32> = mono
             .iter()
-            .map(|(m, c)| (m.clone(), -c.clone()))
-            .collect(),
+            .filter(|(v, _)| !units.contains(v))
+            .map(|(v, e)| (v.clone(), *e))
+            .collect();
+        let slot = merged.entry(mono).or_insert_with(Rational::zero);
+        *slot = &*slot + c;
+    }
+    ParamPoly {
+        terms: merged.into_iter().filter(|(_, c)| !c.is_zero()).collect(),
     }
 }
 
@@ -525,7 +625,7 @@ fn split_hamiltonian_for(
                         remaining[pos].2 = Some(diff);
                     }
                 } else {
-                    remaining.push((u.clone(), u_key, Some(poly_neg(&u_p))));
+                    remaining.push((u.clone(), u_key, Some(poly_scale(&u_p, -1))));
                 }
             } else if let Some(pos) = remaining.iter().position(|(t, t_key, _)| {
                 *t_key == u_key
@@ -625,59 +725,26 @@ fn push_templates(
         (ints, sym)
     };
 
-    // (region, grade) placements: every region template of a family, or the term's own grade.
-    let family = match &hir.exprs[term.body] {
-        Expr::Ref { name, .. } => query::family(hir, name),
-        _ => None,
-    };
+    let query::TransitionTemplates {
+        family,
+        domain,
+        placements,
+    } = query::transition_templates(hir, term);
     let mut imaginary_pauli = false;
-    if family.is_none()
-        && let Some((phase, _)) = query::pauli_expr_phase(hir, term.body)
-    {
+    if !family && let Some((phase, _)) = query::pauli_expr_phase(hir, term.body) {
         match phase {
             weyl_canonical::Phase::One => {}
-            weyl_canonical::Phase::MinusOne => coeff = poly_neg(&coeff),
+            weyl_canonical::Phase::MinusOne => coeff = poly_scale(&coeff, -1),
             weyl_canonical::Phase::I | weyl_canonical::Phase::MinusI => {
                 imaginary_pauli = true;
             }
         }
     }
-    let domain = term
-        .domain
-        .clone()
-        .or_else(|| family.and_then(|f| family_domain(hir, &f.base)));
-    let placements: Vec<(RegionClassId, Option<weyl_types::PauliGrade>)> = match family {
-        Some(fam) => {
-            let filter_region = match &term.domain {
-                Some(DomainExpr::Cells(b)) => hir.lattice.region_of(b),
-                _ => None,
-            };
-            fam.templates
-                .iter()
-                .filter(|(region, _)| filter_region.is_none_or(|r| **region == r))
-                .map(|(region, grade)| (*region, Some(grade.clone())))
-                .collect()
-        }
-        None => {
-            let region = match &domain {
-                Some(DomainExpr::Cells(b)) => hir.lattice.region_of(b),
-                _ => None,
-            }
-            .or(op_ty.as_ref().map(|o| o.supp.region))
-            .unwrap_or(RegionClassId(0));
-            let grade = op_ty.as_ref().and_then(|o| match &o.reps.pauli {
-                GradeSet::Single(g) => Some(g.clone()),
-                GradeSet::Mixed(_) => None,
-            });
-            vec![(region, grade)]
-        }
-    };
-
     for (region, grade) in placements {
         // Never lower an unexpanded mixed Pauli grade (e.g. `(X_a + Z_a) Z_b`) or a product
         // containing an additive sum (e.g. `(X_a + X_a) Z_b`) silently as a unit/identity term.
         let is_unexpanded = imaginary_pauli
-            || (family.is_none()
+            || (!family
                 && (op_ty
                     .as_ref()
                     .is_some_and(|o| matches!(o.reps.pauli, GradeSet::Mixed(_)))
@@ -733,10 +800,41 @@ fn push_templates(
     }
 }
 
-/// Domain of the `for` clause of the definition named `base`.
-fn family_domain(hir: &HirModule, base: &str) -> Option<DomainExpr> {
+fn data_scales(hir: &HirModule, params: &mut serde_json::Value) {
+    let mut units = Vec::new();
+    let mut spreads = BTreeMap::new();
+    for (_, item) in hir.items.iter() {
+        match item {
+            Item::Units(u) => units.extend(&u.names),
+            Item::Given(g) => {
+                let spread = match &g.identity {
+                    crate::hir::GivenIdentity::SmallParameter(Some(s)) => s,
+                    crate::hir::GivenIdentity::Physical {
+                        uncertainty: Some(u),
+                        ..
+                    } => &u.spread,
+                    _ => continue,
+                };
+                for name in &g.names {
+                    spreads.insert(name, spread);
+                }
+            }
+            _ => {}
+        }
+    }
+    params["units"] = json!(units);
+    params["spreads"] = json!(spreads);
+}
+
+fn dataset_of<'a>(
+    hir: &'a HirModule,
+    name: &SmolStr,
+) -> Option<(&'a SmolStr, &'a Vec<crate::hir::DataColumn>)> {
     hir.items.iter().find_map(|(_, item)| match item {
-        Item::Define(d) if d.name == base => d.domain.clone(),
+        Item::Given(given) if given.names.contains(name) => match &given.identity {
+            crate::hir::GivenIdentity::Dataset { file, columns } => Some((file, columns)),
+            _ => None,
+        },
         _ => None,
     })
 }

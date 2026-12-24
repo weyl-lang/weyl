@@ -190,6 +190,15 @@ pub(crate) fn raw_action(
 pub(crate) type GeneratorImages = (SmolStr, bool, Vec<(u32, FermiPoly)>);
 
 impl RawAction {
+    pub(super) fn fields(&self) -> impl Iterator<Item = &SmolStr> {
+        self.generators
+            .iter()
+            .flat_map(|g| &g.maps)
+            .flat_map(|map| {
+                std::iter::once(&map.field).chain(map.image.iter().map(|(_, field, _)| field))
+            })
+    }
+
     /// Put the action on a cluster: `mode(field, site)` numbers the modes (`None` for a
     /// site outside the cluster). Returns the generated group and the generator images.
     pub(crate) fn on_cluster(

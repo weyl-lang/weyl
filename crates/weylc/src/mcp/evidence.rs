@@ -78,10 +78,8 @@ impl Evidence {
                 );
             }
         }
-        let plan = entry.selected_plan.clone().or_else(|| {
-            (entry.action.kind == ActionKind::ScheduleSubmit)
-                .then(|| json!({"targets":entry.action.targets,"plan":entry.action.plan}))
-        });
+        let plan = (entry.action.kind == ActionKind::ScheduleSubmit)
+            .then(|| json!({"targets":entry.action.targets,"plan":entry.action.plan}));
         let plan_hash = plan.map(|p| sha256_hex(p.to_string().as_bytes()));
         let verdicts = run
             .result
@@ -93,9 +91,39 @@ impl Evidence {
         } else {
             None
         };
-        self.runs.push(json!({"run_id":run.run_id,"status":run.result["status"],"result_sha256":run.result_sha256,"selected_plan_sha256":plan_hash,"oracle_verdicts":verdicts,"proof":proof}));
+        let mut record = json!({"run_id":run.run_id,"status":run.result["status"],"result_sha256":run.result_sha256,"selected_plan_sha256":plan_hash,"oracle_verdicts":verdicts,"proof":proof});
+        let files = data_files(&run.result);
+        if !files.is_empty() {
+            record["data_files"] = json!(files);
+        }
+        self.runs.push(record);
     }
     pub(super) fn finish(self, bytes: &[u8]) -> Value {
         json!({"schema":"weyl.evidence","compiler_version":env!("CARGO_PKG_VERSION"),"source_sha256":self.source,"replay_sha256":sha256_hex(bytes),"claims":self.claims,"runs":self.runs,"obligations":{"resolved":self.resolved,"pending":self.pending.into_values().flatten().collect::<Vec<_>>()}})
     }
+}
+
+/// The data files the statements of a result document read, each with its SHA-256:
+/// those of the statements, of their correlations and of the estimates they use.
+fn data_files(result: &Value) -> BTreeMap<String, String> {
+    fn collect(value: &Value, files: &mut BTreeMap<String, String>) {
+        match value {
+            Value::Object(fields) => {
+                if let (Some(file), Some(sha256)) = (
+                    fields.get("file").and_then(Value::as_str),
+                    fields.get("sha256").and_then(Value::as_str),
+                ) {
+                    files.insert(file.to_string(), sha256.to_string());
+                }
+                fields.values().for_each(|v| collect(v, files));
+            }
+            Value::Array(items) => items.iter().for_each(|v| collect(v, files)),
+            _ => {}
+        }
+    }
+    let mut files = BTreeMap::new();
+    for key in ["data_comparisons", "model_comparisons", "inferences"] {
+        collect(&result[key], &mut files);
+    }
+    files
 }

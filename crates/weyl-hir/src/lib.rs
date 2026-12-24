@@ -1,40 +1,37 @@
 //! Frontend dual-layer IR (`HirModule` and `SirModel` / `DeriveGraph`) plus
 //! two-pass type-guided `CST → HIR` elaboration and `HIR → SIR` lowering.
 
-pub mod arena;
-pub mod cohomology_model;
+pub use weyl_sir::{arena, lattice, sir};
 pub mod elaborate;
 pub mod expand_model;
-pub mod gauge_model;
+#[cfg(test)]
+mod geometry;
 pub mod hir;
-pub mod lattice;
 pub mod lower;
 pub mod query;
-pub mod sir;
-pub mod string_net_model;
-pub mod tensor_model;
 
 pub use arena::{Arena, Idx};
-pub use elaborate::{ElaborateResult, elaborate, elaborate_with_scaling_proofs};
+pub use elaborate::{ElaborateResult, Host, elaborate, elaborate_with_host};
 pub use hir::{
     Arithmetic, BoundaryTermination, CheckDecl, ClaimDecl, ClaimKind, CompIdx, CompareDecl,
     ComparedSector, ConservedSummary, DefineDecl, Diagonalization, DomainExpr, Equation,
-    EstimateDecl, EstimateMethod, ExpandDecl, Expr, ExprId, Fallback, FamilyTemplates,
-    FourierDirection, GivenDecl, GivenIdentity, GroupBinding, GroupRange, HirModule, Item, ItemId,
-    ModuloDecl, ModuloGenerator, ParamKind, PointValue, ProofSource, Reference, RequireDecl,
-    RequireKind, ScalarExpr, SectorValue, SiteExpr, SolveDecl, SpanMap, StateExpr, SymbolInfo,
-    SymbolTable, Term, TheoremClaim, TheoremDecl, TheoremParam, TheoremStep, TheoryMorphism,
-    Threshold, TypeTable, UnitsDecl, VarId,
+    EstimateDecl, EstimateMethod, Estimated, ExpandDecl, Expr, ExprId, Fallback, FamilyTemplates,
+    FourierDirection, GivenDecl, GivenIdentity, GroupBinding, GroupRange, HirModule, InferDecl,
+    Item, ItemId, ModuloDecl, ModuloGenerator, ParamKind, PointValue, ProofSource, Reference,
+    RequireDecl, RequireKind, Rival, ScalarExpr, SectorValue, SiteExpr, SolveDecl, SpanMap,
+    StateExpr, SymbolInfo, SymbolTable, Term, TheoremClaim, TheoremDecl, TheoremParam, TheoremStep,
+    TheoryMorphism, Threshold, TypeTable, UnitsDecl, VarId, is_spin_coefficient,
 };
 pub use lattice::{Extent, IndexError, Lattice, RegionClass, RegionKind, Topology};
 pub use lower::{lower_sir_for_expand, lower_to_sir};
 pub use query::{DeltaQTable, HamTerm, IncrementalDb, QueryStats, Revision, TypeDb};
 pub use sir::{
-    BosePower, BoundarySpec, ClusterGeometry, ClusterSymmetry, CovariantCouplings, DeriveGraph,
-    EffectiveHamiltonian, FermiSwModel, FermiTerm, Geometry, GroundSpaceCouplings, LocalFactor,
-    LocalOp, MixedPoly, MixedWord, NodeId, NodeState, OrbitSpec, ParamPoly, PassNode, ReducedForm,
-    SirModel, SpinRotations, SymmetryGenerator, TermTags, TermTemplate, TopoData, ValueKind,
-    dump_sir, fermi_poly, fermi_terms, format_fermi_terms, mixed_poly, mixed_terms,
+    BosePower, BoundarySpec, CellModes, ClusterGeometry, ClusterSymmetry, CovariantCouplings,
+    DeriveGraph, EffectiveHamiltonian, FermiSwModel, FermiTerm, Geometry, GroundSpaceCouplings,
+    LocalFactor, LocalOp, MixedPoly, MixedWord, NodeId, NodeState, OrbitSpec, ParamPoly, PassNode,
+    ReducedForm, SirModel, SpinPower, SpinRotations, SpinSite, SwLattice, SymmetryGenerator,
+    TermTags, TermTemplate, TopoData, ValueKind, dump_sir, fermi_poly, fermi_terms,
+    format_fermi_terms, mixed_poly, mixed_terms,
 };
 
 #[cfg(test)]
@@ -106,6 +103,115 @@ claim V : Hermitian, local
         assert_eq!(types["P"].ty, Ty::Scalar(ScalarTy::Real));
         assert_eq!(types["Q"].ty, Ty::Scalar(ScalarTy::Real));
         assert_eq!(types["R"].ty, Ty::Scalar(ScalarTy::Complex));
+    }
+
+    #[test]
+    fn identity_multiple_does_not_fabricate_parity_on_untyped_qubits() {
+        let yang_baxter = "\
+given Λ : open chain of 3 sites
+given σ : qubit on vertices(Λ)
+given u, v : real number
+define P ≔ (1 + σˣ_1 σˣ_2 + σʸ_1 σʸ_2 + σᶻ_1 σᶻ_2) / 2
+define Q ≔ (1 + σˣ_1 σˣ_3 + σʸ_1 σʸ_3 + σᶻ_1 σᶻ_3) / 2
+define R ≔ (1 + σˣ_2 σˣ_3 + σʸ_2 σʸ_3 + σᶻ_2 σᶻ_3) / 2
+define A ≔ u + i P
+define B ≔ u + v + i Q
+define C ≔ v + i R
+claim A B C = C B A
+";
+        assert!(codes(yang_baxter).is_empty(), "{}", messages(yang_baxter));
+
+        let complex_on_untyped = "\
+given Λ : open chain of 2 sites
+given σ : qubit on vertices(Λ)
+given 𝒢 : symmetry group with time reversal
+define P ≔ (1 + σˣ_1) / 2
+define F ≔ (1 + i + (1 − i) σˣ_2) / 2
+define B ≔ (P − F P) / 2
+claim B = P (1 − F) / 2
+claim B : invariant under 𝒢
+";
+        assert_eq!(codes(complex_on_untyped), [DiagCode::E0520]);
+
+        let declared_even_on_mixed = "\
+given Λ : open chain of 2 sites
+given σ : qubit on vertices(Λ)
+given c : dimensionless, 𝒯-even
+define F ≔ (1 + i + (1 − i) σˣ_2) / 2
+define A ≔ c − F
+";
+        assert_eq!(codes(declared_even_on_mixed), [DiagCode::E0520]);
+
+        let alias_and_assoc = "\
+given Λ : open chain of 2 sites
+given σ : qubit on vertices(Λ)
+given c : dimensionless, 𝒯-odd
+define one ≔ 1
+define F ≔ (1 + i + (1 − i) σˣ_2) / 2
+define A ≔ one − F
+define B ≔ (1 + σˣ_1) + c
+define C ≔ 1 + (σˣ_1 + c)
+";
+        assert!(
+            codes(alias_and_assoc).is_empty(),
+            "{}",
+            messages(alias_and_assoc)
+        );
+
+        let no_laundering_left = "\
+given Λ : open chain of 2 sites
+given σ : qubit on vertices(Λ)
+given e : dimensionless, 𝒯-even
+given c : dimensionless, 𝒯-odd
+define A ≔ (e + σˣ_1) + c
+";
+        let no_laundering_right = "\
+given Λ : open chain of 2 sites
+given σ : qubit on vertices(Λ)
+given e : dimensionless, 𝒯-even
+given c : dimensionless, 𝒯-odd
+define A ≔ e + (σˣ_1 + c)
+";
+        assert_eq!(codes(no_laundering_left), [DiagCode::E0520]);
+        assert_eq!(codes(no_laundering_right), [DiagCode::E0520]);
+
+        let spin_breaks_t = "\
+given Λ : open chain of 2 sites
+given σ : spin-½ on vertices(Λ)
+given 𝒢 : symmetry group with time reversal
+define two ≔ 2
+define A ≔ 1 + σᶻ_1
+define B ≔ 2 σᶻ_1
+define C ≔ two σᶻ_1
+claim A : invariant under 𝒢
+claim B : invariant under 𝒢
+claim C : invariant under 𝒢
+";
+        assert_eq!(
+            codes(spin_breaks_t),
+            [DiagCode::E0520, DiagCode::E0520, DiagCode::E0520]
+        );
+
+        let unspecified_coupling = "\
+given Λ : open chain of 2 sites
+given σ : spin-½ on vertices(Λ)
+given h : energy
+given J : energy
+define H ≔ − h σᶻ_1 − J σˣ_1 σˣ_2
+";
+        assert!(
+            codes(unspecified_coupling).is_empty(),
+            "{}",
+            messages(unspecified_coupling)
+        );
+
+        let cubic = "\
+given Λ : cubic lattice (lattice constant a : length)
+given t : energy
+define ε(k) ≔ − 2 t (cos(k_x a) + cos(k_y a) + cos(k_z a))
+claim ε : A₁g of Oh
+";
+        assert!(codes(cubic).is_empty(), "{}", messages(cubic));
     }
 
     #[test]
@@ -256,7 +362,7 @@ expand H_eff ≔ pCUT of H around H₀ to O(x¹⁵)
     #[test]
     fn incorrect_band_splitting_is_rejected() {
         let src = ALTERMAGNET.replace("claim  Δ(k) = 2 J(k)", "claim  Δ(k) = J(k)");
-        assert_eq!(codes(&src), [DiagCode::E0340]);
+        assert_eq!(codes(&src), [DiagCode::E0341]);
     }
 
     #[test]
@@ -352,7 +458,7 @@ expand H_eff ≔ pCUT of H around H₀ to O(x¹⁵)
         // Outside the bracket no form decides it, and it is not accepted.
         let outside =
             altermagnet_with("define Q ≔ Σ_k J(k) ⟨c†_{k↑} c_{k↑} − c†_{k↓} c_{k↓}⟩\nclaim  Q = 0");
-        assert_eq!(codes(&outside), [DiagCode::E0340]);
+        assert_eq!(codes(&outside), [DiagCode::E0342]);
     }
 
     #[test]
@@ -432,7 +538,7 @@ expand H_eff ≔ pCUT of H around H₀ to O(x¹⁵)
     #[test]
     fn an_undecided_cluster_invariance_is_not_accepted() {
         let src = hubbard_with("define X ≔ c↑†_1 c↑_1 / t\nclaim X : invariant under 𝒮");
-        assert!(codes(&src).contains(&DiagCode::E0520), "{}", messages(&src));
+        assert!(codes(&src).contains(&DiagCode::E0342), "{}", messages(&src));
     }
 
     /// A Hermitian claim that fails does not make its target the model Hamiltonian.
@@ -486,6 +592,35 @@ expand H_eff ≔ pCUT of H around H₀ to O(x¹⁵)
     fn messages(src: &str) -> String {
         let parsed = parse(src, FileId(0));
         format!("{:?}", elaborate(&parsed.syntax(), FileId(0)).diagnostics)
+    }
+
+    #[test]
+    fn a_scalar_summand_enters_an_operator_sum_as_a_multiple_of_the_identity() {
+        let pauli = |body: &str| {
+            let src = format!(
+                "given Λ : square lattice on a cylinder (circumference L, height W)\n\
+                 given σ : qubit on edges(Λ)\n\
+                 define T ≔ {body} for v ∈ vertices(Λ)\n"
+            );
+            let parsed = parse(&src, FileId(0));
+            let elab = elaborate(&parsed.syntax(), FileId(0));
+            assert_eq!(elab.diagnostics, [], "{body}");
+            let module = elab.module;
+            let body = module
+                .items
+                .iter()
+                .find_map(|(_, item)| match item {
+                    Item::Define(d) if d.name == "T" => Some(d.body),
+                    _ => None,
+                })
+                .unwrap();
+            let op = module.types.get_expr(body).unwrap().ty.as_op().unwrap();
+            let op = module.interner.get_op(op).clone();
+            (op.reps.pauli.elems().count(), op.herm)
+        };
+        assert_eq!(pauli("∏_{l ∋ v} σˣ_l"), (1, weyl_types::Herm::Herm));
+        assert_eq!(pauli("∏_{l ∋ v} σˣ_l + 1"), (2, weyl_types::Herm::Herm));
+        assert_eq!(pauli("1 + ∏_{l ∋ v} σˣ_l"), (2, weyl_types::Herm::Herm));
     }
 
     #[test]
@@ -914,6 +1049,28 @@ define r ≔ 1 / M");
     }
 
     #[test]
+    fn the_derive_graph_does_not_depend_on_the_name_of_an_expansion() {
+        let shape = |source: &str| {
+            let parsed = parse(source, FileId(0));
+            let elab = elaborate(&parsed.syntax(), FileId(0));
+            assert!(elab.diagnostics.is_empty(), "{:?}", elab.diagnostics);
+            let (_, graph) = lower_to_sir(&elab.module);
+            let passes: Vec<_> = graph
+                .nodes
+                .iter()
+                .map(|(id, n)| (id, n.pass.to_string()))
+                .collect();
+            (passes, graph.edges)
+        };
+        let (passes, edges) = shape(TORIC_BENCHMARK);
+        let renamed = shape(&TORIC_BENCHMARK.replace("H_eff", "K"));
+        assert_eq!(renamed, (passes.clone(), edges.clone()));
+        let node = |pass: &str| passes.iter().find(|(_, p)| p == pass).unwrap().0;
+        let (evaluation, estimate) = (node("cluster.eval"), node("series.dlog_pade"));
+        assert!(edges.contains(&(evaluation, estimate, ValueKind::Series)));
+    }
+
+    #[test]
     fn require_gates_are_checked_statically_and_lowered_to_the_derive_graph() {
         let ok = format!(
             "{TORIC_BENCHMARK}\nrequire Δ known to O(x¹¹)\nrequire uncertainty of x_c < 10⁻³ otherwise expand to higher order\n"
@@ -1171,14 +1328,14 @@ claim [sx, sy] = 2 i sz D
             src.replace("claim [sx, sy] = 2 i sz D", "claim [sx, sy] = 2 i sz"),
         ] {
             assert!(
-                check(&broken).iter().any(|d| d.code == DiagCode::E0340),
+                check(&broken).iter().any(|d| d.code == DiagCode::E0341),
                 "a false Majorana identity must be rejected: {broken}"
             );
         }
     }
 
     #[test]
-    fn exact_equality_on_extrapolated_value_triggers_e0330_and_false_comm_triggers_e0340() {
+    fn exact_equality_on_extrapolated_value_triggers_e0330_and_false_comm_triggers_e0341() {
         let src = r#"
 model bad claims
 given Λ : square lattice on a cylinder (circumference L, height W)
@@ -1193,8 +1350,8 @@ claim x_c = 1
         let parsed = parse(src, FileId(0));
         let elab = elaborate(&parsed.syntax(), FileId(0));
         assert!(
-            elab.diagnostics.iter().any(|d| d.code == DiagCode::E0340),
-            "expected E0340 for false commutator claim, got: {:?}",
+            elab.diagnostics.iter().any(|d| d.code == DiagCode::E0341),
+            "expected E0341 for false commutator claim, got: {:?}",
             elab.diagnostics
         );
         assert!(
@@ -1294,15 +1451,18 @@ define E ≔ J + J
                 .is_exact()
         };
 
-        assert!(db.set_scaling_verifier(|_, _| false, "rev-1"));
+        assert!(db.set_host(Host::default(), "rev-1"));
         assert!(!exact(&db));
-        assert!(!db.set_scaling_verifier(|_, _| false, "rev-1"));
+        assert!(!db.set_host(Host::default(), "rev-1"));
         assert!(!exact(&db));
         assert_eq!(db.stats().elaborate_runs, 1);
 
         // The source is unchanged, but the library now proves the cited theorem.
-        assert!(db.set_scaling_verifier(
-            |data, theorem| data == "Critical.Ising" && theorem == "IsingLimit",
+        assert!(db.set_host(
+            Host {
+                verify_scaling: |data, theorem| data == "Critical.Ising" && theorem == "IsingLimit",
+                ..Host::default()
+            },
             "rev-2",
         ));
         assert!(exact(&db));

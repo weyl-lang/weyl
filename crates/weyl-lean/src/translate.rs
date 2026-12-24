@@ -7,7 +7,7 @@
 //! claim, case by case. Every translated statement also comes with a correspondence
 //! table for human review.
 
-use weyl_topo::FinGroup;
+use weyl_group::FinGroup;
 
 use crate::eval::Case;
 use crate::ir::{Claim, GroupTerm, Kind, Prop, Sort, SumTerm, Term, Theorem};
@@ -15,7 +15,7 @@ use crate::ir::{Claim, GroupTerm, Kind, Prop, Sort, SumTerm, Term, Theorem};
 /// The `WeylLib` modules, in the order `WeylLib.lean` imports them. Their sources are
 /// compiled in, so the declaration index below always matches the library this crate
 /// was built with.
-pub const LIBRARY_MODULES: [(&str, &str); 27] = [
+pub const LIBRARY_MODULES: &[(&str, &str)] = &[
     (
         "RibbonDefs",
         include_str!("../../../lean/WeylLib/RibbonDefs.lean"),
@@ -33,6 +33,38 @@ pub const LIBRARY_MODULES: [(&str, &str); 27] = [
     (
         "Twisted",
         include_str!("../../../lean/WeylLib/Twisted.lean"),
+    ),
+    (
+        "TwistedCenter",
+        include_str!("../../../lean/WeylLib/TwistedCenter.lean"),
+    ),
+    (
+        "TwistedFusion",
+        include_str!("../../../lean/WeylLib/TwistedFusion.lean"),
+    ),
+    (
+        "TwistedAction",
+        include_str!("../../../lean/WeylLib/TwistedAction.lean"),
+    ),
+    (
+        "TwistedMaschke",
+        include_str!("../../../lean/WeylLib/TwistedMaschke.lean"),
+    ),
+    (
+        "TwistedSimple",
+        include_str!("../../../lean/WeylLib/TwistedSimple.lean"),
+    ),
+    (
+        "TwistedDual",
+        include_str!("../../../lean/WeylLib/TwistedDual.lean"),
+    ),
+    (
+        "TwistedModular",
+        include_str!("../../../lean/WeylLib/TwistedModular.lean"),
+    ),
+    (
+        "StringNet",
+        include_str!("../../../lean/WeylLib/StringNet.lean"),
     ),
     (
         "BoundaryLattice",
@@ -64,6 +96,24 @@ pub const LIBRARY_MODULES: [(&str, &str); 27] = [
     ),
     ("Topo", include_str!("../../../lean/WeylLib/Topo.lean")),
     (
+        "LocalSpectrum",
+        include_str!("../../../lean/WeylLib/LocalSpectrum.lean"),
+    ),
+    ("Split", include_str!("../../../lean/WeylLib/Split.lean")),
+    (
+        "ModuleStructure",
+        include_str!("../../../lean/WeylLib/ModuleStructure.lean"),
+    ),
+    (
+        "LocalTensor",
+        include_str!("../../../lean/WeylLib/LocalTensor.lean"),
+    ),
+    ("Vacuum", include_str!("../../../lean/WeylLib/Vacuum.lean")),
+    (
+        "ModelRules",
+        include_str!("../../../lean/WeylLib/ModelRules.lean"),
+    ),
+    (
         "BoundaryAlgebra",
         include_str!("../../../lean/WeylLib/BoundaryAlgebra.lean"),
     ),
@@ -80,16 +130,8 @@ pub const LIBRARY_MODULES: [(&str, &str); 27] = [
         include_str!("../../../lean/WeylLib/DoubleBraiding.lean"),
     ),
     (
-        "DoubleDual",
-        include_str!("../../../lean/WeylLib/DoubleDual.lean"),
-    ),
-    (
         "DoubleCategory",
         include_str!("../../../lean/WeylLib/DoubleCategory.lean"),
-    ),
-    (
-        "DoubleRigid",
-        include_str!("../../../lean/WeylLib/DoubleRigid.lean"),
     ),
     (
         "DoubleAbelian",
@@ -98,6 +140,18 @@ pub const LIBRARY_MODULES: [(&str, &str); 27] = [
     (
         "DoubleFusion",
         include_str!("../../../lean/WeylLib/DoubleFusion.lean"),
+    ),
+    (
+        "RibbonCheck",
+        include_str!("../../../lean/WeylLib/RibbonCheck.lean"),
+    ),
+    (
+        "FusionBasis",
+        include_str!("../../../lean/WeylLib/FusionBasis.lean"),
+    ),
+    (
+        "DoubleSymbols",
+        include_str!("../../../lean/WeylLib/DoubleSymbols.lean"),
     ),
     (
         "DoubleFiber",
@@ -114,6 +168,62 @@ pub const LIBRARY_MODULES: [(&str, &str); 27] = [
     (
         "DoubleLoop",
         include_str!("../../../lean/WeylLib/DoubleLoop.lean"),
+    ),
+    (
+        "SchriefferWolff.Homological",
+        include_str!("../../../lean/WeylLib/SchriefferWolff/Homological.lean"),
+    ),
+    (
+        "SchriefferWolff.BlockDiagonalization",
+        include_str!("../../../lean/WeylLib/SchriefferWolff/BlockDiagonalization.lean"),
+    ),
+    (
+        "SchriefferWolff.Generators",
+        include_str!("../../../lean/WeylLib/SchriefferWolff/Generators.lean"),
+    ),
+    (
+        "SchriefferWolff.EffectiveHamiltonian",
+        include_str!("../../../lean/WeylLib/SchriefferWolff/EffectiveHamiltonian.lean"),
+    ),
+    (
+        "SchriefferWolff.Spectrum",
+        include_str!("../../../lean/WeylLib/SchriefferWolff/Spectrum.lean"),
+    ),
+    (
+        "SchriefferWolff.Unitary",
+        include_str!("../../../lean/WeylLib/SchriefferWolff/Unitary.lean"),
+    ),
+    (
+        "SchriefferWolff.Exponential",
+        include_str!("../../../lean/WeylLib/SchriefferWolff/Exponential.lean"),
+    ),
+    (
+        "SchriefferWolff.Conservation",
+        include_str!("../../../lean/WeylLib/SchriefferWolff/Conservation.lean"),
+    ),
+    (
+        "SchriefferWolff.PauliString",
+        include_str!("../../../lean/WeylLib/SchriefferWolff/PauliString.lean"),
+    ),
+    (
+        "SchriefferWolff.Stabilizer",
+        include_str!("../../../lean/WeylLib/SchriefferWolff/Stabilizer.lean"),
+    ),
+    (
+        "SchriefferWolff.Words",
+        include_str!("../../../lean/WeylLib/SchriefferWolff/Words.lean"),
+    ),
+    (
+        "SchriefferWolff.Connected",
+        include_str!("../../../lean/WeylLib/SchriefferWolff/Connected.lean"),
+    ),
+    (
+        "SchriefferWolff.Trajectory",
+        include_str!("../../../lean/WeylLib/SchriefferWolff/Trajectory.lean"),
+    ),
+    (
+        "LinkedCluster.Weight",
+        include_str!("../../../lean/WeylLib/LinkedCluster/Weight.lean"),
     ),
 ];
 
@@ -155,7 +265,10 @@ fn declared_names(source: &str) -> Vec<String> {
                 scopes.pop();
             }
             ["private", ..] => {}
-            [keyword, name, ..] if DECLARATIONS.contains(keyword) => {
+            [keyword, name, ..]
+                if DECLARATIONS.contains(keyword)
+                    || matches!(words.as_slice(), ["instance", _, ":", ..]) =>
+            {
                 let name = name.trim_end_matches(|c: char| ":({[".contains(c));
                 let mut qualified: Vec<&str> =
                     scopes.iter().flatten().map(String::as_str).collect();
@@ -204,7 +317,7 @@ fn library_index() -> &'static std::collections::HashMap<String, Vec<&'static st
         std::sync::OnceLock::new();
     INDEX.get_or_init(|| {
         let mut index: std::collections::HashMap<String, Vec<&'static str>> = Default::default();
-        for (module, source) in LIBRARY_MODULES {
+        for &(module, source) in LIBRARY_MODULES {
             for name in declared_names(source) {
                 let parts: Vec<&str> = name.split('.').collect();
                 for start in 0..parts.len() {
@@ -229,6 +342,15 @@ pub fn header(text: &str) -> String {
     let is_ident = |c: char| c.is_alphanumeric() || "_'!?.".contains(c);
     for token in text.split(|c: char| !is_ident(c)) {
         let parts: Vec<&str> = token.split('.').filter(|p| !p.is_empty()).collect();
+        match parts.last().copied() {
+            Some("TwistedDouble") => {
+                modules.insert("TwistedModular");
+            }
+            Some("DoubleRep") => {
+                modules.insert("DoubleFusion");
+            }
+            _ => {}
+        }
         let mut matched = false;
         for start in 0..parts.len() {
             if let Some(found) = index.get(&parts[start..].join(".")) {
@@ -721,16 +843,38 @@ pub fn group_source(group: &FinGroup) -> String {
     )
 }
 
-/// Whether Lean can decide a case over `ℚ`: every cocycle of it has values ±1.
-pub fn instance_decidable(case: &Case) -> bool {
-    case.cocycles.iter().all(|(_, c)| {
-        c.den > 0
-            && c.values.iter().all(|&v| {
-                let den = u64::from(c.den);
-                let r = u64::from(v) % den;
-                r == 0 || r * 2 == den
-            })
+fn phase_order(case: &Case) -> Option<u64> {
+    [2, 4, 6].into_iter().find(|order| {
+        case.cocycles.iter().all(|(_, c)| {
+            c.den > 0
+                && c.values
+                    .iter()
+                    .all(|&v| (u64::from(v) * order).is_multiple_of(u64::from(c.den)))
+        })
     })
+}
+
+/// `sub{i}`: the subgroup of the group of order `order` with the given sorted elements,
+/// defined by its membership table. A table of Booleans keeps membership a one-step
+/// computation for Lean.
+pub fn subgroup_source(i: usize, order: u32, elements: &[u32]) -> String {
+    let table: Vec<&str> = (0..order)
+        .map(|g| {
+            if elements.binary_search(&g).is_ok() {
+                "true"
+            } else {
+                "false"
+            }
+        })
+        .collect();
+    format!(
+        "\n/-- The subgroup with elements {elements:?}. -/\n\
+         def inSub{i} : Fin {order} → Bool := ![{table}]\n\n\
+         def sub{i} : Subgroup Elem where\n  carrier := {{x | inSub{i} x.val = true}}\n  \
+         mul_mem' := by decide +kernel\n  one_mem' := by decide +kernel\n  inv_mem' := by decide +kernel\n\n\
+         instance : DecidablePred (· ∈ sub{i}) :=\n  fun x => inferInstanceAs (Decidable (inSub{i} x.val = true))\n",
+        table = table.join(", "),
+    )
 }
 
 /// A Lean file that decides the translated claim on `group`, one theorem per case, each
@@ -745,8 +889,7 @@ pub fn instance_source(
     theorem.validate()?;
     let mut out = String::from("namespace WeylInstance\n\n");
     out.push_str(&group_source(group));
-    // Every distinct subgroup that occurs, defined once by its membership table. A table
-    // of Booleans keeps membership a one-step computation for Lean.
+    // Every distinct subgroup that occurs, defined once.
     let mut defined: Vec<Vec<u32>> = Vec::new();
     for case in cases {
         for (_, elements) in &case.subgroups {
@@ -754,78 +897,89 @@ pub fn instance_source(
                 continue;
             }
             let i = defined.len();
-            let n = group.order;
-            let table: Vec<&str> = (0..n)
-                .map(|g| {
-                    if elements.binary_search(&g).is_ok() {
-                        "true"
-                    } else {
-                        "false"
-                    }
-                })
-                .collect();
-            out.push_str(&format!(
-                "\n/-- The subgroup with elements {elements:?}. -/\n\
-                 def inSub{i} : Fin {n} → Bool := ![{table}]\n\n\
-                 def sub{i} : Subgroup Elem where\n  carrier := {{x | inSub{i} x.val = true}}\n  \
-                 mul_mem' := by decide +kernel\n  one_mem' := by decide +kernel\n  inv_mem' := by decide +kernel\n\n\
-                 instance : DecidablePred (· ∈ sub{i}) :=\n  fun x => inferInstanceAs (Decidable (inSub{i} x.val = true))\n",
-                table = table.join(", "),
-            ));
+            out.push_str(&subgroup_source(i, group.order, elements));
             defined.push(elements.clone());
         }
     }
-    // Every cocycle that occurs, as a table of signs on the group: `ℚ` holds its values
-    // when they are ±1. A cocycle is trivial outside its subgroup.
-    let mut tables: Vec<Vec<bool>> = Vec::new();
-    let sign_table = |case: &Case, name: &str| -> Option<Vec<bool>> {
+    let mut imports = String::new();
+    let orders = cases
+        .iter()
+        .map(phase_order)
+        .collect::<Option<std::collections::BTreeSet<_>>>()
+        .ok_or_else(|| {
+            format!(
+                "{} on {} requires cocycle phases outside the rational and quadratic fields",
+                claim.name, group.name
+            )
+        })?;
+    if theorem.cocycles().next().is_some() {
+        out.push_str("\nset_option maxRecDepth 8192\nset_option maxHeartbeats 8000000\n");
+    }
+    if orders.iter().any(|&n| n > 2) {
+        imports.push_str(
+            "import Mathlib.Algebra.QuadraticAlgebra.Basic\nimport Mathlib.Tactic.Linarith\n",
+        );
+        for n in orders.iter().copied().filter(|&n| n > 2) {
+            let b = if n == 4 { 0 } else { 1 };
+            out.push_str(&format!(
+                r#"
+abbrev Phase{n} := QuadraticAlgebra ℚ (-1) {b}
+local instance : Fact (∀ r : ℚ, r ^ 2 ≠ -1 + {b} * r) :=
+  ⟨by intro r bad; nlinarith [sq_nonneg (2*r - {b})]⟩
+def root{n} : Phase{n}ˣ :=
+  ⟨⟨0,1⟩,⟨{b},-1⟩,by decide +kernel,by decide +kernel⟩
+"#
+            ));
+        }
+    }
+    let field = |order| match order {
+        4 => "Phase4",
+        6 => "Phase6",
+        _ => "ℚ",
+    };
+    let mut tables = Vec::new();
+    let phase_table = |case: &Case, name: &str| -> Option<(u64, Vec<u64>)> {
+        let order = phase_order(case)?;
         let (_, cocycle) = case.cocycles.iter().find(|(n, _)| n == name)?;
         let (_, on) = theorem.cocycles().find(|(n, _)| *n == name)?;
         let elements = &case.subgroups.iter().find(|(n, _)| n == on)?.1;
         let n = group.order as usize;
-        let mut table = vec![false; n * n];
+        let mut table = vec![0; n * n];
         for (i, a) in elements.iter().enumerate() {
             for (j, b) in elements.iter().enumerate() {
                 let den = u64::from(cocycle.den);
                 table[*a as usize * n + *b as usize] =
-                    (u64::from(cocycle.value(i as u32, j as u32)) % den) * 2 == den;
+                    (u64::from(cocycle.value(i as u32, j as u32)) % den) * order / den;
             }
         }
-        Some(table)
+        Some((order, table))
     };
-    for case in cases.iter().filter(|c| instance_decidable(c)) {
+    for case in cases {
         for (name, _) in &case.cocycles {
-            let table = sign_table(case, name).ok_or("a cocycle without its subgroup")?;
+            let table = phase_table(case, name).ok_or("a cocycle without its subgroup")?;
             if tables.contains(&table) {
                 continue;
             }
             let (i, n) = (tables.len(), group.order as usize);
-            let rows: Vec<String> = table
-                .chunks(n)
-                .map(|row| {
-                    format!(
-                        "![{}]",
-                        row.iter()
-                            .map(|b| b.to_string())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )
+            let order = table.0;
+            let entries = table
+                .1
+                .iter()
+                .map(|&k| match k {
+                    0 => "1".to_owned(),
+                    x if 2 * x == order => "(-1)".to_owned(),
+                    1 => format!("root{order}"),
+                    x => format!("root{order}^{x}"),
                 })
-                .collect();
-            out.push_str(&format!(
-                "\n/-- A cocycle with values ±1: `true` where it is −1. -/\n\
-                 def muSign{i} : Fin {n} → Fin {n} → Bool :=\n  ![{}]\n\n\
-                 def mu{i} : Elem → Elem → ℚˣ := fun x y => if muSign{i} x.val y.val then -1 else 1\n",
-                rows.join(",\n    "),
-            ));
+                .collect::<Vec<_>>()
+                .join(",");
+            use std::fmt::Write;
+            writeln!(out, "\ndef phase{i} : Array {}ˣ := #[{entries}]\ndef mu{i} (x y : Elem) := phase{i}[x.val.val * {n} + y.val.val]!",field(order)).unwrap();
             tables.push(table);
         }
     }
     let mut names = Vec::new();
     for (i, case) in cases.iter().enumerate() {
-        if !instance_decidable(case) {
-            continue;
-        }
         let subgroup = |name: &str| {
             let elements = &case
                 .subgroups
@@ -842,7 +996,7 @@ pub fn instance_source(
             )
         };
         let cocycle = |name: &str| {
-            let table = sign_table(case, name).expect("checked above");
+            let table = phase_table(case, name).expect("checked above");
             format!(
                 "mu{}",
                 tables
@@ -854,7 +1008,7 @@ pub fn instance_source(
         let lean = Names {
             declared_group: theorem.group()?,
             group: "Elem",
-            field: "ℚ",
+            field: field(phase_order(case).expect("checked above")),
             subgroup: &subgroup,
             cocycle: &cocycle,
         };
@@ -878,7 +1032,7 @@ pub fn instance_source(
         names.push(format!("WeylInstance.{name}"));
     }
     out.push_str("\nend WeylInstance\n");
-    Ok((header(&out) + &out, names))
+    Ok((imports + &header(&out) + &out, names))
 }
 
 #[cfg(test)]
@@ -914,6 +1068,13 @@ mod tests {
         assert_eq!(imports("exact Ribbon.ST_cubed h"), ["Modular"]);
         assert_eq!(imports("rw [conjCount]"), ["Duality"]);
         assert_eq!(imports("Cohomology.IsThreeCocycle ω"), ["Twisted"]);
+        for (ty, module) in [
+            ("Cohomology.TwistedDouble ω", "TwistedModular"),
+            ("Topo.DoubleRep G", "DoubleFusion"),
+        ] {
+            let goal = format!("WeylLib.Topo.ModularCategory (WeylLib.{ty})");
+            assert!(imports(&goal).iter().any(|name| name == module));
+        }
         assert_eq!(imports("exact Sectors.card_sectors K"), ["DoubleCoset"]);
         assert_eq!(
             imports("(L : Gauge.Lattice) (Ribbon.S x)"),

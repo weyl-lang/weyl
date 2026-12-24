@@ -18,13 +18,11 @@ use weyl_types::{
 
 use super::Elaborator;
 use crate::hir::{
-    Arithmetic, CheckDecl, ClaimKind, CompareDecl, ComparedSector, CondensationPlace,
-    Diagonalization, Equation, EstimateDecl, EstimateMethod, ExpandDecl, ExpansionMethod,
-    ExpansionSector, Fallback, GivenIdentity, GroupBinding, GroupRange, Item, ItemId, Link, Locus,
-    LocusSign, LocusValue, ModuloDecl, ModuloGenerator, Operand, OperandShape, ParamKind,
-    PointValue, ProofSource, Property, Reference, RequireDecl, RequireKind, SectorValue, SolveDecl,
-    TheoremClaim, TheoremDecl, TheoremParam, TheoremStep, Threshold, UnitsDecl,
-    estimate_point_label,
+    CheckDecl, ClaimKind, CompareDecl, ComparedSector, CondensationPlace, Diagonalization,
+    EstimateDecl, ExpandDecl, ExpansionMethod, ExpansionSector, GivenIdentity, GroupBinding,
+    GroupRange, InferDecl, Item, ItemId, Link, Operand, OperandShape, PointValue, ProofSource,
+    Property, Reference, RequireDecl, RequireKind, SectorValue, SolveDecl, TheoremDecl,
+    TheoremStep, Threshold, UnitsDecl, estimate_point_label,
 };
 
 fn written(number: &Number) -> String {
@@ -108,9 +106,7 @@ pub(super) fn estimate_decl(estimation: &ast::Estimation) -> EstimateDecl {
     EstimateDecl {
         targets: estimation.targets.clone(),
         source: estimation.source.clone(),
-        method: match estimation.method {
-            ast::EstimateMethod::DlogPade => EstimateMethod::DlogPade,
-        },
+        method: estimation.method,
         var: estimation
             .variable
             .clone()
@@ -159,11 +155,7 @@ pub(super) fn require_decl(gate: &ast::Gate) -> Result<RequireDecl, String> {
                         .ok_or("the threshold's power of ten is not a whole number")?,
                     unit: threshold.unit.clone(),
                 },
-                otherwise: fallback.as_ref().map(|fallback| match fallback {
-                    ast::Fallback::ExpandHigherOrder => Fallback::ExpandHigherOrder,
-                    ast::Fallback::ExactSolver => Fallback::ExactSolver,
-                    ast::Fallback::Named(name) => Fallback::Named(name.clone()),
-                }),
+                otherwise: fallback.clone(),
             }
         }
     };
@@ -208,14 +200,6 @@ fn group_binding(binding: &ast::Binding) -> GroupBinding {
     }
 }
 
-fn equation(equation: &ast::Equation) -> Equation {
-    Equation {
-        lhs: equation.lhs.clone(),
-        rhs: equation.rhs.clone(),
-        text: equation.text.clone(),
-    }
-}
-
 pub(super) fn check_decl(bindings: &[ast::Binding]) -> CheckDecl {
     CheckDecl {
         instances: bindings.iter().map(group_binding).collect(),
@@ -225,40 +209,9 @@ pub(super) fn check_decl(bindings: &[ast::Binding]) -> CheckDecl {
 pub(super) fn solve_decl(system: &ast::EquationSystem) -> SolveDecl {
     SolveDecl {
         unknown: system.unknown.clone(),
-        equations: system.equations.iter().map(equation).collect(),
-        modulo: system.modulo.as_ref().map(|modulo| ModuloDecl {
-            text: modulo.text.clone(),
-            bare: modulo.bare,
-            generators: modulo
-                .generators
-                .iter()
-                .map(|generator| match generator {
-                    ast::Generator::Named(name) => ModuloGenerator::Named(name.clone()),
-                    ast::Generator::Map {
-                        variable,
-                        image,
-                        text,
-                    } => ModuloGenerator::Map {
-                        variable: variable.clone(),
-                        image: image.clone(),
-                        text: text.clone(),
-                    },
-                })
-                .collect(),
-        }),
+        equations: system.equations.clone(),
+        modulo: system.modulo.clone(),
         instances: system.instances.iter().map(group_binding).collect(),
-    }
-}
-
-fn param_kind(kind: &ast::ParameterKind) -> ParamKind {
-    match kind {
-        ast::ParameterKind::FiniteGroup => ParamKind::FiniteGroup,
-        ast::ParameterKind::SubgroupOf(of) => ParamKind::SubgroupOf(of.clone()),
-        ast::ParameterKind::AbelianSubgroupOf(of) => ParamKind::AbelianSubgroupOf(of.clone()),
-        ast::ParameterKind::Cocycle(on) => ParamKind::Cocycle(on.clone()),
-        ast::ParameterKind::FusionCategory => ParamKind::FusionCategory,
-        ast::ParameterKind::Topo => ParamKind::Topo,
-        ast::ParameterKind::LagAlg(of) => ParamKind::LagAlg(of.clone()),
     }
 }
 
@@ -278,13 +231,7 @@ pub(super) fn theorem_decl(theorem: &ast::Theorem) -> Result<TheoremDecl, String
                 return Err("a theorem has one `for all` clause".to_string());
             }
             ast::Clause::Quantifier(parameters) => {
-                decl.params = parameters
-                    .iter()
-                    .map(|parameter| TheoremParam {
-                        name: parameter.name.clone(),
-                        kind: parameter.kind.as_ref().map(param_kind),
-                    })
-                    .collect();
+                decl.params.clone_from(parameters);
             }
             _ if at == 0 => {
                 return Err(
@@ -295,11 +242,7 @@ pub(super) fn theorem_decl(theorem: &ast::Theorem) -> Result<TheoremDecl, String
                 decl.steps
                     .push(TheoremStep::Define(name.clone(), value.clone()));
             }
-            ast::Clause::Claim(claim) => decl.steps.push(TheoremStep::Claim(TheoremClaim {
-                elements: claim.elements.clone(),
-                hypotheses: claim.hypotheses.iter().map(equation).collect(),
-                conclusions: claim.conclusions.iter().map(equation).collect(),
-            })),
+            ast::Clause::Claim(claim) => decl.steps.push(TheoremStep::Claim(claim.clone())),
             ast::Clause::Proof(_) if decl.proof.is_some() => {
                 return Err("a theorem has one proof clause".to_string());
             }
@@ -362,6 +305,138 @@ impl Elaborator {
         Some(UnitsDecl { names })
     }
 
+    fn pcut_premises(
+        &self,
+        roots: [crate::hir::ExprId; 2],
+        trunc: &Trunc,
+        span: Span,
+    ) -> Result<(), Vec<Diagnostic>> {
+        let unavailable = |reason: String| {
+            let d = weyl_syntax::ClaimFailure::Undecided(weyl_syntax::ClaimCause::Unsupported)
+                .diagnostic(
+                    "pCUT requires local transitions with definite changes of quasiparticle number",
+                )
+                .with_primary_label(span, reason)
+                .with_reasoning(
+                    "T-Pcut",
+                    Some(span),
+                    "the cluster sum needs the action of Q on each perturbation".to_string(),
+                )
+                .with_help("use SW when the unperturbed energy manifolds are known");
+            vec![d]
+        };
+        let [around, target] = roots;
+        if let Some(read) = self.reads_expansion(target) {
+            return std::result::Result::Err(vec![Diagnostic::error(DiagCode::E0412,format!("pCUT expands a Hamiltonian written in the fields, and `{read}` is the result of an expansion")).with_primary_label(span,"expand it by SW on a finite cluster")]);
+        }
+        let vars = &trunc.vars.vars;
+        let Some(order) = trunc
+            .total_order()
+            .and_then(|n| n.checked_sub(1))
+            .filter(|_| !vars.is_empty())
+        else {
+            return std::result::Result::Err(vec![
+                Diagnostic::error(
+                    DiagCode::E0412,
+                    "pCUT requires a total order in the expansion parameters",
+                )
+                .with_primary_label(span, "specify a total order in the small parameters"),
+            ]);
+        };
+        if let Some(name) = vars.iter().find(|v| {
+            !self
+                .module
+                .symbols
+                .get(v.as_str())
+                .is_some_and(|s| s.is_small_param)
+        }) {
+            return std::result::Result::Err(vec![
+                Diagnostic::error(
+                    DiagCode::E0412,
+                    format!("expected a small parameter, got `{name}`"),
+                )
+                .with_primary_label(span, "invalid pCUT expansion parameter"),
+            ]);
+        }
+        let h0 = crate::query::additive_terms(&self.module, around).map_err(&unavailable)?;
+        let h0_terms: Vec<_> = h0.iter().filter_map(|term| self.pcut_term(term)).collect();
+        check_pcut(
+            &self.module.interner,
+            &h0_terms,
+            |a, b| self.pcut_identity(a, b),
+            span,
+        )?;
+        if self.geom.unit_cell.kind.vectors.len() > 2 {
+            return std::result::Result::Err(unavailable(
+                "transition templates need at most two independent translation indices".into(),
+            ));
+        }
+        let h = crate::query::additive_terms(&self.module, target).map_err(&unavailable)?;
+        self.geom.check_connectivity().map_err(&unavailable)?;
+        let mut reach = crate::lattice::Reach::default();
+        for (unperturbed, term) in h0
+            .into_iter()
+            .map(|t| (true, t))
+            .chain(h.into_iter().map(|t| (false, t)))
+        {
+            if matches!(self.module.exprs[term.body], crate::hir::Expr::Number(_)) {
+                continue;
+            }
+            if matches!(term.domain, Some(crate::hir::DomainExpr::Bonds { .. }))
+                && self.geom.bonds.is_empty()
+                && self.geom.unit_cell.kind.bonds.is_empty()
+            {
+                return std::result::Result::Err(unavailable(format!(
+                    "{} needs bond placements for both ends of the interaction",
+                    term.name
+                )));
+            }
+            let templates = crate::query::transition_templates(&self.module, &term);
+            let scalar = super::get_op_ty(&self.module, term.body)
+                .is_some_and(|op| op.supp.sites.is_empty());
+            let active = unperturbed
+                || crate::query::coeff_poly(&self.module, &term).is_some_and(|p| {
+                    p.terms
+                        .iter()
+                        .any(|(m, _)| vars.iter().any(|v| m.contains_key(v)))
+                });
+            for (region, grade) in &templates.placements {
+                if self.geom.bulk_orbit()
+                    && let Some(g) = grade
+                {
+                    if active {
+                        reach.include(*region, g.factors.keys().map(|(p, _)| *p), unperturbed);
+                    }
+                    crate::lattice::check_bulk_template(
+                        &term.name,
+                        *region,
+                        g.factors.keys().map(|(_, s)| s.as_str()),
+                    )
+                    .map_err(&unavailable)?;
+                }
+            }
+            if templates.placements.is_empty()
+                || templates
+                    .placements
+                    .iter()
+                    .any(|(_, g)| g.as_ref().is_none_or(|g| g.factors.is_empty() && !scalar))
+            {
+                return std::result::Result::Err(unavailable(format!(
+                    "no local transition template for {}",
+                    term.name
+                )));
+            }
+        }
+        if self.geom.bulk_orbit() {
+            let k = i64::from(order.max(1));
+            let rows = (!self.geom.chain).then(|| reach.rows(k).saturating_add(1));
+            self.geom
+                .check_extent(reach.cells(k), rows)
+                .map_err(&unavailable)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn elaborate_expand(&mut self, stmt: &SyntaxNode, item_id: ItemId) {
         let span = stmt.span(self.file);
         let Some(expansion) = ast::expansion(stmt) else {
@@ -370,10 +445,7 @@ impl Elaborator {
         let (Some(target), Some(around)) = (&expansion.target, &expansion.around) else {
             return;
         };
-        let method = match expansion.method {
-            ast::ExpansionMethod::Pcut => ExpansionMethod::Pcut,
-            ast::ExpansionMethod::SchriefferWolff => ExpansionMethod::Sw,
-        };
+        let method = expansion.method;
         let target_id = self.elaborate_expr(target);
         let around_id = self.elaborate_expr(around);
 
@@ -432,7 +504,7 @@ impl Elaborator {
             .filter_map(|(_, item)| match item {
                 Item::Given(g)
                     if method == ExpansionMethod::Pcut
-                        && matches!(g.identity, GivenIdentity::SmallParameter) =>
+                        && matches!(g.identity, GivenIdentity::SmallParameter(_)) =>
                 {
                     Some(&g.names)
                 }
@@ -459,7 +531,7 @@ impl Elaborator {
         }
         let sector = match (&expansion.sector, method) {
             (None, _) => None,
-            (Some(ast::SectorChoice::Named(name)), ExpansionMethod::Sw) => {
+            (Some(ast::SectorChoice::Named(name)), ExpansionMethod::SchriefferWolff) => {
                 Some(ExpansionSector::Named(name.clone()))
             }
             (Some(ast::SectorChoice::Conserved { charges, value }), ExpansionMethod::Pcut)
@@ -489,11 +561,12 @@ impl Elaborator {
             }
         };
         if method == ExpansionMethod::Pcut {
-            let mut h0_terms = Vec::new();
-            self.collect_pcut_terms(around_id, &mut h0_terms);
-            if let std::result::Result::Err(diags) =
-                check_pcut(&self.module.interner, &h0_terms, span)
-            {
+            let premise = self.pcut_premises([around_id, target_id], &primary_trunc, span);
+            if let std::result::Result::Err(diags) = premise {
+                if self.integrations.contains(&expansion.name) {
+                    self.without_pcut.insert(expansion.name.clone());
+                    return;
+                }
                 self.diagnostics.extend(diags);
             }
         }
@@ -517,7 +590,9 @@ impl Elaborator {
             .cloned()
             .unwrap_or_else(|| Typed::exact(Ty::Scalar(ScalarTy::Real)));
         self.module.morphisms.remove(&decl.name);
-        let err = if decl.method == ExpansionMethod::Sw {
+        self.expansion_roots
+            .insert(decl.name.clone(), (decl.target, decl.around));
+        let err = if decl.method == ExpansionMethod::SchriefferWolff {
             self.elaborate_sw_morphism(&decl, &target.err, span)
         } else {
             let mut err = target.err.clone();
@@ -551,8 +626,8 @@ impl Elaborator {
         primary_trunc: &Trunc,
         zeroed: &[SmolStr],
     ) -> Result<(Vec<(SmolStr, Rational)>, BTreeMap<SmolStr, i64>), String> {
-        if method != ExpansionMethod::Pcut || primary_trunc.vars.len() != 1 {
-            return Err("an expansion point needs a single-variable pCUT series".into());
+        if method != ExpansionMethod::Pcut {
+            return Err("an expansion point needs a pCUT series".into());
         }
         let mut seen = BTreeSet::new();
         let mut fixed = Vec::new();
@@ -570,6 +645,12 @@ impl Elaborator {
                 }
                 if zeroed.contains(name) {
                     if !value.is_zero() {
+                        if primary_trunc.vars.len() != 1 {
+                            return Err(
+                                "a nonzero auxiliary coupling needs a single-variable pCUT series"
+                                    .into(),
+                            );
+                        }
                         fixed.push((name.clone(), value.clone()));
                     }
                 } else if self
@@ -605,6 +686,10 @@ impl Elaborator {
 
     pub(super) fn elaborate_estimate(&mut self, stmt: &SyntaxNode, item_id: ItemId) {
         let span = stmt.span(self.file);
+        if let Some(inference) = ast::inference(stmt) {
+            self.elaborate_infer(&inference, span, item_id);
+            return;
+        }
         let Some(estimation) = ast::estimation(stmt) else {
             return;
         };
@@ -727,10 +812,7 @@ impl Elaborator {
                         .iter()
                         .map(compared_sector)
                         .collect::<Result<_, _>>()?,
-                    precision: precision.map(|precision| match precision {
-                        ast::Precision::F64 => Arithmetic::F64,
-                        ast::Precision::DoubleDouble => Arithmetic::DoubleDouble,
-                    }),
+                    precision: *precision,
                 })
             }
             ast::Reference::FreeFermions { point: at } => {
@@ -744,7 +826,7 @@ impl Elaborator {
                     for var in &assignment.names {
                         let small = self.module.items.iter().any(|(_, item)| {
                             matches!(item,
-                                Item::Given(g) if matches!(g.identity, GivenIdentity::SmallParameter)
+                                Item::Given(g) if matches!(g.identity, GivenIdentity::SmallParameter(_))
                                     && g.names.contains(var))
                         });
                         let kept = self.module.items.iter().any(|(_, item)| {
@@ -769,12 +851,290 @@ impl Elaborator {
                 at: optional_point(at.as_ref())
                     .map_err(|why| format!("malformed `at` clause: {why}"))?,
             },
+            ast::Reference::Data {
+                column,
+                dataset,
+                point: at,
+                tolerance,
+                rival,
+                estimated,
+            } => {
+                let (at, sigmas) =
+                    self.data_reference(column, dataset, at.as_ref(), tolerance.as_ref())?;
+                let estimated = self.estimated(estimated, column, dataset, &at)?;
+                let rival = match rival {
+                    None => None,
+                    Some((name, written)) => {
+                        let rival_order = match written {
+                            None => None,
+                            Some(written) => {
+                                Some(written.parse::<u32>().ok().filter(|n| *n > 0).ok_or_else(
+                                    || format!("invalid comparison order `{written}`"),
+                                )?)
+                            }
+                        };
+                        if *name == comparison.target && rival_order == order {
+                            return Err(format!(
+                                "`{name}` is weighed against itself: the two predictions differ in name or in order"
+                            ));
+                        }
+                        Some(crate::hir::Rival {
+                            target: name.clone(),
+                            order: rival_order,
+                        })
+                    }
+                };
+                Reference::Data {
+                    column: column.clone(),
+                    dataset: dataset.clone(),
+                    at,
+                    sigmas,
+                    rival,
+                    estimated,
+                }
+            }
         };
         Ok(CompareDecl {
             target: comparison.target.clone(),
             order,
             reference,
         })
+    }
+
+    /// `using J estimated with E of K`: each parameter with the estimate, made by an
+    /// earlier statement from other data, that it is taken from.
+    fn estimated(
+        &self,
+        written: &[ast::Estimated],
+        column: &SmolStr,
+        dataset: &SmolStr,
+        at: &[(SmolStr, PointValue)],
+    ) -> Result<Vec<crate::hir::Estimated>, String> {
+        let columns = self.dataset_columns(dataset)?;
+        let mut out: Vec<crate::hir::Estimated> = Vec::new();
+        for e in written {
+            let order = match &e.order {
+                None => None,
+                Some(written) => Some(
+                    written
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| format!("invalid order `{written}`"))?,
+                ),
+            };
+            let parameter = &e.parameter;
+            if columns.iter().any(|c| c.name == *parameter) {
+                return Err(format!(
+                    "`{parameter}` is a column of `{dataset}` and is taken from an estimate as well"
+                ));
+            }
+            if at.iter().any(|(fixed, _)| fixed == parameter) {
+                return Err(format!(
+                    "`{parameter}` is fixed by `at` and taken from an estimate as well"
+                ));
+            }
+            if out.iter().any(|seen| seen.parameter == *parameter) {
+                return Err(format!("`{parameter}` is taken from two estimates"));
+            }
+            let found = self.module.items.iter().find_map(|(_, item)| match item {
+                Item::Infer(infer)
+                    if infer.column == e.column
+                        && infer.dataset == e.dataset
+                        && infer.order == order
+                        && infer.targets.contains(parameter) =>
+                {
+                    Some(infer)
+                }
+                _ => None,
+            });
+            let Some(infer) = found else {
+                return Err(format!(
+                    "no earlier statement estimates `{parameter}` with `{} of {}`{}",
+                    e.column,
+                    e.dataset,
+                    order.map_or(String::new(), |n| format!(" through order {n}"))
+                ));
+            };
+            if infer.column == *column && infer.dataset == *dataset {
+                return Err(format!(
+                    "`{parameter}` was estimated from `{column} of {dataset}`, the column this statement tests: the two are not independent"
+                ));
+            }
+            out.push(crate::hir::Estimated {
+                parameter: parameter.clone(),
+                estimate: SmolStr::new(format!("{parameter} @ {}", infer.label())),
+            });
+        }
+        Ok(out)
+    }
+
+    /// The columns of the declared data set `dataset`.
+    fn dataset_columns(&self, dataset: &SmolStr) -> Result<&[crate::hir::DataColumn], String> {
+        self.module
+            .items
+            .iter()
+            .find_map(|(_, item)| match item {
+                Item::Given(given) if given.names.contains(dataset) => match &given.identity {
+                    GivenIdentity::Dataset { columns, .. } => Some(columns.as_slice()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .ok_or_else(|| format!("`{dataset}` is not a declared data set"))
+    }
+
+    /// `gap of D [at J = 1/2] [within 2σ]`: the fixed parameters and the level, once the
+    /// column is known to be a measured one.
+    fn data_reference(
+        &self,
+        column: &SmolStr,
+        dataset: &SmolStr,
+        at: Option<&Vec<ast::Assignment>>,
+        tolerance: Option<&SmolStr>,
+    ) -> Result<(Vec<(SmolStr, PointValue)>, u32), String> {
+        let columns = self.dataset_columns(dataset)?;
+        let measured = columns
+            .iter()
+            .find(|c| c.name == *column)
+            .ok_or_else(|| format!("the data set `{dataset}` has no column `{column}`"))?;
+        if measured.uncertainty.is_none() {
+            return Err(format!(
+                "the column `{column}` of `{dataset}` states no uncertainty, so agreement with it cannot be judged; declare it as `{column} ± σ`"
+            ));
+        }
+        let at = optional_point(at).map_err(|why| format!("malformed `at` clause: {why}"))?;
+        if let Some((fixed, _)) = at
+            .iter()
+            .find(|(fixed, _)| columns.iter().any(|c| c.name == *fixed))
+        {
+            return Err(format!(
+                "`{fixed}` is a column of `{dataset}` and is fixed by `at` as well"
+            ));
+        }
+        if at.iter().any(|(_, value)| value.exact().is_none()) {
+            return Err("a comparison with data is made at finite parameters".into());
+        }
+        let sigmas = match tolerance {
+            None => 2,
+            Some(written) => written
+                .parse::<u32>()
+                .ok()
+                .filter(|n| (1..=8).contains(n))
+                .ok_or_else(|| format!("`within {written}σ` is not a level between 1σ and 8σ"))?,
+        };
+        Ok((at, sigmas))
+    }
+
+    /// `estimate (J, h) from Δ with gap of D by least squares`.
+    fn infer_decl(&self, inference: &ast::Inference) -> Result<InferDecl, String> {
+        let order = match &inference.order {
+            None => None,
+            Some(written) => Some(
+                written
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| format!("invalid order `{written}`"))?,
+            ),
+        };
+        let (at, sigmas) = self.data_reference(
+            &inference.column,
+            &inference.dataset,
+            inference.point.as_ref(),
+            inference.tolerance.as_ref(),
+        )?;
+        let targets = &inference.targets;
+        if targets.is_empty() || targets.len() > 5 {
+            return Err("least squares estimates one to five parameters".into());
+        }
+        if let Some(twice) = targets
+            .iter()
+            .enumerate()
+            .find_map(|(i, t)| targets[..i].contains(t).then_some(t))
+        {
+            return Err(format!("`{twice}` is estimated twice"));
+        }
+        let columns = self.dataset_columns(&inference.dataset)?;
+        for target in targets {
+            if columns.iter().any(|c| c.name == *target) {
+                return Err(format!(
+                    "`{target}` is a column of `{}`, so the data give it and it is not estimated",
+                    inference.dataset
+                ));
+            }
+            if at.iter().any(|(fixed, _)| fixed == target) {
+                return Err(format!("`{target}` is fixed by `at` and estimated as well"));
+            }
+        }
+        Ok(InferDecl {
+            targets: targets.clone(),
+            source: inference.source.clone(),
+            order,
+            column: inference.column.clone(),
+            dataset: inference.dataset.clone(),
+            at,
+            sigmas,
+        })
+    }
+
+    fn elaborate_infer(&mut self, inference: &ast::Inference, span: Span, item_id: ItemId) {
+        let decl = match self.infer_decl(inference) {
+            Ok(decl) => decl,
+            std::result::Result::Err(why) => {
+                self.diagnostics.push(
+                    Diagnostic::error(DiagCode::E0101, why)
+                        .with_primary_label(span, "invalid estimate"),
+                );
+                return;
+            }
+        };
+        let source = self.module.types.named_types.get(&decl.source);
+        if source.is_some_and(|t| t.ty.outside_operators()) {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    DiagCode::E0101,
+                    format!(
+                        "an estimate by least squares requires a series, a dispersion or a weight, got `{}`",
+                        decl.source
+                    ),
+                )
+                .with_primary_label(span, "invalid estimate source"),
+            );
+            return;
+        }
+        let mut epi = EpiKind::from_source(
+            EpiSource::External(format!(
+                "least squares against {} of {}",
+                decl.column, decl.dataset
+            )),
+            EpiMethod::JointEnsemble,
+        );
+        if let Some(source) = source {
+            epi = epi.join(&source.err.epi);
+            let trunc = &source.err.trunc;
+            let known = trunc.total_order().or_else(|| trunc.minimum_degree());
+            let asked = decl.order.map(|order| order + 1);
+            if let Some(order) = known.into_iter().chain(asked).min() {
+                let vars = &trunc.vars.vars;
+                let var = match &vars[..] {
+                    [one] => one.clone(),
+                    _ => SmolStr::new(format!("({})", vars.join(", "))),
+                };
+                epi = epi.join(&EpiKind::from_source(
+                    EpiSource::TruncationAt { var, order },
+                    EpiMethod::JointEnsemble,
+                ));
+            }
+        }
+        for t in decl.qualified_targets() {
+            self.module.types.set_item(
+                item_id,
+                t,
+                Typed::new(Ty::Scalar(ScalarTy::Real), Err::epistemic(epi.clone())),
+            );
+        }
+        self.module.items[item_id] = Item::Infer(decl);
     }
 
     pub(super) fn elaborate_compare(&mut self, stmt: &SyntaxNode, item_id: ItemId) {
@@ -848,25 +1208,6 @@ impl Elaborator {
     }
 }
 
-fn locus(locus: &claim::Locus) -> Locus {
-    Locus {
-        component: locus.component.clone(),
-        sign: locus.sign.map(|sign| match sign {
-            claim::LocusSign::Plus => LocusSign::Plus,
-            claim::LocusSign::Minus => LocusSign::Minus,
-            claim::LocusSign::Both => LocusSign::Both,
-        }),
-        value: match &locus.value {
-            claim::LocusValue::Number(number) => LocusValue::Number(number.clone()),
-            claim::LocusValue::Name { name, over } => LocusValue::Name {
-                name: name.clone(),
-                over: over.clone(),
-            },
-        },
-        text: locus.text.clone(),
-    }
-}
-
 /// The claims one clause makes, as written: a property clause that also names conserved
 /// charges is one conservation claim for each target next to the property claim.
 pub(super) fn claim_kinds(clause: &claim::Claim) -> Vec<ClaimKind> {
@@ -891,7 +1232,7 @@ pub(super) fn claim_kinds(clause: &claim::Claim) -> Vec<ClaimKind> {
         } => one(ClaimKind::Node {
             target: target.term.clone(),
             value: value.term.clone(),
-            locus: locus(at),
+            locus: at.clone(),
         }),
         Claim::Property {
             targets,
@@ -1021,6 +1362,10 @@ pub(super) fn claim_kinds(clause: &claim::Claim) -> Vec<ClaimKind> {
             tensor: tensor.clone(),
             boundaries: boundaries.clone(),
             value: value.clone(),
+        }),
+        Claim::Membership { state, set } => one(ClaimKind::Membership {
+            state: state.clone(),
+            set: set.clone(),
         }),
         Claim::GroundState { state, of } => one(ClaimKind::GroundState {
             state: state.term.clone(),

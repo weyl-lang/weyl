@@ -3,9 +3,10 @@ name = "weyl-rep"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Group actions on operator algebras and representation rings: the core abstraction of Weyl's type system"
+description = "Group actions on operator algebras: the core abstraction of Weyl's type system"
 
 [dependencies]
+num-integer.workspace = true
 weyl-canonical = { path = "../weyl-canonical" }
 weyl-num = { path = "../weyl-num" }
-weyl-topo = { path = "../weyl-topo" }
+weyl-group = { path = "../weyl-group" }

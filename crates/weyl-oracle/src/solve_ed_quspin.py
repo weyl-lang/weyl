@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Solve a reduced model exported by Weyl (schema `weyl.ed-model`) with QuSpin's user_basis.
+"""Solve a Weyl SW cluster or stabilizer-reduced cylinder with QuSpin.
 
     python3 solve_ed_quspin.py ed_model.json [energies.json]
 
@@ -642,6 +642,135 @@ def lowest(terms, dropped, v0):
     return float(values[0]), float(errors[0]), overlap
 
 
+def solve_sw(doc, argv, version):
+    from math import prod
+    from quspin.basis import spinless_fermion_basis_1d, spin_basis_1d, boson_basis_1d
+    from scipy.sparse import csr_matrix, eye, kron, diags
+    from scipy.sparse.linalg import eigsh
+
+    nf, nb = len(doc["modes"]), len(doc["bosons"])
+    fermions = spinless_fermion_basis_1d(nf, Nf=doc["particles"]) if nf else None
+    bosons = boson_basis_1d(nb, sps=doc["boson_cutoff"] + 1) if nb else None
+    spin_groups = {}
+    for i, site in enumerate(doc["spins"]):
+        spin_groups.setdefault(site["two_s"], []).append(i)
+    spins = []
+    for twice, sites in spin_groups.items():
+        label = str(Fraction(twice, 2))
+        basis = spin_basis_1d(len(sites), S=label, pauli=0)
+        spins.append((basis, sites, twice))
+    dim = prod(int(b.Ns) for b in [fermions, bosons] if b is not None)
+    dim *= prod(int(b.Ns) for b, _, _ in spins)
+    keep = None
+    if doc["physical"]:
+        if list(spin_groups) != [1]:
+            reject("encoded local spaces require qubits")
+        basis, sites, _ = spins[0]
+        valid = np.ones(basis.Ns, dtype=bool)
+        for start, size in doc["physical"].items():
+            bits = max(1, (size - 1).bit_length())
+            state = sum(((basis.states >> (len(sites) - int(start) - i - 1)) & 1) << i
+                        for i in range(bits))
+            valid &= state < size
+        keep = np.flatnonzero(np.tile(valid, dim // basis.Ns))
+    dimension = dim if keep is None else len(keep)
+    levels = doc["levels"]
+    if levels > dimension:
+        reject("more requested levels than states in the SW sector")
+
+    def op(basis, word, indices):
+        if not word:
+            return eye(basis.Ns, format="csr")
+        data, row, col = basis.Op(word, indices, 1.0, np.float64)
+        return csr_matrix((data, (row, col)), shape=(basis.Ns, basis.Ns))
+
+    def term_matrix(term):
+        factors = []
+        if fermions is not None:
+            c, a = term["create"], term["annihilate"]
+            if doc["particles"] is not None and len(c) != len(a):
+                reject("the Hamiltonian does not conserve fermion number")
+            factors.append(op(fermions, "+" * len(c) + "-" * len(a), c + a))
+        if bosons is not None:
+            word, indices = "", []
+            for f in term["bose"]:
+                word += "+" * f["create"] + "-" * f["annihilate"]
+                indices.extend([f["mode"]] * (f["create"] + f["annihilate"]))
+            factors.append(op(bosons, word, indices))
+        for basis, sites, twice in spins:
+            word, indices = "", []
+            mask = None
+            for f in term["spin"]:
+                if f["spin"] not in sites:
+                    continue
+                i = sites.index(f["spin"])
+                power = (twice + 1) ** (len(sites) - 1 - i)
+                weight = (basis.states // power) % (twice + 1)
+                selected = weight == (twice + f["m2"]) // 2
+                mask = selected if mask is None else mask & selected
+                word += ("+" if f["shift"] > 0 else "-") * abs(f["shift"])
+                indices.extend([i] * abs(f["shift"]))
+            matrix = op(basis, word, indices)
+            factors.append(matrix if mask is None else matrix @ diags(mask.astype(float)))
+        matrix = factors[0] if factors else eye(1, format="csr")
+        for factor in factors[1:]:
+            matrix = kron(matrix, factor, format="csr")
+        return matrix
+
+    def block(terms):
+        matrix = csr_matrix((dim, dim), dtype=complex)
+        scale = 0.
+        for term in terms:
+            c = complex(float(exact(term["re"])), float(exact(term["im"])))
+            part = c * term_matrix(term)
+            scale += float(abs(part).sum(axis=1).max())
+            matrix += part
+        if keep is not None:
+            matrix = matrix[keep, :][:, keep]
+        return matrix, scale
+
+    h0, base_scale = block(doc["h0"])
+    ray = list(map(exact, doc["ray"]))
+
+    def series(key):
+        return [(sum(e), prod(x**p for x, p in zip(ray, e, strict=True)), *block(terms))
+                for e, terms in doc[key] if terms]
+
+    def spectrum(terms, t):
+        matrix, scale = h0.copy(), base_scale
+        for degree, weight, part, norm in terms:
+            factor = float(weight * t**degree)
+            matrix += factor * part
+            scale += abs(factor) * norm
+        noise = 64 * np.finfo(float).eps * max(1., scale)
+        if not np.isfinite(scale) or abs(matrix - matrix.getH()).max() > noise:
+            reject("nonfinite or non-Hermitian SW matrix")
+        if dimension <= 512:
+            vals, vecs = np.linalg.eigh(matrix.toarray())
+        else:
+            if levels >= dimension - 1:
+                reject("request fewer low-lying levels for sparse ED")
+            if not matrix.imag.count_nonzero():
+                matrix = matrix.real
+            vals, vecs = eigsh(matrix, k=levels, which="SA", tol=1e-13)
+        indices = np.argsort(vals)[:levels]
+        vals, vecs = vals[indices], vecs[:, indices]
+        errors = np.linalg.norm(matrix @ vecs - vecs * vals, axis=0) + noise
+        return np.column_stack((vals, errors)).tolist()
+
+    bare, effective = series("bare"), series("effective")
+    spectra = [{"t": t, "bare": spectrum(bare, exact(t)),
+                "effective": spectrum(effective, exact(t))} for t in doc["points"]]
+    report = {"schema": "weyl.sw-ed-energies", "solver": f"QuSpin {version}",
+              "model": doc, "dimension": dimension, "spectra": spectra}
+    if len(argv) == 3 and argv[2] != "-":
+        with open(argv[2], "w", encoding="utf-8") as out:
+            json.dump(report, out, allow_nan=False)
+    else:
+        print(json.dumps(report, allow_nan=False))
+    return 0
+
+
 def main(argv):
     if len(argv) not in (2, 3):
         raise SystemExit(__doc__)
@@ -650,6 +779,8 @@ def main(argv):
     import quspin
 
     try:
+        if doc.get("schema") == "weyl.sw-ed-model":
+            return solve_sw(doc, argv, quspin.__version__)
         model = Model(doc)
         check_translation(model)
         checked = [(s, check_sector(model, s)) for s in doc["sectors"]]

@@ -25,11 +25,18 @@ pub static EXPAND: &[Production] = &[
     },
 ];
 
-pub static ESTIMATE: &[Production] = &[Production {
-    kind: SyntaxKind::Estimation,
-    form: "(x_c, zν) from Δ [at J = 1, κ₁ = 1/100] by dlog-Padé [in x]",
-    parse: estimation,
-}];
+pub static ESTIMATE: &[Production] = &[
+    Production {
+        kind: SyntaxKind::Estimation,
+        form: "(x_c, zν) from Δ [at J = 1, κ₁ = 1/100] by dlog-Padé [in x]",
+        parse: estimation,
+    },
+    Production {
+        kind: SyntaxKind::Inference,
+        form: "(J, h) from Δ [through [total] order N] with gap of D [at g = 1/2] [within 2σ] by least squares",
+        parse: inference,
+    },
+];
 
 pub static COMPARE: &[Production] = &[
     Production {
@@ -46,6 +53,16 @@ pub static COMPARE: &[Production] = &[
         kind: SyntaxKind::FreeFermionComparison,
         form: "H_eff [through [total] order N] with free fermions [at κ₁ = κ₂ = 0]",
         parse: free_fermion_comparison,
+    },
+    Production {
+        kind: SyntaxKind::DataComparison,
+        form: "Δ [through [total] order N] with gap of D [at h = 1] [using J estimated with E of K [through [total] order M], …] [within 2σ]",
+        parse: data_comparison,
+    },
+    Production {
+        kind: SyntaxKind::ModelComparison,
+        form: "Δ [through [total] order N] against Δ' [through [total] order M] with gap of D [at h = 1] [using J estimated with E of K [through [total] order M], …] [within 2σ]",
+        parse: model_comparison,
     },
     Production {
         kind: SyntaxKind::MethodComparison,
@@ -89,6 +106,11 @@ pub static DEFINE: &[Production] = &[
         kind: SyntaxKind::DispersionDefinition,
         form: "ε(k) ≔ one-particle dispersion of H_eff",
         parse: dispersion_definition,
+    },
+    Production {
+        kind: SyntaxKind::WeightDefinition,
+        form: "I(k) ≔ one-particle weight of M [with N] in H_eff",
+        parse: weight_definition,
     },
     Production {
         kind: SyntaxKind::CocycleDefinition,
@@ -147,6 +169,11 @@ pub static CLAIM: &[Production] = &[
         kind: SyntaxKind::CosetRankClaim,
         form: "double coset rank of A with boundaries K, K′ = 1",
         parse: coset_rank_claim,
+    },
+    Production {
+        kind: SyntaxKind::MembershipClaim,
+        form: "ρ ∈ K",
+        parse: |p| p.name() && p.eat(TokenKind::ElemOf) && p.name(),
     },
     Production {
         kind: SyntaxKind::GroundStateClaim,
@@ -436,18 +463,25 @@ fn estimation(p: &mut Phrase<'_, '_>) -> bool {
 }
 
 /// `H_eff [through [total] order N] with`.
-fn compared(p: &mut Phrase<'_, '_>) -> bool {
+fn truncated(p: &mut Phrase<'_, '_>) -> bool {
     p.name() && {
-        p.optional(|p| {
-            p.node(SyntaxKind::ThroughClause, |p| {
-                p.word("through") && {
-                    let _ = p.word("total");
-                    p.word("order") && p.integer()
-                }
-            })
-        });
-        p.word("with")
+        p.optional(through);
+        true
     }
+}
+
+/// `through [total] order N`.
+fn through(p: &mut Phrase<'_, '_>) -> bool {
+    p.node(SyntaxKind::ThroughClause, |p| {
+        p.word("through") && {
+            let _ = p.word("total");
+            p.word("order") && p.integer()
+        }
+    })
+}
+
+fn compared(p: &mut Phrase<'_, '_>) -> bool {
+    truncated(p) && p.word("with")
 }
 
 fn spectrum_comparison(p: &mut Phrase<'_, '_>) -> bool {
@@ -522,6 +556,69 @@ fn free_fermion_comparison(p: &mut Phrase<'_, '_>) -> bool {
         p.optional(point);
         true
     }
+}
+
+fn data_column(p: &mut Phrase<'_, '_>) -> bool {
+    p.node(SyntaxKind::DataRef, |p| {
+        p.name() && p.word("of") && p.name()
+    })
+}
+
+fn tolerance(p: &mut Phrase<'_, '_>) -> bool {
+    !p.is_word("within")
+        || p.node(SyntaxKind::Tolerance, |p| {
+            p.word("within") && p.integer() && p.word("σ")
+        })
+}
+
+/// `gap of D [at J = 1/2] [within 2σ]`.
+fn data_reference(p: &mut Phrase<'_, '_>) -> bool {
+    data_column(p) && {
+        p.optional(point);
+        tolerance(p)
+    }
+}
+
+/// `J estimated with E of K [through [total] order N]`.
+fn estimated_value(p: &mut Phrase<'_, '_>) -> bool {
+    p.node(SyntaxKind::EstimatedValue, |p| {
+        p.name() && p.words(&["estimated", "with"]) && data_column(p) && {
+            p.optional(through);
+            true
+        }
+    })
+}
+
+/// `gap of D [at h = 1] [using J estimated with E of K] [within 2σ]`.
+fn tested_reference(p: &mut Phrase<'_, '_>) -> bool {
+    data_column(p) && {
+        p.optional(point);
+        (!p.is_word("using")
+            || p.node(SyntaxKind::EstimatedClause, |p| {
+                p.word("using") && comma_list(p, estimated_value)
+            }))
+            && tolerance(p)
+    }
+}
+
+fn data_comparison(p: &mut Phrase<'_, '_>) -> bool {
+    compared(p) && tested_reference(p)
+}
+
+fn model_comparison(p: &mut Phrase<'_, '_>) -> bool {
+    truncated(p)
+        && p.node(SyntaxKind::Rival, |p| p.word("against") && truncated(p))
+        && p.word("with")
+        && tested_reference(p)
+}
+
+fn inference(p: &mut Phrase<'_, '_>) -> bool {
+    target_list(p)
+        && p.word("from")
+        && compared(p)
+        && data_reference(p)
+        && p.word("by")
+        && p.node(SyntaxKind::Method, |p| p.words(&["least", "squares"]))
 }
 
 fn method_comparison(p: &mut Phrase<'_, '_>) -> bool {
@@ -853,6 +950,17 @@ fn dispersion_definition(p: &mut Phrase<'_, '_>) -> bool {
         && p.name()
 }
 
+fn weight_definition(p: &mut Phrase<'_, '_>) -> bool {
+    definition_head(p)
+        && p.word("one")
+        && p.eat(TokenKind::Minus)
+        && p.words(&["particle", "weight", "of"])
+        && p.name()
+        && (!p.word("with") || p.name())
+        && p.word("in")
+        && p.name()
+}
+
 /// `H³(G, U(1))`.
 fn cohomology_group(p: &mut Phrase<'_, '_>) -> bool {
     p.word("H")
@@ -1165,7 +1273,7 @@ fn automatic_proof(p: &mut Phrase<'_, '_>) -> bool {
     true
 }
 
-fn string(p: &mut Phrase<'_, '_>) -> bool {
+pub(crate) fn string(p: &mut Phrase<'_, '_>) -> bool {
     p.is(TokenKind::StringLit) && p.node(SyntaxKind::StringLit, |p| p.eat(TokenKind::StringLit))
 }
 
@@ -1187,8 +1295,8 @@ fn falsify_clause(p: &mut Phrase<'_, '_>) -> bool {
 #[cfg(test)]
 mod tests {
     use crate::ast::statement::{
-        EstimateMethod, ExpansionMethod, Fallback, Gate, Precision, Reference, SectorChoice,
-        SectorValue, Truncation, comparison, estimation, expansion, gate, units,
+        Arithmetic, EstimateMethod, ExpansionMethod, Fallback, Gate, Reference, SectorChoice,
+        SectorValue, Truncation, comparison, estimation, expansion, gate, inference, units,
     };
     use crate::cst::{SyntaxKind, SyntaxNode};
     use crate::span::FileId;
@@ -1242,6 +1350,14 @@ mod tests {
                 "estimate (x_c, zν) from Δ at J = 1, κ₁ = 1/100 by dlog-Padé in x",
                 Estimation,
             ),
+            (
+                "estimate J from Δ with gap of D by least squares",
+                Inference,
+            ),
+            (
+                "estimate (J, h) from ω through order 4 with E of D at g = 1/2 within 3σ by least squares",
+                Inference,
+            ),
             ("compare H_eff with exact spectrum", SpectrumComparison),
             (
                 "compare H_eff through order 4 with exact spectrum",
@@ -1262,6 +1378,21 @@ mod tests {
             (
                 "compare H_eff with quantum Monte Carlo at β = 20",
                 MethodComparison,
+            ),
+            ("compare Δ with gap of D", DataComparison),
+            ("compare ω with E of D at J = 1/2 within 3σ", DataComparison),
+            (
+                "compare Δ with gap of D at h = 1 using J estimated with E of K within 3σ",
+                DataComparison,
+            ),
+            (
+                "compare Δ with gap of D using J estimated with E of K through order 4, g estimated with E of K",
+                DataComparison,
+            ),
+            ("compare Δ against Γ with gap of D", ModelComparison),
+            (
+                "compare Δ through order 4 against Δ through total order 8 with gap of D at J = 1/2 within 3σ",
+                ModelComparison,
             ),
             ("require Δ known to O(x¹¹)", KnownGate),
             ("require Δ known to total order 4 in (t, δ)", KnownGate),
@@ -1361,6 +1492,27 @@ mod tests {
     }
 
     #[test]
+    fn an_inference_reads_targets_source_data_and_level() {
+        let read = inference(
+            &statement(
+                "estimate (J, h) from ω through order 4 with E of D at g = 1/2 within 3σ by least squares",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(read.targets, ["J", "h"]);
+        assert_eq!(read.source, "ω");
+        assert_eq!(read.order.as_deref(), Some("4"));
+        assert_eq!((read.column.as_str(), read.dataset.as_str()), ("E", "D"));
+        assert_eq!(read.point.unwrap().len(), 1);
+        assert_eq!(read.tolerance.as_deref(), Some("3"));
+        assert!(
+            estimation(&statement("estimate J from Δ with gap of D by least squares").unwrap())
+                .is_none()
+        );
+    }
+
+    #[test]
     fn an_estimate_reads_targets_source_point_and_variable() {
         let read = estimation(
             &statement("estimate (x_c, zν) from Δ at J = 1, κ₁ = 1/100 by dlog-Padé in x").unwrap(),
@@ -1398,7 +1550,7 @@ mod tests {
         assert_eq!(point.unwrap()[0].names, ["t"]);
         assert_eq!(sizes.len(), 2);
         assert_eq!(sizes[1].names, ["W"]);
-        assert_eq!(precision, Some(Precision::F64));
+        assert_eq!(precision, Some(Arithmetic::F64));
         assert_eq!(sectors.len(), 2);
         assert!(!sectors[0].particle && sectors[1].particle);
         assert_eq!(sectors[0].momenta.len(), 1);
@@ -1425,6 +1577,88 @@ mod tests {
         };
         assert_eq!(words, ["quantum", "Monte", "Carlo"]);
         assert!(point.is_some());
+
+        let data =
+            comparison(&statement("compare ω with E of D at J = 1/2 within 3σ").unwrap()).unwrap();
+        assert_eq!(data.target, "ω");
+        let Reference::Data {
+            column,
+            dataset,
+            point,
+            tolerance,
+            rival,
+            estimated,
+        } = data.reference
+        else {
+            panic!()
+        };
+        assert_eq!((column.as_str(), dataset.as_str()), ("E", "D"));
+        assert_eq!(point.unwrap()[0].names, ["J"]);
+        assert_eq!(tolerance.unwrap(), "3");
+        assert!(rival.is_none());
+        assert!(estimated.is_empty());
+
+        let given = comparison(
+            &statement(
+                "compare Δ through order 6 with gap of D at h = 1 using J estimated with E of K through order 4, g estimated with F of K within 3σ",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            (given.target.as_str(), given.order.as_deref()),
+            ("Δ", Some("6"))
+        );
+        let Reference::Data {
+            column,
+            dataset,
+            estimated,
+            tolerance,
+            ..
+        } = given.reference
+        else {
+            panic!()
+        };
+        assert_eq!((column.as_str(), dataset.as_str()), ("gap", "D"));
+        assert_eq!(tolerance.unwrap(), "3");
+        let read: Vec<_> = estimated
+            .iter()
+            .map(|e| {
+                (
+                    e.parameter.as_str(),
+                    e.column.as_str(),
+                    e.dataset.as_str(),
+                    e.order.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(read, [("J", "E", "K", Some("4")), ("g", "F", "K", None)]);
+
+        let models = comparison(
+            &statement("compare Δ through order 4 against Γ through order 8 with gap of D")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            (models.target.as_str(), models.order.as_deref()),
+            ("Δ", Some("4"))
+        );
+        let Reference::Data {
+            column,
+            dataset,
+            rival,
+            ..
+        } = models.reference
+        else {
+            panic!()
+        };
+        assert_eq!((column.as_str(), dataset.as_str()), ("gap", "D"));
+        assert_eq!(rival.unwrap(), ("Γ".into(), Some("8".into())));
+        let plain = comparison(&statement("compare Δ against Γ with gap of D").unwrap()).unwrap();
+        let Reference::Data { rival, .. } = plain.reference else {
+            panic!()
+        };
+        assert_eq!((plain.order, rival.unwrap()), (None, ("Γ".into(), None)));
     }
 
     #[test]
@@ -1552,7 +1786,7 @@ mod tests {
 
     #[test]
     fn solve_and_check_say_what_they_bind() {
-        use crate::ast::statement::{Generator, Range, claim_check, equation_system};
+        use crate::ast::statement::{ModuloGenerator, Range, claim_check, equation_system};
         let system = equation_system(
             &statement("solve for a such that a a = a, S[a] = a modulo ⟨K, a ↦ −S[a]⟩ for G ∈ {ℤ₂ × ℤ₂, S₃}")
                 .unwrap(),
@@ -1567,8 +1801,8 @@ mod tests {
             ("⟨K, a ↦ −S[a]⟩", false)
         );
         let [
-            Generator::Named(subgroup),
-            Generator::Map { variable, text, .. },
+            ModuloGenerator::Named(subgroup),
+            ModuloGenerator::Map { variable, text, .. },
         ] = modulo.generators.as_slice()
         else {
             panic!("{:?}", modulo.generators);
@@ -1593,7 +1827,7 @@ mod tests {
 
     #[test]
     fn theorem_clauses_are_read_in_order() {
-        use crate::ast::statement::{Clause, ParameterKind, Proof, Range, theorem};
+        use crate::ast::statement::{Clause, ParamKind, Proof, Range, theorem};
         let source = "theorem ssb_boundary:
   for all G : finite group,  H : subgroup of G
   define A ≔ 1/|H| Σ_{h₁, h₂ ∈ H} F[h₁, h₂]        -- the basis of Ribbon(G)
@@ -1616,11 +1850,8 @@ mod tests {
         else {
             panic!("{:?}", theorem.clauses);
         };
-        assert_eq!(parameters[0].kind, Some(ParameterKind::FiniteGroup));
-        assert_eq!(
-            parameters[1].kind,
-            Some(ParameterKind::SubgroupOf("G".into()))
-        );
+        assert_eq!(parameters[0].kind, Some(ParamKind::FiniteGroup));
+        assert_eq!(parameters[1].kind, Some(ParamKind::SubgroupOf("G".into())));
         assert_eq!((first.as_str(), second.as_str()), ("A", "Ω"));
         assert_eq!(idempotent.conclusions.len(), 1);
         assert_eq!(modular.conclusions.len(), 2);

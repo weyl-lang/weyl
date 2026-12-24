@@ -225,7 +225,7 @@ pub(super) fn symmetry_group(name: &SmolStr, inversion: bool, time_reversal: boo
 /// `[𝒯_s ‖ 𝒯_r]` is; an effective antiunitary symmetry such as `[𝒯_s C₂⊥ ‖ 𝒯_r]` does not
 /// make 𝒯-odd quantities vanish and is deliberately not reported as time reversal.
 pub(super) fn spin_group_pullback(group: &weyl_types::SpinGroup) -> SymmetrySpec {
-    use weyl_topo::point_group::{IDENTITY, INVERSION};
+    use weyl_group::point_group::{IDENTITY, INVERSION};
     let has_inversion = group.contains(&weyl_types::SpinGroupElem::new(IDENTITY, INVERSION, false));
     let has_time_reversal = group.has_time_reversal();
     let mut generators = Vec::new();
@@ -243,9 +243,24 @@ pub(super) fn spin_group_pullback(group: &weyl_types::SpinGroup) -> SymmetrySpec
     }
 }
 
-/// Indices of a plain number: dimensionless, scalar, even under 𝒯 and 𝒫.
+/// Indices of a plain number: dimensionless, scalar, with unconstrained 𝒯 and 𝒫 parity.
 fn plain() -> StrictIndices {
-    StrictIndices::scalar_even([0, 0, 0, 0])
+    StrictIndices::default()
+}
+
+/// Treat an unconstrained real scalar as parity-even when combined multiplicatively with a
+/// quantity that already carries a definite 𝒯 or 𝒫 parity.
+pub(super) fn fill_neutral_parity(
+    mut scalar: StrictIndices,
+    other: &StrictIndices,
+) -> StrictIndices {
+    if scalar.t_parity.is_none() && other.t_parity.is_some() {
+        scalar.t_parity = Some(Parity::Even);
+    }
+    if scalar.p_parity.is_none() && other.p_parity.is_some() {
+        scalar.p_parity = Some(Parity::Even);
+    }
+    scalar
 }
 
 /// `T-Idx-Mul`: dimensions add, parities multiply, O(3) characters multiply. Open indices
@@ -438,7 +453,7 @@ impl Elaborator {
                 }
             }
             Expr::Mul(a, b) => {
-                let (sa, sb) = (self.strict_of(a), self.strict_of(b));
+                let (mut sa, mut sb) = (self.strict_of(a), self.strict_of(b));
                 if sa.dim.try_add(&sb.dim).is_none() {
                     self.diagnostics.push(
                         Diagnostic::error(
@@ -449,11 +464,17 @@ impl Elaborator {
                     );
                     plain()
                 } else {
+                    if self.is_numeric_scalar(a, false) {
+                        sa = fill_neutral_parity(sa, &sb);
+                    }
+                    if self.is_numeric_scalar(b, false) {
+                        sb = fill_neutral_parity(sb, &sa);
+                    }
                     strict_mul(&sa, &sb, span, &mut self.diagnostics)
                 }
             }
             Expr::Div(a, b) => {
-                let (sa, sb) = (self.strict_of(a), self.strict_of(b));
+                let (mut sa, mut sb) = (self.strict_of(a), self.strict_of(b));
                 let Some(diff_dim) = sa.dim.try_sub(&sb.dim) else {
                     self.diagnostics.push(
                         Diagnostic::error(
@@ -464,6 +485,12 @@ impl Elaborator {
                     );
                     return plain();
                 };
+                if self.is_numeric_scalar(a, false) {
+                    sa = fill_neutral_parity(sa, &sb);
+                }
+                if self.is_numeric_scalar(b, false) {
+                    sb = fill_neutral_parity(sb, &sa);
+                }
                 // Compute quotient strict indices without negating `sb.dim` (which would
                 // overflow on `i16::MIN` even for `a / a`).
                 let mut sa_zero_dim = sa;
@@ -534,6 +561,36 @@ impl Elaborator {
         out
     }
 
+    /// Whether `id` is built purely from numeric literals and the imaginary unit `i`
+    /// (following scalar aliases) rather than declared couplings whose 𝒯/𝒫 parity is
+    /// unspecified.
+    pub(super) fn is_numeric_scalar(&self, id: ExprId, allow_imag_unit: bool) -> bool {
+        let mut stack = vec![id];
+        let mut seen = rustc_hash::FxHashSet::default();
+        while let Some(cur) = stack.pop() {
+            if !seen.insert(cur) {
+                continue;
+            }
+            match &self.module.exprs[cur] {
+                Expr::Number(_) => {}
+                Expr::ScalarRef(name) if allow_imag_unit && self.is_imaginary_unit(name) => {}
+                Expr::Neg(a) | Expr::Pow { base: a, .. } => stack.push(*a),
+                Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(a, b) => {
+                    stack.push(*a);
+                    stack.push(*b);
+                }
+                Expr::ScalarRef(name) | Expr::Ref { name, .. } => {
+                    let Some(&body) = self.define_exprs.get(name) else {
+                        return false;
+                    };
+                    stack.push(body);
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
     /// `claim <target> : invariant under <sym_name>`: every additive term must be invariant
     /// (`E0520`). `root` is the claimed expression when the target is not a name; a named
     /// target is checked on its definition. Returns the group when the claim is verified;
@@ -545,6 +602,7 @@ impl Elaborator {
         sym_name: &str,
         span: Span,
     ) -> Option<SymmetrySpec> {
+        use weyl_syntax::{ClaimCause, ClaimFailure};
         let Some(sym) = self.symmetries.iter().find(|s| s.name == sym_name).cloned() else {
             self.diagnostics.push(
                 Diagnostic::error(
@@ -565,7 +623,7 @@ impl Elaborator {
             // The per-term checks below see fermion bilinears as scalars and cannot follow
             // the spin and momentum they carry: undecided is the only other verdict.
             let verdict = if self.cartesian_ky_bands.contains(target)
-                && group.space_basis == weyl_topo::point_group::Basis::Hexagonal
+                && group.space_basis == weyl_group::point_group::Basis::Hexagonal
             {
                 None
             } else {
@@ -573,10 +631,10 @@ impl Elaborator {
             };
             match verdict {
                 Some(true) => return Some(sym),
-                Some(false) => self.diagnostics.push(Diagnostic::error(DiagCode::E0520,
+                Some(false) => self.diagnostics.push(ClaimFailure::Refuted(DiagCode::E0520).diagnostic(
                     format!("the spin-resolved dispersion of {target} is not invariant under {sym_name}"))
                     .with_primary_label(span, "the transformed momentum and spin must have the same energy")),
-                None => self.diagnostics.push(Diagnostic::error(DiagCode::E0520,
+                None => self.diagnostics.push(ClaimFailure::Undecided(ClaimCause::SymmetryCoverage).diagnostic(
                     format!("whether the band structure of {target} is invariant under spin group {sym_name} is not decided"))
                     .with_primary_label(span, "invariance not verified")
                     .with_help("decided for a single band and for a Hermitian spin-½ doublet (↑, ↓); further labels carry orbital content whose transformation is not declared; on a hexagonal lattice momenta must be written `k_1`, `k_2`, `k_3` (lattice coordinates), not Cartesian `k_y`")),
@@ -588,7 +646,7 @@ impl Elaborator {
             .exact_spin_invariance(root, sym_name, span)
             .or_else(|| self.exact_invariance(root, sym_name, span))
         {
-            return holds.then_some(sym);
+            return holds.ok().map(|()| sym);
         }
         // A group declared by its action on the modes (spin rotations of a doublet, or
         // generators given by their images) is decided only by that action: the coarse
@@ -597,9 +655,7 @@ impl Elaborator {
             || self.symmetry_actions.iter().any(|a| a.group == sym_name);
         if acts_on_modes {
             self.diagnostics.push(
-                Diagnostic::error(
-                    DiagCode::E0520,
-                    format!("whether `{target}` is invariant under `{sym_name}` is not decided"),
+                ClaimFailure::Undecided(ClaimCause::NormalForm).diagnostic(format!("whether `{target}` is invariant under `{sym_name}` is not decided"),
                 )
                 .with_primary_label(span, "invariance not verified")
                 .with_help(
@@ -614,13 +670,29 @@ impl Elaborator {
             .iter()
             .find(|g| g.name == sym_name)
             .cloned();
+        if let Some(group) = &spin_group
+            && let Some((fixed, _)) = self.spin_orbit(root, group)
+        {
+            if fixed {
+                return Some(sym);
+            }
+            self.diagnostics.push(
+                ClaimFailure::Refuted(DiagCode::E0520)
+                    .diagnostic(format!(
+                        "the spin and site action of {sym_name} changes {target}"
+                    ))
+                    .with_primary_label(span, "the transformed operator differs"),
+            );
+            return None;
+        }
         let mut summands = Vec::new();
         self.additive_summands(root, &mut summands);
         let mut ok = true;
         // Time reversal maps S⁺ to −S⁻: a ladder term carries no 𝒯 parity of its own and
         // pairs with its partner, so the whole operator is compared with its image.
         if sym.has_time_reversal && self.mentions_spin_ladder(root) {
-            let message = match self.time_reversal_invariant(root) {
+            let reversal = self.time_reversal_invariant(root);
+            let message = match reversal {
                 Some(true) => None,
                 Some(false) => Some(format!(
                     "`{target}` is not invariant under the time reversal in `{sym_name}`: its image Θ{target}Θ⁻¹ is a different operator"
@@ -631,7 +703,10 @@ impl Elaborator {
             };
             if let Some(message) = message {
                 self.diagnostics.push(
-                    Diagnostic::error(DiagCode::E0520, message)
+                    match reversal {
+                        Some(_) => ClaimFailure::Refuted(DiagCode::E0520),
+                        None => ClaimFailure::Undecided(ClaimCause::SymmetryCoverage),
+                    }.diagnostic(message)
                         .with_primary_label(span, "time-reversal invariance not verified")
                         .with_help("Θ S^± Θ⁻¹ = −S^∓: pair every ladder term with its partner, or write it with Sˣ, Sʸ"),
                 );
@@ -657,12 +732,14 @@ impl Elaborator {
                 // (Sᶻ under spin rotations about z), undecided otherwise, since signs may
                 // still cancel in a product.
                 if self.mentions_vector_component(id) {
-                    if !self.vector_components_fixed(id, group, time_reversal_fixed) {
+                    let monomial_fixed = self
+                        .spin_component_monomial(id)
+                        .is_some_and(|axes| group.fixes_spin_monomial(&axes, time_reversal_fixed));
+                    if !monomial_fixed
+                        && !self.vector_components_fixed(id, group, time_reversal_fixed)
+                    {
                         self.diagnostics.push(
-                            Diagnostic::error(
-                                DiagCode::E0520,
-                                format!(
-                                    "term `{label}` is built from Cartesian components of a vector field, whose rotation under spin group `{sym_name}` is not decided"
+                            ClaimFailure::Undecided(ClaimCause::SymmetryCoverage).diagnostic(format!("term `{label}` is built from Cartesian components of a vector field, whose rotation under spin group `{sym_name}` is not decided"
                                 ),
                             )
                             .with_primary_label(span, "invariance not verified")
@@ -677,10 +754,7 @@ impl Elaborator {
                     let total = 3usize.pow(qty.rank() as u32);
                     if !group.decides(&qty) {
                         self.diagnostics.push(
-                            Diagnostic::error(
-                                DiagCode::E0520,
-                                format!(
-                                    "term `{label}` carries {} spin indices; its invariance under the continuous spin rotations of `{sym_name}` is not decided by their finite stand-in",
+                            ClaimFailure::Undecided(ClaimCause::SymmetryCoverage).diagnostic(format!("term `{label}` carries {} spin indices; its invariance under the continuous spin rotations of `{sym_name}` is not decided by their finite stand-in",
                                     qty.spin_rank()
                                 ),
                             )
@@ -692,8 +766,7 @@ impl Elaborator {
                     let fixed = group.independent_components(&qty);
                     if fixed != total {
                         self.diagnostics.push(
-                        Diagnostic::error(
-                            DiagCode::E0520,
+                        ClaimFailure::Refuted(DiagCode::E0520).diagnostic(
                             format!(
                                 "term `{label}` is not invariant under spin group `{sym_name}`: only {fixed} of its {total} components are fixed"
                             ),
@@ -797,12 +870,60 @@ impl Elaborator {
                     .or_else(|| crate::query::model_hamiltonian(&self.module))
             })
             .flatten();
+        // Under a spin group the expectation value is the group average of the tensor: it
+        // vanishes when the projector onto the trivial representation fixes no component.
+        let without_trivial_irrep: Vec<SmolStr> = if self.mentions_vector_component(op) {
+            Vec::new()
+        } else {
+            let qty = weyl_types::Quantity::Expectation(weyl_types::TensorTy::from_strict(&strict));
+            self.spin_groups
+                .iter()
+                .filter(|g| g.decides(&qty) && g.independent_components(&qty) == 0)
+                .map(|g| g.name.clone())
+                .collect()
+        };
+        // A product of Cartesian spin components is one component of a spin tensor. A group
+        // acting on spin alone moves no site, so it constrains that tensor at any sites.
+        let mut component_forbidden: Vec<SmolStr> = match self.spin_component_monomial(op) {
+            Some(axes) if !axes.is_empty() => {
+                let qty = weyl_types::Quantity::Expectation(weyl_types::TensorTy::new(
+                    axes.iter().map(|_| weyl_types::Slot::Spin),
+                ));
+                let one = [(axes, weyl_num::Rational::from_i64(1))];
+                self.spin_groups
+                    .iter()
+                    .filter(|g| {
+                        g.elements.iter().all(|e| {
+                            e.space == weyl_types::SpinGroupElem::IDENTITY.space && !e.antilinear
+                        }) && g.decides(&qty)
+                            && g.forbids(&qty, &one)
+                    })
+                    .map(|g| g.name.clone())
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        component_forbidden.extend(
+            self.spin_groups
+                .iter()
+                .filter(|g| self.spin_orbit(op, g).is_some_and(|(_, zero)| zero))
+                .map(|g| g.name.clone()),
+        );
         let forbidden = self.verified_symmetries.iter().any(|(target, sym)| {
             let applies = match &equilibrium {
                 Some(h) => target == h,
                 None => declared_groups.iter().any(|&g| g == sym.name.as_str()),
             };
-            applies && synth_select_expectation_with_herm(&strict, true, true, op_hermitian, sym)
+            let irrep_trivial = !without_trivial_irrep.contains(&sym.name);
+            applies
+                && (component_forbidden.contains(&sym.name)
+                    || synth_select_expectation_with_herm(
+                        &strict,
+                        true,
+                        irrep_trivial,
+                        op_hermitian,
+                        sym,
+                    ))
         });
         if forbidden && let Some(h) = equilibrium {
             self.equilibrium_selections.push((h, span));

@@ -1,5 +1,6 @@
 //! The manifold-local form of the check, for clusters the dense reference cannot hold:
-//! more than 20 fermion modes, or boson modes (an infinite Fock space).
+//! more than 20 bits of fermion occupations and spin weights, or boson modes (an
+//! infinite Fock space).
 //!
 //! `H₀` must be diagonal in the occupation basis. For a seed state `s` of energy `E`,
 //! let `D` be the `H₀ = E` states that `V` connects to `s` within `order` steps, closed
@@ -12,19 +13,20 @@
 //!
 //! Bosons use the unnormalised basis `|n) = (a†)^n |0⟩`, in which `a† |n) = |n+1)` and
 //! `a |n) = n |n−1)`: every matrix element is rational, and the similarity to the
-//! normalised basis leaves traces unchanged.
+//! normalised basis leaves traces unchanged. Spins use `|j) = (S⁻)^j |S⟩` likewise.
 //!
-//! Seeds are the vacuum and, for every term of `H₀`, `V` and `H_eff`, the state holding
+//! Seeds are the vacuum (no fermion or boson, every spin at its top weight) and, for every term of `H₀`, `V` and `H_eff`, the state holding
 //! exactly the quanta the term removes, in order of total occupation. Coverage is the
 //! set of manifolds checked; a manifold above the size caps is reported, not guessed.
 
 use std::collections::{BTreeSet, HashMap};
 
-use weyl_hir::{EffectiveHamiltonian, FermiSwModel, FermiTerm};
 use weyl_num::Rational;
+use weyl_sir::{EffectiveHamiltonian, FermiSwModel, FermiTerm};
 
 use super::{
     MAX_POWER, Matrix, SwSpectrumReport, act, add, fail, matmul, mod_inv_u64, mul, pow, residue,
+    spin_step,
 };
 use crate::{OracleCounterexample, Verdict};
 
@@ -35,16 +37,24 @@ const MAX_WORK: usize = 1 << 13;
 /// Manifolds checked per call.
 const MAX_MANIFOLDS: usize = 48;
 
-/// A Fock state: fermion occupations as bits, boson occupation numbers.
+/// A basis state: fermion occupations as bits, boson occupation numbers, and for every
+/// spin the number `j = S − m` of lowerings from its top weight.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct State {
     f: u64,
     b: Box<[u16]>,
+    s: Box<[u16]>,
 }
 
 impl State {
     fn occupation(&self) -> u32 {
-        self.f.count_ones() + self.b.iter().map(|&n| u32::from(n)).sum::<u32>()
+        self.f.count_ones()
+            + self
+                .b
+                .iter()
+                .chain(self.s.iter())
+                .map(|&n| u32::from(n))
+                .sum::<u32>()
     }
 
     fn describe(&self, model: &FermiSwModel) -> String {
@@ -64,6 +74,13 @@ impl State {
                 .map_or_else(|| format!("b{m}"), ToString::to_string);
             parts.push(format!("{name}^{n}"));
         }
+        for (k, &j) in self.s.iter().enumerate().filter(|(_, j)| **j > 0) {
+            let name = model
+                .spins
+                .get(k)
+                .map_or_else(|| format!("s{k}"), |s| s.name.to_string());
+            parts.push(format!("{name}↓{j}"));
+        }
         if parts.is_empty() {
             "|0⟩".into()
         } else {
@@ -72,7 +89,8 @@ impl State {
     }
 }
 
-/// The boson multiplicity `Π n (n−1) … (n−a+1)`, kept as its factors so it never overflows.
+/// The boson multiplicity `Π n (n−1) … (n−a+1)` times the spin ladder elements, kept as
+/// its factors so it never overflows.
 struct Multiplicity(Vec<u16>);
 
 impl Multiplicity {
@@ -89,20 +107,33 @@ impl Multiplicity {
     }
 }
 
-/// A term whose image lies outside the representable Fock states: a boson mode the model
-/// does not declare, or an occupation past `u16::MAX`.
+/// A term whose image lies outside the representable states: a boson mode or a spin the
+/// model does not declare, or an occupation past `u16::MAX`.
 #[derive(Debug)]
 struct Unrepresentable;
 
-const UNREPRESENTABLE: &str = "a boson occupation past 65535 or an undeclared boson mode";
+const UNREPRESENTABLE: &str = "a boson occupation past 65535, or an undeclared boson mode or spin";
 
-/// `term |s) = ± k |image)` with `k` the boson multiplicity; `Ok(None)` if it annihilates `s`.
+/// `term |s) = ± k |image)` with `k` the multiplicity; `Ok(None)` if it annihilates `s`.
 fn act_mixed(
     term: &FermiTerm,
     s: &State,
+    two_s: &[u16],
 ) -> Result<Option<(State, bool, Multiplicity)>, Unrepresentable> {
     let mut b = s.b.clone();
+    let mut spins = s.s.clone();
     let mut k = Vec::new();
+    for f in term.spin.iter().rev() {
+        let (j, &spin) = spins
+            .get_mut(f.spin as usize)
+            .zip(two_s.get(f.spin as usize))
+            .ok_or(Unrepresentable)?;
+        let Some((image, factors)) = spin_step(f, spin, *j) else {
+            return Ok(None);
+        };
+        *j = image;
+        k.extend(factors);
+    }
     for bp in &term.bose {
         let n = b.get_mut(bp.mode as usize).ok_or(Unrepresentable)?;
         if *n < bp.annihilate {
@@ -116,13 +147,17 @@ fn act_mixed(
     let Some((f, negative)) = act(term, s.f) else {
         return Ok(None);
     };
-    Ok(Some((State { f, b }, negative, Multiplicity(k))))
+    Ok(Some((State { f, b, s: spins }, negative, Multiplicity(k))))
 }
 
 /// The energy of a basis state under a diagonal `H₀`; `None` when `H₀` is not diagonal or
-/// names an undeclared boson mode. A diagonal term leaves every occupation unchanged, so
-/// it never leaves the representable states.
-fn energy_fn(h0: &[FermiTerm], bose_modes: usize) -> Option<impl Fn(&State) -> Rational + '_> {
+/// names an undeclared boson mode or spin. A diagonal term leaves every occupation
+/// unchanged, so it never leaves the representable states.
+fn energy_fn<'a>(
+    h0: &'a [FermiTerm],
+    bose_modes: usize,
+    two_s: &'a [u16],
+) -> Option<impl Fn(&State) -> Rational + 'a> {
     let diagonal = |t: &FermiTerm| {
         let mut c = t.create.clone();
         let mut a = t.annihilate.clone();
@@ -133,11 +168,14 @@ fn energy_fn(h0: &[FermiTerm], bose_modes: usize) -> Option<impl Fn(&State) -> R
             && t.bose
                 .iter()
                 .all(|bp| bp.create == bp.annihilate && (bp.mode as usize) < bose_modes)
+            && t.spin
+                .iter()
+                .all(|f| f.shift == 0 && (f.spin as usize) < two_s.len())
     };
     h0.iter().all(diagonal).then_some(move |s: &State| {
         let mut e = Rational::zero();
         for t in h0 {
-            if let Ok(Some((_, negative, k))) = act_mixed(t, s) {
+            if let Ok(Some((_, negative, k))) = act_mixed(t, s, two_s) {
                 let x = &t.re * &k.rational();
                 e = if negative { &e - &x } else { &e + &x };
             }
@@ -148,7 +186,9 @@ fn energy_fn(h0: &[FermiTerm], bose_modes: usize) -> Option<impl Fn(&State) -> R
 
 /// The states within `depth` steps of `from` under `terms`; `Ok(None)` above `cap`.
 fn reach(
+    model: &FermiSwModel,
     terms: &[&FermiTerm],
+    two_s: &[u16],
     from: &BTreeSet<State>,
     depth: usize,
     cap: usize,
@@ -159,10 +199,10 @@ fn reach(
         let mut next = Vec::new();
         for s in &frontier {
             for t in terms {
-                let Some((image, _, _)) = act_mixed(t, s)? else {
+                let Some((image, _, _)) = act_mixed(t, s, two_s)? else {
                     continue;
                 };
-                if seen.insert(image.clone()) {
+                if model.is_physical(|k| image.s[k] == 0) && seen.insert(image.clone()) {
                     if seen.len() > cap {
                         return Ok(None);
                     }
@@ -177,7 +217,9 @@ fn reach(
 
 /// `D` and `W` for a seed, or the reason the manifold is too large.
 fn manifold(
+    model: &FermiSwModel,
     v: &[&FermiTerm],
+    two_s: &[u16],
     energy: &dyn Fn(&State) -> Rational,
     seed: &State,
     order: usize,
@@ -185,7 +227,7 @@ fn manifold(
     let e = energy(seed);
     let mut d: BTreeSet<State> = std::iter::once(seed.clone()).collect();
     loop {
-        let around = reach(v, &d, order, MAX_WORK * 4)
+        let around = reach(model, v, two_s, &d, order, MAX_WORK * 4)
             .map_err(|_| UNREPRESENTABLE.to_string())?
             .ok_or_else(|| format!("more than {} states within {order} steps", MAX_WORK * 4))?;
         let grown: BTreeSet<State> = around.into_iter().filter(|s| energy(s) == e).collect();
@@ -197,7 +239,7 @@ fn manifold(
         }
         d = grown;
     }
-    let w = reach(v, &d, order.saturating_sub(1), MAX_WORK)
+    let w = reach(model, v, two_s, &d, order.saturating_sub(1), MAX_WORK)
         .map_err(|_| UNREPRESENTABLE.to_string())?
         .ok_or_else(|| format!("wave-operator space above {MAX_WORK} states"))?;
     let rest: Vec<State> = w.into_iter().filter(|s| !d.contains(s)).collect();
@@ -237,7 +279,8 @@ pub(super) fn bloch_series(
     inv: &[u64],
     order: usize,
     p: u64,
-    apply_v: impl Fn(&[Vec<u64>]) -> Vec<Vec<u64>>,
+    max_degree: usize,
+    apply_v: impl Fn(usize, &[Vec<u64>]) -> Vec<Vec<u64>>,
 ) -> Vec<Matrix> {
     let n_w = nd + inv.len();
     let mut omegas: Vec<Vec<Vec<u64>>> = vec![
@@ -247,7 +290,17 @@ pub(super) fn bloch_series(
     ];
     let mut bloch: Vec<Matrix> = vec![identity_e];
     for n in 1..=order {
-        let mut x = apply_v(&omegas[n - 1]);
+        let mut x = vec![vec![0; n_w]; nd];
+        for degree in 1..=n.min(max_degree) {
+            let contribution = apply_v(degree, &omegas[n - degree]);
+            for (slot, y) in x
+                .iter_mut()
+                .flatten()
+                .zip(contribution.into_iter().flatten())
+            {
+                *slot = add(*slot, y, p);
+            }
+        }
         let h: Matrix = (0..nd * nd).map(|i| x[i % nd][i / nd]).collect();
         bloch.push(h);
         if n == order {
@@ -295,6 +348,7 @@ enum Outcome {
 }
 
 struct Context<'a> {
+    two_s: &'a [u16],
     model: &'a FermiSwModel,
     effective: &'a EffectiveHamiltonian,
     var_perm: &'a [usize],
@@ -334,14 +388,16 @@ fn check_one(
     }
     // Sparse matrices of each V_j on W, columns by source.
     let mut v_cols: Vec<Vec<Vec<(usize, u64)>>> = Vec::new();
-    for (_, terms) in &cx.model.perturbations {
+    let mut exponents = Vec::new();
+    for (exponent, terms) in super::perturbation_terms(cx.model) {
+        exponents.push(exponent);
         let mut cols = vec![Vec::new(); all.len()];
         for t in terms {
             let Some(c) = coefficient(t, p, i_unit) else {
                 return Outcome::BadPrime;
             };
             for (col, s) in all.iter().enumerate() {
-                let Ok(image) = act_mixed(t, s) else {
+                let Ok(image) = act_mixed(t, s, cx.two_s) else {
                     return Outcome::Unrepresentable;
                 };
                 let Some((image, negative, k)) = image else {
@@ -368,13 +424,16 @@ fn check_one(
                 return Outcome::BadPrime;
             };
             for (col, s) in d.iter().enumerate() {
-                let Ok(image) = act_mixed(t, s) else {
+                let Ok(image) = act_mixed(t, s, cx.two_s) else {
                     return Outcome::Unrepresentable;
                 };
                 let Some((image, negative, k)) = image else {
                     continue;
                 };
                 let x = mul(c, k.residue(p), p);
+                if !cx.model.is_physical(|k| image.s[k] == 0) {
+                    continue;
+                }
                 let x = if negative { (p - x) % p } else { x };
                 match index.get(&image) {
                     Some(&row) if row < nd => m[row * nd + col] = add(m[row * nd + col], x, p),
@@ -423,15 +482,20 @@ fn check_one(
         .collect();
     for ray in cx.rays {
         // V Ω for Ω stored column-major: omega[col][row], rows over W.
-        let apply_v = |omega: &[Vec<u64>]| -> Vec<Vec<u64>> {
+        let weights: Vec<_> = exponents
+            .iter()
+            .map(|e| super::ray_term(e, ray, p))
+            .collect();
+        let max_degree = weights.iter().map(|w| w.0).max().unwrap_or(0);
+        let apply_v = |degree: usize, omega: &[Vec<u64>]| -> Vec<Vec<u64>> {
             omega
                 .iter()
                 .map(|column| {
                     let mut out = vec![0u64; n_w];
                     for (src, &x) in column.iter().enumerate().filter(|(_, x)| **x != 0) {
                         for (j, cols) in v_cols.iter().enumerate() {
-                            let r = ray[j] % p;
-                            if r == 0 {
+                            let (k, r) = weights[j];
+                            if k != degree || r == 0 {
                                 continue;
                             }
                             let xr = mul(x, r, p);
@@ -444,7 +508,7 @@ fn check_one(
                 })
                 .collect()
         };
-        let bloch = bloch_series(nd, identity_e.clone(), &inv, order, p, apply_v);
+        let bloch = bloch_series(nd, identity_e.clone(), &inv, order, p, max_degree, apply_v);
         let mut dressed = vec![vec![0u64; nd * nd]; order + 1];
         dressed[0] = identity_e.clone();
         for (degree, exponent, m) in &eff {
@@ -510,17 +574,22 @@ pub(super) fn check_manifolds(
     report: &mut SwSpectrumReport,
 ) -> Verdict {
     let nb = model.bose_modes.len();
-    let Some(energy) = energy_fn(&model.h0, nb) else {
+    let two_s: Vec<u16> = model.spins.iter().map(|s| s.two_s).collect();
+    let two_s = two_s.as_slice();
+    let Some(energy) = energy_fn(&model.h0, nb, two_s) else {
         return Verdict::Inconclusive {cause:crate::InconclusiveCause::ManifoldDimension,
             reason: "H₀ is not diagonal in the occupation basis, so the manifold-local check does not apply".into(),
         };
     };
     let order = (effective.order as usize).max(1);
-    let v: Vec<&FermiTerm> = model
-        .perturbations
-        .iter()
+    let v: Vec<&FermiTerm> = super::perturbation_terms(model)
         .flat_map(|(_, terms)| terms)
         .collect();
+    let mut initial = vec![0u16; two_s.len()];
+    for (&first, &d) in &model.physical {
+        let bits = d.next_power_of_two().trailing_zeros().max(1);
+        initial[first as usize..(first + bits) as usize].fill(1);
+    }
     let removed = |t: &FermiTerm| -> Option<State> {
         let mut b = vec![0u16; nb];
         for bp in &t.bose {
@@ -530,12 +599,22 @@ pub(super) fn check_manifolds(
             .annihilate
             .iter()
             .try_fold(0u64, |f, &m| (m < 64).then(|| f | 1 << m))?;
-        Some(State { f, b: b.into() })
+        let mut s = initial.clone();
+        for sp in &t.spin {
+            let top = i32::from(*two_s.get(sp.spin as usize)?);
+            *s.get_mut(sp.spin as usize)? = u16::try_from((top - i32::from(sp.m2)) / 2).ok()?;
+        }
+        Some(State {
+            f,
+            b: b.into(),
+            s: s.into(),
+        })
     };
     let mut seeds: BTreeSet<(u32, State)> = BTreeSet::new();
     let vacuum = State {
         f: 0,
         b: vec![0u16; nb].into(),
+        s: initial.clone().into(),
     };
     seeds.insert((0, vacuum));
     let effective_terms = effective.terms.iter().flat_map(|(_, terms)| terms);
@@ -545,11 +624,12 @@ pub(super) fn check_manifolds(
         .chain(v.iter().copied())
         .chain(effective_terms)
     {
-        if let Some(s) = removed(t) {
+        if let Some(s) = removed(t).filter(|s| model.is_physical(|k| s.s[k] == 0)) {
             seeds.insert((s.occupation(), s));
         }
     }
     let cx = Context {
+        two_s,
         model,
         effective,
         var_perm,
@@ -569,7 +649,7 @@ pub(super) fn check_manifolds(
             unseeded += 1;
             continue;
         }
-        let (d, rest) = match manifold(&v, energy, seed, order) {
+        let (d, rest) = match manifold(model, &v, two_s, energy, seed, order) {
             Ok(x) => x,
             Err(why) => {
                 skipped.push(format!("{}: {why}", seed.describe(model)));
@@ -649,7 +729,7 @@ pub(super) fn check_manifolds(
 
 #[cfg(test)]
 mod tests {
-    use weyl_hir::BosePower;
+    use weyl_sir::BosePower;
 
     use super::*;
 
@@ -664,6 +744,7 @@ mod tests {
                 create,
                 annihilate,
             }],
+            spin: Vec::new(),
         }
     }
 
@@ -673,8 +754,9 @@ mod tests {
         let s = State {
             f: 0,
             b: vec![30u16].into(),
+            s: Box::default(),
         };
-        let (image, negative, k) = act_mixed(&boson_term(0, 0, 25), &s).unwrap().unwrap();
+        let (image, negative, k) = act_mixed(&boson_term(0, 0, 25), &s, &[]).unwrap().unwrap();
         assert_eq!((image.b[0], negative), (5, false));
         let exact = (6..=30u64).fold(Rational::one(), |acc, n| &acc * &Rational::from_u64(n));
         assert_eq!(k.rational(), exact);
@@ -683,8 +765,8 @@ mod tests {
         assert_eq!(k.residue(p), by_hand);
         // Too few quanta annihilate; an occupation past u16 or an undeclared mode is an
         // error, never a silent zero.
-        assert!(act_mixed(&boson_term(0, 0, 31), &s).unwrap().is_none());
-        assert!(act_mixed(&boson_term(0, u16::MAX, 0), &s).is_err());
-        assert!(act_mixed(&boson_term(1, 1, 0), &s).is_err());
+        assert!(act_mixed(&boson_term(0, 0, 31), &s, &[]).unwrap().is_none());
+        assert!(act_mixed(&boson_term(0, u16::MAX, 0), &s, &[]).is_err());
+        assert!(act_mixed(&boson_term(1, 1, 0), &s, &[]).is_err());
     }
 }

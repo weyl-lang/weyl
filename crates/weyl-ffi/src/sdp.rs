@@ -82,25 +82,6 @@ impl Kernels {
     }
 }
 
-#[cfg(feature = "native")]
-impl crate::native::NativeKernels {
-    pub fn sdp(
-        &self,
-        index: usize,
-        input: &[f64],
-        backend: &str,
-    ) -> Result<SdpEvaluation, FfiError> {
-        if input.iter().any(|x| !x.is_finite()) {
-            return Err(error("SDP variables must be finite"));
-        }
-        evaluate_output(
-            &self.export(index)?.kernel,
-            self.call(index, input)?,
-            backend,
-        )
-    }
-}
-
 /// How an SDP solve ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -814,7 +795,8 @@ impl Kernels {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use weyl_num::{Rational, linear::SparseRow};
+    use weyl_num::Rational;
+    use weyl_tir::affine::SparseRow;
     use weyl_tir::sdp::{AffineExpression, MatrixEntry, SdpBlock, SdpProblem};
 
     fn expression(constant: i64, coefficients: &[(usize, i64)]) -> AffineExpression {

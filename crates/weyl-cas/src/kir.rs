@@ -204,11 +204,6 @@ impl<'a> KirMachine<'a> {
             .sum()
     }
 
-    /// `Q` of a basis state.
-    pub fn q_of(&self, state: &[u8]) -> i64 {
-        i64::try_from(self.q_of_i128(state)).expect("quasiparticle number overflow")
-    }
-
     fn sink(&self) -> SortingSink<Fp> {
         SortingSink::new(self.n_primes, &self.budget, &self.spill).with_threads(self.threads)
     }

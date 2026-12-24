@@ -1,21 +1,24 @@
 //! Exact tensor-network contractions and finite-depth LU witnesses for the statements
-//! [`weyl_hir::tensor_model`] reads.
+//! [`weyl_models::tensor_model`] reads.
 use std::{collections::BTreeMap, fmt::Write};
 use weyl_canonical::OperatorAlgebra;
+use weyl_group::FinGroup;
 use weyl_hir::hir::HirModule;
-use weyl_hir::tensor_model::{
+use weyl_models::tensor_model::{
     Category, LocalOperator, Mpo, Phase, Pulled, TensorClaim, TensorStatement,
 };
 use weyl_num::Cyclotomic;
 use weyl_syntax::{DiagCode, Diagnostic};
 use weyl_topo::{
-    ExactTensor, FinGroup, FusionData, GInjectivePeps, GaugeLattice, GroupCohomology, LuCircuit,
-    LuGate, LuLayer, MatrixUnitOp, NCocycle, PhaseInvariant, QuantumDouble, StringNetPeps,
+    ExactTensor, FusionData, GInjectivePeps, GaugeLattice, GroupCohomology, LuCircuit, LuGate,
+    LuLayer, MatrixUnitOp, NCocycle, PhaseInvariant, QuantumDouble, StringNetPeps,
     TwistedQuantumDouble, check_lu_inequivalent, check_mpo_pulls_through, string_net::StringNet,
 };
 
 #[derive(Debug, Clone, Default)]
 pub struct TensorProgram {
+    pub contractions: weyl_lean::fusion::Contractions,
+    pub categories: Vec<FusionData>,
     pub active: bool,
     pub diagnostics: Vec<Diagnostic>,
     pub output: String,
@@ -266,7 +269,7 @@ impl Context {
                 self.operators.insert(name.to_string(), op);
                 Ok(format!("{name}: exact local operator"))
             }
-            TensorStatement::Claim(claim) => self.claim(claim),
+            TensorStatement::Claim(_) => unreachable!(),
         }
     }
     fn phase(&self, phase: &Phase) -> Result<Vec<PhaseInvariant>, String> {
@@ -285,7 +288,11 @@ impl Context {
             PhaseInvariant::TSpectrum(t),
         ])
     }
-    fn claim(&self, claim: &TensorClaim) -> Result<String, String> {
+    fn claim(
+        &self,
+        claim: &TensorClaim,
+        cert: &mut weyl_lean::fusion::Contractions,
+    ) -> Result<String, String> {
         match claim {
             TensorClaim::PullsThrough { operator, tensor } => {
                 let p = self
@@ -300,11 +307,13 @@ impl Context {
                             .ok_or_else(|| format!("unknown MPO family {family}"))?;
                         for mpo in &family.mpos {
                             check_mpo_pulls_through(&p.a, mpo).map_err(|e| e.to_string())?;
+                            cert.pulling(&p.a, mpo);
                         }
                     }
                     Pulled::One(mpo) => {
-                        check_mpo_pulls_through(&p.a, &self.mpo(mpo)?)
-                            .map_err(|e| e.to_string())?;
+                        let m = self.mpo(mpo)?;
+                        check_mpo_pulls_through(&p.a, &m).map_err(|e| e.to_string())?;
+                        cert.pulling(&p.a, &m);
                     }
                 }
                 Ok(format!(
@@ -312,17 +321,23 @@ impl Context {
                 ))
             }
             TensorClaim::GInjective(a) => {
-                self.groups
+                let p = self
+                    .groups
                     .get(a.as_str())
-                    .ok_or("unknown G-injective PEPS")?
-                    .check_g_injective()?;
+                    .ok_or("unknown G-injective PEPS")?;
+                p.check_g_injective()?;
+                cert.injective(p);
                 Ok(format!("{a}: G-invariant; rank(A) = rank(P_G)"))
             }
             TensorClaim::MpoFusion(o) => {
-                self.families
+                let p = self
+                    .families
                     .get(o.as_str())
-                    .ok_or_else(|| format!("unknown MPO family {o}"))?
-                    .check_mpo_fusion()?;
+                    .ok_or_else(|| format!("unknown MPO family {o}"))?;
+                p.mpo_products(|a, b, rhs| cert.multiplication(a, b, rhs))?;
+                for m in &p.mpos {
+                    cert.pulling(&p.a, m);
+                }
                 Ok(format!(
                     "{o}: MPO fusion algebra verified by exact contractions"
                 ))
@@ -359,7 +374,11 @@ impl Context {
                     ));
                 }
                 let torus = GaugeLattice::honeycomb_torus(lx, ly);
-                let ground = peps.check_ground_state_of_string_net(&net, &torus)?;
+                let ground = peps.check_ground_state_of_string_net(
+                    &net,
+                    &torus,
+                    cert.record_steps(net.category.n),
+                )?;
                 Ok(format!(
                     "PEPS({state}): Q_v Ψ = Ψ and B_p Ψ = Ψ of LevinWen({hamiltonian}) on {lx}×{ly} torus ({} nonzero amplitudes)",
                     ground.entries.len()
@@ -425,6 +444,7 @@ impl Context {
             TensorClaim::Depth { circuit: u, depth } => {
                 let circuit = self.circuits.get(u.as_str()).ok_or("unknown LU circuit")?;
                 let summary = circuit.verify(None)?;
+                cert.unitaries(circuit);
                 if *depth as usize != summary.depth {
                     return Err(format!(
                         "circuit depth is {}, expected {depth}",
@@ -442,11 +462,15 @@ impl Context {
                 image,
             } => {
                 let circuit = self.circuits.get(u.as_str()).ok_or("unknown LU circuit")?;
+                let h = self.op(operator)?;
+                let target = self.op(image)?;
                 circuit.verify_hamiltonian_equivalence(
-                    &[self.op(operator)?],
-                    &[self.op(image)?],
+                    std::slice::from_ref(&h),
+                    std::slice::from_ref(&target),
                     None,
+                    |a, b, product| cert.multiplication(a, b, &[product]),
                 )?;
+                cert.unitaries(circuit);
                 Ok(format!(
                     "{u} {operator} {u}† = {image}: exact LU equivalence"
                 ))
@@ -465,7 +489,11 @@ pub fn analyze(declared: &HirModule) -> TensorProgram {
     };
     let mut context = Context::default();
     for (statement, span) in &model.statements {
-        match context.statement(statement) {
+        let result = match statement {
+            TensorStatement::Claim(claim) => context.claim(claim, &mut out.contractions),
+            _ => context.statement(statement),
+        };
+        match result {
             Ok(line) => {
                 let _ = writeln!(out.output, "{line}");
             }
@@ -475,8 +503,61 @@ pub fn analyze(declared: &HirModule) -> TensorProgram {
             ),
         }
     }
+    out.categories = context
+        .peps
+        .into_values()
+        .chain(context.families.into_values())
+        .map(|p| p.data)
+        .collect();
     out
 }
 pub fn render(program: &TensorProgram) -> String {
     program.output.clone()
+}
+
+pub(crate) fn export(
+    model: &weyl_models::tensor_model::TensorModel,
+    data: &mut crate::model_data::Data,
+) -> Result<(), String> {
+    let mut ctx = Context::default();
+    for (statement, _) in &model.statements {
+        if !matches!(statement, TensorStatement::Claim(_)) {
+            ctx.statement(statement)?;
+        }
+    }
+    for (name, category) in &ctx.categories {
+        data.fusion(name, &ctx.category(category)?);
+    }
+    for (name, p) in ctx.peps {
+        data.tensor(&name, &p.a);
+    }
+    for (name, p) in ctx.families {
+        for (label, m) in p.data.names.iter().zip(&p.mpos) {
+            data.tensor(&format!("{name}[{label}]"), m);
+        }
+    }
+    for (name, p) in ctx.groups {
+        data.group(&name, &p.group);
+        data.tensor(&name, &p.a);
+    }
+    for (name, m) in ctx.mpos {
+        data.tensor(&name, &m);
+    }
+    for (name, op) in ctx.operators {
+        data.operator(&name, &op);
+    }
+    for (name, circuit) in ctx.circuits {
+        for (i, layer) in circuit.layers.iter().enumerate() {
+            for (j, g) in layer.gates.iter().enumerate() {
+                data.operator(&format!("{name}[{i},{j}]"), &g.op);
+            }
+        }
+    }
+    for (name, elements) in ctx.subgroups {
+        data.emit(&name, &format!("def elements : List Nat := {elements:?}"));
+    }
+    for (name, size) in ctx.lattices {
+        data.emit(&name, &format!("def torus : Nat × Nat := {size:?}"));
+    }
+    Ok(())
 }

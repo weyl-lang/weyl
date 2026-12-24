@@ -10,8 +10,8 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use weyl_canonical::PauliWord;
-use weyl_hir::SirModel;
 use weyl_num::Field;
+use weyl_sir::SirModel;
 use weyl_types::Trunc;
 
 use crate::sort::WireCoeff;

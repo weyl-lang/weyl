@@ -1,27 +1,19 @@
 //! The unreduced control of the ED oracle.
 //!
-//! The oracle diagonalizes a Hamiltonian reduced by its own stabilizer algebra. Before a
-//! verdict from that reduction is trusted, the same sector energies are computed once
-//! without it: the microscopic Hamiltonian is taken from the HIR as a TIR `MatVec`
-//! kernel over the full `2^N` computational basis, compiled by the Cranelift backend,
-//! and diagonalized by a Lanczos iteration that is kept in the sector by projecting with
-//! the microscopic symmetry operators themselves. The full basis confines this to small
+//! The oracle diagonalizes a Hamiltonian reduced by its own stabilizer algebra. A full-basis
+//! Lanczos iteration projects with the microscopic symmetry operators. The full basis confines this to small
 //! rings (`N = (2W + 2)·L ≤ 24`, so `L ≤ 4` at `W = 2`); it checks the reduction, not the
 //! series.
-
-#![cfg_attr(not(feature = "jit"), allow(unused_imports, dead_code))]
 
 use std::collections::BTreeMap;
 
 use smol_str::SmolStr;
 use weyl_hir::HirModule;
 use weyl_num::Rational;
-use weyl_oracle::EdOracle;
 use weyl_oracle::ed::{
     BlockHamiltonian, LanczosOpts, Momentum, MomentumBasis, Reference, Sector, lowest_eigenvalue,
 };
 use weyl_oracle::micro::{CssType, MicroModel, Reduced, eval_poly};
-use weyl_tir::Precision;
 
 /// One sector energy computed both ways.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -36,7 +28,7 @@ pub struct ControlReport {
     pub size_l: u32,
     pub height_w: u32,
     pub qubits: usize,
-    /// Pauli words in the compiled kernel.
+    /// Pauli words in the microscopic Hamiltonian.
     pub kernel_terms: usize,
     pub points: Vec<ControlPoint>,
     /// Largest difference between the two computations.
@@ -106,8 +98,6 @@ fn lowest_ritz(alpha: &[f64], beta: &[f64]) -> f64 {
 /// the parameter point `at`, in the vacuum sector and in the one-particle sector of `band`
 /// (or, without a name, of the particle a symmetry separates from the vacuum), both at
 /// momentum zero.
-/// Without the `jit` feature there is no fast full-space matvec, so no control is made.
-#[cfg(not(feature = "jit"))]
 pub fn unreduced_control(
     hir: &HirModule,
     l: u32,
@@ -118,30 +108,6 @@ pub fn unreduced_control(
     unreduced_control_for_expand(hir, None, l, w, at, band)
 }
 
-#[cfg(not(feature = "jit"))]
-pub fn unreduced_control_for_expand(
-    _hir: &HirModule,
-    _expand_name: Option<&str>,
-    _l: u32,
-    _w: u32,
-    _at: &BTreeMap<SmolStr, Rational>,
-    _band: Option<&SmolStr>,
-) -> Result<ControlReport, String> {
-    Err("weylc was built without the `jit` feature, which the unreduced control needs".into())
-}
-
-#[cfg(feature = "jit")]
-pub fn unreduced_control(
-    hir: &HirModule,
-    l: u32,
-    w: u32,
-    at: &BTreeMap<SmolStr, Rational>,
-    band: Option<&SmolStr>,
-) -> Result<ControlReport, String> {
-    unreduced_control_for_expand(hir, None, l, w, at, band)
-}
-
-#[cfg(feature = "jit")]
 pub fn unreduced_control_for_expand(
     hir: &HirModule,
     expand_name: Option<&str>,
@@ -156,10 +122,6 @@ pub fn unreduced_control_for_expand(
     };
     let model = MicroModel::place(&sir, &hir.lattice, l as i32, w as i32)?;
     let n = model.n_qubits;
-    let kernel =
-        EdOracle::build_microscopic_matvec_for_expand(hir, expand_name, l, w, at, Precision::F64)?;
-    let compiled = weyl_jit_clif::compile_matvec(&kernel).map_err(|e| e.to_string())?;
-    let dim = compiled.basis_dim();
 
     // The conserved terms, straight from the microscopic words: those commuting with
     // every term, each at its eigenvalue of lowest energy.
@@ -170,6 +132,8 @@ pub fn unreduced_control_for_expand(
             active.push((t, c));
         }
     }
+    let matvec = weyl_oracle::micro::FullMatVec::new(n, &active)?;
+    let dim = matvec.dim();
     let anticommute = |a: &weyl_oracle::micro::MicroTerm, b: &weyl_oracle::micro::MicroTerm| {
         ((a.x & b.z).count_ones() + (a.z & b.x).count_ones()) % 2 == 1
     };
@@ -287,7 +251,7 @@ pub fn unreduced_control_for_expand(
         let mut converged = false;
         let mut op_scale = 0.0f64;
         for step in 0..400 {
-            compiled.apply_f64(&v, &mut hv);
+            matvec.apply(&v, &mut hv);
             let mut w = project(&hv);
             let a = dot(&w, &v);
             if !a.is_finite() {
@@ -356,7 +320,7 @@ pub fn unreduced_control_for_expand(
         size_l: l,
         height_w: w,
         qubits: n,
-        kernel_terms: compiled.n_terms(),
+        kernel_terms: active.len(),
         points,
         max_difference,
     })

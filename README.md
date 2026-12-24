@@ -68,6 +68,15 @@ Version 0.1.0 is a preview. These workflows run end to end and are covered by te
   extrapolation with the approximant spread reported as a diagnostic, not an error
   bound, so `require uncertainty of … < ε` is not satisfied by approximant agreement
   (`examples/toric_boundary.weyl`).
+- **pCUT on chains and lattices.** High-field series of qubit models on a periodic chain
+  and on square or triangular lattices in the thermodynamic limit: ground-state energy
+  per site, one-particle hopping amplitudes by displacement, gap, and dlog-Padé critical
+  point. The transverse-field Ising chain reproduces the free-fermion solution to every
+  computed order. For the infinite chain with unit transverse field and nearest-neighbor
+  coupling J, the [exact zero-momentum gap](https://arxiv.org/pdf/2111.15107)
+  `2|1−J|` independently certifies `x_c = zν = 1` on the positive branch.
+  The square lattice gives `(J/h)_c ≈ 0.329` at order 8
+  (`examples/ising_chain_pcut.weyl`, `examples/ising_square_pcut.weyl`).
 - **Gauge models and quantum doubles.** `stack`, `couple`, `gauge` and `dual`
   combinators and microscopic boundary Hamiltonians. Use `under H` to select the
   Hamiltonian for a condensation or cylinder claim
@@ -92,14 +101,35 @@ Version 0.1.0 is a preview. These workflows run end to end and are covered by te
   and Majorana Hermiticity and (anti)commutator claims are decided by exact normal
   ordering (`examples/holstein_majorana_algebra.weyl`). Spin-1 operators and ℤ₃
   parafermions have their own exact algebras (`examples/spin_parafermion_algebra.weyl`).
-- **Schrieffer–Wolff expansions** on finite clusters of fermions and bosons (chains,
+- **Schrieffer–Wolff expansions** on finite clusters of fermions, Majorana modes, bosons,
+  spins and qubits, in any mixture (chains,
   rings, and open or periodic square, triangular or honeycomb clusters and cylinders with
   bond sums `Σ_⟨i,j⟩`, up to 64 modes of each kind), through at most order 200, in several small parameters, with non-equidistant spectra
   (`examples/hubbard_dimer_sw.weyl`, `examples/two_orbital_sw.weyl`,
-  `examples/hubbard_plaquette_sw.weyl`, `examples/phonon_dimer_sw.weyl`). The dispersive
+  `examples/hubbard_plaquette_sw.weyl`, `examples/phonon_dimer_sw.weyl`). Fermions expand
+  together with spins, bosons and spin-orbit coupling (`examples/kondo_dimer_sw.weyl`,
+  `examples/holstein_dimer_sw.weyl`, `examples/spin_orbit_dimer_sw.weyl`). On a
+  translation-invariant lattice the expansion runs over linked clusters and returns the
+  effective Hamiltonian per unit cell: the half-filled Hubbard model gives the exchange
+  and ring-exchange couplings of the square and triangular lattices through t⁴/U³
+  (`examples/hubbard_square_sw.weyl`, `examples/hubbard_triangular_sw.weyl`). On a lattice
+  of spins 1/2 whose cells have a unique ground state under `H₀`, the vacuum energy per
+  cell and the one-particle dispersion are read off the result as series: the alternating
+  Heisenberg chain gives the published ground-state energy and triplet dispersion
+  (`examples/heisenberg_alternating_sw.weyl`). `I(k) ≔ one-particle weight of M in H_eff`
+  carries a translation-invariant observable into the same frame and returns the weight
+  with which it excites one particle of momentum `k`; the transverse-field Ising chain
+  reproduces the exact weight of `σˣ`. `… of M with N in H_eff` is the cross weight of two
+  observables. Hopping amplitudes and weights that are complex, as with an antisymmetric
+  exchange in a field, carry their imaginary parts as the series `ω.t[δ].im` and
+  `I.w[Δ].im`. The dispersive
   Jaynes–Cummings (`examples/jaynes_cummings_sw.weyl`, to g⁶) and Rabi
-  (`examples/rabi_sw.weyl`) models reproduce the published closed-form shifts. Beyond the
-  dense reference (20 fermion modes, or any boson) the spectrum oracle checks `H₀`
+  (`examples/rabi_sw.weyl`) models reproduce the published closed-form shifts. The
+  unperturbed Hamiltonian need not be diagonal in the occupation basis: the dimer
+  expansion of the Heisenberg chain starts from exchange-coupled dimers
+  (`examples/heisenberg_dimer_sw.weyl`). Beyond the
+  dense reference (20 bits of fermion occupations and spin weights, or any boson) the
+  spectrum oracle checks `H₀`
   manifold by manifold, and a footprint criterion rejects any monomial that no connected
   chain of perturbation terms can produce.
 - **Symmetry actions.** A symmetry group declared by its action on modes is closed to a
@@ -124,15 +154,37 @@ Version 0.1.0 is a preview. These workflows run end to end and are covered by te
 - **Ribbon experiments.** Run `weylc run examples/ribbon_composition.weyl` to compare
   fixed-flux and endpoint composition on S₃. For a two-element subgroup, compare
   the coefficients of `p` and `q` before projecting onto the torus ground space.
-  Solver completeness refers to the equations you specify.
+  Lean checks each returned point by substitution in the input equations.
+  For finite solutions in the chosen cyclotomic field, Weyl also tries to prove
+  exhaustiveness in characteristic zero subject to the cyclotomic relation.
+  Lean checks ideal membership in both directions and reductions of critical pairs. The report identifies which completeness claims
+  Lean checked and which come from the solver.
 - **Theorems.** Universally quantified statements are translated to Lean 4 and decided
   by Lean's kernel (`examples/ribbon_boundary.weyl`, `weylc theorem`, `weylc diagram`).
   The Lean library covers the ribbon algebra and gapped boundaries of `D(G)` and its
   representation category: braiding, duals, rigidity, fusion and the closed-ribbon loop
-  operators.
-- **GPU kernels.** With the `tilelang` build feature, `weylc compile --backend tilelang
-  --target cuda|rocm` lowers tensor kernels through TileLang and schedules them on the
-  GPU.
+  operators. Lean can infer `Topo.ModularCategory` for both
+  [`Topo.DoubleRep G`](lean/WeylLib/DoubleFusion.lean) and
+  [`Cohomology.TwistedDouble ω`](lean/WeylLib/TwistedModular.lean).
+  For any finite group G and normalized ℂˣ-valued 3-cocycle ω, the latter is the
+  Drinfeld center of G-graded vector spaces with associator ω. At ω = 1,
+  `DoubleRep.CenterModel.equivalence` identifies this center with the representation
+  category of D(G) by a braided monoidal equivalence. `DoubleRep.twist_formula`
+  expresses the transported ribbon twist in terms of the grade projections and group action.
+  [`LocalTensor`](lean/WeylLib/LocalTensor.lean) constructs the braided tensor product
+  of local modules. For normalized modular data with a trace witness,
+  [Lean derives S intertwining](lean/WeylLib/LocalSpectrum.lean) for the branching matrix.
+  The general argument requires the rotated entries to be traces of finite-dimensional
+  projections. A Lagrangian algebra then yields a braided monoidal equivalence to
+  finite-dimensional complex vector spaces via the [vacuum functor](lean/WeylLib/Vacuum.lean).
+  For group diagrams, [DoubleSymbols](lean/WeylLib/DoubleSymbols.lean) constructs
+  the graded representations and computes Hom dimensions by averaging.
+  [FusionBasis](lean/WeylLib/FusionBasis.lean) constructs the fusion tree bases
+  and identifies each R matrix with the braiding in those bases.
+  Run `weylc run examples/quantum_double_boundary.weyl` to check all six subgroups
+  of S₃. Lean enumerates commuting pairs and checks the character expansion of each
+  boundary against the number of cosets fixed by both elements. This distinguishes
+  boundaries whose absorption vectors individually satisfy the modular constraints.
 
 Known limits of this version: symbolic Hamiltonian lattices are square and honeycomb
 lattices and finite chains; Schrieffer–Wolff clusters hold at most 64 fermion and 64
@@ -173,13 +225,15 @@ Set `WEYL_LAPACK_LIB_DIR` for libraries outside the default search path.
 
 | Feature | Requirement |
 | --- | --- |
-| `weylc theorem`, `weylc diagram --lean` | Lean 4 via `elan`; run `lake exe cache get && lake build` in `~/.weyl/lean` (or `lean/` of a checkout; override with `WEYL_LEAN_DIR`) |
-| `weylc export-ed` cross-check script | Python 3 with NumPy and SciPy |
+| `weylc theorem`, `weylc diagram` | Lean 4 via `elan`; run `lake exe cache get && lake build` in `~/.weyl/lean` (or `lean/` of a checkout; override with `WEYL_LEAN_DIR`) |
+| Stabilizer boundary refinement in `weylc check` and `weylc run` | Lean 4 for the metric group and Lagrangian subgroup |
+| Exact topological orders and string nets in `weylc run` | Lean 4 for modular and fusion relations, subgroup boundary invariants and associator coherence |
+| Group categories in `weylc diagram` | Lean 4 checks splitting maps, F and R coordinates, the pentagon and both hexagons. The first run for a nonabelian group can take several minutes. |
+| Ribbon `solve for` | Lean 4 for point checks and `msolve` on `PATH` (or set `WEYL_MSOLVE`) for Gröbner bases beyond the small exact solver’s limits |
+| `weylc export-ed` | NumPy and SciPy for the cylinder reference script. SW diagonalization uses QuSpin, NumPy and SciPy via `WEYL_PYTHON` (default `python3`). |
 | `weyl-ffi` feature `eigen` | Eigen headers and a C++17 compiler |
 | `weyl-ffi` feature `hdf5` | HDF5 development libraries discoverable by `hdf5-metno` |
 | `weyl-ffi` feature `python` | Python development files |
-| `weylc --features mlir` native compilation | `mlir-opt`, `mlir-translate`, and `clang` |
-| `weylc --features tilelang` GPU compilation | Python 3 with TileLang (`WEYL_TILELANG_PYTHON` selects the interpreter), and CUDA `nvcc` or ROCm `hipcc` |
 
 ## Using `weylc`
 
@@ -189,18 +243,37 @@ Set `WEYL_LAPACK_LIB_DIR` for libraries outside the default search path.
 | `weylc explain FILE` | Show the inferred type and error tag of every declared name |
 | `weylc run FILE` | Run the expansions, estimates and oracle comparisons of the program |
 | `weylc fmt FILE` | Print the program in canonical form |
-| `weylc dump-ir --emit hir\|sir FILE` | Print an intermediate representation |
+| `weylc export-ed FILE --out DIR` | Export a finite SW cluster or a stabilizer-reduced cylinder |
+| `weylc dump-ir --emit hir\|sir\|tir-json FILE` | Print an intermediate representation |
 | `weylc theorem`, `weylc diagram` | Prove statements with the Lean backend |
 | `weylc mcp`, `weylc replay` | Serve the scheduling sandbox to an LLM; replay a recorded session |
 
 Run `weylc help` for the full list.
 
-`weylc diagram examples/lagrangian_algebra.wdiag` selects and reports a proof
-strategy for each goal that survives the model checks. For repeated applications
-of one binary generator it tries to sort the input merge order directly, using
-exchanges and any permitted associativity equation in either orientation.
-All other goals use e-graph search with automatic scoring. The `--egraph`
-option skips direct binary construction.
+To compare the half-filled Hubbard dimer with its SW expansion, run
+
+```console
+$ weylc export-ed examples/hubbard_dimer_sw.weyl --particles 2 --at t=1/10 --out ed --quspin
+```
+
+The export writes `ed_model.json` and `solve_ed_quspin.py`. With `--quspin`,
+Weyl compares the lowest eigenvalues of H and H_eff at seven points along
+a ray ending at `--at` (default 0.15 for each parameter). The spectra,
+eigenvector residuals and per-level decisions are in `energies.json`.
+Use `--levels N` for the lowest N levels and `--expansion NAME` to select
+an expansion. On a periodic lattice, `--cluster INDEX` selects a finite
+representative, numbered from zero in expansion order. The default is the
+largest representative. Bosons require a maximum occupation per mode via
+`--boson-cutoff N`. The comparison leaves the result inconclusive
+until the cutoff error can be bounded. The command exits with 0 for agreement,
+1 for a discrepancy or execution error and 2 for an inconclusive comparison.
+
+`weylc diagram examples/lagrangian_algebra.wdiag` checks finite models first.
+For statements without a counterexample, Rust constructs binary associativity proofs
+directly or searches from both ends using exchanges and declared equations.
+Weyl replays the chain and submits
+the resulting theorem to Lean for kernel checking. Use `--emit-lean DIR` to save
+the proofs. The example includes a deliberately false statement.
 
 `weylc run` simplifies Pauli templates with bounded equality saturation before
 scheduling. Each Hamiltonian split is optimized once. An independent normal-form
@@ -282,154 +355,24 @@ polynomials in exact arithmetic. A numerical `Pass` reports agreement on the sam
 rays. Higher-degree errors can vanish on all of them. For additional directions,
 set `oracle.ed` parameter `rays` to the full list of rational vectors to use.
 
-`spin_exchange` extracts the pair coefficients from single-spin transitions and
-checks the squared norm of the remaining operator exactly on the singly occupied
-subspace. It counts spectator spin configurations analytically, so memory scales
-with distinct local transitions and site pairs.
+`spin_exchange`, `spin_chirality` and `ring_exchange` project the effective
+Hamiltonian onto the states with one fermion per site and write it in Pauli strings.
+They read the coefficients of the two-, three-, four- and six-spin rotation invariants off
+representative strings, rebuild the operator from those coefficients, and require the
+remainder to vanish exactly.
 
-With the `mlir` build feature, compile numerical kernels to a shared library:
-
-```console
-$ cargo run -p weylc --features mlir -- compile model.weyl -o model.so
-```
-
-The command also writes `model.so.h` and `model.so.json`. Each exported
-`weyl_kernel_N` takes an input buffer and its length, followed by an output buffer
-and its length, and returns an integer status. The generated header describes
-ownership and errors; the JSON records dimensions, variable order, source
-coefficients, and available error tags. Use `--object` for a relocatable object,
-`--kernel 0,2` to select kernels, `-O 0` through `-O 3` for optimization, and
-`--toolchain DIR` to select the directory containing the three compiler tools.
-AOT supports real and complex f64 MatVec kernels and real double-double MatVec kernels;
-complex double-double MatVec kernels remain unsupported.
-To compile an existing exported kernel array directly, use
-`weylc compile --tir-json kernels.json -o kernels.so`.
-
-From an activated Python virtual environment, `python -m pip install .` builds
-and installs the `weyl` module using Maturin. The module can load a generated
-native artifact:
-
-```python
-import weyl
-
-kernels = weyl.NativeKernels.load("model.so", "model.so.json")
-print(kernels.describe(0))
-values = kernels.call(0, [0.1])  # Input coordinates for a single-variable series.
-```
-
-`NativeKernels.load` loads trusted executable code and its generated metadata.
-Inputs are copied from Python sequences; results are returned as new lists.
-For a matvec kernel, `kernels.spectrum(index, "jacobi")` obtains eigenvalues
-using native matrix-vector calls. Builds with `eigen` or `lapack` also offer those
-solver names. Rust callers can use `weyl_ffi::native::NativeKernels` with the
-`native` feature.
-
-Native optimization searches use explicit workloads. Pass `--search search.json`
-to `compile`, with a file such as:
-
-```json
-{
-  "candidates": [
-    {"optimization": "O0"},
-    {
-      "optimization": "O2",
-      "lowering": {"matvec_order": "rows_first", "permutation": "compute"},
-      "loops": "unroll",
-      "passes": ["canonicalize", "cse", "loop_invariant_code_motion", "mem2reg"]
-    }
-  ],
-  "workloads": [{"kernel": 0, "input": [0.1]}],
-  "objective": "execution_time",
-  "repetitions": 1000,
-  "wall_seconds": 60,
-  "resources": {
-    "cpu_seconds": 60,
-    "memory_bytes": 4294967296,
-    "disk_bytes": 1073741824
-  }
-}
-```
-
-Workload indices refer to the exported kernels in selection order. Supply at least
-one workload per exported kernel. The objectives are `execution_time`,
-`compilation_time`, `artifact_size`, and `kernel_memory`. The memory objective
-counts generated constant tables plus the largest invocation's buffers and
-scratch cells before compiler optimization; it excludes code pages and the host
-runtime. Matvec plans choose `terms_first` or `rows_first` loop ordering and
-`table` or `compute` permutation storage. Loop controls are `automatic`, `scalar`,
-or `unroll`; the `passes` list runs in the supplied order. The search reports measurements, retains
-the selected library, and writes its compiler options to `model.so.plan.json`.
-Use `--plan model.so.plan.json` on a later compilation to apply those options
-without repeating the search. Compiler plans preserve floating-point ordering;
-fast math is disabled, and candidate results must match the reference evaluator
-bit for bit on the supplied workloads.
-
-On Linux, search runs in a supervised worker process. The resource values above
-are the defaults. The supervisor monitors the worker and its compiler processes,
-terminates the process group when a budget is exhausted, and retains the best
-fully measured candidate. OS limits also constrain each process's address space,
-CPU time, and file size. Reports include wall time, CPU time, peak aggregate
-resident memory, and peak staging-file bytes. Aggregate limits are checked every
-20 ms; resident memory counts shared pages in each process using them.
-
-In an MCP session built with `mlir`, `weyl.passes.list` exposes `aot.optimize`.
-Place it last in a submitted schedule, with parameters
-`{"kernels": [0], "search": ...}`, where `search` has the format above.
-`weyl.ir.stats` reports kernel indices, dimensions, variable order, and error tags;
-`weyl.run.telemetry` returns native search measurements and the artifact path.
-The action log records the selected compiler options so replay applies the
-selected plan without repeating the timing search.
-
-IBP relations at a rational kinematic point can be reduced to master integrals
-and compiled into a native map:
-
-```console
-$ weylc ibp examples/tadpole_ibp.json --search examples/tadpole_ibp_search.json --kernels tadpole-kernels.json -o tadpole-reduction.json
-$ weylc compile --tir-json tadpole-kernels.json -o tadpole.so
-```
-
-The example uses `(d − 2a) I_a + 2a m² I_(a+1) = 0` at `d = 3`, `m² = 2`.
-Its native kernel takes `I1` and returns `[I1, I2, I3, I4]`. Input JSON records
-integral labels, the kinematic point, and sparse rational relations. Pivot plans
-specify every integral in elimination priority order and choose minimum-fill or
-first-available row selection. Search objectives are `operations`, `fill`, and
-`coefficient_bits`; each plan also limits operations, nonzeros, and coefficient
-size. The output includes exact reduction coefficients and pivot telemetry.
-`--plan tadpole-reduction.json.plan.json` reuses the selected elimination plan.
-The exported affine map retains coordinate labels and the kinematic point; its
-FFI `apply` operation and generated C entry point accept separate input and
-output dimensions.
-
-The input may instead be an integral family, and `weylc ibp` (or an MCP session)
-generates its Laporta system at the point: `loops` and `externals` name the
-momenta, `kinematics` gives every external product `[p, q, p·q]`, and
-`propagators` gives one `{"momentum": {"k": 1, "p": 1}, "mass_term": …}` per
-scalar product with a loop momentum, as `D = q² + mass_term`; those that are
-never denominators act as irreducible numerators. Seeds lie in the `sectors`
-(propagators allowed positive powers) and their subsectors, with up to
-`max_dots` extra denominator powers and `max_numerators` numerator powers.
-The point must give `d`. Integrals are named `I(a1,…,an)` and ordered most
-complex first, so the default plan keeps the simplest integrals as masters.
-Scaleless sectors are detected by Lee's criterion and their integrals dropped.
-The generator equates integrals when a permutation of Feynman parameters matches
-their powers and the exact Symanzik polynomials at the recorded point. Both
-integral labels remain available in the reduction map. Each top sector may
-contain up to 24 distinct propagators for exhaustive subsector enumeration.
-Integrals beyond the seeds that the relations cannot fix also remain as masters.
-
-`weylc mcp examples/tadpole_ibp.json --log ibp-session.jsonl` opens an IBP
-scheduling session on those fixed relations. Submit `ibp.reduce` with a pivot
-plan, or `ibp.optimize` with the search document above; an optional terminal
-`aot.optimize` compiles the resulting affine map. Graph inspection exposes the
-input relations and integral labels, and run telemetry reports the pivot costs.
-The replay log includes the complete input and the selected pivot/native plans.
-IBP execution checks the action's CPU, wall-time, and resident-memory limits
-between elimination operations, in addition to its algebraic resource limits.
+For lattice SW, the expansion checks the connected supports and compares
+subcluster subtraction with a direct sum using embedding multiplicities.
+Both sums use the same finite cluster operators. The spectrum oracle records
+the checked orders, powers and truncation in `sectors.coefficient_coverage`.
+In `pipeline.series`, `coefficient_coverage` marks orders without a direct
+coefficient check as inconclusive. ED checks a series along a parameter ray.
+Its coverage stays with the ray or the corresponding QuSpin level.
 
 For Schrieffer–Wolff expansions,
-`weylc compile examples/hubbard_dimer_sw.weyl -o hubbard.so` exports the
+`weylc dump-ir --emit tir-json examples/hubbard_dimer_sw.weyl` exports the
 parameter-dependent coefficients of the effective Hamiltonian's correction to
-H₀. Each `OperatorSeries` entry in the JSON metadata records its source, fermion
+H₀. Each `OperatorSeries` entry in the JSON output records its source, fermion
 modes, exact normal-ordered operator, parameter order, and truncation tag.
 Evaluate every coefficient kernel at the same parameter point and multiply by
 its recorded operator to reconstruct the correction. Symmetry-reduced expansions
@@ -438,8 +381,14 @@ monomial components. `--order` also controls the SW expansion order.
 
 For a single-parameter SW expansion with one declared spin doublet per site,
 `define J4 ≔ spin_exchange(H_eff, 1, 2, 4)` extracts the exact fourth-order
-coefficient of `S₁·S₂ − 1/4` in the singly occupied subspace. The operation checks
-that the complete projected coefficient is a sum of pairwise Heisenberg exchanges.
+coefficient of `S₁·S₂` on the states with one fermion per site.
+`spin_chirality(H_eff, i, j, k, n)` gives the coefficient of `S_i·(S_j×S_k)` and
+`ring_exchange(H_eff, a, b, c, d, n)` that of `(S_a·S_b)(S_c·S_d)`. With six sites, `ring_exchange(H_eff, a, b, c, d, e, f, n)`
+reads the coefficient of `(S_a·S_b)(S_c·S_d)(S_e·S_f)`. On a lattice each
+site is a cell coordinate (`x` on a chain, `x, y` in the plane) and the coefficient
+belongs to every translate of the sites. A model of spins 1/2 is read as it stands,
+without a projection. The operation checks that the operator is a sum of these
+rotation invariants.
 These scalar coefficients support arithmetic and executable equality claims, so
 cluster subtraction and reference formulas can be written directly in Weyl.
 `compare H_eff with exact diagonalization at t = 1/20` also diagonalizes the
@@ -447,67 +396,80 @@ half-filled microscopic Hamiltonian and the projected SW Hamiltonian internally,
 reporting their low-energy spectral discrepancy. This numerical discrepancy is a
 measurement, not a certified error bound.
 
-One-site DMRG effective-Hamiltonian actions use staged MPO contractions:
+A prediction is compared with measured values through a declared data set:
 
-```console
-$ weylc mpo examples/dmrg_mpo.json -o mpo-kernels.json
-$ weylc compile mpo-kernels.json --tir-json -o mpo.so
+```weyl
+given D : data from "gap.csv" with columns J, Δ ± σ
+compare Δ with Δ of D within 2σ
 ```
 
-The dimensions file specifies the left and right MPS bonds, physical dimension,
-and left and right MPO bonds. The native input concatenates four row-major tensors:
-`left[l,w,k]`, `mpo[w,s,t,v]`, `right[r,v,q]`, and `state[k,t,q]`.
-The result is `y[l,s,r] = sum(left * mpo * right * state)` over `w,k,t,v,q`.
-The planner tries every pairwise contraction order of the four tensors. An
-intermediate keeps only the axes still needed later, so the dense effective
-Hamiltonian is never formed. Coordinate descent over axis permutations chooses each
-intermediate's layout. Every step gets a register tiling: output elements in a
-block of rows by lanes are summed together, with lanes paired into two-wide vectors.
-An operand constant along the lane axis is broadcast, and one without the row axis
-is shared by all rows. A machine model charges loads, arithmetic, loop overhead and
-the add latency of each reduction iteration. The planner minimizes the modeled cost,
-then scratch space. Intermediates live in the caller's scratch buffer.
+The file lies below the directory of the source and holds one row of numbers per
+line; `± σ` names the column of standard uncertainties, and
+`Δ ± σ with correlations from "gap.corr"` reads the correlation matrix of the rows, in
+which case χ² is taken with the full covariance. The prediction is a truncated
+series whose variables are columns or fixed by `at`, a dispersion or weight at the
+momenta of a column `k` (of the columns `kx` and `ky` on a lattice periodic in both
+directions), or an extrapolated number. `weylc run` reports χ² with
+the uncertainty of the data alone and with a theory diagnostic added (the size of the
+last retained order, or the spread of the approximants), the SHA-256 of the file, and
+one of three verdicts: the data are consistent with the prediction, exclude it, or
+leave it undecided, in which case the dominant source of error is named. The diagnostic is not
+a bound, and an exclusion is relative to it.
 
-The Cranelift JIT emits each tiling with strength-reduced pointers and unrolls short
-reductions. Adjacent loops that every tensor traverses as one strided run are
-merged. The MLIR lowering follows the same loop order with the lane axis innermost.
-Every output element is summed in the reduction order of `TensorProgram::evaluate`,
-so all backends agree bit for bit with the reference evaluator. Run
-`cargo test -p weyl-jit-clif --lib --release mpo_contraction_performance -- --ignored --nocapture`
-to time the planned program and the fixed left-environment-first order under the same
-code generator. The output also reports their errors against a direct integer
-contraction on dyadic inputs.
+For energy data, `units h = meV = 1` sets the energy scale. The declaration
+`given K : data from "omega.dat" with columns k in deg, E ± s in μeV`
+converts the angle to radians and both E and s to meV. Supported energy units
+are eV, meV and μeV. With `given J : small parameter ± 1/100` and
+`at J = 1/5`, the standard uncertainty of J is shared across rows. Comparisons
+and least squares propagate it through the prediction's local derivative.
 
-`native.call(0, left + mpo + right + state)` evaluates the action in Python;
-`Kernels.apply` evaluates the same tensor program through the interpreter. A
-DMRG driver supplies the current environments and trial state at each local
-eigensolver iteration. The artifact metadata records axis names, dimensions,
-input ordering, contraction steps, and error tags. General real tensor programs
-use the same TIR representation, and `compile --search` measures compiler plans
-against supplied packed tensor workloads, including their intermediate storage.
+The same data estimate up to five parameters of a prediction:
+
+```weyl
+given K : data from "omega.dat" with columns k, E ± s
+estimate J from ω with E of K within 2σ by least squares
+```
+
+`weylc run` reports the estimate `J @ E of K`, its interval from the profile of χ², how
+far the estimate moves when the last retained order is dropped, and the verdict on the
+fit. Data that allow separate values of a parameter, or leave it unbounded, give no
+estimate and an undecided verdict that lists the candidates.
+
+`compare ω against ω through order 2 with E of K at J = 1/5` weighs two predictions
+without free parameters by the ratio of their likelihoods, with the uncertainty of the
+data alone and with the theory diagnostic of each added, and says which one the data
+prefer, or that they prefer neither and whether the data or the neglected terms decide.
+
+A later comparison takes a parameter from an estimate with
+`compare Δ with gap of G using J estimated with E of K`: the standard error of the
+estimate enters χ² as an uncertainty common to all rows, and the column an estimate was
+made from is not the column it is then tested against; estimates of one fit enter with
+their covariance.
+
+For every verdict the data leave undecided the report names the next step by the source
+of error that decides it: use the orders the prediction already holds, derive the
+expansion one order further, extrapolate another way, or obtain sharper data.
 
 Affine SDP problems export one numerical kernel containing the objective followed
 by full, row-major PSD blocks:
 
 ```console
 $ weylc sdp examples/spectral_sdp.json -o blocks.json
-$ weylc compile blocks.json --tir-json -o blocks.so
 ```
 
 The problem records named variables, the objective sense, and exact rational
 upper-triangle entries for each block. An entry is a constant plus a sparse map
 from variable indices to coefficients; omitted matrix entries are zero. Export
 mirrors the upper triangle and retains block names, dimensions, buffer offsets,
-and source error tags in the native metadata. Coefficient rows also provide the
-constant derivatives needed by a solver. The generated C entry point evaluates
-the whole objective/block buffer in one call.
+and source error tags in the JSON output. Coefficient rows also provide the
+constant derivatives needed by a solver.
 
-In Python, `native.sdp(0, [t], "jacobi")` returns the objective, matrices, and
-numerical block spectra; `Kernels.sdp` provides the same interpreted operation.
+Install the Python module with `python -m pip install .` in a virtual environment.
+After `import weyl`, load the exported blocks with `ks = weyl.Kernels.from_json(open("blocks.json").read())`.
+Then `ks.sdp(0, [t], "jacobi")` returns the objective, matrices, and numerical block spectra.
 Builds with Eigen or LAPACK also accept `"eigen"` or `"lapack"`. The example
 minimizes `t` subject to `[[t, 1], [1, t]]` and `[t]` being PSD, with optimum
-`t = 1`. Native compiler plan search applies through the usual `compile --search`
-path.
+`t = 1`.
 
 `weylc sdp problem.json -o blocks.json --solve solution.json` also solves the
 problem. The default solver is Clarabel. `--csdp csdp` hands the problem
@@ -521,92 +483,25 @@ optimal solution. In Python, `Kernels.solve_sdp(index)` returns the same record.
 The numbers are floating-point estimates that carry the source error tag; they never
 become exact values.
 
-A full-basis Hermitian matvec kernel can be run as a quantum time evolution:
-
-```console
-$ weylc quantum kernels.json --hamiltonian 0 --observable 1 --initial 5 \
-    --time 1.0 --steps 40 --order 2 --shots 10000 --qasm circuit.qasm --job job.json
-```
-
-The Hamiltonian's Pauli terms become a first- or second-order product formula for
-`exp(-i H t)`, written as an OpenQASM 3 program over `qubit[n] q` (qubit `i` is bit
-`i` of the basis index; the identity part is a `gphase`). The job JSON records the
-Pauli Hamiltonian and observable, the sector, the starting basis state, the Trotter
-settings, shots, seed and noise model, and a rigorous commutator bound on the
-product formula's state error. The built-in statevector backend runs the program as
-read back from its OpenQASM text, optionally with depolarizing noise after every
-gate (`--single`, `--two`, `--trajectories`), and samples each observable term
-`--shots` times (0 reads the statevector). The result gives the estimate, its
-standard error, a Hoeffding half-width at confidence 1 − 10⁻³, and the Trotter bound
-on the expectation. Its error tag is always epistemic, listing the backend, the
-Trotter bound, the samples and the noise; it is never `Exact` and does not replace
-the exact rational judge.
-
-`weylc mcp kernels.json --log native.jsonl` opens an exported TIR array as a
-numerical scheduling session. Graph inspection exposes tensor axes and SDP block
-layouts. Its `aot.optimize` action selects kernel indices and compiler plans;
-the session retains the supplied kernels and source error tags. Telemetry reports
-measured costs and the callable artifact, while replay rebuilds the selected plan.
-
-Neural potentials run through the committee's fixed confidence policy:
-
-```console
-$ weylc neural examples/neural_runtime.json examples/neural_configurations.json -o predictions.json
-```
-
-The runtime file supplies a committee, its energy/force/domain thresholds, and an
-optional reference command. A spread threshold requires at least two members.
-With one member a soft threshold invokes the reference if available, while a
-hard threshold rejects the sample. The radial example demonstrates delivery and gating;
-its hand-written network parameters are not a fitted physical potential. Each
-batch entry contains either energy, forces, epistemic error information,
-uncertainty, and provenance, or a rejection. The batch also counts neural,
-fallback, and rejected results; the CLI exits unsuccessfully if any entry is
-rejected.
-
-A configured reference receives one configuration as JSON on stdin and returns
-`{"energy": ..., "forces": [[fx, fy, fz], ...]}` on stdout. Its executable and
-arguments run as configured, relative to the caller's working directory. The
-runtime enforces the command's wall-time and output limits and requires finite
-energy and one finite force vector per atom. Fallback results retain the
-reference's name and the reason the neural gate rejected the prediction.
-
-Python exposes the same policy and result metadata:
-
-```python
-runtime = weyl.NeuralRuntime.from_json(open("examples/neural_runtime.json").read())
-result = runtime.evaluate([0, 0], [[0, 0, 0], [1, 0, 0]])
-print(result["energy"], result["provenance"], result["err"])
-```
-
-C callers use `weyl_neural_from_json`, `weyl_neural_evaluate_json`, and
-`weyl_neural_free`; returned strings use `weyl_string_free`.
-
-`weylc mcp examples/neural_configurations.json --neural-runtime
-examples/neural_runtime.json --log neural.jsonl` exposes the batch to the scheduler.
-Its `neural.evaluate` step accepts `{"indices": [1, 0]}` to choose and order
-configurations; an empty list evaluates the whole batch. The runtime policy and
-reference command stay fixed in the session input. Action deadlines also limit
-reference processes. Telemetry retains each result's evaluator and uncertainty,
-and replay evaluates the recorded configurations again, including reference calls.
-
 ## Repository layout
 
 | Path | Contents |
 | --- | --- |
 | `crates/weyl-syntax` | Lexer, lossless parser, formatter, diagnostics |
 | `crates/weyl-types` | The type system: operator types, error tags, typing rules, symmetry |
+| `crates/weyl-sir` | Typed declarations, unit cells, lattices, symbolic models and parameter polynomials |
+| `crates/weyl-models` | Exact model readers and modular orders |
 | `crates/weyl-hir` | Elaboration from syntax to typed IR, and lowering to the symbolic IR |
 | `crates/weyl-canonical` | Exact normal forms: Pauli, Majorana, fermion and boson algebras |
-| `crates/weyl-topo` | Finite groups, characters, quantum doubles, fusion categories, ribbon boundaries |
-| `crates/weyl-rep` | Group actions on modes, representation and fusion rings |
-| `crates/weyl-num` | Rationals, finite fields, cyclotomic numbers, polynomial solving |
+| `crates/weyl-group` | Finite groups, characters, point groups, abelian anyon data, the stabilizer formalism |
+| `crates/weyl-topo` | Quantum doubles, fusion categories, group cohomology, ribbon equations and boundaries, tensor networks |
+| `crates/weyl-rep` | Group actions on modes, irreducible decompositions, little groups |
+| `crates/weyl-num` | Rationals, finite fields, cyclotomic numbers, univariate roots |
 | `crates/weyl-cas`, `crates/weyl-series`, `crates/weyl-egraph` | Term streams, perturbative expansions, verified rewriting |
-| `crates/weyl-tir`, `crates/weyl-jit-clif`, `crates/weyl-mlir` | Numerical kernels and code generation |
-| `crates/weyl-tilelang` | Lowering, scheduling and compilation of tensor kernels for GPUs through TileLang |
+| `crates/weyl-tir` | Numerical kernel representations and evaluation |
 | `crates/weyl-oracle` | Independent references: free fermions, exact diagonalization, spectra |
 | `crates/weyl-lean`, `lean/` | Translation to Lean 4 and the supporting Lean library |
-| `crates/weyl-mcp`, `crates/weyl-neural-rt`, `crates/weyl-ffi` | Scheduling sandbox, neural estimators, foreign interfaces |
+| `crates/weyl-mcp`, `crates/weyl-ffi` | Scheduling sandbox and foreign interfaces |
 | `crates/weylc` | The `weylc` command-line driver |
 | `examples/` | Example programs; `*_invalid.weyl` programs must be rejected |
 | `xtask/`, `benches/` | Layer check and benchmark gate, with the benchmark baseline |
@@ -623,7 +518,8 @@ $ cargo run -p xtask -- bench-gate
 ```
 
 `check-layers` enforces the dependency order between crates, including that
-`weyl-oracle` never depends on the code it referees. `bench-gate` compares kernel
+`weyl-oracle` never depends on the code it referees. The runtime dependencies
+of `weyl-series`, `weyl-oracle` and `weyl-egraph` exclude `weyl-topo`. `bench-gate` compares kernel
 benchmarks with `benches/baseline.json` (`--update` rewrites the baseline,
 `--against REF` measures a git ref instead).
 
@@ -636,10 +532,10 @@ needs `lake build` in `lean/`, and a new `WeylLib` module must be imported by
 
 The **Build** workflow runs on every pull request and every push to `main`. It
 tests only the packages that the change affects, with all features, and rebuilds
-`WeylLib` when `lean/` changes. The **Nightly** workflow runs daily at 03:00 UTC on
+`WeylLib` for `lean/`, `weyl-lean` and `weylc` changes. The **Nightly** workflow runs daily at 03:00 UTC on
 the whole workspace. It checks dependency advisories, the benchmark gate against the
 parent commit, the gold standards including ignored tests, deterministic
-`weylc replay`, the full Lean library, GPU kernels, and parser fuzzing.
+`weylc replay`, the full Lean library, and parser fuzzing.
 
 ## License
 

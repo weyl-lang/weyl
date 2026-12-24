@@ -1,13 +1,12 @@
 //! MCP sandbox protocol schemas, action envelopes, telemetry records, and budget limits
 //! (`weyl-mcp`, pure library).
 //!
-//! This crate holds the strongly typed `weyl.action` and `weyl.telemetry` schemas,
+//! This crate holds the strongly typed `weyl.action/v1` and `weyl.telemetry/v1` schemas,
 //! the session budget, and the replay log. The server itself (`weylc mcp`) lives in
 //! `weylc`, which owns the Pass Manager behind [`ActionHandler`].
 
 pub mod replay;
 pub mod server;
-pub mod sha256;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -16,7 +15,6 @@ use weyl_syntax::Diagnostic;
 use weyl_types::Err;
 
 pub const ACTION_SCHEMA: &str = "weyl.action/v1";
-pub const LEGACY_ACTION_SCHEMA: &str = "weyl.action";
 pub const TELEMETRY_SCHEMA: &str = "weyl.telemetry/v1";
 
 /// Resource budget governing a compiler / LLM sandbox session.
@@ -92,10 +90,7 @@ pub enum ActionKind {
 fn action_schema_spec(_: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
     schemars::schema::SchemaObject {
         instance_type: Some(schemars::schema::InstanceType::String.into()),
-        enum_values: Some(vec![
-            serde_json::Value::String(ACTION_SCHEMA.to_string()),
-            serde_json::Value::String(LEGACY_ACTION_SCHEMA.to_string()),
-        ]),
+        enum_values: Some(vec![serde_json::Value::String(ACTION_SCHEMA.to_string())]),
         metadata: Some(Box::new(schemars::schema::Metadata {
             description: Some(format!("Action envelope schema (`{ACTION_SCHEMA}`).")),
             ..Default::default()
@@ -124,7 +119,7 @@ pub struct ActionEnvelope {
 
 impl ActionEnvelope {
     pub fn validate(&self) -> Result<(), String> {
-        if self.schema != ACTION_SCHEMA && self.schema != LEGACY_ACTION_SCHEMA {
+        if self.schema != ACTION_SCHEMA {
             return Err(format!(
                 "unsupported action schema `{}`, expected `{ACTION_SCHEMA}`",
                 self.schema
@@ -227,7 +222,6 @@ pub enum QueryRequest {
     },
     ExplainDecision {
         run_id: Option<String>,
-        top_k: Option<usize>,
     },
     ListObligations {
         run_id: Option<String>,
@@ -250,7 +244,6 @@ pub enum QueryResponse {
     ExplainDecision {
         run_id: Option<String>,
         remarks: Vec<serde_json::Value>,
-        schedules: Vec<serde_json::Value>,
         obligations: Vec<CompilerObligation>,
     },
     ListObligations {
@@ -355,7 +348,7 @@ mod tests {
         // An empty plan schedules nothing.
         assert!(env.validate().is_err());
 
-        // The reference example action parses as written (both v1 and legacy schema).
+        // The reference example action parses as written.
         let text = r#"{
           "schema": "weyl.action/v1",
           "kind": "schedule.submit",
@@ -373,8 +366,8 @@ mod tests {
         assert_eq!(env.budget.wall_minutes, Some(30));
         assert_eq!(env.budget.max_mem_gb, None);
 
-        let legacy: ActionEnvelope =
+        let unversioned: ActionEnvelope =
             serde_json::from_str(&text.replace("weyl.action/v1", "weyl.action")).unwrap();
-        assert!(legacy.validate().is_ok());
+        assert!(unversioned.validate().is_err());
     }
 }

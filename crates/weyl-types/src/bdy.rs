@@ -7,42 +7,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 use weyl_canonical::{PauliAxis, Phase};
-use weyl_syntax::{DiagCode, Diagnostic, Span};
-use weyl_topo::{AnyonId, AnyonSubgroup, AnyonTheory};
+use weyl_group::{AnyonId, AnyonSubgroup, AnyonTheory};
+use weyl_syntax::{ClaimCause, ClaimDecision, ClaimFailure, DiagCode, Diagnostic, Span};
 
-use crate::traits::{GradingGroup, PauliGrading, TopoTheory};
+use crate::traits::{ChargeTheory, GradingGroup, PauliGrading, SiteRef, TopoTheory};
 use crate::ty::{
     AnyonCharge, ChargeSet, GradeSet, NonUniqueFusion, OpTy, PauliGrade, RegionClassId,
     SyndromeError,
 };
-
-/// T-Bdy for an untwisted D(G) lattice. The operator algebra supplies the subgroup
-/// realized by the boundary terms after the declared algebra has been type checked.
-pub fn verify_double_boundary(
-    theory: &crate::traits::DoubleTopoTheory,
-    declared: &[u32],
-    microscopic_subgroup: impl FnOnce() -> Result<Vec<u32>, String>,
-) -> Result<(), (DiagCode, String)> {
-    use crate::traits::ModularTheory;
-    let algebra_error = |msg| (DiagCode::E0372, msg);
-    let boundary_error = |msg| (DiagCode::E0373, msg);
-    let wanted = theory
-        .boundary_multiplicities(declared)
-        .map_err(algebra_error)?;
-    theory
-        .check_lagrangian_algebra(&wanted)
-        .map_err(algebra_error)?;
-    let realized = microscopic_subgroup().map_err(boundary_error)?;
-    let found = theory
-        .boundary_multiplicities(&realized)
-        .map_err(boundary_error)?;
-    if found != wanted {
-        return Err(boundary_error(format!(
-            "the boundary terms realize the subgroup {realized:?}, whose algebra has multiplicities {found:?}; the declared algebra has {wanted:?}"
-        )));
-    }
-    Ok(())
-}
 
 /// Vertical layer domain of a stabilizer family on a 2D cylinder / strip.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -172,6 +144,44 @@ pub fn synth_syndrome<T: AnyonTheory>(
 ) -> Result<ChargeSet, SyndromeError> {
     let y_rep = catalog.region_rep_y.get(&region).copied().unwrap_or(1);
     synth_syndrome_at_row(catalog, theory, grade, y_rep)
+}
+
+/// The anyon charges of a stabilizer model: a generator's charge is its syndrome against
+/// the stabilizers of `catalog`, and charges fuse in `theory`.
+#[derive(Debug, Copy, Clone)]
+pub struct SyndromeCharges<'a, T> {
+    pub catalog: &'a StabilizerCatalog,
+    pub theory: &'a T,
+}
+
+impl<T: AnyonTheory> ChargeTheory for SyndromeCharges<'_, T> {
+    type Elem = AnyonCharge;
+    type Error = SyndromeError;
+    type Generator = PauliAxis;
+    fn dual(&self, a: &AnyonCharge) -> AnyonCharge {
+        a.dual_in(self.theory)
+    }
+
+    fn of_generator(&self, axis: PauliAxis, site: &SiteRef) -> Result<AnyonCharge, SyndromeError> {
+        if self.catalog.families.is_empty() {
+            return Ok(AnyonCharge::trivial());
+        }
+        let grade = GradeSet::Single(PauliGrade::single(site.offset, site.label.clone(), axis));
+        Ok(
+            match synth_syndrome(self.catalog, self.theory, &grade, site.region)? {
+                ChargeSet::Single(charge) => charge,
+                ChargeSet::Mixed(_) => AnyonCharge::trivial(),
+            },
+        )
+    }
+
+    fn fuse(&self, a: &AnyonCharge, b: &AnyonCharge) -> smallvec::SmallVec<[AnyonCharge; 2]> {
+        a.fuse_channels(self.theory, b)
+    }
+
+    fn is_trivial(&self, a: &AnyonCharge) -> bool {
+        a.is_trivial()
+    }
 }
 
 /// Like [`synth_syndrome`], but with `grade` placed at an explicit row `y` of the
@@ -313,6 +323,18 @@ pub struct ConservedFamily {
     /// `(row, term)` pairs for terms of undecided grade: the layer is not claimed conserved,
     /// but the term is not a witness that it is broken.
     pub undecided_by: Vec<(i32, SmolStr)>,
+}
+
+impl ConservedFamily {
+    pub fn decision(&self) -> ClaimDecision {
+        if !self.broken_by.is_empty() {
+            Err(ClaimFailure::Refuted(DiagCode::E0320))
+        } else if !self.conserved_all_layers {
+            Err(ClaimFailure::Undecided(ClaimCause::ExchangePhase))
+        } else {
+            Ok(())
+        }
+    }
 }
 
 /// Conserved stabilizer summary `Cons(H)`.
@@ -506,14 +528,15 @@ pub fn diagnose_conserves(
         match cons.get(decl.as_str()) {
             None => {
                 diags.push(
-                    Diagnostic::error(
-                        DiagCode::E0320,
-                        format!("claimed conserved quantity `{decl}` is not a registered stabilizer/symmetry"),
+                    ClaimFailure::Undecided(ClaimCause::MissingInput).diagnostic(format!("claimed conserved quantity `{decl}` is not a registered stabilizer/symmetry"),
                     )
                     .with_primary_label(span, format!("unknown conserved charge `{decl}`")),
                 );
             }
-            Some(entry) if !entry.conserved_all_layers => {
+            Some(entry) => {
+                let Err(failure) = entry.decision() else {
+                    continue;
+                };
                 let list = |pairs: &[(i32, SmolStr)]| -> Vec<String> {
                     pairs
                         .iter()
@@ -522,47 +545,44 @@ pub fn diagnose_conserves(
                 };
                 let violators = list(&entry.broken_by);
                 let undecided = list(&entry.undecided_by);
-                let diag = if violators.is_empty() {
-                    Diagnostic::error(
-                        DiagCode::E0320,
-                        format!("claimed conserved stabilizer `{decl}` cannot be shown conserved"),
-                    )
-                    .with_primary_label(
-                        span,
-                        format!(
-                            "commutation of `{decl}` with {} is undecided",
-                            undecided.join(", ")
-                        ),
-                    )
-                    .with_reasoning(
-                        "Conserves",
-                        Some(span),
-                        format!(
-                            "Cons(H) does not contain `{decl}`: the grade of {} is undecided",
-                            undecided.join("; ")
-                        ),
-                    )
+                let diag = if matches!(failure, ClaimFailure::Undecided(_)) {
+                    failure
+                        .diagnostic(format!(
+                            "claimed conserved stabilizer `{decl}` cannot be shown conserved"
+                        ))
+                        .with_primary_label(
+                            span,
+                            format!(
+                                "commutation of `{decl}` with {} is undecided",
+                                undecided.join(", ")
+                            ),
+                        )
+                        .with_reasoning(
+                            "Conserves",
+                            Some(span),
+                            format!(
+                                "Cons(H) does not contain `{decl}`: the grade of {} is undecided",
+                                undecided.join("; ")
+                            ),
+                        )
                 } else {
                     let mut why =
                         format!("Cons(H) excludes `{decl}` due to {}", violators.join("; "));
                     if !undecided.is_empty() {
                         why.push_str(&format!("; undecided: {}", undecided.join("; ")));
                     }
-                    Diagnostic::error(
-                        DiagCode::E0320,
-                        format!(
+                    failure
+                        .diagnostic(format!(
                             "claimed conserved stabilizer `{decl}` is broken by Hamiltonian terms"
-                        ),
-                    )
-                    .with_primary_label(
-                        span,
-                        format!("`{decl}` does not commute with {}", violators.join(", ")),
-                    )
-                    .with_reasoning("Conserves", Some(span), why)
+                        ))
+                        .with_primary_label(
+                            span,
+                            format!("`{decl}` does not commute with {}", violators.join(", ")),
+                        )
+                        .with_reasoning("Conserves", Some(span), why)
                 };
                 diags.push(diag);
             }
-            Some(_) => {}
         }
     }
     if diags.is_empty() { Ok(()) } else { Err(diags) }
@@ -685,21 +705,37 @@ pub struct BoundaryPatchSpec {
 
 type PatchPauli = BTreeMap<(i32, i32, SmolStr), PauliAxis>;
 
+pub struct CondensationClaim<'a, T> {
+    theory: &'a T,
+    declared: &'a AnyonSubgroup,
+    span: Span,
+}
+
+impl<'a, T: TopoTheory> CondensationClaim<'a, T> {
+    pub fn new(theory: &'a T, declared: &'a AnyonSubgroup, span: Span) -> Result<Self, Diagnostic> {
+        theory.verify_lagrangian(declared, span)?;
+        Ok(Self {
+            theory,
+            declared,
+            span,
+        })
+    }
+}
+
 /// Verify `claim ∂ condenses L at θ` by constructing the finite boundary strip patch,
 /// solving $\ker(H_{\text{zero}}) \subseteq \mathbb{F}_2^{2|\mathcal{Q}_{\text{patch}}|}$
 /// for endpoint-string operators commuting with all boundary and bulk stabilizers away from
 /// the interior anchor, projecting onto the anchor syndrome space to derive $L_{\text{derived}}$,
 /// verifying Lagrangian conditions (`E0360`), and checking $L_{\text{derived}} == L_{\text{declared}}$ (`E0311`).
 pub fn verify_boundary_condensation<T: TopoTheory>(
-    theory: &T,
+    claim: CondensationClaim<'_, T>,
     patch: &BoundaryPatchSpec,
-    declared: &AnyonSubgroup,
-    span: Span,
 ) -> Result<AnyonSubgroup, Vec<Diagnostic>> {
-    // Validate declared subgroup first (E0360)
-    if let Err(diag) = verify_lagrangian_generic(theory, declared, span) {
-        return Err(vec![diag]);
-    }
+    let CondensationClaim {
+        theory,
+        declared,
+        span,
+    } = claim;
 
     // The derivation below is 𝔽₂ symplectic algebra: it stands for a ℤ₂ stabilizer
     // code only, whose anyons all fuse uniquely and are their own antiparticles.
@@ -981,14 +1017,16 @@ pub fn verify_boundary_condensation<T: TopoTheory>(
     let l_derived = AnyonSubgroup::new(subgroup.into_iter().collect());
 
     // 8. Verify L_derived is Lagrangian (catches gapless / underconstrained boundaries with E0360).
-    if let Err(mut diag) = verify_lagrangian_generic(theory, &l_derived, span) {
+    if l_derived != *declared
+        && let Err(mut diag) = theory.verify_lagrangian(&l_derived, span)
+    {
         diag = diag.with_reasoning(
             "T-Bdy",
             Some(span),
             format!(
                 "stabilizer centralizer quotient on `{}` produced non-Lagrangian subgroup {}",
                 patch.boundary_name,
-                format_subgroup(theory, &l_derived)
+                theory.format_subgroup(&l_derived)
             ),
         );
         return Err(vec![diag]);
@@ -996,8 +1034,8 @@ pub fn verify_boundary_condensation<T: TopoTheory>(
 
     // 9. Compare L_derived against declared subgroup (E0311 on mismatch).
     if l_derived != *declared {
-        let derived_str = format_subgroup(theory, &l_derived);
-        let declared_str = format_subgroup(theory, declared);
+        let derived_str = theory.format_subgroup(&l_derived);
+        let declared_str = theory.format_subgroup(declared);
         return Err(vec![
             Diagnostic::error(
                 DiagCode::E0311,
@@ -1082,35 +1120,6 @@ fn validate_patch_geometry(patch: &BoundaryPatchSpec, span: Span) -> Result<(), 
     if diags.is_empty() { Ok(()) } else { Err(diags) }
 }
 
-fn verify_lagrangian_generic<T: AnyonTheory>(
-    theory: &T,
-    candidate: &AnyonSubgroup,
-    span: Span,
-) -> Result<(), Diagnostic> {
-    let valid = theory.lagrangians();
-    if valid.contains(candidate) {
-        return Ok(());
-    }
-    let valid_strs: Vec<String> = valid.iter().map(|l| format_subgroup(theory, l)).collect();
-    Err(Diagnostic::error(
-        DiagCode::E0360,
-        format!(
-            "{} is not a Lagrangian subgroup",
-            format_subgroup(theory, candidate)
-        ),
-    )
-    .with_primary_label(span, "not a Lagrangian subgroup")
-    .with_help(format!(
-        "valid Lagrangian subgroups are: {}",
-        valid_strs.join(", ")
-    )))
-}
-
-fn format_subgroup<T: AnyonTheory>(theory: &T, sub: &AnyonSubgroup) -> String {
-    let names: Vec<&str> = sub.elements.iter().map(|&a| theory.anyon_name(a)).collect();
-    format!("{{{}}}", names.join(", "))
-}
-
 /// `T-Ham` boundary net-charge absorption check:
 /// - In bulk (no condensed boundary registered for `op.supp.region`): net charge must be trivial (`1`).
 /// - On a boundary region with proven condensed subgroup `L`: net charge must belong to `L`.
@@ -1131,7 +1140,7 @@ pub fn check_boundary_charge_absorption<T: AnyonTheory>(
                     format!(
                         "boundary term `{term_name}` leaves unabsorbed topological charge `{}` outside condensed subgroup {}",
                         theory.anyon_name(q),
-                        format_subgroup(theory, condensed)
+                        theory.format_subgroup(condensed)
                     ),
                 )
                 .with_primary_label(span, "unabsorbed boundary anyon charge")
@@ -1141,7 +1150,7 @@ pub fn check_boundary_charge_absorption<T: AnyonTheory>(
                     format!(
                         "charge `{}` is not in proven boundary condensate {}",
                         theory.anyon_name(q),
-                        format_subgroup(theory, condensed)
+                        theory.format_subgroup(condensed)
                     ),
                 ));
             }
@@ -1330,9 +1339,18 @@ fn f2_nullspace(rows: &[BitVecRow], n_bits: usize) -> Vec<BitVecRow> {
 
 #[cfg(test)]
 mod tests {
-    use weyl_topo::{AbelianDouble, FinGroup};
+    use weyl_group::{AbelianDouble, FinGroup};
 
     use super::*;
+
+    fn check_patch<T: TopoTheory>(
+        theory: &T,
+        patch: &BoundaryPatchSpec,
+        declared: &AnyonSubgroup,
+    ) -> Result<AnyonSubgroup, Vec<Diagnostic>> {
+        let claim = CondensationClaim::new(theory, declared, Span::dummy()).map_err(|e| vec![e])?;
+        verify_boundary_condensation(claim, patch)
+    }
     use crate::traits::AbelianTopoTheory;
     use crate::ty::{AlgId, CellOffset, Herm, StrictIndices, SuppTemplate};
 
@@ -1604,48 +1622,39 @@ mod tests {
 
         // Rough bottom (y = 0) with P_i derives {1, e}
         let rough_patch = build_patch_from_catalog(&theory, &catalog, "∂Λ", false, true, None);
-        let derived_rough =
-            verify_boundary_condensation(&theory, &rough_patch, &sub_1e, Span::dummy())
-                .expect("rough boundary should condense {1, e}");
+        let derived_rough = check_patch(&theory, &rough_patch, &sub_1e)
+            .expect("rough boundary should condense {1, e}");
         assert_eq!(derived_rough, sub_1e);
 
         // Claiming {1, m} on rough boundary triggers E0311
-        let mismatch = verify_boundary_condensation(&theory, &rough_patch, &sub_1m, Span::dummy())
-            .unwrap_err();
+        let mismatch = check_patch(&theory, &rough_patch, &sub_1m).unwrap_err();
         assert_eq!(mismatch[0].code, DiagCode::E0311);
 
         // Claiming {1, f} triggers E0360
-        let non_lag = verify_boundary_condensation(&theory, &rough_patch, &sub_1f, Span::dummy())
-            .unwrap_err();
+        let non_lag = check_patch(&theory, &rough_patch, &sub_1f).unwrap_err();
         assert_eq!(non_lag[0].code, DiagCode::E0360);
 
         // Smooth top (y = W) derives {1, m}
         let smooth_patch = build_patch_from_catalog(&theory, &catalog, "∂top", true, true, None);
-        let derived_smooth =
-            verify_boundary_condensation(&theory, &smooth_patch, &sub_1m, Span::dummy())
-                .expect("smooth top should condense {1, m}");
+        let derived_smooth = check_patch(&theory, &smooth_patch, &sub_1m)
+            .expect("smooth top should condense {1, m}");
         assert_eq!(derived_smooth, sub_1m);
 
         // Claiming {1, e} on smooth top triggers E0311
-        let top_mismatch =
-            verify_boundary_condensation(&theory, &smooth_patch, &sub_1e, Span::dummy())
-                .unwrap_err();
+        let top_mismatch = check_patch(&theory, &smooth_patch, &sub_1e).unwrap_err();
         assert_eq!(top_mismatch[0].code, DiagCode::E0311);
 
         // Gapless boundary (missing P_i at y=0) derives {1, e, m, f} and fails E0360
         let gapless_patch = build_patch_from_catalog(&theory, &catalog, "∂Λ", false, false, None);
-        let gapless_err =
-            verify_boundary_condensation(&theory, &gapless_patch, &sub_1e, Span::dummy())
-                .unwrap_err();
+        let gapless_err = check_patch(&theory, &gapless_patch, &sub_1e).unwrap_err();
         assert_eq!(gapless_err[0].code, DiagCode::E0360);
 
         // Strong x -> ∞ limit (X_{d_i} instead of P_i at y=0) derives {1, m} automatically!
         let xd = PauliGrade::single(CellOffset::new(0, 0), "d", PauliAxis::X);
         let strong_x_patch =
             build_patch_from_catalog(&theory, &catalog, "∂Λ", false, false, Some(xd));
-        let derived_strong_x =
-            verify_boundary_condensation(&theory, &strong_x_patch, &sub_1m, Span::dummy())
-                .expect("strong-x boundary should condense {1, m}");
+        let derived_strong_x = check_patch(&theory, &strong_x_patch, &sub_1m)
+            .expect("strong-x boundary should condense {1, m}");
         assert_eq!(derived_strong_x, sub_1m);
     }
 
@@ -1659,15 +1668,13 @@ mod tests {
         // Circumference 2 with supports spanning 1 cell: offsets would wrap onto each other.
         let mut narrow = build_patch_from_catalog(&theory, &catalog, "∂Λ", false, true, None);
         narrow.n_cells_x = 2;
-        let err =
-            verify_boundary_condensation(&theory, &narrow, &sub_1e, Span::dummy()).unwrap_err();
+        let err = check_patch(&theory, &narrow, &sub_1e).unwrap_err();
         assert_eq!(err[0].code, DiagCode::E0201);
 
         // Height 2 leaves no bulk row between the boundaries.
         let mut short = build_patch_from_catalog(&theory, &catalog, "∂Λ", false, true, None);
         short.height_w = 2;
-        let err =
-            verify_boundary_condensation(&theory, &short, &sub_1e, Span::dummy()).unwrap_err();
+        let err = check_patch(&theory, &short, &sub_1e).unwrap_err();
         assert_eq!(err[0].code, DiagCode::E0201);
 
         // A star family without boundary templates reaches below y = 0: rejected, not truncated.
@@ -1675,8 +1682,7 @@ mod tests {
         crossing.active_terms[0]
             .templates_by_region
             .remove(&RegionClassId(1));
-        let err =
-            verify_boundary_condensation(&theory, &crossing, &sub_1e, Span::dummy()).unwrap_err();
+        let err = check_patch(&theory, &crossing, &sub_1e).unwrap_err();
         assert_eq!(err[0].code, DiagCode::E0201);
     }
 

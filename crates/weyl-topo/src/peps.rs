@@ -3,13 +3,14 @@
 //! A local recoupling cell has coordinates [a,b,c,d,e,f] and amplitude
 //! F^{abc}_d[e,f]. Fixing a gives the virtual loop MPO. Pulling through is
 //! the pentagon, with the intermediate fusion channel explicitly summed.
-use crate::string_net::{Face, PlaquetteBlocks, StringNet};
+use crate::string_net::{ContractionStep, Face, PlaquetteBlocks, State, StringNet, add};
 use crate::{
-    ExactTensor, FinGroup, FusionData, GaugeLattice, GroupCohomology, Leg, LegRole, MatrixUnitOp,
-    NCocycle, TensorMismatch,
+    ExactTensor, FusionData, GaugeLattice, GroupCohomology, Leg, LegRole, MatrixUnitOp, NCocycle,
+    TensorMismatch,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use weyl_canonical::OperatorAlgebra;
+use weyl_group::FinGroup;
 use weyl_num::Cyclotomic;
 
 pub type PullingThroughDefect = TensorMismatch;
@@ -204,6 +205,12 @@ impl StringNetPeps {
     /// through A (the pentagon), and closed loops multiply as O_a O_b = Σ N_ab^c O_c
     /// in every three-site physical sector.
     pub fn check_mpo_fusion(&self) -> Result<(), String> {
+        self.mpo_products(|_, _, _| {})
+    }
+    pub fn mpo_products(
+        &self,
+        mut emit: impl FnMut(&MatrixUnitOp, &MatrixUnitOp, &[&MatrixUnitOp]),
+    ) -> Result<(), String> {
         let s = self.data.simples();
         for a in 0..s {
             for b in 0..s {
@@ -238,12 +245,17 @@ impl StringNetPeps {
                 .collect::<Result<_, _>>()?;
             for a in 0..s {
                 for b in 0..s {
-                    let rhs = self
+                    let terms = self
                         .data
                         .product(a, b)
                         .iter()
-                        .fold(MatrixUnitOp::zero(self.data.n, s as u32), |sum, &c| {
-                            sum.add(&operators[c])
+                        .map(|&c| &operators[c])
+                        .collect::<Vec<_>>();
+                    emit(&operators[a], &operators[b], &terms);
+                    let rhs = terms
+                        .into_iter()
+                        .fold(MatrixUnitOp::zero(self.data.n, s as u32), |sum, c| {
+                            sum.add(c)
                         });
                     if operators[a].mul(&operators[b]) != rhs {
                         return Err(format!(
@@ -538,6 +550,7 @@ impl StringNetPeps {
         &self,
         net: &StringNet,
         lattice: &GaugeLattice,
+        mut emit: impl FnMut(ContractionStep<'_>),
     ) -> Result<ExactTensor, String> {
         if (net.category.n, net.category.simples()) != (self.data.n, self.data.simples()) {
             return Err("PEPS and string net have different coefficient fields or labels".into());
@@ -553,31 +566,30 @@ impl StringNetPeps {
             peps_blocks.insert(len, self.loop_blocks(net, len)?);
             hamiltonian_blocks.insert(len, net.plaquette_blocks(len)?);
         }
-        let face_map = |blocks: &BTreeMap<usize, PlaquetteBlocks>, face: &Face, state: &State| {
-            let mut out = State::new();
-            for (config, c) in state {
-                for (next, d) in net.apply(&blocks[&face.boundary.len()], face, config) {
-                    accumulate(&mut out, next, c * &d);
-                }
-            }
-            out
-        };
         let mut state = State::from([(vec![0; lattice.edges.len()], Cyclotomic::one(n))]);
         for face in &faces {
-            state = face_map(&peps_blocks, face, &state);
+            state = net.apply_column(&peps_blocks[&face.boundary.len()], face, &state, &mut emit);
+            emit(ContractionStep::Column(&state));
         }
         if state.is_empty() {
             return Err("contracted PEPS is zero".into());
         }
         for v in 0..lattice.n_vertices {
-            if apply_op(&net.vertex_projector(lattice, v as u32)?, &state) != state {
+            if apply_op(&net.vertex_projector(lattice, v as u32)?, &state, &mut emit) != state {
                 return Err(format!("Q_{v} does not fix the contracted PEPS"));
             }
         }
         for (p, face) in faces.iter().enumerate() {
-            if face_map(&hamiltonian_blocks, face, &state) != state {
+            if net.apply_column(
+                &hamiltonian_blocks[&face.boundary.len()],
+                face,
+                &state,
+                &mut emit,
+            ) != state
+            {
                 return Err(format!("B_{p} does not fix the contracted PEPS"));
             }
+            emit(ContractionStep::Column(&state));
         }
         ExactTensor::from_entries(
             n,
@@ -591,14 +603,7 @@ impl StringNetPeps {
     }
 }
 
-type State = BTreeMap<Vec<u32>, Cyclotomic>;
-fn accumulate(into: &mut State, key: Vec<u32>, value: Cyclotomic) {
-    let sum = into.remove(&key).map_or(value.clone(), |old| &old + &value);
-    if !sum.is_zero() {
-        into.insert(key, sum);
-    }
-}
-fn apply_op(op: &MatrixUnitOp, state: &State) -> State {
+fn apply_op(op: &MatrixUnitOp, state: &State, emit: &mut impl FnMut(ContractionStep<'_>)) -> State {
     let mut columns: BTreeMap<Vec<u32>, Vec<_>> = BTreeMap::new();
     for (key, c) in op.terms() {
         columns
@@ -614,9 +619,11 @@ fn apply_op(op: &MatrixUnitOp, state: &State) -> State {
             for (&s, &(i, _)) in op.sites().iter().zip(term.iter()) {
                 output[s as usize] = i;
             }
-            accumulate(&mut result, output, c * *d);
+            emit(ContractionStep::Product(&output, c, d));
+            add(&mut result, output, c * *d);
         }
     }
+    emit(ContractionStep::Column(state));
     result
 }
 
@@ -838,7 +845,7 @@ mod tests {
             levin_wen(&FinGroup::cyclic(3), true),
         ] {
             let state = peps
-                .check_ground_state_of_string_net(&net, &lattice)
+                .check_ground_state_of_string_net(&net, &lattice, |_| {})
                 .unwrap();
             assert!(!state.entries.is_empty());
             assert_eq!(state.legs.len(), 12);
@@ -848,7 +855,7 @@ mod tests {
         let (_, toric) = levin_wen(&FinGroup::cyclic(2), false);
         assert!(
             semion
-                .check_ground_state_of_string_net(&toric, &lattice)
+                .check_ground_state_of_string_net(&toric, &lattice, |_| {})
                 .is_err()
         );
     }

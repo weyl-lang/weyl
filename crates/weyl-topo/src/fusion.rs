@@ -22,7 +22,10 @@
 //! Duals, rigidity, the pentagon and both hexagons are verified exactly before the data is used, so a
 //! value computed here is a statement about an actual braided fusion category.
 
+pub mod coordinates;
+use coordinates::Coordinates;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 use weyl_num::Cyclotomic;
@@ -119,6 +122,7 @@ pub struct FusionData {
     mult: Vec<Vec<Vec<usize>>>,
     /// `dual[a] = ā`, the unique simple with `N_{a ā}^1 = N_{ā a}^1 = 1`.
     dual: Vec<Simple>,
+    coherence: Arc<Coordinates>,
     f: Rows,
     /// The inverse matrices: rows are right channels.
     g: Rows,
@@ -126,19 +130,29 @@ pub struct FusionData {
     r: Option<FxHashMap<[Simple; 3], (Matrix, Matrix)>>,
 }
 
-fn accumulate<K: Ord>(into: &mut BTreeMap<K, Cyclotomic>, key: K, value: Cyclotomic) {
-    match into.get_mut(&key) {
-        Some(known) => *known = &*known + &value,
-        None => {
-            into.insert(key, value);
-        }
+#[derive(Default)]
+struct CoherenceEquation<'a> {
+    pub pairs: Vec<[&'a Cyclotomic; 2]>,
+    pub left: Vec<[&'a Cyclotomic; 3]>,
+    pub right: Vec<[&'a Cyclotomic; 3]>,
+}
+
+impl CoherenceEquation<'_> {
+    fn holds(&self, n: u32) -> bool {
+        let add_triples = |sum: Cyclotomic, [a, b, c]: &[&Cyclotomic; 3]| &sum + &(&(*a * *b) * *c);
+        let pairs = self
+            .pairs
+            .iter()
+            .fold(Cyclotomic::zero(n), |sum, [a, b]| &sum + &(*a * *b));
+        self.left.iter().fold(pairs, add_triples)
+            == self.right.iter().fold(Cyclotomic::zero(n), add_triples)
     }
 }
 
 impl FusionData {
     /// The pointed category Vec_G^ω, checked with the full pentagon equations.
     pub fn vec_group_twisted(
-        group: &crate::FinGroup,
+        group: &weyl_group::FinGroup,
         omega: &crate::cohomology::NCocycle,
     ) -> Result<Self, FusionError> {
         if omega.degree != 3 || !omega.is_cocycle(group) {
@@ -245,8 +259,9 @@ impl FusionData {
             f: Rows::default(),
             g: Rows::default(),
             r: None,
+            coherence: Arc::default(),
         };
-        data.validate(&f, r.as_ref())?;
+        data.coherence = Arc::new(data.validate(&f, r.as_ref())?);
         Ok(data)
     }
 
@@ -369,19 +384,6 @@ impl FusionData {
         self.entry(&self.f, [a, b, c, d], left, right)
     }
 
-    /// The inverse: `(a (b c)_{f,μ})_{d,ν} = Σ G^{abc}_d[right, left] · ((a b)_{e,α} c)_{d,β}`.
-    pub fn f_inverse(
-        &self,
-        a: Simple,
-        b: Simple,
-        c: Simple,
-        d: Simple,
-        right: Channel,
-        left: Channel,
-    ) -> Cyclotomic {
-        self.entry(&self.g, [a, b, c, d], right, left)
-    }
-
     /// `R^{ab}_c[α, α']`.
     pub fn r(
         &self,
@@ -421,7 +423,7 @@ impl FusionData {
         &mut self,
         f: &BTreeMap<FKey, Cyclotomic>,
         r: Option<&BTreeMap<RKey, Cyclotomic>>,
-    ) -> Result<(), FusionError> {
+    ) -> Result<Coordinates, FusionError> {
         let size = self.simples();
         let all = || 0..size;
         // Check supplied entries before projecting onto the admissible matrices: every
@@ -556,9 +558,10 @@ impl FusionData {
         }
         self.f = rows;
         self.g = inverse_rows;
-        self.pentagon()?;
+        let mut coherence = Coordinates::default();
+        self.pentagon(|e| coherence.check(self.n, e))?;
         self.rigidity()?;
-        let Some(r) = r else { return Ok(()) };
+        let Some(r) = r else { return Ok(coherence) };
         let mut table = FxHashMap::default();
         for a in all() {
             for b in all() {
@@ -591,13 +594,21 @@ impl FusionData {
             }
         }
         self.r = Some(table);
-        self.hexagons()
+        self.hexagons(|e| coherence.check(self.n, e))?;
+        Ok(coherence)
+    }
+
+    pub fn coherence(&self) -> &Coordinates {
+        &self.coherence
     }
 
     /// The pentagon, for every tree `(((a b)_{p,α} c)_{q,β} d)_{u,γ}`: moving to
     /// `(a (b (c d)_{s,σ})_{t,τ})_{u,υ}` through `(p (c d)_s)` and `F^{pcd}_u F^{abs}_u`
     /// agrees with moving through `(a (b c)_x)` and `F^{abc}_q F^{axd}_u F^{bcd}_t`.
-    fn pentagon(&self) -> Result<(), FusionError> {
+    fn pentagon(
+        &self,
+        mut check: impl FnMut(&CoherenceEquation<'_>) -> bool,
+    ) -> Result<(), FusionError> {
         let size = self.simples();
         let all = || 0..size;
         for a in all() {
@@ -611,9 +622,9 @@ impl FusionData {
                                         for beta in 0..self.mult[p][c][q] {
                                             for gamma in 0..self.mult[q][d][u] {
                                                 // Keyed [s, σ, t, τ, υ]: one path minus the other.
-                                                let mut difference: BTreeMap<
+                                                let mut equations: BTreeMap<
                                                     [usize; 5],
-                                                    Cyclotomic,
+                                                    CoherenceEquation<'_>,
                                                 > = BTreeMap::new();
                                                 for ((s, sigma, delta), x1) in Self::row(
                                                     &self.f,
@@ -625,11 +636,11 @@ impl FusionData {
                                                         [a, b, *s, u],
                                                         (p, alpha, *delta),
                                                     ) {
-                                                        accumulate(
-                                                            &mut difference,
-                                                            [*s, *sigma, *t, *tau, *upsilon],
-                                                            x1 * x2,
-                                                        );
+                                                        equations
+                                                            .entry([*s, *sigma, *t, *tau, *upsilon])
+                                                            .or_default()
+                                                            .pairs
+                                                            .push([x1, x2]);
                                                     }
                                                 }
                                                 for ((x, epsilon, zeta), y1) in Self::row(
@@ -642,21 +653,22 @@ impl FusionData {
                                                         [a, *x, d, u],
                                                         (q, *zeta, gamma),
                                                     ) {
-                                                        let y12 = y1 * y2;
                                                         for ((s, sigma, tau), y3) in Self::row(
                                                             &self.f,
                                                             [b, c, d, *t],
                                                             (*x, *epsilon, *eta),
                                                         ) {
-                                                            accumulate(
-                                                                &mut difference,
-                                                                [*s, *sigma, *t, *tau, *upsilon],
-                                                                -&(&y12 * y3),
-                                                            );
+                                                            equations
+                                                                .entry([
+                                                                    *s, *sigma, *t, *tau, *upsilon,
+                                                                ])
+                                                                .or_default()
+                                                                .right
+                                                                .push([y1, y2, y3]);
                                                         }
                                                     }
                                                 }
-                                                if difference.values().any(|x| !x.is_zero()) {
+                                                if equations.values().any(|eq| !check(eq)) {
                                                     return Err(FusionError::Pentagon(
                                                         self.name(a),
                                                         self.name(b),
@@ -709,7 +721,10 @@ impl FusionData {
     /// `((a b)_{p,α} c)_{u,β}`: braiding `a` past `b` and then past `c`, through
     /// `R^{ab}_p F^{bac}_u R^{ac}_y`, agrees with braiding it past `(b c)_x` at once,
     /// through `F^{abc}_u R^{ax}_u F^{bca}_u`; both end in `(b (c a)_{y,μ'})_{u,ν}`.
-    fn hexagons(&self) -> Result<(), FusionError> {
+    fn hexagons(
+        &self,
+        mut check: impl FnMut(&CoherenceEquation<'_>) -> bool,
+    ) -> Result<(), FusionError> {
         let size = self.simples();
         let all = || 0..size;
         for inverse in [false, true] {
@@ -721,8 +736,10 @@ impl FusionData {
                                 for alpha in 0..self.mult[a][b][p] {
                                     for beta in 0..self.mult[p][c][u] {
                                         // Keyed [y, μ', ν].
-                                        let mut difference: BTreeMap<[usize; 3], Cyclotomic> =
-                                            BTreeMap::new();
+                                        let mut equations: BTreeMap<
+                                            [usize; 3],
+                                            CoherenceEquation<'_>,
+                                        > = BTreeMap::new();
                                         for (alpha_prime, r1) in self.braiding(a, b, p, inverse)?
                                             [alpha]
                                             .iter()
@@ -734,18 +751,17 @@ impl FusionData {
                                                 [b, a, c, u],
                                                 (p, alpha_prime, beta),
                                             ) {
-                                                let r1x = r1 * x;
                                                 for (mu_prime, r2) in self
                                                     .braiding(a, c, *y, inverse)?[*mu]
                                                     .iter()
                                                     .enumerate()
                                                     .filter(|(_, x)| !x.is_zero())
                                                 {
-                                                    accumulate(
-                                                        &mut difference,
-                                                        [*y, mu_prime, *nu],
-                                                        &r1x * r2,
-                                                    );
+                                                    equations
+                                                        .entry([*y, mu_prime, *nu])
+                                                        .or_default()
+                                                        .left
+                                                        .push([r1, x, r2]);
                                                 }
                                             }
                                         }
@@ -758,21 +774,20 @@ impl FusionData {
                                                 .enumerate()
                                                 .filter(|(_, x)| !x.is_zero())
                                             {
-                                                let y1r = y1 * r;
                                                 for ((y, mu_prime, nu), y2) in Self::row(
                                                     &self.f,
                                                     [b, c, a, u],
                                                     (*x, *epsilon, zeta_prime),
                                                 ) {
-                                                    accumulate(
-                                                        &mut difference,
-                                                        [*y, *mu_prime, *nu],
-                                                        -&(&y1r * y2),
-                                                    );
+                                                    equations
+                                                        .entry([*y, *mu_prime, *nu])
+                                                        .or_default()
+                                                        .right
+                                                        .push([y1, r, y2]);
                                                 }
                                             }
                                         }
-                                        if difference.values().any(|x| !x.is_zero()) {
+                                        if equations.values().any(|eq| !check(eq)) {
                                             return Err(FusionError::Hexagon(
                                                 self.name(a),
                                                 self.name(b),

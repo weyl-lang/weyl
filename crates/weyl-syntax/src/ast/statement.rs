@@ -1,5 +1,6 @@
 //! Typed views of the derivation statements.
 
+use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
 use super::term::{Term, term};
@@ -94,10 +95,21 @@ fn truncation(parent: &SyntaxNode) -> Option<Truncation> {
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExpansionMethod {
+    #[serde(rename = "pCUT")]
     Pcut,
+    #[serde(rename = "SW")]
     SchriefferWolff,
+}
+
+impl std::fmt::Display for ExpansionMethod {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Pcut => "pCUT",
+            Self::SchriefferWolff => "SW",
+        })
+    }
 }
 
 /// `to O(x¹⁵) at κ₁ = 1/100`.
@@ -179,9 +191,16 @@ pub fn expansion(stmt: &SyntaxNode) -> Option<Expansion> {
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EstimateMethod {
+    #[serde(rename = "dlog-Padé")]
     DlogPade,
+}
+
+impl std::fmt::Display for EstimateMethod {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("dlog-Padé")
+    }
 }
 
 /// `estimate (x_c, zν) from Δ at J = 1 by dlog-Padé in x`.
@@ -206,6 +225,37 @@ pub fn estimation(stmt: &SyntaxNode) -> Option<Estimation> {
     })
 }
 
+/// `estimate (J, h) from Δ through order 4 with gap of D at g = 1/2 within 2σ by least
+/// squares`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Inference {
+    pub targets: Vec<SmolStr>,
+    pub source: SmolStr,
+    pub order: Option<SmolStr>,
+    pub column: SmolStr,
+    pub dataset: SmolStr,
+    pub point: Option<Vec<Assignment>>,
+    pub tolerance: Option<SmolStr>,
+}
+
+pub fn inference(stmt: &SyntaxNode) -> Option<Inference> {
+    let inference = node(stmt, SyntaxKind::Inference)?;
+    let mut reference = names(&node(&inference, SyntaxKind::DataRef)?).into_iter();
+    Some(Inference {
+        targets: names(&node(&inference, SyntaxKind::TargetList)?),
+        source: name(&inference)?,
+        order: node(&inference, SyntaxKind::ThroughClause)
+            .and_then(|clause| node(&clause, SyntaxKind::NumberLit))
+            .map(|n| spelled(&n)),
+        column: reference.next()?,
+        dataset: reference.next()?,
+        point: point(&inference),
+        tolerance: node(&inference, SyntaxKind::Tolerance)
+            .and_then(|tolerance| node(&tolerance, SyntaxKind::NumberLit))
+            .map(|sigmas| spelled(&sigmas)),
+    })
+}
+
 /// The value a sector fixes a symmetry at.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SectorValue {
@@ -224,10 +274,32 @@ pub struct ComparedSector {
     pub symmetries: Vec<(SmolStr, SectorValue)>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Precision {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Arithmetic {
+    #[serde(rename = "f64")]
     F64,
+    #[serde(rename = "double-double")]
     DoubleDouble,
+}
+
+/// `J estimated with E of K through order 4`: a parameter and the estimate it is taken
+/// from, named by the column, the data set and the order of the estimate as written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Estimated {
+    pub parameter: SmolStr,
+    pub column: SmolStr,
+    pub dataset: SmolStr,
+    pub order: Option<SmolStr>,
+}
+
+fn estimated(value: &SyntaxNode) -> Option<Estimated> {
+    let mut reference = names(&node(value, SyntaxKind::DataRef)?).into_iter();
+    Some(Estimated {
+        parameter: name(value)?,
+        column: reference.next()?,
+        dataset: reference.next()?,
+        order: through(value),
+    })
 }
 
 /// What a `compare` statement compares with.
@@ -238,7 +310,7 @@ pub enum Reference {
         point: Option<Vec<Assignment>>,
         sizes: Vec<Assignment>,
         sectors: Vec<ComparedSector>,
-        precision: Option<Precision>,
+        precision: Option<Arithmetic>,
     },
     FreeFermions {
         point: Option<Vec<Assignment>>,
@@ -247,6 +319,18 @@ pub enum Reference {
     Method {
         words: Vec<SmolStr>,
         point: Option<Vec<Assignment>>,
+    },
+    /// A column of a declared data set: `gap of D at J = 1/2 within 2σ`.
+    Data {
+        column: SmolStr,
+        dataset: SmolStr,
+        point: Option<Vec<Assignment>>,
+        /// The number of standard deviations after `within`, as written.
+        tolerance: Option<SmolStr>,
+        /// The prediction after `against` and its order after `through`, as written.
+        rival: Option<(SmolStr, Option<SmolStr>)>,
+        /// The parameters taken from estimates.
+        estimated: Vec<Estimated>,
     },
 }
 
@@ -283,6 +367,13 @@ fn compared_sector(sector: &SyntaxNode) -> ComparedSector {
     }
 }
 
+/// The order after `through` in a truncated prediction, as written.
+fn through(truncated: &SyntaxNode) -> Option<SmolStr> {
+    node(truncated, SyntaxKind::ThroughClause)
+        .and_then(|clause| node(&clause, SyntaxKind::NumberLit))
+        .map(|n| spelled(&n))
+}
+
 pub fn comparison(stmt: &SyntaxNode) -> Option<Comparison> {
     let comparison = stmt.children().into_iter().find(|n| {
         matches!(
@@ -291,6 +382,8 @@ pub fn comparison(stmt: &SyntaxNode) -> Option<Comparison> {
                 | SyntaxKind::DiagonalizationComparison
                 | SyntaxKind::FreeFermionComparison
                 | SyntaxKind::MethodComparison
+                | SyntaxKind::DataComparison
+                | SyntaxKind::ModelComparison
         )
     })?;
     let reference = match comparison.kind() {
@@ -306,15 +399,38 @@ pub fn comparison(stmt: &SyntaxNode) -> Option<Comparison> {
                 .collect(),
             precision: node(&comparison, SyntaxKind::PrecisionClause).map(|clause| {
                 if has(&clause, "f64") {
-                    Precision::F64
+                    Arithmetic::F64
                 } else {
-                    Precision::DoubleDouble
+                    Arithmetic::DoubleDouble
                 }
             }),
         },
         SyntaxKind::FreeFermionComparison => Reference::FreeFermions {
             point: point(&comparison),
         },
+        SyntaxKind::DataComparison | SyntaxKind::ModelComparison => {
+            let mut reference = names(&node(&comparison, SyntaxKind::DataRef)?).into_iter();
+            let rival = match node(&comparison, SyntaxKind::Rival) {
+                Some(rival) => Some((name(&rival)?, through(&rival))),
+                None => None,
+            };
+            Reference::Data {
+                rival,
+                estimated: match node(&comparison, SyntaxKind::EstimatedClause) {
+                    Some(clause) => nodes(&clause, SyntaxKind::EstimatedValue)
+                        .iter()
+                        .map(estimated)
+                        .collect::<Option<_>>()?,
+                    None => Vec::new(),
+                },
+                column: reference.next()?,
+                dataset: reference.next()?,
+                point: point(&comparison),
+                tolerance: node(&comparison, SyntaxKind::Tolerance)
+                    .and_then(|tolerance| node(&tolerance, SyntaxKind::NumberLit))
+                    .map(|sigmas| spelled(&sigmas)),
+            }
+        }
         _ => Reference::Method {
             words: tokens(&node(&comparison, SyntaxKind::Method)?)
                 .iter()
@@ -325,9 +441,7 @@ pub fn comparison(stmt: &SyntaxNode) -> Option<Comparison> {
     };
     Some(Comparison {
         target: name(&comparison)?,
-        order: node(&comparison, SyntaxKind::ThroughClause)
-            .and_then(|clause| node(&clause, SyntaxKind::NumberLit))
-            .map(|n| spelled(&n)),
+        order: through(&comparison),
         reference,
     })
 }
@@ -384,11 +498,22 @@ fn threshold(gate: &SyntaxNode) -> Option<Threshold> {
 }
 
 /// What runs when an uncertainty gate does not hold.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Fallback {
     ExpandHigherOrder,
     ExactSolver,
     Named(SmolStr),
+}
+
+impl std::fmt::Display for Fallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ExpandHigherOrder => f.write_str("expand to higher order"),
+            Self::ExactSolver => f.write_str("switch to the exact solver"),
+            Self::Named(name) => f.write_str(name),
+        }
+    }
 }
 
 /// A `require` gate.
@@ -441,8 +566,8 @@ pub fn gate(stmt: &SyntaxNode) -> Option<Gate> {
     })
 }
 
-/// `LHS = RHS`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// `LHS = RHS` between terms.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Equation {
     pub lhs: Term,
     pub rhs: Term,
@@ -510,28 +635,28 @@ fn bindings(parent: &SyntaxNode) -> Vec<Binding> {
         .unwrap_or_default()
 }
 
-/// One generator of the group a solution set is taken modulo.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Generator {
-    /// `K`: a declared group or subgroup, acting by its own action.
+/// One generator of a `modulo` action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ModuloGenerator {
+    /// A group or subgroup, acting by conjugation.
     Named(SmolStr),
     /// `a ↦ −S[a]`.
     Map {
         variable: SmolStr,
         image: Term,
-        /// The generator as written, on one line.
+        /// The generator as written.
         text: String,
     },
 }
 
-/// `modulo K`, `modulo ⟨K, a ↦ −S[a]⟩`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Modulo {
-    /// The clause as written after `modulo`, on one line.
+/// `modulo K` or `modulo ⟨K, a ↦ −S[a]⟩`: the group acting on the solutions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuloDecl {
+    /// The clause as written, after `modulo`.
     pub text: String,
-    /// Whether the clause is written without `⟨…⟩`.
+    /// Whether the clause is the bare `modulo K`.
     pub bare: bool,
-    pub generators: Vec<Generator>,
+    pub generators: Vec<ModuloGenerator>,
 }
 
 fn on_one_line(node: &SyntaxNode) -> String {
@@ -546,7 +671,7 @@ fn on_one_line(node: &SyntaxNode) -> String {
 pub struct EquationSystem {
     pub unknown: SmolStr,
     pub equations: Vec<Equation>,
-    pub modulo: Option<Modulo>,
+    pub modulo: Option<ModuloDecl>,
     pub instances: Vec<Binding>,
 }
 
@@ -554,7 +679,7 @@ pub fn equation_system(stmt: &SyntaxNode) -> Option<EquationSystem> {
     let system = node(stmt, SyntaxKind::EquationSystem)?;
     let modulo = node(&system, SyntaxKind::ModuloClause).map(|clause| {
         let written = on_one_line(&clause);
-        Modulo {
+        ModuloDecl {
             text: written
                 .strip_prefix("modulo")
                 .unwrap_or(&written)
@@ -568,12 +693,12 @@ pub fn equation_system(stmt: &SyntaxNode) -> Option<EquationSystem> {
                 .filter_map(|generator| {
                     let variable = name(generator)?;
                     Some(match node(generator, SyntaxKind::Operand) {
-                        Some(image) => Generator::Map {
+                        Some(image) => ModuloGenerator::Map {
                             variable,
                             image: term(&image),
                             text: on_one_line(generator),
                         },
-                        None => Generator::Named(variable),
+                        None => ModuloGenerator::Named(variable),
                     })
                 })
                 .collect(),
@@ -592,9 +717,8 @@ pub fn claim_check(stmt: &SyntaxNode) -> Option<Vec<Binding>> {
     node(stmt, SyntaxKind::ClaimCheck).map(|check| bindings(&check))
 }
 
-/// What a parameter of a theorem ranges over.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ParameterKind {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ParamKind {
     FiniteGroup,
     SubgroupOf(SmolStr),
     AbelianSubgroupOf(SmolStr),
@@ -605,39 +729,40 @@ pub enum ParameterKind {
     LagAlg(SmolStr),
 }
 
-/// `G : finite group`; a bare `G` takes the kind of its declaration.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Parameter {
+/// A parameter a theorem quantifies over. Without a kind it is a declared name and has
+/// the kind of its declaration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TheoremParam {
     pub name: SmolStr,
-    pub kind: Option<ParameterKind>,
+    pub kind: Option<ParamKind>,
 }
 
-fn parameter_kind(kind: &SyntaxNode) -> Option<ParameterKind> {
+fn parameter_kind(kind: &SyntaxNode) -> Option<ParamKind> {
     let words = tokens(kind);
     let of = || name(kind);
     let first = words.first()?;
     Some(if is_word(first, "finite") {
-        ParameterKind::FiniteGroup
+        ParamKind::FiniteGroup
     } else if is_word(first, "subgroup") {
-        ParameterKind::SubgroupOf(of()?)
+        ParamKind::SubgroupOf(of()?)
     } else if is_word(first, "abelian") {
-        ParameterKind::AbelianSubgroupOf(of()?)
+        ParamKind::AbelianSubgroupOf(of()?)
     } else if is_word(first, "fusion") {
-        ParameterKind::FusionCategory
+        ParamKind::FusionCategory
     } else if is_word(first, "Topo") || is_word(first, "modular") {
-        ParameterKind::Topo
+        ParamKind::Topo
     } else if is_word(first, "LagAlg") || is_word(first, "Lagrangian") {
-        ParameterKind::LagAlg(of()?)
+        ParamKind::LagAlg(of()?)
     } else {
-        ParameterKind::Cocycle(of()?)
+        ParamKind::Cocycle(of()?)
     })
 }
 
-fn parameters(parent: &SyntaxNode) -> Vec<Parameter> {
+fn parameters(parent: &SyntaxNode) -> Vec<TheoremParam> {
     nodes(parent, SyntaxKind::Parameter)
         .iter()
         .filter_map(|parameter| {
-            Some(Parameter {
+            Some(TheoremParam {
                 name: name(parameter)?,
                 kind: match node(parameter, SyntaxKind::ParameterKind) {
                     Some(kind) => Some(parameter_kind(&kind)?),
@@ -697,6 +822,12 @@ pub enum DefinitionBody {
     Dispersion {
         of: SmolStr,
     },
+    /// `one-particle weight of M in H_eff`, or the cross weight `… of M with N in H_eff`.
+    Weight {
+        observable: SmolStr,
+        partner: Option<SmolStr>,
+        of: SmolStr,
+    },
     /// `generator 1 of H³(G, U(1))`, or the trivial class `0 of H³(G, U(1))`.
     Cocycle {
         generator: Option<SmolStr>,
@@ -743,6 +874,16 @@ pub fn definition(stmt: &SyntaxNode) -> Option<Definition> {
         (SyntaxKind::DispersionDefinition, _, [of]) => {
             DefinitionBody::Dispersion { of: of.clone() }
         }
+        (SyntaxKind::WeightDefinition, _, [observable, of]) => DefinitionBody::Weight {
+            observable: observable.clone(),
+            partner: None,
+            of: of.clone(),
+        },
+        (SyntaxKind::WeightDefinition, _, [observable, partner, of]) => DefinitionBody::Weight {
+            observable: observable.clone(),
+            partner: Some(partner.clone()),
+            of: of.clone(),
+        },
         (SyntaxKind::CocycleDefinition, _, _) => DefinitionBody::Cocycle {
             generator: has(&production, "generator")
                 .then(|| node(&production, SyntaxKind::NumberLit).map(|n| spelled(&n)))
@@ -771,10 +912,10 @@ pub fn definition(stmt: &SyntaxNode) -> Option<Definition> {
     })
 }
 
-/// `claim for all g, h ∈ G with g h = h g : S[F[g, h]] = F[g, h] and …`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// `claim for all g, h ∈ G with g h = h g : …`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TheoremClaim {
-    /// The element names quantified over, and the group they are taken from.
+    /// The quantified element names and the group they are taken from.
     pub elements: Option<(Vec<SmolStr>, SmolStr)>,
     pub hypotheses: Vec<Equation>,
     pub conclusions: Vec<Equation>,
@@ -794,7 +935,7 @@ pub enum Proof {
 /// One clause of a theorem.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Clause {
-    Quantifier(Vec<Parameter>),
+    Quantifier(Vec<TheoremParam>),
     Definition {
         name: SmolStr,
         value: Term,

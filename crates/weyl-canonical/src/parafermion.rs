@@ -109,13 +109,6 @@ impl ParafermionWord {
         let factors = self.factors.iter().map(|&(m, p)| (m, n - p)).collect();
         (((n64 - pairs) % n64) as u32, Self { factors })
     }
-
-    /// Whether `self` and `rhs` commute; otherwise they commute up to `ω^k`, `k ≠ 0`.
-    pub fn exchange_phase(&self, rhs: &Self, n: u32) -> u32 {
-        let (a, _) = self.mul_word(rhs, n);
-        let (b, _) = rhs.mul_word(self, n);
-        (a + n - b) % n
-    }
 }
 
 /// `lcm(N, 4)`: the cyclotomic order holding `ω = ζ_N` and `i`.
@@ -123,15 +116,8 @@ impl ParafermionWord {
 pub const MAX_PARAFERMION_ORDER: u32 = 128;
 
 pub fn parafermion_field(n: u32) -> u32 {
-    let g = gcd(n, 4);
+    let g = num_integer::gcd(n, 4);
     n / g * 4
-}
-
-fn gcd(mut a: u32, mut b: u32) -> u32 {
-    while b != 0 {
-        (a, b) = (b, a % b);
-    }
-    a
 }
 
 /// `re + i·im` in `ℚ(ζ_m)`; `None` unless `4 | m` or the value is real.
@@ -163,6 +149,32 @@ pub struct ParaWord {
 }
 
 impl ParaWord {
+    pub fn coefficient(value: &Cyclotomic, order: u32) -> Option<crate::Poly<Self>> {
+        if let Some(q) = value.as_rational() {
+            return Some(crate::Poly::scalar(CRational::real(q)));
+        }
+        if !(2..=MAX_PARAFERMION_ORDER).contains(&order) {
+            return None;
+        }
+        let m = parafermion_field(order);
+        let v = value.embed(m).or_else(|| value.restrict(m))?;
+        let mut terms = Vec::new();
+        for (k, r) in v.coeffs().iter().enumerate().filter(|(_, r)| !r.is_zero()) {
+            let start = terms.len();
+            let mut power = k as u32;
+            let mut factor = CRational::real(r.clone());
+            let step = m / order;
+            while !power.is_multiple_of(step) {
+                power = (power + m - m / 4) % m;
+                factor = &factor * &CRational::i();
+            }
+            Self::expand(order, power / step, ParafermionWord::identity(), &mut terms);
+            for (_, c) in &mut terms[start..] {
+                *c = &*c * &factor
+            }
+        }
+        Some(crate::Poly::from_terms(terms))
+    }
     /// `χ_mode` in ℤ_N.
     pub fn generator(n: u32, mode: u32) -> Self {
         assert!(
@@ -337,7 +349,7 @@ fn build_phase_table(n: u32) -> Vec<Vec<CRational>> {
 ///
 /// - `4 ∤ N`: `ℚ(ζ_N) ∩ ℚ(i) = ℚ`, so it is `Φ_N = Π_{d | N} (x^{N/d} − 1)^{μ(d)}`.
 /// - `N = 4M`: its roots are the primitive `ζ_N^k` with `k ≡ 1 mod 4`, the `ξ` with
-///   `ξ^M = i` and `gcd(k, M) = 1`; those with an odd `d | k` solve `x^{M/d} = i^d`, so
+///   `ξ^M = i` and `num_integer::gcd(k, M) = 1`; those with an odd `d | k` solve `x^{M/d} = i^d`, so
 ///   it is `Π_{d | M, d odd} (x^{M/d} − i^d)^{μ(d)}`.
 fn phase_minimal_polynomial(n: u32) -> Vec<CRational> {
     let binomial = |degree: u32, constant: CRational| {
@@ -678,7 +690,7 @@ mod tests {
         for n in 2..=MAX_PARAFERMION_ORDER {
             let f = phase_minimal_polynomial(n);
             let l = parafermion_field(n);
-            let totient = (1..l).filter(|&k| gcd(k, l) == 1).count();
+            let totient = (1..l).filter(|&k| num_integer::gcd(k, l) == 1).count();
             assert_eq!(f.len() - 1, totient / 2, "N = {n}");
             let omega = Cyclotomic::root(l, i64::from(l / n));
             let mut power = Cyclotomic::one(l);

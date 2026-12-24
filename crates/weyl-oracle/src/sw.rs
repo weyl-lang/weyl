@@ -20,16 +20,23 @@
 //! more than one prime: a rational identity that fails is caught unless every prime
 //! divides the defect. The trace identities are necessary for isospectrality, not
 //! sufficient; together with block diagonality they pin the spectrum sector by sector
-//! up to the tested power. Clusters beyond the dense reference (more than 20 modes, or
-//! bosons) are checked manifold by manifold, see [`manifold`]. A separate locality
-//! criterion, [`check_sw_footprint`], rejects monomials no connected chain of
-//! perturbation terms can produce.
+//! up to the tested power. Spins enter the dense reference in the basis
+//! `|j) = (S⁻)^j |S⟩`, on which `S⁻|j) = |j+1)` and `S⁺|j) = j(2S+1−j) |j−1)`: integer
+//! matrix elements, similar to the orthonormal ones, so every trace is unchanged.
+//! Clusters beyond the dense reference (more than 20 bits of fermion occupations and
+//! spin weights, or bosons) are checked manifold by manifold, see [`manifold`]. Inside
+//! the dense reference the moments of `H_eff` on every `H₀` manifold of a block are
+//! compared with those of Bloch's effective operator; an `H₀` that is not diagonal in
+//! the occupation basis is first brought to an eigenbasis modulo the prime, see
+//! [`eigen`]. A separate locality criterion, [`check_sw_footprint`], rejects monomials
+//! no connected chain of perturbation terms can produce.
 
-use weyl_hir::{EffectiveHamiltonian, FermiSwModel, FermiTerm, SymmetryGenerator};
 use weyl_num::{PRIMES_63, Rational, mod_inv_u64};
+use weyl_sir::{EffectiveHamiltonian, FermiSwModel, FermiTerm, SpinPower, SymmetryGenerator};
 
 use crate::{OracleCounterexample, OracleDiag, Verdict};
 
+mod eigen;
 mod footprint;
 mod manifold;
 
@@ -138,10 +145,19 @@ pub fn diagonalize_sw(
     if !hopping.is_finite() {
         return Err("nonfinite ED parameter".into());
     }
-    let perturbation = matrix(&model.perturbations[0].1, &states)?;
-    for i in 0..states.len() {
-        for j in 0..states.len() {
-            exact[i][j] += hopping * perturbation[i][j];
+    let powers = std::iter::once((1, &model.perturbations[0].1)).chain(
+        model
+            .higher
+            .iter()
+            .map(|(e, terms)| (i32::from(e[0]), terms)),
+    );
+    for (power, terms) in powers {
+        let perturbation = matrix(terms, &states)?;
+        let weight = hopping.powi(power);
+        for i in 0..states.len() {
+            for j in 0..states.len() {
+                exact[i][j] += weight * perturbation[i][j];
+            }
         }
     }
     if exact.iter().flatten().any(|x| !x.is_finite()) {
@@ -307,6 +323,100 @@ fn act(term: &FermiTerm, state: u64) -> Option<(u64, bool)> {
     Some((s, negative))
 }
 
+/// `E_{shift, m} |j)` on one spin `S = two_s / 2`, with `j = S − m` the number of
+/// lowerings from the top weight: the image `j` and the factors of the integer matrix
+/// element, or `None` if the factor annihilates the state.
+fn spin_step(f: &SpinPower, two_s: u16, j: u16) -> Option<(u16, Vec<u16>)> {
+    if j > two_s || i32::from(two_s) - 2 * i32::from(j) != i32::from(f.m2) {
+        return None;
+    }
+    if f.shift >= 0 {
+        let a = f.shift.unsigned_abs();
+        let image = j.checked_sub(a)?;
+        let factors = (0..a).flat_map(|k| [j - k, two_s + 1 - (j - k)]).collect();
+        Some((image, factors))
+    } else {
+        let image = j.checked_add(f.shift.unsigned_abs())?;
+        (image <= two_s).then(|| (image, Vec::new()))
+    }
+}
+
+/// Where a basis state of the dense reference keeps each degree of freedom: fermion
+/// occupations in the low bits, then one bit field per spin holding `j = S − m`.
+struct Layout<'a> {
+    model: &'a FermiSwModel,
+    /// `(offset, width, 2S)` of every spin.
+    fields: Vec<(u32, u32, u16)>,
+    bits: u32,
+}
+
+impl<'a> Layout<'a> {
+    fn of(model: &'a FermiSwModel) -> Self {
+        let mut bits = model.modes.len() as u32;
+        let fields = model
+            .spins
+            .iter()
+            .map(|s| {
+                let width = u16::BITS - s.two_s.leading_zeros();
+                let field = (bits, width, s.two_s);
+                bits += width;
+                field
+            })
+            .collect();
+        Self {
+            model,
+            fields,
+            bits,
+        }
+    }
+
+    fn digit(&self, state: u64, spin: usize) -> u16 {
+        let (offset, width, _) = self.fields[spin];
+        (state >> offset & ((1u64 << width) - 1)) as u16
+    }
+
+    /// Whether every spin field holds a weight of its spin.
+    fn valid(&self, state: u64) -> bool {
+        (0..self.fields.len()).all(|k| self.digit(state, k) <= self.fields[k].2)
+            && self.model.is_physical(|k| self.digit(state, k) == 0)
+    }
+
+    /// `term |state) = c |image)` modulo `p`; `None` if the term annihilates the state.
+    fn act(&self, term: &FermiTerm, state: u64, p: u64) -> Option<(u64, u64)> {
+        let mut s = state;
+        let mut c = 1 % p;
+        for f in term.spin.iter().rev() {
+            let (offset, width, two_s) = *self.fields.get(f.spin as usize)?;
+            let (image, factors) = spin_step(f, two_s, self.digit(s, f.spin as usize))?;
+            for k in factors {
+                c = mul(c, u64::from(k), p);
+            }
+            s = s & !(((1u64 << width) - 1) << offset) | u64::from(image) << offset;
+        }
+        if !self.model.is_physical(|k| self.digit(s, k) == 0) {
+            return None;
+        }
+        let (image, negative) = act(term, s)?;
+        Some((image, if negative { (p - c) % p } else { c }))
+    }
+
+    /// A term naming a spin the model does not declare, or a weight outside its range.
+    fn misfit<'b>(&self, terms: impl IntoIterator<Item = &'b FermiTerm>) -> Option<&'b FermiTerm> {
+        terms.into_iter().find(|t| {
+            t.spin.iter().any(|f| {
+                self.fields
+                    .get(f.spin as usize)
+                    .is_none_or(|&(_, _, two_s)| {
+                        let (s2, m2) = (i32::from(two_s), i32::from(f.m2));
+                        (s2 - m2) % 2 != 0
+                            || m2.abs() > s2
+                            || (m2 + 2 * i32::from(f.shift)).abs() > s2
+                    })
+            })
+        })
+    }
+}
+
 /// Row-major dense matrix modulo `p`.
 type Matrix = Vec<u64>;
 
@@ -341,16 +451,43 @@ fn binom_exceeds(n: usize, k: usize, limit: usize) -> bool {
     false
 }
 
+fn perturbation_terms(model: &FermiSwModel) -> impl Iterator<Item = (Vec<u8>, &[FermiTerm])> {
+    model
+        .perturbations
+        .iter()
+        .enumerate()
+        .map(|(i, (_, terms))| {
+            let mut exponent = vec![0; model.perturbations.len()];
+            exponent[i] = 1;
+            (exponent, terms.as_slice())
+        })
+        .chain(
+            model
+                .higher
+                .iter()
+                .map(|(e, terms)| (e.clone(), terms.as_slice())),
+        )
+}
+
+fn ray_term(exponent: &[u8], ray: &[u64], p: u64) -> (usize, u64) {
+    exponent
+        .iter()
+        .zip(ray)
+        .fold((0, 1), |(degree, weight), (&k, &r)| {
+            (
+                degree + usize::from(k),
+                mul(weight, pow(r % p, u64::from(k), p), p),
+            )
+        })
+}
+
 fn prime_divides_any_denom(model: &FermiSwModel, effective: &EffectiveHamiltonian, p: u64) -> bool {
     use num_bigint::BigUint;
     let m = BigUint::from(p);
     let zero = BigUint::from(0u32);
     let bad = |t: &FermiTerm| (t.re.denom() % &m) == zero || (t.im.denom() % &m) == zero;
     model.h0.iter().any(bad)
-        || model
-            .perturbations
-            .iter()
-            .any(|(_, terms)| terms.iter().any(bad))
+        || perturbation_terms(model).any(|(_, terms)| terms.iter().any(bad))
         || effective
             .terms
             .iter()
@@ -363,30 +500,41 @@ enum BlockError {
 }
 
 /// The matrix of an operator on the span of `states`; `Err` if the operator leaves the
-/// span or a coefficient denominator is divisible by `p`.
+/// span or a coefficient denominator is divisible by `p`. Single terms may leave the span
+/// where their sum does not: `c†₁c₂(1 − n₃)` is written as two monomials that each act on
+/// the states with mode 3 occupied.
 fn block_matrix(
     terms: &[FermiTerm],
     states: &[u64],
+    layout: &Layout,
     p: u64,
     i_unit: u64,
 ) -> Result<Matrix, BlockError> {
     let n = states.len();
     let mut m = vec![0u64; n * n];
+    let mut outside: std::collections::BTreeMap<(u64, u64), u64> =
+        std::collections::BTreeMap::new();
     for term in terms {
         let (Some(re), Some(im)) = (residue(&term.re, p), residue(&term.im, p)) else {
             return Err(BlockError::BadPrime);
         };
         let coeff = add(re, mul(im, i_unit, p), p);
         for (col, &state) in states.iter().enumerate() {
-            let Some((image, negative)) = act(term, state) else {
+            let Some((image, k)) = layout.act(term, state, p) else {
                 continue;
             };
-            let row = states
-                .binary_search(&image)
-                .map_err(|_| BlockError::LeavesBlock(state))?;
-            let value = if negative { (p - coeff) % p } else { coeff };
-            m[row * n + col] = add(m[row * n + col], value, p);
+            let value = mul(coeff, k, p);
+            match states.binary_search(&image) {
+                Ok(row) => m[row * n + col] = add(m[row * n + col], value, p),
+                Err(_) => {
+                    let slot = outside.entry((state, image)).or_insert(0);
+                    *slot = add(*slot, value, p);
+                }
+            }
         }
+    }
+    if let Some(((state, _), _)) = outside.iter().find(|(_, value)| **value != 0) {
+        return Err(BlockError::LeavesBlock(*state));
     }
     Ok(m)
 }
@@ -422,6 +570,7 @@ fn single(create: Vec<u32>, annihilate: Vec<u32>) -> FermiTerm {
         create,
         annihilate,
         bose: Vec::new(),
+        spin: Vec::new(),
     }
 }
 
@@ -636,10 +785,10 @@ fn trace_of_product(a: &Matrix, b: &Matrix, n: usize, p: u64) -> u64 {
     t
 }
 
-/// Connected components of Fock space under the terms of `H₀` and `V` and the declared
-/// symmetries.
-fn blocks(model: &FermiSwModel) -> Vec<Vec<u64>> {
-    let dim = 1usize << model.modes.len();
+/// Connected components of the state space under the terms of `H₀` and `V` and the
+/// declared symmetries.
+fn blocks(model: &FermiSwModel, layout: &Layout) -> Vec<Vec<u64>> {
+    let dim = 1usize << layout.bits;
     let mut parent: Vec<u32> = (0..dim as u32).collect();
     fn find(parent: &mut [u32], mut x: u32) -> u32 {
         while parent[x as usize] != x {
@@ -651,10 +800,11 @@ fn blocks(model: &FermiSwModel) -> Vec<Vec<u64>> {
     let all_terms = model
         .h0
         .iter()
-        .chain(model.perturbations.iter().flat_map(|(_, terms)| terms));
+        .chain(perturbation_terms(model).flat_map(|(_, terms)| terms));
+    let support = PRIMES_63[0];
     for term in all_terms {
-        for state in 0..dim as u64 {
-            if let Some((image, _)) = act(term, state) {
+        for state in (0..dim as u64).filter(|s| layout.valid(*s)) {
+            if let Some((image, _)) = layout.act(term, state, support) {
                 let (a, b) = (
                     find(&mut parent, state as u32),
                     find(&mut parent, image as u32),
@@ -700,7 +850,7 @@ fn blocks(model: &FermiSwModel) -> Vec<Vec<u64>> {
         }
     }
     let mut groups: std::collections::BTreeMap<u32, Vec<u64>> = std::collections::BTreeMap::new();
-    for state in 0..dim as u32 {
+    for state in (0..dim as u32).filter(|s| layout.valid(u64::from(*s))) {
         let root = find(&mut parent, state);
         groups.entry(root).or_default().push(u64::from(state));
     }
@@ -792,7 +942,7 @@ impl SplittingCheck<'_> {
     fn dense(
         &self,
         h0: &Matrix,
-        v: &Matrix,
+        v: &[Matrix],
         dressed: &[Matrix],
         n: usize,
         report: &mut SwSpectrumReport,
@@ -822,8 +972,15 @@ impl SplittingCheck<'_> {
             let identity_e = (0..d * d)
                 .map(|i| if i % (d + 1) == 0 { e } else { 0 })
                 .collect();
-            let bloch =
-                manifold::bloch_series(d, identity_e, &inv, dressed.len() - 1, p, |columns| {
+            let bloch = manifold::bloch_series(
+                d,
+                identity_e,
+                &inv,
+                dressed.len() - 1,
+                p,
+                v.len(),
+                |degree, columns| {
+                    let v = &v[degree - 1];
                     columns
                         .iter()
                         .map(|col| {
@@ -836,7 +993,8 @@ impl SplittingCheck<'_> {
                             out
                         })
                         .collect()
-                });
+                },
+            );
             if let Some(failure) = self.compare(&bloch, &restricted, d, report) {
                 return Some(failure);
             }
@@ -852,9 +1010,48 @@ pub fn check_sw_spectrum(
 ) -> (Verdict, SwSpectrumReport) {
     let mut report = SwSpectrumReport::default();
     let name = effective.name.as_str();
-    // The dense reference holds every block of a fermion cluster up to 20 modes; beyond
-    // that, or with bosons, the check runs manifold by manifold.
-    let local = model.modes.len() > 20 || !model.bose_modes.is_empty();
+    if model.higher.iter().any(|(e, _)| {
+        e.len() != model.perturbations.len() || e.iter().map(|&x| usize::from(x)).sum::<usize>() < 2
+    }) {
+        return (
+            Verdict::Inconclusive {
+                cause: crate::InconclusiveCause::Unsupported,
+                reason: format!("invalid perturbation exponent in `{name}`"),
+            },
+            report,
+        );
+    }
+    // The dense reference holds every block of a cluster whose fermion occupations and
+    // spin weights fit 20 bits; beyond that, or with bosons, the check runs manifold by
+    // manifold.
+    let layout = Layout::of(model);
+    let local = layout.bits > 20 || !model.bose_modes.is_empty();
+    let every_term = model
+        .h0
+        .iter()
+        .chain(perturbation_terms(model).flat_map(|(_, terms)| terms))
+        .chain(effective.terms.iter().flat_map(|(_, terms)| terms));
+    if let Some(term) = layout.misfit(every_term) {
+        let operator = term.format_operator(&model.modes, &model.bose_modes, &model.spins);
+        return (
+            fail(
+                name,
+                format!(
+                    "the term {operator} acts on a spin or a weight the model does not declare"
+                ),
+                None,
+                OracleCounterexample::SwBlockViolation {
+                    violation: "undeclared_spin".to_string(),
+                    monomial: Some(operator),
+                    order: None,
+                    block_dim: 0,
+                    state_bits: None,
+                    prime: 0,
+                },
+            ),
+            report,
+        );
+    }
     let order = effective.order as usize;
     let n_vars = model.perturbations.len();
     let mut var_perm = Vec::with_capacity(effective.vars.len());
@@ -989,7 +1186,7 @@ pub fn check_sw_spectrum(
         }
         return (verdict, report);
     }
-    let sectors = blocks(model);
+    let sectors = blocks(model, &layout);
     report.blocks = sectors.len();
     report.coverage = sectors
         .iter()
@@ -1014,7 +1211,7 @@ pub fn check_sw_spectrum(
             .filter(|(_, s)| s.len() <= MAX_BLOCK)
         {
             let n = states.len();
-            let build = |terms: &[FermiTerm]| block_matrix(terms, states, p, i_unit);
+            let build = |terms: &[FermiTerm]| block_matrix(terms, states, &layout, p, i_unit);
             let h0 = match build(&model.h0) {
                 Ok(m) => m,
                 Err(BlockError::BadPrime) => {
@@ -1046,9 +1243,13 @@ pub fn check_sw_spectrum(
                 }
             };
             let mut v = Vec::new();
-            for (var_name, terms) in &model.perturbations {
+            let mut exponents = Vec::new();
+            for (exponent, terms) in perturbation_terms(model) {
                 match build(terms) {
-                    Ok(m) => v.push(m),
+                    Ok(m) => {
+                        v.push(m);
+                        exponents.push(exponent);
+                    }
                     Err(BlockError::BadPrime) => {
                         return (
                             Verdict::Inconclusive {
@@ -1067,8 +1268,8 @@ pub fn check_sw_spectrum(
                                 None,
                                 OracleCounterexample::SwBlockViolation {
                                     violation: "perturbation_leaves_block".to_string(),
-                                    monomial: Some(var_name.to_string()),
-                                    order: Some(1),
+                                    monomial: Some(format!("{exponent:?}")),
+                                    order: Some(exponent.iter().map(|&x| u32::from(x)).sum()),
                                     block_dim: n,
                                     state_bits: Some(format!("{state:#b}")),
                                     prime: p,
@@ -1079,8 +1280,27 @@ pub fn check_sw_spectrum(
                     }
                 }
             }
-            let (weights, spin_sectors) =
+            let (mut weights, spin_sectors) =
                 weights(model, states, &h0, &v, p, i_unit, &mut incomplete);
+            let diagonal = |m: &Matrix| {
+                m.iter()
+                    .enumerate()
+                    .all(|(i, x)| i % (n + 1) == 0 || *x == 0)
+            };
+            let eigenbasis = if diagonal(&h0) {
+                None
+            } else {
+                eigen::Eigenbasis::of(&h0, n, p)
+            };
+            let rotate = |m: Matrix| match &eigenbasis {
+                Some(basis) => basis.conjugate(&m, p),
+                None => m,
+            };
+            let h0 = rotate(h0);
+            let v: Vec<Matrix> = v.into_iter().map(rotate).collect();
+            for (_, w) in &mut weights {
+                *w = rotate(std::mem::take(w));
+            }
             let coverage = &mut report.coverage[block];
             if coverage.weights == 0 || weights.len() < coverage.weights {
                 coverage.weights = weights.len();
@@ -1089,7 +1309,7 @@ pub fn check_sw_spectrum(
             let mut eff: Vec<(&Vec<u8>, Matrix)> = Vec::new();
             for (exponent, terms) in &effective.terms {
                 let degree: u32 = exponent.iter().map(|k| u32::from(*k)).sum();
-                match build(terms) {
+                match build(terms).map(rotate) {
                     Ok(m) => {
                         // 1. Block diagonality: [H_eff_e, H₀] = 0.
                         report.comparisons += 1;
@@ -1153,10 +1373,17 @@ pub fn check_sw_spectrum(
             // 2. Trace identities along each ray.
             for ray in &rays {
                 let zero = vec![0u64; n * n];
-                let mut bare = vec![h0.clone(), zero.clone()];
-                for (j, vj) in v.iter().enumerate() {
-                    for (slot, x) in bare[1].iter_mut().zip(vj) {
-                        *slot = add(*slot, mul(*x, ray[j] % p, p), p);
+                let mut bare = vec![h0.clone()];
+                for (exponent, vj) in exponents.iter().zip(&v) {
+                    let (degree, weight) = ray_term(exponent, ray, p);
+                    if degree > order || weight == 0 {
+                        continue;
+                    }
+                    if bare.len() <= degree {
+                        bare.resize(degree + 1, zero.clone());
+                    }
+                    for (slot, x) in bare[degree].iter_mut().zip(vj) {
+                        *slot = add(*slot, mul(*x, weight, p), p);
                     }
                 }
                 let mut dressed = vec![zero.clone(); order + 1];
@@ -1173,14 +1400,10 @@ pub fn check_sw_spectrum(
                         *slot = add(*slot, mul(*x, weight, p), p);
                     }
                 }
-                if h0
-                    .iter()
-                    .enumerate()
-                    .all(|(i, x)| i % (n + 1) == 0 || *x == 0)
-                {
+                if diagonal(&h0) {
                     if let Some(failure) = (SplittingCheck { name, ray, p }).dense(
                         &h0,
-                        &bare[1],
+                        &bare[1..],
                         &dressed,
                         n,
                         &mut report,
@@ -1188,7 +1411,9 @@ pub fn check_sw_spectrum(
                         return (failure, report);
                     }
                 } else {
-                    incomplete.insert("non-diagonal H₀ prevents the manifold splitting check");
+                    incomplete.insert(
+                        "H₀ has no eigenbasis modulo a selected prime, which prevents the manifold splitting check",
+                    );
                 }
                 let series_mul = |a: &[Matrix], b: &[Matrix]| -> Vec<Matrix> {
                     let mut out = vec![zero.clone(); order + 1];
@@ -1279,7 +1504,7 @@ pub fn check_sw_spectrum(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use weyl_hir::{ClusterSymmetry, SpinRotations};
+    use weyl_sir::{ClusterSymmetry, SpinRotations};
 
     fn term(c: i64, create: &[u32], annihilate: &[u32]) -> FermiTerm {
         FermiTerm {
@@ -1288,11 +1513,14 @@ mod tests {
             create: create.to_vec(),
             annihilate: annihilate.to_vec(),
             bose: Vec::new(),
+            spin: Vec::new(),
         }
     }
 
     fn model(modes: usize, v: Vec<FermiTerm>) -> FermiSwModel {
         FermiSwModel {
+            physical: Default::default(),
+            higher: Vec::new(),
             name: "H_eff".into(),
             modes: (0..modes).map(|m| format!("c_{m}").into()).collect(),
             h0: vec![],
@@ -1301,7 +1529,10 @@ mod tests {
             symmetry: None,
             spin: None,
             bose_modes: Vec::new(),
+            spins: Vec::new(),
             geometry: Default::default(),
+            lattice: None,
+            probes: Vec::new(),
         }
     }
 
@@ -1312,9 +1543,11 @@ mod tests {
             order: 1,
             modes: model.modes.clone(),
             bose_modes: Vec::new(),
+            spins: Vec::new(),
             terms: vec![(vec![1], first)],
             transfers: vec![],
             reduced: None,
+            cell: None,
         }
     }
 
@@ -1421,6 +1654,8 @@ mod tests {
     fn five_parameter_rays_distinguish_first_and_fifth_variables() {
         let diag = vec![term(1, &[0], &[0])];
         let m = FermiSwModel {
+            physical: Default::default(),
+            higher: Vec::new(),
             name: "H_eff".into(),
             modes: vec!["c_0".into(), "c_1".into()],
             h0: vec![],
@@ -1435,16 +1670,21 @@ mod tests {
             symmetry: None,
             spin: None,
             bose_modes: Vec::new(),
+            spins: Vec::new(),
             geometry: Default::default(),
+            lattice: None,
+            probes: Vec::new(),
         };
         let wrong = EffectiveHamiltonian {
             name: "H_eff".into(),
             modes: m.modes.clone(),
             bose_modes: Vec::new(),
+            spins: Vec::new(),
             vars: m.perturbations.iter().map(|(v, _)| v.clone()).collect(),
             order: 1,
             terms: vec![(vec![0, 0, 0, 0, 1], diag)],
             reduced: None,
+            cell: None,
             transfers: vec![],
         };
         assert!(matches!(check_sw_spectrum(&m, &wrong).0, Verdict::Fail(_)));
@@ -1455,6 +1695,8 @@ mod tests {
         let modes = 64;
         let sites = modes / 2;
         let m = FermiSwModel {
+            physical: Default::default(),
+            higher: Vec::new(),
             name: "H_eff".into(),
             modes: (0..modes).map(|i| format!("c_{i}").into()).collect(),
             h0: vec![],
@@ -1466,16 +1708,21 @@ mod tests {
                 doublets: (0..sites as u32).map(|i| (2 * i, 2 * i + 1)).collect(),
             }),
             bose_modes: Vec::new(),
+            spins: Vec::new(),
             geometry: Default::default(),
+            lattice: None,
+            probes: Vec::new(),
         };
         let eff = EffectiveHamiltonian {
             name: "H_eff".into(),
             modes: m.modes.clone(),
             bose_modes: Vec::new(),
+            spins: Vec::new(),
             vars: vec!["t".into()],
             order: 1,
             terms: vec![],
             reduced: None,
+            cell: None,
             transfers: vec![],
         };
         assert!(diagonalize_sw(&m, &eff, Rational::new_i64(1, 10).unwrap()).is_err());
@@ -1484,7 +1731,7 @@ mod tests {
     fn with_bose(mut t: FermiTerm, bose: &[(u32, u16, u16)]) -> FermiTerm {
         t.bose = bose
             .iter()
-            .map(|&(mode, create, annihilate)| weyl_hir::BosePower {
+            .map(|&(mode, create, annihilate)| weyl_sir::BosePower {
                 mode,
                 create,
                 annihilate,
@@ -1504,6 +1751,8 @@ mod tests {
     /// second order shifts `|c₂, n⟩` by `g²(n+1)/2` and `|c₁, n⟩` by `−g² n/2`.
     fn phonon_dimer(second: Vec<FermiTerm>) -> (FermiSwModel, EffectiveHamiltonian) {
         let model = FermiSwModel {
+            physical: Default::default(),
+            higher: Vec::new(),
             name: "H_eff".into(),
             modes: vec!["c_1".into(), "c_2".into()],
             h0: vec![
@@ -1521,7 +1770,10 @@ mod tests {
             symmetry: None,
             spin: None,
             bose_modes: vec!["a_1".into()],
+            spins: Vec::new(),
             geometry: Default::default(),
+            lattice: None,
+            probes: Vec::new(),
         };
         let effective = EffectiveHamiltonian {
             name: "H_eff".into(),
@@ -1529,9 +1781,11 @@ mod tests {
             order: 2,
             modes: model.modes.clone(),
             bose_modes: model.bose_modes.clone(),
+            spins: Vec::new(),
             terms: vec![(vec![2], second)],
             transfers: vec![],
             reduced: None,
+            cell: None,
         };
         (model, effective)
     }
@@ -1586,9 +1840,11 @@ mod tests {
             order: 2,
             modes: m.modes.clone(),
             bose_modes: Vec::new(),
+            spins: Vec::new(),
             terms: vec![(vec![2], vec![term(n0, &[0], &[0]), term(-1, &[1], &[1])])],
             transfers: vec![],
             reduced: None,
+            cell: None,
         };
         let (verdict, report) = check_sw_spectrum(&m, &eff(1));
         assert_eq!(verdict, Verdict::Pass, "{report:?}");
@@ -1613,9 +1869,11 @@ mod tests {
             order: 3,
             modes: m.modes.clone(),
             bose_modes: Vec::new(),
+            spins: Vec::new(),
             terms,
             transfers: vec![],
             reduced: None,
+            cell: None,
         };
         // Two bonds sharing site 1 reach 0 and 2; the constant H₀ part is always allowed.
         let near = eff(vec![
@@ -1660,9 +1918,11 @@ mod tests {
             order: 1,
             modes: m.modes.clone(),
             bose_modes: Vec::new(),
+            spins: Vec::new(),
             terms: vec![(vec![1], vec![t])],
             transfers: vec![],
             reduced: None,
+            cell: None,
         };
         assert_eq!(
             check_sw_footprint(&m, &eff(term(1, &[0, 2], &[2, 0]))).0,

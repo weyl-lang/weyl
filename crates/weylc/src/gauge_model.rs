@@ -1,13 +1,14 @@
 //! Lean translation of the elaborated finite-group lattice model.
 
-pub use weyl_hir::gauge_model::*;
-use weyl_topo::{FinGroup, GaugeLattice, group::GroupTerm};
+use weyl_group::{FinGroup, group::GroupTerm};
+pub use weyl_models::gauge_model::*;
+use weyl_topo::GaugeLattice;
 
 #[derive(Debug, Clone, Default)]
-pub struct GaugeProgram(pub std::sync::Arc<weyl_hir::gauge_model::GaugeProgram>);
+pub struct GaugeProgram(pub std::sync::Arc<weyl_models::gauge_model::GaugeProgram>);
 
 impl std::ops::Deref for GaugeProgram {
-    type Target = weyl_hir::gauge_model::GaugeProgram;
+    type Target = weyl_models::gauge_model::GaugeProgram;
 
     fn deref(&self) -> &Self::Target {
         &self.0
@@ -433,34 +434,25 @@ impl GaugeProgram {
         })
     }
 
-    /// The lattices small enough for Lean to evaluate a statement on by `decide`: the
-    /// smallest cylinder for a group of order 2, one vertex with a loop up to order 8.
-    fn decidable_lattice(group: &FinGroup) -> Option<GaugeLattice> {
-        match group.order {
-            0..=2 => Some(GaugeLattice::cylinder(1, 1)),
-            3..=8 => Some(GaugeLattice {
-                n_vertices: 1,
-                edges: vec![(0, 0)],
-                plaquettes: vec![vec![(0, true)]],
-                vertex_boundary: vec![Some(0)],
-                edge_boundary: vec![Some(0)],
-            }),
-            _ => None,
+    fn decidable_lattice(group: &FinGroup) -> GaugeLattice {
+        if group.order <= 2 {
+            return GaugeLattice::cylinder(1, 1);
+        }
+        GaugeLattice {
+            n_vertices: 1,
+            edges: vec![(0, 0)],
+            plaquettes: vec![vec![(0, true)]],
+            vertex_boundary: vec![Some(0)],
+            edge_boundary: vec![Some(0)],
         }
     }
 
-    /// A Lean file that decides the translated statement of a theorem on a small lattice
-    /// over `group`, one theorem per case, each asserting what the Weyl kernel found
-    /// there. Returns the source with the names of its theorems, or `None` if the group
-    /// is too large for Lean to evaluate the statement.
     pub fn lean_instance_source(
         &self,
         theorem: &OpTheorem,
         group: &FinGroup,
-    ) -> Result<Option<(String, Vec<String>)>, String> {
-        let Some(lattice) = Self::decidable_lattice(group) else {
-            return Ok(None);
-        };
+    ) -> Result<(String, Vec<String>), String> {
+        let lattice = Self::decidable_lattice(group);
         let cases = self.theorem_cases(theorem, group, &lattice)?;
         let (n_vertices, n_edges, n_plaquettes) = (
             lattice.n_vertices,
@@ -529,23 +521,10 @@ impl GaugeProgram {
                     continue;
                 }
                 let i = defined.len();
-                let order = group.order;
-                let table: Vec<&str> = (0..order)
-                    .map(|g| {
-                        if elements.binary_search(&g).is_ok() {
-                            "true"
-                        } else {
-                            "false"
-                        }
-                    })
-                    .collect();
-                out.push_str(&format!(
-                    "\n/-- The subgroup with elements {elements:?}. -/\n\
-                     def inSub{i} : Fin {order} → Bool := ![{table}]\n\n\
-                     def sub{i} : Subgroup Elem where\n  carrier := {{x | inSub{i} x.val = true}}\n  \
-                     mul_mem' := by decide +kernel\n  one_mem' := by decide +kernel\n  inv_mem' := by decide +kernel\n\n\
-                     instance : DecidablePred (· ∈ sub{i}) :=\n  fun x => inferInstanceAs (Decidable (inSub{i} x.val = true))\n",
-                    table = table.join(", "),
+                out.push_str(&weyl_lean::translate::subgroup_source(
+                    i,
+                    group.order,
+                    elements,
                 ));
                 defined.push(elements.clone());
             }
@@ -610,7 +589,7 @@ impl GaugeProgram {
             names_out.push(format!("WeylInstance.{name}"));
         }
         out.push_str("\nend WeylInstance\n");
-        Ok(Some((weyl_lean::translate::header(&out) + &out, names_out)))
+        Ok((weyl_lean::translate::header(&out) + &out, names_out))
     }
 
     /// How a term of the Hamiltonian is built, for choosing a proof to propose.

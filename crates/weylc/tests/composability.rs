@@ -1,0 +1,498 @@
+use serde_json::{Value, json};
+use weyl_hir::{ClaimKind, EffectiveHamiltonian, Item, hir::Property};
+use weyl_mcp::{CompilerObligation, SessionBudget};
+use weyl_syntax::{ClaimCause, ClaimFailure, DiagCode};
+use weyl_types::Herm;
+use weylc::{CompileSession, mcp::McpSession};
+
+fn boundary() -> String {
+    include_str!("../../../examples/toric_boundary.weyl")
+        .split_once("claim  H")
+        .unwrap()
+        .0
+        .replace(" − κ₁ Σ_i σᶻ_{d_i} − κ₂ Σ_i σᶻ_{h_i}", "")
+}
+
+fn combinations(mut exercise: impl FnMut(&str, &str, &str)) {
+    exercise(&boundary(), "σˣ_l", "claim H conserves A_v");
+    let mut lattices = [
+        "open chain of 2 sites",
+        "ring of 4 sites",
+        "dimer",
+        "trimer",
+        "tetramer",
+    ]
+    .map(|name| (name.to_owned(), false))
+    .to_vec();
+    for cell in ["square", "honeycomb", "triangular"] {
+        for surface in ["cylinder", "torus", "strip", "plane", "half-plane"] {
+            lattices.push((format!("{cell} lattice on a {surface}"), true));
+        }
+        for shape in ["cluster", "cylinder", "torus", "strip"] {
+            lattices.push((format!("{cell} {shape} of 2×2 sites"), false));
+        }
+    }
+    for declaration in include_str!("../../../examples/geometries.weyl").lines() {
+        let (_, geometry) = declaration.split_once(" : ").unwrap();
+        lattices.push((geometry.to_owned(), false));
+    }
+    lattices.push(("graph vertices 4 edges ((1,2),(2,3),(3,1),(3,4)) hyperedges ((1,2,3)) faces ((1,2,3)) boundary (4)".into(),false));
+    for (lattice, oriented) in lattices {
+        exercise(
+            &format!(
+                "given Λ : {lattice}\ngiven σ : qubit on edges(Λ)\ngiven x : small parameter\ndefine A_v ≔ ∏_{{l ∋ v}} σˣ_l for v ∈ vertices(Λ)\ndefine H₀ ≔ − Σ_v A_v\ndefine V ≔ − x Σ_{{l ∈ edges(Λ)}} σˣ_l\ndefine H ≔ H₀ + V\n"
+            ),
+            "σˣ_l",
+            "claim H conserves A_v",
+        );
+        for (field, generator, diagonal, perturbation) in [
+            (
+                "c : fermion on vertices(Λ)",
+                "c_i",
+                "c†_1 c_1",
+                "c†_1 c_2 + c†_2 c_1",
+            ),
+            (
+                "a : boson on vertices(Λ)",
+                "a_i",
+                "a†_1 a_1",
+                "a†_1 a_2 + a†_2 a_1",
+            ),
+            (
+                "γ : Majorana on vertices(Λ)",
+                "γ_i",
+                "i γ_1 γ_2",
+                "i γ_1 γ_2",
+            ),
+            ("S : spin-1 on vertices(Λ)", "Sᶻ_i", "Sᶻ_1", "Sˣ_1"),
+            (
+                "χ : ℤ_3 parafermion on vertices(Λ)",
+                "χ_i",
+                "χ†_1 χ_2 + χ†_2 χ_1",
+                "χ_1 + χ†_1",
+            ),
+            ("σ : qubit on vertices(Λ)", "σᶻ_i", "σᶻ_1", "σˣ_1"),
+        ] {
+            let model = format!(
+                "given Λ : {lattice}\ngiven {field}\ngiven x : small parameter\ndefine H₀ ≔ {diagonal}\ndefine V ≔ x ({perturbation})\ndefine H ≔ H₀ + V\n"
+            );
+            exercise(&model, generator, "claim H : conserves H₀");
+        }
+        let orientation = if oriented { "oriented " } else { "" };
+        let gauge = format!(
+            "given Λ : {orientation}{lattice}\ngiven G : finite group = ℤ₂\ngiven q : Qudit<G> on edges(Λ)\ngiven x : small parameter\ndefine H₀ ≔ projector onto holonomy(∂p) = 1\ndefine V ≔ x H₀\ndefine H ≔ H₀ + V\n"
+        );
+        exercise(&gauge, "q_i", "claim H : conserves H₀");
+    }
+}
+
+fn run(source: &str) -> Value {
+    let mut session = McpSession::new(
+        "model.weyl",
+        "given x : small parameter\n",
+        SessionBudget::default(),
+    )
+    .unwrap();
+    session
+        .call_tool("weyl.run", &json!({"source": source}))
+        .unwrap()
+}
+
+fn rejection(report: &Value) -> Vec<CompilerObligation> {
+    assert_eq!(report["status"], "failed", "{report}");
+    let obligations: Vec<CompilerObligation> =
+        serde_json::from_value(report["obligations"].clone()).unwrap();
+    let diagnostics = report["diagnostics"].as_array().unwrap();
+    assert!(
+        !diagnostics.is_empty() && diagnostics.len() == obligations.len(),
+        "{report}"
+    );
+    for (o, d) in obligations.iter().zip(diagnostics) {
+        let code: DiagCode = serde_json::from_value(d["code"].clone()).unwrap();
+        assert_eq!(o.summary.split_whitespace().next(), Some(code.as_str()));
+        assert!(
+            !o.kind.is_empty() && !o.needed_fact.is_empty() && !o.node.is_empty(),
+            "{o:?}"
+        );
+    }
+    obligations
+}
+
+#[test]
+fn expansions_produce_results_or_obligations() {
+    combinations(|model, _, _| {
+        for method in ["SW", "pCUT"] {
+            let source = format!(
+                "{model}claim H : Hermitian\nexpand H_eff ≔ {method} of H around H₀ to O(x³)\n"
+            );
+            assert!(
+                CompileSession::from_source("methods.weyl", &source)
+                    .parse()
+                    .diagnostics
+                    .is_empty(),
+                "{source}"
+            );
+            let report = run(&source);
+            if report["status"] == "failed" {
+                rejection(&report);
+                continue;
+            }
+            assert_eq!(report["status"], "completed", "{source}{report}");
+            if method == "SW" {
+                let [h]: [EffectiveHamiltonian; 1] =
+                    serde_json::from_value(report["effective"].clone()).unwrap();
+                assert_eq!(h.name, "H_eff");
+                assert_eq!(h.vars, ["x"]);
+                assert_eq!(h.order, 2);
+                assert!(h.terms.iter().all(
+                    |(powers, terms)| matches!(powers.as_slice(), [1 | 2]) && !terms.is_empty()
+                ));
+            } else {
+                let series = report["series"].as_array().unwrap();
+                assert!(
+                    series.iter().any(|s| s["source"] == "H_eff"
+                        && s["series"].as_str().is_some_and(|v| v.ends_with("O(x^3)"))),
+                    "{source}{report}"
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn second_order_energy_shifts() {
+    let dimer = "given Λ : dimer
+given c : fermion on vertices(Λ)
+given x : small parameter
+define H₀ ≔ c†_1 c_1
+define H ≔ H₀ + x (c†_1 c_2 + c†_2 c_1)
+claim H : Hermitian
+expand H_eff ≔ SW of H around H₀ to O(x³)
+";
+    let sw = run(dimer);
+    let [h]: [EffectiveHamiltonian; 1] = serde_json::from_value(sw["effective"].clone()).unwrap();
+    let [(power, terms)] = h.terms.as_slice() else {
+        panic!("{h:?}")
+    };
+    assert_eq!(power, &[2]);
+    assert_eq!(
+        weyl_hir::sir::format_fermi_terms(terms, &h.modes, &h.bose_modes, &h.spins),
+        "c†_1 c_1 − c†_2 c_2"
+    );
+    let pcut = run(&format!(
+        "{}claim H : Hermitian\nexpand H_eff ≔ pCUT of H around H₀ to O(x³)\n",
+        boundary()
+    ));
+    assert_eq!(pcut["series"][0]["series"], "(-1/4)·x^2 + O(x^3)", "{pcut}");
+}
+
+#[derive(Clone, Copy)]
+enum Assertion {
+    Hermitian,
+    Local,
+    Commutator,
+    Symmetry,
+    Conservation,
+}
+
+#[test]
+fn claims_are_elaborated_or_rejected() {
+    use Assertion::*;
+    combinations(|model, generator, charge| {
+        let symmetry = format!(
+            "given 𝒢 : symmetry generated by P with P : {generator} ↦ {generator}\nclaim H : invariant under 𝒢"
+        );
+        for (assertion, claim) in [
+            (Hermitian, "claim H : Hermitian"),
+            (Local, "claim H : local"),
+            (Commutator, "claim [H, H₀] = 0"),
+            (Symmetry, symmetry.as_str()),
+            (Conservation, charge),
+        ] {
+            let source = format!("{model}{claim}\n");
+            let session = CompileSession::from_source("claims.weyl", &source);
+            assert!(session.parse().diagnostics.is_empty(), "{source}");
+            let checked = session.check();
+            if checked.has_errors() {
+                for d in checked.diagnostics.iter().filter(|d| d.is_error()) {
+                    assert!(
+                        !d.message.is_empty() && !d.labels.is_empty(),
+                        "{source}{d:?}"
+                    );
+                    if let Some(failure) = d.claim {
+                        assert!(
+                            !matches!((assertion, failure), (Symmetry, ClaimFailure::Refuted(_))),
+                            "identity must fix H: {source}{d:?}"
+                        );
+                    }
+                }
+                continue;
+            }
+            let hir = &checked.hir;
+            let op = hir
+                .interner
+                .get_op(hir.types.named_types["H"].ty.as_op().unwrap());
+            let clause = hir
+                .items
+                .values()
+                .find_map(|item| match item {
+                    Item::Claim(c) => c.clauses.first(),
+                    _ => None,
+                })
+                .unwrap();
+            match (assertion, clause) {
+                (Hermitian, ClaimKind::Property { properties, .. }) => {
+                    assert_eq!(properties, &[Property::Hermitian]);
+                    assert_eq!(op.herm, Herm::Herm, "{source}");
+                }
+                (Local, ClaimKind::Property { properties, .. }) => {
+                    assert_eq!(properties, &[Property::Local]);
+                    assert!(
+                        op.reps.parity.is_even() && op.supp.diameter() <= 4,
+                        "{source}"
+                    );
+                }
+                (
+                    Commutator,
+                    ClaimKind::Equation {
+                        exprs: Some((lhs, rhs)),
+                        ..
+                    },
+                ) => {
+                    assert!(matches!(hir.exprs[*rhs], weyl_hir::Expr::Number(0)));
+                    assert!(
+                        hir.types.get_expr(*lhs).unwrap().ty.is_op_zero(),
+                        "{source}"
+                    );
+                }
+                (Symmetry, ClaimKind::Property { properties, .. }) => {
+                    assert_eq!(properties, &[Property::InvariantUnder("𝒢".into())]);
+                }
+                (Conservation, ClaimKind::Conserves { charges, .. }) => {
+                    assert!(!charges.is_empty());
+                    for charge in charges {
+                        let summary = hir
+                            .conserved
+                            .iter()
+                            .find(|s| s.hamiltonian == "H" && s.family == *charge)
+                            .unwrap();
+                        assert!(
+                            !summary.conserved_rows.is_empty()
+                                && summary.broken_rows.is_empty()
+                                && summary.undecided_rows.is_empty(),
+                            "{source}"
+                        );
+                    }
+                }
+                _ => panic!("{source}{clause:?}"),
+            }
+        }
+    });
+}
+
+#[test]
+fn claim_failures_reach_the_caller_with_their_causes() {
+    let boson = "given Λ : dimer\ngiven a : boson on vertices(Λ)\ndefine H ≔ a†_1 a_1\n";
+    let fermion = boson.replace("boson", "fermion");
+    let identity =
+        "given 𝒢 : symmetry generated by P with P : a_i ↦ a_i\nclaim H : invariant under 𝒢\n";
+    let reflection = identity.replace("↦ a_i", "↦ a_{3−i}");
+    for (source, expected, kind) in [
+        (
+            format!("{boson}{identity}"),
+            ClaimFailure::Undecided(ClaimCause::Unsupported),
+            "unsupported",
+        ),
+        (
+            format!("{fermion}{reflection}"),
+            ClaimFailure::Refuted(DiagCode::E0520),
+            "refuted",
+        ),
+        (
+            format!("{}claim [H, H₀] = 0\n", boundary()),
+            ClaimFailure::Undecided(ClaimCause::ExchangePhase),
+            "undecided",
+        ),
+    ] {
+        let report = run(&source);
+        let obligations = rejection(&report);
+        assert_eq!(obligations.len(), 1, "{report}");
+        assert_eq!(
+            report["diagnostics"][0]["claim"],
+            json!(expected),
+            "{source}"
+        );
+        assert_eq!(obligations[0].kind, kind);
+    }
+    let source = format!("{fermion}{identity}claim [H + a_1, H + a_1] = 0\n");
+    let checked = CompileSession::from_source("claims.weyl", &source).check();
+    assert!(!checked.has_errors(), "{:?}", checked.diagnostics);
+    assert!(checked.hir.types.expr_types.iter().any(|(id, t)| matches!(
+        checked.hir.exprs[*id],
+        weyl_hir::Expr::Comm { .. }
+    ) && t.ty.is_op_zero()));
+}
+
+#[test]
+fn declared_spaces_expand_in_their_physical_subspaces() {
+    for (basis, statistics, grades, generators, h0, v, state, shift) in [
+        (
+            "a,b,c",
+            1,
+            "0,0,0",
+            "z ((2,2,1),(3,3,1)) adjoint z, x ((2,1,1),(3,2,1),(1,3,1)) adjoint y, y ((1,2,1),(2,3,1),(3,1,1)) adjoint x",
+            "Tᶻ_1",
+            "Tˣ_1 Tʸ_2 + Tʸ_1 Tˣ_2",
+            0u32,
+            -2,
+        ),
+        (
+            "down,zero,up",
+            1,
+            "0,0,0",
+            "z ((1,1,−1),(3,3,1)) adjoint z, x ((1,2,1),(2,1,1),(2,3,1),(3,2,1)) adjoint x",
+            "Tᶻ_1 Tᶻ_1",
+            "Tˣ_1",
+            1,
+            -2,
+        ),
+        (
+            "empty,up,down",
+            2,
+            "0,1,1",
+            "z ((2,2,1),(3,3,1)) adjoint z, x ((1,2,1)) adjoint y, y ((2,1,1)) adjoint x, a ((1,3,1)) adjoint b, b ((3,1,1)) adjoint a",
+            "Tᶻ_1",
+            "Tʸ_1 Tˣ_2 + Tʸ_2 Tˣ_1 + Tᵇ_1 Tᵃ_2 + Tᵇ_2 Tᵃ_1",
+            4,
+            -1,
+        ),
+        (
+            "ground,left,right",
+            1,
+            "0,0,0",
+            "z ((2,2,1),(3,3,1)) adjoint z, x ((1,2,1),(2,1,1),(1,3,1),(3,1,1)) adjoint x",
+            "Tᶻ_1",
+            "Tˣ_1",
+            0,
+            -2,
+        ),
+    ] {
+        let source=format!("given Λ : dimer
+given T : space basis ({basis}) roots 4 statistics {statistics} grades ({grades}) generators ({generators}) on vertices(Λ)
+given g : small parameter
+define H₀ ≔ {h0}
+define H ≔ H₀ + g ({v})
+claim H : Hermitian
+define H_eff ≔ integrate out H₀ in H to O(g³)
+");
+        let report = run(&source);
+        assert_eq!(report["status"], "completed", "{source}{report}");
+        let [h]: [EffectiveHamiltonian; 1] =
+            serde_json::from_value(report["effective"].clone()).unwrap();
+        let diagonal = h
+            .terms
+            .iter()
+            .filter(|(power, _)| power == &[2])
+            .flat_map(|(_, terms)| terms)
+            .filter(|t| {
+                t.spin
+                    .iter()
+                    .all(|s| s.shift == 0 && (state >> s.spin) & 1 == 1)
+            })
+            .fold(weyl_num::Rational::zero(), |sum, t| &sum + &t.re);
+        assert_eq!(diagonal, weyl_num::Rational::from_i64(shift), "{source}");
+    }
+}
+
+#[test]
+fn odd_fields_share_exchange_signs() {
+    let space = "space basis (empty,full) roots 2 statistics 2 grades (0,1) generators (x ((1,2,1)) adjoint y, y ((2,1,1)) adjoint x) on vertices(Λ)";
+    let model = format!(
+        "given Λ : dimer\ngiven a : {space}\ngiven b : {space}\ngiven c : fermion on vertices(Λ)\n"
+    );
+    let hybrid = format!(
+        "{model}given g : small parameter
+define H₀ ≔ aʸ_1 aˣ_1
+define H ≔ H₀ + g (aʸ_1 c_1 + c_1† aˣ_1)
+claim H : Hermitian
+define K ≔ integrate out H₀ in H to O(g³)
+compare K with exact spectrum
+"
+    );
+    let report = run(&hybrid);
+    assert_eq!(report["status"], "completed", "{report}");
+    for rhs in ["bʸ_2", "bʸ_1", "c_2"] {
+        for anti in [true, false] {
+            let src = format!(
+                "{model}claim [aˣ_1, {rhs}]{} = 0\n",
+                if anti { "₊" } else { "" }
+            );
+            let check = CompileSession::from_source("exchange.weyl", &src).check();
+            assert_eq!(!check.has_errors(), anti, "{src}{:?}", check.diagnostics);
+        }
+    }
+}
+
+#[test]
+fn translated_involutions_select_sw() {
+    for h0 in ["Σ_i σˣ_i σᶻ_{i+1}", "Σ_i σˣ_i + Σ_j σᶻ_j"] {
+        let model = format!(
+            "given Λ : periodic chain of L sites
+given σ : qubit on vertices(Λ)
+given g : small parameter
+define H₀ ≔ − {h0}
+define H ≔ H₀ + g Σ_i σᶻ_i
+"
+        );
+        let check = CompileSession::from_source(
+            "translated.weyl",
+            format!("{model}expand K ≔ pCUT of H around H₀ to O(g³)\n"),
+        )
+        .check();
+        assert!(
+            check.diagnostics.iter().any(|d| d.code == DiagCode::E0413),
+            "{:?}",
+            check.diagnostics
+        );
+        let check = CompileSession::from_source(
+            "translated.weyl",
+            format!("{model}define K ≔ integrate out H₀ in H to O(g³)\n"),
+        )
+        .check();
+        assert_eq!(check.hir.sw_models.len(), 1, "{:?}", check.diagnostics);
+    }
+}
+
+#[test]
+fn projected_hopping_on_bonds() {
+    for lattice in [
+        "dimer",
+        "open chain of 3 sites",
+        "periodic chain of L sites",
+    ] {
+        let source=format!("given Λ : {lattice}
+given T : space basis (empty,up,down) roots 4 statistics 2 grades (0,1,1) generators (z ((2,2,1),(3,3,1)) adjoint z, x ((1,2,1)) adjoint y, y ((2,1,1)) adjoint x, a ((1,3,1)) adjoint b, b ((3,1,1)) adjoint a) on vertices(Λ)
+given g : small parameter
+define H₀ ≔ Σ_i Tᶻ_i
+define H ≔ H₀ + g Σ_⟨i,j⟩ (Tʸ_i Tˣ_j + Tʸ_j Tˣ_i + Tᵇ_i Tᵃ_j + Tᵇ_j Tᵃ_i)
+claim H : Hermitian
+define H_eff ≔ integrate out H₀ in H to O(g³)
+");
+        let report = run(&source);
+        assert_eq!(report["status"], "completed", "{lattice}{report}");
+    }
+}
+
+#[test]
+fn graph_actions_preserve_the_declared_boundary() {
+    for (boundary, valid) in [("(1,3)", true), ("(1)", false)] {
+        let source=format!("given Λ : graph vertices 3 edges ((1,2),(3,2)) hyperedges ((1,2,3)) boundary {boundary}
+given c : fermion on vertices(Λ)
+given 𝒢 : symmetry generated by P with P : (c_i) ↦ (c_{{4−i}})
+define H ≔ Σ_i c†_i c_i
+claim H : invariant under 𝒢
+");
+        let checked = CompileSession::from_source("graph.weyl", source).check();
+        assert_eq!(!checked.has_errors(), valid, "{:?}", checked.diagnostics);
+    }
+}

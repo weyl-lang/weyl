@@ -1,8 +1,9 @@
 //! Evaluation of claims on concrete groups by the Weyl kernel: the `falsify` clause
 //! and the Weyl side of the two-sided instance comparison.
 
+use weyl_group::FinGroup;
 use weyl_num::{Cyclotomic, Rational};
-use weyl_topo::{Cocycle, FinGroup, RibbonElement};
+use weyl_topo::{Cocycle, RibbonElement};
 
 use crate::ir::{Claim, GroupTerm, Prop, Term, Theorem};
 use crate::library::instance;
@@ -380,7 +381,7 @@ pub fn evaluate_claim(
             // The field has to hold the values of the cocycles.
             let n = cocycles
                 .iter()
-                .fold(group.exponent(), |n, (_, _, c)| lcm(n, c.den));
+                .fold(group.exponent(), |n, (_, _, c)| num_integer::lcm(n, c.den));
             // Every assignment of the quantified elements.
             let mut values = vec![0u32; claim.elements.len()];
             let mut witness = None;
@@ -424,13 +425,6 @@ pub fn evaluate_claim(
         }
     }
     Ok(cases)
-}
-
-fn lcm(a: u32, b: u32) -> u32 {
-    fn gcd(a: u32, b: u32) -> u32 {
-        if b == 0 { a } else { gcd(b, a % b) }
-    }
-    a / gcd(a, b) * b
 }
 
 /// Run the `falsify` clause: every claim on every listed instance, stopping at the first

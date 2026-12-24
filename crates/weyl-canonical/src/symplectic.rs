@@ -116,30 +116,6 @@ impl SymplecticVec {
         Ok(out)
     }
 
-    /// Construct from raw `(x_words, z_words)` bit slices, masking unused tail bits to zero.
-    pub fn from_words(
-        n_qubits: usize,
-        x_words: &[u64],
-        z_words: &[u64],
-        phase: Phase,
-    ) -> Result<Self, SymplecticError> {
-        let n_words = words_for_bits(n_qubits);
-        if x_words.len() != n_words || z_words.len() != n_words {
-            return Err(SymplecticError::QubitCountMismatch {
-                expected: n_qubits,
-                got: x_words.len().max(z_words.len()) * 64,
-            });
-        }
-        let mut out = Self {
-            n_qubits,
-            x_bits: SmallVec::from_slice(x_words),
-            z_bits: SmallVec::from_slice(z_words),
-            phase,
-        };
-        out.mask_tail();
-        Ok(out)
-    }
-
     /// Return a copy with its global phase replaced by `phase`.
     pub fn with_phase(mut self, phase: Phase) -> Self {
         self.phase = phase;
@@ -577,11 +553,6 @@ impl SymplecticElimination {
     /// ($\sigma_m = 0$ for all $m$).
     pub fn is_consistent_all_plus_one(&self) -> bool {
         self.relations.iter().all(|r| !r.sign_flip)
-    }
-
-    /// Iterator over all generators with `sign_flip == true` ($G_m = -\prod S_j$).
-    pub fn inconsistent_relations(&self) -> impl Iterator<Item = &GeneratorRelation> {
-        self.relations.iter().filter(|r| r.sign_flip)
     }
 }
 

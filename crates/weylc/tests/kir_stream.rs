@@ -44,7 +44,7 @@ fn compare(roles: &ParamRoles, order: u32) {
     // Every connected set of `order` operators fits in `n` cells; such a set of span `w`
     // lies in `n − w + 1` segments of `n` cells and `n − w` of `n − 1`, so the per-cell
     // series is (segment of n) − (segment of n − 1).
-    let g = *hs.hops.keys().max().unwrap() as u32 / order;
+    let g = hs.hops.keys().map(|d| d[0]).max().unwrap() as u32 / order;
     let n = (order - 1) * g + 1;
     let clusters = [chain(0, n, 1), chain(1, n - 1, -1)];
 
@@ -90,7 +90,7 @@ fn compare(roles: &ParamRoles, order: u32) {
             if mono.iter().sum::<u32>() > 0 && !value.is_zero() {
                 expected.insert(
                     SeriesKey::Hopping {
-                        delta: *delta,
+                        delta: delta[0],
                         monomial: mono.clone(),
                     },
                     value.clone(),

@@ -1,3 +1,9 @@
+import Mathlib.Algebra.Category.FGModuleCat.Basic
+import Mathlib.Algebra.Module.TransferInstance
+import Mathlib.LinearAlgebra.Trace
+import Mathlib.CategoryTheory.Monoidal.Mod
+import Mathlib.CategoryTheory.Idempotents.Basic
+import Mathlib.CategoryTheory.Monoidal.Rigid.OfEquivalence
 import Mathlib.CategoryTheory.Preadditive.Schur
 import Mathlib.LinearAlgebra.FiniteDimensional.Basic
 import Mathlib.CategoryTheory.Abelian.Basic
@@ -70,30 +76,396 @@ class ModularCategory (C : Type u) extends FusionCategory.{v} C where
 
 attribute [instance_reducible, instance] ModularCategory.braided
 
-structure LagrangianAlgebra (C : Type u) [F : FusionCategory C] [BraidedCategory C]
+namespace ModularCategory
+open Functor.LaxMonoidal Functor.OplaxMonoidal Functor.Monoidal BraidedCategory
+noncomputable section
+variable {A B : Type u} [Category.{v} A] [MonoidalCategory A] [BraidedCategory A]
+  [M : ModularCategory.{v} B]
+
+@[instance_reducible] def braidedInverse (e : B ≌ A) [e.functor.Braided] :
+    letI := e.inverseMonoidal
+    e.inverse.Braided := by
+  letI := e.inverseMonoidal
+  haveI : e.IsMonoidal := inferInstance
+  refine { braided := ?_ }
+  intro X Y
+  apply e.functor.map_injective
+  rw [← cancel_mono (e.counitIso.hom.app (Y ⊗ X)),Functor.map_comp,Functor.map_comp,
+    Category.assoc,Category.assoc,e.functor_map_μ_inverse_comp_counitIso_hom_app_tensor]
+  have h := e.counitIso.hom.naturality (β_ X Y).hom
+  simp only [Functor.comp_map,Functor.id_map] at h
+  rw [h,← Category.assoc,e.functor_map_μ_inverse_comp_counitIso_hom_app_tensor,
+    Functor.map_braiding,Category.assoc,Category.assoc,Category.assoc,μ_δ_assoc]
+  exact congrArg (_ ≫ ·) (braiding_naturality (e.counitIso.hom.app X) (e.counitIso.hom.app Y))
+
+variable (F : A ⥤ B) [F.IsEquivalence]
+
+def pullTwist : 𝟭 A ≅ 𝟭 A :=
+  NatIso.ofComponents (fun X => F.preimageIso (M.twist.app (F.obj X))) (by
+    intro X Y f
+    apply F.map_injective
+    simpa using M.twist.hom.naturality (F.map f))
+
+omit [MonoidalCategory A] [BraidedCategory A] in
+@[simp] theorem map_pullTwist (X : A) :
+    F.map ((pullTwist F).hom.app X) = M.twist.hom.app (F.obj X) :=
+  F.map_preimage _
+
+variable [F.Braided]
+
+theorem pull_balance (X Y : A) :
+    (pullTwist F).hom.app (X ⊗ Y) =
+      ((pullTwist F).hom.app X ⊗ₘ (pullTwist F).hom.app Y) ≫
+        (β_ X Y).hom ≫ (β_ Y X).hom := by
+  apply F.map_injective
+  have h := M.twist.hom.naturality (δ F X Y)
+  rw [map_pullTwist,← cancel_mono (δ F X Y)]
+  simp only [Functor.id_map] at h
+  rw [← h,M.balance]
+  simp only [Functor.map_comp,map_tensor,map_pullTwist,Functor.map_braiding,
+    Functor.id_obj,Category.assoc,μ_δ,μ_δ_assoc,Category.comp_id]
+
+abbrev pulledRigid : RigidCategory A :=
+  rigidCategoryOfEquivalence (F := F) (G := F.inv) F.asEquivalence.toAdjunction
+
+theorem pull_dual (X : A) : letI := pulledRigid F
+    (pullTwist F).hom.app (Xᘁ) = ((pullTwist F).hom.app X)ᘁ := by
+  let _ := pulledRigid F
+  let i : F.obj (Xᘁ) ≅ (F.obj X)ᘁ := F.asEquivalence.counitIso.app ((F.obj X)ᘁ)
+  have ev : F.map (ε_ X (Xᘁ)) =
+      δ F _ _ ≫ (i.hom ▷ F.obj X ≫ ε_ (F.obj X) ((F.obj X)ᘁ)) ≫ ε F :=
+    F.map_preimage _
+  have nat := M.twist.hom.naturality i.hom
+  simp only [Functor.id_map,M.dual_twist] at nat
+  have step : (pullTwist F).hom.app (Xᘁ) ▷ X ≫ ε_ X (Xᘁ) =
+      (Xᘁ) ◁ (pullTwist F).hom.app X ≫ ε_ X (Xᘁ) := by
+    apply F.map_injective
+    simp only [Functor.map_comp,map_whiskerRight,map_whiskerLeft,map_pullTwist,ev,
+      Functor.id_obj,Category.assoc,μ_δ_assoc]
+    rw [← Category.assoc (_ ▷ _),← comp_whiskerRight,← nat,comp_whiskerRight,
+      Category.assoc,whisker_exchange_assoc]
+    erw [rightAdjointMate_comp_evaluation_assoc (M.twist.hom.app (F.obj X))]
+    rfl
+  have t := congrArg (tensorRightHomEquiv (Xᘁ) X (Xᘁ) (𝟙_ A)) step
+  rw [tensorRightHomEquiv_whiskerRight_comp_evaluation,
+    tensorRightHomEquiv_whiskerLeft_comp_evaluation] at t
+  exact (cancel_mono _).mp t
+
+include F in
+theorem pull_nondegenerate [Preadditive A] (X : A) [Simple X]
+    (h : ∀ Y, (β_ X Y).hom ≫ (β_ Y X).hom = 𝟙 (X ⊗ Y)) : Nonempty (X ≅ 𝟙_ A) := by
+  have := simple_obj F X
+  have onImage (Y : A) : (β_ (F.obj X) (F.obj Y)).hom ≫ (β_ (F.obj Y) (F.obj X)).hom = 𝟙 _ := by
+    have eq := congrArg (fun f : X ⊗ Y ⟶ X ⊗ Y => F.map f) (h Y)
+    rw [← cancel_epi (δ F X Y),← cancel_mono (Functor.LaxMonoidal.μ F X Y)]
+    simpa only [Functor.map_comp,Functor.map_braiding,Category.assoc,
+      μ_δ_assoc,δ_μ,Category.id_comp,Category.comp_id] using eq.trans (F.map_id _)
+  obtain ⟨a⟩ := M.nondegenerate (F.obj X) inferInstance (by
+    intro Y
+    let i := F.objObjPreimageIso Y
+    rw [← cancel_epi (F.obj X ◁ i.hom),← Category.assoc,braiding_naturality_right,
+      Category.assoc,braiding_naturality_left,← Category.assoc,onImage,
+      Category.id_comp,Category.comp_id])
+  exact ⟨F.preimageIso (a ≪≫ εIso F)⟩
+
+end
+end ModularCategory
+
+structure CondensableAlgebra (C : Type u) [FusionCategory C] [BraidedCategory C]
     extends CommMon C where
   connected : Module.finrank ℂ (𝟙_ C ⟶ X) = 1
   splitMul : X ⟶ X ⊗ X
   split_id : splitMul ≫ μ[X] = 𝟙 X
   linear_left : μ[X] ≫ splitMul = (X ◁ splitMul) ≫ (α_ X X X).inv ≫ (μ[X] ▷ X)
   linear_right : μ[X] ≫ splitMul = (splitMul ▷ X) ≫ (α_ X X X).hom ≫ (X ◁ μ[X])
+
+structure LagrangianAlgebra (C : Type u) [F : FusionCategory C] [BraidedCategory C]
+    extends CondensableAlgebra C where
   maximal : F.fpdim X ^ 2 = ∑ i, F.fpdim (F.representative i) ^ 2
 
-theorem LagrangianAlgebra.projector_idempotent {C : Type u} [FusionCategory C] [BraidedCategory C]
-    (A : LagrangianAlgebra C) :
+theorem CondensableAlgebra.projector_idempotent {C : Type u} [FusionCategory C] [BraidedCategory C]
+    (A : CondensableAlgebra C) :
     (μ[A.X] ≫ A.splitMul) ≫ (μ[A.X] ≫ A.splitMul) = μ[A.X] ≫ A.splitMul := by
   simp [Category.assoc, ← Category.assoc A.splitMul, A.split_id]
 
-theorem LagrangianAlgebra.slide {C : Type u} [FusionCategory C] [BraidedCategory C]
-    (A : LagrangianAlgebra C) :
+theorem CondensableAlgebra.slide {C : Type u} [FusionCategory C] [BraidedCategory C]
+    (A : CondensableAlgebra C) :
     (A.X ◁ A.splitMul) ≫ (α_ A.X A.X A.X).inv ≫ (μ[A.X] ▷ A.X) =
       (A.splitMul ▷ A.X) ≫ (α_ A.X A.X A.X).hom ≫ (A.X ◁ μ[A.X]) :=
   A.linear_left.symm.trans A.linear_right
 
-theorem LagrangianAlgebra.crossing_projector {C : Type u} [FusionCategory C] [BraidedCategory C]
-    (A : LagrangianAlgebra C) :
+theorem CondensableAlgebra.crossing_projector {C : Type u} [FusionCategory C] [BraidedCategory C]
+    (A : CondensableAlgebra C) :
     (β_ A.X A.X).hom ≫ μ[A.X] ≫ A.splitMul = μ[A.X] ≫ A.splitMul := by
   rw [← Category.assoc, IsCommMonObj.mul_comm]
+
+namespace FusionCategory
+variable {C : Type u} [F : FusionCategory.{v} C] {X Y : C}
+
+theorem epi_section (f : X ⟶ Y) [Epi f] : ∃ s : Y ⟶ X, s ≫ f = 𝟙 Y := by
+  classical
+  obtain ⟨n,t,⟨e⟩⟩ := F.decompose Y
+  let T := F.representative ∘ t
+  have lift (i : Fin n) : ∃ k : T i ⟶ X, k ≫ f = biproduct.ι T i ≫ e.inv := by
+    let g := biproduct.ι T i ≫ e.inv
+    let p := pullback.snd f g
+    let : Simple (T i) := F.simple _
+    obtain ⟨m,u,⟨a⟩⟩ := F.decompose (pullback f g)
+    let U := F.representative ∘ u
+    have nz : ∃ j, biproduct.ι U j ≫ a.inv ≫ p ≠ 0 := by
+      by_contra! h
+      have z : a.inv ≫ p = 0 := biproduct.hom_ext' _ _ (fun j => (h j).trans comp_zero.symm)
+      apply id_ne_zero (T i)
+      apply (cancel_epi (a.inv ≫ p)).mp
+      rw [z,zero_comp,zero_comp]
+    obtain ⟨j,h⟩ := nz
+    let : Simple (U j) := F.simple _
+    let := isIso_of_hom_simple h
+    refine ⟨inv (biproduct.ι U j ≫ a.inv ≫ p) ≫ biproduct.ι U j ≫ a.inv ≫ pullback.fst f g,?_⟩
+    simp only [Category.assoc,pullback.condition]
+    simpa only [Category.assoc] using IsIso.inv_hom_id_assoc (biproduct.ι U j ≫ a.inv ≫ p) g
+  choose k hk using lift
+  refine ⟨e.hom ≫ biproduct.desc k,?_⟩
+  rw [Category.assoc,← e.hom_inv_id]
+  congr 1
+  exact biproduct.hom_ext' _ _ (fun i => by rw [biproduct.ι_desc_assoc,hk]; rfl)
+
+theorem mono_retraction (f : X ⟶ Y) [Mono f] : ∃ s : Y ⟶ X, f ≫ s = 𝟙 X := by
+  obtain ⟨s,hs⟩ := epi_section (cokernel.π f)
+  let p := 𝟙 Y - cokernel.π f ≫ s
+  have z : p ≫ cokernel.π f = 0 := by simp [p,Preadditive.sub_comp,hs]
+  refine ⟨Abelian.monoLift f p z,(cancel_mono f).mp ?_⟩
+  rw [Category.assoc,Abelian.monoLift_comp]
+  simp [p,Preadditive.comp_sub]
+
+theorem inner_inverse (f : X ⟶ Y) : ∃ g : Y ⟶ X, f ≫ g ≫ f = f := by
+  obtain ⟨s,hs⟩ := epi_section (factorThruImage f)
+  obtain ⟨r,hr⟩ := mono_retraction (image.ι f)
+  refine ⟨r ≫ s,?_⟩
+  calc
+    _ = (factorThruImage f ≫ image.ι f) ≫ (r ≫ s) ≫ (factorThruImage f ≫ image.ι f) := by
+      rw [image.fac]
+    _ = f := by rw [Category.assoc,Category.assoc,← Category.assoc s,hs,Category.id_comp,
+      ← Category.assoc (image.ι f),hr,Category.id_comp,image.fac]
+
+end FusionCategory
+
+namespace CondensableAlgebra
+open BraidedCategory
+noncomputable section
+variable {C : Type u} [F : FusionCategory.{v} C] [BraidedCategory C] (A : CondensableAlgebra C)
+
+abbrev Modules := Mod C A.X
+
+def localModules : ObjectProperty A.Modules := fun M =>
+  (β_ A.X M.X).hom ≫ (β_ M.X A.X).hom ≫ γ[A.X,M.X] = γ[A.X,M.X]
+
+abbrev Local := A.localModules.FullSubcategory
+
+theorem regular_local : A.localModules (Mod.regular A.X) := by
+  change (β_ A.X A.X).hom ≫ (β_ A.X A.X).hom ≫ μ[A.X] = μ[A.X]
+  rw [IsCommMonObj.mul_comm,IsCommMonObj.mul_comm]
+
+def rightAction (M : A.Modules) : M.X ⊗ A.X ⟶ M.X :=
+  (β_ M.X A.X).hom ≫ γ[A.X,M.X]
+
+def relative (M N : A.Modules) :=
+  coequalizer (A.rightAction M ▷ N.X) ((α_ M.X A.X N.X).hom ≫ M.X ◁ γ[A.X,N.X])
+
+def quotient (M N : A.Modules) : M.X ⊗ N.X ⟶ A.relative M N :=
+  coequalizer.π _ _
+
+theorem relative_universal (M N : A.Modules) {Z : C} (f : M.X ⊗ N.X ⟶ Z)
+    (balanced : A.rightAction M ▷ N.X ≫ f =
+      (α_ M.X A.X N.X).hom ≫ M.X ◁ γ[A.X,N.X] ≫ f) :
+    ∃! g : A.relative M N ⟶ Z, A.quotient M N ≫ g = f := by
+  unfold quotient relative
+  refine ⟨coequalizer.desc f (by rw [Category.assoc]; exact balanced),by simp,?_⟩
+  intro g hg
+  exact coequalizer.hom_ext (by rw [hg,coequalizer.π_desc])
+
+theorem relative_left_unit (M : A.Modules) :
+    ∃ e : A.relative (Mod.regular A.X) M ≅ M.X,
+      A.quotient (Mod.regular A.X) M ≫ e.hom = γ[A.X,M.X] := by
+  let q : A.X ⊗ M.X ⟶ A.relative (Mod.regular A.X) M := A.quotient (Mod.regular A.X) M
+  have right : A.rightAction (Mod.regular A.X) = μ[A.X] := IsCommMonObj.mul_comm A.X
+  obtain ⟨p,hp,_⟩ := A.relative_universal (Mod.regular A.X) M γ[A.X,M.X] (by
+    rw [right]
+    exact ModObj.mul_smul_self A.X M.X)
+  let u := (λ_ M.X).inv ≫ η[A.X] ▷ M.X
+  have bal : μ[A.X] ▷ M.X ≫ q =
+      (α_ A.X A.X M.X).hom ≫ A.X ◁ γ[A.X,M.X] ≫ q := by
+    erw [← right,← Category.assoc (α_ _ _ _).hom]
+    exact coequalizer.condition _ _
+  have fac : γ[A.X,M.X] ≫ u ≫ q = q := by
+    unfold u
+    rw [Category.assoc,leftUnitor_inv_naturality_assoc,whisker_exchange_assoc,
+      ← Category.assoc (λ_ _).inv]
+    have eq : (λ_ (A.X ⊗ M.X)).inv ≫ η[A.X] ▷ (A.X ⊗ M.X) =
+        ((λ_ A.X).inv ▷ M.X) ≫ (η[A.X] ▷ A.X) ▷ M.X ≫ (α_ A.X A.X M.X).hom := by
+      rw [associator_naturality_left]
+      monoidal
+    erw [eq,Category.assoc,Category.assoc,← bal,← comp_whiskerRight_assoc,
+      ← comp_whiskerRight_assoc,Category.assoc,MonObj.one_mul,Iso.inv_hom_id,id_whiskerRight,Category.id_comp]
+  have : Epi q := ⟨fun f g h => coequalizer.hom_ext h⟩
+  change q ≫ p = _ at hp
+  refine ⟨⟨p,u ≫ q,(cancel_epi q).mp ?_,?_⟩,hp⟩
+  · rw [← Category.assoc,hp,fac,Category.comp_id]
+  · unfold u
+    rw [Category.assoc,hp,Category.assoc,ModObj.one_smul_self,Iso.inv_hom_id]
+
+abbrev freeObj (X : C) : A.Modules where
+  X := A.X ⊗ X
+  mod := {
+    smul := (α_ A.X A.X X).inv ≫ μ[A.X] ▷ X
+    one_smul := by
+      change η[A.X] ▷ (A.X ⊗ X) ≫ (α_ A.X A.X X).inv ≫ μ[A.X] ▷ X = (λ_ _).hom
+      rw [associator_inv_naturality_left_assoc,← comp_whiskerRight,MonObj.one_mul]
+      monoidal_coherence
+    mul_smul := by
+      let B := A.X
+      let m := μ[A.X]
+      change m ▷ (B ⊗ X) ≫ (α_ B B X).inv ≫ m ▷ X =
+        (α_ B B _).hom ≫ B ◁ ((α_ B B X).inv ≫ m ▷ X) ≫ (α_ B B X).inv ≫ m ▷ X
+      rw [associator_inv_naturality_left_assoc,← comp_whiskerRight,MonObj.mul_assoc,
+        comp_whiskerRight,comp_whiskerRight,whiskerLeft_comp,Category.assoc,
+        associator_inv_naturality_middle_assoc]
+      monoidal }
+
+def free : C ⥤ A.Modules where
+  obj := A.freeObj
+  map {X Y} f := Mod.Hom.mk' (A.X ◁ f) (by
+    change ((α_ A.X A.X X).inv ≫ μ[A.X] ▷ X) ≫ A.X ◁ f =
+      A.X ◁ A.X ◁ f ≫ (α_ A.X A.X Y).inv ≫ μ[A.X] ▷ Y
+    rw [Category.assoc,← whisker_exchange,associator_inv_naturality_right_assoc])
+  map_id X := Mod.Hom.ext (whiskerLeft_id _ _)
+  map_comp f g := Mod.Hom.ext (whiskerLeft_comp _ _ _)
+
+def extend (X : C) (M : A.Modules) (f : X ⟶ M.X) : A.freeObj X ⟶ M :=
+  Mod.Hom.mk' (A.X ◁ f ≫ γ[A.X,M.X]) (by
+    change ((α_ A.X A.X X).inv ≫ μ[A.X] ▷ X) ≫ A.X ◁ f ≫ γ[A.X,M.X] =
+      A.X ◁ (A.X ◁ f ≫ γ[A.X,M.X]) ≫ γ[A.X,M.X]
+    rw [Category.assoc,← whisker_exchange_assoc,whiskerLeft_comp,Category.assoc,
+      ← associator_inv_naturality_right_assoc]
+    exact congrArg (_ ≫ ·) (ModObj.mul_smul_self_flip (M := A.X) M.X).symm)
+
+def freeHom (X : C) (M : A.Modules) : (A.freeObj X ⟶ M) ≃ (X ⟶ M.X) where
+  toFun f := (λ_ X).inv ≫ η[A.X] ▷ X ≫ f.hom
+  invFun := A.extend X M
+  left_inv f := by
+    apply Mod.Hom.ext
+    have h : ((α_ A.X A.X X).inv ≫ μ[A.X] ▷ X) ≫ f.hom =
+        A.X ◁ f.hom ≫ γ[A.X,M.X] := f.isModHom.smul_hom
+    change A.X ◁ ((λ_ X).inv ≫ η[A.X] ▷ X ≫ f.hom) ≫ γ[A.X,M.X] = f.hom
+    erw [whiskerLeft_comp,whiskerLeft_comp,Category.assoc,Category.assoc,← h,
+      Category.assoc,associator_inv_naturality_middle_assoc,← comp_whiskerRight_assoc,
+      MonObj.mul_one]
+    monoidal
+  right_inv f := by
+    change (λ_ X).inv ≫ η[A.X] ▷ X ≫ A.X ◁ f ≫ γ[A.X,M.X] = f
+    have h : η[A.X] ▷ M.X ≫ γ[A.X,M.X] = (λ_ M.X).hom := ModObj.one_smul_self A.X M.X
+    rw [← whisker_exchange_assoc,h,leftUnitor_naturality, Iso.inv_hom_id_assoc]
+
+theorem unit_ne_zero (A : CondensableAlgebra C) : η[A.X] ≠ 0 := by
+  have : Nontrivial (𝟙_ C ⟶ A.X) :=
+    Module.nontrivial_of_finrank_pos (by rw [A.connected]; exact one_pos : 0 < Module.finrank ℂ _)
+  obtain ⟨f,hf⟩ := exists_ne (0 : 𝟙_ C ⟶ A.X)
+  intro hz
+  apply hf
+  have e := MonObj.one_mul A.X
+  rw [hz] at e
+  calc
+    f = f ≫ (λ_ A.X).inv ≫ (λ_ A.X).hom := by simp
+    _ = 0 := by rw [← e]; simp
+
+def sectionMap (M : A.Modules) : M.X ⟶ A.X ⊗ M.X :=
+  (λ_ M.X).inv ≫ (η[A.X] ≫ A.splitMul) ▷ M.X ≫ (α_ A.X A.X M.X).hom ≫ A.X ◁ γ[A.X,M.X]
+
+theorem section_action (M : A.Modules) : A.sectionMap M ≫ γ[A.X,M.X] = 𝟙 M.X := by
+  unfold sectionMap
+  rw [Category.assoc,Category.assoc,Category.assoc,ModObj.mul_smul_self_flip,
+    Iso.hom_inv_id_assoc,← comp_whiskerRight_assoc,Category.assoc,A.split_id,Category.comp_id,
+    ModObj.one_smul_self,Iso.inv_hom_id]
+
+theorem section_natural {M N : A.Modules} (f : M ⟶ N) :
+    f.hom ≫ A.sectionMap N = A.sectionMap M ≫ A.X ◁ f.hom := by
+  unfold sectionMap
+  rw [leftUnitor_inv_naturality_assoc,whisker_exchange_assoc,associator_naturality_right_assoc,
+    Category.assoc,Category.assoc,Category.assoc,← whiskerLeft_comp,← whiskerLeft_comp,
+    f.isModHom.smul_hom]
+  rfl
+
+theorem section_linear (M : A.Modules) :
+    γ[A.X,M.X] ≫ A.sectionMap M =
+      A.X ◁ A.sectionMap M ≫ (α_ A.X A.X M.X).inv ≫ μ[A.X] ▷ M.X := by
+  let B := A.X
+  let X := M.X
+  let a := γ[A.X,M.X]
+  let e := η[A.X] ≫ A.splitMul
+  have l : (ρ_ B).inv ≫ B ◁ e ≫ (α_ B B B).inv ≫ μ[A.X] ▷ B = A.splitMul := by
+    unfold e B
+    rw [whiskerLeft_comp,Category.assoc,← A.linear_left,← Category.assoc _ μ[A.X],
+      MonObj.mul_one,Iso.inv_hom_id_assoc]
+  have r : (λ_ B).inv ≫ e ▷ B ≫ (α_ B B B).hom ≫ B ◁ μ[A.X] = A.splitMul := by
+    unfold e B
+    rw [comp_whiskerRight,Category.assoc,← A.linear_right,← Category.assoc _ μ[A.X],
+      MonObj.one_mul,Iso.inv_hom_id_assoc]
+  trans A.splitMul ▷ X ≫ (α_ B B X).hom ≫ B ◁ a
+  · rw [← r,comp_whiskerRight,comp_whiskerRight,comp_whiskerRight]
+    change a ≫ (λ_ X).inv ≫ e ▷ X ≫ (α_ B B X).hom ≫ B ◁ a = _
+    rw [leftUnitor_inv_naturality_assoc,whisker_exchange_assoc,associator_naturality_right_assoc,
+      ← whiskerLeft_comp,ModObj.mul_smul_self_flip]
+    simp only [whiskerLeft_comp]
+    monoidal
+  · rw [← l,comp_whiskerRight,comp_whiskerRight,comp_whiskerRight]
+    change _ = B ◁ ((λ_ X).inv ≫ e ▷ X ≫ (α_ B B X).hom ≫ B ◁ a) ≫
+      (α_ B B X).inv ≫ μ[A.X] ▷ X
+    simp only [whiskerLeft_comp,Category.assoc]
+    rw [associator_inv_naturality_right_assoc,whisker_exchange]
+    monoidal
+
+def liftAction (M : A.Modules) : M ⟶ A.freeObj M.X :=
+  Mod.Hom.mk' (A.sectionMap M) (A.section_linear M)
+
+def average {M N : A.Modules} (f : M.X ⟶ N.X) : M ⟶ N :=
+  A.liftAction M ≫ A.extend M.X N f
+
+theorem average_hom {M N : A.Modules} (f : M ⟶ N) :
+    A.average (M := M) (N := N) f.hom = f := by
+  apply Mod.Hom.ext
+  change A.sectionMap M ≫ A.X ◁ f.hom ≫ γ[A.X,N.X] = f.hom
+  rw [← Category.assoc,← A.section_natural,Category.assoc,A.section_action,Category.comp_id]
+
+theorem average_comp {L M N P : A.Modules} (f : L ⟶ M) (g : M.X ⟶ N.X) (h : N ⟶ P) :
+    A.average (M := L) (N := P) (f.hom ≫ g ≫ h.hom) =
+      f ≫ A.average (M := M) (N := N) g ≫ h := by
+  apply Mod.Hom.ext
+  change A.sectionMap L ≫ A.X ◁ (f.hom ≫ g ≫ h.hom) ≫ γ[A.X,P.X] =
+    f.hom ≫ (A.sectionMap M ≫ A.X ◁ g ≫ γ[A.X,N.X]) ≫ h.hom
+  rw [whiskerLeft_comp,whiskerLeft_comp,Category.assoc,Category.assoc,← Category.assoc,
+    ← A.section_natural,Category.assoc,Category.assoc,Category.assoc,h.isModHom.smul_hom]
+  rfl
+
+theorem inner_inverse {M N : A.Modules} (f : M ⟶ N) : ∃ g : N ⟶ M, f ≫ g ≫ f = f := by
+  obtain ⟨g,h⟩ := FusionCategory.inner_inverse f.hom
+  exact ⟨A.average g,by rw [← A.average_comp f g f,h,A.average_hom]⟩
+
+def adjunction : A.free ⊣ Mod.forget A.X :=
+  Adjunction.mkOfHomEquiv {
+    homEquiv := A.freeHom
+    homEquiv_naturality_left_symm := by
+      intro X Y M f g
+      apply Mod.Hom.ext
+      exact (congrArg (· ≫ γ[A.X,M.X]) (whiskerLeft_comp A.X f g)).trans
+        (Category.assoc _ _ _)
+    homEquiv_naturality_right := by
+      intro X M N f g
+      change (λ_ X).inv ≫ η[A.X] ▷ X ≫ f.hom ≫ g.hom =
+        ((λ_ X).inv ≫ η[A.X] ▷ X ≫ f.hom) ≫ g.hom
+      erw [Category.assoc,Category.assoc] }
+
+end
+end CondensableAlgebra
 
 namespace LagrangianAlgebra
 
@@ -132,18 +504,6 @@ theorem channel_sum (b : Resolution A) : ∑ i, channel b i = 𝟙 A.X := by
   simp only [← Category.assoc]
   rw [← sum_comp, biproduct.total]
   simp
-
-theorem unit_ne_zero (A : LagrangianAlgebra C) : η[A.X] ≠ 0 := by
-  have : Nontrivial (𝟙_ C ⟶ A.X) :=
-    Module.nontrivial_of_finrank_pos (by rw [A.connected]; exact one_pos : 0 < Module.finrank ℂ _)
-  obtain ⟨f,hf⟩ := exists_ne (0 : 𝟙_ C ⟶ A.X)
-  intro hz
-  apply hf
-  have e := MonObj.one_mul A.X
-  rw [hz] at e
-  calc
-    f = f ≫ (λ_ A.X).inv ≫ (λ_ A.X).hom := by simp
-    _ = 0 := by rw [← e]; simp
 
 theorem channel_unit (b : Resolution A) :
     ∃ i, ∀ j, η[A.X] ≫ channel b j = if j = i then η[A.X] else 0 := by
@@ -391,6 +751,30 @@ theorem Regular.dimension (X : C) :
 
 
 variable (closed : IsAlgClosed ℂ)
+
+include closed in
+theorem dim_by_channels (X : C) :
+    F.fpdim X = ∑ i, (Module.finrank ℂ (F.representative i ⟶ X) : ℝ) *
+      F.fpdim (F.representative i) := by
+  classical
+  let := closed
+  obtain ⟨n,f,⟨iso⟩⟩ := F.decompose X
+  have count (i : Fin F.rank) :
+      (Module.finrank ℂ (F.representative i ⟶ X) : ℝ) =
+        ∑ j, if i = f j then (1 : ℝ) else 0 := by
+    rw [(Linear.homCongr ℂ (Iso.refl _) iso).finrank_eq,
+      (toSum _ _).finrank_eq,Module.finrank_pi_fintype,Nat.cast_sum]
+    apply Finset.sum_congr rfl
+    intro j _
+    have := F.simple i
+    have := F.simple (f j)
+    by_cases h : i = f j
+    · rw [ite_eq_left h,h,finrank_endomorphism_simple_eq_one ℂ _,Nat.cast_one]
+    · rw [ite_eq_right h,finrank_hom_simple_simple_eq_zero_of_not_iso ℂ
+        (fun e => h (F.distinct _ _ ⟨e⟩)),Nat.cast_zero]
+  simp only [count,Finset.sum_mul,ite_mul,_root_.one_mul,zero_mul]
+  rw [Finset.sum_comm,F.dim_iso iso,F.dim_sum]
+  simp
 
 include reg closed in
 theorem Regular.global_dimension :

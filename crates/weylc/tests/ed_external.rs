@@ -26,7 +26,7 @@ use weyl_oracle::export::QUSPIN_SCRIPT;
 use weyl_oracle::protocol::{
     EdObservable, EdQuantity, EdReport, ExternalEnergies, RayStatus, default_t_values,
 };
-use weyl_oracle::{Budget, Claim, EdOracle, EdRequest, Verdict};
+use weyl_oracle::{Budget, Claim, EdOracle, Verdict, protocol::EdClaim};
 use weyl_tir::{Precision, TirKernel};
 use weylc::{CompileSession, SeriesKind};
 
@@ -169,9 +169,9 @@ impl Fixture {
                 }
             })
             .collect();
-        Claim::ExactDiagonalization(Box::new(EdRequest {
-            hir: self.hir.clone(),
-            expand_name: None,
+        Claim::ExactDiagonalization(Box::new(EdClaim {
+            sir: weyl_hir::lower_to_sir(&self.hir).0,
+            lattice: self.hir.lattice.clone(),
             z_loops: ["W_e^top", "W_e^bottom"]
                 .iter()
                 .filter_map(|n| weylc::pass::named_loop(n))
@@ -636,4 +636,77 @@ fn claim_rays(claim: &Claim) -> usize {
         Claim::ExactDiagonalization(request) => request.rays.len(),
         other => panic!("not an ED claim: {other:?}"),
     }
+}
+
+#[test]
+fn quspin_compares_sw_clusters_along_the_exported_ray() {
+    let Some(python) = quspin_python() else {
+        eprintln!("skipped: set WEYL_PYTHON to Python with QuSpin");
+        return;
+    };
+    let dir = scratch("sw");
+    for (example, flags, dimension) in [
+        (
+            "hubbard_dimer_sw",
+            vec!["--particles", "2", "--at", "t=1/10"],
+            6,
+        ),
+        ("hubbard_chain", vec!["--particles", "6"], 924),
+        ("heisenberg_dimer_sw", vec![], 16),
+        ("kondo_dimer_sw", vec!["--particles", "2"], 24),
+        ("heisenberg_alternating_sw", vec![], 256),
+        (
+            "holstein_dimer_sw",
+            vec!["--boson-cutoff", "13", "--particles", "2"],
+            1176,
+        ),
+    ] {
+        let path = if example == "hubbard_chain" {
+            let source = include_str!("../../../examples/hubbard_dimer_sw.weyl")
+                .replace("of 2 sites", "of 6 sites")
+                .replace("3−i", "7−i")
+                .replace("O(t⁵)", "O(t³)");
+            let path = dir.join("chain.weyl");
+            std::fs::write(&path, source).unwrap();
+            path
+        } else {
+            PathBuf::from(format!("../../examples/{example}.weyl"))
+        };
+        let run = Command::new(env!("CARGO_BIN_EXE_weylc"))
+            .env("WEYL_PYTHON", &python)
+            .env("OPENBLAS_NUM_THREADS", "1")
+            .env("OMP_NUM_THREADS", "1")
+            .arg("export-ed")
+            .arg(&path)
+            .args(flags)
+            .arg("--quspin")
+            .arg("--out")
+            .arg(&dir)
+            .output()
+            .unwrap();
+        assert!(
+            run.status.code() == Some(if example == "holstein_dimer_sw" { 2 } else { 0 }),
+            "{example}: {} {}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let report: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("energies.json")).unwrap()).unwrap();
+        assert_eq!(report["dimension"], dimension, "{example}");
+        for level in report["outcomes"].as_array().unwrap() {
+            let coverage = &level["coefficient_coverage"][0];
+            assert_eq!(coverage["through"], level["known_order"]);
+            assert_eq!(coverage["verdict"], level["status"]);
+        }
+        if example == "holstein_dimer_sw" {
+            assert_eq!(report["outcomes"][0]["status"], "inconclusive");
+        }
+        let rows = report["spectra"].as_array().unwrap();
+        assert_eq!(rows.len(), default_t_values().len());
+        if example == "hubbard_dimer_sw" {
+            let e = rows.last().unwrap()["bare"][0][0].as_f64().unwrap();
+            assert!((e - (1.0 - 1.16_f64.sqrt()) / 2.0).abs() < 1e-12);
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }

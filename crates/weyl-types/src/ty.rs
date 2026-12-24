@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 use weyl_canonical::PauliAxis;
-use weyl_topo::{AnyonId, AnyonTheory};
+use weyl_group::{AnyonId, AnyonTheory};
 
 use crate::err::{Err, Valuation, VarSet};
 use crate::reps::Reps;
@@ -213,7 +213,7 @@ impl RatExp {
         if num == 0 {
             return Self::ZERO;
         }
-        let g = gcd_u32(num.unsigned_abs(), den);
+        let g = num_integer::gcd(num.unsigned_abs(), den);
         let red_num = i64::from(num) / i64::from(g);
         let red_den = den / g;
         Self {
@@ -227,7 +227,7 @@ impl RatExp {
         if num == 0 {
             return Self::ZERO;
         }
-        let g = gcd_u128(num.unsigned_abs(), den);
+        let g = num_integer::gcd(num.unsigned_abs(), den);
         let red_num = num / (g as i128);
         let red_den = den / g;
         Self {
@@ -246,7 +246,7 @@ impl RatExp {
         if num == 0 {
             return Some(Self::ZERO);
         }
-        let g = gcd_u128(num.unsigned_abs(), den);
+        let g = num_integer::gcd(num.unsigned_abs(), den);
         let red_num = i32::try_from(num / (g as i128)).ok()?;
         let red_den = u32::try_from(den / g).ok()?;
         Some(Self {
@@ -298,24 +298,6 @@ impl fmt::Display for RatExp {
             write!(f, "{}/{}", self.num, self.den)
         }
     }
-}
-
-fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
-    while b != 0 {
-        let r = a % b;
-        a = b;
-        b = r;
-    }
-    a.max(1)
-}
-
-fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
-    while b != 0 {
-        let r = a % b;
-        a = b;
-        b = r;
-    }
-    a.max(1)
 }
 
 /// Generalized physical dimension in the finitely generated abelian group `ℤᵏ ⊕ ℚ·ε`.
@@ -423,7 +405,7 @@ impl DimVec {
         let eps = if num == 0 {
             RatExp::ZERO
         } else {
-            let g = gcd_u128(num.unsigned_abs(), den);
+            let g = num_integer::gcd(num.unsigned_abs(), den);
             RatExp {
                 num: i32::try_from(num / (g as i128)).ok()?,
                 den: u32::try_from(den / g).ok()?,
@@ -445,7 +427,7 @@ impl DimVec {
         let eps = if num == 0 {
             RatExp::ZERO
         } else {
-            let g = gcd_u128(num.unsigned_abs(), den);
+            let g = num_integer::gcd(num.unsigned_abs(), den);
             RatExp {
                 num: i32::try_from(num / (g as i128)).ok()?,
                 den: u32::try_from(den / g).ok()?,
@@ -982,6 +964,17 @@ impl AnyonCharge {
         Ok(Self { terms })
     }
 
+    /// The charge of the adjoint: the dual anyon at every position.
+    pub fn dual_in<T: AnyonTheory>(&self, theory: &T) -> Self {
+        Self {
+            terms: self
+                .terms
+                .iter()
+                .map(|(pos, id)| (pos.clone(), theory.dual(*id)))
+                .collect(),
+        }
+    }
+
     /// Fuse two `AnyonCharge`s position-wise under `theory` (the charge of a product).
     pub fn fuse_in<T: AnyonTheory>(
         &self,
@@ -1049,20 +1042,6 @@ impl AnyonCharge {
             acc = next;
         }
         acc
-    }
-
-    /// Total fused bulk charge across all positions in `theory` (ignoring stabilizer
-    /// position). Fails when some fusion along the way has no unique channel.
-    pub fn net_charge<T: AnyonTheory>(&self, theory: &T) -> Result<AnyonId, NonUniqueFusion> {
-        let mut acc = AnyonId(0);
-        for &(_, id) in &self.terms {
-            if acc.0 == 0 {
-                acc = id;
-            } else if id.0 != 0 {
-                acc = fuse_unique(theory, acc, id)?;
-            }
-        }
-        Ok(acc)
     }
 }
 
@@ -1179,7 +1158,9 @@ impl ChargeSet {
         let mut items: SmallVec<[AnyonCharge; 2]> = SmallVec::new();
         for ca in self.branches() {
             for cb in other.branches() {
-                for fused in ca.fuse_channels(theory, cb) {
+                for fused in
+                    crate::ChargeTheory::fuse(&crate::traits::AnyonChannels(theory), ca, cb)
+                {
                     if !items.contains(&fused) {
                         items.push(fused);
                     }
@@ -1190,6 +1171,21 @@ impl ChargeSet {
             0 => Self::trivial(),
             1 => Self::Single(items.pop().unwrap()),
             _ => Self::Mixed(items),
+        }
+    }
+
+    /// Charge set of the adjoint `a†`: every branch is replaced by its dual.
+    pub fn dual_in<T: AnyonTheory>(&self, theory: &T) -> Self {
+        match self {
+            Self::Single(c) => Self::Single(crate::ChargeTheory::dual(
+                &crate::traits::AnyonChannels(theory),
+                c,
+            )),
+            Self::Mixed(cs) => Self::Mixed(
+                cs.iter()
+                    .map(|c| crate::ChargeTheory::dual(&crate::traits::AnyonChannels(theory), c))
+                    .collect(),
+            ),
         }
     }
 
@@ -1226,13 +1222,152 @@ pub struct OpTy {
     pub reps: Reps,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ModelGroup {
+    Z2,
+    Named {
+        symbol: SmolStr,
+        instance: Option<SmolStr>,
+    },
+}
+
+impl ModelGroup {
+    pub fn resolve(&self) -> Option<weyl_group::FinGroup> {
+        match self {
+            Self::Z2 => Some(weyl_group::FinGroup::cyclic(2)),
+            Self::Named { instance, .. } => {
+                instance.as_deref().and_then(weyl_group::FinGroup::named)
+            }
+        }
+    }
+}
+
+impl fmt::Display for ModelGroup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Z2 => "ℤ₂",
+            Self::Named { symbol, .. } => symbol,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ModelAlgebra {
+    VertexQubit,
+    VertexRegular(ModelGroup),
+    EdgeQudit(ModelGroup),
+    Tensor(Box<Self>, Box<Self>),
+}
+
+impl ModelAlgebra {
+    pub fn on(&self, lattice: &str) -> String {
+        match self {
+            Self::VertexQubit => format!("Qubit on vertices({lattice})"),
+            Self::VertexRegular(g) => format!("ℂ[{g}] on vertices({lattice})"),
+            Self::EdgeQudit(g) => format!("Qudit⟨{g}⟩ on edges({lattice})"),
+            Self::Tensor(a, b) => format!("{} ⊗̂ {}", a.on(lattice), b.on(lattice)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ModelSymmetry {
+    OnSite(ModelGroup),
+    OneForm(ModelGroup),
+    Rep(ModelGroup),
+    Product(Box<Self>, Box<Self>),
+}
+
+impl ModelSymmetry {
+    pub fn product(self, other: Self) -> Self {
+        Self::Product(Box::new(self), Box::new(other))
+    }
+}
+
+impl fmt::Display for ModelSymmetry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OnSite(g) => write!(f, "{g}"),
+            Self::OneForm(g) => write!(f, "{g}^(1)"),
+            Self::Rep(g) => write!(f, "Rep({g})"),
+            Self::Product(a, b) => write!(f, "{a} × {b}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ModelOrder {
+    Double(ModelGroup),
+    Deligne(Box<Self>, Box<Self>),
+    Condensed {
+        parent: Box<Self>,
+        algebra: Vec<SmolStr>,
+    },
+}
+
+impl fmt::Display for ModelOrder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Double(g) => write!(f, "D({g})"),
+            Self::Deligne(a, b) => {
+                if matches!(**a, Self::Condensed { .. }) {
+                    write!(f, "({a}) ⊠ {b}")
+                } else {
+                    write!(f, "{a} ⊠ {b}")
+                }
+            }
+            Self::Condensed { parent, algebra } => {
+                write!(f, "condense {{{}}} in {parent}", algebra.join(", "))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FixedPointCondition {
+    ParameterZero(SmolStr),
+    CouplingZero(SmolStr),
+    TermZero(SmolStr),
+}
+
+impl fmt::Display for FixedPointCondition {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Self::ParameterZero(n) | Self::CouplingZero(n) | Self::TermZero(n) => n,
+        };
+        write!(f, "{name} = 0")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct BoundaryCondensate {
+    pub boundary: SmolStr,
+    pub anyons: Vec<SmolStr>,
+}
+
 /// Topological-order index of a model: the theory and the conditions under which the model
 /// is at one of its fixed points. Away from them the type claims no phase.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TopoIndex {
-    pub theory: SmolStr,
+    pub theory: ModelOrder,
     /// Extra conditions defining the fixed point (`V = 0`, …); empty at the bare fixed point.
-    pub fixed_point: Vec<SmolStr>,
+    pub fixed_point: Vec<FixedPointCondition>,
+}
+
+impl TopoIndex {
+    pub fn require(&mut self, condition: FixedPointCondition) {
+        if !self.fixed_point.contains(&condition) {
+            self.fixed_point.push(condition);
+        }
+    }
+
+    pub fn conditions_text(&self) -> String {
+        self.fixed_point
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }
 
 /// High-level model type `Model[Λ; 𝔄; G; 𝒞@θ]`: a Hermitian local
@@ -1241,13 +1376,11 @@ pub struct TopoIndex {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ModelTy {
     pub lattice: SmolStr,
-    pub alg: AlgId,
-    /// Human description of the local algebra (`Qudit⟨ℤ₂⟩ on edges(Λ)`).
-    pub algebra: SmolStr,
-    pub symmetry: Option<SmolStr>,
+    pub algebra: ModelAlgebra,
+    pub symmetry: Option<ModelSymmetry>,
     pub topo: Option<TopoIndex>,
     /// `(boundary, condensed anyons)` refinements carried by construction.
-    pub condensates: Vec<(SmolStr, Vec<SmolStr>)>,
+    pub condensates: Vec<BoundaryCondensate>,
     /// The operator type the model is a subtype of.
     pub op: OpTy,
 }
@@ -1445,6 +1578,16 @@ impl Ty {
         }
     }
 
+    /// The operator type of a Hamiltonian-context value: its own for an operator, and
+    /// the one a model is a subtype of (`Model <: Op`).
+    pub fn op_in<'a>(&'a self, interner: &'a TypeInterner) -> Option<&'a OpTy> {
+        match self {
+            Self::Ham(HamTy::Op(id)) => Some(interner.get_op(*id)),
+            Self::Ham(HamTy::Model(m)) => Some(&m.op),
+            _ => None,
+        }
+    }
+
     pub fn as_model(&self) -> Option<&ModelTy> {
         match self {
             Self::Ham(HamTy::Model(m)) => Some(m),
@@ -1453,7 +1596,7 @@ impl Ty {
     }
 
     pub fn is_op(&self) -> bool {
-        matches!(self, Self::Ham(HamTy::Op(_)))
+        matches!(self, Self::Ham(HamTy::Op(_) | HamTy::Model(_)))
     }
 
     /// Whether the type lies outside the equal-time operator formalism, so that the
@@ -1582,8 +1725,11 @@ impl Typed {
                         if t.fixed_point.is_empty() {
                             format!(", topological order {}", t.theory)
                         } else {
-                            let at: Vec<&str> = t.fixed_point.iter().map(SmolStr::as_str).collect();
-                            format!(", topological order {} at {}", t.theory, at.join(", "))
+                            format!(
+                                ", topological order {} at {}",
+                                t.theory,
+                                t.conditions_text()
+                            )
                         }
                     })
                     .unwrap_or_default();
@@ -1595,10 +1741,7 @@ impl Typed {
                 let bdy: String = m
                     .condensates
                     .iter()
-                    .map(|(b, l)| {
-                        let names: Vec<&str> = l.iter().map(SmolStr::as_str).collect();
-                        format!(", {b} condenses {{{}}}", names.join(", "))
-                    })
+                    .map(|c| format!(", {} condenses {{{}}}", c.boundary, c.anyons.join(", ")))
                     .collect();
                 let err = if self.err.is_exact() {
                     "exact".to_string()

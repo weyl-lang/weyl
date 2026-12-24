@@ -1,7 +1,7 @@
 //! The KIR term-stream path of the cluster expansion.
 //!
-//! [`PcutExpansion::stream_cluster`] evaluates the effective Hamiltonian on one chain
-//! cluster and emits its amplitudes as KIR terms: the monomial bytes name the observable
+//! [`PcutExpansion::cluster_amplitudes`] evaluates the effective Hamiltonian on one chain
+//! cluster and [`stream_amplitudes`] emits its amplitudes as KIR terms: the monomial bytes name the observable
 //! and the parameter monomial `x^a κ₁^b κ₂^c`, and the coefficient vector holds the
 //! residues of the scaled integer `D_k · w · amplitude` in the reconstruction primes
 //! (`w` is the cluster's inclusion–exclusion weight). Streams of several clusters are
@@ -18,9 +18,9 @@ use std::collections::BTreeMap;
 use num_bigint::{BigInt, BigUint};
 use num_traits::{One, Zero};
 use weyl_cas::{MemBudget, SortingSink, SpillDir, Stream, TermSink};
-use weyl_hir::SirModel;
-use weyl_hir::lattice::Lattice;
 use weyl_num::{Field, Fp, PrimeId, PrimePlan, PriorBound, Rational};
+use weyl_sir::SirModel;
+use weyl_sir::lattice::Lattice;
 
 use crate::cluster::{
     ClusterError, EvalOpts, EvalStats, ParamRoles, SegmentAmplitudes, SegmentOrder,
@@ -274,22 +274,6 @@ impl PcutExpansion {
             self,
             c.length,
         )
-    }
-
-    /// Emit `c.embedding_factor` times the cluster's amplitudes of `obs` as KIR terms over
-    /// the reconstruction primes of the plan for this one cluster, which is returned.
-    /// To add several clusters, compute their amplitudes, make one
-    /// [`StreamPlan::for_clusters`] and use [`stream_amplitudes`].
-    pub fn stream_cluster(
-        &self,
-        c: &Cluster,
-        obs: Observable,
-        sink: &mut dyn TermSink<Fp>,
-    ) -> Result<StreamPlan, ClusterError> {
-        let amps = self.cluster_amplitudes(c)?;
-        let plan = StreamPlan::for_clusters(&[(&amps, c.embedding_factor)])?;
-        stream_amplitudes(&amps, c.embedding_factor, obs, &plan, sink)?;
-        Ok(plan)
     }
 
     /// The generic form behind [`crate::Expansion::evaluate_on_cluster`]: one coefficient

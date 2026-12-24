@@ -42,10 +42,6 @@ struct Diagram {
     slack: Option<usize>,
     #[serde(default)]
     insertions: bool,
-    #[serde(default)]
-    lean: bool,
-    #[serde(default)]
-    egraph: bool,
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -85,7 +81,7 @@ pub(super) fn descriptors() -> Vec<Value> {
         ),
         tool::<Diagram>(
             "weyl.diagram",
-            "Derive and optionally Lean-check the statements in a supplied diagram theory.",
+            "Use Lean to derive and check the statements in a supplied diagram theory.",
         ),
         tool::<Theorem>(
             "weyl.theorem",
@@ -96,18 +92,6 @@ pub(super) fn descriptors() -> Vec<Value> {
             "Replay a supplied JSONL log and return canonical results and deterministic evidence.",
         ),
     ]
-}
-
-pub(super) fn client_source(source: &str) -> Result<(), String> {
-    if source.trim_start().starts_with('{') {
-        let doc: Value = serde_json::from_str(source).map_err(|e| e.to_string())?;
-        if !doc["neural"]["runtime"]["fallback"].is_null() {
-            return Err(
-                "external neural commands must be configured by the server operator".into(),
-            );
-        }
-    }
-    Ok(())
 }
 
 fn parse<T: serde::de::DeserializeOwned>(args: &Value) -> Result<T, String> {
@@ -133,6 +117,22 @@ impl McpSession {
         Ok(())
     }
 
+    /// Add the program at `path` to the workspace, under the path as its name. Its data
+    /// sets are read from the files below its own directory. Only the host that starts the
+    /// session calls this: a program a client loads reads no files.
+    pub fn load_file(&mut self, path: &std::path::Path) -> Result<(), String> {
+        let name = path.to_string_lossy().into_owned();
+        if name.is_empty() || name == self.source_name || self.files.contains_key(&name) {
+            return Err(format!("empty or duplicate input name {name}"));
+        }
+        let source = std::fs::read_to_string(path).map_err(|e| format!("{name}: {e}"))?;
+        let mut session = Self::new(&name, &source, self.budget.clone())
+            .map_err(|d| CompileSession::from_source(&name, &source).render_diagnostics(&d))?;
+        session.read_data_from(path.parent().map(Into::into).unwrap_or_default());
+        self.files.insert(name, session);
+        Ok(())
+    }
+
     pub(super) fn workspace(&mut self, args: &Value) -> Result<Value, String> {
         match parse(args)? {
             Workspace::List => {}
@@ -151,7 +151,6 @@ impl McpSession {
                     {
                         return Err(format!("empty or duplicate input name {name}"));
                     }
-                    client_source(&source)?;
                     let session = Self::new(&name, &source, self.budget.clone()).map_err(|d| {
                         CompileSession::from_source(&name, &source).render_diagnostics(&d)
                     })?;
@@ -235,9 +234,10 @@ fn execute(name: &str, args: &Value, budget: SessionBudget) -> Result<Value, Str
             } = parse(args)?;
             let compiler =
                 CompileSession::from_source(name.as_deref().unwrap_or("input.weyl"), &source);
-            let (_, graph) = compiler
-                .lower_sir()
-                .map_err(|d| compiler.render_diagnostics(&d))?;
+            let (_, graph) = match compiler.lower_sir() {
+                Ok(lowered) => lowered,
+                Err(errors) => return Ok(result_document("standalone", &Err(errors))),
+            };
             for name in targets.iter().chain(overrides.keys()) {
                 if !graph.nodes.iter().any(|(_, n)| {
                     name == n.pass.as_str() || (targets.contains(name) && name == n.label.as_str())
@@ -249,24 +249,30 @@ fn execute(name: &str, args: &Value, budget: SessionBudget) -> Result<Value, Str
                 compiler.run_targets("standalone", &overrides, budget, None, &targets, None);
             let mut doc = result_document("standalone", &result);
             if let Ok(report) = result {
+                let obligations: Vec<_> = report
+                    .telemetry
+                    .iter()
+                    .flat_map(|r| &r.obligations)
+                    .collect();
+                if !obligations.is_empty() {
+                    doc["obligations"] = json!(obligations);
+                }
                 doc["telemetry"] = json!(report.telemetry);
+                if !report.effective.is_empty() {
+                    doc["effective"] = json!(report.effective);
+                }
             }
             Ok(doc)
         }
         "weyl.diagram" => {
             let d: Diagram = parse(args)?;
-            let mut limits = weyl_egraph::diagram::SearchLimits::default();
+            let mut limits = weyl_lean::string_diagram::SearchLimits::default();
             limits.max_states = d.max_states.unwrap_or(limits.max_states);
             limits.slack = d.slack.unwrap_or(limits.slack);
             limits.insertions = d.insertions;
             let report = crate::diagrams::run(
                 &d.source,
-                &crate::diagrams::DiagramOptions {
-                    limits,
-                    lean: d.lean,
-                    emit: None,
-                    egraph: d.egraph,
-                },
+                &crate::diagrams::DiagramOptions { limits, emit: None },
             )?;
             Ok(json!({"ok":report.success(),"report":crate::diagrams::render(&report)}))
         }

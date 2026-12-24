@@ -283,19 +283,29 @@ theorem flux_channel (a : G) (x : H) (g : G) :
 noncomputable def doubleAction (a t : G) := (rightAction H t).comp (flux H a)
 
 include c in
+theorem flux_closed (a : G) :
+    channelSpace H ω ≤ (channelSpace H ω).comap (flux H a) := by
+  apply Submodule.span_le.mpr
+  rintro _ ⟨⟨x,g⟩,rfl⟩
+  change flux H a (channel H ω x g) ∈ channelSpace H ω
+  rw [flux_channel H ω c]
+  split
+  · exact Submodule.subset_span ⟨(x,g),rfl⟩
+  · exact Submodule.zero_mem _
+
+include c in
+theorem right_closed (t : G) :
+    channelSpace H ω ≤ (channelSpace H ω).comap (rightAction H t) := by
+  apply Submodule.span_le.mpr
+  rintro _ ⟨⟨x,g⟩,rfl⟩
+  change rightAction H t (channel H ω x g) ∈ channelSpace H ω
+  rw [right_channel H ω c]
+  exact Submodule.subset_span ⟨(x,g*t),rfl⟩
+
+include c in
 theorem double_closed (a t : G) {X : LocalOp H} (hx : X ∈ channelSpace H ω) :
-    doubleAction H a t X ∈ channelSpace H ω := by
-  induction hx using Submodule.span_induction with
-  | mem x h =>
-    obtain ⟨⟨k,g⟩,rfl⟩ := h
-    simp only [doubleAction,LinearMap.comp_apply,flux_channel H ω c]
-    split
-    · rw [right_channel H ω c]
-      exact Submodule.subset_span ⟨(k,g*t),rfl⟩
-    · simp
-  | zero => simp
-  | add _ _ _ _ ha hb => rw [map_add]; exact Submodule.add_mem _ ha hb
-  | smul a _ _ ha => rw [map_smul]; exact Submodule.smul_mem _ a ha
+    doubleAction H a t X ∈ channelSpace H ω :=
+  right_closed H ω c t (show flux H a X ∈ channelSpace H ω from flux_closed H ω c a hx)
 
 noncomputable def coefficient (w : R × H) (X : LocalOp H) : ℂ :=
   X (w.2,1,(rep w.1)⁻¹) (1,1,(rep w.1)⁻¹) / (ω w.2 1 : ℂ)

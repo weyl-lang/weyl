@@ -21,11 +21,13 @@
 //! inclusion-maximal footprints are kept; past [`MAX_FOOTPRINTS`] per order the check is
 //! inconclusive rather than approximate.
 //!
-//! Supports are sets of modes: fermion mode `m` is bit `m`, boson mode `b` bit `64 + b`.
+//! Supports are sets of modes: fermion mode `m` is bit `m`, boson mode `b` bit `64 + b`,
+//! and the spins take the bits after the fermion modes, or after the boson modes when
+//! they do not fit there.
 
 use std::collections::BTreeMap;
 
-use weyl_hir::{EffectiveHamiltonian, FermiSwModel, FermiTerm};
+use weyl_sir::{EffectiveHamiltonian, FermiSwModel, FermiTerm};
 
 use super::fail;
 use crate::{OracleCounterexample, Verdict};
@@ -46,8 +48,24 @@ pub struct FootprintReport {
     pub largest: u32,
 }
 
-fn support(t: &FermiTerm) -> Option<Mask> {
+/// The bit of spin 0, or `None` when the spins fit neither half of a mask.
+fn spin_base(model: &FermiSwModel) -> Option<u32> {
+    let (nf, nb, ns) = (model.modes.len(), model.bose_modes.len(), model.spins.len());
+    if nf + ns <= 64 {
+        Some(nf as u32)
+    } else if nb + ns <= 64 {
+        Some(64 + nb as u32)
+    } else {
+        None
+    }
+}
+
+fn support(t: &FermiTerm, model: &FermiSwModel) -> Option<Mask> {
     let mut m: Mask = 0;
+    for f in &t.spin {
+        ((f.spin as usize) < model.spins.len()).then_some(())?;
+        m |= 1 << (spin_base(model)? + f.spin);
+    }
     for &k in t.create.iter().chain(&t.annihilate) {
         (k < 64).then_some(())?;
         m |= 1 << k;
@@ -63,8 +81,18 @@ fn support(t: &FermiTerm) -> Option<Mask> {
 
 fn describe(mask: Mask, model: &FermiSwModel) -> String {
     let mut names = Vec::new();
+    let spins = spin_base(model).map(|base| base..base + model.spins.len() as u32);
     for bit in 0..128u32 {
         if mask >> bit & 1 == 0 {
+            continue;
+        }
+        if let Some(range) = spins.as_ref().filter(|r| r.contains(&bit)) {
+            let k = (bit - range.start) as usize;
+            let name = model.spins[k].name.to_string();
+            names.push(match model.geometry.spin_site.get(k) {
+                Some(s) => format!("{name}@{}", s + 1),
+                None => name,
+            });
             continue;
         }
         let (list, k, site) = if bit < 64 {
@@ -95,11 +123,6 @@ fn describe(mask: Mask, model: &FermiSwModel) -> String {
 fn maximal(mut masks: Vec<Mask>) -> Vec<Mask> {
     masks.sort_unstable();
     masks.dedup();
-    if masks.len() >= 512
-        && let Some(maxima) = gpu_maximal(&masks)
-    {
-        return maxima;
-    }
     masks.sort_unstable_by_key(|m| std::cmp::Reverse(m.count_ones()));
     let mut out: Vec<Mask> = Vec::new();
     for m in masks {
@@ -108,139 +131,6 @@ fn maximal(mut masks: Vec<Mask>) -> Vec<Mask> {
         }
     }
     out
-}
-
-struct FootprintWorkspace {
-    lanes: Vec<[u32; 4]>,
-    input: weyl_num::device::PersistentBuffer,
-    output: weyl_num::device::PersistentBuffer,
-    params: weyl_num::device::PersistentBuffer,
-    readback: weyl_num::device::ReadbackBuffer,
-    bind_group: Option<wgpu::BindGroup>,
-    generations: [u64; 3],
-}
-
-impl Default for FootprintWorkspace {
-    fn default() -> Self {
-        use weyl_num::device::{PersistentBuffer, ReadbackBuffer};
-        Self {
-            lanes: Vec::new(),
-            input: PersistentBuffer::storage_read(Some("SW footprint masks")),
-            output: PersistentBuffer::storage_rw(Some("SW footprint keep")),
-            params: PersistentBuffer::uniform(Some("SW footprint params")),
-            readback: ReadbackBuffer::new(Some("SW footprint readback")),
-            bind_group: None,
-            generations: [0; 3],
-        }
-    }
-}
-
-/// Four 32-bit lanes cover the entire fermion/boson mask on every adapter.
-fn gpu_maximal(masks: &[Mask]) -> Option<Vec<Mask>> {
-    use std::sync::{Mutex, OnceLock};
-    use weyl_num::device::{ComputeDevice, compute_device};
-    let ComputeDevice::Gpu { device, queue, .. } = compute_device() else {
-        return None;
-    };
-    static PIPELINE: OnceLock<Option<wgpu::ComputePipeline>> = OnceLock::new();
-    static WORKSPACE: OnceLock<Mutex<FootprintWorkspace>> = OnceLock::new();
-    let mut workspace = WORKSPACE
-        .get_or_init(|| Mutex::new(FootprintWorkspace::default()))
-        .lock()
-        .ok()?;
-    maximal_on(device, queue, &PIPELINE, &mut workspace, masks)
-}
-
-fn maximal_on(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    cache: &std::sync::OnceLock<Option<wgpu::ComputePipeline>>,
-    workspace: &mut FootprintWorkspace,
-    masks: &[Mask],
-) -> Option<Vec<Mask>> {
-    use weyl_num::device::{create_compute_pipeline, scoped};
-    if masks.is_empty() {
-        return Some(Vec::new());
-    }
-    let count = u32::try_from(masks.len()).ok()?;
-    let pipeline = cache
-        .get_or_init(|| {
-            create_compute_pipeline(
-                device,
-                Some("SW maximal footprints"),
-                include_str!("footprint.wgsl"),
-            )
-        })
-        .as_ref()?;
-    workspace.lanes.clear();
-    workspace.lanes.extend(
-        masks
-            .iter()
-            .map(|m| std::array::from_fn(|i| (m >> (32 * i)) as u32)),
-    );
-    workspace
-        .input
-        .write(device, queue, bytemuck::cast_slice(&workspace.lanes))?;
-    let size = (4 * masks.len()) as u64;
-    workspace.output.ensure_capacity(device, size)?;
-    let params = [count, 0, 0, 0];
-    workspace
-        .params
-        .write(device, queue, bytemuck::bytes_of(&params))?;
-
-    let generations = [
-        workspace.input.generation(),
-        workspace.output.generation(),
-        workspace.params.generation(),
-    ];
-    if workspace.bind_group.is_none() || workspace.generations != generations {
-        let input = workspace.input.buffer()?;
-        let output = workspace.output.buffer()?;
-        let params = workspace.params.buffer()?;
-        let bind = scoped(device, || {
-            Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("SW maximal footprints"),
-                layout: &pipeline.get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: input.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: output.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: params.as_entire_binding(),
-                    },
-                ],
-            }))
-        })?;
-        workspace.bind_group = Some(bind);
-        workspace.generations = generations;
-    }
-
-    let bind = workspace.bind_group.as_ref()?;
-    let output = workspace.output.buffer()?;
-    let mut encoder = device.create_command_encoder(&Default::default());
-    {
-        let mut pass = encoder.begin_compute_pass(&Default::default());
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, bind, &[]);
-        pass.dispatch_workgroups(count.div_ceil(64), 1, 1);
-    }
-    workspace
-        .readback
-        .copy_and_read(device, queue, encoder, output, size, |bytes| {
-            Some(
-                masks
-                    .iter()
-                    .zip(bytes.as_chunks::<4>().0.iter())
-                    .filter_map(|(&m, &v)| (v != [0; 4]).then_some(m))
-                    .collect(),
-            )
-        })
 }
 
 /// Exponent vectors `≤ e` componentwise, excluding `0` and `e`.
@@ -275,7 +165,7 @@ pub fn check_sw_footprint(
     };
     let mut h0 = Vec::new();
     for t in &model.h0 {
-        let Some(s) = support(t) else {
+        let Some(s) = support(t, model) else {
             return (inconclusive("a mode index beyond 64".into()), report);
         };
         if s != 0 {
@@ -286,7 +176,9 @@ pub fn check_sw_footprint(
         let (mut c, mut a) = (t.create.clone(), t.annihilate.clone());
         c.sort_unstable();
         a.sort_unstable();
-        c == a && t.bose.iter().all(|bp| bp.create == bp.annihilate)
+        c == a
+            && t.bose.iter().all(|bp| bp.create == bp.annihilate)
+            && t.spin.iter().all(|f| f.shift == 0)
     });
     let step = |mut s: Mask| -> Mask {
         loop {
@@ -302,8 +194,8 @@ pub fn check_sw_footprint(
     };
     let dress = |s: Mask| step(step(s));
     let n_vars = model.perturbations.len();
-    let mut base: Vec<Vec<Mask>> = Vec::with_capacity(n_vars);
-    for (_, terms) in &model.perturbations {
+    let mut base = BTreeMap::<Vec<u8>, Vec<Mask>>::new();
+    for (exponent, terms) in super::perturbation_terms(model) {
         let mut masks = Vec::new();
         for t in terms {
             if (t.create.len() + t.annihilate.len()) % 2 == 1 {
@@ -315,13 +207,13 @@ pub fn check_sw_footprint(
                     report,
                 );
             }
-            match support(t) {
+            match support(t, model) {
                 Some(0) => {}
                 Some(s) => masks.push(dress(s)),
                 None => return (inconclusive("a mode index beyond 64".into()), report),
             }
         }
-        base.push(maximal(masks));
+        base.entry(exponent).or_default().extend(masks);
     }
     // Exponents in the model's parameter order, as `H_eff` uses them.
     let mut perm = Vec::with_capacity(effective.vars.len());
@@ -358,11 +250,17 @@ pub fn check_sw_footprint(
     for (d, exponents) in by_degree.into_iter().enumerate().skip(1) {
         for e in exponents {
             let masks = if d == 1 {
-                let j = e.iter().position(|&k| k == 1).expect("degree one");
-                base[j].clone()
+                maximal(base.remove(&e).unwrap_or_default())
             } else {
                 let parts = proper_parts(&e);
                 let generate = |accept: &mut dyn FnMut(Mask) -> bool| {
+                    if let Some(seeds) = base.get(&e) {
+                        for &mask in seeds {
+                            if !accept(mask) {
+                                return false;
+                            }
+                        }
+                    }
                     for part in &parts {
                         let rest: Vec<u8> = e.iter().zip(part).map(|(a, b)| a - b).collect();
                         if part > &rest {
@@ -452,14 +350,15 @@ pub fn check_sw_footprint(
         };
         for t in terms {
             report.monomials += 1;
-            let Some(s) = support(t) else {
+            let Some(s) = support(t, model) else {
                 return (inconclusive("a mode index beyond 64".into()), report);
             };
             if s == 0 || allowed.iter().any(|&m| s & m == s) {
                 continue;
             }
             let monomial = effective.format_monomial(exponent);
-            let operator = t.format_operator(&effective.modes, &effective.bose_modes);
+            let operator =
+                t.format_operator(&effective.modes, &effective.bose_modes, &effective.spins);
             let message = format!(
                 "the term {operator} of the {monomial} coefficient acts on {}, which no chain of {degree} overlapping perturbation terms (with their H₀ dressing) covers: nested commutators of parity-even operators on disjoint modes vanish, so the expansion cannot produce it",
                 describe(s, model)
@@ -483,51 +382,4 @@ pub fn check_sw_footprint(
         }
     }
     (Verdict::Pass, report)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn compute_maxima_matches_mode_containment() {
-        let instance = weyl_num::device::compute_instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
-            eprintln!("no compute adapter available");
-            return;
-        };
-        let (device, queue, _) =
-            pollster::block_on(weyl_num::device::request_compute_device(&adapter)).unwrap();
-        let mut masks: Vec<u128> = (0..128).map(|i| 1u128 << i).collect();
-        masks.extend([1 | (1 << 63), (1 << 65) | (1 << 127)]);
-        masks.sort_unstable();
-        let expected: Vec<_> = masks
-            .iter()
-            .copied()
-            .filter(|m| !masks.iter().any(|n| m != n && m & n == *m))
-            .collect();
-        let cache = Default::default();
-        let mut workspace = FootprintWorkspace::default();
-        assert_eq!(
-            maximal_on(&device, &queue, &cache, &mut workspace, &masks).unwrap(),
-            expected
-        );
-        let gens_after_first = workspace.generations;
-        // Smaller second dispatch reuses every buffer and the bind group.
-        let smaller = &masks[..64];
-        let expected_smaller: Vec<_> = smaller
-            .iter()
-            .copied()
-            .filter(|m| !smaller.iter().any(|n| m != n && m & n == *m))
-            .collect();
-        assert_eq!(
-            maximal_on(&device, &queue, &cache, &mut workspace, smaller).unwrap(),
-            expected_smaller
-        );
-        assert_eq!(workspace.generations, gens_after_first);
-        eprintln!(
-            "SW footprint shader executed on {}",
-            adapter.get_info().name
-        );
-    }
 }

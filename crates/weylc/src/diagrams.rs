@@ -7,28 +7,21 @@
 //!    in it. A model in which they differ refutes the statement; no proof is sought.
 //! 2. **Derivation.** A chain of exchanges and rule applications is searched for and
 //!    then replayed step by step.
-//! 3. **Lean.** On request the chain is exported as a theorem about an arbitrary
-//!    (braided) monoidal category and Lean's kernel checks it. Only then is the
-//!    statement reported as proved in general; a replayed chain alone is reported as
-//!    a derivation.
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use weyl_egraph::diagram::{
-    Origin, Proof, SearchFailure, SearchLimits, Step, Strategy, Theory, parse_theory,
-    search_adaptive,
-};
 use weyl_lean::diagram::{check_proof, export_proof};
 use weyl_lean::lean::LeanProject;
+use weyl_lean::string_diagram::{
+    Origin, Proof, SearchLimits, Step, Theory, certified_theory, search,
+};
 
 /// What became of one statement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
     /// The two sides differ in a model of the rules.
     Refuted { instance: String },
-    /// A chain was found and replayed; Lean was not asked.
-    Derived { steps: usize, rules: Vec<String> },
     /// The chain was checked by Lean's kernel; the axioms it rests on.
     Proved {
         steps: usize,
@@ -44,17 +37,13 @@ pub enum Verdict {
 #[derive(Debug, Clone)]
 pub struct DiagramOptions {
     pub limits: SearchLimits,
-    /// Check the chains with Lean.
-    pub lean: bool,
     /// Write the Lean files here.
     pub emit: Option<PathBuf>,
-    pub egraph: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct DiagramReport {
     pub theory: Theory,
-    pub strategies: std::collections::BTreeMap<String, Strategy>,
     /// For every instance: the rules it violates (empty for a model).
     pub models: Vec<(String, Vec<String>)>,
     /// For every statement: its verdict, the proof if there is one, and the instances
@@ -67,13 +56,13 @@ impl DiagramReport {
     pub fn success(&self) -> bool {
         self.statements
             .iter()
-            .all(|(_, v, _, _)| matches!(v, Verdict::Derived { .. } | Verdict::Proved { .. }))
+            .all(|(_, v, _, _)| matches!(v, Verdict::Proved { .. }))
     }
 }
 
 /// Run the pipeline on the text of a theory.
 pub fn run(text: &str, options: &DiagramOptions) -> Result<DiagramReport, String> {
-    let theory = parse_theory(text)?;
+    let theory = certified_theory(text)?;
     let signature = &theory.signature;
     let mut models = Vec::new();
     for instance in &theory.instances {
@@ -82,12 +71,8 @@ pub fn run(text: &str, options: &DiagramOptions) -> Result<DiagramReport, String
             .map_err(|e| format!("instance {}: {e}", instance.name))?;
         models.push((instance.name.clone(), violated));
     }
-    let project = options.lean.then(LeanProject::discover);
-    if let Some(why) = project.as_ref().and_then(LeanProject::unavailable) {
-        return Err(format!("Lean was requested but is not available: {why}"));
-    }
     let mut statements = Vec::new();
-    let mut strategies = std::collections::BTreeMap::new();
+    let project = LeanProject::discover();
     for theorem in &theory.theorems {
         let mut agree = Vec::new();
         let mut refuted = None;
@@ -126,35 +111,24 @@ pub fn run(text: &str, options: &DiagramOptions) -> Result<DiagramReport, String
                 })
                 .collect()
         });
-        let (strategy, found) = search_adaptive(
+        let Some(proof) = search(
             signature,
             &theory.rules,
             allowed.as_deref(),
-            [&theorem.lhs, &theorem.rhs],
+            &theorem.lhs,
+            &theorem.rhs,
             options.limits,
-            options.egraph,
-        );
-        strategies.insert(theorem.name.clone(), strategy);
-        let proof = match found {
-            Ok(proof) => proof,
-            Err(failure) => {
-                let why = match failure {
-                    SearchFailure::Exhausted { states } => format!(
-                        "no derivation within the bounds ({states} diagrams, all that are reachable)"
-                    ),
-                    SearchFailure::Budget { states } => {
-                        format!("no derivation among the first {states} diagrams")
-                    }
-                    SearchFailure::Boundary => {
-                        "the two sides have different boundaries".to_string()
-                    }
-                    SearchFailure::Unverified { error } => {
-                        format!("a chain was found but did not replay: {error}")
-                    }
-                };
-                statements.push((theorem.name.clone(), Verdict::Open { why }, None, agree));
-                continue;
-            }
+        )?
+        else {
+            statements.push((
+                theorem.name.clone(),
+                Verdict::Open {
+                    why: "no derivation within the search bounds".into(),
+                },
+                None,
+                agree,
+            ));
+            continue;
         };
         let steps = proof.steps.len();
         let mut rules: Vec<String> = proof
@@ -167,34 +141,25 @@ pub fn run(text: &str, options: &DiagramOptions) -> Result<DiagramReport, String
             .collect();
         rules.sort();
         rules.dedup();
-        let mut verdict = Verdict::Derived {
-            steps,
-            rules: rules.clone(),
-        };
-        if options.lean || options.emit.is_some() {
-            let export = export_proof(signature, &theory.rules, &theorem.name, &proof)?;
-            if let Some(dir) = &options.emit {
-                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-                let path = dir.join(format!("{}.lean", export.theorem));
-                std::fs::write(&path, &export.source)
-                    .map_err(|e| format!("{}: {e}", path.display()))?;
-            }
-            if let Some(project) = &project {
-                verdict = match check_proof(project, &export) {
-                    Ok(axioms) => Verdict::Proved {
-                        steps,
-                        rules,
-                        axioms,
-                    },
-                    Err(error) => Verdict::LeanRejected { steps, error },
-                };
-            }
+        let export = export_proof(signature, &theory.rules, &theorem.name, &proof)?;
+        if let Some(dir) = &options.emit {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            let path = dir.join(format!("{}.lean", export.theorem));
+            std::fs::write(&path, &export.source)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
         }
+        let verdict = match check_proof(&project, &export) {
+            Err(error) => Verdict::LeanRejected { steps, error },
+            Ok(axioms) => Verdict::Proved {
+                steps,
+                rules,
+                axioms,
+            },
+        };
         statements.push((theorem.name.clone(), verdict, Some(proof), agree));
     }
     Ok(DiagramReport {
         theory,
-        strategies,
         models,
         statements,
     })
@@ -249,13 +214,6 @@ pub fn render(report: &DiagramReport) -> String {
                     "theorem {name}: REFUTED: the two sides differ in the model {instance}"
                 );
             }
-            Verdict::Derived { steps, rules } => {
-                let _ = writeln!(
-                    out,
-                    "theorem {name}: derived in {steps} step(s) using {}; replayed, not checked by Lean{checked}",
-                    list(rules)
-                );
-            }
             Verdict::Proved {
                 steps,
                 rules,
@@ -286,9 +244,6 @@ pub fn render(report: &DiagramReport) -> String {
             Verdict::Open { why } => {
                 let _ = writeln!(out, "theorem {name}: open: {why}{checked}");
             }
-        }
-        if let Some(strategy) = report.strategies.get(name) {
-            let _ = writeln!(out, "  strategy {strategy}");
         }
         if let Some(proof) = proof
             && let Ok((chain, _)) = proof.replay(&theory.signature, &theory.rules)

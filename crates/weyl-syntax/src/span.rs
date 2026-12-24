@@ -98,11 +98,6 @@ impl SourceFile {
         }
     }
 
-    /// Number of lines in the source file (at least 1).
-    pub fn line_count(&self) -> usize {
-        self.line_starts.len()
-    }
-
     /// Resolve a byte offset to 1-based [`LineCol`] in O(log N) time.
     pub fn line_col(&self, offset: u32) -> LineCol {
         let clamped = (offset as usize).min(self.text.len());

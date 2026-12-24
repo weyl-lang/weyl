@@ -14,6 +14,10 @@ const PLAQUETTE: &str = include_str!("../../../examples/hubbard_plaquette_sw.wey
 const PHONON: &str = include_str!("../../../examples/phonon_dimer_sw.weyl");
 const JAYNES_CUMMINGS: &str = include_str!("../../../examples/jaynes_cummings_sw.weyl");
 const RABI: &str = include_str!("../../../examples/rabi_sw.weyl");
+const HEISENBERG: &str = include_str!("../../../examples/heisenberg_dimer_sw.weyl");
+const SQUARE: &str = include_str!("../../../examples/hubbard_square_sw.weyl");
+const TRIANGULAR: &str = include_str!("../../../examples/hubbard_triangular_sw.weyl");
+const ALTERNATING: &str = include_str!("../../../examples/heisenberg_alternating_sw.weyl");
 
 fn assert_exported_operator(report: &weylc::PipelineReport) {
     use std::collections::BTreeMap;
@@ -88,49 +92,6 @@ fn assert_exported_operator(report: &weylc::PipelineReport) {
             effective.name
         );
     }
-}
-
-#[cfg(feature = "mlir")]
-#[test]
-fn sw_operator_coefficients_execute_as_native_kernels() {
-    let report = CompileSession::from_source("hubbard.weyl", HUBBARD)
-        .run_pipeline()
-        .unwrap();
-    assert_exported_operator(&report);
-    let directory = std::env::temp_dir().join(format!("weyl-sw-native-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).unwrap();
-    let output = directory.join("sw.so");
-    let tools = weyl_mlir::aot::Toolchain::discover().unwrap();
-    let names: Vec<_> = (0..report.tir_kernels.len())
-        .map(|i| format!("coefficient_{i}"))
-        .collect();
-    let kernels: Vec<_> = names
-        .iter()
-        .zip(&report.tir_kernels)
-        .map(|(n, k)| (n.as_str(), k))
-        .collect();
-    let artifact = weyl_mlir::artifact::compile(
-        &tools,
-        &kernels,
-        &output,
-        weyl_mlir::artifact::ArtifactKind::Shared,
-        Default::default(),
-    )
-    .unwrap();
-    // SAFETY: the binary and manifest were generated immediately above.
-    let native =
-        unsafe { weyl_ffi::native::NativeKernels::load(&output, &artifact.manifest) }.unwrap();
-    for (index, kernel) in report.tir_kernels.iter().enumerate() {
-        assert_eq!(&native.export(index).unwrap().kernel, kernel);
-        for point in [0.125, -0.1] {
-            assert_eq!(
-                native.call(index, &[point]).unwrap()[0].to_bits(),
-                kernel.eval_multi_series_f64(&[point]).unwrap().to_bits()
-            );
-        }
-    }
-    drop(native);
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
@@ -244,6 +205,151 @@ fn codes(src: &str) -> Vec<DiagCode> {
         .iter()
         .map(|d| d.code)
         .collect()
+}
+
+const DIMERIZED: &str = "model  Dimerized Heisenberg chain
+units  J = 1
+given  Λ : open chain of 4 sites
+given  σ : spin-1/2 on vertices(Λ)
+given  J : energy
+given  λ : small parameter
+define H₀ ≔ (J/4) (σˣ_1 σˣ_2 + σʸ_1 σʸ_2 + σᶻ_1 σᶻ_2) + (J/4) (σˣ_3 σˣ_4 + σʸ_3 σʸ_4 + σᶻ_3 σᶻ_4)
+define V  ≔ (λ/4) (σˣ_2 σˣ_3 + σʸ_2 σʸ_3 + σᶻ_2 σᶻ_3)
+define W  ≔ (λ/4) (σˣ_1 σˣ_4 + σʸ_1 σʸ_4 + σᶻ_1 σᶻ_4)
+define H  ≔ H₀ + V
+expand H_eff ≔ SW of H around H₀ to total order 3 in (λ)
+";
+
+#[test]
+fn an_expansion_is_an_operator_that_later_statements_expand_again() {
+    let src = format!(
+        "{DIMERIZED}define H₂ ≔ H_eff + W
+claim  H₂ : Hermitian
+expand Same ≔ SW of H_eff around H₀ to total order 3 in (λ)
+define J_same ≔ spin_exchange(Same, 2, 3, 2)
+define J_eff ≔ spin_exchange(H_eff, 2, 3, 2)
+claim J_same = J_eff
+expand K ≔ SW of H₂ around H₀ to total order 3 in (λ)
+define K₂ ≔ integrate out H₀ in H₂ to O(λ³)
+"
+    );
+    let session = CompileSession::from_source("test.weyl", &src);
+    assert_eq!(session.check().diagnostics, []);
+    let report = session.run_pipeline().expect("the model compiles and runs");
+    let model = |name: &str| {
+        report
+            .sir
+            .fermi
+            .iter()
+            .find(|m| m.name == name)
+            .unwrap_or_else(|| panic!("no model `{name}`"))
+    };
+    assert!(model("H_eff").higher.is_empty());
+    for name in ["Same", "K", "K₂"] {
+        let degrees: Vec<&Vec<u8>> = model(name).higher.iter().map(|(e, _)| e).collect();
+        assert_eq!(degrees, [&vec![2], &vec![3]], "{name}");
+    }
+    let effective = |name: &str| {
+        report
+            .effective
+            .iter()
+            .find(|e| e.name == name)
+            .unwrap_or_else(|| panic!("no expansion `{name}`"))
+    };
+    assert_eq!(effective("Same").terms, effective("H_eff").terms);
+    assert_ne!(effective("K").terms, effective("H_eff").terms);
+    assert_eq!(effective("K₂").order, 2);
+    assert_eq!(effective("K₂").terms[..], effective("K").terms[..2]);
+    for name in ["Same", "K", "K₂"] {
+        let (verdict, _) = weyl_oracle::sw::check_sw_spectrum(model(name), effective(name));
+        assert!(verdict.is_pass(), "{name}: {verdict:?}");
+        let (support, _) = weyl_oracle::sw::check_sw_footprint(model(name), effective(name));
+        assert!(support.is_pass(), "{name}: {support:?}");
+    }
+    let mut missing = effective("K").clone();
+    missing.terms.retain(|(e, _)| e != &[2]);
+    assert!(matches!(
+        weyl_oracle::sw::check_sw_spectrum(model("K"), &missing).0,
+        Verdict::Fail(_)
+    ));
+}
+
+#[test]
+fn integrate_out_nests_inside_expressions_and_inside_itself() {
+    let nested = format!(
+        "{DIMERIZED}claim  (integrate out H₀ in H to O(λ³)) : Hermitian
+define K ≔ integrate out H₀ in ((integrate out H₀ in H to O(λ⁴)) + W) to O(λ⁴)
+"
+    );
+    let session = CompileSession::from_source("test.weyl", &nested);
+    assert_eq!(session.check().diagnostics, []);
+    let report = session.run_pipeline().expect("the model compiles and runs");
+    let named = format!(
+        "{DIMERIZED}define K ≔ integrate out H₀ in (H_eff + W) to O(λ⁴)
+"
+    );
+    let reference = CompileSession::from_source("test.weyl", &named)
+        .run_pipeline()
+        .expect("the model compiles and runs");
+    let terms = |report: &weylc::PipelineReport| {
+        report
+            .effective
+            .iter()
+            .find(|e| e.name == "K")
+            .expect("K is expanded")
+            .terms
+            .clone()
+    };
+    assert_eq!(report.effective.len(), 4);
+    assert_eq!(terms(&report), terms(&reference));
+
+    let finite = "model  Field chain
+given  Λ : open chain of 3 sites
+given  σ : qubit on vertices(Λ)
+given  λ : small parameter
+define H₀ ≔ σᶻ_1 + σᶻ_2 + σᶻ_3
+define V  ≔ λ (σˣ_1 σˣ_2 + σˣ_2 σˣ_3)
+define H  ≔ H₀ + V
+define K ≔ integrate out H₀ in ((integrate out H₀ in H to O(λ³)) + λ σˣ_1 σˣ_3) to O(λ³)
+";
+    let explicit = format!(
+        "{}expand K ≔ pCUT of H around H₀ to O(λ³)\n",
+        finite.split_once("define K").unwrap().0
+    );
+    let diagnostics = CompileSession::from_source("test.weyl", explicit)
+        .check()
+        .diagnostics;
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.help.as_deref().is_some_and(|h| h.contains("SW"))),
+        "{diagnostics:?}"
+    );
+    let finite = CompileSession::from_source("test.weyl", finite).check();
+    assert!(!finite.has_errors(), "{:?}", finite.diagnostics);
+    assert_eq!(finite.hir.sw_models.len(), 2);
+    let series = "given Λ : periodic chain of L sites
+given σ : qubit on vertices(Λ)
+given λ : small parameter
+define H₀ ≔ − Σ_i σᶻ_i
+define H ≔ H₀ + λ Σ_i σˣ_i σˣ_{i+1}
+define K ≔ integrate out H₀ in ((integrate out H₀ in H to O(λ³)) + λ Σ_i σˣ_i σˣ_{i+2}) to O(λ³)
+";
+    let diagnostics = CompileSession::from_source("test.weyl", series)
+        .check()
+        .diagnostics;
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].code, DiagCode::E0412);
+    assert!(
+        diagnostics[0].message.contains("is expanded by pCUT"),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn an_expansion_read_as_an_operator_keeps_the_premises_of_the_next_one() {
+    let twice = format!("{DIMERIZED}define K ≔ integrate out H₀ in (H_eff + H_eff) to O(λ³)\n");
+    assert_eq!(codes(&twice), [DiagCode::E0412]);
 }
 
 #[test]
@@ -553,15 +659,135 @@ fn the_premises_of_the_expansion_are_checked_statically() {
         "{:?}",
         codes(&lopsided)
     );
-    // A term quadratic in the small parameter does not belong in V.
+    // On a finite cluster a term quadratic in the small parameter is a perturbation too.
     let quadratic = HUBBARD.replace("define V  ≔ − t Σ_i", "define V  ≔ − t t Σ_i");
-    assert!(
-        codes(&quadratic).contains(&DiagCode::E0412),
-        "{:?}",
-        codes(&quadratic)
-    );
+    assert_eq!(codes(&quadratic), Vec::<DiagCode>::new());
     // The unmodified program is clean.
     assert_eq!(codes(HUBBARD), Vec::<DiagCode>::new());
+}
+
+const BOSE_HUBBARD: &str = "model  Bose-Hubbard dimer
+
+units  U = 1
+given  Λ : open chain of 2 sites
+given  a : boson on vertices(Λ)
+given  U : energy
+given  t : small parameter
+
+define H₀ ≔ (1/2) U Σ_i a†_i a†_i a_i a_i
+define V  ≔ − t (a†_1 a_2 + a†_2 a_1)
+define H  ≔ H₀ + V
+
+expand H_eff ≔ SW of H around H₀ to total order 2 in (t)
+";
+
+#[test]
+fn an_occupation_dependent_energy_transfer_is_refused_before_expanding() {
+    // The hop changes the on-site repulsion by U (n_2 − n_1 + 1): one transfer per
+    // occupation, so the denominators are not numbers.
+    let diagnostics = CompileSession::from_source("bose_hubbard.weyl", BOSE_HUBBARD)
+        .check()
+        .diagnostics;
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.code == DiagCode::E0412 && d.message.contains("boson occupation")),
+        "{diagnostics:?}"
+    );
+    // The same hop around a harmonic H₀ transfers one energy per mode pair.
+    let harmonic =
+        BOSE_HUBBARD.replace("(1/2) U Σ_i a†_i a†_i a_i a_i", "U a†_1 a_1 + 3 U a†_2 a_2");
+    assert_eq!(codes(&harmonic), Vec::<DiagCode>::new());
+}
+
+#[test]
+fn a_term_limit_keeps_the_complete_orders_and_leaves_the_node_pending() {
+    let session = CompileSession::from_source("phonon.weyl", PHONON);
+    let run = |max_terms: Option<usize>| {
+        let mut plan = PlanOverrides::new();
+        if let Some(max) = max_terms {
+            plan.insert("sw.expand".into(), serde_json::json!({ "max_terms": max }));
+        }
+        session.run_pipeline_with(&plan, weyl_mcp::SessionBudget::default())
+    };
+    let full = run(None).unwrap();
+    let requested = full.effective[0].order;
+    let peak = |report: &weylc::PipelineReport| {
+        report
+            .telemetry
+            .iter()
+            .find(|r| r.node == "sw.expand")
+            .expect("the expansion ran")
+            .ir
+            .terms_peak as usize
+    };
+    let mut plan = PlanOverrides::new();
+    plan.insert(
+        "sw.expand".into(),
+        serde_json::json!({ "order": requested - 1 }),
+    );
+    let low = session
+        .run_pipeline_with(&plan, weyl_mcp::SessionBudget::default())
+        .unwrap();
+    assert!(peak(&low) < peak(&full));
+
+    let capped = run(Some(peak(&low))).unwrap();
+    let effective = &capped.effective[0];
+    assert!(
+        (1..requested).contains(&effective.order),
+        "{}",
+        effective.order
+    );
+    for (e, terms) in &effective.terms {
+        assert!(u32::from(e[0]) <= effective.order);
+        let (_, reference) = full.effective[0]
+            .terms
+            .iter()
+            .find(|(f, _)| f == e)
+            .expect("the order is part of the full expansion");
+        assert_eq!(terms, reference);
+    }
+    let (_, node) = capped
+        .graph
+        .nodes
+        .iter()
+        .find(|(_, n)| n.pass.as_str() == "sw.expand")
+        .unwrap();
+    assert_eq!(node.state, weyl_hir::NodeState::Pending);
+    assert_eq!(node.params["requested_order"], requested);
+    assert_eq!(node.params["order"], effective.order);
+    let record = capped
+        .telemetry
+        .iter()
+        .find(|r| r.node == "sw.expand")
+        .unwrap();
+    assert_eq!(record.status, "needs_more");
+    assert!(
+        record.hints.iter().any(|h| h.contains(&format!(
+            "H_eff complete through order {} of {requested}",
+            effective.order
+        ))),
+        "{:?}",
+        record.hints
+    );
+    assert!(
+        !capped
+            .verdicts
+            .iter()
+            .any(|(_, v)| matches!(v, weyl_oracle::Verdict::Fail(_))),
+        "{:?}",
+        capped.verdicts
+    );
+
+    // A limit no order fits in is an error.
+    let errors = run(Some(1)).unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|d| d.code == DiagCode::E0330
+                && d.message.contains("before the first order completed")),
+        "{errors:?}"
+    );
 }
 
 #[test]
@@ -593,7 +819,7 @@ fn an_invariance_claim_is_decided_by_the_declared_action() {
         "S : (c↑_i, c↓_i) ↦ (c↓_i, − c↑_i)",
         "S : (c↑_i, c↓_i) ↦ (c↑_i, c↑_i)",
     );
-    assert!(codes(&bad).contains(&DiagCode::E0520));
+    assert!(codes(&bad).contains(&DiagCode::E0342));
 }
 
 #[test]
@@ -854,4 +1080,1103 @@ fn rabi_bloch_siegert_shifts_match_second_order_perturbation_theory() {
         + &diagonal_element(effective, 2, &[down], &[0, 0]))
         * &Rational::new_i64(1, 2).unwrap();
     assert_eq!(mean, Rational::new_i64(1, 15).unwrap());
+}
+
+/// `⟨bra| H_eff^{(k)} |ket⟩` between `Sᶻ` product states of spin-1/2 sites, bit `i` of a
+/// state set for spin `i` up. Every ladder matrix element of spin 1/2 is 1.
+fn spin_half_element(
+    effective: &weyl_hir::EffectiveHamiltonian,
+    order: u8,
+    bra: u32,
+    ket: u32,
+) -> Rational {
+    let mut total = Rational::zero();
+    let Some((_, terms)) = effective.terms.iter().find(|(e, _)| e == &vec![order]) else {
+        return total;
+    };
+    'term: for t in terms {
+        assert!(t.im.is_zero() && t.create.is_empty() && t.bose.is_empty());
+        let mut state = ket;
+        for f in &t.spin {
+            let m2 = if state >> f.spin & 1 == 1 { 1 } else { -1 };
+            if m2 != f.m2 || !matches!(m2 + 2 * f.shift, -1 | 1) {
+                continue 'term;
+            }
+            if f.shift != 0 {
+                state ^= 1 << f.spin;
+            }
+        }
+        if state == bra {
+            total = &total + &t.re;
+        }
+    }
+    total
+}
+
+#[test]
+fn a_dimerized_heisenberg_chain_expands_around_exchange_coupled_dimers() {
+    let report = CompileSession::from_source("heisenberg_dimer_sw.weyl", HEISENBERG)
+        .run_pipeline()
+        .expect("the dimerized Heisenberg chain compiles and runs");
+    let (model, effective) = (&report.sir.fermi[0], &report.effective[0]);
+    assert!(model.modes.is_empty() && model.bose_modes.is_empty());
+    assert_eq!(model.spins.len(), 4);
+    assert!(model.spins.iter().all(|s| s.two_s == 1));
+    assert_eq!(effective.order, 4);
+    // H₀ is not diagonal in the Sᶻ basis; the oracle diagonalises it modulo its primes.
+    assert!(
+        report
+            .verdicts
+            .iter()
+            .any(|(n, v)| n == "oracle.sw_spectrum" && v.is_pass()),
+        "{:?}",
+        report.verdicts
+    );
+    // The polarised state is an exact eigenstate with energy J/2 + λ/4.
+    let up = 0b1111;
+    assert_eq!(
+        spin_half_element(effective, 1, up, up),
+        Rational::new_i64(1, 4).unwrap()
+    );
+    for order in 2..=4 {
+        assert_eq!(
+            spin_half_element(effective, order, up, up),
+            Rational::zero()
+        );
+    }
+    // On the product of dimer singlets the first order vanishes and the second is
+    // −⟨(S₂·S₃)²⟩ / 2J = −3/32, the leading term of the dimer expansion.
+    let singlets = [(0b0101u32, 1i64), (0b0110, -1), (0b1001, -1), (0b1010, 1)];
+    let expectation = |order: u8| {
+        let mut total = Rational::zero();
+        for (bra, s) in singlets {
+            for (ket, t) in singlets {
+                let x = spin_half_element(effective, order, bra, ket);
+                total = &total + &(&x * &Rational::new_i64(s * t, 4).unwrap());
+            }
+        }
+        total
+    };
+    assert_eq!(expectation(1), Rational::zero());
+    // A triplet hops between the dimers with amplitude −λ/4 at first order.
+    let (left, right) = (
+        [(0b1101u32, 1i64), (0b1110, -1)],
+        [(0b0111u32, 1i64), (0b1011, -1)],
+    );
+    let mut hop = Rational::zero();
+    for (bra, s) in left {
+        for (ket, t) in right {
+            let x = spin_half_element(effective, 1, bra, ket);
+            hop = &hop + &(&x * &Rational::new_i64(s * t, 2).unwrap());
+        }
+    }
+    assert_eq!(hop, Rational::new_i64(-1, 4).unwrap());
+    assert_eq!(expectation(2), Rational::new_i64(-3, 32).unwrap());
+}
+
+#[test]
+fn a_qubit_coupled_to_a_boson_reproduces_the_bloch_siegert_shifts() {
+    // The quantum Rabi model of `rabi_sw.weyl` with the two-level system written as a
+    // spin-1/2 field: H = ω a†a + ω_z σᶻ + g σˣ (a + a†), ω = 1, ω_z = 2.
+    let source = RABI
+        .replace("given  c : fermion on", "given  σ : spin-1/2 on")
+        .replace("2 c†_2 c_2 − 2 c†_1 c_1", "2 σᶻ_1")
+        .replace("(c†_2 c_1 + c†_1 c_2)", "σˣ_1");
+    let report = CompileSession::from_source("rabi_qubit_sw.weyl", &source)
+        .run_pipeline()
+        .expect("the Rabi model with a qubit compiles and runs");
+    let (model, effective) = (&report.sir.fermi[0], &report.effective[0]);
+    assert!(model.modes.is_empty());
+    assert!(
+        report
+            .verdicts
+            .iter()
+            .any(|(n, v)| n == "oracle.sw_spectrum" && v.is_pass()),
+        "{:?}",
+        report.verdicts
+    );
+    let a = mode(&model.bose_modes, "a_1");
+    let shift = |up: bool, n: u64| {
+        let mut total = Rational::zero();
+        let (_, terms) = effective
+            .terms
+            .iter()
+            .find(|(e, _)| e == &vec![2u8])
+            .expect("a second order");
+        'term: for t in terms {
+            let mut value = t.re.clone();
+            for f in &t.spin {
+                let m2 = if f.spin == 0 && up { 1 } else { -1 };
+                if f.shift != 0 || f.m2 != m2 {
+                    continue 'term;
+                }
+            }
+            for bp in &t.bose {
+                if bp.create != bp.annihilate || bp.mode != a {
+                    continue 'term;
+                }
+                for j in 0..u64::from(bp.create) {
+                    if j >= n {
+                        continue 'term;
+                    }
+                    value = &value * &Rational::from_i64((n - j) as i64);
+                }
+            }
+            total = &total + &value;
+        }
+        total
+    };
+    for n in 0..5i64 {
+        assert_eq!(
+            shift(true, n as u64),
+            &Rational::new_i64(n + 1, 3).unwrap() + &Rational::new_i64(n, 5).unwrap(),
+            "|↑, {n}⟩"
+        );
+        assert_eq!(
+            shift(false, n as u64),
+            &Rational::new_i64(-(n + 1), 5).unwrap() + &Rational::new_i64(-n, 3).unwrap(),
+            "|↓, {n}⟩"
+        );
+    }
+}
+
+const LATTICE_CHAIN: &str = "model  Hubbard chain
+
+units  U = 1
+given  Λ : periodic chain of L sites
+given  c↑, c↓ : fermion on vertices(Λ)
+given  U : energy
+given  t : small parameter
+
+define H₀ ≔ U Σ_i c↑†_i c↑_i c↓†_i c↓_i
+define V  ≔ − t Σ_⟨i,j⟩ (c↑†_i c↑_j + c↑†_j c↑_i + c↓†_i c↓_j + c↓†_j c↓_i)
+define H  ≔ H₀ + V
+
+claim  H : Hermitian
+
+expand H_eff ≔ SW of H around H₀ to O(t⁵)
+
+compare H_eff with exact spectrum
+";
+
+/// A product of creators and annihilators, each list sorted, with the sign of sorting.
+fn sorted_monomial(create: Vec<u32>, annihilate: Vec<u32>) -> (Vec<u32>, Vec<u32>, i64) {
+    fn sort(mut modes: Vec<u32>) -> (Vec<u32>, i64) {
+        let mut sign = 1;
+        for i in 0..modes.len() {
+            for j in 0..modes.len() - 1 - i {
+                if modes[j] > modes[j + 1] {
+                    modes.swap(j, j + 1);
+                    sign = -sign;
+                }
+            }
+        }
+        (modes, sign)
+    }
+    let (create, a) = sort(create);
+    let (annihilate, b) = sort(annihilate);
+    (create, annihilate, a * b)
+}
+
+#[test]
+fn the_per_cell_expansion_of_a_chain_sums_to_the_expansion_of_a_ring() {
+    use std::collections::BTreeMap;
+    const N: i32 = 6;
+    let report = CompileSession::from_source("chain.weyl", LATTICE_CHAIN)
+        .run_pipeline()
+        .expect("the lattice expansion runs");
+    assert!(
+        report
+            .verdicts
+            .iter()
+            .any(|(n, v)| n == "oracle.sw_spectrum" && v.is_pass()),
+        "{:?}",
+        report.verdicts
+    );
+    let per_cell = &report.effective[0];
+    let cell = per_cell.cell.as_ref().expect("a per-cell result");
+    assert_eq!(per_cell.order, 4);
+    let registered = report
+        .budget
+        .iter()
+        .find(|b| b.targets.contains(&per_cell.name.to_string()))
+        .and_then(|b| {
+            b.entries
+                .iter()
+                .find(|e| e.detail.starts_with("linked clusters"))
+        })
+        .expect("the budget registers the clusters of the expansion");
+    assert_eq!(registered.source, weyl_types::BudgetSource::FiniteCluster);
+    assert_eq!(registered.standing, weyl_types::BudgetStanding::Bound(0.0));
+    assert!(
+        registered.detail.contains(&format!(
+            "linked clusters: {} expanded, one for each class",
+            report.sw_clusters[&per_cell.name].len()
+        )),
+        "{}",
+        registered.detail
+    );
+    assert!(
+        registered
+            .detail
+            .contains("at most 4 perturbation term(s) connect")
+    );
+
+    let ring_source = LATTICE_CHAIN
+        .replace("periodic chain of L sites", "periodic chain of 6 sites")
+        .replace("\ncompare H_eff with exact spectrum\n", "");
+    let ring = CompileSession::from_source("ring.weyl", &ring_source)
+        .run_pipeline()
+        .expect("the ring expansion runs");
+    let ring = &ring.effective[0];
+    assert_eq!(ring.modes[..4], ["c↑_1", "c↓_1", "c↑_2", "c↓_2"]);
+
+    type Key = (Vec<u8>, Vec<u32>, Vec<u32>);
+    let mut summed: BTreeMap<Key, Rational> = BTreeMap::new();
+    for (e, terms) in &per_cell.terms {
+        for term in terms {
+            assert!(term.im.is_zero());
+            for shift in 0..N {
+                let at = |m: &u32| {
+                    let (x, _, _, k) = cell.fermion_at[*m as usize];
+                    ((x + shift).rem_euclid(N) as u32) * 2 + k
+                };
+                let (create, annihilate, sign) = sorted_monomial(
+                    term.create.iter().map(at).collect(),
+                    term.annihilate.iter().map(at).collect(),
+                );
+                let c = summed
+                    .entry((e.clone(), create, annihilate))
+                    .or_insert_with(Rational::zero);
+                *c = c.clone() + Rational::from_i64(sign) * term.re.clone();
+            }
+        }
+    }
+    summed.retain(|_, c| !c.is_zero());
+    let mut direct: BTreeMap<Key, Rational> = BTreeMap::new();
+    for (e, terms) in &ring.terms {
+        for term in terms {
+            let (create, annihilate, sign) =
+                sorted_monomial(term.create.clone(), term.annihilate.clone());
+            let c = direct
+                .entry((e.clone(), create, annihilate))
+                .or_insert_with(Rational::zero);
+            *c = c.clone() + Rational::from_i64(sign) * term.re.clone();
+        }
+    }
+    direct.retain(|_, c| !c.is_zero());
+    assert!(!direct.is_empty());
+    assert_eq!(summed.len(), direct.len());
+    assert_eq!(summed, direct);
+}
+
+fn sw_clusters(report: &weylc::PipelineReport) -> Vec<serde_json::Value> {
+    report
+        .graph
+        .nodes
+        .iter()
+        .find(|(_, n)| n.pass == "sw.expand")
+        .and_then(|(_, n)| n.params["clusters"].as_array().cloned())
+        .expect("the lattice expansion records its clusters")
+}
+
+#[test]
+fn the_square_lattice_reproduces_macdonald_girvin_yoshioka() {
+    let report = CompileSession::from_source("hubbard_square_sw.weyl", SQUARE)
+        .run_pipeline()
+        .expect("the square lattice expands");
+    // H = Σ J_ij S_i·S_j + Σ_□ K [(S₁·S₂)(S₃·S₄) + (S₁·S₄)(S₂·S₃) − (S₁·S₃)(S₂·S₄)] with
+    // J₁ = 4t²/U − 24t⁴/U³, J₂ = J₃ = 4t⁴/U³ and K = 80t⁴/U³.
+    for (name, value) in [
+        ("J1_t2", 4),
+        ("J1_t4", -24),
+        ("J2_t4", 4),
+        ("J3_t4", 4),
+        ("K_side", 80),
+        ("K_diag", -80),
+    ] {
+        assert_eq!(
+            report.observables[name],
+            Rational::from_i64(value),
+            "{name}"
+        );
+    }
+    assert!(
+        report
+            .verdicts
+            .iter()
+            .any(|(n, v)| n == "oracle.sw_spectrum" && v.is_pass()),
+        "{:?}",
+        report.verdicts
+    );
+    let effective = &report.effective[0];
+    assert!(effective.cell.as_ref().is_some_and(|c| c.planar));
+    assert_eq!(effective.modes[0], "c↑[0,0]");
+
+    // Site animals of up to five sites: 1 + 2 + 6 + 19 + 63 translation classes, of
+    // which 1 + 1 + 2 + 5 + 12 represent the orbits of the point group of the square.
+    let clusters = sw_clusters(&report);
+    assert_eq!(clusters.len(), 91);
+    let representatives = clusters
+        .iter()
+        .filter(|c| c.get("image_of").is_none())
+        .count();
+    assert_eq!(representatives, 21);
+    assert_eq!(report.sw_clusters["H_eff"].len(), 20);
+
+    let wrong = SQUARE.replace("claim K_side = 80", "claim K_side = 79");
+    let errors = CompileSession::from_source("wrong.weyl", wrong)
+        .run_pipeline()
+        .unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|d| d.message.contains("computed 80, expected 79")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn the_triangular_lattice_reproduces_the_published_couplings() {
+    let report = CompileSession::from_source("hubbard_triangular_sw.weyl", TRIANGULAR)
+        .run_pipeline()
+        .expect("the triangular lattice expands");
+    // J₁ = 4t²/U − 28t⁴/U³, J₂ = J₃ = 4t⁴/U³ and K = 80t⁴/U³ on every rhombus; no
+    // third-order coupling survives at half filling.
+    for (name, value) in [
+        ("J1_t2", 4),
+        ("J1_t3", 0),
+        ("J1_t4", -28),
+        ("J2_t4", 4),
+        ("J3_t4", 4),
+        ("K_side", 80),
+        ("K_diag", -80),
+        ("χ_t3", 0),
+    ] {
+        assert_eq!(
+            report.observables[name],
+            Rational::from_i64(value),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_lattice_expansion_does_not_depend_on_the_schedule_of_its_clusters() {
+    let run = || {
+        CompileSession::from_source("chain.weyl", LATTICE_CHAIN)
+            .run_pipeline()
+            .expect("the lattice expansion runs")
+    };
+    let (first, second) = (run(), run());
+    assert_eq!(first.effective, second.effective);
+    assert_eq!(sw_clusters(&first), sw_clusters(&second));
+    // An open chain is its own mirror image: every cluster is a representative, and
+    // the chain of 5 sites subtracts its 5 + 4 + 3 + 2 shorter chains.
+    let clusters = sw_clusters(&first);
+    assert_eq!(clusters.len(), 5);
+    assert_eq!(clusters[4]["subtract"].as_array().unwrap().len(), 14);
+
+    // A recorded plan replays only when it is the one the model enumerates.
+    let session = CompileSession::from_source("chain.weyl", LATTICE_CHAIN);
+    let replay = |recorded: serde_json::Value| {
+        let mut plan = PlanOverrides::new();
+        plan.insert(
+            "sw.expand".into(),
+            serde_json::json!({ "clusters": recorded }),
+        );
+        session.run_pipeline_with(&plan, weyl_mcp::SessionBudget::default())
+    };
+    assert_eq!(
+        replay(clusters.clone().into()).unwrap().effective,
+        first.effective
+    );
+    let mut tampered = clusters.clone();
+    tampered[4]["subtract"].as_array_mut().unwrap().pop();
+    let errors = replay(tampered.into()).unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|d| d.message.contains("recorded clusters are not the ones")),
+        "{errors:?}"
+    );
+
+    // Exact diagonalization compares on a finite cluster.
+    let numerical = LATTICE_CHAIN.replace(
+        "compare H_eff with exact spectrum",
+        "compare H_eff with exact diagonalization at t = 1/20",
+    );
+    let errors = CompileSession::from_source("ed.weyl", numerical)
+        .run_pipeline()
+        .unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|d| d.message.contains("per unit cell of a lattice")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn spin_coefficients_read_an_expansion_of_spins() {
+    // To first order the inter-dimer exchange S₂·S₃ keeps its part that conserves the
+    // number of triplets. With T = S₁ + S₂, D = S₁ − S₂ and T′, D′ on the other dimer,
+    // S₂·S₃ = (T·T′ + T·D′ − D·T′ − D·D′)/4: T·T′ stays, T·D′ and D·T′ go, and D·D′
+    // keeps the part exchanging a singlet with a triplet.
+    let source = format!(
+        "{}\n{}",
+        HEISENBERG.replace("compare H_eff with exact spectrum", ""),
+        "define A ≔ spin_exchange(H_eff, 2, 3, 1)
+define B ≔ spin_exchange(H_eff, 1, 4, 1)
+define C ≔ spin_exchange(H_eff, 1, 3, 1)
+define R12 ≔ ring_exchange(H_eff, 1, 2, 3, 4, 1)
+define R13 ≔ ring_exchange(H_eff, 1, 3, 2, 4, 1)
+define R14 ≔ ring_exchange(H_eff, 1, 4, 2, 3, 1)
+define X ≔ spin_chirality(H_eff, 1, 2, 3, 2)
+claim A = 3/8
+claim A = B
+claim R13 + R14 = 0"
+    );
+    let report = CompileSession::from_source("dimer.weyl", source)
+        .run_pipeline()
+        .expect("the coefficients of a spin model are read");
+    let eighths = |n: i64| Rational::new_i64(n, 8).unwrap();
+    for (name, value) in [
+        ("A", eighths(3)),
+        ("B", eighths(3)),
+        ("C", eighths(1)),
+        ("R12", eighths(0)),
+        ("R13", eighths(-4)),
+        ("R14", eighths(4)),
+        ("X", eighths(0)),
+    ] {
+        assert_eq!(report.observables[name], value, "{name}");
+    }
+}
+
+fn series<'a>(report: &'a weylc::PipelineReport, name: &str) -> &'a [Rational] {
+    let found = report
+        .series
+        .iter()
+        .find(|s| s.name == name)
+        .unwrap_or_else(|| panic!("no series `{name}`"));
+    let weyl_tir::TirKernel::SeriesTable { coeffs, .. } = &found.kernel else {
+        panic!("`{name}` is not a series table")
+    };
+    coeffs
+}
+
+/// Barnes, Riera and Tennant, Phys. Rev. B 59, 11384 (1999), Eqs. (28), (29) and (39),
+/// with α = λ through fourth order: the ground-state energy per dimer (twice their energy
+/// per spin), the coefficients of `ω(k) = Σ_l a_l cos(l k)` as hops `t[0] = a₀` and
+/// `t[l] = a_l / 2` for each direction, and the gap `ω(0)`.
+fn published_alternating_chain() -> Vec<(&'static str, Vec<Rational>)> {
+    let q = |n: i64, d: i64| Rational::new_i64(n, d).unwrap();
+    vec![
+        (
+            "e₀",
+            vec![q(-3, 4), q(0, 1), q(-3, 32), q(-3, 128), q(-13, 2048)],
+        ),
+        (
+            "ω.t[0]",
+            vec![q(1, 1), q(0, 1), q(-1, 16), q(3, 64), q(23, 1024)],
+        ),
+        (
+            "ω.t[1]",
+            vec![q(0, 1), q(-1, 4), q(-1, 8), q(1, 64), q(5, 512)],
+        ),
+        (
+            "ω.t[2]",
+            vec![q(0, 1), q(0, 1), q(-1, 32), q(-1, 64), q(-15, 1024)],
+        ),
+        (
+            "ω.t[3]",
+            vec![q(0, 1), q(0, 1), q(0, 1), q(-1, 128), q(-1, 96)],
+        ),
+        (
+            "ω.t[4]",
+            vec![q(0, 1), q(0, 1), q(0, 1), q(0, 1), q(-5, 2048)],
+        ),
+        ("Δ", vec![q(1, 1), q(-1, 2), q(-3, 8), q(1, 32), q(-5, 384)]),
+    ]
+}
+
+#[test]
+fn the_alternating_chain_reproduces_the_published_triplet_dispersion() {
+    let report = CompileSession::from_source("alternating.weyl", ALTERNATING.to_string())
+        .run_pipeline()
+        .expect("the alternating chain expands");
+    for (name, expected) in published_alternating_chain() {
+        if name == "ω.t[4]" {
+            assert!(report.series.iter().all(|s| s.name != name));
+            continue;
+        }
+        assert_eq!(series(&report, name), &expected[..4], "{name}");
+    }
+    let q = |n: i64, d: i64| Rational::new_i64(n, d).unwrap();
+    assert_eq!(series(&report, "W"), [q(1, 1), q(1, 2), q(1, 8), q(0, 1)]);
+    assert!(
+        report
+            .verdicts
+            .iter()
+            .any(|(name, v)| name == "oracle.sw_spectrum" && matches!(v, Verdict::Pass)),
+        "{:?}",
+        report.verdicts
+    );
+    let node = report
+        .graph
+        .nodes
+        .iter()
+        .find(|(_, n)| n.pass == "sw.expand")
+        .map(|(_, n)| n)
+        .expect("the expansion ran");
+    assert_eq!(node.params["one_particle"]["level_states"], 3);
+    assert_eq!(node.params["one_particle"]["max_displacement"], 3);
+    let coverage = report
+        .telemetry
+        .iter()
+        .filter_map(|r| r.oracle.as_ref())
+        .find(|o| o.kind == "sw_spectrum")
+        .unwrap()
+        .sectors
+        .as_ref()
+        .unwrap()["coefficient_coverage"]
+        .as_array()
+        .unwrap();
+    assert_eq!(coverage.len(), 3);
+    assert!(coverage.iter().all(|c| c["verdict"] == "pass"
+        && c["embedding_counts"] == "pass"
+        && c["truncated_at"] == 3));
+}
+
+/// Fourth order takes clusters of five dimers: about a quarter of an hour unoptimized.
+#[test]
+#[ignore = "expensive: run with --ignored, preferably --release"]
+fn the_alternating_chain_reproduces_the_published_fourth_order() {
+    let source = ALTERNATING
+        .replace("total order 3", "total order 4")
+        .replace("compare H_eff with exact spectrum", "");
+    let report = CompileSession::from_source("alternating.weyl", source)
+        .run_pipeline()
+        .expect("the alternating chain expands");
+    for (name, expected) in published_alternating_chain() {
+        assert_eq!(series(&report, name), expected, "{name}");
+    }
+}
+
+#[test]
+fn a_dispersion_is_refused_where_the_vacuum_is_not_a_product_of_cell_ground_states() {
+    let fermions = format!(
+        "{}\ndefine ω(k) ≔ one-particle dispersion of H_eff\n",
+        LATTICE_CHAIN
+            .replace("O(t⁵)", "O(t³)")
+            .replace("compare H_eff with exact spectrum", "")
+    );
+    let diagnostics = CompileSession::from_source("chain.weyl", fermions)
+        .run_pipeline()
+        .expect_err("a half-filled Hubbard chain has no product vacuum");
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.code == DiagCode::E0412 && d.message.contains("`ω` of `H_eff`")),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn the_one_particle_series_agree_with_the_pcut_expansion() {
+    // The two expansions share no code past the front end: the Schrieffer–Wolff one sums
+    // operator weights of linked clusters, pCUT evaluates the vacuum and one-particle
+    // blocks on strips. On the chain the gap is exactly 2h − 2J.
+    for (name, example) in [
+        (
+            "chain.weyl",
+            include_str!("../../../examples/ising_chain_pcut.weyl"),
+        ),
+        (
+            "square.weyl",
+            include_str!("../../../examples/ising_square_pcut.weyl"),
+        ),
+    ] {
+        let at_order_four = |method: &str| {
+            let source: String = example
+                .lines()
+                .filter(|line| !line.starts_with("estimate"))
+                .map(|line| {
+                    if line.starts_with("expand") {
+                        format!("expand H_eff ≔ {method} of H around H₀ to total order 4 in (J)\n")
+                    } else {
+                        format!("{line}\n")
+                    }
+                })
+                .collect();
+            CompileSession::from_source(name, source)
+                .run_pipeline()
+                .unwrap_or_else(|d| panic!("{name} by {method}: {d:?}"))
+        };
+        let (sw, pcut) = (at_order_four("SW"), at_order_four("pCUT"));
+        assert!(sw.series.len() >= 7, "{name}: {}", sw.series.len());
+        assert_eq!(sw.series.len(), pcut.series.len(), "{name}");
+        for expected in &pcut.series {
+            assert_eq!(
+                series(&sw, &expected.name),
+                series(&pcut, &expected.name),
+                "{name}: {}",
+                expected.name
+            );
+        }
+        if name == "chain.weyl" {
+            let q = |n: i64| Rational::from_i64(n);
+            assert_eq!(series(&sw, "Δ"), [q(2), q(-2), q(0), q(0), q(0)]);
+        }
+    }
+}
+
+fn passes_the_spectrum_oracle(report: &weylc::PipelineReport) -> bool {
+    report
+        .verdicts
+        .iter()
+        .any(|(name, v)| name == "oracle.sw_spectrum" && matches!(v, Verdict::Pass))
+}
+
+#[test]
+fn fermions_expand_together_with_spins_bosons_and_spin_orbit_coupling() {
+    // Kondo dimer: the exchange between a local spin and the electron on its site is the
+    // unperturbed part, off-diagonal in the occupation basis of both.
+    let kondo = CompileSession::from_source(
+        "kondo.weyl",
+        include_str!("../../../examples/kondo_dimer_sw.weyl").to_string(),
+    )
+    .run_pipeline()
+    .expect("the Kondo dimer expands");
+    assert!(passes_the_spectrum_oracle(&kondo), "{:?}", kondo.verdicts);
+    assert_eq!(kondo.effective[0].modes.len(), 4);
+    assert_eq!(kondo.effective[0].spins.len(), 2);
+
+    let spin_orbit = CompileSession::from_source(
+        "spin_orbit.weyl",
+        include_str!("../../../examples/spin_orbit_dimer_sw.weyl").to_string(),
+    )
+    .run_pipeline()
+    .expect("the spin-orbit dimer expands");
+    assert!(
+        passes_the_spectrum_oracle(&spin_orbit),
+        "{:?}",
+        spin_orbit.verdicts
+    );
+    assert_eq!(spin_orbit.effective[0].modes.len(), 8);
+
+    // Holstein dimer, exactly solvable site by site (Lang–Firsov): the shift −g²N²/ω of
+    // a site with N electrons is the polaron shift −g²/ω per electron and the attraction
+    // −2g²/ω of a pair, and the hopping between phonon vacua is −t·exp(−g²/ω²).
+    let holstein = CompileSession::from_source(
+        "holstein.weyl",
+        include_str!("../../../examples/holstein_dimer_sw.weyl").to_string(),
+    )
+    .run_pipeline()
+    .expect("the Holstein dimer expands");
+    assert!(
+        passes_the_spectrum_oracle(&holstein),
+        "{:?}",
+        holstein.verdicts
+    );
+    let effective = &holstein.effective[0];
+    assert_eq!(effective.vars, ["t", "g"]);
+    let (up1, down1, up2) = (
+        mode(&effective.modes, "c↑_1"),
+        mode(&effective.modes, "c↓_1"),
+        mode(&effective.modes, "c↑_2"),
+    );
+    let coefficient = |exponent: [u8; 2], create: &[u32], annihilate: &[u32]| {
+        effective
+            .terms
+            .iter()
+            .filter(|(e, _)| e == &exponent)
+            .flat_map(|(_, terms)| terms)
+            .find(|t| t.create == create && t.annihilate == annihilate && t.bose.is_empty())
+            .map(|t| {
+                assert!(t.im.is_zero());
+                t.re.clone()
+            })
+            .unwrap_or_else(Rational::zero)
+    };
+    assert_eq!(coefficient([0, 2], &[up1], &[up1]), Rational::from_i64(-1));
+    assert_eq!(
+        coefficient([0, 2], &[up1, down1], &[up1, down1]),
+        Rational::from_i64(2),
+        "c↑†c↓†c↑c↓ = −n↑n↓"
+    );
+    assert_eq!(coefficient([1, 0], &[up1], &[up2]), Rational::from_i64(-1));
+    assert_eq!(coefficient([1, 2], &[up1], &[up2]), Rational::from_i64(1));
+    assert_eq!(coefficient([0, 1], &[up1], &[up1]), Rational::zero());
+}
+
+#[test]
+fn an_index_named_i_used_as_a_factor_is_pointed_out() {
+    let source = include_str!("../../../examples/kondo_dimer_sw.weyl").replace('j', "i");
+    let diagnostics = CompileSession::from_source("kondo.weyl", source)
+        .run_pipeline()
+        .expect_err("with the index named `i` the exchange is not Hermitian");
+    assert!(
+        diagnostics.iter().any(|d| d.code == DiagCode::E0301
+            && d.help
+                .iter()
+                .any(|h| h.contains("is the summation index, not the imaginary unit"))),
+        "{diagnostics:?}"
+    );
+}
+
+const ISING_WEIGHT: &str = "model  Transverse-field Ising chain: one-particle weight
+
+units  h = 1
+given  Λ : periodic chain of L sites
+given  σ : spin-1/2 on vertices(Λ)
+given  h : energy
+given  J : small parameter
+
+define H₀ ≔ − h Σ_i σᶻ_i
+define V  ≔ − J Σ_i σˣ_i σˣ_{i+1}
+define H  ≔ H₀ + V
+define M  ≔ Σ_i σˣ_i
+
+expand H_eff ≔ SW of H around H₀ to total order 6 in (J)
+
+define I(k) ≔ one-particle weight of M in H_eff
+define I₀   ≔ I(0)
+define Iπ   ≔ I(π)
+";
+
+/// The one-particle weight of `σˣ` in the transverse-field Ising chain is
+/// `(1 − λ²)^{1/4} / √(1 + λ² − 2λ cos k)` with `λ = J/h` (Hamer, Oitmaa and Zheng,
+/// Phys. Rev. B 74, 174428). With `1/√(1 + λ² − 2λ cos k) = Σ_n λⁿ P_n(cos k)` and
+/// `P_n(cos k) = Σ_j a_j a_{n−j} e^{i(n−2j)k}`, `a_j = C(2j, j)/4^j`, the coefficient of
+/// `e^{imk}` at order `n` is `Σ_i b_i a_{(n−2i−m)/2} a_{(n−2i+m)/2}`, where
+/// `(1 − λ²)^{1/4} = Σ_i b_i λ^{2i}`.
+#[test]
+fn the_ising_chain_reproduces_the_exact_one_particle_weight() {
+    let q = |n: i64, d: i64| Rational::new_i64(n, d).unwrap();
+    let order = 6usize;
+    let mut a = vec![q(1, 1)];
+    let mut b = vec![q(1, 1)];
+    for j in 1..=order as i64 {
+        a.push(&a[j as usize - 1] * &q(2 * j - 1, 2 * j));
+        b.push(&b[j as usize - 1] * &q(4 * j - 5, 4 * j));
+    }
+    let exact = |m: usize| -> Vec<Rational> {
+        (0..=order)
+            .map(|n| {
+                let mut total = q(0, 1);
+                for (i, b_i) in b.iter().enumerate() {
+                    if n >= 2 * i + m && (n - 2 * i - m).is_multiple_of(2) {
+                        let low = (n - 2 * i - m) / 2;
+                        total = &total + &(&(b_i * &a[low]) * &a[low + m]);
+                    }
+                }
+                total
+            })
+            .collect()
+    };
+    let report = CompileSession::from_source("ising.weyl", ISING_WEIGHT.to_string())
+        .run_pipeline()
+        .expect("the Ising chain expands");
+    let mut at_zero = vec![q(0, 1); order + 1];
+    let mut at_pi = vec![q(0, 1); order + 1];
+    for m in 0..=order {
+        let expected = exact(m);
+        assert_eq!(series(&report, &format!("I.w[{m}]")), expected, "w[{m}]");
+        let directions = q(if m == 0 { 1 } else { 2 }, 1);
+        let sign = q(if m % 2 == 0 { 1 } else { -1 }, 1);
+        for (n, c) in expected.iter().enumerate() {
+            at_zero[n] = &at_zero[n] + &(c * &directions);
+            at_pi[n] = &at_pi[n] + &(&(c * &directions) * &sign);
+        }
+    }
+    assert_eq!(series(&report, "I₀"), at_zero);
+    assert_eq!(series(&report, "Iπ"), at_pi);
+    assert_eq!(at_zero[4], q(21, 32));
+}
+
+#[test]
+fn the_alternating_chain_weighs_the_triplet_and_not_the_total_spin() {
+    // The staggered spin of a dimer excites its triplet with amplitude 1, and to first
+    // order `I(k) = 1 + (λ/2) cos k`; the total spin commutes with `H` and excites nothing.
+    let source = format!(
+        "{}\ndefine A ≔ (1/2) Σ_i (σᶻ_i − τᶻ_i)\ndefine B ≔ (1/2) Σ_i (σᶻ_i + τᶻ_i)\ndefine I(k) ≔ one-particle weight of A in H_eff\ndefine N(k) ≔ one-particle weight of B in H_eff\n",
+        ALTERNATING
+            .replace("total order 3", "total order 2")
+            .replace("compare H_eff with exact spectrum", "")
+    );
+    let report = CompileSession::from_source("alternating.weyl", source)
+        .run_pipeline()
+        .expect("the alternating chain expands");
+    let q = |n: i64, d: i64| Rational::new_i64(n, d).unwrap();
+    assert_eq!(series(&report, "I.w[0]"), [q(1, 1), q(0, 1), q(-5, 16)]);
+    assert_eq!(series(&report, "I.w[1]"), [q(0, 1), q(1, 4), q(-1, 16)]);
+    assert_eq!(series(&report, "I.w[2]"), [q(0, 1), q(0, 1), q(3, 32)]);
+    assert_eq!(series(&report, "N.w[0]"), [q(0, 1), q(0, 1), q(0, 1)]);
+    assert!(report.series.iter().all(|s| s.name != "N.w[1]"));
+}
+
+#[test]
+fn the_cross_weights_of_the_two_spins_of_a_dimer_compose_the_staggered_and_total_weights() {
+    // With `X` the weight of `Sσ` with `Sτ`, `P` and `Q` those of each spin: the staggered
+    // spin weighs `P + Q − X(Δ) − X(−Δ)`, the total spin `P + Q + X(Δ) + X(−Δ) = 0`, and
+    // exchanging the two observables reflects the displacement.
+    let source = format!(
+        "{}\ndefine A ≔ (1/2) Σ_i (σᶻ_i − τᶻ_i)\ndefine Sσ ≔ (1/2) Σ_i σᶻ_i\ndefine Sτ ≔ (1/2) Σ_i τᶻ_i\ndefine I(k) ≔ one-particle weight of A in H_eff\ndefine P(k) ≔ one-particle weight of Sσ in H_eff\ndefine Q(k) ≔ one-particle weight of Sτ in H_eff\ndefine X(k) ≔ one-particle weight of Sσ with Sτ in H_eff\ndefine Y(k) ≔ one-particle weight of Sτ with Sσ in H_eff\ndefine X₀ ≔ X(0)\ndefine Xπ ≔ X(π)\n",
+        ALTERNATING
+            .replace("total order 3", "total order 2")
+            .replace("compare H_eff with exact spectrum", "")
+    );
+    let report = CompileSession::from_source("alternating.weyl", source)
+        .run_pipeline()
+        .expect("the alternating chain expands");
+    let q = |n: i64, d: i64| Rational::new_i64(n, d).unwrap();
+    let get = |name: String| {
+        if report.series.iter().any(|s| s.name == name) {
+            series(&report, &name).to_vec()
+        } else {
+            vec![q(0, 1); 3]
+        }
+    };
+    assert_eq!(get("X.w[0]".into()), [q(-1, 4), q(0, 1), q(5, 64)]);
+    assert_eq!(get("X.w[1]".into()), [q(0, 1), q(-1, 16), q(3, 64)]);
+    assert_eq!(get("X.w[-1]".into()), [q(0, 1), q(-1, 16), q(-1, 64)]);
+    assert_eq!(get("X₀".into()), [q(-1, 4), q(-1, 8), q(1, 16)]);
+    assert_eq!(get("Xπ".into()), [q(-1, 4), q(1, 8), q(0, 1)]);
+    for delta in -2i32..=2 {
+        let forward = get(format!("X.w[{delta}]"));
+        let backward = get(format!("X.w[{}]", -delta));
+        assert_eq!(get(format!("Y.w[{}]", -delta)), forward, "Δ = {delta}");
+        let own: Vec<Rational> = get(format!("P.w[{}]", delta.abs()))
+            .iter()
+            .zip(get(format!("Q.w[{}]", delta.abs())))
+            .map(|(p, q)| p + &q)
+            .collect();
+        let cross: Vec<Rational> = forward.iter().zip(&backward).map(|(a, b)| a + b).collect();
+        let staggered: Vec<Rational> = own.iter().zip(&cross).map(|(a, b)| a - b).collect();
+        let total: Vec<Rational> = own.iter().zip(&cross).map(|(a, b)| a + b).collect();
+        assert_eq!(
+            get(format!("I.w[{}]", delta.abs())),
+            staggered,
+            "Δ = {delta}"
+        );
+        assert_eq!(total, vec![q(0, 1); 3], "Δ = {delta}");
+    }
+}
+
+#[test]
+fn a_twist_of_the_coupling_turns_the_amplitudes_and_the_weights_by_a_phase() {
+    // A field leaves one state of the triplet lowest. Turning cell `j` by `jπ/2` about the
+    // field takes the transverse exchange between the cells to the antisymmetric one, so
+    // the hopping amplitudes and the weights of a transverse spin of the two chains
+    // differ by `i^Δ`, and the weight at `k` is that of the other chain at `k − π/2`.
+    let chain = |coupling: &str| {
+        let source = format!(
+            "model Twisted chain\nunits J = 1\ngiven Λ : periodic chain of L sites\ngiven σ, τ : spin-1/2 on vertices(Λ)\ngiven J : energy\ngiven λ : small parameter\ndefine H₀ ≔ (J/4) Σ_j (σˣ_j τˣ_j + σʸ_j τʸ_j + σᶻ_j τᶻ_j) + (J/8) Σ_j (σᶻ_j + τᶻ_j)\ndefine V ≔ (λ/4) Σ_j ({coupling})\ndefine H ≔ H₀ + V\ndefine B ≔ (1/2) Σ_j σˣ_j\nexpand H_eff ≔ SW of H around H₀ to total order 3 in (λ)\ndefine ω(k) ≔ one-particle dispersion of H_eff\ndefine P(k) ≔ one-particle weight of B in H_eff\ndefine P₀ ≔ P(0)\ndefine Pπ ≔ P(π)\n"
+        );
+        CompileSession::from_source("twisted.weyl", source)
+            .run_pipeline()
+            .expect("the chain expands")
+    };
+    let straight = chain("τˣ_j σˣ_{j+1} + τʸ_j σʸ_{j+1}");
+    let twisted = chain("τˣ_j σʸ_{j+1} − τʸ_j σˣ_{j+1}");
+    let q = |n: i64, d: i64| Rational::new_i64(n, d).unwrap();
+    let get = |report: &weylc::PipelineReport, name: String| {
+        if report.series.iter().any(|s| s.name == name) {
+            series(report, &name).to_vec()
+        } else {
+            vec![q(0, 1); 4]
+        }
+    };
+    let negated = |v: Vec<Rational>| v.iter().map(|c| -c.clone()).collect::<Vec<_>>();
+    assert!(straight.series.iter().all(|s| !s.name.ends_with(".im")));
+    assert_eq!(
+        get(&straight, "ω.t[1]".into()),
+        [q(0, 1), q(-1, 4), q(0, 1), q(3, 256)]
+    );
+    assert_eq!(
+        get(&straight, "P.w[1]".into()),
+        [q(0, 1), q(1, 32), q(0, 1), q(-1, 3072)]
+    );
+    for quantity in ["ω.t", "P.w"] {
+        for delta in 0..=3 {
+            let reference = get(&straight, format!("{quantity}[{delta}]"));
+            let (re, im) = match delta % 4 {
+                0 => (reference, vec![q(0, 1); 4]),
+                1 => (vec![q(0, 1); 4], reference),
+                2 => (negated(reference), vec![q(0, 1); 4]),
+                _ => (vec![q(0, 1); 4], negated(reference)),
+            };
+            assert_eq!(
+                get(&twisted, format!("{quantity}[{delta}]")),
+                re,
+                "Re {quantity}[{delta}]"
+            );
+            assert_eq!(
+                get(&twisted, format!("{quantity}[{delta}].im")),
+                im,
+                "Im {quantity}[{delta}]"
+            );
+        }
+    }
+    let quarter = [q(1, 8), q(0, 1), q(-11, 256), q(0, 1)];
+    assert_eq!(get(&twisted, "P₀".into()), quarter);
+    assert_eq!(get(&twisted, "Pπ".into()), quarter);
+    assert!(twisted.series.iter().all(|s| s.name != "P₀.im"));
+}
+
+#[test]
+fn a_one_particle_weight_is_refused_where_it_is_not_defined() {
+    let refused = |source: String, needle: &str| {
+        let diagnostics = CompileSession::from_source("weight.weyl", source)
+            .run_pipeline()
+            .expect_err("the weight is refused");
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.code == DiagCode::E0412 && d.message.contains(needle)),
+            "{needle}: {diagnostics:?}"
+        );
+    };
+    refused(
+        ISING_WEIGHT.replace("of M in H_eff", "of M in H"),
+        "`H` is not one",
+    );
+    refused(
+        ISING_WEIGHT.replace("of M in H_eff", "of Q in H_eff"),
+        "`Q` is not a defined operator",
+    );
+    refused(
+        ISING_WEIGHT.replace("periodic chain of L sites", "open chain of 2 sites"),
+        "expanded on a finite cluster",
+    );
+    refused(
+        ISING_WEIGHT.replace("define M  ≔ Σ_i σˣ_i", "define M  ≔ σˣ_1"),
+        "the observable `M` is not invariant under the translations",
+    );
+    refused(
+        ISING_WEIGHT.replace("define M  ≔ Σ_i σˣ_i", "define M  ≔ Σ_i σˣ_i σˣ_{i+1}"),
+        "has a term over several groups of sites",
+    );
+}
+
+#[test]
+fn declared_chain_uses_only_physical_levels() {
+    let q = |n, d| Rational::new_i64(n, d).unwrap();
+    for (a, b, c, v, energy, gap) in [
+        ("1", 2, 4, "Tˣ_i", q(-1, 1), Some((1, 2))),
+        ("1", 2, 4, "Tˣ_i Tˣ_{i+1}", q(-1, 2), None),
+        ("−1", 1, 2, "Tˣ_i", q(-1, 2), Some((2, 1))),
+    ] {
+        let source = format!("given Λ : periodic chain of L sites
+given T : space basis (a,b,c) roots 4 statistics 1 grades (0,0,0) generators (z ((1,1,{a}),(2,2,{b}),(3,3,{c})) adjoint z, x ((1,2,1),(2,1,1)) adjoint x) on vertices(Λ)
+given g : small parameter
+define H₀ ≔ Σ_i Tᶻ_i
+define V ≔ g Σ_i {v}
+define H ≔ H₀ + V
+expand H_eff ≔ SW of H around H₀ to total order 2 in (g)
+define e₀ ≔ ⟨vac| H_eff |vac⟩ / L
+define ω(k) ≔ one-particle dispersion of H_eff
+define Δ ≔ ω(0)
+compare H_eff with exact spectrum
+");
+        let report = CompileSession::from_source("chain.weyl", source)
+            .run_pipeline()
+            .unwrap();
+        assert_eq!(
+            series(&report, "e₀"),
+            [q(if a == "1" { 1 } else { -1 }, 1), q(0, 1), energy]
+        );
+        let g = 1e-3;
+        let pair = gap.is_none();
+        if !pair {
+            let sectors = report
+                .telemetry
+                .iter()
+                .filter_map(|r| r.oracle.as_ref())
+                .find(|o| o.kind == "sw_spectrum")
+                .unwrap()
+                .sectors
+                .as_ref()
+                .unwrap();
+            let states: u64 = sectors["block_coverage"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| b["dimension"].as_u64().unwrap())
+                .sum();
+            assert_eq!(states, 3);
+        }
+        let mut matrix = vec![vec![0.0; 81]; 81];
+        let levels = [
+            if a == "1" { 1.0 } else { -1.0 },
+            f64::from(b),
+            f64::from(c),
+        ];
+        for (state, row) in matrix.iter_mut().enumerate() {
+            for i in 0..4 {
+                let place = 3usize.pow(i);
+                let next = 3usize.pow((i + 1) % 4);
+                let digit = state / place % 3;
+                row[state] += levels[digit];
+                if digit == 2 || (pair && state / next % 3 == 2) {
+                    continue;
+                }
+                let mut image = state - digit * place + (1 - digit) * place;
+                if pair {
+                    let other = state / next % 3;
+                    image = image - other * next + (1 - other) * next;
+                }
+                row[image] += g;
+            }
+        }
+        let (spectrum, _, _) = weyl_oracle::ed::jacobi(matrix).unwrap();
+        let evaluate = |name| {
+            series(&report, name)
+                .iter()
+                .rev()
+                .fold(0.0, |s, c| s * g + c.to_f64())
+        };
+        assert!((spectrum[0] / 4.0 - evaluate("e₀")).abs() < 1e-10);
+        if let Some((e, x)) = gap {
+            assert!((spectrum[1] - spectrum[0] - evaluate("Δ")).abs() < 1e-10);
+            assert_eq!(series(&report, "Δ"), [q(e, 1), q(0, 1), q(x, 1)]);
+        }
+        assert!(
+            report
+                .verdicts
+                .iter()
+                .any(|(n, v)| n == "oracle.sw_spectrum" && matches!(v, Verdict::Pass)),
+            "{:?}",
+            report.verdicts
+        );
+    }
+}
+
+#[test]
+fn declared_and_native_chain_series_agree() {
+    let solve = |field: &str| {
+        let src = format!(
+            "given Λ : periodic chain of L sites
+given T : {field} on vertices(Λ)
+given g : small parameter
+define H₀ ≔ − Σ_i Tᶻ_i
+define H ≔ H₀ + g Σ_i Tˣ_i Tˣ_{{i+1}}
+expand K ≔ SW of H around H₀ to O(g⁵)
+define e₀ ≔ ⟨vac| K |vac⟩ / L
+define ω(k) ≔ one-particle dispersion of K
+define Δ ≔ ω(0)
+"
+        );
+        let r = CompileSession::from_source("chain.weyl", src)
+            .run_pipeline()
+            .unwrap();
+        (series(&r, "e₀").to_vec(), series(&r, "Δ").to_vec())
+    };
+    let matrix = solve(
+        "space basis (up,down) roots 4 statistics 1 grades (0,0) generators (z ((1,1,1),(2,2,−1)) adjoint z, x ((1,2,1),(2,1,1)) adjoint x)",
+    );
+    assert_eq!(matrix, solve("qubit"));
+    assert_eq!(matrix.0[4], Rational::new_i64(-1, 64).unwrap());
 }

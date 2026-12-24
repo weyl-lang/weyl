@@ -1,3 +1,9 @@
+import Physlib.CondensedMatter.Crystal.PeriodicGraph
+import Physlib.CondensedMatter.Crystal.Symmetry.Basic
+import PhyslibAlpha.QuantumMechanics.AngularMomentum.SixJ
+import PhyslibAlpha.QuantumMechanics.AngularMomentum.WignerEckartNormalized
+import PhyslibAlpha.CondensedMatter.Crystal.Brillouin
+import PhyslibAlpha.CondensedMatter.Crystal.PointGroup.Basic
 import Mathlib.RingTheory.MvPolynomial.Ideal
 import Mathlib.LinearAlgebra.Matrix.Kronecker
 import Mathlib.LinearAlgebra.CliffordAlgebra.Conjugation
@@ -1988,3 +1994,90 @@ def majoranaModel : OperatorModel Mode (CliffordAlgebra Q) majoranaExchange wher
 end Majorana
 
 end WeylLib.Metatheory
+
+namespace WeylLib.Physics
+open CondensedMatter CondensedMatter.Crystal
+
+section
+variable {G F : Type*} [AddCommGroup G] [Finite F] [DecidableEq G] [DecidableEq F]
+  (bonds : List (Bond G F))
+
+theorem bond_semantics (x y : CellSite G F) :
+    (PeriodicGraph.ofBonds bonds).toSimpleGraph.Adj x y ↔
+      x ≠ y ∧ ∃ b ∈ bonds,
+        (x.label = b.source ∧ y.label = b.target ∧ y.cell = x.cell + b.displacement) ∨
+        (y.label = b.source ∧ x.label = b.target ∧ x.cell = y.cell + b.displacement) := Iff.rfl
+
+section
+variable [AddGroup.FG G] [Nonempty F]
+
+def crystalSites (G F : Type*) [AddCommGroup G] [AddGroup.FG G] [Finite F] [Nonempty F] :
+    CellSite G F ≃ (Physlib.CondensedMatter.Crystal.ofUnitCell G F).Site where
+  toFun x := ⟨x.cell,x.label⟩
+  invFun x := ⟨x.cell,x.label⟩
+  left_inv _ := rfl
+  right_inv _ := rfl
+
+def crystalGraph : Physlib.CondensedMatter.Crystal.PeriodicGraph
+    (Physlib.CondensedMatter.Crystal.ofUnitCell G F) :=
+  Physlib.CondensedMatter.Crystal.PeriodicGraph.ofBonds
+    (bonds.map fun b => ⟨b.source,b.target,b.displacement⟩).toFinset
+
+theorem crystal_adj (x y : CellSite G F) :
+    (crystalGraph bonds).toSimpleGraph.Adj (crystalSites G F x) (crystalSites G F y) ↔
+    (PeriodicGraph.ofBonds bonds).toSimpleGraph.Adj x y := by
+  simp only [crystalGraph,Physlib.CondensedMatter.Crystal.PeriodicGraph.ofBonds]
+  rw [Physlib.CondensedMatter.Crystal.PeriodicGraph.adj_graphOfBonds,bond_semantics]
+  simp only [ne_eq,Equiv.apply_eq_iff_eq,List.mem_toFinset,List.mem_map,exists_exists_and_eq_and]
+  rfl
+
+omit [DecidableEq G] [DecidableEq F] in
+def crystalSymmetry (s : CellSymmetry G F) : Physlib.CondensedMatter.Crystal.Symmetry
+    (Physlib.CondensedMatter.Crystal.ofUnitCell G F) where
+  toEquiv := (crystalSites G F).symm.trans ((MulAction.toPerm s).trans (crystalSites G F))
+  latticeAut := s.linear
+  map_vadd' := by
+    intro a x
+    change (crystalSites G F) (s • (⟨a + x.cell,x.label⟩ : CellSite G F)) =
+      s.linear a +ᵥ (crystalSites G F) (s • (⟨x.cell,x.label⟩ : CellSite G F))
+    simp [CellSymmetry.smul_def,crystalSites,Physlib.CondensedMatter.Crystal.Site.vadd_def,
+      add_assoc]
+
+end
+
+variable [TopologicalSpace G] [DiscreteTopology G]
+
+theorem momentum_sector (χ : BrillouinZone G) (s : (PeriodicGraph.ofBonds bonds).symmetries) :
+    (QuotientGroup.mk s : (PeriodicGraph.ofBonds bonds).pointGroup) ∈
+      (PeriodicGraph.ofBonds bonds).littleCoGroup χ ↔
+      ∀ a : G, χ (Multiplicative.ofAdd (s.val.linear.symm a)) = χ (Multiplicative.ofAdd a) := by
+  change s ∈ (PeriodicGraph.ofBonds bonds).littleGroup χ ↔ _
+  rw [PeriodicGraph.mem_littleGroup]
+  exact ⟨fun h a => congrArg (fun k : BrillouinZone G => k (Multiplicative.ofAdd a)) h,
+    fun h => by ext1 a; exact h a.toAdd⟩
+
+end
+
+open PhyslibAlpha.Sl2 StandardSl2Module
+
+theorem spin_response {k m : ℕ} (hkm : 0 < k + m) {j : Fin (min k m + 1)}
+    {T : StandardSl2Module ℝ k →ₗ[ℝ] StandardSl2Module ℝ m →ₗ[ℝ]
+      StandardSl2Module ℝ (k + m - 2 * (j : ℕ))} (hT : IsTensorOperator T) :
+    ∃ R : ℝ, (∀ q r s : ℕ, invForm ℝ _ (normVec _ s) (T (normVec k q) (normVec m r)) =
+      R * cgCoefficient k m j s q r) ∧ ∀ r : ℕ, r ≤ m →
+      ∑ q ∈ Finset.range (k + 1), ∑ s ∈ Finset.range (k + m - 2 * (j : ℕ) + 1),
+        (invForm ℝ _ (normVec _ s) (T (normVec k q) (normVec m r))) ^ 2 =
+          R ^ 2 * (((k + m - 2 * (j : ℕ) + 1 : ℕ) : ℝ) / ((m + 1 : ℕ) : ℝ)) := by
+  obtain ⟨R,h⟩ := hT.exists_normVec_eq hkm
+  exact ⟨R,h,fun _ hr => IsTensorOperator.sum_sq_normVec hkm R h hr⟩
+
+theorem recoupling_weight {a b c : ℕ} (hab : 0 < a + b) (hbc : 0 < b + c) (ha : 0 < a)
+    {K l : ℕ} {i : Fin (min a b + 1)} {j : Fin (min b c + 1)}
+    (hA : ValidA a b c K i) (hB : ValidB a b c K j) (hl : l ≤ a + b + c - 2 * K) :
+    recoupling hab hbc K l i j ^ 2 =
+      (((a + b - 2 * (i : ℕ) + 1 : ℕ) : ℝ) * ((b + c - 2 * (j : ℕ) + 1 : ℕ) : ℝ)) *
+        sixJ hab hbc K i j ^ 2 := by
+  rw [recoupling_eq_sixJ hab hbc ha hA hB hl,mul_pow,mul_pow,← pow_mul,
+    Nat.mul_comm _ 2,pow_mul,neg_sq,one_pow,one_pow,one_mul,Real.sq_sqrt (by positivity)]
+
+end WeylLib.Physics

@@ -21,7 +21,7 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use weyl_egraph::diagram::{
+use crate::string_diagram::{
     Diagram, Focus, Layer, Node, Obj, Origin, Proof, Rule, Signature, Step,
 };
 
@@ -462,6 +462,9 @@ pub fn check_proof(project: &LeanProject, export: &DiagramExport) -> Result<Vec<
     if let Some(error) = output.first_error() {
         return Err(error);
     }
+    if !output.success {
+        return Err("Lean failed to check the diagram proof".into());
+    }
     let axioms = output
         .axioms_of(&export.theorem)
         .ok_or("Lean did not report the axioms of the theorem")?;
@@ -474,7 +477,7 @@ pub fn check_proof(project: &LeanProject, export: &DiagramExport) -> Result<Vec<
 
 #[cfg(test)]
 mod tests {
-    use weyl_egraph::diagram::{SearchLimits, parse_diagram, parse_theory, search};
+    use crate::string_diagram::{SearchLimits, parse_diagram, parse_theory, search};
 
     use super::*;
 
@@ -492,6 +495,7 @@ mod tests {
                     &t.rhs,
                     limits,
                 )
+                .unwrap()
                 .unwrap();
                 proof
                     .proves(&theory.signature, &theory.rules, &t.rhs)

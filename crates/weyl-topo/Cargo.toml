@@ -5,13 +5,12 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+tempfile.workspace = true
 rustc-hash.workspace = true
-serde.workspace = true
-smallvec.workspace = true
 weyl-canonical = { path = "../weyl-canonical" }
 weyl-num = { path = "../weyl-num" }
+weyl-group = { path = "../weyl-group" }
 thiserror = { workspace = true }
-weyl-syntax = { path = "../weyl-syntax" }
 num-bigint.workspace = true
 num-integer.workspace = true
 num-traits.workspace = true

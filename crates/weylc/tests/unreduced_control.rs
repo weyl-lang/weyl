@@ -1,7 +1,3 @@
-//! The unreduced control of the ED oracle: HIR → TIR `MatVec` →
-//! Cranelift, against the oracle's stabilizer reduction, on the benchmark's own height
-//! `W = 2`.
-
 use std::collections::BTreeMap;
 
 use smol_str::SmolStr;
@@ -42,7 +38,7 @@ fn control(l: u32, at: &BTreeMap<SmolStr, Rational>) {
 }
 
 #[test]
-fn reduction_agrees_with_the_compiled_microscopic_hamiltonian_at_w2_l3() {
+fn reduction_agrees_with_the_full_microscopic_hamiltonian_at_w2_l3() {
     // 18 qubits. Couplings far from small: nothing perturbative is relied on.
     control(3, &point(2, (3, 10), (1, 5), (1, 10)));
     control(3, &point(1, (1, 4), (-3, 10), (1, 7)));
@@ -50,6 +46,6 @@ fn reduction_agrees_with_the_compiled_microscopic_hamiltonian_at_w2_l3() {
 
 #[test]
 #[ignore = "nightly: 24 qubits, a 128 MiB vector per Lanczos word"]
-fn reduction_agrees_with_the_compiled_microscopic_hamiltonian_at_w2_l4() {
+fn reduction_agrees_with_the_full_microscopic_hamiltonian_at_w2_l4() {
     control(4, &point(2, (1, 5), (1, 4), (-1, 8)));
 }

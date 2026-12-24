@@ -1,15 +1,15 @@
 //! Domain extension traits (`GradingGroup`, `AlgebraFamily`, `ChargeTheory`, `TopoTheory`)
-//! and built-in Phase 1 `PauliAlgebraFamily`.
 
 use std::hash::Hash;
 
 use smallvec::SmallVec;
 use smol_str::SmolStr;
-use weyl_canonical::{PauliAxis, Phase};
+use weyl_canonical::{OperatorAlgebra, PauliAxis, Phase};
+use weyl_group::FinGroup;
+use weyl_group::{AbelianDouble, AnyonId, AnyonSubgroup, AnyonTheory, FusionResult, RootOfUnity};
 use weyl_syntax::{DiagCode, Diagnostic, Span};
-use weyl_topo::{AbelianDouble, AnyonId, AnyonSubgroup, AnyonTheory, FusionResult, RootOfUnity};
 
-use crate::ty::{Herm, PauliGrade};
+use crate::ty::{CellOffset, Herm, PauliGrade, RegionClassId};
 
 /// Abelian grading group $\Gamma$ equipped with a bicharacter $\varepsilon: \Gamma \times \Gamma \to U(1)$.
 pub trait GradingGroup {
@@ -84,8 +84,13 @@ pub enum SpaceKind {
 /// Specification of a generator within an [`AlgebraFamily`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GenSpec {
-    pub name: SmolStr,
-    pub axis: PauliAxis,
+    pub period: Option<u32>,
+    pub vector_component: bool,
+    pub reps: crate::Reps,
+    pub grade: weyl_canonical::Grade,
+    /// The component a declared field is given to select this generator (`σˣ` has `x`).
+    pub component: SmolStr,
+    pub axis: Option<PauliAxis>,
     pub herm: Herm,
 }
 
@@ -97,85 +102,245 @@ pub struct Relation {
 
 /// Extensible generator algebra family.
 pub trait AlgebraFamily {
-    type Grading: GradingGroup;
-
-    fn space(&self) -> SpaceKind;
-    fn generators(&self) -> &[GenSpec];
-    fn relations(&self) -> &[Relation];
-}
-
-/// Built-in Phase 1 Pauli algebra family for qubits.
-#[derive(Debug, Clone)]
-pub struct PauliAlgebraFamily {
-    gens: Vec<GenSpec>,
-    rels: Vec<Relation>,
-}
-
-impl Default for PauliAlgebraFamily {
-    fn default() -> Self {
-        Self::new()
+    type Operator;
+    fn space(&self) -> Option<SpaceKind>;
+    fn generators(&self) -> Vec<GenSpec>;
+    fn relations(&self) -> Vec<Relation>;
+    fn canonical(&self, left: &Self::Operator, right: &Self::Operator) -> Option<Self::Operator>;
+    fn generator(&self, component: &str) -> Option<GenSpec> {
+        self.generators()
+            .into_iter()
+            .find(|g| g.component.eq_ignore_ascii_case(component))
+    }
+    fn resolve(&self, scripts: &[String]) -> Option<(GenSpec, Vec<String>)> {
+        let (component, powers) = scripts.split_first()?;
+        if let Some(spec) = self.generator(component) {
+            return Some((spec, powers.to_vec()));
+        }
+        let start = component.find(|c: char| c.is_ascii_digit())?;
+        let (name, exponent) = component.split_at(start);
+        let spec = self.generator(name)?;
+        Some((
+            spec,
+            std::iter::once(exponent.to_owned())
+                .chain(powers.iter().cloned())
+                .collect(),
+        ))
+    }
+    fn components(&self) -> Vec<SmolStr> {
+        self.generators().into_iter().map(|g| g.component).collect()
     }
 }
 
-impl PauliAlgebraFamily {
-    pub fn new() -> Self {
-        Self {
-            gens: vec![
-                GenSpec {
-                    name: SmolStr::new("σˣ"),
-                    axis: PauliAxis::X,
-                    herm: Herm::Herm,
-                },
-                GenSpec {
-                    name: SmolStr::new("σʸ"),
-                    axis: PauliAxis::Y,
-                    herm: Herm::Herm,
-                },
-                GenSpec {
-                    name: SmolStr::new("σᶻ"),
-                    axis: PauliAxis::Z,
-                    herm: Herm::Herm,
-                },
-            ],
-            rels: vec![
-                Relation {
-                    description: SmolStr::new("X² = Y² = Z² = 1"),
-                },
-                Relation {
-                    description: SmolStr::new("XY = iZ, YZ = iX, ZX = iY"),
-                },
-            ],
+impl AlgebraFamily for crate::algebra::AlgebraKind {
+    type Operator = crate::LocalOp;
+    fn space(&self) -> Option<SpaceKind> {
+        Some(match self {
+            Self::Pauli => SpaceKind::Qubit,
+            Self::Car | Self::Majorana => SpaceKind::Fermion,
+            Self::Ccr => SpaceKind::Boson(0),
+            Self::Spin(s) => SpaceKind::Spin((*s)?),
+            Self::Parafermion(n) => SpaceKind::Parafermion(*n),
+            Self::GroupQudit(_) => return None,
+        })
+    }
+    fn resolve(&self, scripts: &[String]) -> Option<(GenSpec, Vec<String>)> {
+        match self {
+            Self::Spin(_) | Self::Pauli => {
+                let Some((first, rest)) = scripts
+                    .split_first()
+                    .filter(|(s, _)| !s.starts_with(|c: char| c.is_ascii_digit()))
+                else {
+                    return Some((self.generator("z")?, scripts.to_vec()));
+                };
+                let (component, power) = first.split_at(first.chars().next()?.len_utf8());
+                let axis = weyl_canonical::SpinComponent::parse(component)?;
+                let powers = (!power.is_empty())
+                    .then(|| power.to_string())
+                    .into_iter()
+                    .chain(rest.iter().cloned())
+                    .collect();
+                Some((
+                    self.generators().into_iter().find(|g| {
+                        weyl_canonical::SpinComponent::parse(&g.component) == Some(axis)
+                    })?,
+                    powers,
+                ))
+            }
+            _ => Some((self.generator("c")?, scripts.to_vec())),
+        }
+    }
+    fn generators(&self) -> Vec<GenSpec> {
+        let spec = |c: &str, axis, herm| GenSpec {
+            period: match self {
+                Self::Parafermion(n) => Some(*n),
+                Self::Majorana | Self::Pauli => Some(2),
+                _ => None,
+            },
+            vector_component: matches!(self, Self::Spin(_) | Self::Pauli),
+            reps: match self {
+                Self::Car => crate::Reps::fermion_mode(),
+                Self::Majorana => crate::Reps::majorana_mode(),
+                Self::Ccr => crate::Reps::boson_mode(),
+                Self::Parafermion(_) => crate::Reps::parafermion_mode(),
+                Self::Spin(_) => crate::Reps::spin_mode(),
+                _ => crate::Reps::trivial(),
+            },
+            grade: if self.is_fermionic() {
+                weyl_canonical::Grade::Odd
+            } else {
+                weyl_canonical::Grade::Even
+            },
+            component: c.into(),
+            axis,
+            herm,
+        };
+        match self {
+            Self::Pauli | Self::Spin(_) => {
+                let mut v = vec![
+                    spec("x", Some(PauliAxis::X), Herm::Herm),
+                    spec("y", Some(PauliAxis::Y), Herm::Herm),
+                    spec("z", Some(PauliAxis::Z), Herm::Herm),
+                ];
+                if matches!(self, Self::Spin(_)) {
+                    v.extend([spec("+", None, Herm::Gen), spec("-", None, Herm::Gen)])
+                }
+                v
+            }
+            Self::GroupQudit(_) => vec![spec("L", None, Herm::Gen), spec("δ", None, Herm::Herm)],
+            Self::Majorana | Self::Parafermion(2) => vec![spec("c", None, Herm::Herm)],
+            _ => vec![spec("c", None, Herm::Gen)],
+        }
+    }
+    fn relations(&self) -> Vec<Relation> {
+        self.relations()
+            .iter()
+            .map(|r| Relation {
+                description: SmolStr::new(r),
+            })
+            .collect()
+    }
+    fn canonical(&self, left: &crate::LocalOp, right: &crate::LocalOp) -> Option<crate::LocalOp> {
+        use crate::{AlgebraKind, LocalOp, algebra::spins_agree};
+        use LocalOp::*;
+        match (self, left, right) {
+            (AlgebraKind::Pauli, Pauli(a), Pauli(b)) => Some(Pauli(a.mul(b))),
+            (AlgebraKind::Car, Fermi(a), Fermi(b)) => Some(Fermi(a.mul(b))),
+            (AlgebraKind::Majorana, Majorana(a), Majorana(b)) => Some(Majorana(a.mul(b))),
+            (AlgebraKind::Ccr, Bose(a), Bose(b)) => Some(Bose(a.mul(b))),
+            (AlgebraKind::Spin(_), Spin(a), Spin(b))
+                if self == &left.kind() && spins_agree(a, b) =>
+            {
+                Some(Spin(a.mul(b)))
+            }
+            (AlgebraKind::Parafermion(n), Parafermion(a), Parafermion(b))
+                if a.order() == *n && b.order() == *n =>
+            {
+                Some(Parafermion(a.mul(b)))
+            }
+            (AlgebraKind::GroupQudit(name), Qudit(a), Qudit(b))
+                if a.group == b.group && name.as_str() == a.group.name =>
+            {
+                Some(Qudit(a.mul(b)))
+            }
+            _ => None,
         }
     }
 }
 
-impl AlgebraFamily for PauliAlgebraFamily {
-    type Grading = PauliGrading;
-
-    fn space(&self) -> SpaceKind {
-        SpaceKind::Qubit
-    }
-
-    fn generators(&self) -> &[GenSpec] {
-        &self.gens
-    }
-
-    fn relations(&self) -> &[Relation] {
-        &self.rels
-    }
+/// Where a generator sits: its cell offset, its site label and the region class of the
+/// site.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiteRef {
+    pub offset: CellOffset,
+    pub label: SmolStr,
+    pub region: RegionClassId,
 }
 
 /// Extensible conserved-charge theory.
 pub trait ChargeTheory {
     type Elem: Clone + Eq + Hash;
+    type Generator;
+    type Error;
 
-    fn of_generator(&self, axis: PauliAxis, site: &str) -> Self::Elem;
+    fn dual(&self, a: &Self::Elem) -> Self::Elem;
+    /// The charge a single generator creates at `site`.
+    fn of_generator(
+        &self,
+        axis: Self::Generator,
+        site: &SiteRef,
+    ) -> Result<Self::Elem, Self::Error>;
+    /// Every channel of the charge of a product.
     fn fuse(&self, a: &Self::Elem, b: &Self::Elem) -> SmallVec<[Self::Elem; 2]>;
     fn is_trivial(&self, a: &Self::Elem) -> bool;
 }
 
+pub struct AnyonChannels<'a, T>(pub &'a T);
+
+impl<T: AnyonTheory> ChargeTheory for AnyonChannels<'_, T> {
+    type Generator = crate::AnyonCharge;
+    type Elem = crate::AnyonCharge;
+    type Error = std::convert::Infallible;
+    fn of_generator(&self, c: Self::Elem, _: &SiteRef) -> Result<Self::Elem, Self::Error> {
+        Ok(c)
+    }
+    fn fuse(&self, a: &Self::Elem, b: &Self::Elem) -> SmallVec<[Self::Elem; 2]> {
+        a.fuse_channels(self.0, b)
+    }
+    fn dual(&self, a: &Self::Elem) -> Self::Elem {
+        a.dual_in(self.0)
+    }
+    fn is_trivial(&self, a: &Self::Elem) -> bool {
+        a.is_trivial()
+    }
+}
+
+pub struct ParityCharges;
+
+impl ChargeTheory for ParityCharges {
+    type Generator = weyl_canonical::Grade;
+    type Elem = crate::reps::ParitySet;
+    type Error = std::convert::Infallible;
+    fn of_generator(&self, c: Self::Generator, _: &SiteRef) -> Result<Self::Elem, Self::Error> {
+        Ok(Self::Elem::from_grade(c))
+    }
+    fn fuse(&self, a: &Self::Elem, b: &Self::Elem) -> SmallVec<[Self::Elem; 2]> {
+        smallvec::smallvec![a.combine(*b)]
+    }
+    fn dual(&self, a: &Self::Elem) -> Self::Elem {
+        *a
+    }
+    fn is_trivial(&self, a: &Self::Elem) -> bool {
+        a.is_even()
+    }
+}
+
+pub struct CyclicCharges(pub std::num::NonZeroU32);
+
+impl ChargeTheory for CyclicCharges {
+    type Generator = u32;
+    type Elem = u32;
+    type Error = std::convert::Infallible;
+    fn of_generator(&self, c: u32, _: &SiteRef) -> Result<u32, Self::Error> {
+        Ok(c % self.0)
+    }
+    fn fuse(&self, a: &u32, b: &u32) -> SmallVec<[u32; 2]> {
+        smallvec::smallvec![((u64::from(*a) + u64::from(*b)) % u64::from(self.0.get())) as u32]
+    }
+    fn dual(&self, a: &u32) -> u32 {
+        let n = self.0.get();
+        (n - *a % n) % n
+    }
+    fn is_trivial(&self, a: &u32) -> bool {
+        a.is_multiple_of(self.0.get())
+    }
+}
+
 /// Extensible topological-order theory interface.
 pub trait TopoTheory: AnyonTheory {
+    fn from_declaration(group: &str) -> Option<Self>
+    where
+        Self: Sized;
     fn verify_axioms(&self) -> Result<(), Diagnostic>;
 }
 
@@ -227,7 +392,50 @@ impl AnyonTheory for AbelianTopoTheory {
     }
 }
 
+fn subscript_digits(text: &str) -> Option<u32> {
+    let mut n = 0u32;
+    let mut any = false;
+    for c in text.chars() {
+        let d = match c {
+            '₀'..='₉' => c as u32 - '₀' as u32,
+            '0'..='9' => c as u32 - '0' as u32,
+            '_' | '{' | '}' => continue,
+            _ => return None,
+        };
+        n = n.checked_mul(10)?.checked_add(d)?;
+        any = true;
+    }
+    any.then_some(n)
+}
+
+/// The finite abelian group `ℤ₂`, `ℤ₂ × ℤ₄`, … written inside `D(…)`.
+pub fn parse_abelian_group(text: &str) -> Option<FinGroup> {
+    let compact: String = text.split_whitespace().collect();
+    let mut group: Option<FinGroup> = None;
+    for factor in compact.split('×') {
+        let n = subscript_digits(
+            factor
+                .strip_prefix('ℤ')
+                .or_else(|| factor.strip_prefix('Z'))?,
+        )?;
+        if !(2..=64).contains(&n) {
+            return None;
+        }
+        let cyclic = FinGroup::cyclic(n);
+        group = Some(match group {
+            None => cyclic,
+            Some(g) => FinGroup::direct_product(&g, &cyclic),
+        });
+    }
+    group
+}
+
 impl TopoTheory for AbelianTopoTheory {
+    fn from_declaration(group: &str) -> Option<Self> {
+        Some(Self::new(AbelianDouble::from_group(parse_abelian_group(
+            group,
+        )?)))
+    }
     fn verify_axioms(&self) -> Result<(), Diagnostic> {
         // Verify modular ribbon identity M(a,b) = θ(a+b) / (θ(a)θ(b)) for all a, b
         for &a in self.anyons() {
@@ -266,8 +474,6 @@ pub trait ModularTheory {
     /// The monodromy `S_ab S_00 / (S_0a S_0b)` when it is a phase; `None` when braiding
     /// `a` around `b` is not a scalar multiple of the identity.
     fn monodromy_phase(&self, a: usize, b: usize) -> Option<RootOfUnity>;
-    /// Prove the defining relations (`(ST)³ = S²`, Verlinde integrality, …).
-    fn verify_modular(&self) -> Result<(), Diagnostic>;
     /// The Lagrangian algebras, each as multiplicities `K_a` over the anyons.
     fn lagrangian_algebras(&self) -> Vec<Vec<u32>>;
 
@@ -321,10 +527,6 @@ impl ModularTheory for AbelianTopoTheory {
         Some(self.mutual(self.anyons()[a], self.anyons()[b]))
     }
 
-    fn verify_modular(&self) -> Result<(), Diagnostic> {
-        self.verify_axioms()
-    }
-
     fn lagrangian_algebras(&self) -> Vec<Vec<u32>> {
         let ids = self.anyons();
         self.lagrangians()
@@ -335,158 +537,5 @@ impl ModularTheory for AbelianTopoTheory {
                     .collect()
             })
             .collect()
-    }
-}
-
-/// The quantum double `D(G)` of any finite group as a topological order of the type
-/// system.
-#[derive(Debug, Clone)]
-pub struct DoubleTopoTheory {
-    double: weyl_topo::QuantumDouble,
-}
-
-impl DoubleTopoTheory {
-    pub fn new(group: weyl_topo::FinGroup) -> Result<Self, Diagnostic> {
-        weyl_topo::QuantumDouble::new(group)
-            .map(|double| Self { double })
-            .map_err(|msg| {
-                Diagnostic::error(DiagCode::E0370, msg)
-                    .with_primary_label(Span::dummy(), "not a finite group")
-            })
-    }
-
-    pub fn inner(&self) -> &weyl_topo::QuantumDouble {
-        &self.double
-    }
-
-    /// Condensation multiplicities for an untwisted subgroup boundary.
-    pub fn boundary_multiplicities(&self, subgroup: &[u32]) -> Result<Vec<u32>, String> {
-        self.double.multiplicities(
-            subgroup,
-            &weyl_topo::Cocycle::trivial(subgroup.len() as u32),
-        )
-    }
-
-    fn as_root(&self, x: &weyl_num::Cyclotomic) -> Option<RootOfUnity> {
-        let n = self.double.n;
-        (0..n)
-            .find(|k| weyl_num::Cyclotomic::root(n, i64::from(*k)) == *x)
-            .map(|k| RootOfUnity::new(i64::from(k), n))
-    }
-}
-
-impl ModularTheory for DoubleTopoTheory {
-    fn check_lagrangian_algebra(&self, object: &[u32]) -> Result<(), String> {
-        self.double.check_modular_invariant(object)?;
-        let algebras = self.double.lagrangian_algebras()?;
-        if algebras.iter().any(|a| a.multiplicities == object) {
-            Ok(())
-        } else {
-            Err(format!(
-                "{object:?} is not among the {} enumerated Lagrangian algebras",
-                algebras.len()
-            ))
-        }
-    }
-
-    fn n_anyons(&self) -> usize {
-        self.double.n_anyons()
-    }
-
-    fn name(&self, a: usize) -> String {
-        self.double.anyon_name(a)
-    }
-
-    fn quantum_dim(&self, a: usize) -> u32 {
-        self.double.anyons[a].dim
-    }
-
-    fn fusion(&self, a: usize, b: usize, c: usize) -> u32 {
-        self.double.fusion(a, b, c).unwrap_or(0)
-    }
-
-    fn twist(&self, a: usize) -> RootOfUnity {
-        self.as_root(&self.double.t[a])
-            .expect("a topological spin of D(G) is a root of unity of order exp(G)")
-    }
-
-    fn monodromy_phase(&self, a: usize, b: usize) -> Option<RootOfUnity> {
-        let s = &self.double.s;
-        let denom = (&s[0][a] * &s[0][b]).inv()?;
-        self.as_root(&(&(&s[a][b] * &s[0][0]) * &denom))
-    }
-
-    fn verify_modular(&self) -> Result<(), Diagnostic> {
-        self.double
-            .verify_modular()
-            .and_then(|()| self.double.verify_fusion())
-            .map_err(|msg| {
-                Diagnostic::error(DiagCode::E0371, msg)
-                    .with_primary_label(Span::dummy(), "modular data inconsistent")
-            })
-    }
-
-    fn lagrangian_algebras(&self) -> Vec<Vec<u32>> {
-        self.double
-            .lagrangian_algebras()
-            .map(|algebras| algebras.into_iter().map(|l| l.multiplicities).collect())
-            .unwrap_or_default()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn non_abelian_doubles_are_topological_orders_of_the_type_system() {
-        let s3 = DoubleTopoTheory::new(weyl_topo::FinGroup::symmetric(3)).unwrap();
-        s3.verify_modular().unwrap();
-        assert_eq!(s3.n_anyons(), 8);
-        assert_eq!(s3.global_dim_sq(), 36);
-        assert!(!s3.is_abelian());
-        let mut dims: Vec<u32> = (0..8).map(|a| s3.quantum_dim(a)).collect();
-        dims.sort_unstable();
-        assert_eq!(dims, [1, 1, 2, 2, 2, 2, 3, 3]);
-        // Fusion is not single-valued: some pair has more than one outcome.
-        let outcomes = |a, b| (0..8).filter(|c| s3.fusion(a, b, *c) > 0).count();
-        assert!((0..8).any(|a| (0..8).any(|b| outcomes(a, b) > 1)));
-        // Braiding with the vacuum is trivial; braiding two non-abelian anyons is in
-        // general not a phase.
-        assert!((0..8).all(|a| s3.monodromy_phase(0, a) == Some(RootOfUnity::new(0, 1))));
-        assert!((0..8).any(|a| (0..8).any(|b| s3.monodromy_phase(a, b).is_none())));
-        // The four gapped boundaries of D(S₃), one per subgroup class of S₃.
-        let algebras = s3.lagrangian_algebras();
-        assert_eq!(algebras.len(), 4);
-        for k in &algebras {
-            // dim A = Σ K_a d_a = |G|, and only bosons condense.
-            let dim: u32 = k
-                .iter()
-                .enumerate()
-                .map(|(a, m)| m * s3.quantum_dim(a))
-                .sum();
-            assert_eq!(dim, 6);
-            assert!(
-                k.iter()
-                    .enumerate()
-                    .all(|(a, m)| *m == 0 || s3.twist(a) == RootOfUnity::new(0, 1))
-            );
-        }
-
-        // The abelian interface and the general one agree on the toric code.
-        let abelian = AbelianTopoTheory::z2();
-        let general = DoubleTopoTheory::new(weyl_topo::FinGroup::cyclic(2)).unwrap();
-        assert!(abelian.is_abelian() && general.is_abelian());
-        assert_eq!(abelian.n_anyons(), general.n_anyons());
-        assert_eq!(
-            abelian.lagrangian_algebras().len(),
-            general.lagrangian_algebras().len()
-        );
-        let twists = |t: &dyn ModularTheory| {
-            let mut v: Vec<(u32, u32)> = (0..4).map(|a| (t.twist(a).num, t.twist(a).den)).collect();
-            v.sort_unstable();
-            v
-        };
-        assert_eq!(twists(&abelian), twists(&general));
     }
 }

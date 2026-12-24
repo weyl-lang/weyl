@@ -80,6 +80,112 @@ theorem character_formula [DecidablePred (· ∈ H)] (a t : G) :
 
 open BoundaryLattice WeylLib WeylLib.Ribbon
 
+section DiskEndpoints
+variable {I : Type} [Fintype I] [DecidableEq I] (σ : Equiv.Perm I)
+  (cycle : ∀ i j : I, ∃ n : ℕ, σ^[n] j = i) (i : I)
+
+local notation "V" => Disk.sector σ H ω i
+local notation "L" => realize (Disk.radial σ i) H ω
+local notation "B" => ofSpace (DoubleModule.channels H ω c)
+
+def lowAction : (V).comap L →ₗ[ℂ] V :=
+  ((L).comp ((V).comap L).subtype).codRestrict V (fun x => x.property)
+
+include c cycle cosets in
+theorem sector_image : V = (channelSpace H ω).map L :=
+  (Disk.sector_eq σ H cycle rep cosets ω c i).trans
+    (absorbed_eq (Disk.radial σ i) H ω c rep cosets)
+
+def diskChannels : (B).carrier ≃ₗ[ℂ] V := by
+  let f : channelSpace H ω →ₗ[ℂ] V :=
+    ((L).comp (channelSpace H ω).subtype).codRestrict V (fun x => by
+      rw [sector_image H ω c rep cosets σ cycle i]
+      exact ⟨x,x.property,rfl⟩)
+  refine LinearEquiv.ofBijective f ⟨?_,?_⟩
+  · apply LinearMap.ker_eq_bot.mp
+    apply bot_unique
+    intro x hx
+    change f x = 0 at hx
+    change x = 0
+    apply Subtype.ext
+    exact realize_faithful (Disk.radial σ i) H ω c (Disk.end_face σ i) _
+      ((channel_complete H ω c _).mp x.property).1 (congrArg Subtype.val hx)
+  · intro y
+    have h := (show V ≤ (channelSpace H ω).map L from
+      (sector_image H ω c rep cosets σ cycle i).le) y.property
+    obtain ⟨x,hx,e⟩ := h
+    exact ⟨⟨x,hx⟩,Subtype.ext e⟩
+
+def endpointQuotient :
+    ((V).comap L ⧸ LinearMap.ker (lowAction H ω σ i)) ≃ₗ[ℂ] (boundary H ω c norm).X.carrier :=
+  (LinearMap.quotKerEquivOfSurjective (lowAction H ω σ i) (by
+    intro y
+    obtain ⟨x,rfl⟩ := (diskChannels H ω c rep cosets σ cycle i).surjective y
+    exact ⟨⟨x.val,(diskChannels H ω c rep cosets σ cycle i x).property⟩,rfl⟩)).trans
+      (diskChannels H ω c rep cosets σ cycle i).symm
+
+def diskHom (S : DoubleRep G) : Submodule ℂ (S.carrier →ₗ[ℂ] V) where
+  carrier := {f | ∀ a t x, (f (S.data.act t (S.data.grade a x))).val =
+    (terminalOp (Disk.radial σ i) H ω i a t).mulVec (f x).val}
+  zero_mem' := by intros a t x; simp
+  add_mem' := by
+    intro f g hf hg a t x
+    simp only [LinearMap.add_apply,Submodule.coe_add,Matrix.mulVec_add,hf a t x,hg a t x]
+  smul_mem' := by
+    intro z f hf a t x
+    simp only [LinearMap.smul_apply,Submodule.coe_smul_of_tower,Matrix.mulVec_smul,hf a t x]
+
+theorem disk_iff (S : DoubleRep G) (f : S.carrier →ₗ[ℂ] (B).carrier) :
+    (diskChannels H ω c rep cosets σ cycle i).toLinearMap.comp f ∈ diskHom H ω σ i S ↔
+      f ∈ maps S B := by
+  let e := diskChannels H ω c rep cosets σ cycle i
+  have key (a t : G) (x : S.carrier) :
+      (terminalOp (Disk.radial σ i) H ω i a t).mulVec (e (f x)).val =
+        (e ((B).data.act t ((B).data.grade a (f x)))).val :=
+    intertwine (Disk.radial σ i) H ω c (Disk.end_face σ i) a t _ (f x).property
+  change (∀ a t x, (e (f (S.data.act t (S.data.grade a x)))).val =
+    (terminalOp (Disk.radial σ i) H ω i a t).mulVec (e (f x)).val) ↔ _
+  simp only [key,Subtype.val_inj,e.injective.eq_iff]
+  constructor
+  · intro h
+    constructor
+    · intro a x
+      simpa only [S.data.identity _ (S.mem _),(B).data.identity _ ((B).mem _)] using h a 1 x
+    · intro t x
+      have eq := Finset.sum_congr (s₁ := Finset.univ) rfl (fun a _ => h a t x)
+      rwa [← map_sum,← map_sum,← map_sum,S.data.total x (S.mem x),(B).data.total _ ((B).mem _)] at eq
+  · rintro ⟨p,q⟩ a t x
+    rw [q,p]
+
+include cycle cosets in
+theorem disk_multiplicity (S : DoubleRep G) :
+    Module.finrank ℂ (diskHom H ω σ i S) =
+      Module.finrank ℂ (S ⟶ (boundary H ω c norm).X) := by
+  let e := diskChannels H ω c rep cosets σ cycle i
+  let T : (S.carrier →ₗ[ℂ] (B).carrier) ≃ₗ[ℂ] (S.carrier →ₗ[ℂ] V) :=
+    LinearEquiv.arrowCongr (LinearEquiv.refl ℂ S.carrier) e
+  have eq : (maps S B).map T.toLinearMap = diskHom H ω σ i S := by
+    ext y
+    obtain ⟨f,rfl⟩ := T.surjective y
+    have h := disk_iff H ω c rep cosets σ cycle i S f
+    constructor
+    · rintro ⟨g,hg,he⟩
+      exact h.mpr (T.injective he ▸ hg)
+    · exact fun hf => ⟨f,h.mp hf,rfl⟩
+  rw [← eq]
+  exact (T.submoduleMap (maps S B)).finrank_eq.symm
+
+include c cycle cosets norm in
+theorem disk_lagrangian :
+    let F := (inferInstance : FusionCategory (DoubleRep G))
+    (∑ j, (Module.finrank ℂ (diskHom H ω σ i (F.representative j)) : ℝ) *
+      F.fpdim (F.representative j)) ^ 2 = ∑ j, F.fpdim (F.representative j) ^ 2 := by
+  simp only [disk_multiplicity H ω c norm rep cosets σ cycle i]
+  rw [← FusionCategory.dim_by_channels inferInstance]
+  exact (boundary H ω c norm).maximal
+
+end DiskEndpoints
+
 theorem disk_character {I : Type} [Fintype I] [DecidableEq I]
     (σ : Equiv.Perm I) (cycle : ∀ i j : I, ∃ n : ℕ, σ^[n] j = i) (i : I) (a t : G) :
     character (boundary H ω c norm).X a t = Disk.response σ H cycle rep cosets ω c i a t := by

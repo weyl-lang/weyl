@@ -218,7 +218,6 @@ impl Kernels {
                     file.attribute(&group, "error", &map.err.to_string())?;
                     file.attribute(&group, "inputs", &map.inputs.join(","))?;
                 }
-                TirKernel::Tensor(_) => {}
             }
         }
         file.close()

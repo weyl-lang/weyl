@@ -1,9 +1,9 @@
 //! Normalized bar cochains and integral Smith reduction, with explicit basis maps.
 use super::Cocycle;
-use crate::group::FinGroup;
 use num_bigint::BigInt;
 use num_integer::Integer;
 use num_traits::{One, Signed, ToPrimitive, Zero};
+use weyl_group::group::FinGroup;
 
 type Matrix = Vec<Vec<BigInt>>;
 
@@ -763,6 +763,32 @@ impl GroupCohomology {
         }
         Ok(())
     }
+    pub fn equivalence_witness(
+        &self,
+        a: &NCocycle,
+        b: &NCocycle,
+    ) -> Result<Option<NCocycle>, String> {
+        if !self.are_cohomologous(a, b)? {
+            return Ok(None);
+        }
+        let den = u64::from(a.den).lcm(&u64::from(b.den));
+        let values = a.values.iter().zip(&b.values).map(|(&x, &y)| {
+            ((u64::from(x) * (den / u64::from(a.den)) + den
+                - u64::from(y) * (den / u64::from(b.den)))
+                % den) as u32
+        });
+        let den = u32::try_from(den).map_err(|_| "phase denominator exceeds u32")?;
+        primitive(
+            &self.group,
+            &NCocycle {
+                order: a.order,
+                degree: a.degree,
+                den,
+                values: values.collect(),
+            },
+        )
+    }
+
     pub fn are_cohomologous(&self, a: &NCocycle, b: &NCocycle) -> Result<bool, String> {
         Ok(self.class_of(a)? == self.class_of(b)?)
     }
@@ -780,13 +806,20 @@ pub fn trivializes_on_subgroup(
         return Err("expected a sorted subgroup containing identity 0".into());
     }
     let g = group.subgroup(subgroup);
-    let w = omega.restrict(subgroup);
+    primitive(&g, &omega.restrict(subgroup))
+}
+
+fn primitive(g: &FinGroup, w: &NCocycle) -> Result<Option<NCocycle>, String> {
+    let degree = w
+        .degree
+        .checked_sub(1)
+        .ok_or("degree zero has no primitive")?;
     if w.values.iter().all(|&v| v == 0) {
-        return Ok(Some(NCocycle::trivial(g.order, 2)));
+        return Ok(Some(NCocycle::trivial(g.order, degree)));
     }
     let m = g.order as usize - 1;
     let cols = m
-        .checked_pow(2)
+        .checked_pow(degree as u32)
         .ok_or("bar resolution exceeds address space")?;
     let rows = cols
         .checked_mul(m)
@@ -794,10 +827,10 @@ pub fn trivializes_on_subgroup(
     if cols.checked_mul(rows).is_none_or(|x| x > 20_000_000) {
         return Err("bar resolution exceeds the 20 million entry budget".into());
     }
-    let rhs = tuples(g.order - 1, 3)
+    let rhs = tuples(g.order - 1, w.degree)
         .map(|a| BigInt::from(w.value(&a.iter().map(|x| x + 1).collect::<Vec<_>>())))
         .collect();
-    let s = smith(bar(&g, 2), cols, rhs);
+    let s = smith(bar(g, degree), cols, rhs);
     if s.rhs
         .iter()
         .skip(s.d.len())
@@ -814,9 +847,9 @@ pub fn trivializes_on_subgroup(
             .zip(&s.rhs)
             .map(|(d, r)| r * (&den / (d * w.den)))
             .collect();
-    let mut psi = NCocycle::trivial(g.order, 2);
+    let mut psi = NCocycle::trivial(g.order, degree);
     psi.den = den_u32;
-    for a in tuples(g.order - 1, 2) {
+    for a in tuples(g.order - 1, degree) {
         let i = index(&a, g.order - 1);
         let full: Vec<_> = a.iter().map(|x| x + 1).collect();
         psi.values[index(&full, g.order)] = s.v[i]
@@ -837,7 +870,7 @@ pub fn trivializes_on_subgroup(
             }
         }
     }
-    if !psi.coboundary(&g).same_phases(&w) {
+    if !psi.coboundary(g).same_phases(w) {
         return Err("boundary witness failed coboundary identity".into());
     }
     Ok(Some(psi))

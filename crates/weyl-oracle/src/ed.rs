@@ -12,12 +12,9 @@
 //! order of perturbation theory and a few dozen steps reach the roundoff floor. All of it
 //! is generic over [`Real`]: `f64`, or double-double for high-order residuals.
 
-#[path = "lanczos_gpu.rs"]
-mod lanczos_gpu;
 use rayon::prelude::*;
 use std::any::TypeId;
 use std::collections::BTreeMap;
-use std::sync::{Mutex, OnceLock};
 
 use smol_str::SmolStr;
 use weyl_num::Rational;
@@ -632,9 +629,6 @@ fn scale<R: Real>(v: &mut [R], c: R) {
 /// A symmetric linear operator the Lanczos iteration can apply.
 pub trait LinOp<R: Real>: Sync {
     fn dim(&self) -> usize;
-    fn momentum_block(&self) -> Option<&BlockHamiltonian<'_, R>> {
-        None
-    }
     /// `H · v`.
     fn apply(&self, v: &[R]) -> Vec<R>;
 }
@@ -899,7 +893,6 @@ impl MomentumProjector {
 /// makes reorthogonalized double-double Lanczos affordable at `L = 12`.
 #[derive(Debug, Clone)]
 pub struct MomentumBasis {
-    gpu_basis: OnceLock<Option<(wgpu::Buffer, wgpu::Buffer)>>,
     momentum: Momentum,
     /// The smallest state of each compatible orbit.
     reps: Vec<u32>,
@@ -984,7 +977,6 @@ impl MomentumBasis {
             lengths.push(length as u8);
         }
         Ok(Self {
-            gpu_basis: Default::default(),
             momentum,
             reps,
             lengths,
@@ -1038,8 +1030,6 @@ impl MomentumBasis {
 
 /// The Hamiltonian of one momentum block of a sector at one parameter point.
 pub struct BlockHamiltonian<'a, R> {
-    device_matrix: OnceLock<Option<lanczos_gpu::Matrix>>,
-    standalone: OnceLock<Option<Mutex<lanczos_gpu::Krylov>>>,
     basis: &'a MomentumBasis,
     diag: Vec<R>,
     /// Off-diagonal flips grouped by equal coefficient `c`.
@@ -1079,8 +1069,6 @@ impl<'a, R: Real> BlockHamiltonian<'a, R> {
         }
         let flip_groups = group_flips(&terms.flips);
         Ok(Self {
-            device_matrix: Default::default(),
-            standalone: Default::default(),
             basis,
             diag,
             flip_groups,
@@ -1102,42 +1090,14 @@ struct BlockApply<'a, R, V> {
     v_scaled: V,
 }
 
+/// One row range of the block. With `PI` an index entry carries the sign of its orbit
+/// position in [`ODD_BIT`]; at zero momentum an entry is the bare index.
 #[inline(always)]
-fn block_apply_zero_impl<R: Real>(out: &mut [R], start: usize, ctx: BlockApply<'_, R, &[R]>) {
-    let b = ctx.b;
-    let diag = ctx.diag;
-    let flip_groups = ctx.flip_groups;
-    let max_len = ctx.max_len;
-    let rel_root_lut = ctx.rel_root_lut;
-    let v = ctx.v;
-    let v_scaled = ctx.v_scaled;
-    let reps = &b.reps;
-    let index = &b.index;
-    let lengths = &b.lengths;
-    for (local, slot) in out.iter_mut().enumerate() {
-        let i = start + local;
-        let s = reps[i] as usize;
-        let mut off = R::ZERO;
-        for (c, masks) in flip_groups {
-            let mut sum = R::ZERO;
-            for &u in masks {
-                let j = index[s ^ u];
-                if j != NONE {
-                    sum = sum + v_scaled[j as usize];
-                }
-            }
-            off = off + *c * sum;
-        }
-        let len_i = lengths[i];
-        if len_i != max_len {
-            off = off * rel_root_lut[len_i as usize];
-        }
-        *slot = diag[i] * v[i] + off;
-    }
-}
-
-#[inline(always)]
-fn block_apply_pi_impl<R: Real>(out: &mut [R], start: usize, ctx: BlockApply<'_, R, &[R]>) {
+fn block_apply_impl<R: Real, const PI: bool>(
+    out: &mut [R],
+    start: usize,
+    ctx: BlockApply<'_, R, &[R]>,
+) {
     let b = ctx.b;
     let diag = ctx.diag;
     let flip_groups = ctx.flip_groups;
@@ -1157,8 +1117,9 @@ fn block_apply_pi_impl<R: Real>(out: &mut [R], start: usize, ctx: BlockApply<'_,
             for &u in masks {
                 let entry = index[s ^ u];
                 if entry != NONE {
-                    let x = v_scaled[(entry & INDEX_MASK) as usize];
-                    sum = if (entry & ODD_BIT) != 0 {
+                    let j = if PI { entry & INDEX_MASK } else { entry };
+                    let x = v_scaled[j as usize];
+                    sum = if PI && (entry & ODD_BIT) != 0 {
                         sum - x
                     } else {
                         sum + x
@@ -1177,14 +1138,12 @@ fn block_apply_pi_impl<R: Real>(out: &mut [R], start: usize, ctx: BlockApply<'_,
 
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 #[target_feature(enable = "fma")]
-unsafe fn block_apply_zero_fma<R: Real>(out: &mut [R], start: usize, ctx: BlockApply<'_, R, &[R]>) {
-    block_apply_zero_impl(out, start, ctx);
-}
-
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-#[target_feature(enable = "fma")]
-unsafe fn block_apply_pi_fma<R: Real>(out: &mut [R], start: usize, ctx: BlockApply<'_, R, &[R]>) {
-    block_apply_pi_impl(out, start, ctx);
+unsafe fn block_apply_fma<R: Real, const PI: bool>(
+    out: &mut [R],
+    start: usize,
+    ctx: BlockApply<'_, R, &[R]>,
+) {
+    block_apply_impl::<R, PI>(out, start, ctx);
 }
 
 #[inline(always)]
@@ -1355,156 +1314,9 @@ mod avx512_dd {
         }
     }
 
+    /// The same rows as [`super::block_apply_impl`], eight at a time.
     #[target_feature(enable = "avx512f,avx512vl,fma")]
-    pub(super) unsafe fn block_apply_zero(
-        out: &mut [Dd],
-        start: usize,
-        ctx: BlockApply<'_, Dd, (&[f64], &[f64])>,
-    ) {
-        unsafe {
-            let b = ctx.b;
-            let diag = ctx.diag;
-            let flip_groups = ctx.flip_groups;
-            let max_len = ctx.max_len;
-            let rel_root_lut = ctx.rel_root_lut;
-            let v = ctx.v;
-            let (v_hi, v_lo) = ctx.v_scaled;
-            let reps = b.reps.as_ptr();
-            let index = b.index.as_ptr();
-            let lengths = &b.lengths;
-            let v_hi_ptr = v_hi.as_ptr();
-            let v_lo_ptr = v_lo.as_ptr();
-            let zero = _mm512_setzero_pd();
-            let none_v = _mm256_set1_epi32(NONE as i32);
-
-            let full = out.len() & !7;
-            let mut local = 0usize;
-            while local < full {
-                let i = start + local;
-                let s0 = *reps.add(i) as usize;
-                let s1 = *reps.add(i + 1) as usize;
-                let s2 = *reps.add(i + 2) as usize;
-                let s3 = *reps.add(i + 3) as usize;
-                let s4 = *reps.add(i + 4) as usize;
-                let s5 = *reps.add(i + 5) as usize;
-                let s6 = *reps.add(i + 6) as usize;
-                let s7 = *reps.add(i + 7) as usize;
-
-                let mut off_hi = zero;
-                let mut off_lo = zero;
-                if local + 8 < full {
-                    let ni = i + 8;
-                    let ns0 = *reps.add(ni) as usize;
-                    let ns1 = *reps.add(ni + 1) as usize;
-                    let ns2 = *reps.add(ni + 2) as usize;
-                    let ns3 = *reps.add(ni + 3) as usize;
-                    let ns4 = *reps.add(ni + 4) as usize;
-                    let ns5 = *reps.add(ni + 5) as usize;
-                    let ns6 = *reps.add(ni + 6) as usize;
-                    let ns7 = *reps.add(ni + 7) as usize;
-                    if let Some((_, first_masks)) = flip_groups.first()
-                        && let Some(&u0) = first_masks.first()
-                    {
-                        _mm_prefetch(index.add(ns0 ^ u0).cast::<i8>(), _MM_HINT_T0);
-                        _mm_prefetch(index.add(ns1 ^ u0).cast::<i8>(), _MM_HINT_T0);
-                        _mm_prefetch(index.add(ns2 ^ u0).cast::<i8>(), _MM_HINT_T0);
-                        _mm_prefetch(index.add(ns3 ^ u0).cast::<i8>(), _MM_HINT_T0);
-                        _mm_prefetch(index.add(ns4 ^ u0).cast::<i8>(), _MM_HINT_T0);
-                        _mm_prefetch(index.add(ns5 ^ u0).cast::<i8>(), _MM_HINT_T0);
-                        _mm_prefetch(index.add(ns6 ^ u0).cast::<i8>(), _MM_HINT_T0);
-                        _mm_prefetch(index.add(ns7 ^ u0).cast::<i8>(), _MM_HINT_T0);
-                    }
-                }
-                for (c, masks) in flip_groups {
-                    let mut sum_hi = zero;
-                    let mut sum_lo = zero;
-                    for &u in masks {
-                        let j0 = *index.add(s0 ^ u) as i32;
-                        let j1 = *index.add(s1 ^ u) as i32;
-                        let j2 = *index.add(s2 ^ u) as i32;
-                        let j3 = *index.add(s3 ^ u) as i32;
-                        let j4 = *index.add(s4 ^ u) as i32;
-                        let j5 = *index.add(s5 ^ u) as i32;
-                        let j6 = *index.add(s6 ^ u) as i32;
-                        let j7 = *index.add(s7 ^ u) as i32;
-                        let jv = _mm256_setr_epi32(j0, j1, j2, j3, j4, j5, j6, j7);
-                        let mask = _mm256_cmpneq_epi32_mask(jv, none_v);
-                        if mask == 0 {
-                            continue;
-                        }
-                        let x_hi = _mm512_mask_i32gather_pd::<8>(zero, mask, jv, v_hi_ptr.cast());
-                        let x_lo = _mm512_mask_i32gather_pd::<8>(zero, mask, jv, v_lo_ptr.cast());
-                        (sum_hi, sum_lo) = dd_add(sum_hi, sum_lo, x_hi, x_lo);
-                    }
-                    let c_hi = _mm512_set1_pd(c.hi);
-                    let c_lo = _mm512_set1_pd(c.lo);
-                    let (p_hi, p_lo) = dd_mul(sum_hi, sum_lo, c_hi, c_lo);
-                    (off_hi, off_lo) = dd_add(off_hi, off_lo, p_hi, p_lo);
-                }
-
-                if lengths[i..i + 8].iter().any(|&l| l != max_len) {
-                    let r_hi = _mm512_setr_pd(
-                        rel_root_lut[lengths[i] as usize].hi,
-                        rel_root_lut[lengths[i + 1] as usize].hi,
-                        rel_root_lut[lengths[i + 2] as usize].hi,
-                        rel_root_lut[lengths[i + 3] as usize].hi,
-                        rel_root_lut[lengths[i + 4] as usize].hi,
-                        rel_root_lut[lengths[i + 5] as usize].hi,
-                        rel_root_lut[lengths[i + 6] as usize].hi,
-                        rel_root_lut[lengths[i + 7] as usize].hi,
-                    );
-                    let r_lo = _mm512_setr_pd(
-                        rel_root_lut[lengths[i] as usize].lo,
-                        rel_root_lut[lengths[i + 1] as usize].lo,
-                        rel_root_lut[lengths[i + 2] as usize].lo,
-                        rel_root_lut[lengths[i + 3] as usize].lo,
-                        rel_root_lut[lengths[i + 4] as usize].lo,
-                        rel_root_lut[lengths[i + 5] as usize].lo,
-                        rel_root_lut[lengths[i + 6] as usize].lo,
-                        rel_root_lut[lengths[i + 7] as usize].lo,
-                    );
-                    (off_hi, off_lo) = dd_mul(off_hi, off_lo, r_hi, r_lo);
-                }
-
-                let (d_hi, d_lo) = load_8_dd(diag.as_ptr().add(i));
-                let (vi_hi, vi_lo) = load_8_dd(v.as_ptr().add(i));
-                let (dv_hi, dv_lo) = dd_mul(d_hi, d_lo, vi_hi, vi_lo);
-                let (res_hi, res_lo) = dd_add(dv_hi, dv_lo, off_hi, off_lo);
-                store_8_dd(out.as_mut_ptr().add(local), res_hi, res_lo);
-                local += 8;
-            }
-
-            // Scalar tail (< 8 elements).
-            for (local, slot) in out.iter_mut().enumerate().skip(full) {
-                let i = start + local;
-                let s = b.reps[i] as usize;
-                let mut off = Dd::ZERO;
-                for (c, masks) in flip_groups {
-                    let mut sum = Dd::ZERO;
-                    for &u in masks {
-                        let j = b.index[s ^ u];
-                        if j != NONE {
-                            let ju = j as usize;
-                            sum = sum
-                                + Dd {
-                                    hi: v_hi[ju],
-                                    lo: v_lo[ju],
-                                };
-                        }
-                    }
-                    off = off + *c * sum;
-                }
-                let len_i = lengths[i];
-                if len_i != max_len {
-                    off = off * rel_root_lut[len_i as usize];
-                }
-                *slot = diag[i] * v[i] + off;
-            }
-        }
-    }
-
-    #[target_feature(enable = "avx512f,avx512vl,fma")]
-    pub(super) unsafe fn block_apply_pi(
+    pub(super) unsafe fn block_apply<const PI: bool>(
         out: &mut [Dd],
         start: usize,
         ctx: BlockApply<'_, Dd, (&[f64], &[f64])>,
@@ -1583,15 +1395,21 @@ mod avx512_dd {
                         if mask == 0 {
                             continue;
                         }
-                        let idx_v = _mm256_and_si256(jv, idx_mask_v);
-                        let sign_mask = _mm256_test_epi32_mask(jv, odd_v) & mask;
+                        let idx_v = if PI {
+                            _mm256_and_si256(jv, idx_mask_v)
+                        } else {
+                            jv
+                        };
                         let mut x_hi =
                             _mm512_mask_i32gather_pd::<8>(zero, mask, idx_v, v_hi_ptr.cast());
                         let mut x_lo =
                             _mm512_mask_i32gather_pd::<8>(zero, mask, idx_v, v_lo_ptr.cast());
-                        if sign_mask != 0 {
-                            x_hi = _mm512_mask_xor_pd(x_hi, sign_mask, x_hi, neg_zero);
-                            x_lo = _mm512_mask_xor_pd(x_lo, sign_mask, x_lo, neg_zero);
+                        if PI {
+                            let sign_mask = _mm256_test_epi32_mask(jv, odd_v) & mask;
+                            if sign_mask != 0 {
+                                x_hi = _mm512_mask_xor_pd(x_hi, sign_mask, x_hi, neg_zero);
+                                x_lo = _mm512_mask_xor_pd(x_lo, sign_mask, x_lo, neg_zero);
+                            }
                         }
                         (sum_hi, sum_lo) = dd_add(sum_hi, sum_lo, x_hi, x_lo);
                     }
@@ -1642,12 +1460,12 @@ mod avx512_dd {
                     for &u in masks {
                         let entry = b.index[s ^ u];
                         if entry != NONE {
-                            let ju = (entry & INDEX_MASK) as usize;
+                            let ju = if PI { entry & INDEX_MASK } else { entry } as usize;
                             let x = Dd {
                                 hi: v_hi[ju],
                                 lo: v_lo[ju],
                             };
-                            sum = if (entry & ODD_BIT) != 0 {
+                            sum = if PI && (entry & ODD_BIT) != 0 {
                                 sum - x
                             } else {
                                 sum + x
@@ -1678,9 +1496,6 @@ thread_local! {
 }
 
 impl<R: Real> LinOp<R> for BlockHamiltonian<'_, R> {
-    fn momentum_block(&self) -> Option<&BlockHamiltonian<'_, R>> {
-        Some(self)
-    }
     fn dim(&self) -> usize {
         self.diag.len()
     }
@@ -1692,21 +1507,6 @@ impl<R: Real> LinOp<R> for BlockHamiltonian<'_, R> {
     /// If `v.len()` differs from `self.dim()`.
     fn apply(&self, v: &[R]) -> Vec<R> {
         assert_eq!(v.len(), self.dim(), "input length");
-        // Isolated host-vector calls also pay for both full-vector transfers.
-        if v.len() >= PAR_MIN
-            && let Some(work) = self
-                .standalone
-                .get_or_init(|| lanczos_gpu::Krylov::new(self, v, 1).map(Mutex::new))
-            && let Ok(mut work) = work.lock()
-            && let Some(y) = work.apply(v)
-        {
-            return y;
-        }
-        self.apply_cpu(v)
-    }
-}
-impl<R: Real> BlockHamiltonian<'_, R> {
-    fn apply_cpu(&self, v: &[R]) -> Vec<R> {
         let b = self.basis;
         let n = v.len();
 
@@ -1767,9 +1567,9 @@ impl<R: Real> BlockHamiltonian<'_, R> {
             };
             let apply = |part: &mut [Dd], start| unsafe {
                 if b.momentum == Momentum::Zero {
-                    avx512_dd::block_apply_zero(part, start, ctx);
+                    avx512_dd::block_apply::<false>(part, start, ctx);
                 } else {
-                    avx512_dd::block_apply_pi(part, start, ctx);
+                    avx512_dd::block_apply::<true>(part, start, ctx);
                 }
             };
             if n < PAR_MIN_DD {
@@ -1839,26 +1639,23 @@ impl<R: Real> BlockHamiltonian<'_, R> {
             v_scaled: v_scaled.as_slice(),
         };
         let run_part = |part: &mut [R], start: usize| {
-            if b.momentum == Momentum::Zero {
-                #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-                if use_fma {
-                    // SAFETY: runtime feature check verified FMA support.
-                    unsafe {
-                        block_apply_zero_fma(part, start, ctx);
+            let zero = b.momentum == Momentum::Zero;
+            #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+            if use_fma {
+                // SAFETY: runtime feature check verified FMA support.
+                unsafe {
+                    if zero {
+                        block_apply_fma::<R, false>(part, start, ctx);
+                    } else {
+                        block_apply_fma::<R, true>(part, start, ctx);
                     }
-                    return;
                 }
-                block_apply_zero_impl(part, start, ctx);
+                return;
+            }
+            if zero {
+                block_apply_impl::<R, false>(part, start, ctx);
             } else {
-                #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-                if use_fma {
-                    // SAFETY: runtime feature check verified FMA support.
-                    unsafe {
-                        block_apply_pi_fma(part, start, ctx);
-                    }
-                    return;
-                }
-                block_apply_pi_impl(part, start, ctx);
+                block_apply_impl::<R, true>(part, start, ctx);
             }
         };
 
@@ -1874,8 +1671,8 @@ impl<R: Real> BlockHamiltonian<'_, R> {
     }
 }
 
-pub(crate) type JacobiResult<R> = (Vec<R>, Vec<Vec<R>>, f64);
-pub(crate) fn jacobi<R: Real>(mut a: Vec<Vec<R>>) -> Result<JacobiResult<R>, String> {
+pub type JacobiResult<R> = (Vec<R>, Vec<Vec<R>>, f64);
+pub fn jacobi<R: Real>(mut a: Vec<Vec<R>>) -> Result<JacobiResult<R>, String> {
     let n = a.len();
     let mut v: Vec<Vec<R>> = (0..n)
         .map(|i| {
@@ -2135,7 +1932,6 @@ pub fn lowest_eigenvalue<R: Real>(
 pub(crate) struct LanczosTiming {
     pub matvec: std::time::Duration,
     pub reorthogonalize: std::time::Duration,
-    pub gpu_iteration: std::time::Duration,
 }
 
 pub(crate) fn lowest_eigenvalue_timed<R: Real>(
@@ -2171,27 +1967,8 @@ pub(crate) fn lowest_eigenvalue_timed<R: Real>(
     let mut beta: Vec<R> = Vec::new();
     let mut best: Option<Eigenvalue<R>> = None;
     let limit = opts.max_iterations.min(opts.max_vectors).max(1);
-    let mut gpu = h
-        .momentum_block()
-        .filter(|_| projector.is_none())
-        .and_then(|block| lanczos_gpu::Krylov::new(block, &v, limit));
-    let initial = gpu.as_ref().map(|_| v.clone());
-    let mut m = 0;
-    while m < limit {
-        m += 1;
-        let (a, b) = if let Some(resident) = gpu.as_mut() {
-            let tick = std::time::Instant::now();
-            let Some(values) = resident.step(m, limit) else {
-                gpu = None;
-                v = initial.as_ref().unwrap().clone();
-                alpha.clear();
-                beta.clear();
-                m = 0;
-                continue;
-            };
-            timing.gpu_iteration += tick.elapsed();
-            values
-        } else {
+    for m in 1..=limit {
+        let (a, b) = {
             let tick = std::time::Instant::now();
             let mut w = h.apply(&v);
             timing.matvec += tick.elapsed();
@@ -2305,9 +2082,7 @@ pub(crate) fn lowest_eigenvalue_timed<R: Real>(
             break;
         }
         beta.push(b);
-        if gpu.is_none() {
-            scale(&mut v, R::ONE / b);
-        }
+        scale(&mut v, R::ONE / b);
     }
     best.ok_or_else(|| "no Lanczos step was taken".to_string())
 }
@@ -2399,8 +2174,6 @@ mod tests {
             flips: Vec::new(),
         };
         let block = BlockHamiltonian {
-            device_matrix: Default::default(),
-            standalone: Default::default(),
             basis: &basis,
             diag: vec![1.0; basis.dim()],
             flip_groups: Vec::new(),

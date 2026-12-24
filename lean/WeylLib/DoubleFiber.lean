@@ -9,19 +9,6 @@ noncomputable section
 variable {G : Type} [Group G] [Fintype G] [DecidableEq G]
   (X Y : DoubleRep G)
 
-def regMaps : (reg G ⟶ X) ≃ₗ[ℂ] X.data.fromRegular where
-  toFun f := ⟨lin f,fun x => X.mem (lin f x),f.property⟩
-  invFun f := ⟨f.val,f.property.2⟩
-  left_inv _ := rfl
-  right_inv _ := rfl
-  map_add' _ _ := rfl
-  map_smul' _ _ := rfl
-
-def value : (reg G ⟶ X) ≃ₗ[ℂ] X.carrier :=
-  (X.regMaps.trans X.data.evaluation).trans
-    (LinearEquiv.ofBijective X.data.space.subtype
-      ⟨Subtype.val_injective,fun x => ⟨⟨x,X.mem x⟩,rfl⟩⟩)
-
 theorem value_comp {X Y : DoubleRep G} (x : reg G ⟶ X) (f : X ⟶ Y) :
     Y.value (x ≫ f) = lin f (X.value x) := rfl
 

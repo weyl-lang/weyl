@@ -1,5 +1,6 @@
 //! The Lean proof-search tools of the sandbox protocol:
-//! `lean_goal_state`, `lean_apply_tactic`, `lean_search_lemma` and `lean_check`.
+//! `lean_goal_state`, `lean_apply_tactic`, `lean_search_lemma` and `lean_check`, and the
+//! check of a pCUT selection rule, `lean_selection_rule`.
 //!
 //! A proof session is opened on a claim of a theorem the first time a tool names it. The
 //! `falsify` clause runs first: a refuted theorem gets no session. The caller can read
@@ -20,6 +21,185 @@ pub const LEAN_TOOLS: [&str; 4] = [
     "lean_search_lemma",
     "lean_check",
 ];
+
+/// The tool that has Lean check the selection rule of a pCUT expansion.
+pub const SELECTION_RULE_TOOL: &str = "lean_selection_rule";
+
+/// Have Lean check the selection rule of the pCUT expansion `name` of a program, or of
+/// its first pCUT expansion: on the strip the rule is read off, every perturbation word,
+/// in every variable of the expansion's truncations, splits into parts of definite energy
+/// transfer with respect to `H₀`, and the transfers cover the `ΔQ` the coefficient tables
+/// are built for. Positive-integer parameters that
+/// the expansion does not fix stay symbolic in the Lean statements: the weights of `H₀`
+/// are affine in them, and the decomposition is proved for every value. Every change of
+/// `H₀` a perturbation operator of the strip causes, `a + Σ_i b_i·parameter_i`
+/// (`energy_changes`, as lists `[a, b_1, …]`), must then be twice a transfer as a function
+/// of the parameters.
+pub fn selection_rule(
+    project: &LeanProject,
+    hir: &weyl_hir::HirModule,
+    primary: &weyl_hir::SirModel,
+    name: Option<&str>,
+) -> Result<Value, String> {
+    let mut expansions = hir.items.iter().filter_map(|(_, item)| match item {
+        weyl_hir::Item::Expand(e) => Some(e),
+        _ => None,
+    });
+    let first = expansions.next();
+    let is_pcut = |e: &&weyl_hir::hir::ExpandDecl| {
+        e.method == weyl_hir::hir::ExpansionMethod::Pcut && name.is_none_or(|n| e.name == n)
+    };
+    let expansion = first
+        .filter(is_pcut)
+        .or_else(|| expansions.find(is_pcut))
+        .ok_or_else(|| match name {
+            Some(n) => format!("no pCUT expansion named `{n}`"),
+            None => "the program has no pCUT expansion".to_string(),
+        })?;
+    let model = if first.is_some_and(|e| e.name == expansion.name) {
+        primary.clone()
+    } else {
+        weyl_hir::lower_sir_for_expand(hir, &expansion.name)
+    };
+    let model = weyl_egraph::physical_model(model);
+    let mut vars = expansion.primary_trunc.vars.vars.clone();
+    for var in expansion.alt_trunc.iter().flat_map(|t| &t.vars.vars) {
+        if !vars.contains(var) {
+            vars.push(var.clone());
+        }
+    }
+    let mut zeroed = Vec::new();
+    let mut integers = Vec::new();
+    for (_, item) in hir.items.iter() {
+        let weyl_hir::Item::Given(g) = item else {
+            continue;
+        };
+        match g.identity {
+            weyl_hir::hir::GivenIdentity::SmallParameter(_) => {
+                zeroed.extend(g.names.iter().filter(|n| !vars.contains(n)).cloned());
+            }
+            weyl_hir::hir::GivenIdentity::PositiveInteger => {
+                integers.extend(g.names.iter().cloned());
+            }
+            _ => {}
+        }
+    }
+    let roles = weyl_series::cluster::ParamRoles {
+        zeroed,
+        vars,
+        integers,
+        fixed: (!expansion.integers.is_empty()).then(|| expansion.integers.clone()),
+    };
+    let (strip, weights) = weyl_series::cluster::selection_weights(&model, &hir.lattice, &roles)
+        .map_err(|e| e.to_string())?;
+    let parameters: &[smol_str::SmolStr] = if roles.fixed.is_some() {
+        &[]
+    } else {
+        &roles.integers
+    };
+    let affine: Vec<(i64, Vec<i64>)> = weights
+        .into_iter()
+        .map(|w| (w.constant, w.linear))
+        .collect();
+    let delta_q = weyl_series::cluster::delta_q_values(&model, &hir.lattice, &roles)
+        .map_err(|e| e.to_string())?;
+    let epsilon_0 = weyl_series::cluster::energy_quantum(&model, &hir.lattice, &roles)
+        .map_err(|e| e.to_string())?;
+
+    let mut words = std::collections::BTreeSet::new();
+    let mut instances = Vec::new();
+    let mut transfers = std::collections::BTreeSet::new();
+    for op in &strip.v {
+        if !words.insert(op.word.clone()) {
+            continue;
+        }
+        let mut instance =
+            weyl_lean::stabilizer::SelectionRuleInstance::new(strip.n_qubits, &strip.h0, &op.word)?;
+        if !parameters.is_empty() {
+            instance = instance.with_affine_weights(affine.clone())?;
+        }
+        transfers.extend(instance.transfers());
+        instances.push((format!("selection_rule_{}", instances.len()), instance));
+    }
+    let uncovered: Vec<i32> = delta_q
+        .iter()
+        .copied()
+        .filter(|&q| !transfers.contains(&(i128::from(q) * i128::from(epsilon_0) / 2)))
+        .collect();
+    if epsilon_0 % 2 != 0 || !uncovered.is_empty() {
+        return Err(format!(
+            "the transfers of the strip do not cover ΔQ ∈ {uncovered:?} at ε₀ = {epsilon_0}"
+        ));
+    }
+    let family = if parameters.is_empty() {
+        Value::Null
+    } else {
+        let changes = weyl_series::cluster::affine_energy_changes(&model, &hir.lattice, &roles)
+            .map_err(|e| e.to_string())?;
+        let affine_transfers: std::collections::BTreeSet<(i128, Vec<i128>)> = instances
+            .iter()
+            .flat_map(|(_, instance)| instance.affine_transfers())
+            .collect();
+        let half = |v: i64| (v % 2 == 0).then(|| i128::from(v / 2));
+        if let Some(missing) = changes.iter().find(|change| {
+            let halved = half(change.constant).zip(
+                change
+                    .linear
+                    .iter()
+                    .map(|&b| half(b))
+                    .collect::<Option<Vec<_>>>(),
+            );
+            !halved.is_some_and(|form| affine_transfers.contains(&form))
+        }) {
+            let written = parameters
+                .iter()
+                .zip(&missing.linear)
+                .map(|(p, b)| format!(" + {b}·{p}"))
+                .collect::<String>();
+            return Err(format!(
+                "the transfers of the strip do not cover the energy change {}{written}",
+                missing.constant
+            ));
+        }
+        json!(
+            changes
+                .iter()
+                .map(|change| {
+                    std::iter::once(change.constant)
+                        .chain(change.linear.iter().copied())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        )
+    };
+    if let Some(reason) = project.unavailable() {
+        return Err(format!("Lean is not available: {reason}"));
+    }
+    let source = weyl_lean::stabilizer::lean_file(&instances);
+    let mut doc = match weyl_lean::stabilizer::check_all(project, &instances) {
+        Ok(()) => json!({ "status": "proved" }),
+        Err(reason) => json!({ "status": "rejected", "reason": reason }),
+    };
+    doc["expansion"] = json!(expansion.name);
+    doc["theorem"] = json!("WeylLib.SchriefferWolff.exists_hasEnergyTransfer_hermitianPauli");
+    doc["n_qubits"] = json!(strip.n_qubits);
+    doc["h0_terms"] = json!(strip.h0.len());
+    doc["instances"] = json!(instances.len());
+    doc["variables"] = json!(roles.vars);
+    doc["for_every_value_of"] = json!(parameters);
+    doc["energy_changes"] = family;
+    doc["delta_q_at"] = json!(
+        parameters
+            .iter()
+            .map(|p| (p.to_string(), 1))
+            .collect::<BTreeMap<String, i64>>()
+    );
+    doc["delta_q"] = json!(delta_q);
+    doc["epsilon_0"] = json!(epsilon_0);
+    doc["transfers"] = json!(transfers.iter().map(|t| t.to_string()).collect::<Vec<_>>());
+    doc["source_sha256"] = json!(weyl_syntax::sha256_hex(source.as_bytes()));
+    Ok(doc)
+}
 
 /// The open proof sessions of an MCP session.
 #[derive(Default)]
@@ -53,13 +233,6 @@ fn outcome_json(outcome: &Outcome) -> Value {
 }
 
 impl LeanTools {
-    pub fn with_budget(budget: ProofBudget) -> Self {
-        Self {
-            budget,
-            ..Self::default()
-        }
-    }
-
     /// Construct [`LeanTools`] pre-populated with any `theorem` declarations found in
     /// the given `.weyl` source text.
     pub fn from_weyl_source(src: &str) -> Self {
@@ -183,7 +356,7 @@ impl LeanTools {
     }
 }
 
-/// Descriptors of the four tools, for `tools/list`.
+/// Descriptors of the tools, for `tools/list`.
 pub fn tool_descriptors() -> Vec<Value> {
     let target = |extra: Value| {
         let mut properties = json!({
@@ -222,6 +395,16 @@ pub fn tool_descriptors() -> Vec<Value> {
             "lean_check",
             "Ask for the verdict: Lean re-checks the whole proof in a fresh process and its axioms are audited. Only `proved` makes the claim a theorem.",
             target(json!({})),
+        ),
+        tool(
+            SELECTION_RULE_TOOL,
+            "Have Lean check the selection rule of a pCUT expansion: every perturbation word of the strip splits into parts of definite energy transfer with respect to H₀, and the transfers cover the ΔQ of the coefficient tables.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "expansion": { "type": "string", "description": "Default: the first pCUT expansion." }
+                }
+            }),
         ),
     ]
 }

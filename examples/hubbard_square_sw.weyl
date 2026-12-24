@@ -1,0 +1,32 @@
+model  Hubbard model on the square lattice: spin couplings by linked-cluster Schrieffer-Wolff
+
+units  U = 1
+given  Λ : square lattice on a torus (L by M)
+given  c↑, c↓ : fermion on vertices(Λ)
+given  U : energy
+given  t : small parameter
+given  𝒮 : spin rotations of (c↑, c↓)
+
+define H₀ ≔ U Σ_i c↑†_i c↑_i c↓†_i c↓_i
+define V  ≔ − t Σ_⟨i,j⟩ (c↑†_i c↑_j + c↑†_j c↑_i + c↓†_i c↓_j + c↓†_j c↓_i)
+define H  ≔ H₀ + V
+
+claim  H : Hermitian
+
+expand H_eff ≔ SW of H around H₀ to O(t⁵)
+
+define J1_t2 ≔ spin_exchange(H_eff, 0, 0, 1, 0, 2)
+define J1_t4 ≔ spin_exchange(H_eff, 0, 0, 1, 0, 4)
+define J2_t4 ≔ spin_exchange(H_eff, 0, 0, 1, 1, 4)
+define J3_t4 ≔ spin_exchange(H_eff, 0, 0, 2, 0, 4)
+define K_side ≔ ring_exchange(H_eff, 0, 0, 1, 0, 1, 1, 0, 1, 4)
+define K_diag ≔ ring_exchange(H_eff, 0, 0, 1, 1, 1, 0, 0, 1, 4)
+
+claim J1_t2 = 4
+claim J1_t4 = −24
+claim J2_t4 = 4
+claim J3_t4 = 4
+claim K_side = 80
+claim K_diag = −80
+
+compare H_eff with exact spectrum

@@ -18,11 +18,11 @@
 use std::sync::Arc;
 
 use smol_str::SmolStr;
+use weyl_group::PointGroup;
+use weyl_group::point_group::{Basis, Mat3};
 use weyl_num::Rational;
 use weyl_syntax::ast::term;
 use weyl_syntax::{DiagCode, Diagnostic, Span};
-use weyl_topo::PointGroup;
-use weyl_topo::point_group::{Basis, Mat3};
 use weyl_types::{LatticeHarmonic, Quantity, RepTy, check_irrep_claim};
 
 use super::Elaborator;
@@ -1051,11 +1051,9 @@ impl Elaborator {
         }
         if left != right {
             self.diagnostics.push(
-                Diagnostic::error(
-                    DiagCode::E0340,
-                    "claimed momentum-space equality does not hold",
-                )
-                .with_primary_label(span, "the lattice harmonic coefficients must agree"),
+                weyl_syntax::ClaimFailure::Refuted(DiagCode::E0341)
+                    .diagnostic("claimed momentum-space equality does not hold")
+                    .with_primary_label(span, "the lattice harmonic coefficients must agree"),
             );
         }
         true

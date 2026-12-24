@@ -7,7 +7,6 @@
 //! normal-form checker that also gates externally proposed rewrites
 //! ([`SirRewriter::accept_candidate`]).
 
-pub mod diagram;
 pub mod egraph;
 pub mod proof;
 
@@ -15,10 +14,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use smol_str::SmolStr;
 use weyl_canonical::Phase;
-use weyl_hir::query::{poly_add, poly_scale};
-use weyl_hir::{LocalFactor, LocalOp, ParamPoly, TermTemplate};
-pub use weyl_hir::{SirModel, sir::Duality};
 use weyl_num::Rational;
+use weyl_sir::{LocalFactor, LocalOp, ParamPoly, TermTemplate};
+pub use weyl_sir::{SirModel, sir::Duality};
+use weyl_sir::{poly_add, poly_scale};
 use weyl_types::{GradeSet, PauliGrade};
 
 pub use egraph::{EGraph, ENode, Extracted, Factor, Id, Limits};
@@ -68,13 +67,6 @@ pub fn model_cost(model: &SirModel) -> usize {
 impl SirRewriter {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    pub fn with_limits(limits: Limits) -> Self {
-        Self {
-            limits,
-            priority: vec![],
-        }
     }
 
     /// Simplify `model`, returning the cheapest equivalent model found and its proof.
@@ -466,7 +458,7 @@ impl SirRewriter {
             };
             let quotient = poly_scale(&quotient, 1);
             // Exact check of this template's factorisation.
-            if weyl_hir::query::poly_mul(&factor, &quotient) != *original {
+            if weyl_sir::poly_mul(&factor, &quotient) != *original {
                 return None;
             }
             steps.push(ProofStep {
@@ -688,7 +680,7 @@ mod tests {
         assert_eq!(reduced.terms[1].coeff.format_human(), "-3");
         assert!(proof.verified && proof.rules_applied().contains(&"factor-scalar"));
         for (t, original) in reduced.terms.iter().zip([&j2x, &jx]) {
-            assert_eq!(&weyl_hir::query::poly_mul(&factor, &t.coeff), original);
+            assert_eq!(&weyl_sir::poly_mul(&factor, &t.coeff), original);
         }
         // Coprime coefficients in different parameters have no common factor.
         let coprime = model(vec![

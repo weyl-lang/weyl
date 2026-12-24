@@ -16,9 +16,9 @@ use weyl_canonical::{
     BosePoly, CRational, FermiPoly, Grade, MajoranaPoly, OperatorAlgebra, ParafermionPoly,
     PauliPoly, SpinPoly, gauss_to_cyclotomic,
 };
+use weyl_group::GroupQuditOp;
 use weyl_num::Cyclotomic;
 use weyl_syntax::{DiagCode, Diagnostic, Span};
-use weyl_topo::GroupQuditOp;
 
 use crate::traits::SpaceKind;
 use crate::ty::{Herm, Ty, TypeInterner, Typed};
@@ -134,7 +134,7 @@ pub struct Refinements {
 
 /// Whether every site of the two spin polynomials carries one spin `S`, within each
 /// polynomial and across both.
-fn spins_agree(x: &SpinPoly, y: &SpinPoly) -> bool {
+pub(crate) fn spins_agree(x: &SpinPoly, y: &SpinPoly) -> bool {
     let mut spins = std::collections::BTreeMap::new();
     x.terms()
         .chain(y.terms())
@@ -198,7 +198,7 @@ impl LocalOp {
 
     /// `self · rhs`; `None` if the operands live in different algebras.
     pub fn mul(&self, rhs: &Self) -> Option<Self> {
-        same_algebra!(self, rhs, |x, y| x.mul(y))
+        crate::AlgebraFamily::canonical(&self.kind(), self, rhs)
     }
 
     pub fn add(&self, rhs: &Self) -> Option<Self> {
@@ -210,11 +210,11 @@ impl LocalOp {
     }
 
     pub fn commutator(&self, rhs: &Self) -> Option<Self> {
-        same_algebra!(self, rhs, |x, y| x.commutator(y))
+        self.mul(rhs)?.sub(&rhs.mul(self)?)
     }
 
     pub fn anticommutator(&self, rhs: &Self) -> Option<Self> {
-        same_algebra!(self, rhs, |x, y| x.anticommutator(y))
+        self.mul(rhs)?.add(&rhs.mul(self)?)
     }
 
     pub fn neg(&self) -> Self {
@@ -434,7 +434,7 @@ mod tests {
     use std::sync::Arc;
 
     use weyl_canonical::{MajoranaWord, PauliAxis};
-    use weyl_topo::{FinGroup, QuditOp};
+    use weyl_group::{FinGroup, QuditOp};
 
     use super::*;
     use crate::rules::synth_fermion_gen;

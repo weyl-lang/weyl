@@ -1,17 +1,17 @@
 //! Exact instance calculations for the finite honeycomb string-net model
-//! [`weyl_hir::string_net_model`] reads.
+//! [`weyl_models::string_net_model`] reads.
 use std::fmt::Write;
 
+use weyl_group::FinGroup;
 use weyl_hir::hir::{FSymbolEntry, FusionCategoryExpr, GivenIdentity, HirModule};
 use weyl_num::Cyclotomic;
 use weyl_syntax::{DiagCode, Diagnostic, Span};
-use weyl_topo::{
-    FinGroup,
-    string_net::{StringNet, StringNetReport},
-};
+use weyl_topo::string_net::{StringNet, StringNetReport};
 
 #[derive(Debug, Clone, Default)]
 pub struct StringNetProgram {
+    pub contractions: weyl_lean::fusion::Contractions,
+    pub category: Option<weyl_topo::FusionData>,
     pub active: bool,
     pub report: Option<StringNetReport>,
     pub diagnostics: Vec<Diagnostic>,
@@ -23,7 +23,7 @@ fn error(code: DiagCode, span: Span, text: impl Into<String>) -> Diagnostic {
     Diagnostic::error(code, text.into()).with_primary_label(span, "string-net model")
 }
 
-fn category(
+pub(crate) fn category(
     category: &FusionCategoryExpr,
     f_symbols: &[FSymbolEntry],
 ) -> Result<StringNet, String> {
@@ -95,19 +95,23 @@ pub fn analyze(declared: &HirModule) -> StringNetProgram {
     };
     let span = levin_wen.span;
     out.model_name = levin_wen.name.to_string();
-    match net.verify_torus(levin_wen.circumference, levin_wen.height) {
+    match net.torus_contractions(
+        levin_wen.circumference,
+        levin_wen.height,
+        out.contractions.record_steps(net.category.n),
+    ) {
         Ok(report) => {
             for (expected, claim_span) in &levin_wen.degeneracies {
                 if report.ground_state_degeneracy != Cyclotomic::from_i64(net.category.n, *expected)
                 {
-                    out.diagnostics.push(error(
-                        DiagCode::E0340,
-                        *claim_span,
-                        format!(
-                            "ground-space trace is {}, not {expected}",
-                            report.ground_state_degeneracy
-                        ),
-                    ));
+                    out.diagnostics.push(
+                        weyl_syntax::ClaimFailure::Refuted(DiagCode::E0341)
+                            .diagnostic(format!(
+                                "ground-space trace is {}, not {expected}",
+                                report.ground_state_degeneracy
+                            ))
+                            .with_primary_label(*claim_span, "string-net model"),
+                    );
                 }
             }
             out.report = Some(report);
@@ -122,6 +126,7 @@ pub fn analyze(declared: &HirModule) -> StringNetProgram {
             Err(e) => out.diagnostics.push(error(DiagCode::E0371, span, e)),
         }
     }
+    out.category = Some(net.category);
     out
 }
 

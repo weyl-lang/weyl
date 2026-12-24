@@ -18,9 +18,9 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
-use weyl_hir::lattice::{Extent, Lattice};
-use weyl_hir::{ParamPoly, SirModel};
 use weyl_num::Rational;
+use weyl_sir::lattice::{Extent, Lattice};
+use weyl_sir::{ParamPoly, SirModel};
 use weyl_tir::{Precision, TirKernel};
 
 use crate::dd::{Dd, Real};
@@ -133,6 +133,57 @@ pub enum RayStatus {
     Inconclusive,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OrderCoverage {
+    pub from: u32,
+    pub through: u32,
+    pub truncated_at: u32,
+    pub verdict: RayStatus,
+}
+
+pub fn order_coverage(
+    reached: u32,
+    requested: Option<u32>,
+    status: RayStatus,
+    first_bad: Option<u32>,
+) -> Vec<OrderCoverage> {
+    let mut ranges = Vec::new();
+    let mut record = |from, through, verdict| {
+        ranges.push(OrderCoverage {
+            from,
+            through,
+            truncated_at: reached,
+            verdict,
+        })
+    };
+    if let Some(bad) = first_bad.filter(|&n| n <= reached) {
+        if bad > 0 {
+            record(0, bad - 1, RayStatus::Inconclusive);
+        }
+        record(bad, bad, RayStatus::Fail);
+        if bad < reached {
+            record(bad + 1, reached, RayStatus::Inconclusive);
+        }
+    } else {
+        record(0, reached, status);
+    }
+    if let Some(n) = requested.filter(|&n| n > reached) {
+        record(reached + 1, n, RayStatus::Inconclusive);
+    }
+    ranges
+}
+
+impl RayOutcome {
+    pub fn coefficient_coverage(&self, requested: Option<u32>) -> Vec<OrderCoverage> {
+        order_coverage(
+            self.known_order,
+            requested,
+            self.status,
+            self.first_bad_order,
+        )
+    }
+}
+
 /// Everything the oracle did for a claim.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EdReport {
@@ -181,7 +232,22 @@ fn judge(
     size_l: u32,
     residuals: Vec<(f64, f64, f64)>,
 ) -> RayOutcome {
-    let known_order = coeffs.len() as u32 - 1;
+    judge_residuals(
+        observable,
+        ray,
+        coeffs.len() as u32 - 1,
+        Some(size_l),
+        residuals,
+    )
+}
+
+pub(crate) fn judge_residuals(
+    observable: &str,
+    ray: &[Rational],
+    known_order: u32,
+    wrap: Option<u32>,
+    residuals: Vec<(f64, f64, f64)>,
+) -> RayOutcome {
     let r = known_order + 1;
     let mut out = RayOutcome {
         observable: observable.to_string(),
@@ -195,7 +261,9 @@ fn judge(
         first_bad_order: None,
         note: String::new(),
     };
-    if r >= size_l {
+    if let Some(size_l) = wrap
+        && r >= size_l
+    {
         out.note = format!(
             "the first omitted order {r} is not below wrap order {size_l}: clusters wrapping the ring enter at order {size_l}, so a larger ring is needed"
         );
@@ -534,8 +602,6 @@ pub struct EdWork {
     /// Subsets of lanczos_us.
     pub matvec_us: u64,
     pub reorthogonalization_us: u64,
-    /// Resident GPU iteration, including scalar readback.
-    pub gpu_iteration_us: u64,
     pub comparison_us: u64,
 }
 
@@ -1263,7 +1329,6 @@ fn run<R: Real>(
                     let mut timing = LanczosTiming::default();
                     work.solves += 1;
                     let result = reference_ground_level(&h, start, &opts, &mut timing);
-                    work.gpu_iteration_us += timing.gpu_iteration.as_micros() as u64;
                     work.matvec_us += timing.matvec.as_micros() as u64;
                     work.reorthogonalization_us += timing.reorthogonalize.as_micros() as u64;
                     work.lanczos_us += tick.elapsed().as_micros() as u64;

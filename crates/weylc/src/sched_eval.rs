@@ -16,11 +16,11 @@ use std::time::Instant;
 
 use serde::Serialize;
 use serde_json::{Value, json};
-use weyl_mcp::sha256::sha256_hex;
 use weyl_mcp::{
     ACTION_SCHEMA, ActionBudget, ActionEnvelope, ActionKind, PlannedStep, SessionBudget,
 };
 use weyl_num::DetRng;
+use weyl_syntax::sha256_hex;
 
 use crate::mcp::McpSession;
 

@@ -23,8 +23,8 @@
 
 use serde::{Deserialize, Serialize};
 use weyl_canonical::{Grade, Phase};
+use weyl_group::AnyonTheory;
 use weyl_syntax::{Diagnostic, Span};
-use weyl_topo::AnyonTheory;
 
 use crate::rules::{UnitContext, check_strict_add};
 use crate::traits::{GradingGroup, PauliGrading};
@@ -172,6 +172,11 @@ impl Reps {
         self.factors.has_non_pauli()
     }
 
+    pub fn transition_word(&self) -> Option<&PauliGrade> {
+        let grade = self.pauli.as_single()?;
+        matches!(self.exchange(self), Exchange::Uniform(Phase::One)).then_some(grade)
+    }
+
     /// A single fermion mode `c` / `c†`: parity-odd, trivial in every other component.
     pub fn fermion_mode() -> Self {
         Self {
@@ -242,9 +247,22 @@ impl Reps {
         Self {
             pauli,
             factors: self.factors.union(other.factors),
-            parity: self.parity.combine(other.parity),
+            parity: crate::ChargeTheory::fuse(
+                &crate::traits::ParityCharges,
+                &self.parity,
+                &other.parity,
+            )[0],
             anyon: self.anyon.fuse_pairwise(theory, &other.anyon),
             spacetime: self.spacetime.mul(&other.spacetime),
+        }
+    }
+
+    /// Representation content of the adjoint: the dual in the fusion ring. The Pauli
+    /// grade, the parity and the spacetime characters are real, hence self-dual.
+    pub fn dual<T: AnyonTheory>(&self, theory: &T) -> Self {
+        Self {
+            anyon: self.anyon.dual_in(theory),
+            ..self.clone()
         }
     }
 

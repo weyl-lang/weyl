@@ -7,8 +7,23 @@ use crate::token::TokenKind;
 /// The `given` productions, in the order they are tried.
 pub static GIVEN: &[Production] = &[
     Production {
+        kind: SyntaxKind::SpaceDecl,
+        form: "space basis (A,…) roots N statistics M grades (Q,…) generators (X ((I,J,P,D,K),…) adjoint Y,…) [relations ((X,Y,Z),…)] on vertices(Λ)",
+        parse: space,
+    },
+    Production {
+        kind: SyntaxKind::CrystalDecl,
+        form: "crystal vectors ((X,…),…) sites ((X,…),…) [labels (V,…)] bonds ((I,J,Δ,…),…) [labels (E,…)] [faces ((±E,…),…)] [patch (N,…) [on a torus|cylinder]]",
+        parse: crystal,
+    },
+    Production {
+        kind: SyntaxKind::GraphDecl,
+        form: "graph vertices N [edges ((I,J),…)] [hyperedges ((I,J,…),…)] [faces ((±E,…),…)] [boundary (I,…)]",
+        parse: graph,
+    },
+    Production {
         kind: SyntaxKind::LatticeDecl,
-        form: "[oriented] square|honeycomb|triangular lattice [on a torus|cylinder|strip|plane|half-plane] [(circumference L, height W)] [with basis (a₁, a₂)]",
+        form: "[oriented] square|cubic|honeycomb|triangular lattice [on a torus|cylinder|strip|plane|half-plane] [(circumference L, height W)] [with basis (a₁, a₂)]",
         parse: lattice,
     },
     Production {
@@ -62,6 +77,11 @@ pub static GIVEN: &[Production] = &[
         parse: subgroup,
     },
     Production {
+        kind: SyntaxKind::DatasetDecl,
+        form: "data from \"FILE\" with columns J, Δ ± σ [in UNIT] [with correlations from \"FILE\"] [, …]",
+        parse: dataset,
+    },
+    Production {
         kind: SyntaxKind::FusionCategoryDecl,
         form: "fusion category Fibonacci|Vec(G) [with F[a, b, c, d, e, f] = r]",
         parse: fusion_category,
@@ -98,7 +118,7 @@ pub static GIVEN: &[Production] = &[
     },
     Production {
         kind: SyntaxKind::StateDecl,
-        form: "[equilibrium] state [of H] invariant under 𝒢",
+        form: "[equilibrium] state [of H] invariant under 𝒢 [in sector S]",
         parse: state,
     },
     Production {
@@ -128,7 +148,7 @@ pub static GIVEN: &[Production] = &[
     },
     Production {
         kind: SyntaxKind::NumberDecl,
-        form: "positive integer|integer|small parameter|real number",
+        form: "positive integer|integer|small parameter [± NUMBER|NAME]|real number",
         parse: number,
     },
     Production {
@@ -148,7 +168,16 @@ pub static GIVEN: &[Production] = &[
     },
 ];
 
-const LATTICE_KINDS: &[&str] = &["square", "honeycomb", "hexagonal", "triangular", "graphene"];
+pub(crate) const LATTICE_KINDS: &[&str] = &[
+    "square",
+    "cubic",
+    "honeycomb",
+    "hexagonal",
+    "triangular",
+    "graphene",
+];
+const CLUSTER_LATTICE_KINDS: &[&str] =
+    &["square", "honeycomb", "hexagonal", "triangular", "graphene"];
 const CELL_SETS: &[&str] = &["vertices", "edges", "sites", "plaquettes", "cells", "BZ"];
 
 /// The first words of every production but the physical identity. A description that
@@ -157,6 +186,7 @@ const CELL_SETS: &[&str] = &["vertices", "edges", "sites", "plaquettes", "cells"
 const HEAD_WORDS: &[&str] = &[
     "oriented",
     "square",
+    "cubic",
     "honeycomb",
     "hexagonal",
     "triangular",
@@ -291,6 +321,73 @@ fn parenthesized(
     p.eat(TokenKind::RParen)
 }
 
+fn integer_row(p: &mut Phrase<'_, '_>) -> bool {
+    p.node(SyntaxKind::IntegerRow, |p| {
+        parenthesized(p, |p| {
+            p.node(SyntaxKind::SignedInteger, |p| {
+                p.eat(TokenKind::Minus);
+                p.text().parse::<i32>().is_ok() && p.eat(TokenKind::Number)
+            })
+        })
+    })
+}
+
+fn rows(p: &mut Phrase<'_, '_>, word: &str, kind: SyntaxKind) -> bool {
+    p.node(kind, |p| p.word(word) && parenthesized(p, integer_row))
+}
+
+fn space(p: &mut Phrase<'_, '_>) -> bool {
+    p.word("space")
+        && p.node(SyntaxKind::StateBasis, |p| {
+            p.word("basis") && parenthesized(p, |p| p.name())
+        })
+        && p.word("roots")
+        && p.text().parse::<u32>().is_ok()
+        && p.eat(TokenKind::Number)
+        && p.word("statistics")
+        && p.text().parse::<u32>().is_ok()
+        && p.eat(TokenKind::Number)
+        && p.word("grades")
+        && p.node(SyntaxKind::StateGrades, integer_row)
+        && p.word("generators")
+        && parenthesized(p, |p| {
+            p.node(SyntaxKind::MatrixGenerator, |p| {
+                p.name() && parenthesized(p, integer_row) && p.word("adjoint") && p.name()
+            })
+        })
+        && (!p.word("relations")
+            || parenthesized(p, |p| {
+                p.node(SyntaxKind::MatrixRelation, |p| {
+                    parenthesized(p, |p| p.name())
+                })
+            }))
+        && on_sites(p)
+}
+
+fn crystal(p: &mut Phrase<'_, '_>) -> bool {
+    p.word("crystal")
+        && rows(p, "vectors", SyntaxKind::PrimitiveVectors)
+        && rows(p, "sites", SyntaxKind::SitePositions)
+        && (!p.word("labels")
+            || p.node(SyntaxKind::VertexLabels, |p| parenthesized(p, |p| p.name())))
+        && rows(p, "bonds", SyntaxKind::BondOrbits)
+        && (!p.word("labels") || p.node(SyntaxKind::EdgeLabels, |p| parenthesized(p, |p| p.name())))
+        && (!p.is_word("faces") || rows(p, "faces", SyntaxKind::FaceOrbits))
+        && (!p.word("patch")
+            || (p.node(SyntaxKind::PatchSize, integer_row)
+                && (!p.word("on") || (p.word("a") && (p.word("torus") || p.word("cylinder"))))))
+}
+
+fn graph(p: &mut Phrase<'_, '_>) -> bool {
+    p.words(&["graph", "vertices"])
+        && p.text().parse::<i32>().is_ok()
+        && p.eat(TokenKind::Number)
+        && (!p.is_word("edges") || rows(p, "edges", SyntaxKind::BondOrbits))
+        && (!p.is_word("hyperedges") || rows(p, "hyperedges", SyntaxKind::Hyperedges))
+        && (!p.is_word("faces") || rows(p, "faces", SyntaxKind::FaceOrbits))
+        && (!p.word("boundary") || p.node(SyntaxKind::BoundaryVertices, integer_row))
+}
+
 fn lattice_topology(p: &mut Phrase<'_, '_>) -> bool {
     p.node(SyntaxKind::LatticeTopology, |p| {
         if p.word("half") {
@@ -316,10 +413,14 @@ fn lattice_param(p: &mut Phrase<'_, '_>) -> bool {
 
 fn lattice(p: &mut Phrase<'_, '_>) -> bool {
     p.word("oriented");
+    let is_cubic = p.is_word("cubic");
     if !(p.one_of(LATTICE_KINDS) && p.word("lattice")) {
         return false;
     }
     if p.is_word("on") {
+        if is_cubic {
+            return false;
+        }
         p.bump();
         if !(p.one_of(&["a", "the"]) && lattice_topology(p)) {
             return false;
@@ -355,7 +456,7 @@ fn cluster_size(p: &mut Phrase<'_, '_>) -> bool {
 
 fn cluster(p: &mut Phrase<'_, '_>) -> bool {
     p.one_of(&["open", "periodic"]);
-    let shaped = if p.one_of(LATTICE_KINDS) {
+    let shaped = if p.one_of(CLUSTER_LATTICE_KINDS) {
         p.one_of(&["cluster", "cylinder", "torus", "strip"])
     } else {
         p.one_of(&["chain", "ring", "dimer", "trimer", "tetramer"])
@@ -465,6 +566,41 @@ fn finite_group(p: &mut Phrase<'_, '_>) -> bool {
 
 fn subgroup(p: &mut Phrase<'_, '_>) -> bool {
     p.words(&["subgroup", "of"]) && p.name()
+}
+
+fn data_column(p: &mut Phrase<'_, '_>) -> bool {
+    p.node(SyntaxKind::DataColumn, |p| {
+        if !p.name() {
+            return false;
+        }
+        let measured = p.word("±");
+        if measured && !p.name() {
+            return false;
+        }
+        if p.word("in") && !p.node(SyntaxKind::Unit, |p| p.eat(TokenKind::Ident)) {
+            return false;
+        }
+        !p.is_word("with")
+            || (measured
+                && p.words(&["with", "correlations", "from"])
+                && crate::statement::string(p))
+    })
+}
+
+fn dataset(p: &mut Phrase<'_, '_>) -> bool {
+    if !(p.words(&["data", "from"])
+        && crate::statement::string(p)
+        && p.words(&["with", "columns"])
+        && data_column(p))
+    {
+        return false;
+    }
+    while p.eat(TokenKind::Comma) {
+        if !data_column(p) {
+            return false;
+        }
+    }
+    true
 }
 
 /// `Fibonacci`, `Vec(G)`, `Vec_G^ω`, `D(ℤ₂ × ℤ₂)`.
@@ -743,7 +879,9 @@ fn state(p: &mut Phrase<'_, '_>) -> bool {
     if p.word("of") && !p.name() {
         return false;
     }
-    p.words(&["invariant", "under"]) && p.name()
+    p.words(&["invariant", "under"])
+        && p.name()
+        && (!p.word("in") || (p.word("sector") && p.name()))
 }
 
 fn response_part(p: &mut Phrase<'_, '_>) -> bool {
@@ -878,7 +1016,7 @@ fn sector(p: &mut Phrase<'_, '_>) -> bool {
 fn number(p: &mut Phrase<'_, '_>) -> bool {
     p.words(&["positive", "integer"])
         || p.word("integer")
-        || p.words(&["small", "parameter"])
+        || (p.words(&["small", "parameter"]) && (!p.word("±") || p.rational() || p.name()))
         || (p.word("real") && {
             p.word("number");
             true
@@ -978,7 +1116,7 @@ fn physical_clause(p: &mut Phrase<'_, '_>) -> bool {
 
 fn uncertainty(p: &mut Phrase<'_, '_>) -> bool {
     p.node(SyntaxKind::Uncertainty, |p| {
-        if !(p.word("±") && p.name()) {
+        if !(p.word("±") && (p.name() || p.rational())) {
             return false;
         }
         if p.word("from") {
@@ -1082,6 +1220,14 @@ mod tests {
             ("finite group = ℤ₂ × ℤ₂", FiniteGroupDecl),
             ("finite group = S₃", FiniteGroupDecl),
             ("subgroup of G", SubgroupDecl),
+            (
+                "data from \"gap.csv\" with columns J, Δ ± σ, T",
+                DatasetDecl,
+            ),
+            (
+                "data from \"gap.csv\" with columns J, Δ ± σ with correlations from \"gap.corr\", T",
+                DatasetDecl,
+            ),
             ("fusion category Fibonacci", FusionCategoryDecl),
             (
                 "fusion category Fibonacci with F[τ, τ, τ, τ, 1, 1] = 2",
@@ -1161,11 +1307,17 @@ mod tests {
     fn a_form_outside_the_table_names_the_closest_production() {
         let error = production("square lattice on a sphere").unwrap_err();
         assert!(
-            error.contains("square|honeycomb|triangular lattice"),
+            error.contains("square|cubic|honeycomb|triangular lattice"),
             "{error}"
         );
         let error = production("fermion at vertices(Λ)").unwrap_err();
         assert!(error.contains("fermion|boson"), "{error}");
+        assert_eq!(
+            production("cubic lattice (lattice constant a : length)"),
+            Ok(SyntaxKind::LatticeDecl)
+        );
+        assert!(production("cubic torus of 4 × 4 cells").is_err());
+        assert!(production("cubic lattice on a torus").is_err());
     }
 
     #[test]

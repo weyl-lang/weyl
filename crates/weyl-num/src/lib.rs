@@ -5,14 +5,13 @@
 pub mod bounds;
 pub mod cyclotomic;
 pub mod dd;
-pub mod device;
 pub mod field;
 pub mod fp;
+pub mod fp_poly;
 pub mod interp;
-pub mod linear;
 pub mod rational;
+pub mod roots;
 pub mod seed;
-pub mod solve;
 
 pub use bounds::{
     BoundInputs, MIN_PRIMES, PrimePlan, PriorBound, reconstruct_rational,
@@ -20,7 +19,9 @@ pub use bounds::{
 };
 pub use cyclotomic::{Cyclotomic, cyclotomic_polynomial, totient};
 pub use field::Field;
-pub use fp::{Fp, PRIMES_63, PrimeId, PrimeTable, is_prime_u64, mod_inv_u64};
+pub use fp::{
+    Fp, PRIMES_63, PrimeId, PrimeTable, is_prime_u64, mod_inv_u64, mul_mod_u64, pow_mod_u64,
+};
 pub use rational::{
     NumError, Rational, crt_merge_centered, crt_merge_unsigned, rational_reconstruct,
 };

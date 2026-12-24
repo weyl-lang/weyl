@@ -1741,6 +1741,130 @@ mod mod_pcut {
         }
     }
 
+    /// `∫ e^{αs} Σ_r b_r s^r ds` for `α ≠ 0`: the coefficients `c_r = (b_r + (r+1) c_{r+1})/α`
+    /// from `p_max` down, each handed to `emit`; the result is `c_0`.
+    #[inline(always)]
+    fn integrate_exponential<S: ModScalar>(
+        alpha: i64,
+        p_max: u16,
+        inv: &InvLut,
+        mut coefficient: impl FnMut(u16) -> S,
+        mut emit: impl FnMut(u16, S),
+    ) -> S {
+        let mut c = S::ZERO;
+        for r in (0..=p_max).rev() {
+            let b = coefficient(r);
+            let numer = if c.is_zero() {
+                b
+            } else {
+                b.add(c.mul_u64(u64::from(r) + 1))
+            };
+            c = numer.div_small(inv, alpha);
+            emit(r, c);
+        }
+        c
+    }
+
+    /// The coefficients of one exponential in a sorted run of terms, read from the highest
+    /// power down.
+    #[inline(always)]
+    fn descending<S: ModScalar>(group: &[ModTerm<S>]) -> impl FnMut(u16) -> S + '_ {
+        let mut idx = group.len();
+        move |r| {
+            if idx > 0 && group[idx - 1].p == r {
+                idx -= 1;
+                group[idx].c
+            } else {
+                S::ZERO
+            }
+        }
+    }
+
+    /// A flow solution being appended to the arena, exponentials in ascending order.
+    struct FlowBuilder<'a, S: ModScalar> {
+        mu: u16,
+        inv: &'a InvLut,
+        arena: &'a mut Vec<ModTerm<S>>,
+        start: usize,
+        mu_const: S,
+        mu_insert_pos: Option<usize>,
+    }
+
+    impl<'a, S: ModScalar> FlowBuilder<'a, S> {
+        #[inline(always)]
+        fn new(mu: u16, inv: &'a InvLut, arena: &'a mut Vec<ModTerm<S>>) -> Self {
+            Self {
+                mu,
+                inv,
+                start: arena.len(),
+                arena,
+                mu_const: S::ZERO,
+                mu_insert_pos: None,
+            }
+        }
+
+        /// Open the exponential `q`; the constant of `μ` belongs before the first `q ≥ μ`.
+        #[inline(always)]
+        fn open(&mut self, q: u16) {
+            if self.mu_insert_pos.is_none() && q >= self.mu {
+                self.mu_insert_pos = Some(self.arena.len());
+            }
+        }
+
+        /// A term of the resonant exponential `q = μ`, which integrates to the next power.
+        #[inline(always)]
+        fn resonant(&mut self, p: u16, value: S) {
+            let c = value.div_small(self.inv, i64::from(p + 1));
+            if !c.is_zero() {
+                self.arena.push(ModTerm {
+                    p: p + 1,
+                    q: self.mu,
+                    c,
+                });
+            }
+        }
+
+        /// All terms of an exponential `q ≠ μ`.
+        #[inline(always)]
+        fn exponential(&mut self, q: u16, p_max: u16, coefficient: impl FnMut(u16) -> S) {
+            let alpha = i64::from(q) - i64::from(self.mu);
+            let group_start = self.arena.len();
+            let arena = &mut *self.arena;
+            let c = integrate_exponential(alpha, p_max, self.inv, coefficient, |r, c| {
+                if !c.is_zero() {
+                    arena.push(ModTerm {
+                        p: r,
+                        q,
+                        c: c.neg(),
+                    });
+                }
+            });
+            self.arena[group_start..].reverse();
+            if !c.is_zero() {
+                self.mu_const = self.mu_const.add(c);
+            }
+        }
+
+        #[inline(always)]
+        fn finish(self) -> FlowSpan {
+            if !self.mu_const.is_zero() {
+                let pos = self.mu_insert_pos.unwrap_or(self.arena.len());
+                self.arena.insert(
+                    pos,
+                    ModTerm {
+                        p: 0,
+                        q: self.mu,
+                        c: self.mu_const,
+                    },
+                );
+            }
+            FlowSpan {
+                start: self.start as u32,
+                len: (self.arena.len() - self.start) as u32,
+            }
+        }
+    }
+
     fn integrate_mod_flow_grid<S: ModScalar>(
         mu: u16,
         acc: &mut RhsAccum<S>,
@@ -1752,80 +1876,38 @@ mod mod_pcut {
             return FlowSpan::ZERO;
         }
         acc.used_q = 0;
-        let start_all = arena.len();
-        let mut mu_const = S::ZERO;
-        let mut mu_insert_pos: Option<usize> = None;
+        let mut flow = FlowBuilder::new(mu, inv, arena);
         while uq != 0 {
             let q = uq.trailing_zeros() as usize;
             uq &= uq - 1;
             let mut up = acc.used_p[q];
             acc.used_p[q] = 0;
             let row_base = q << 4;
-            if mu_insert_pos.is_none() && (q as u16) >= mu {
-                mu_insert_pos = Some(arena.len());
-            }
+            flow.open(q as u16);
             if q as u16 == mu {
                 while up != 0 {
                     let p = up.trailing_zeros() as usize;
                     up &= up - 1;
                     let val = acc.grid[row_base | p];
                     if !val.is_zero() {
-                        let p_next = (p + 1) as u16;
-                        let c = val.div_small(inv, i64::from(p_next));
-                        if !c.is_zero() {
-                            arena.push(ModTerm {
-                                p: p_next,
-                                q: mu,
-                                c,
-                            });
-                        }
+                        flow.resonant(p as u16, val);
                     }
                 }
             } else {
-                let p_max = 15 - up.leading_zeros() as usize;
-                let alpha = (q as i64) - i64::from(mu);
-                let mut c = S::ZERO;
-                let group_out_start = arena.len();
-                for r in (0..=p_max).rev() {
-                    let b = if (up & (1u16 << r)) != 0 {
-                        acc.grid[row_base | r]
-                    } else {
-                        S::ZERO
-                    };
-                    let numer = if c.is_zero() {
-                        b
-                    } else {
-                        b.add(c.mul_u64((r + 1) as u64))
-                    };
-                    c = numer.div_small(inv, alpha);
-                    if !c.is_zero() {
-                        arena.push(ModTerm {
-                            p: r as u16,
-                            q: q as u16,
-                            c: c.neg(),
-                        });
-                    }
-                }
-                arena[group_out_start..].reverse();
-                if !c.is_zero() {
-                    mu_const = mu_const.add(c);
-                }
+                let p_max = 15 - up.leading_zeros() as u16;
+                flow.exponential(q as u16, p_max, |r| grid_entry(acc, row_base, up, r));
             }
         }
-        if !mu_const.is_zero() {
-            let pos = mu_insert_pos.unwrap_or(arena.len());
-            arena.insert(
-                pos,
-                ModTerm {
-                    p: 0,
-                    q: mu,
-                    c: mu_const,
-                },
-            );
-        }
-        FlowSpan {
-            start: start_all as u32,
-            len: (arena.len() - start_all) as u32,
+        flow.finish()
+    }
+
+    /// The accumulated coefficient of power `r` in one row of the grid.
+    #[inline(always)]
+    fn grid_entry<S: ModScalar>(acc: &RhsAccum<S>, row_base: usize, used: u16, r: u16) -> S {
+        if (used & (1u16 << r)) != 0 {
+            acc.grid[row_base | usize::from(r)]
+        } else {
+            S::ZERO
         }
     }
 
@@ -1858,23 +1940,15 @@ mod mod_pcut {
                 }
                 continue;
             }
-            let p_max = 15 - up.leading_zeros() as usize;
-            let q_i64 = q as i64;
-            let mut c = S::ZERO;
-            for r in (0..=p_max).rev() {
-                let b = if (up & (1u16 << r)) != 0 {
-                    acc.grid[row_base | r]
-                } else {
-                    S::ZERO
-                };
-                let numer = if c.is_zero() {
-                    b
-                } else {
-                    b.add(c.mul_u64((r + 1) as u64))
-                };
-                c = numer.div_small(inv, q_i64);
-            }
-            total = total.add(c);
+            let p_max = 15 - up.leading_zeros() as u16;
+            let entry = |r| grid_entry(acc, row_base, up, r);
+            total = total.add(integrate_exponential(
+                q as i64,
+                p_max,
+                inv,
+                entry,
+                |_, _| {},
+            ));
         }
         Some(total)
     }
@@ -1888,118 +1962,40 @@ mod mod_pcut {
         if rhs.is_empty() {
             return FlowSpan::ZERO;
         }
-        let start_all = arena.len();
-        let mut mu_const = S::ZERO;
-        let mut mu_insert_pos: Option<usize> = None;
-        let mut i = 0usize;
-        while i < rhs.len() {
-            let q = rhs[i].q;
-            let start = i;
-            while i < rhs.len() && rhs[i].q == q {
-                i += 1;
-            }
-            if mu_insert_pos.is_none() && q >= mu {
-                mu_insert_pos = Some(arena.len());
-            }
-            let group = &rhs[start..i];
-            if q == mu {
+        let mut flow = FlowBuilder::new(mu, inv, arena);
+        for group in rhs.chunk_by(|a, b| a.q == b.q) {
+            let last = &group[group.len() - 1];
+            flow.open(last.q);
+            if last.q == mu {
                 for t in group {
-                    let p_next = t.p + 1;
-                    let c = t.c.div_small(inv, i64::from(p_next));
-                    if !c.is_zero() {
-                        arena.push(ModTerm {
-                            p: p_next,
-                            q: mu,
-                            c,
-                        });
-                    }
+                    flow.resonant(t.p, t.c);
                 }
             } else {
-                let alpha = i64::from(q) - i64::from(mu);
-                let mut idx = group.len();
-                let p_max = group[idx - 1].p;
-                let mut c = S::ZERO;
-                let group_out_start = arena.len();
-                for r in (0..=p_max).rev() {
-                    let mut b = S::ZERO;
-                    if idx > 0 && group[idx - 1].p == r {
-                        idx -= 1;
-                        b = group[idx].c;
-                    }
-                    let numer = if c.is_zero() {
-                        b
-                    } else {
-                        b.add(c.mul_u64(u64::from(r) + 1))
-                    };
-                    c = numer.div_small(inv, alpha);
-                    if !c.is_zero() {
-                        arena.push(ModTerm {
-                            p: r,
-                            q,
-                            c: c.neg(),
-                        });
-                    }
-                }
-                arena[group_out_start..].reverse();
-                if !c.is_zero() {
-                    mu_const = mu_const.add(c);
-                }
+                flow.exponential(last.q, last.p, descending(group));
             }
         }
-        if !mu_const.is_zero() {
-            let pos = mu_insert_pos.unwrap_or(arena.len());
-            arena.insert(
-                pos,
-                ModTerm {
-                    p: 0,
-                    q: mu,
-                    c: mu_const,
-                },
-            );
-        }
-        FlowSpan {
-            start: start_all as u32,
-            len: (arena.len() - start_all) as u32,
-        }
+        flow.finish()
     }
 
     fn integrate_zero_mode_mod<S: ModScalar>(rhs: &[ModTerm<S>], inv: &InvLut) -> Option<S> {
-        if rhs.is_empty() {
-            return Some(S::ZERO);
-        }
         let mut total = S::ZERO;
-        let mut i = 0usize;
-        while i < rhs.len() {
-            let q = rhs[i].q;
-            let start = i;
-            while i < rhs.len() && rhs[i].q == q {
-                i += 1;
-            }
-            let group = &rhs[start..i];
-            if q == 0 {
+        for group in rhs.chunk_by(|a, b| a.q == b.q) {
+            let last = &group[group.len() - 1];
+            if last.q == 0 {
                 if group.iter().any(|t| !t.c.is_zero()) {
                     return None;
                 }
                 continue;
             }
-            let q_i64 = i64::from(q);
-            let mut idx = group.len();
-            let p_max = group[idx - 1].p;
-            let mut c = S::ZERO;
-            for r in (0..=p_max).rev() {
-                let mut b = S::ZERO;
-                if idx > 0 && group[idx - 1].p == r {
-                    idx -= 1;
-                    b = group[idx].c;
-                }
-                let numer = if c.is_zero() {
-                    b
-                } else {
-                    b.add(c.mul_u64(u64::from(r) + 1))
-                };
-                c = numer.div_small(inv, q_i64);
-            }
-            total = total.add(c);
+            let alpha = i64::from(last.q);
+            let entries = descending(group);
+            total = total.add(integrate_exponential(
+                alpha,
+                last.p,
+                inv,
+                entries,
+                |_, _| {},
+            ));
         }
         Some(total)
     }

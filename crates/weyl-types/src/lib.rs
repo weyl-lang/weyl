@@ -6,9 +6,9 @@ pub mod combinators;
 pub mod err;
 pub mod fiber;
 pub mod irrep;
-pub mod modular_order;
 pub mod reps;
 pub mod rules;
+pub mod space;
 pub mod traits;
 pub mod ty;
 
@@ -17,20 +17,23 @@ pub use algebra::{
     commutator_vanishes, herm_of, refine_by_normal_form, refine_herm_grade,
 };
 pub use bdy::{
-    ActivePatchTerm, BoundaryPatchSpec, ConservedFamily, ConservedLayerMask, ConservedSet, RowTerm,
-    StabilizerCatalog, StabilizerFamilySpec, StringAnnotation, TermCheckEntry, YDomain,
-    check_boundary_charge_absorption, check_braid_consistency, check_conserves,
-    check_syndrome_braiding, compute_conserved, compute_conserved_rows, diagnose_conserves,
-    syndrome_hits, synth_syndrome, synth_syndrome_at_row, verify_boundary_condensation,
+    ActivePatchTerm, BoundaryPatchSpec, CondensationClaim, ConservedFamily, ConservedLayerMask,
+    ConservedSet, RowTerm, StabilizerCatalog, StabilizerFamilySpec, StringAnnotation,
+    SyndromeCharges, TermCheckEntry, YDomain, check_boundary_charge_absorption,
+    check_braid_consistency, check_conserves, check_syndrome_braiding, compute_conserved,
+    compute_conserved_rows, diagnose_conserves, syndrome_hits, synth_syndrome,
+    synth_syndrome_at_row, verify_boundary_condensation,
 };
 pub use combinators::{
     AbelianTheory, CondenseError, PauliString, Translations, check_admissible,
     check_bond_isomorphism, check_op_admissible, erase_model_to_op, hermitian_op_skeleton,
-    rule_boundary_terms, rule_couple, rule_dual, rule_dual_op, rule_gauge, rule_stack,
+    rule_boundary_terms, rule_condense, rule_couple, rule_dual, rule_dual_op, rule_gauge,
+    rule_stack,
 };
 pub use err::{
-    EpiKind, EpiMethod, EpiSource, Err, ErrLattice, ExponentVector, RuntimeUncertainty, Trunc,
-    Valuation, ValueInfo, VarSet, add_err, div_err, mul_err,
+    BudgetEntry, BudgetSource, BudgetStanding, EpiKind, EpiMethod, EpiSource, Err, ErrLattice,
+    ExponentVector, RuntimeUncertainty, Trunc, Valuation, ValueInfo, VarSet, add_err, div_err,
+    mul_err,
 };
 pub use fiber::{
     Quantity, Reciprocity, ResponsePart, Slot, SpinGroup, SpinGroupElem, SpinGroupError, TensorTy,
@@ -41,20 +44,21 @@ pub use rules::{
     OperatorClaim, PcutTermInfo, ScalarClass, SymmetrySpec, UnitContext, check_div_operand,
     check_operator_properties, check_pcut, check_require_epistemic, check_require_trunc,
     check_scalar_add, check_strict_add, check_symmetry_invariance, check_transcendental_arg,
-    synth_add, synth_add_in_units, synth_comm, synth_comm_in, synth_fermion_gen, synth_gen,
-    synth_mode_gen, synth_mul, synth_mul_in, synth_scale, synth_select_expectation,
+    synth_add, synth_add_in_units, synth_adjoint_in, synth_comm, synth_comm_in, synth_fermion_gen,
+    synth_gen, synth_mode_gen, synth_mul, synth_mul_in, synth_scale, synth_select_expectation,
     synth_select_expectation_with_herm,
 };
 pub use traits::{
-    AbelianTopoTheory, AlgebraFamily, ChargeTheory, DoubleTopoTheory, GenSpec, GradingGroup,
-    ModularTheory, PauliAlgebraFamily, PauliGrading, Relation, SpaceKind, TopoTheory,
+    AbelianTopoTheory, AlgebraFamily, ChargeTheory, CyclicCharges, GenSpec, GradingGroup,
+    ModularTheory, ParityCharges, PauliGrading, Relation, SiteRef, SpaceKind, TopoTheory,
 };
 pub use ty::{
-    AlgId, AnyonCharge, CellOffset, ChargeSet, CovTy, DimVec, FunctionalTy, GradeSet, HamTy, Herm,
-    IndexKind, IndexMismatch, IndexRegistry, IndexVal, Kind, ModelTy, NonUniqueFusion, OpTy,
-    OpTyId, Parity, PauliGrade, RatExp, RegionClassId, ScalarTy, StateTy, StrictIndices,
-    SuppTemplate, SyndromeError, TheoryTy, TopoIndex, Ty, TypeInterner, Typed, VectorKind, ZeroOf,
-    fuse_unique,
+    AlgId, AnyonCharge, BoundaryCondensate, CellOffset, ChargeSet, CovTy, DimVec,
+    FixedPointCondition, FunctionalTy, GradeSet, HamTy, Herm, IndexKind, IndexMismatch,
+    IndexRegistry, IndexVal, Kind, ModelAlgebra, ModelGroup, ModelOrder, ModelSymmetry, ModelTy,
+    NonUniqueFusion, OpTy, OpTyId, Parity, PauliGrade, RatExp, RegionClassId, ScalarTy, StateTy,
+    StrictIndices, SuppTemplate, SyndromeError, TheoryTy, TopoIndex, Ty, TypeInterner, Typed,
+    VectorKind, ZeroOf, fuse_unique,
 };
 
 #[cfg(test)]
@@ -215,6 +219,23 @@ mod tests {
     }
 
     #[test]
+    fn an_exact_zero_keeps_the_epistemic_sources_of_the_other_operand() {
+        let source = EpiKind::from_source(EpiSource::ScalingLimit, EpiMethod::ConservativeBound);
+        let mut err = Err::perturbative(Trunc::box_trunc(&[("x", 5)]));
+        err.epi = source.clone();
+        let approximate = ValueInfo::with_err(err, Valuation::constant());
+        let zero = ValueInfo::exact_zero();
+        for product in [mul_err(&zero, &approximate), mul_err(&approximate, &zero)] {
+            assert_eq!(product.trunc, Trunc::exact());
+            assert_eq!(product.epi, source);
+        }
+        let quotient = div_err(&zero, &approximate);
+        assert_eq!(quotient.trunc, Trunc::exact());
+        assert_eq!(quotient.epi, source);
+        assert!(mul_err(&zero, &ValueInfo::exact_nonzero()).is_exact());
+    }
+
+    #[test]
     fn type_rules_hermiticity_and_pcut_diagnostics() {
         let mut interner = TypeInterner::new();
         let x0 = synth_gen(
@@ -289,6 +310,9 @@ mod tests {
             &interner,
             &[
                 PcutTermInfo {
+                    placements: None,
+                    planar: false,
+                    operand: (),
                     name: "A_v".into(),
                     op_ty: x0_id,
                     coeff_is_integer: false,
@@ -296,6 +320,9 @@ mod tests {
                     span: Span::dummy(),
                 },
                 PcutTermInfo {
+                    placements: None,
+                    planar: false,
+                    operand: (),
                     name: "P_i".into(),
                     op_ty: z0_id,
                     coeff_is_integer: true,
@@ -303,6 +330,7 @@ mod tests {
                     span: Span::dummy(),
                 },
             ],
+            |_, _| None,
             Span::dummy(),
         )
         .unwrap_err();

@@ -9,10 +9,6 @@
 //! T_{(a,χ)}        = χ(a) / χ(1)
 //! ```
 //!
-//! and [`QuantumDouble::verify_modular`] proves that `S` is symmetric and unitary, that
-//! `(ST)³ = S²`, that `S²` is charge conjugation and that the Verlinde formula gives
-//! non-negative integers.
-//!
 //! Lagrangian algebras `A = Σ_a K_a · a` are **enumerated constructively** from pairs
 //! `(H, ω)` of a subgroup up to conjugacy and a class in `H²(H, U(1))` up to the action of
 //! the normalizer. The multiplicities are those of the `D(G)`-module of `ω`-twisted
@@ -25,18 +21,15 @@
 //! with `β_ω(h, k) = ω(h,k)/ω(k,h)`, the convention that fixes which class in
 //! `H²(H, U(1))` labels an algebra: for abelian `G` and `H = G` the flux `a` condenses
 //! with the charge `z ↦ β_ω(a, z)`, and the conjugate class `ω̄` gives the conjugate
-//! charges. The necessary conditions (`K_1 = 1`,
-//! `Σ K_a d_a = |G|`, `SK = K`, `TK = K`) are checked on every enumerated algebra, but a
-//! vector `K` is accepted as a Lagrangian algebra only if it is in the enumeration: the
-//! necessary conditions alone do not characterize them.
+//! charges.
 
 use std::collections::BTreeSet;
 
 use weyl_num::{Cyclotomic, Rational};
 
-use crate::character::CharacterTable;
 use crate::cohomology::{Cocycle, SecondCohomology};
-use crate::group::FinGroup;
+use weyl_group::character::CharacterTable;
+use weyl_group::group::FinGroup;
 
 /// The centralizer of a class representative, with its characters.
 #[derive(Debug, Clone)]
@@ -198,7 +191,7 @@ impl QuantumDouble {
         0
     }
 
-    fn modular(&self) -> crate::modular::ModularData<'_> {
+    pub fn modular(&self) -> crate::modular::ModularData<'_> {
         crate::modular::ModularData {
             n: self.n,
             order: self.group.order,
@@ -213,100 +206,22 @@ impl QuantumDouble {
     pub fn fusion(&self, i: usize, j: usize, k: usize) -> Option<u32> {
         self.modular().fusion(i, j, k)
     }
-    pub fn verify_modular(&self) -> Result<(), String> {
-        self.modular().verify_modular()
-    }
-    pub fn verify_fusion(&self) -> Result<(), String> {
-        self.modular().verify_fusion()
-    }
 
     /// The multiplicities `K_a` of the algebra built from the subgroup `subgroup` (sorted
     /// elements of `G`) and a cocycle on it.
     pub fn multiplicities(&self, subgroup: &[u32], cocycle: &Cocycle) -> Result<Vec<u32>, String> {
-        let g = &self.group;
-        if !g.is_subgroup(subgroup) {
-            return Err("the given subset is not a valid sorted subgroup".to_string());
-        }
-        let sub_group = g.subgroup(subgroup);
-        if !cocycle.is_cocycle(&sub_group) {
-            return Err("the cocycle is not valid on this subgroup".to_string());
-        }
-        let local = |x: u32| subgroup.binary_search(&x).ok().map(|i| i as u32);
-        let cosets = g.left_cosets(subgroup);
-        let mut out = Vec::with_capacity(self.n_anyons());
-        for anyon in &self.anyons {
-            let z = &self.centralizers[anyon.class];
-            let a = z.representative;
-            let mut sum = Cyclotomic::zero(self.n);
-            for &zeta in &z.elements {
-                let mut fixed = Cyclotomic::zero(self.n);
-                for &x in &cosets {
-                    let x_inv = g.inverse(x);
-                    let (Some(h), Some(k)) = (
-                        local(g.conjugate(a, x_inv)),
-                        local(g.conjugate(zeta, x_inv)),
-                    ) else {
-                        continue;
-                    };
-                    let phase = Cyclotomic::root_of_unity(
-                        self.n,
-                        i64::from(cocycle.commutator_phase(h, k)),
-                        cocycle.den,
-                    )
-                    .ok_or_else(|| {
-                        format!(
-                            "the cocycle takes a value outside Q(ζ_{}) on a commuting pair",
-                            self.n
-                        )
-                    })?;
-                    fixed = &fixed + &phase;
-                }
-                sum = &sum + &(&z.value(anyon.irrep, zeta).conj() * &fixed);
-            }
-            let value = sum
-                .scale(&Rational::new_i64(1, z.elements.len() as i64).expect("not empty"))
-                .as_rational()
-                .filter(|v| v.is_integer() && *v >= Rational::zero())
-                .ok_or_else(|| "a multiplicity is not a non-negative integer".to_string())?;
-            out.push(value.to_f64() as u32);
-        }
-        Ok(out)
-    }
-
-    /// The necessary conditions on the multiplicities of a Lagrangian algebra:
-    /// `K_1 = 1`, `Σ K_a d_a = |G|`, `SK = K`, `TK = K`.
-    pub fn check_modular_invariant(&self, k: &[u32]) -> Result<(), String> {
-        let m = self.n_anyons();
-        if k.len() != m {
-            return Err(format!("{} multiplicities for {m} anyons", k.len()));
-        }
-        if k[0] != 1 {
-            return Err(format!("the vacuum appears {} times", k[0]));
-        }
-        let dim: u64 = k
-            .iter()
-            .zip(&self.anyons)
-            .map(|(k, a)| u64::from(*k) * u64::from(a.dim))
-            .sum();
-        if dim != u64::from(self.group.order) {
-            return Err(format!("Σ K_a d_a = {dim}, expected {}", self.group.order));
-        }
-        for i in 0..m {
-            if k[i] != 0 && !self.t[i].is_one() {
-                return Err(format!(
-                    "{} has spin {} but appears in the algebra",
-                    self.anyon_name(i),
-                    self.t[i]
-                ));
-            }
-            let sk = (0..m).fold(Cyclotomic::zero(self.n), |acc, j| {
-                &acc + &self.s[i][j].scale(&Rational::from_i64(i64::from(k[j])))
-            });
-            if sk != Cyclotomic::from_i64(self.n, i64::from(k[i])) {
-                return Err(format!("(SK)_{i} = {sk} ≠ K_{i} = {}", k[i]));
-            }
-        }
-        Ok(())
+        self.modular().multiplicities(
+            &self.group,
+            subgroup,
+            cocycle,
+            |i| {
+                (
+                    self.centralizers[i].representative,
+                    &self.centralizers[i].elements,
+                )
+            },
+            |a, z| self.centralizers[a.class].value(a.irrep, z).clone(),
+        )
     }
 
     /// Every Lagrangian algebra of `D(G)`, one per pair `(H, ω)` up to conjugation.
@@ -336,11 +251,6 @@ impl QuantumDouble {
                     );
                 }
                 let multiplicities = self.multiplicities(&subgroup, &cocycle)?;
-                self.check_modular_invariant(&multiplicities).map_err(|e| {
-                    format!(
-                        "the algebra of ({subgroup:?}, {class:?}) is not modular invariant: {e}"
-                    )
-                })?;
                 out.push(LagrangianAlgebra {
                     subgroup: subgroup.clone(),
                     class,
@@ -426,9 +336,7 @@ mod tests {
     use super::*;
 
     fn double(group: FinGroup) -> QuantumDouble {
-        let d = QuantumDouble::new(group).unwrap();
-        d.verify_modular().unwrap();
-        d
+        QuantumDouble::new(group).unwrap()
     }
 
     fn z2z2() -> FinGroup {
@@ -466,7 +374,6 @@ mod tests {
             let mut found: Vec<u32> = d.anyons.iter().map(|a| a.dim).collect();
             found.sort_unstable();
             assert_eq!(found, dims, "{name}");
-            d.verify_fusion().unwrap();
         }
     }
 
@@ -542,7 +449,6 @@ mod tests {
             let algebras = d.lagrangian_algebras().unwrap();
             assert_eq!(algebras.len(), count, "{name}");
             for algebra in &algebras {
-                d.check_modular_invariant(&algebra.multiplicities).unwrap();
                 assert!(
                     algebra
                         .cocycle
@@ -672,16 +578,8 @@ mod tests {
     }
 
     #[test]
-    fn necessary_conditions_reject_what_is_not_an_algebra() {
+    fn cocycle_must_belong_to_the_declared_subgroup() {
         let d = double(FinGroup::cyclic(2));
-        // {1, f}: the fermion has spin −1.
-        assert!(d.check_modular_invariant(&[1, 0, 0, 1]).is_err());
-        assert!(d.check_modular_invariant(&[1, 1, 0, 0]).is_ok());
-        assert!(d.check_modular_invariant(&[1, 0, 1, 0]).is_ok());
-        assert!(d.check_modular_invariant(&[1, 1, 1, 1]).is_err());
-        assert!(d.check_modular_invariant(&[0, 1, 1, 0]).is_err());
-        assert!(d.check_modular_invariant(&[1, 0]).is_err());
-        // A cocycle on the wrong subgroup is refused.
         assert!(d.multiplicities(&[0, 1], &Cocycle::trivial(1)).is_err());
     }
 }

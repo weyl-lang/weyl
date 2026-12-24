@@ -2,6 +2,14 @@
 
 use weyl_hir::{ElaborateResult, TheoryMorphism, elaborate, query};
 use weyl_syntax::{DiagCode, FileId, parse};
+use weyl_types::{
+    BoundaryCondensate,
+    FixedPointCondition::{CouplingZero, ParameterZero},
+    ModelAlgebra,
+    ModelGroup::Z2,
+    ModelOrder::{Condensed, Deligne, Double},
+    ModelSymmetry::{OnSite, OneForm},
+};
 
 const EXAMPLE: &str = include_str!("../../../examples/toric_gauge_combinators.weyl");
 
@@ -46,22 +54,29 @@ fn the_example_expands_to_the_benchmark_and_every_refinement_is_verified() {
     // Model types carry what the verbose version had to declare by hand.
     let ty = |name: &str| &m.models.iter().find(|i| i.name == name).unwrap().ty;
     assert!(m.models.iter().all(|i| i.admissible));
-    assert_eq!(ty("bulk").topo.as_ref().unwrap().theory, "D(ℤ₂)");
+    assert_eq!(ty("bulk").topo.as_ref().unwrap().theory, Double(Z2));
     assert!(ty("bulk").topo.as_ref().unwrap().fixed_point.is_empty());
-    assert_eq!(ty("bulk").symmetry.as_deref(), Some("ℤ₂^(1)"));
+    assert_eq!(ty("bulk").symmetry, Some(OneForm(Z2)));
+    assert_eq!(ty("bulk").algebra, ModelAlgebra::EdgeQudit(Z2));
     assert_eq!(
         ty("R").condensates,
-        vec![("∂Λ".into(), vec!["1".into(), "e".into()])]
+        vec![BoundaryCondensate {
+            boundary: "∂Λ".into(),
+            anyons: vec!["1".into(), "e".into()]
+        }]
     );
     assert_eq!(
         ty("S").condensates,
-        vec![("∂Λ".into(), vec!["1".into(), "m".into()])]
+        vec![BoundaryCondensate {
+            boundary: "∂Λ".into(),
+            anyons: vec!["1".into(), "m".into()]
+        }]
     );
     assert_eq!(ty("H₀").condensates, ty("R").condensates);
     // Away from the fixed point the type claims the phase only where the extra terms vanish.
     assert_eq!(
         ty("H").topo.as_ref().unwrap().fixed_point,
-        vec!["x = 0", "κ₁ = 0", "κ₂ = 0"]
+        ["x", "κ₁", "κ₂"].map(|name| ParameterZero(name.into()))
     );
 
     // T-Bdy re-derived each refinement from the expansion with the centralizer solver.
@@ -118,7 +133,7 @@ claim  dual of (R + x S) under KW(∂Λ) = R + x S
 "
     );
     let res = run(&src);
-    assert_eq!(codes(&res), vec![DiagCode::E0340], "{:#?}", res.diagnostics);
+    assert_eq!(codes(&res), vec![DiagCode::E0341], "{:#?}", res.diagnostics);
     assert!(
         res.diagnostics[0]
             .reasoning
@@ -135,7 +150,7 @@ claim  H₀ = H_wrong
 "
     );
     let res = run(&src);
-    assert_eq!(codes(&res), vec![DiagCode::E0340], "{:#?}", res.diagnostics);
+    assert_eq!(codes(&res), vec![DiagCode::E0341], "{:#?}", res.diagnostics);
     // The error points into the user's source, not into the expansion.
     let label = &res.diagnostics[0].labels[0];
     assert!(src[label.span.start as usize..label.span.end as usize].contains("H₀ = H_wrong"));
@@ -212,7 +227,7 @@ fn premises_of_the_rules_are_enforced() {
     );
     reject(
         "define 𝒯 ≔ condense {1, e₁e₂} in D(ℤ₂) ⊠ D(ℤ₂)\nclaim 𝒯 = D(ℤ₄)",
-        DiagCode::E0340,
+        DiagCode::E0341,
         "different topological orders",
     );
     // Couple: the coupling must be Hermitian (checked on the expansion by T-Ham).
@@ -244,8 +259,27 @@ define K ≔ integrate out H₀ in H to O(x⁴)
     assert!(expanded.contains("define C ≔ − J Σ_v A_v − J Σ_p B_p + V"));
     assert!(expanded.contains("claim  V : Hermitian, local"));
     assert!(expanded.contains("expand K ≔ pCUT of H around H₀ to O(x⁴)"));
+    let nested = run(&format!(
+        "{HEADER}given σ : qubit on edges(Λ)
+define V ≔ − x Σ_i σˣ_{{d_i}}
+define R ≔ boundary terms of bulk at ∂Λ condensing {{1, e}}
+define H₀ ≔ bulk − R
+define K ≔ integrate out H₀ in (couple H₀ by V) to O(x⁴)
+"
+    ));
+    assert!(nested.diagnostics.is_empty(), "{:#?}", nested.diagnostics);
+    let expanded = nested.module.expanded_source.as_deref().unwrap();
+    assert!(
+        expanded.contains(
+            "expand K ≔ pCUT of (− J Σ_v A_v − J Σ_p B_p − Σ_i P_i + V) around H₀ to O(x⁴)"
+        ),
+        "{expanded}"
+    );
     let c = &res.module.models.iter().find(|i| i.name == "C").unwrap().ty;
-    assert_eq!(c.topo.as_ref().unwrap().fixed_point, vec!["V = 0"]);
+    assert_eq!(
+        c.topo.as_ref().unwrap().fixed_point,
+        vec![CouplingZero("V".into())]
+    );
     assert!(c.symmetry.is_none());
     // The smooth termination condenses m with no extra terms; T-Bdy confirms it.
     assert!(
@@ -309,11 +343,11 @@ define TC_dual ≔ dual of TC under EM(Λ)
         .find(|i| i.name == "TC_dual")
         .unwrap()
         .ty;
-    assert_eq!(dual.topo.as_ref().unwrap().theory, "D(ℤ₂)");
+    assert_eq!(dual.topo.as_ref().unwrap().theory, Double(Z2));
 
     // The model is self-dual only at J = K.
     let res = run(&format!("{torus}claim TC_dual = TC\n"));
-    assert_eq!(codes(&res), vec![DiagCode::E0340], "{:#?}", res.diagnostics);
+    assert_eq!(codes(&res), vec![DiagCode::E0341], "{:#?}", res.diagnostics);
     let equal = torus.replace("with flux energy K", "with flux energy J");
     let res = run(&format!("{equal}claim TC_dual = TC\n"));
     assert!(res.diagnostics.is_empty(), "{:#?}", res.diagnostics);
@@ -357,7 +391,7 @@ claim  D₃ = 2 R + 2 x S − S
     // The self-dual claim is decided by ClaimEq on the operator.
     let wrong = src.replace("claim  D = S + x R", "claim  D = R + x S");
     let res = run(&wrong);
-    assert_eq!(codes(&res), vec![DiagCode::E0340], "{:#?}", res.diagnostics);
+    assert_eq!(codes(&res), vec![DiagCode::E0341], "{:#?}", res.diagnostics);
 
     // A bulk term is outside the boundary chain's bond algebra in either reading.
     let res = run(&format!(
@@ -412,7 +446,7 @@ claim  Hdd = 2 Σ_i P_i + 2 x Σ_i σˣ_{{d_i}} − Σ_i σˣ_{{d_i}}
         "claim  Hd = Σ_i σˣ_{d_i} + x Σ_i P_i",
         "claim  Hd = Σ_i P_i + x Σ_i σˣ_{d_i}",
     );
-    assert_eq!(codes(&run(&wrong)), vec![DiagCode::E0340]);
+    assert_eq!(codes(&run(&wrong)), vec![DiagCode::E0341]);
 
     let rejects = |decl: &str, needle: &str| {
         let res = run(&format!("{CHAIN}{decl}\n"));
@@ -450,13 +484,75 @@ define Hd ≔ dual of (Σ_i P_i + x Σ_i σᶻ_{h_i}) under B",
 #[test]
 fn finite_double_constructions_and_mode_elimination() {
     let res = run(
-        "model finite group boundary\ngiven G : finite group = S₃\ngiven K : subgroup of G\ngiven Λ : oriented square lattice on a half-plane, ∂Λ : boundary of Λ at y = 0\ndefine matter ≔ paramagnet on vertices(Λ)\ndefine bulk ≔ gauge G in matter\ndefine pair ≔ stack(bulk, bulk)\ndefine A ≔ 𝒜(K)\ndefine R ≔ boundary terms of bulk at ∂Λ condensing A\ndefine H ≔ bulk − R\nclaim all terms of H commute\n",
+        "model finite group boundary\ngiven G : finite group = S₃\ngiven K : subgroup of G\ngiven Λ : oriented square lattice on a half-plane, ∂Λ : boundary of Λ at y = 0\ndefine matter ≔ paramagnet on vertices(Λ)\ndefine bulk ≔ gauge G in matter\ndefine pair ≔ stack(D(G), D(G))\ndefine A ≔ 𝒜(K)\ndefine R ≔ boundary terms of bulk at ∂Λ condensing A\ndefine H ≔ bulk − R\nclaim all terms of H commute\n",
     );
     assert!(res.diagnostics.is_empty(), "{:?}", res.diagnostics);
     assert_eq!(res.module.modular_orders["pair"].rank(), 64);
     let gauge = res.module.gauge.unwrap();
+    let group = weyl_types::ModelGroup::Named {
+        symbol: "G".into(),
+        instance: Some("S₃".into()),
+    };
+    let bulk = &gauge.model_types["bulk"];
+    assert_eq!(
+        bulk.symmetry,
+        Some(weyl_types::ModelSymmetry::Rep(group.clone()))
+    );
+    assert_eq!(bulk.topo.as_ref().unwrap().theory, Double(group));
     assert_eq!(gauge.constructions.len(), 2);
     assert!(gauge.claims.iter().all(|(_, r)| r.verified.len() == 1));
+
+    // Stack: two models on the edge field of one lattice are not independent, in this
+    // family as among the Hamiltonian ones.
+    let shared = run(
+        "model finite group boundary\ngiven G : finite group = S₃\ngiven Λ : oriented square lattice on a half-plane, ∂Λ : boundary of Λ at y = 0\ndefine matter ≔ paramagnet on vertices(Λ)\ndefine bulk ≔ gauge G in matter\ndefine pair ≔ stack(bulk, bulk)\n",
+    );
+    assert!(
+        shared.diagnostics.iter().any(
+            |d| d.code == DiagCode::E0101 && d.message.contains("share the degrees of freedom")
+        ),
+        "{:?}",
+        shared.diagnostics
+    );
+
+    // A field and a statement only a Hamiltonian program reads are each refused by every
+    // exact family, not left out.
+    for (program, field, statement) in [
+        (
+            "given G : finite group = S₃\ngiven Λ : oriented square lattice on a half-plane, ∂Λ : boundary of Λ at y = 0\ndefine matter ≔ paramagnet on vertices(Λ)\ndefine bulk ≔ gauge G in matter\n".to_string(),
+            DiagCode::E0101,
+            DiagCode::E0002,
+        ),
+        (
+            "define ω ≔ generator 1 of H³(ℤ₂, U(1))\ndefine M ≔ SPT(ℤ₂,ω)\n".to_string(),
+            DiagCode::E0350,
+            DiagCode::E0350,
+        ),
+        (
+            include_str!("../../../examples/fibonacci_string_net.weyl").to_string(),
+            DiagCode::E0370,
+            DiagCode::E0370,
+        ),
+        (
+            include_str!("../../../examples/string_net_peps_mpo.weyl").to_string(),
+            DiagCode::E0373,
+            DiagCode::E0373,
+        ),
+    ] {
+        let alone = run(&program);
+        assert!(alone.diagnostics.is_empty(), "{:?}", alone.diagnostics);
+        for (line, code) in [
+            ("given cc : fermion on vertices(Ω)", field),
+            ("expand K ≔ SW of H around H₀", statement),
+        ] {
+            let mixed = run(&format!("{program}\n{line}\n"));
+            assert!(
+                mixed.diagnostics.iter().any(|d| d.code == code),
+                "{line}: {:?}",
+                mixed.diagnostics
+            );
+        }
+    }
 
     let res = run(
         "model stacked doubles\ndefine C ≔ D(S₃)\ndefine Pair ≔ stack(C, C)\ndefine Vacuum ≔ condense 𝒜(S₃) in C\n",
@@ -474,4 +570,150 @@ fn finite_double_constructions_and_mode_elimination() {
     let res = run(&source);
     assert!(res.diagnostics.is_empty(), "{:?}", res.diagnostics);
     assert_eq!(res.module.sw_models.len(), 1);
+
+    // The method follows the preconditions of pCUT, not the kind of field: the exchange
+    // within a dimer of spins has no equidistant spectrum, so the spins are integrated
+    // out by SW although the program declares no fermion or boson.
+    // One number operator with an integer coefficient does not square to 1, so its
+    // spectrum is not the ±1 pCUT counts: the mode is integrated out by SW, and asking
+    // for pCUT is refused.
+    let single = "model single mode\ngiven Λ : open chain of 2 sites\n\
+                  given c : fermion on vertices(Λ)\ngiven g : small parameter\n\
+                  define H₀ ≔ 3 c†_2 c_2\ndefine V ≔ g (c†_1 c_2 + c†_2 c_1)\n\
+                  define H ≔ H₀ + V\n";
+    let res = run(&format!(
+        "{single}define K ≔ integrate out H₀ in H to O(g³)\n"
+    ));
+    assert!(res.diagnostics.is_empty(), "{:?}", res.diagnostics);
+    assert_eq!(res.module.sw_models.len(), 1);
+    let res = run(&format!(
+        "{single}expand K ≔ pCUT of H around H₀ to O(g³)\n"
+    ));
+    assert!(
+        res.diagnostics.iter().any(|d| d.code == DiagCode::E0412),
+        "{:?}",
+        res.diagnostics
+    );
+
+    let source = include_str!("../../../examples/heisenberg_dimer_sw.weyl").replace(
+        "expand H_eff ≔ SW of H around H₀ to total order 4 in (λ)",
+        "define H_eff ≔ integrate out H₀ in H to O(λ⁴)",
+    );
+    let res = run(&source);
+    assert!(res.diagnostics.is_empty(), "{:?}", res.diagnostics);
+    assert_eq!(res.module.sw_models.len(), 1);
+    let expanded = res.module.expanded_source.as_deref().unwrap();
+    assert!(
+        expanded.contains("expand H_eff ≔ SW of H around H₀ to O(λ⁴)"),
+        "{expanded}"
+    );
+}
+
+#[test]
+fn nested_constructions_infer_the_outer_type() {
+    let header = "given Λ : square lattice on a torus (L by L)
+given J : positive integer
+given x : small parameter
+given σ : qubit on edges(Λ)
+define P ≔ paramagnet on vertices(Λ)
+define B ≔ gauge ℤ₂ in (J · P) with flux energy J
+define V ≔ x B
+define W ≔ x (condense {1, e} in B)
+";
+    let constructors = ["stack", "couple", "gauge", "condense", "dual"];
+    for inner in constructors {
+        for outer in constructors {
+            let base = if outer == "gauge" { "stack(B, P)" } else { "B" };
+            let operand = match inner {
+                "stack" => "stack(B, P)".to_string(),
+                "couple" => format!("couple ({base}) by V"),
+                "gauge" if outer == "gauge" => "gauge ℤ₂ in stack(P, P)".into(),
+                "gauge" => "gauge ℤ₂ in P".into(),
+                "condense" if outer == "condense" => {
+                    "condense {1, e₁} in (gauge ℤ₂ in stack(B, P))".into()
+                }
+                "condense" => format!("condense {{1, e}} in ({base})"),
+                "dual" => format!("dual of ({base}) under EM(Λ)"),
+                _ => unreachable!(),
+            };
+            let expression = match outer {
+                "stack" => format!("stack(({operand}), P)"),
+                "couple" if inner == "condense" => format!("couple ({operand}) by W"),
+                "couple" => format!("couple ({operand}) by V"),
+                "gauge" => format!("gauge ℤ₂ in ({operand})"),
+                "condense" if inner == "condense" => format!("condense {{1, m₂}} in ({operand})"),
+                "condense" => format!("condense {{1, e}} in ({operand})"),
+                "dual" => format!("dual of ({operand}) under EM(Λ)"),
+                _ => unreachable!(),
+            };
+            let source = format!("{header}define T ≔ {expression}\n");
+            let result = run(&source);
+            assert!(
+                result.diagnostics.is_empty(),
+                "{source}{:?}",
+                result.diagnostics
+            );
+            let model = result
+                .module
+                .models
+                .iter()
+                .find(|m| m.name == "T")
+                .unwrap_or_else(|| panic!("{source}"));
+            assert!(model.admissible, "{source}");
+            let condensed = inner == "condense" || outer == "condense";
+            let mut symmetry = if condensed { OnSite(Z2) } else { OneForm(Z2) };
+            let mut order = if condensed {
+                Condensed {
+                    parent: Box::new(Double(Z2)),
+                    algebra: vec!["1".into(), "e".into()],
+                }
+            } else {
+                Double(Z2)
+            };
+            if outer == "condense" && inner == "condense" {
+                symmetry = OnSite(Z2).product(OnSite(Z2));
+                order = Deligne(Box::new(Double(Z2)), Box::new(Double(Z2)));
+                for charge in ["e₁", "m₂"] {
+                    order = Condensed {
+                        parent: Box::new(order),
+                        algebra: vec!["1".into(), charge.into()],
+                    };
+                }
+                let expanded = result.module.expanded_source.as_deref().unwrap();
+                assert!(
+                    expanded.contains("σgˣ_l") && expanded.contains("σᶻ_l"),
+                    "{expanded}"
+                );
+            } else if outer == "gauge" {
+                symmetry = symmetry.product(OneForm(Z2));
+                order = Deligne(Box::new(order), Box::new(Double(Z2)));
+                let ambient = query::theory_of(&result.module);
+                let anyon = |name| ambient.inner().anyon_by_name(name).unwrap();
+                use weyl_group::AnyonTheory;
+                assert!(ambient.mutual(anyon("e₁"), anyon("m₂")).is_one());
+                assert!(!ambient.mutual(anyon("e₂"), anyon("m₂")).is_one());
+            } else {
+                for _ in 0..(usize::from(inner == "stack") + usize::from(outer == "stack")) {
+                    symmetry = symmetry.product(OnSite(Z2));
+                }
+            }
+            let topo = model.ty.topo.as_ref().unwrap();
+            assert_eq!(topo.theory, order, "{source}");
+            let rank = if condensed { 1 } else { 4 } * if outer == "gauge" { 4 } else { 1 };
+            assert_eq!(
+                topo.theory.abelian_theory().unwrap().dim(),
+                rank,
+                "{source}"
+            );
+            assert_eq!(model.ty.symmetry, Some(symmetry), "{source}");
+            let conditions = if inner == "couple" || outer == "couple" {
+                vec![CouplingZero(
+                    if inner == "condense" { "W" } else { "V" }.into(),
+                )]
+            } else {
+                vec![]
+            };
+            assert_eq!(topo.fixed_point, conditions, "{source}");
+        }
+    }
 }

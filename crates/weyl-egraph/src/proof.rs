@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 use weyl_canonical::{PauliAxis, Phase};
-use weyl_hir::query::{poly_add, poly_scale};
-use weyl_hir::{ParamPoly, SirModel, TermTemplate};
+use weyl_sir::{ParamPoly, SirModel, TermTemplate};
+use weyl_sir::{poly_add, poly_scale, poly_sub};
 use weyl_types::{CellOffset, GradeSet, Herm, RegionClassId};
 
 use crate::egraph::{
@@ -337,33 +337,7 @@ pub fn normal_form(model: &SirModel) -> BTreeMap<NormalKey, (ParamPoly, ParamPol
     let spec_by_name = specialized_regions_by_name(model);
     let mut out: BTreeMap<NormalKey, (ParamPoly, ParamPoly)> = BTreeMap::new();
     for t in &model.terms {
-        let (phase, word) = canonical_word(t);
-        let word = word_key_shifted(&word, t);
-        let mut axes: Vec<String> = t
-            .orbit
-            .translation_axes
-            .iter()
-            .map(|a| format!("{a:?}"))
-            .collect();
-        axes.sort();
-        axes.dedup();
-        let exclusions = if t.orbit.region_class.0 == 0 {
-            spec_by_name
-                .get(t.name.as_str())
-                .cloned()
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let key = NormalKey {
-            region: t.orbit.region_class,
-            is_unperturbed: t.tags.is_unperturbed,
-            unperturbed_name: t.tags.is_unperturbed.then(|| t.name.to_string()),
-            axes,
-            exclusions,
-            placement_footprint: template_placement_footprint(t),
-            word,
-        };
+        let (phase, key) = template_normal_key(t, &spec_by_name);
         let coeff = poly_scale(&t.coeff, 1);
         let (re, im) = match phase {
             Phase::One => (coeff, zero()),
@@ -403,10 +377,6 @@ fn format_site_map(map: &BTreeMap<Site, PauliAxis>) -> String {
         .join(" · ")
 }
 
-fn poly_sub(a: &ParamPoly, b: &ParamPoly) -> ParamPoly {
-    poly_add(a, &poly_scale(b, -1))
-}
-
 fn template_placement_footprint(t: &TermTemplate) -> Vec<(i32, SmolStr)> {
     if t.orbit.region_class.0 != 0 {
         return Vec::new();
@@ -422,8 +392,12 @@ fn template_placement_footprint(t: &TermTemplate) -> Vec<(i32, SmolStr)> {
     fp
 }
 
-fn template_normal_key(t: &TermTemplate, spec_by_name: &BTreeMap<&str, Vec<u32>>) -> NormalKey {
-    let (_, word) = canonical_word(t);
+/// The phase of a template's canonical word, and the key it is collected under.
+fn template_normal_key(
+    t: &TermTemplate,
+    spec_by_name: &BTreeMap<&str, Vec<u32>>,
+) -> (Phase, NormalKey) {
+    let (phase, word) = canonical_word(t);
     let word = word_key_shifted(&word, t);
     let mut axes: Vec<String> = t
         .orbit
@@ -441,7 +415,7 @@ fn template_normal_key(t: &TermTemplate, spec_by_name: &BTreeMap<&str, Vec<u32>>
     } else {
         Vec::new()
     };
-    NormalKey {
+    let key = NormalKey {
         region: t.orbit.region_class,
         is_unperturbed: t.tags.is_unperturbed,
         unperturbed_name: t.tags.is_unperturbed.then(|| t.name.to_string()),
@@ -449,14 +423,15 @@ fn template_normal_key(t: &TermTemplate, spec_by_name: &BTreeMap<&str, Vec<u32>>
         exclusions,
         placement_footprint: template_placement_footprint(t),
         word,
-    }
+    };
+    (phase, key)
 }
 
 fn delta_q_set(model: &SirModel) -> BTreeMap<NormalKey, BTreeSet<String>> {
     let spec_by_name = specialized_regions_by_name(model);
     let mut out: BTreeMap<NormalKey, BTreeSet<String>> = BTreeMap::new();
     for t in &model.terms {
-        let key = template_normal_key(t, &spec_by_name);
+        let (_, key) = template_normal_key(t, &spec_by_name);
         let slot = out.entry(key).or_default();
         for p in &t.tags.allowed_delta_q_sym {
             slot.insert(format!("{:?}", poly_scale(p, 1).terms));
@@ -472,7 +447,7 @@ fn strict_reps_set(model: &SirModel) -> BTreeMap<NormalKey, BTreeSet<String>> {
     let spec_by_name = specialized_regions_by_name(model);
     let mut out: BTreeMap<NormalKey, BTreeSet<String>> = BTreeMap::new();
     for t in &model.terms {
-        let key = template_normal_key(t, &spec_by_name);
+        let (_, key) = template_normal_key(t, &spec_by_name);
         let slot = out.entry(key).or_default();
         if let Some(op) = &t.tags.op_ty {
             slot.insert(format!(
@@ -807,7 +782,7 @@ pub fn lean_obligations(
     let keys: BTreeSet<_> = after
         .terms
         .iter()
-        .map(|t| template_normal_key(t, &regions))
+        .map(|t| template_normal_key(t, &regions).1)
         .collect();
     verify_structure(before, after, keys.iter())?;
     let mut products = Vec::new();
@@ -816,7 +791,7 @@ pub fn lean_obligations(
         let hadamard = model.duality != raw.duality;
         let regions = specialized_regions_by_name(model);
         for (t, input) in model.terms.iter().zip(&raw.terms) {
-            let key = template_normal_key(t, &regions);
+            let (_, key) = template_normal_key(t, &regions);
             let (phase, word) = canonical_word(t);
             let mut sites: BTreeMap<Site, Vec<u8>> = BTreeMap::new();
             for f in &input.local.factors {

@@ -16,7 +16,7 @@
 //! modulo `d_i`. Every representative returned is re-checked against the cocycle
 //! condition before it leaves this module.
 
-use crate::group::FinGroup;
+use weyl_group::group::FinGroup;
 
 /// A normalized 2-cocycle with values in the `den`-th roots of unity:
 /// `ω(a, b) = e^{2πi · values[a·|H| + b] / den}`.
@@ -306,7 +306,10 @@ impl SecondCohomology {
         );
         let n = self.order;
         let m = n - 1;
-        let den = self.invariants.iter().fold(1u32, |acc, d| num_lcm(acc, *d));
+        let den = self
+            .invariants
+            .iter()
+            .fold(1u32, |acc, d| num_integer::lcm(acc, *d));
         let mut values = vec![0u32; (n * n) as usize];
         for a in 1..n {
             for b in 1..n {
@@ -353,16 +356,6 @@ impl SecondCohomology {
         }
         Some(class)
     }
-}
-
-fn num_lcm(a: u32, b: u32) -> u32 {
-    let gcd = |mut a: u32, mut b: u32| {
-        while b != 0 {
-            (a, b) = (b, a % b);
-        }
-        a
-    };
-    a / gcd(a, b) * b
 }
 
 #[cfg(test)]
@@ -435,6 +428,12 @@ mod tests {
         broken.values[5] ^= 1;
         assert!(!broken.is_cocycle(&v4));
     }
+}
+
+#[derive(Debug, Clone)]
+pub enum CohomologyWitness {
+    Equivalent(FinGroup, NCocycle, NCocycle, NCocycle),
+    Admissible(FinGroup, NCocycle, Vec<u32>, NCocycle),
 }
 
 mod higher;

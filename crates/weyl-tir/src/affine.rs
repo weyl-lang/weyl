@@ -2,7 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use weyl_num::{Rational, linear::SparseRow};
+use weyl_num::Rational;
+pub type SparseRow = BTreeMap<usize, Rational>;
 use weyl_types::Err;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

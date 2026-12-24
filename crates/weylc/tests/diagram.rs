@@ -1,52 +1,15 @@
 //! `weylc diagram` on the example theory, end to end.
 
-use weyl_egraph::diagram::{Guidance, SearchLimits, Strategy};
 use weyl_lean::lean::LeanProject;
+use weyl_lean::string_diagram::SearchLimits;
 use weylc::diagrams::{DiagramOptions, Verdict, render, run};
 
 const EXAMPLE: &str = include_str!("../../../examples/lagrangian_algebra.wdiag");
 
-fn options(lean: bool) -> DiagramOptions {
+fn options() -> DiagramOptions {
     DiagramOptions {
         limits: SearchLimits::default(),
-        lean,
         emit: None,
-        egraph: false,
-    }
-}
-
-#[test]
-fn union_find_engine_agrees_and_its_chains_replay() {
-    let bfs = run(EXAMPLE, &options(false)).unwrap();
-    let uf = run(
-        EXAMPLE,
-        &DiagramOptions {
-            egraph: true,
-            ..options(false)
-        },
-    )
-    .unwrap();
-    assert_eq!(bfs.models, uf.models);
-    assert_eq!(bfs.strategies["four_fold"], Strategy::BinaryMerges);
-    assert_eq!(
-        bfs.strategies["unit_twice"],
-        Strategy::EGraph(Guidance::Position)
-    );
-    assert!(matches!(uf.strategies["four_fold"], Strategy::EGraph(_)));
-    assert!(!bfs.strategies.contains_key("false_unit"));
-    assert_eq!(bfs.statements.len(), uf.statements.len());
-    for ((name, a, _, _), (_, b, proof, _)) in bfs.statements.iter().zip(&uf.statements) {
-        assert_eq!(
-            std::mem::discriminant(a),
-            std::mem::discriminant(b),
-            "{name}: {a:?} vs {b:?}"
-        );
-        if let Some(proof) = proof {
-            let theorem = uf.theory.theorems.iter().find(|t| &t.name == name).unwrap();
-            proof
-                .proves(&uf.theory.signature, &uf.theory.rules, &theorem.rhs)
-                .unwrap();
-        }
     }
 }
 
@@ -63,9 +26,9 @@ theorem reverse : (X * times) ; times = (times * X) ; times by rotate
 theorem blocked : (times * X) ; times = (X * times) ; times by assoc
 theorem independent : times * times = (X * X * times) ; (times * X) by assoc
 ";
-    let report = run(text, &options(false)).unwrap();
-    for name in ["forward", "reverse", "independent"] {
-        assert_eq!(report.strategies[name], Strategy::BinaryMerges);
+    let report = run(text, &options()).unwrap();
+    for i in [0, 1, 3] {
+        assert!(matches!(report.statements[i].1, Verdict::Proved { .. }));
     }
     assert!(matches!(report.statements[2].1, Verdict::Open { .. }));
     assert!(report.statements[2].2.is_none());
@@ -73,7 +36,7 @@ theorem independent : times * times = (X * X * times) ; (times * X) by assoc
 
 #[test]
 fn instances_refute_and_derivations_replay() {
-    let report = run(EXAMPLE, &options(false)).unwrap();
+    let report = run(EXAMPLE, &options()).unwrap();
     // The electric algebra is a model; the fermionic one fails commutativity only.
     assert_eq!(
         report.models,
@@ -98,7 +61,7 @@ fn instances_refute_and_derivations_replay() {
         "under_crossing",
     ] {
         assert!(
-            matches!(verdict(name), Verdict::Derived { .. }),
+            matches!(verdict(name), Verdict::Proved { .. }),
             "{name}: {:?}",
             verdict(name)
         );
@@ -119,9 +82,9 @@ fn instances_refute_and_derivations_replay() {
             .all(|s| s.3 == ["electric"])
     );
     let text = render(&report);
-    assert!(text.contains("theorem inner_swap: derived in 3 step(s) using assoc, comm; replayed, not checked by Lean; holds in electric"), "{text}");
+    assert!(text.contains("theorem inner_swap: PROVED"), "{text}");
     assert!(
-        text.contains("[← assoc]")
+        text.contains("checked by Lean")
             && text.contains("REFUTED: the two sides differ in the model electric"),
         "{text}"
     );
@@ -136,7 +99,7 @@ fn a_statement_without_a_model_against_it_stays_open() {
         .take_while(|l| !l.starts_with("instance"))
         .collect::<Vec<_>>()
         .join("\n");
-    let report = run(&text, &options(false)).unwrap();
+    let report = run(&text, &options()).unwrap();
     let (_, verdict, proof, _) = report
         .statements
         .iter()
@@ -150,7 +113,7 @@ fn a_statement_without_a_model_against_it_stays_open() {
         "theorem inner_swap : (A * braid[A,A]) ; (mu * A) ; mu = (mu * A) ; mu by assoc",
     );
     assert_ne!(restricted, text);
-    let report = run(&restricted, &options(false)).unwrap();
+    let report = run(&restricted, &options()).unwrap();
     assert!(matches!(
         report
             .statements
@@ -173,7 +136,7 @@ fn lean_checks_every_derivation() {
         EXAMPLE,
         &DiagramOptions {
             emit: Some(dir.clone()),
-            ..options(true)
+            ..options()
         },
     )
     .unwrap();

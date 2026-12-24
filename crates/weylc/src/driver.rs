@@ -7,14 +7,50 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use weyl_hir::{
-    DeriveGraph, HirModule, IncrementalDb, SirModel, elaborate_with_scaling_proofs, lower_to_sir,
+    DeriveGraph, HirModule, IncrementalDb, SirModel, elaborate_with_host, lower_to_sir,
 };
-use weyl_mcp::{SessionBudget, TelemetryRecord};
-use weyl_oracle::Verdict;
+use weyl_mcp::{CompilerObligation, SessionBudget, TelemetryRecord};
+use weyl_oracle::{InconclusiveCause, Verdict};
 use weyl_syntax::{Diagnostic, FileId, Parse, SourceMap, format_cst, parse};
 use weyl_tir::TirKernel;
 
 use crate::pass::{CriticalSlice, Estimate, HeuristicScheduler, NamedSeries, PassCx};
+
+pub(crate) fn rejection_obligations(
+    run_id: &str,
+    diagnostics: &[Diagnostic],
+) -> Vec<CompilerObligation> {
+    use weyl_syntax::DiagCode;
+    diagnostics
+        .iter()
+        .filter(|d| d.is_error())
+        .enumerate()
+        .map(|(i, d)| {
+            let rule = d
+                .reasoning
+                .last()
+                .map_or(d.code.rule(), |step| step.rule.as_str());
+            let kind = match (d.claim, d.code) {
+                (Some(failure), _) => failure.obligation_kind().to_owned(),
+                (_, DiagCode::E0330) if rule == "T-SW" => {
+                    serde_json::json!(InconclusiveCause::ResourceLimit)
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                }
+                _ => "prerequisite".to_owned(),
+            };
+            CompilerObligation {
+                id: format!("{run_id}:{}:{i}", d.code.as_str()),
+                node: rule.into(),
+                kind,
+                summary: format!("{} {}", d.code.as_str(), d.message),
+                needed_fact: d.help.as_deref().unwrap_or(&d.message).to_owned(),
+                suggested_tools: vec!["weyl.query".into()],
+            }
+        })
+        .collect()
+}
 
 /// Lean source checking `theorem` against the convergence proposition of the lattice
 /// family `model`. Both are names relative to `WeylLib`: a family `P.F` is the declaration
@@ -68,6 +104,13 @@ fn verify_scaling(model: &str, theorem: &str) -> bool {
         .is_ok_and(|output| weyl_lean::lean::audited(&output, &names, &[]))
 }
 
+/// What the compiler answers for the elaborator.
+const HOST: weyl_hir::Host = weyl_hir::Host {
+    verify_condensate: Some(weyl_lean::modular::lagrangian),
+    verify_scaling,
+    expand: crate::sw_pass::effective_hamiltonian,
+};
+
 /// Revision of everything [`verify_scaling`] depends on besides the Weyl source.
 fn scaling_proof_revision() -> String {
     weyl_lean::lean::LeanProject::discover()
@@ -113,8 +156,20 @@ pub struct PipelineReport {
     pub telemetry: Vec<TelemetryRecord>,
     /// Effective Hamiltonians of the program's Schrieffer–Wolff expansions.
     pub effective: Vec<weyl_hir::EffectiveHamiltonian>,
+    /// The finite clusters behind each lattice expansion, which the SW oracles check.
+    #[serde(skip)]
+    pub sw_clusters:
+        BTreeMap<smol_str::SmolStr, Vec<(weyl_hir::FermiSwModel, weyl_hir::EffectiveHamiltonian)>>,
     pub observables: BTreeMap<String, weyl_num::Rational>,
     pub spectral_errors: Vec<weyl_oracle::sw::SpectralError>,
+    /// Every comparison of a prediction with a data set that was carried out.
+    pub data_comparisons: Vec<crate::data_compare::DataComparison>,
+    pub inferences: Vec<crate::data_compare::Inference>,
+    pub model_comparisons: Vec<crate::data_compare::ModelComparison>,
+    /// What the built-in scheduler would do about each verdict the data left undecided.
+    pub next_steps: Vec<crate::budget::NextStep>,
+    /// The sources of error of every result that is not exact.
+    pub budget: Vec<crate::budget::ErrorBudget>,
 }
 
 impl PipelineReport {
@@ -154,6 +209,8 @@ pub struct CompileSession {
     pub rule_priority: Vec<String>,
     pub sources: SourceMap,
     pub file_id: FileId,
+    /// The directory of the source when it was read from a file: where its data sets are.
+    pub data_root: Option<std::path::PathBuf>,
 }
 
 impl CompileSession {
@@ -164,6 +221,7 @@ impl CompileSession {
             sources,
             file_id,
             rule_priority: vec![],
+            data_root: None,
         }
     }
 
@@ -171,7 +229,9 @@ impl CompileSession {
         let path = path.as_ref();
         let src = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read `{}`", path.display()))?;
-        Ok(Self::from_source(path.display().to_string(), src))
+        let mut session = Self::from_source(path.display().to_string(), src);
+        session.data_root = Some(path.parent().map(Path::to_path_buf).unwrap_or_default());
+        Ok(session)
     }
 
     pub fn source_text(&self) -> &str {
@@ -192,7 +252,7 @@ impl CompileSession {
     /// Stage 2: two-pass CST → HIR elaboration and physical type checking.
     pub fn check(&self) -> CheckOutput {
         let parsed = self.parse();
-        let elab = elaborate_with_scaling_proofs(&parsed.syntax(), self.file_id, verify_scaling);
+        let elab = elaborate_with_host(&parsed.syntax(), self.file_id, HOST);
         self.finish_check(&parsed, elab.module, elab.diagnostics)
     }
 
@@ -204,7 +264,7 @@ impl CompileSession {
         db.set_source(self.file_id, self.source_text());
         let parsed = db.parse_file(self.file_id);
         // Scaling citations are checked against the Lean library, an input of its own.
-        db.set_scaling_verifier(verify_scaling, scaling_proof_revision());
+        db.set_host(HOST, scaling_proof_revision());
         let elab = db.elaborate_file(self.file_id);
         self.finish_check(&parsed, elab.module.clone(), elab.diagnostics.clone())
     }
@@ -262,28 +322,30 @@ impl CompileSession {
             return Err(checked.diagnostics);
         }
         let mut out = String::new();
-        if checked.exact.tensor.active {
-            return Ok(crate::tensor_model::render(&checked.exact.tensor));
-        }
-        if checked.exact.cohomology.active {
-            return Ok(crate::cohomology_model::render(&checked.exact.cohomology));
-        }
-        if checked.exact.string_net.active {
-            return Ok(crate::string_net_model::render(&checked.exact.string_net));
-        }
-        if let Some(gauge) = &checked.hir.gauge {
-            let mut summary = weyl_hir::gauge_model::render(gauge);
-            if expand {
-                for c in &gauge.constructions {
-                    let _ = writeln!(
-                        summary,
-                        "{}
+        let exact = &checked.exact;
+        if exact.tensor.active
+            || exact.cohomology.active
+            || exact.string_net.active
+            || checked.hir.gauge.is_some()
+        {
+            out.push_str("Unverified model data from Rust. Run `weylc run` for Lean checks.\n");
+            out.push_str(&crate::tensor_model::render(&exact.tensor));
+            out.push_str(&weyl_models::cohomology_model::render(&exact.cohomology));
+            out.push_str(&crate::string_net_model::render(&exact.string_net));
+            if let Some(gauge) = &checked.hir.gauge {
+                out.push_str(&weyl_models::gauge_model::render(gauge));
+                if expand {
+                    for c in &gauge.constructions {
+                        let _ = writeln!(
+                            out,
+                            "{}
 {}",
-                        c.source, c.expansion
-                    );
+                            c.source, c.expansion
+                        );
+                    }
                 }
             }
-            return Ok(summary);
+            return Ok(out);
         }
         let max_w = checked
             .hir
@@ -297,8 +359,11 @@ impl CompileSession {
             let pad = " ".repeat(max_w.saturating_sub(name.chars().count()));
             // A definition built from constructions carries the richer `Model[…]` type.
             let shown = match checked.hir.models.iter().find(|m| m.name == *name) {
-                Some(info) => weyl_types::Typed::exact(weyl_types::Ty::model(info.ty.clone()))
-                    .explain(&checked.hir.interner),
+                Some(info) => weyl_types::Typed::new(
+                    weyl_types::Ty::model(info.ty.clone()),
+                    typed.err.clone(),
+                )
+                .explain(&checked.hir.interner),
                 None => typed.explain(&checked.hir.interner),
             };
             let _ = writeln!(out, "{name}{pad} : {shown}");
@@ -312,6 +377,26 @@ impl CompileSession {
                 topo.description,
                 anyons.join(", ")
             );
+        }
+        let mut sources: Vec<(Vec<weyl_types::BudgetEntry>, Vec<&str>)> = Vec::new();
+        for (name, typed) in &checked.hir.types.named_types {
+            let entries = typed.err.budget();
+            if entries.is_empty() {
+                continue;
+            }
+            match sources.iter_mut().find(|(e, _)| *e == entries) {
+                Some((_, names)) => names.push(name.as_str()),
+                None => sources.push((entries, vec![name.as_str()])),
+            }
+        }
+        if !sources.is_empty() {
+            let _ = writeln!(out, "\n-- sources of error");
+            for (entries, names) in &sources {
+                let _ = writeln!(out, "{}:", names.join(", "));
+                for e in entries {
+                    let _ = writeln!(out, "  {e}");
+                }
+            }
         }
         if expand {
             if checked.hir.constructs.is_empty() {
@@ -395,6 +480,7 @@ impl CompileSession {
         }
         let mut cx = PassCx::with_priority(checked.hir, sir, budget, &self.rule_priority);
         cx.run_id = run_id.to_string();
+        cx.data_root = self.data_root.clone();
         let scheduler = HeuristicScheduler::new();
         if let Some(last) = previous
             && !targets.is_empty()
@@ -413,12 +499,40 @@ impl CompileSession {
                 }
             }
             cx.series = last.series.clone();
+            for series in &mut cx.series {
+                series.coefficient_coverage.clear();
+            }
             cx.tir_kernels = last.tir_kernels.clone();
             cx.effective = last.effective.clone();
+            cx.sw_clusters = last.sw_clusters.clone();
         }
         scheduler.run_selected(&mut graph, &mut cx, targets)?;
 
+        let budget = crate::budget::error_budget(&crate::budget::BudgetInputs {
+            effective: &cx.effective,
+            series: &cx.series,
+            estimates: &cx.estimates,
+            spectral_errors: &cx.spectral_errors,
+            data_comparisons: &cx.data_comparisons,
+            inferences: &cx.inferences,
+            model_comparisons: &cx.model_comparisons,
+            clusters: &cx.sw_clusters,
+        });
+        let next_steps = crate::budget::next_steps(
+            &cx.series,
+            &cx.estimates,
+            &cx.data_comparisons,
+            &cx.inferences,
+            &cx.model_comparisons,
+        );
+        for series in &mut cx.series {
+            if series.coefficient_coverage.is_empty() {
+                series.mark_coverage(None);
+            }
+        }
         Ok(PipelineReport {
+            budget,
+            next_steps,
             hir: cx.hir,
             sir: cx.sir,
             rewrites: cx.rewrites,
@@ -430,8 +544,12 @@ impl CompileSession {
             verdicts: cx.verdicts,
             telemetry: cx.telemetry,
             effective: cx.effective,
+            sw_clusters: cx.sw_clusters,
             observables: cx.observables,
             spectral_errors: cx.spectral_errors,
+            data_comparisons: cx.data_comparisons,
+            inferences: cx.inferences,
+            model_comparisons: cx.model_comparisons,
         })
     }
 

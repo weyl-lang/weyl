@@ -95,17 +95,6 @@ impl PrimeTable {
     pub fn id(index: usize) -> Option<PrimeId> {
         (index < PRIMES_63.len()).then_some(PrimeId(index as u16))
     }
-
-    /// Select the first `k` primes that do not divide `avoid` (e.g., common denominator `D_k`).
-    pub fn select_coprime(k: usize, avoid: u64) -> Vec<PrimeId> {
-        PRIMES_63
-            .iter()
-            .enumerate()
-            .filter(|&(_, &p)| avoid == 0 || !avoid.is_multiple_of(p))
-            .take(k)
-            .map(|(i, _)| PrimeId(i as u16))
-            .collect()
-    }
 }
 
 /// Element of the prime field $\mathbb{F}_p$ with $p < 2^{63}$.
@@ -300,6 +289,26 @@ impl Field for Fp {
     }
 }
 
+/// `a·b (mod m)`.
+#[inline]
+pub fn mul_mod_u64(a: u64, b: u64, m: u64) -> u64 {
+    (u128::from(a) * u128::from(b) % u128::from(m)) as u64
+}
+
+/// `base^exp (mod m)`.
+pub fn pow_mod_u64(base: u64, mut exp: u64, m: u64) -> u64 {
+    let mut out = 1 % m;
+    let mut square = base % m;
+    while exp > 0 {
+        if exp & 1 == 1 {
+            out = mul_mod_u64(out, square, m);
+        }
+        square = mul_mod_u64(square, square, m);
+        exp >>= 1;
+    }
+    out
+}
+
 /// Extended Euclidean modular inverse of `a (mod m)`.
 #[inline]
 pub fn mod_inv_u64(a: u64, m: u64) -> Option<u64> {
@@ -354,7 +363,7 @@ pub fn is_prime_u64(n: u64) -> bool {
         if a % n == 0 {
             continue;
         }
-        let mut x = mod_pow_u64(a % n, d, n);
+        let mut x = pow_mod_u64(a % n, d, n);
         if x == 1 || x == n - 1 {
             continue;
         }
@@ -371,20 +380,4 @@ pub fn is_prime_u64(n: u64) -> bool {
         }
     }
     true
-}
-
-fn mod_pow_u64(mut base: u64, mut exp: u64, m: u64) -> u64 {
-    let mut acc = 1u128;
-    let mut b = (base % m) as u128;
-    let m128 = m as u128;
-    base %= m;
-    let _ = base;
-    while exp > 0 {
-        if exp & 1 == 1 {
-            acc = (acc * b) % m128;
-        }
-        b = (b * b) % m128;
-        exp >>= 1;
-    }
-    acc as u64
 }

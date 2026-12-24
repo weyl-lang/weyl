@@ -529,14 +529,6 @@ impl Rational {
         let num = lhs.gcd(&rhs);
         Self::from_parts_normalized(BigInt::from(num), &self.den * &other.den)
     }
-
-    /// Construct from a [`BigInt`] numerator and [`BigUint`] denominator (normalized).
-    pub fn from_big_parts(num: BigInt, den: BigUint) -> Result<Self, NumError> {
-        if den.is_zero() {
-            return Err(NumError::DivisionByZero);
-        }
-        Ok(Self::from_parts_normalized(num, den))
-    }
 }
 
 impl Neg for Rational {

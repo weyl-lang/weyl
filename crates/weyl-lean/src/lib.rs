@@ -17,12 +17,18 @@
 //! does. Finite instances and general statements stay apart: stage 1 never promotes
 //! "true on these groups" to "true".
 
+pub mod completeness;
 pub mod diagram;
 pub mod eval;
+pub mod fusion;
 pub mod ir;
 pub mod lean;
 pub mod library;
+pub mod modular;
 pub mod prove;
+pub mod ribbon;
+pub mod stabilizer;
+pub mod string_diagram;
 pub mod translate;
 
 use ir::{ProofSource, Theorem};
@@ -37,8 +43,6 @@ pub struct InstanceComparison {
     /// How many cases the Weyl kernel found true and false.
     pub holds: usize,
     pub fails: usize,
-    /// Cases Lean was not asked about: a cocycle with values outside `ℚ`.
-    pub skipped: usize,
     /// `None` when Lean's kernel agreed on every case.
     pub disagreement: Option<String>,
 }
@@ -70,10 +74,6 @@ pub fn compare_instances(
                 claim: claim.name.clone(),
                 holds: cases.iter().filter(|c| c.holds).count(),
                 fails: cases.iter().filter(|c| !c.holds).count(),
-                skipped: cases
-                    .iter()
-                    .filter(|c| !translate::instance_decidable(c))
-                    .count(),
                 disagreement: None,
             });
         }
@@ -83,18 +83,7 @@ pub fn compare_instances(
         .zip(&jobs)
         .zip(prove::verify_batch(project, &jobs)?)
     {
-        comparison.disagreement = output.first_error().or_else(|| {
-            if !output.success {
-                return Some("Lean exited unsuccessfully".into());
-            }
-            names.iter().find_map(|n| {
-                let foreign = output
-                    .axioms_of(n)
-                    .map(|a| lean::foreign_axioms(&a, &[]))
-                    .unwrap_or_else(|| vec!["(no axiom report)".into()]);
-                (!foreign.is_empty()).then(|| format!("{n} depends on {}", foreign.join(", ")))
-            })
-        });
+        comparison.disagreement = lean::audit_error(&output, names, &[]);
     }
     Ok(out)
 }

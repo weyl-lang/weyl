@@ -167,6 +167,15 @@ fn site_mul(two_s: u16, x: Option<(i16, i16)>, y: Option<(i16, i16)>, out: &mut 
 }
 
 impl Monomial for SpinWord {
+    fn known_commuting(&self, rhs: &Self) -> bool {
+        self.factors.iter().all(|a| {
+            rhs.factors.iter().all(|b| {
+                a.site != b.site
+                    || (a.two_s == b.two_s
+                        && (a.m2 + 2 * a.shift != b.m2 && b.m2 + 2 * b.shift != a.m2 || a == b))
+            })
+        })
+    }
     fn identity() -> Self {
         Self::default()
     }
@@ -200,6 +209,17 @@ impl Monomial for SpinWord {
             );
             if site_terms.is_empty() {
                 return;
+            }
+            if let [(factor, k)] = site_terms.as_slice() {
+                for (word, c) in &mut acc {
+                    if let Some((shift, m2)) = *factor {
+                        word.push(SpinFactor::new(site, two_s, shift, m2));
+                    }
+                    if *k != Rational::one() {
+                        *c = &*c * k;
+                    }
+                }
+                continue;
             }
             let mut next = Vec::with_capacity(acc.len() * site_terms.len());
             for (word, c) in &acc {

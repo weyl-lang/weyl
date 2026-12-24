@@ -42,6 +42,10 @@ fn stage_b_series_agree_with_exact_diagonalization() {
     assert_eq!(oracle.precision.as_deref(), Some("double-double"));
     let comparisons = oracle.comparisons.as_ref().unwrap().as_array().unwrap();
     assert_eq!(comparisons.len(), 60);
+    assert!(comparisons.iter().all(|row| {
+        let range = &row["coefficient_coverage"][0];
+        range["through"] == row["known_order"] && range["verdict"] == "pass"
+    }));
     assert!(
         comparisons
             .iter()
@@ -89,7 +93,7 @@ fn mutated_series_is_rejected_with_its_order() {
     use weyl_num::Rational;
     use weyl_oracle::ed::Momentum;
     use weyl_oracle::protocol::{EdObservable, EdQuantity, default_t_values};
-    use weyl_oracle::{Budget, Claim, EdOracle, EdRequest};
+    use weyl_oracle::{Budget, Claim, EdOracle, protocol::EdClaim};
     use weyl_tir::{Precision, TirKernel};
     use weylc::SeriesKind;
 
@@ -115,9 +119,9 @@ fn mutated_series_is_rejected_with_its_order() {
     };
     let q = |n: i64, d: i64| Rational::new_i64(n, d).unwrap();
     let request = |terms: Vec<(Vec<u32>, Rational)>| {
-        Claim::ExactDiagonalization(Box::new(EdRequest {
-            hir: report.hir.clone(),
-            expand_name: None,
+        Claim::ExactDiagonalization(Box::new(EdClaim {
+            sir: weyl_hir::lower_to_sir(&report.hir).0,
+            lattice: report.hir.lattice.clone(),
             z_loops: Vec::new(),
             size_l: 8,
             height_w: 2,

@@ -10,8 +10,9 @@ error[E0330]: uncertain or truncated value used where an exact value is required
    = help: write `claim ... ≈ ... within 3σ` for approximate comparisons
 
 ---
-error[E0340]: claimed commutator is zero, but the Pauli symplectic bicharacter disagrees
+error[E0341]: the commutator differs from 0
   --> bad_claims.weyl:7:1
    |
  7 | claim [P_i, σˣ_{d_i}] = 0
-   | ^^^^^^^^^^^^^^^^^^^^^^^^^ commutator is non-zero
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^ commutator differs from the claim
+   | [T-Comm] compare the commutator with 0

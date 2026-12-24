@@ -2,7 +2,6 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=WEYL_EIGEN_INCLUDE");
     println!("cargo:rerun-if-env-changed=WEYL_LAPACK_LIB_DIR");
-    println!("cargo:rerun-if-env-changed=WEYL_ARPACK_LIB_DIR");
     println!("cargo:rerun-if-env-changed=WEYL_ITENSOR_DIR");
 
     #[cfg(feature = "eigen")]
@@ -64,12 +63,6 @@ fn main() {
         link_dirs("WEYL_LAPACK_LIB_DIR");
         println!("cargo:rustc-link-lib=dylib=lapack");
         println!("cargo:rustc-link-lib=dylib=blas");
-    }
-
-    #[cfg(feature = "arpack")]
-    {
-        link_dirs("WEYL_ARPACK_LIB_DIR");
-        println!("cargo:rustc-link-lib=dylib=arpack");
     }
 }
 

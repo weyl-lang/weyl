@@ -39,7 +39,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use smol_str::SmolStr;
-use weyl_canonical::{CRational, Monomial, OperatorAlgebra, Poly};
+use weyl_canonical::{
+    BoseWord, CRational, FermiWord, Monomial, OperatorAlgebra, Poly, SpinWord, Tensor,
+};
 use weyl_num::Rational;
 use weyl_types::Trunc;
 
@@ -69,23 +71,42 @@ pub fn character_at(trivial: &Character, characters: &[Character], e: &[u8]) -> 
 /// An operator resolved by energy transfer: `m ↦ X_m` with `[H₀, X_m] = m X_m`.
 pub type Spectral<W> = BTreeMap<Rational, Poly<W>>;
 
-/// `H = H₀ + Σ_j x_j V_j`.
+/// `H = H₀ + Σ_j x_j V_j + Σ_e x^e V_e`.
 #[derive(Debug, Clone)]
 pub struct SwProblem<W: Monomial> {
     pub h0: Poly<W>,
-    /// The perturbations with the names of their small parameters.
+    /// The perturbations with the names of their small parameters. A parameter that
+    /// enters through `higher` only has the zero operator here.
     pub perturbations: Vec<(SmolStr, Poly<W>)>,
+    /// The part of the perturbation of total degree two and more in the parameters, by
+    /// exponent over `perturbations`: the Hamiltonian is itself a series, as the result
+    /// of an earlier expansion is.
+    pub higher: Vec<(Exponent, Poly<W>)>,
 }
 
-/// Limits of one expansion.
+/// A resource limit read while an expansion runs: the name of the exhausted resource
+/// once it is exhausted.
+#[derive(Clone)]
+pub struct Gauge(pub std::sync::Arc<dyn Fn() -> Option<&'static str> + Send + Sync>);
+
+impl fmt::Debug for Gauge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Gauge")
+    }
+}
+
+/// Limits of one expansion. Reaching the deadline, the gauge or the term limit ends the
+/// expansion at the last order it completed, see [`SwResult::stopped`].
 #[derive(Debug, Clone)]
 pub struct SwOptions {
     pub deadline: Option<std::time::Instant>,
+    /// Polled wherever the deadline is.
+    pub gauge: Option<Gauge>,
     /// Highest total degree in the parameters that is kept.
     pub order: u32,
     /// Largest number of distinct energy transfers a perturbation may have.
     pub max_transfers: usize,
-    /// Abort when a single operator component exceeds this many normal-form terms.
+    /// Stop when a single operator component exceeds this many normal-form terms.
     pub max_terms: usize,
 }
 
@@ -93,6 +114,7 @@ impl Default for SwOptions {
     fn default() -> Self {
         Self {
             deadline: None,
+            gauge: None,
             order: 2,
             max_transfers: 256,
             max_terms: 2_000_000,
@@ -105,6 +127,8 @@ impl Default for SwOptions {
 pub enum SwError {
     OrderLimit(u32),
     Deadline,
+    /// The resource named ran out, see [`SwOptions::gauge`].
+    Exhausted(&'static str),
     /// `H₀` or a perturbation is not Hermitian.
     NotHermitian {
         what: String,
@@ -148,7 +172,8 @@ impl fmt::Display for SwError {
                 f,
                 "requested SW order {order} exceeds maximum supported order 200"
             ),
-            Self::Deadline => write!(f, "deadline reached before the first SW order completed"),
+            Self::Deadline => write!(f, "deadline reached"),
+            Self::Exhausted(resource) => write!(f, "{resource} budget reached"),
             Self::NotHermitian { what } => write!(f, "{what} is not Hermitian"),
             Self::NoPerturbation => write!(f, "no perturbation was given"),
             Self::IrrationalSpectrum {
@@ -201,6 +226,8 @@ pub struct SwResult<W: Monomial> {
     pub frame_order: usize,
     /// Largest number of terms of any operator the recursion stored.
     pub peak_terms: usize,
+    /// The limit that ended the expansion below the requested order.
+    pub stopped: Option<SwError>,
 }
 
 impl<W: Monomial> SwResult<W> {
@@ -228,14 +255,6 @@ impl<W: Monomial> SwResult<W> {
             out += op.scale(&CRational::real(weight));
         }
         out
-    }
-
-    /// `H_eff − H₀` with the parameters set to `values`, through the kept order.
-    pub fn h_eff_correction(&self, values: &[Rational]) -> Poly<W> {
-        (1..=self.order).fold(Poly::zero(), |mut acc, d| {
-            acc += self.h_eff_at_degree(d, values);
-            acc
-        })
     }
 }
 
@@ -413,26 +432,10 @@ fn flatten<W: Monomial>(x: &Spectral<W>) -> Poly<W> {
     })
 }
 
-/// Split `v` into eigen-operators of `ad_{h0}`: `v = Σ_m T_m`, `[h0, T_m] = m T_m`.
-pub fn spectral_decompose<W: Monomial>(
-    h0: &Poly<W>,
-    v: &Poly<W>,
-    parameter: &SmolStr,
-    max_transfers: usize,
-) -> Result<Spectral<W>, SwError> {
-    decompose_in(
-        &FullFrame,
-        &Vec::new(),
-        h0,
-        v,
-        parameter,
-        max_transfers,
-        None,
-    )
-}
-
-/// [`spectral_decompose`] of a seed transforming by `chi`: `ad_{H₀}` acts on seeds since
-/// `H₀` is invariant.
+/// Split `v`, a seed transforming by `chi`, into eigen-operators of `ad_{h0}`:
+/// `v = Σ_m T_m`, `[h0, T_m] = m T_m`. `ad_{H₀}` acts on seeds since `H₀` is invariant. `budget` is the order being solved and the largest number of terms
+/// a Krylov vector may have; `halted` is the limit that has been reached, if any.
+#[allow(clippy::too_many_arguments)]
 fn decompose_in<W: Monomial, Fr: Frame<W>>(
     frame: &Fr,
     chi: &Character,
@@ -440,7 +443,8 @@ fn decompose_in<W: Monomial, Fr: Frame<W>>(
     v: &Poly<W>,
     parameter: &SmolStr,
     max_transfers: usize,
-    deadline: Option<std::time::Instant>,
+    budget: (u32, usize),
+    halted: &dyn Fn() -> Option<SwError>,
 ) -> Result<Spectral<W>, SwError> {
     let ad = |x: &Poly<W>| frame.reduce(h0.commutator(x), chi);
     if v.is_zero() {
@@ -451,8 +455,8 @@ fn decompose_in<W: Monomial, Fr: Frame<W>>(
     let mut krylov: Vec<Poly<W>> = vec![v.clone()];
     let mut echelon: Vec<(W, Poly<W>, Vec<CRational>)> = Vec::new();
     let minimal: Vec<CRational> = loop {
-        if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
-            return Err(SwError::Deadline);
+        if let Some(limit) = halted() {
+            return Err(limit);
         }
         let k = krylov.len() - 1;
         let mut rest = krylov[k].clone();
@@ -481,7 +485,14 @@ fn decompose_in<W: Monomial, Fr: Frame<W>>(
         let inv = lead.inv().expect("a stored coefficient is nonzero");
         let expansion = combo.iter().map(|c| c * &inv).collect();
         echelon.push((pivot, rest.scale(&inv), expansion));
-        krylov.push(ad(&krylov[k])?);
+        let next = ad(&krylov[k])?;
+        if next.n_terms() > budget.1 {
+            return Err(SwError::Budget {
+                order: budget.0,
+                terms: next.n_terms(),
+            });
+        }
+        krylov.push(next);
     };
 
     let degree = minimal.len() - 1;
@@ -873,6 +884,146 @@ pub fn schrieffer_wolff<W: Monomial>(
     schrieffer_wolff_in(&FullFrame, problem, opts)
 }
 
+type MixedWord = Tensor<FermiWord, Tensor<BoseWord, SpinWord>>;
+
+/// [`schrieffer_wolff`] on fermion words. Not generic: the recursion is compiled here, at
+/// this crate's optimization level, whatever the level of the caller.
+pub fn schrieffer_wolff_fermi(
+    problem: &SwProblem<FermiWord>,
+    opts: &SwOptions,
+) -> Result<SwResult<FermiWord>, SwError> {
+    schrieffer_wolff_in(&FullFrame, problem, opts)
+}
+
+/// [`schrieffer_wolff`] on words of fermions, bosons and spins. Not generic, for the
+/// reason given at [`schrieffer_wolff_fermi`].
+pub fn schrieffer_wolff_mixed(
+    problem: &SwProblem<MixedWord>,
+    opts: &SwOptions,
+) -> Result<SwResult<MixedWord>, SwError> {
+    schrieffer_wolff_in(&FullFrame, problem, opts)
+}
+
+fn limit_reached(opts: &SwOptions) -> Option<SwError> {
+    if opts
+        .deadline
+        .is_some_and(|d| std::time::Instant::now() >= d)
+    {
+        return Some(SwError::Deadline);
+    }
+    let gauge = opts.gauge.as_ref()?;
+    (gauge.0)().map(SwError::Exhausted)
+}
+
+/// An observable in the frame of the effective Hamiltonian.
+#[derive(Debug, Clone)]
+pub struct Transformed<W: Monomial> {
+    /// The highest total degree that completed.
+    pub order: u32,
+    /// `e^S O e^{−S} = Σ_e series[e] x^e`, `|e| ≤ order`.
+    pub series: BTreeMap<Exponent, Poly<W>>,
+    /// The limit that ended the series below the order of the generator.
+    pub stopped: Option<SwError>,
+}
+
+/// `e^S O e^{−S} = Σ_k ad_S^k(O)/k!` through total degree `order`, for the generator
+/// `S = Σ_e S_e x^e` of an expansion in `n_vars` parameters: the observable `O` in the
+/// frame in which the Hamiltonian is `H_eff`. The series is built degree by degree under
+/// the deadline, the gauge and the term limit of `opts`, and ends at the last degree that
+/// completed.
+fn transformed<W: Monomial>(
+    generator: &BTreeMap<Exponent, Poly<W>>,
+    observable: &Poly<W>,
+    n_vars: usize,
+    order: u32,
+    opts: &SwOptions,
+) -> Transformed<W> {
+    let zero: Exponent = vec![0; n_vars];
+    let mut nested: Vec<BTreeMap<Exponent, Poly<W>>> = vec![BTreeMap::new(); order as usize + 1];
+    nested[0].insert(zero.clone(), observable.clone());
+    let mut series = BTreeMap::from([(zero, observable.clone())]);
+    let mut weights = vec![Rational::one()];
+    for k in 1..=order {
+        let last = &weights[k as usize - 1];
+        weights.push(
+            last * &Rational::from_i64(i64::from(k))
+                .inv()
+                .expect("k is nonzero"),
+        );
+    }
+    let mut reached = 0;
+    let mut stopped = None;
+    'degrees: for n in 1..=order {
+        let mut fresh: Vec<BTreeMap<Exponent, Poly<W>>> = Vec::new();
+        for k in 1..=n {
+            let mut level: BTreeMap<Exponent, Poly<W>> = BTreeMap::new();
+            for (a, s_a) in generator {
+                let step = degree_of(a);
+                if step == 0 || step > n {
+                    continue;
+                }
+                for (b, prev) in &nested[k as usize - 1] {
+                    if degree_of(b) != n - step {
+                        continue;
+                    }
+                    if let Some(limit) = limit_reached(opts) {
+                        stopped = Some(limit);
+                        break 'degrees;
+                    }
+                    let e: Exponent = a.iter().zip(b).map(|(x, y)| x + y).collect();
+                    let entry = level.entry(e).or_insert_with(Poly::zero);
+                    *entry += s_a.commutator(prev);
+                    if entry.n_terms() > opts.max_terms {
+                        stopped = Some(SwError::Budget {
+                            order: n,
+                            terms: entry.n_terms(),
+                        });
+                        break 'degrees;
+                    }
+                }
+            }
+            level.retain(|_, op| !op.is_zero());
+            fresh.push(level);
+        }
+        for (k, level) in fresh.into_iter().enumerate() {
+            let weight = CRational::real(weights[k + 1].clone());
+            for (e, op) in level {
+                *series.entry(e.clone()).or_insert_with(Poly::zero) += op.scale(&weight);
+                nested[k + 1].insert(e, op);
+            }
+        }
+        reached = n;
+    }
+    series.retain(|e, op| degree_of(e) <= reached && !op.is_zero());
+    Transformed {
+        order: reached,
+        series,
+        stopped,
+    }
+}
+
+/// [`transformed`] on fermion words; not generic, as [`schrieffer_wolff_fermi`].
+pub fn transformed_fermi(
+    generator: &BTreeMap<Exponent, Poly<FermiWord>>,
+    observable: &Poly<FermiWord>,
+    n_vars: usize,
+    order: u32,
+    opts: &SwOptions,
+) -> Transformed<FermiWord> {
+    transformed(generator, observable, n_vars, order, opts)
+}
+
+/// [`transformed`] on words of fermions, bosons and spins.
+pub fn transformed_mixed(
+    generator: &BTreeMap<Exponent, Poly<MixedWord>>,
+    observable: &Poly<MixedWord>,
+    n_vars: usize,
+    order: u32,
+    opts: &SwOptions,
+) -> Transformed<MixedWord> {
+    transformed(generator, observable, n_vars, order, opts)
+}
+
 /// The expansion with every operator kept as a seed in `frame`. `H₀` must be invariant
 /// under its group ([`SwError::NotInvariant`] otherwise) and every perturbation must
 /// transform by a one-dimensional representation ([`SwError::NotCovariant`]). The returned
@@ -924,6 +1075,23 @@ pub fn schrieffer_wolff_in<W: Monomial, Fr: Frame<W>>(
         v.insert(e, seed);
     }
     let grade = |e: &[u8]| character_at(&trivial, &characters, e);
+    for (e, op) in &problem.higher {
+        if e.len() != n_vars || degree_of(e) < 2 {
+            return Err(SwError::Internal(
+                "a higher-order perturbation is not of degree two or more in the parameters".into(),
+            ));
+        }
+        let what = "a higher-order term of the perturbation".to_string();
+        if !op.is_hermitian() {
+            return Err(SwError::NotHermitian { what });
+        }
+        let chi = grade(e);
+        let seed = frame.reduce(op.clone(), &chi)?;
+        if frame.expand(&seed, &chi) != *op {
+            return Err(SwError::NotCovariant { what });
+        }
+        *v.entry(e.clone()).or_insert_with(Poly::zero) += seed;
+    }
 
     let zero = Rational::zero();
     // Seeds throughout: s[e] the generator, c[k][e] the order-e part of ad_S^k (H₀ + V),
@@ -944,19 +1112,19 @@ pub fn schrieffer_wolff_in<W: Monomial, Fr: Frame<W>>(
         })
     };
 
-    let expired = || {
-        opts.deadline
-            .is_some_and(|d| std::time::Instant::now() >= d)
-    };
+    let halted = || limit_reached(opts);
+    let mut stopped = None;
     let mut order = 0;
     'degrees: for n in 1..=opts.order {
-        if expired() {
+        if let Some(limit) = halted() {
+            stopped = Some(limit);
             break;
         }
         let mut solved: Vec<(Exponent, Poly<W>, Poly<W>, Character)> = Vec::new();
         let mut nested: Vec<(usize, Exponent, Poly<W>)> = Vec::new();
         for e in exponents(n_vars, n) {
-            if expired() {
+            if let Some(limit) = halted() {
+                stopped = Some(limit);
                 break 'degrees;
             }
             // Everything at order x^e transforms by χ^e.
@@ -977,7 +1145,8 @@ pub fn schrieffer_wolff_in<W: Monomial, Fr: Frame<W>>(
             }
             let mut factorial = Rational::one();
             for k in 2..=n as usize {
-                if expired() {
+                if let Some(limit) = halted() {
+                    stopped = Some(limit);
                     break 'degrees;
                 }
                 factorial = &factorial * &Rational::from_i64(k as i64);
@@ -992,13 +1161,15 @@ pub fn schrieffer_wolff_in<W: Monomial, Fr: Frame<W>>(
                 let ck = frame.reduce(ck, &chi)?;
                 let weight = CRational::real(factorial.inv().expect("k! is nonzero"));
                 w += ck.scale(&weight);
-                if let Some(err) = track(n, &ck) {
-                    return Err(err);
+                if let Some(limit) = track(n, &ck) {
+                    stopped = Some(limit);
+                    break 'degrees;
                 }
                 nested.push((k, e.clone(), ck));
             }
-            if let Some(err) = track(n, &w) {
-                return Err(err);
+            if let Some(limit) = track(n, &w) {
+                stopped = Some(limit);
+                break 'degrees;
             }
             solved.push((e, w, c1, chi));
         }
@@ -1009,7 +1180,8 @@ pub fn schrieffer_wolff_in<W: Monomial, Fr: Frame<W>>(
         }
         // Solve [H₀, S_e] = od(W_e) for every exponent of this degree, then publish.
         for (e, w, c1, chi) in solved {
-            if expired() {
+            if let Some(limit) = halted() {
+                stopped = Some(limit);
                 break 'degrees;
             }
             let label = names.get(&e).cloned().unwrap_or_else(|| {
@@ -1029,9 +1201,15 @@ pub fn schrieffer_wolff_in<W: Monomial, Fr: Frame<W>>(
                 &w,
                 &label,
                 opts.max_transfers,
-                opts.deadline,
+                (n, opts.max_terms),
+                &halted,
             ) {
-                Err(SwError::Deadline) => break 'degrees,
+                Err(
+                    limit @ (SwError::Deadline | SwError::Exhausted(_) | SwError::Budget { .. }),
+                ) => {
+                    stopped = Some(limit);
+                    break 'degrees;
+                }
                 result => result?,
             };
             if n == 1
@@ -1057,8 +1235,9 @@ pub fn schrieffer_wolff_in<W: Monomial, Fr: Frame<W>>(
             }
             if !s_e.is_zero() {
                 let full = frame.expand(&s_e, &chi);
-                if let Some(err) = track(n, &full) {
-                    return Err(err);
+                if let Some(limit) = track(n, &full) {
+                    stopped = Some(limit);
+                    break 'degrees;
                 }
                 s_full.insert(e.clone(), full);
                 s.insert(e, s_e);
@@ -1066,9 +1245,9 @@ pub fn schrieffer_wolff_in<W: Monomial, Fr: Frame<W>>(
         }
         order = n;
     }
-    if order < opts.order {
+    if let Some(limit) = &stopped {
         if order == 0 {
-            return Err(SwError::Deadline);
+            return Err(limit.clone());
         }
         s_full.retain(|e, _| degree_of(e) <= order);
         h_eff.retain(|e, _| degree_of(e) <= order);
@@ -1110,6 +1289,7 @@ pub fn schrieffer_wolff_in<W: Monomial, Fr: Frame<W>>(
         characters,
         frame_order: frame.order(),
         peak_terms: peak,
+        stopped,
     })
 }
 
@@ -1233,9 +1413,42 @@ mod tests {
             acc
         });
         SwProblem {
+            higher: Vec::new(),
             h0,
             perturbations: vec![("t".into(), hop.neg())],
         }
+    }
+
+    #[test]
+    fn a_perturbation_quadratic_in_its_parameter_expands_as_a_second_parameter_set_to_the_square() {
+        let dimer = hubbard_dimer();
+        let hop_up = FermiPoly::hop(0, 2).add(&FermiPoly::hop(2, 0));
+        let opts = SwOptions {
+            order: 4,
+            ..SwOptions::default()
+        };
+        let series = schrieffer_wolff(
+            &SwProblem {
+                higher: vec![(vec![2], hop_up.clone())],
+                ..dimer.clone()
+            },
+            &opts,
+        )
+        .unwrap();
+        let mut two = dimer;
+        two.perturbations.push(("s".into(), hop_up));
+        let reference = schrieffer_wolff(&two, &opts).unwrap();
+        for d in 1..=4u8 {
+            let mut want = FermiPoly::zero();
+            for b in 0..=d / 2 {
+                if let Some(op) = reference.h_eff.get(&vec![d - 2 * b, b]) {
+                    want += op;
+                }
+            }
+            let got = series.h_eff.get(&vec![d]).cloned().unwrap_or_default();
+            assert_eq!(got, want, "order {d}");
+        }
+        assert!(!series.h_eff[&vec![3]].is_zero());
     }
 
     #[test]
@@ -1309,6 +1522,7 @@ mod tests {
             .add(&n(1).add(&n(3)).scale(&real(2, 3)));
         let hop = |i: u32, j: u32| FermiPoly::hop(i, j).add(&FermiPoly::hop(j, i)).neg();
         SwProblem {
+            higher: Vec::new(),
             h0,
             perturbations: vec![
                 ("t_a".into(), hop(0, 2)),
@@ -1353,6 +1567,151 @@ mod tests {
             out = out.mul(&FermiPoly::annihilate(to).scale(&real(sign, 1)));
         }
         out
+    }
+
+    #[test]
+    fn a_limit_ends_the_expansion_at_the_last_complete_order() {
+        // A three-site Hubbard chain: the operators keep growing with the order.
+        let n = FermiPoly::number;
+        let h0 = (0..3).fold(FermiPoly::zero(), |acc, site| {
+            acc.add(&n(2 * site).mul(&n(2 * site + 1)))
+        });
+        let hop = (0..4).fold(FermiPoly::zero(), |mut acc, mode| {
+            acc += FermiPoly::hop(mode, mode + 2);
+            acc += FermiPoly::hop(mode + 2, mode);
+            acc
+        });
+        let problem = SwProblem {
+            higher: Vec::new(),
+            h0,
+            perturbations: vec![("t".into(), hop.neg())],
+        };
+        let through = |order: u32| {
+            schrieffer_wolff(
+                &problem,
+                &SwOptions {
+                    order,
+                    ..SwOptions::default()
+                },
+            )
+            .unwrap()
+        };
+        let (low, full) = (through(2), through(4));
+        assert_eq!(full.stopped, None);
+        assert!(low.peak_terms < full.peak_terms);
+        // The term limit: what two orders need is not enough for four.
+        let capped = schrieffer_wolff(
+            &problem,
+            &SwOptions {
+                order: 4,
+                max_terms: low.peak_terms,
+                ..SwOptions::default()
+            },
+        )
+        .unwrap();
+        assert!((2..4).contains(&capped.order), "{}", capped.order);
+        assert!(
+            matches!(capped.stopped, Some(SwError::Budget { order, .. }) if order == capped.order + 1)
+        );
+        assert_eq!(capped.trunc(), Trunc::total_trunc(&["t"], capped.order + 1));
+        for (e, op) in &capped.h_eff {
+            assert!(u32::from(e[0]) <= capped.order);
+            assert_eq!(Some(op), full.h_eff.get(e));
+        }
+        // A gauge that runs out after a number of readings.
+        let readings = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = readings.clone();
+        let gauged = schrieffer_wolff(
+            &problem,
+            &SwOptions {
+                order: 4,
+                gauge: Some(Gauge(std::sync::Arc::new(move || {
+                    (seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 12)
+                        .then_some("memory")
+                }))),
+                ..SwOptions::default()
+            },
+        )
+        .unwrap();
+        assert!((1..4).contains(&gauged.order), "{}", gauged.order);
+        assert_eq!(gauged.stopped, Some(SwError::Exhausted("memory")));
+        // Nothing completed: the limit is the error.
+        let none = schrieffer_wolff(
+            &problem,
+            &SwOptions {
+                order: 4,
+                gauge: Some(Gauge(std::sync::Arc::new(|| Some("CPU")))),
+                ..SwOptions::default()
+            },
+        );
+        assert_eq!(none.err(), Some(SwError::Exhausted("CPU")));
+    }
+
+    #[test]
+    fn a_krylov_sequence_that_outgrows_the_term_limit_is_stopped() {
+        // H₀ = a†a†aa: the hop a†b + b†a has an energy transfer for every occupation.
+        let (a, ad) = (BosePoly::annihilate(0), BosePoly::create(0));
+        let (b, bd) = (BosePoly::annihilate(1), BosePoly::create(1));
+        let h0 = ad
+            .mul(&ad)
+            .mul(&a)
+            .mul(&a)
+            .add(&bd.mul(&bd).mul(&b).mul(&b));
+        let hop = ad.mul(&b).add(&bd.mul(&a));
+        let result = schrieffer_wolff(
+            &SwProblem {
+                higher: Vec::new(),
+                h0,
+                perturbations: vec![("t".into(), hop)],
+            },
+            &SwOptions {
+                order: 2,
+                max_terms: 64,
+                ..SwOptions::default()
+            },
+        );
+        assert!(
+            matches!(result, Err(SwError::Budget { order: 1, .. })),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn the_hamiltonian_carried_by_the_generator_is_the_effective_hamiltonian() {
+        let problem = hubbard_dimer();
+        let opts = SwOptions {
+            order: 4,
+            ..SwOptions::default()
+        };
+        let r = schrieffer_wolff(&problem, &opts).unwrap();
+        let unperturbed = transformed(&r.generator, &problem.h0, 1, 4, &opts);
+        let perturbation = transformed(&r.generator, &problem.perturbations[0].1, 1, 3, &opts);
+        assert_eq!((unperturbed.order, perturbation.order), (4, 3));
+        assert_eq!(unperturbed.stopped.or(perturbation.stopped), None);
+        let mut carried = unperturbed.series;
+        for (e, op) in perturbation.series {
+            *carried.entry(vec![e[0] + 1]).or_insert_with(Poly::zero) += op;
+        }
+        carried.retain(|_, op| !op.is_zero());
+        let mut expected = r.h_eff.clone();
+        expected.insert(vec![0], problem.h0.clone());
+        assert_eq!(carried, expected);
+
+        let capped = transformed(
+            &r.generator,
+            &problem.h0,
+            1,
+            4,
+            &SwOptions {
+                max_terms: 1,
+                ..opts
+            },
+        );
+        assert!(capped.order < 4, "{}", capped.order);
+        assert!(
+            matches!(capped.stopped, Some(SwError::Budget { order, .. }) if order == capped.order + 1)
+        );
+        assert!(capped.series.keys().all(|e| degree_of(e) <= capped.order));
     }
 
     #[test]
@@ -1496,6 +1855,7 @@ mod tests {
             })
         };
         SwProblem {
+            higher: Vec::new(),
             h0,
             perturbations: vec![("t_a".into(), hop(0)), ("t_b".into(), hop(1))],
         }
@@ -1546,6 +1906,7 @@ mod tests {
         let z = |i| PauliPoly::pauli(i, PauliAxis::Z);
         let x = |i| PauliPoly::pauli(i, PauliAxis::X);
         let spins = SwProblem {
+            higher: Vec::new(),
             h0: z(0).add(&z(1)).scale(&real(-1, 2)),
             perturbations: vec![("x".into(), x(0).mul(&x(1)))],
         };
@@ -1557,6 +1918,7 @@ mod tests {
         // and nothing beyond second order.
         let (a, ad) = (BosePoly::annihilate(0), BosePoly::create(0));
         let oscillator = SwProblem {
+            higher: Vec::new(),
             h0: BosePoly::number(0).scale(&real(3, 1)),
             perturbations: vec![("g".into(), a.add(&ad))],
         };
@@ -1576,6 +1938,7 @@ mod tests {
     fn ill_posed_problems_are_refused() {
         // A non-Hermitian perturbation.
         let bad = SwProblem {
+            higher: Vec::new(),
             h0: FermiPoly::number(0),
             perturbations: vec![("t".into(), FermiPoly::hop(0, 1))],
         };
@@ -1589,6 +1952,7 @@ mod tests {
             PauliPoly::pauli(0, PauliAxis::Z),
         );
         let irrational = SwProblem {
+            higher: Vec::new(),
             h0: x.add(&z),
             perturbations: vec![("g".into(), z)],
         };

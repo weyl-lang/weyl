@@ -9,9 +9,7 @@
 //! * **in** ([`dense`]): dense symmetric eigensolvers as a second implementation for
 //!   checks: Eigen through `cxx` (feature `eigen`; C++ exceptions become `Err`) and
 //!   LAPACK through `lax` (feature `lapack`), next to a
-//!   reference Jacobi solver written here; ARPACK's Lanczos for the lowest eigenpairs
-//!   of large sparse operators ([`arpack`], feature `arpack`) and ITensor's DMRG
-//!   through `cxx` ([`itensor`], feature `itensor`);
+//!   reference Jacobi solver and ITensor DMRG through `cxx` ([`itensor`], feature `itensor`);
 //! * **to files and other codes**: HDF5 ([`hdf5`], feature `hdf5`) and generated
 //!   TeNPy / ITensors.jl DMRG scripts ([`mps`]).
 //!
@@ -19,17 +17,12 @@
 //! foreign libraries serve as numerical back ends and as independent checks, and what
 //! they return is never an exact value of the compiler.
 
-pub use weyl_neural_rt as neural;
 use weyl_tir::{Precision, TirKernel};
 
-#[cfg(feature = "arpack")]
-pub mod arpack;
 pub mod capi;
 pub mod dense;
 #[cfg(feature = "eigen")]
 pub mod eigen;
-#[cfg(feature = "gpu")]
-pub mod gpu;
 #[cfg(feature = "hdf5")]
 pub mod hdf5;
 #[cfg(feature = "itensor")]
@@ -37,11 +30,8 @@ pub mod itensor;
 #[cfg(feature = "lapack")]
 pub mod lapack;
 pub mod mps;
-#[cfg(feature = "native")]
-pub mod native;
 #[cfg(feature = "python")]
 pub mod python;
-pub mod quantum;
 pub mod sdp;
 
 /// What can go wrong at the boundary.
@@ -83,7 +73,6 @@ pub struct Kernels(Vec<TirKernel>);
 
 pub(crate) fn kind(kernel: &TirKernel) -> &'static str {
     match kernel {
-        TirKernel::Tensor(_) => "tensor program",
         TirKernel::AffineMap(_) => "affine map",
         TirKernel::MatVec { .. } => "matvec kernel",
         TirKernel::SeriesTable { .. } => "series",
@@ -131,12 +120,6 @@ impl Kernels {
     /// number of variables of a multivariate series.
     pub fn size(&self, index: usize) -> Result<usize, FfiError> {
         Ok(match self.get(index)? {
-            TirKernel::Tensor(program) => {
-                program.output_len().map_err(|message| FfiError::Backend {
-                    backend: "TIR",
-                    message,
-                })?
-            }
             TirKernel::AffineMap(map) => map.outputs.len(),
             TirKernel::MatVec { basis, .. } => basis.dim(),
             TirKernel::SeriesTable { coeffs, .. } => coeffs.len(),
@@ -149,12 +132,6 @@ impl Kernels {
     /// What the kernel is, with the error grade the compiler attached to it.
     pub fn describe(&self, index: usize) -> Result<String, FfiError> {
         Ok(match self.get(index)? {
-            TirKernel::Tensor(program) => format!(
-                "tensor {}: {} inputs, {} contractions",
-                program.name,
-                program.inputs.len(),
-                program.steps.len()
-            ),
             TirKernel::AffineMap(map) => format!(
                 "affine map {} ({} inputs, {} outputs, error {})",
                 map.name,
@@ -250,24 +227,6 @@ impl Kernels {
     /// `H · input` for a matvec kernel.
     pub fn apply(&self, index: usize, input: &[f64]) -> Result<Vec<f64>, FfiError> {
         let kernel = self.get(index)?;
-        if let TirKernel::Tensor(program) = kernel {
-            let expected = program.input_len().map_err(|message| FfiError::Backend {
-                backend: "TIR",
-                message,
-            })?;
-            if input.len() != expected {
-                return Err(FfiError::Length {
-                    expected,
-                    found: input.len(),
-                });
-            }
-            return program
-                .evaluate(input)
-                .map_err(|message| FfiError::Backend {
-                    backend: "TIR",
-                    message,
-                });
-        }
         if let TirKernel::AffineMap(map) = kernel {
             if input.len() != map.inputs.len() {
                 return Err(FfiError::Length {

@@ -37,7 +37,7 @@ use crate::fusion::{FKey, FusionData, RKey};
 use crate::irrep::MatrixIrrep;
 use crate::linalg::{Echelon, Frame};
 
-type Sparse = Vec<(usize, Cyclotomic)>;
+pub type Sparse = Vec<(usize, Cyclotomic)>;
 
 fn collect(terms: impl IntoIterator<Item = (usize, Cyclotomic)>) -> Sparse {
     let mut sum: BTreeMap<usize, Cyclotomic> = BTreeMap::new();
@@ -55,22 +55,45 @@ fn collect(terms: impl IntoIterator<Item = (usize, Cyclotomic)>) -> Sparse {
 }
 
 /// An irreducible module of `D(G)`.
-struct Module {
-    dim: usize,
+pub struct Module {
+    pub dim: usize,
     /// The dimension of the centralizer's representation: the vectors `0..degree` are
     /// those of flux `r`.
     degree: usize,
     /// The flux of every basis vector.
-    flux: Vec<u32>,
+    pub flux: Vec<u32>,
     /// For every class element, in the order of the basis: `q_c`.
     transversal: Vec<u32>,
     /// `action[g][x]`: the image of basis vector `x` under `g`.
-    action: Vec<Vec<Sparse>>,
+    pub action: Vec<Vec<Sparse>>,
 }
 
 /// A module map `V_c → V_a ⊗ V_b`: the images of the basis vectors, a pair `(x, y)` of
 /// basis vectors of `V_a` and `V_b` having the index `x · dim V_b + y`.
-type Vertex = Vec<Sparse>;
+pub type Vertex = Vec<Sparse>;
+
+pub struct FusionWitness {
+    pub modules: Vec<Module>,
+    pub vertices: Vec<Vec<Vec<Vec<Vertex>>>>,
+    pub data: FusionData,
+}
+
+impl FusionWitness {
+    pub fn projection(&self, a: usize, b: usize) -> Option<Vec<Vec<Cyclotomic>>> {
+        let size = self.modules[a].dim * self.modules[b].dim;
+        let mut inclusion = vec![vec![Cyclotomic::zero(self.data.n); size]; size];
+        let columns = self.vertices[a][b].iter().flatten().flatten();
+        if columns.clone().count() != size {
+            return None;
+        }
+        for (j, column) in columns.enumerate() {
+            for (i, entry) in column {
+                inclusion[*i][j] = entry.clone();
+            }
+        }
+        crate::linalg::invert(self.data.n, &inclusion)
+    }
+}
 
 impl QuantumDouble {
     fn module(&self, anyon: usize) -> Result<Module, String> {
@@ -279,6 +302,10 @@ impl QuantumDouble {
     /// The braided fusion subcategory of `D(G)` on the given anyons, which must start
     /// with the vacuum and be closed under fusion.
     pub fn fusion_data_on(&self, anyons: &[usize]) -> Result<FusionData, String> {
+        self.fusion_witness(anyons).map(|w| w.data)
+    }
+
+    pub fn fusion_witness(&self, anyons: &[usize]) -> Result<FusionWitness, String> {
         let size = anyons.len();
         if anyons.first() != Some(&self.vacuum()) {
             return Err("the first simple object must be the vacuum".to_string());
@@ -414,6 +441,11 @@ impl QuantumDouble {
         let names: Vec<String> = anyons.iter().map(|a| self.simple_name(*a)).collect();
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
         FusionData::with_multiplicities(self.n, &refs, |a, b, c| homs[a][b][c].len(), f, Some(r))
+            .map(|data| FusionWitness {
+                data,
+                modules,
+                vertices: homs,
+            })
             .map_err(|e| {
                 format!(
                     "the symbols of D({}) are inconsistent: {e}",
@@ -427,7 +459,7 @@ impl QuantumDouble {
 mod tests {
     use super::*;
     use crate::fusion::Morphism;
-    use crate::group::FinGroup;
+    use weyl_group::group::FinGroup;
     use weyl_num::Rational;
 
     fn trace(n: u32, data: &FusionData, a: usize, b: usize, c: usize) -> Cyclotomic {

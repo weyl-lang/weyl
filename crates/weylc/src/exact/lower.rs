@@ -456,15 +456,9 @@ pub fn root_of_unity(
         roots.push(root);
         rest = at + 1;
     }
-    let gcd = |mut a: u32, mut b: u32| {
-        while b != 0 {
-            (a, b) = (b, a % b);
-        }
-        a
-    };
     let (mut num, mut den) = (0i64, 1u32);
     for (k, m) in roots {
-        let order = u64::from(den / gcd(den, m)) * u64::from(m);
+        let order = u64::from(den / num_integer::gcd(den, m)) * u64::from(m);
         let order = u32::try_from(order)
             .ok()
             .filter(|&order| order <= max_order)
@@ -473,7 +467,7 @@ pub fn root_of_unity(
             })?;
         let total =
             (num * i64::from(order / den) + k * i64::from(order / m)).rem_euclid(i64::from(order));
-        let common = gcd(total.unsigned_abs() as u32, order).max(1);
+        let common = num_integer::gcd(total.unsigned_abs() as u32, order).max(1);
         (num, den) = if total == 0 {
             (0, 1)
         } else {

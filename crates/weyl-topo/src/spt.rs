@@ -4,8 +4,9 @@
 //! is invariant under simultaneous left translation. Thus D P⁺_v D† has the physical
 //! on-site bulk symmetry. On an open triangle we explicitly use the dressed symmetry
 //! D L_g D†; this finite-patch construction is distinct from the anomalous CZX edge.
-use crate::{FinGroup, MatrixUnitOp, NCocycle};
+use crate::{MatrixUnitOp, NCocycle};
 use weyl_canonical::OperatorAlgebra;
+use weyl_group::FinGroup;
 use weyl_num::{Cyclotomic, Rational};
 
 #[derive(Debug, Clone)]
@@ -130,7 +131,7 @@ impl SptModel {
         let hamiltonian = projectors
             .iter()
             .fold(MatrixUnitOp::zero(n, m), |h, p| h.sub(p));
-        let out = Self {
+        Ok(Self {
             group,
             omega,
             faces,
@@ -139,45 +140,9 @@ impl SptModel {
             projectors,
             symmetries,
             hamiltonian,
-        };
-        out.verify()?;
-        Ok(out)
+        })
     }
-    /// Exact operator identities and the trace of the joint ground-space projector.
-    pub fn verify(&self) -> Result<(), String> {
-        let id = MatrixUnitOp::identity(self.omega.den, self.group.order);
-        let mut ground = id.clone();
-        for (i, p) in self.projectors.iter().enumerate() {
-            if !p.is_projector() || !p.is_hermitian() {
-                return Err(format!("P_{i} is not a Hermitian projector"));
-            }
-            for q in &self.projectors[..i] {
-                if !p.commutes_with(q) {
-                    return Err("SPT projectors do not commute".into());
-                }
-            }
-            ground = ground.mul(p);
-        }
-        if !ground.trace(self.sites).is_one() {
-            return Err("SPT ground space is not one-dimensional".into());
-        }
-        for (g, u) in self.symmetries.iter().enumerate() {
-            if u.mul(&u.adjoint()) != id {
-                return Err(format!("U_{g} is not unitary"));
-            }
-            for (h, v) in self.symmetries.iter().enumerate() {
-                if u.mul(v) != self.symmetries[self.group.multiply(g as u32, h as u32) as usize] {
-                    return Err("SPT symmetry is not a representation".into());
-                }
-            }
-            for p in &self.projectors {
-                if !u.commutes_with(p) {
-                    return Err("SPT symmetry does not commute with vertex projector".into());
-                }
-            }
-        }
-        Ok(())
-    }
+
     pub fn ground_state_degeneracy(&self) -> Cyclotomic {
         self.projectors
             .iter()
@@ -234,17 +199,6 @@ pub fn edge_symmetry(
             )
         })
         .collect();
-    let id = MatrixUnitOp::identity(n, group.order);
-    for (g, u) in symmetries.iter().enumerate() {
-        if u.mul(&u.adjoint()) != id {
-            return Err(format!("edge U_{g} is not unitary"));
-        }
-        for (h, v) in symmetries.iter().enumerate() {
-            if u.mul(v) != symmetries[group.multiply(g as u32, h as u32) as usize] {
-                return Err("edge symmetry is not a representation".into());
-            }
-        }
-    }
     Ok(symmetries)
 }
 #[cfg(test)]

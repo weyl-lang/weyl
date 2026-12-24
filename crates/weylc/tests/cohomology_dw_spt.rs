@@ -12,7 +12,8 @@ fn double_semion_spt_and_czx_boundary_execute() {
         session.render_diagnostics(&checked.diagnostics)
     );
     let report = weylc::exact::execute(&checked.exact, false);
-    assert!(report.ok());
+    assert!(report.ok(), "{:?}", report.diagnostics);
+    assert!(!report.checked_modular.is_empty());
     let text = weylc::exact::render(&checked.exact, &report);
     for expected in [
         "4 anyons",
@@ -23,6 +24,21 @@ fn double_semion_spt_and_czx_boundary_execute() {
     ] {
         assert!(text.contains(expected), "{text}");
     }
+
+    let mut broken = checked.exact.clone();
+    let model = std::sync::Arc::make_mut(broken.cohomology.spts.values_mut().next().unwrap());
+    model.projectors[0] = weyl_topo::MatrixUnitOp::zero(model.omega.den, model.group.order);
+    let rejected = weylc::exact::execute(&broken, false);
+    assert!(
+        rejected
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("SPT contractions"))
+    );
+    assert!(
+        !weylc::exact::render(&broken, &rejected)
+            .contains("Lean checked commuting Hermitian projectors")
+    );
 }
 #[test]
 fn false_equivalence_and_obstructed_boundary_have_specific_diagnostics() {
@@ -56,6 +72,8 @@ fn fourth_cohomology_and_zero_classes() {
         "{}",
         session.render_diagnostics(&checked.diagnostics)
     );
+    let report = weylc::exact::execute(&checked.exact, false);
+    assert!(report.ok(), "{:?}", report.diagnostics);
     let bad = CompileSession::from_source("bad.weyl", source.replace("claim ω ~ ω", "claim ω ~ 0"))
         .check();
     assert!(bad.diagnostics.iter().any(|d| d.code == DiagCode::E0350));
@@ -129,6 +147,9 @@ fn subgroup_cocycle_enters_the_microscopic_boundary_action() {
         Some("projective boundary")
     );
     assert!(checked.hir.morphisms.contains_key("B"));
+    let report = weylc::exact::execute(&checked.exact, false);
+    assert!(report.ok(), "{:?}", report.diagnostics);
+    assert!(report.checked_modular.iter().any(|name| name == "Bulk"));
     let mismatched = CompileSession::from_source(
         "boundary.weyl",
         src.replace("condenses (G, μ)", "condenses (G, 0)"),
@@ -143,7 +164,7 @@ fn subgroup_cocycle_enters_the_microscopic_boundary_action() {
     let data = checked.hir.cohomology.unwrap();
     let boundary = &data.boundary_terms["R"];
     let lattice = weyl_topo::GaugeLattice::cylinder(3, 1);
-    let g = weyl_topo::FinGroup::named("ℤ₂ × ℤ₂").unwrap();
+    let g = weyl_group::FinGroup::named("ℤ₂ × ℤ₂").unwrap();
     let a = boundary.vertex_projector(&lattice, 0).unwrap();
     let b = boundary.vertex_projector(&lattice, 1).unwrap();
     assert!(a.is_projector(&g) && a.commutes_with(&g, &b));

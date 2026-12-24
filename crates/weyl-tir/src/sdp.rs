@@ -1,9 +1,10 @@
 //! Exact affine semidefinite programs and their solver-facing numerical layout.
 
+use crate::affine::SparseRow;
 use crate::{AffineMap, TirKernel};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use weyl_num::{Rational, linear::SparseRow};
+use weyl_num::Rational;
 use weyl_types::Err;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

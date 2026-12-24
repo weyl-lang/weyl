@@ -1,0 +1,17 @@
+model  Dimerized spin-1/2 Heisenberg chain: dimer expansion by Schrieffer–Wolff
+
+units  J = 1
+given  Λ : open chain of 4 sites
+given  σ : spin-1/2 on vertices(Λ)
+given  J : energy
+given  λ : small parameter
+
+define H₀ ≔ (J/4) (σˣ_1 σˣ_2 + σʸ_1 σʸ_2 + σᶻ_1 σᶻ_2) + (J/4) (σˣ_3 σˣ_4 + σʸ_3 σʸ_4 + σᶻ_3 σᶻ_4)
+define V  ≔ (λ/4) (σˣ_2 σˣ_3 + σʸ_2 σʸ_3 + σᶻ_2 σᶻ_3)
+define H  ≔ H₀ + V
+
+claim  H : Hermitian
+
+expand H_eff ≔ SW of H around H₀ to total order 4 in (λ)
+
+compare H_eff with exact spectrum

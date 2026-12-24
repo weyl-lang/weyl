@@ -5,10 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+num-integer.workspace = true
 serde.workspace = true
 smallvec.workspace = true
 weyl-num = { path = "../weyl-num" }
 
 [dev-dependencies]
-proptest.workspace = true
 serde_json.workspace = true

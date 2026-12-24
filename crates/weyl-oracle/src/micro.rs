@@ -28,9 +28,9 @@ use std::collections::BTreeMap;
 
 use smol_str::SmolStr;
 use weyl_canonical::PauliAxis;
-use weyl_hir::lattice::{Lattice, Topology};
-use weyl_hir::{ParamPoly, SirModel};
 use weyl_num::Rational;
+use weyl_sir::lattice::{Lattice, Topology};
+use weyl_sir::{ParamPoly, SirModel};
 
 /// Whether a term is a product of `X`s or of `Z`s.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -746,6 +746,55 @@ impl MicroModel {
             }
         }
         (cells == self.l).then_some(word)
+    }
+}
+
+pub struct FullMatVec {
+    diagonal: Vec<f64>,
+    flips: Vec<(usize, f64)>,
+}
+
+impl FullMatVec {
+    pub fn new(n: usize, terms: &[(&MicroTerm, Rational)]) -> Result<Self, String> {
+        if n > 24 {
+            return Err(format!("{n} qubits: the unreduced basis is limited to 24"));
+        }
+        let mut diagonal = vec![0.0; 1usize << n];
+        let mut flips = Vec::new();
+        for (term, coeff) in terms {
+            let c = coeff.to_f64();
+            match term
+                .css_type()
+                .ok_or("the unreduced control requires CSS terms")?
+            {
+                CssType::X => flips.push((term.x as usize, c)),
+                CssType::Z => {
+                    for (i, d) in diagonal.iter_mut().enumerate() {
+                        *d += if (i & term.z as usize).count_ones().is_multiple_of(2) {
+                            c
+                        } else {
+                            -c
+                        };
+                    }
+                }
+            }
+        }
+        Ok(Self { diagonal, flips })
+    }
+
+    pub fn dim(&self) -> usize {
+        self.diagonal.len()
+    }
+
+    pub fn apply(&self, input: &[f64], output: &mut [f64]) {
+        assert_eq!(input.len(), self.diagonal.len());
+        assert_eq!(output.len(), input.len());
+        for (i, y) in output.iter_mut().enumerate() {
+            *y = self.diagonal[i] * input[i];
+            for &(mask, c) in &self.flips {
+                *y += c * input[i ^ mask];
+            }
+        }
     }
 }
 

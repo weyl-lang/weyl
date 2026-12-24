@@ -1,0 +1,17 @@
+model  Two-orbital Hubbard dimer with spin-orbit coupling
+
+units  U = 1
+given  Λ : open chain of 2 sites
+given  a↑, a↓, b↑, b↓ : fermion on vertices(Λ)
+given  U : energy
+given  t : small parameter
+
+define H₀ ≔ U Σ_j (a↑†_j a↑_j a↓†_j a↓_j + b↑†_j b↑_j b↓†_j b↓_j) + (1/3) U Σ_j (i a↑†_j b↑_j − i b↑†_j a↑_j − i a↓†_j b↓_j + i b↓†_j a↓_j)
+define V  ≔ − t (a↑†_1 a↑_2 + a↑†_2 a↑_1 + a↓†_1 a↓_2 + a↓†_2 a↓_1 + b↑†_1 b↑_2 + b↑†_2 b↑_1 + b↓†_1 b↓_2 + b↓†_2 b↓_1)
+define H  ≔ H₀ + V
+
+claim  H : Hermitian
+
+expand H_eff ≔ SW of H around H₀ to O(t³)
+
+compare H_eff with exact spectrum

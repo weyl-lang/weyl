@@ -16,7 +16,7 @@
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use weyl_mcp::sha256::sha256_hex;
+use weyl_syntax::sha256_hex;
 
 use crate::lean::{LeanOutput, LeanProject, Severity, audited, forbidden_word, foreign_axioms};
 use crate::translate::LeanStatement;

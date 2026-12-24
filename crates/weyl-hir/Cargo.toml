@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+weyl-sir = { path = "../weyl-sir" }
+weyl-models = { path = "../weyl-models" }
 indexmap.workspace = true
 rustc-hash.workspace = true
 serde.workspace = true
@@ -15,7 +17,7 @@ weyl-canonical = { path = "../weyl-canonical" }
 weyl-num = { path = "../weyl-num" }
 weyl-rep = { path = "../weyl-rep" }
 weyl-syntax = { path = "../weyl-syntax" }
-weyl-topo = { path = "../weyl-topo" }
+weyl-group = { path = "../weyl-group" }
 weyl-types = { path = "../weyl-types" }
 
 [dev-dependencies]

@@ -9,11 +9,7 @@ use weyl_num::Rational;
 use weyl_types::Err;
 
 pub mod affine;
-pub mod gpu;
-pub mod ibp;
-mod machine;
 pub mod sdp;
-pub mod tensor;
 pub use affine::AffineMap;
 
 /// Numerical floating-point precision for TIR kernels.
@@ -70,18 +66,25 @@ pub struct FermionOperator {
     /// Boson modes of a mixed cluster, indexed by boson mode number.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bose_modes: Vec<String>,
+    /// Spins of the cluster with their `2S`, indexed by spin number.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spins: Vec<(String, u16)>,
     /// Normal-ordered monomials. Lists follow written operator order.
     pub terms: Vec<FermionMonomial>,
 }
 
-/// `(re + i·im) c†_{create…} c_{annihilate…} Π (a†_mode)^cre (a_mode)^ann`, boson factors
-/// `(mode, cre, ann)` by ascending mode after the fermions.
+/// `(re + i·im) c†_{create…} c_{annihilate…} Π (a†_mode)^cre (a_mode)^ann Π E_{shift,m}`,
+/// boson factors `(mode, cre, ann)` by ascending mode after the fermions, then spin
+/// factors `(spin, shift, 2m)` standing for `(S⁺)^shift Π_m` (`(S⁻)^{−shift} Π_m` when
+/// `shift < 0`) by ascending spin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FermionMonomial {
     pub create: Vec<u32>,
     pub annihilate: Vec<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bose: Vec<(u32, u16, u16)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spin: Vec<(u32, i16, i16)>,
     pub re: Rational,
     pub im: Rational,
 }
@@ -89,10 +92,9 @@ pub struct FermionMonomial {
 /// Verified numerical kernel IR.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TirKernel {
-    Tensor(tensor::TensorProgram),
     /// Sparse affine map with named coordinates, used by reductions and SDP blocks.
     AffineMap(AffineMap),
-    /// Matrix-free Hamiltonian action $H \cdot v$ (for Lanczos / ED reference & Cranelift JIT).
+    /// Matrix-free Hamiltonian action $H \cdot v$ (for Lanczos / ED reference).
     MatVec {
         basis: SectorBasis,
         terms: Vec<PauliTerm>,
@@ -121,18 +123,8 @@ pub enum TirKernel {
     },
 }
 
-/// A native entry point with caller-owned input and output buffers.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct KernelExport {
-    pub symbol: String,
-    pub input_len: usize,
-    pub output_len: usize,
-    /// Source numerical operation, including variable order and error tags.
-    pub kernel: TirKernel,
-}
-
 impl TirKernel {
-    /// Shape invariants required by numerical execution and generated buffer access.
+    /// Shape invariants required by numerical execution.
     pub fn validate_numerical_shape(&self) -> Result<(), String> {
         if let Self::OperatorSeries { operator, .. } = self {
             for term in &operator.terms {
@@ -151,12 +143,19 @@ impl TirKernel {
                 {
                     return Err("a boson operator acts outside the declared modes".into());
                 }
+                for &(spin, shift, m2) in &term.spin {
+                    let Some((_, two_s)) = operator.spins.get(spin as usize) else {
+                        return Err("a spin operator acts outside the declared spins".into());
+                    };
+                    let (s2, m2) = (i32::from(*two_s), i32::from(m2));
+                    if (s2 - m2) % 2 != 0 || m2.abs() > s2 || (m2 + 2 * i32::from(shift)).abs() > s2
+                    {
+                        return Err("a spin operator names a weight outside its spin".into());
+                    }
+                }
             }
         }
         match self {
-            Self::Tensor(program) => {
-                program.shapes()?;
-            }
             Self::AffineMap(map) => map.validate()?,
             Self::MatVec { basis, terms, .. } => {
                 if basis.n_qubits > 64 {
@@ -205,7 +204,7 @@ impl TirKernel {
         Ok(())
     }
 
-    /// Multivariate evaluation in the same ordered operations as native lowering.
+    /// Multivariate evaluation.
     pub fn eval_multi_series_f64(&self, point: &[f64]) -> Option<f64> {
         let (Self::MultiSeriesTable { vars, terms, .. } | Self::OperatorSeries { vars, terms, .. }) =
             self
@@ -492,16 +491,6 @@ impl TirKernel {
                 for t in terms {
                     let _ = writeln!(out, "  ({}) * ({}) {}", t.coeff, t.phase, t.word);
                 }
-            }
-            Self::Tensor(program) => {
-                let _ = writeln!(
-                    out,
-                    "TirKernel::Tensor {} ({} inputs, {} contractions, err={})",
-                    program.name,
-                    program.inputs.len(),
-                    program.steps.len(),
-                    program.err
-                );
             }
             Self::AffineMap(map) => {
                 let _ = writeln!(

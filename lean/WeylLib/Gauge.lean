@@ -437,23 +437,23 @@ theorem toLin_ketbra (l : E) (a b : G) :
   · simp [h]
   · simp [h]
 
-omit [Group G] in
-/-- Matrices commute if the linear maps they are do. -/
-theorem commute_of_toLin {a b : Matrix (E → G) (E → G) R}
-    (h : Commute (Matrix.toLinAlgEquiv' a) (Matrix.toLinAlgEquiv' b)) : Commute a b := by
-  apply (Matrix.toLinAlgEquiv' (R := R) (n := E → G)).injective
-  simpa only [map_mul] using h.eq
+private theorem commute_pullback {X : Type*} {f g : X → X} (h : Function.Commute g f) :
+    Commute (LinearMap.funLeft R R f) (LinearMap.funLeft R R g) := by
+  show LinearMap.funLeft R R _ * LinearMap.funLeft R R _ =
+    LinearMap.funLeft R R _ * LinearMap.funLeft R R _
+  rw [Module.End.mul_eq_comp, Module.End.mul_eq_comp, ← LinearMap.funLeft_comp, ← LinearMap.funLeft_comp]
+  exact congrArg (LinearMap.funLeft R R) (funext h)
 
 /-- Left multiplication by an element of `K` preserves "the label at `l` is in `K`". -/
 theorem left_commute_diag (K : Subgroup G) [DecidablePred (· ∈ K)] {x : G} (hx : x ∈ K) (e l : E) :
     Commute (∑ h : G, ketbra (R := R) e (x * h) h) (∑ y : G, if y ∈ K then ketbra (R := R) l y y else 0) := by
-  apply commute_of_toLin
+  apply Commute.of_map Matrix.toLinAlgEquiv'.injective
   simpa only [map_sum, apply_ite, map_zero, toLin_ketbra] using left_commute_diag_lin (R := R) K hx e l
 
 /-- Right multiplication by an element of `K` preserves "the label at `l` is in `K`". -/
 theorem right_commute_diag (K : Subgroup G) [DecidablePred (· ∈ K)] {x : G} (hx : x ∈ K) (e l : E) :
     Commute (∑ h : G, ketbra (R := R) e (h * x⁻¹) h) (∑ y : G, if y ∈ K then ketbra (R := R) l y y else 0) := by
-  apply commute_of_toLin
+  apply Commute.of_map Matrix.toLinAlgEquiv'.injective
   simpa only [map_sum, apply_ite, map_zero, toLin_ketbra] using right_commute_diag_lin (R := R) K hx e l
 
 /-! ### The terms of the quantum double model, as matrices -/
@@ -528,37 +528,28 @@ theorem commute_sum_mem_right {M : Type*} [Semiring M] (K : Subgroup G) [Decidab
 /-- Left multiplications on different edges commute. -/
 theorem left_commute_left {e e' : E} (h : e ≠ e') (g g' : G) :
     Commute (∑ h : G, ketbra (R := R) e (g * h) h) (∑ h : G, ketbra (R := R) e' (g' * h) h) := by
-  apply commute_of_toLin
+  apply Commute.of_map Matrix.toLinAlgEquiv'.injective
   rw [toLin_left, toLin_left]
-  show LinearMap.funLeft R R _ * LinearMap.funLeft R R _ =
-    LinearMap.funLeft R R _ * LinearMap.funLeft R R _
-  rw [Module.End.mul_eq_comp, Module.End.mul_eq_comp, ← LinearMap.funLeft_comp, ← LinearMap.funLeft_comp]
-  congr 1
-  funext c
+  apply commute_pullback
+  intro c
   exact upd_comm_of_ne h.symm _ _ c
 
 /-- Right multiplications on different edges commute. -/
 theorem right_commute_right {e e' : E} (h : e ≠ e') (g g' : G) :
     Commute (∑ h : G, ketbra (R := R) e (h * g⁻¹) h) (∑ h : G, ketbra (R := R) e' (h * g'⁻¹) h) := by
-  apply commute_of_toLin
+  apply Commute.of_map Matrix.toLinAlgEquiv'.injective
   rw [toLin_right, toLin_right]
-  show LinearMap.funLeft R R _ * LinearMap.funLeft R R _ =
-    LinearMap.funLeft R R _ * LinearMap.funLeft R R _
-  rw [Module.End.mul_eq_comp, Module.End.mul_eq_comp, ← LinearMap.funLeft_comp, ← LinearMap.funLeft_comp]
-  congr 1
-  funext c
+  apply commute_pullback
+  intro c
   exact upd_comm_of_ne h.symm _ _ c
 
 /-- A left and a right multiplication commute, on one edge or on two. -/
 theorem left_commute_right (e e' : E) (g g' : G) :
     Commute (∑ h : G, ketbra (R := R) e (g * h) h) (∑ h : G, ketbra (R := R) e' (h * g'⁻¹) h) := by
-  apply commute_of_toLin
+  apply Commute.of_map Matrix.toLinAlgEquiv'.injective
   rw [toLin_left, toLin_right]
-  show LinearMap.funLeft R R _ * LinearMap.funLeft R R _ =
-    LinearMap.funLeft R R _ * LinearMap.funLeft R R _
-  rw [Module.End.mul_eq_comp, Module.End.mul_eq_comp, ← LinearMap.funLeft_comp, ← LinearMap.funLeft_comp]
-  congr 1
-  funext c
+  apply commute_pullback
+  intro c
   by_cases h : e = e'
   · subst h
     exact upd_comm_same e (m := (· * g')) (m' := (g⁻¹ * ·)) (fun x => mul_assoc _ _ _) c
@@ -585,7 +576,7 @@ theorem vertexOp_commute (Λ : Lattice V E P) {v w : V} (h : Λ.Apart v w) (g g'
 around `p`: it conjugates the holonomy. -/
 theorem vertexOp_commute_holProj (Λ : Lattice V E P) {v : V} {p : P} (hv : Λ.SimpleAt v)
     (hp : Λ.ClosedAt v p) (g : G) : Commute (vertexOp (R := R) Λ v g) (holProj Λ p) := by
-  apply commute_of_toLin
+  apply Commute.of_map Matrix.toLinAlgEquiv'.injective
   rw [toLin_vertexOp Λ hv, toLin_holProj]
   exact funLeft_commute_diagLin _ _ fun c => holonomy_gauge_eq_one_iff Λ hp g c
 
@@ -601,7 +592,7 @@ theorem holProj_commute (Λ : Lattice V E P) (p q : P) :
 theorem holProj_commute_diag (Λ : Lattice V E P) (p : P) (K : Subgroup G) [DecidablePred (· ∈ K)]
     (l : E) :
     Commute (holProj (R := R) Λ p) (∑ y : G, if y ∈ K then ketbra (R := R) l y y else 0) := by
-  apply commute_of_toLin
+  apply Commute.of_map Matrix.toLinAlgEquiv'.injective
   rw [toLin_holProj, toLin_diag]
   exact diagLin_commute _ _
 
@@ -610,7 +601,7 @@ theorem diag_commute_diag (K K' : Subgroup G) [DecidablePred (· ∈ K)] [Decida
     (l m : E) :
     Commute (∑ y : G, if y ∈ K then ketbra (R := R) l y y else 0)
       (∑ y : G, if y ∈ K' then ketbra (R := R) m y y else 0) := by
-  apply commute_of_toLin
+  apply Commute.of_map Matrix.toLinAlgEquiv'.injective
   rw [toLin_diag, toLin_diag]
   exact diagLin_commute _ _
 
@@ -622,11 +613,11 @@ theorem vertexOp_commute_diag (Λ : Lattice V E P) (K : Subgroup G) [DecidablePr
   unfold vertexOp prodOut prodInto
   refine Commute.mul_left (commute_map_prod _ _ _ fun e he => ?_) (commute_map_prod _ _ _ fun e he => ?_)
   · have hne : e ≠ l := fun x => h.1 (x ▸ he)
-    apply commute_of_toLin
+    apply Commute.of_map Matrix.toLinAlgEquiv'.injective
     rw [toLin_left, toLin_diag]
     exact funLeft_commute_diagLin _ _ fun c => by simp [upd_apply, hne.symm]
   · have hne : e ≠ l := fun x => h.2 (x ▸ he)
-    apply commute_of_toLin
+    apply Commute.of_map Matrix.toLinAlgEquiv'.injective
     rw [toLin_right, toLin_diag]
     exact funLeft_commute_diagLin _ _ fun c => by simp [upd_apply, hne.symm]
 

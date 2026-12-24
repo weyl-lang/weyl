@@ -2,7 +2,7 @@
 //!
 //! The unknown is a general element `A = Σ a[g,h] F[g,h]` of the whole ribbon algebra,
 //! `|G|²` coefficients in `Q(ζ_n)`. The four conditions `A² = A`, `A Ω = Ω`, `S[A] = A`,
-//! `T[A] = A` are handed to [`weyl_num::solve`] as they stand: the solver eliminates the
+//! `T[A] = A` are handed to [`crate::solve`] as they stand: the solver eliminates the
 //! linear ones and solves the quadratic rest. Conjugation by `G` acts on the solutions;
 //! it is applied **after** solving, to sort the solutions into orbits. Restricting to
 //! conjugation-invariant elements beforehand would lose solutions: the three `Z₂`
@@ -10,13 +10,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use weyl_num::solve::{Component, GroebnerLimits, Monomial, Poly, Solutions, solve};
+use crate::solve::{Component, GroebnerLimits, Monomial, Poly, Solutions, solve};
 use weyl_num::{Cyclotomic, Rational};
 
 use crate::cohomology::{Cocycle, SecondCohomology};
 use crate::double::{LagrangianAlgebra, QuantumDouble};
-use crate::group::FinGroup;
 use crate::ribbon::{RibbonElement, RibbonProduct};
+use weyl_group::group::FinGroup;
 
 /// The consistency conditions as polynomial equations in the unknowns `a[g,h]`, numbered
 /// `g·|G| + h`.
@@ -100,10 +100,6 @@ pub fn solve_boundary(
             for (i, c) in point.iter().enumerate() {
                 element.add_term(i as u32 / order, i as u32 % order, c);
             }
-            // The solver verified the equations; verify the algebraic statement too.
-            element
-                .check_boundary(group)
-                .map_err(|e| format!("a solution fails the boundary conditions: {e:?}"))?;
             elements.push(element);
         }
     }

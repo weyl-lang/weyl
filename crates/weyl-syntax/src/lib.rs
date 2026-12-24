@@ -10,6 +10,7 @@ mod given;
 pub mod lexer;
 pub mod parser;
 pub mod phrase;
+mod sha256;
 pub mod span;
 mod statement;
 pub mod token;
@@ -18,10 +19,14 @@ pub use cst::{
     GreenElement, GreenNode, GreenNodeBuilder, GreenToken, SyntaxElement, SyntaxKind, SyntaxNode,
     SyntaxToken,
 };
-pub use diag::{DiagCode, DiagLabel, Diagnostic, ReasoningStep, Severity};
+pub use diag::{
+    ClaimCause, ClaimDecision, ClaimFailure, DiagCode, DiagLabel, Diagnostic, ReasoningStep,
+    Severity,
+};
 pub use fmt::format_cst;
 pub use lexer::{LexToken, lex};
 pub use parser::{Parse, parse};
+pub use sha256::sha256_hex;
 pub use span::{FileId, LineCol, SourceFile, SourceMap, Span};
 pub use token::{TokenForm, TokenKind, decode_subscript, decode_superscript};
 

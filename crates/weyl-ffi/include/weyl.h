@@ -32,19 +32,9 @@ extern "C" {
 #define WEYL_KIND_SERIES 1
 #define WEYL_KIND_MULTI_SERIES 2
 #define WEYL_KIND_AFFINE_MAP 3
-#define WEYL_KIND_TENSOR 4
 
 /* An opaque list of kernels. */
 typedef struct weyl_kernels weyl_kernels;
-typedef struct weyl_neural_runtime weyl_neural_runtime;
-
-/* Neural inputs and outputs are JSON; evaluations retain their epistemic error
- * tag, uncertainty, and evaluator provenance. Free returned strings with
- * weyl_string_free. NULL signals failure, with a message in non-NULL error. */
-weyl_neural_runtime *weyl_neural_from_json(const char *json, char **error);
-char *weyl_neural_evaluate_json(const weyl_neural_runtime *runtime, const char *configuration, char **error);
-void weyl_neural_free(weyl_neural_runtime *runtime);
-
 uint32_t weyl_abi_version(void);
 
 /* Parse the JSON of one kernel or of an array of kernels. On failure returns NULL and,

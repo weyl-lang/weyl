@@ -12,10 +12,10 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
+use weyl_group::PointGroup;
+use weyl_group::point_group::{Mat3, mat_apply};
 use weyl_num::Rational;
 use weyl_syntax::{DiagCode, Diagnostic, Span};
-use weyl_topo::PointGroup;
-use weyl_topo::point_group::{Mat3, mat_apply};
 
 /// A representation of a point group, up to isomorphism: one multiplicity per irrep.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,11 +45,6 @@ impl RepTy {
     /// A polar vector (position, electric field, current).
     pub fn polar_vector(group: &Arc<PointGroup>) -> Self {
         Self::with(group, group.vector_rep(false))
-    }
-
-    /// An axial vector (magnetic field, angular momentum).
-    pub fn axial_vector(group: &Arc<PointGroup>) -> Self {
-        Self::with(group, group.vector_rep(true))
     }
 
     pub fn dimension(&self) -> u32 {
@@ -307,7 +302,7 @@ impl LatticeHarmonic {
     }
 
     /// `(g·f)(k) = f(gᵀk)`, sending each harmonic `n ↦ g n`, for an integer matrix `g`
-    /// acting on lattice coordinates (any [`Basis`](weyl_topo::point_group::Basis)). Momenta
+    /// acting on lattice coordinates (any [`Basis`](weyl_group::point_group::Basis)). Momenta
     /// in reciprocal-lattice coordinates transform by `g_k = (g⁻¹)ᵀ`, so this is the
     /// natural action `f ↦ f ∘ g_k⁻¹`; for an orthogonal `g` it is `f(g⁻¹k)`.
     pub fn transform(&self, g: &Mat3) -> Self {
@@ -331,16 +326,6 @@ impl LatticeHarmonic {
                 == 1;
             let c = if odd { -c.clone() } else { c.clone() };
             out.add_term(*n, *sine, c);
-        }
-        out
-    }
-
-    /// `f(−k)`-type reflection composed with `g`: `(g·f)(−k)`, the action of an
-    /// antilinear symmetry whose spatial part is `g`.
-    pub fn transform_reversed(&self, g: &Mat3) -> Self {
-        let mut out = Self::zero();
-        for ((n, sine), c) in &self.terms {
-            out.add_term(mat_apply(g, *n).map(|x| -x), *sine, c.clone());
         }
         out
     }
@@ -384,7 +369,7 @@ impl LatticeHarmonic {
 
 #[cfg(test)]
 mod tests {
-    use weyl_topo::point_group::{MX, MXY};
+    use weyl_group::point_group::{MX, MXY};
 
     use super::*;
 

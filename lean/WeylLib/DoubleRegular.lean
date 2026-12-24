@@ -265,132 +265,24 @@ theorem invariant_complement :
         (by rw [map_sub,fix _ (into _),sub_self])⟩,add_sub_cancel _ _⟩
 
 
-def Simple (U : Submodule ℂ V) : Prop :=
-  W.Stable U ∧ U ≠ ⊥ ∧ ∀ T, W.Stable T → T ≤ U → T = ⊥ ∨ T = U
-
-def Decomposed (U : Submodule ℂ V) : Prop :=
-  ∃ (ι : Type) (_ : Fintype ι) (S : ι → Submodule ℂ V),
-    (∀ i, W.Simple (S i)) ∧ (⨆ i, S i) = U ∧
-      ∑ i, Module.finrank ℂ (S i) = Module.finrank ℂ U
-
-variable [FiniteDimensional ℂ V]
-
-theorem combine {A B : Submodule ℂ V} (apart : Disjoint A B)
-    (d₁ : W.Decomposed A) (d₂ : W.Decomposed B) : W.Decomposed (A ⊔ B) := by
-  obtain ⟨ι,fi,S,hs,spanS,dimS⟩ := d₁
-  obtain ⟨κ,fk,T,ht,spanT,dimT⟩ := d₂
-  refine ⟨ι ⊕ κ,inferInstance,Sum.elim S T,?_,?_,?_⟩
-  · rintro (i|j)
-    · exact hs i
-    · exact ht j
-  · rw [iSup_sum]
-    simp [spanS,spanT]
-  · have dim := Submodule.finrank_sup_add_finrank_inf_eq A B
-    rw [apart.eq_bot] at dim
-    rw [Fintype.sum_sum_type]
-    exact (congrArg₂ (· + ·) dimS dimT).trans (by simpa using dim.symm)
-
-include h in
-theorem decompose : W.Decomposed U := by
-  classical
-  suffices ∀ n : ℕ, ∀ T, W.Stable T → Module.finrank ℂ T ≤ n → W.Decomposed T from
-    this _ U h le_rfl
-  intro n
-  induction n using Nat.strong_induction_on with
-  | ind n ih =>
-    intro T st dim
-    by_cases zero : T = ⊥
-    · subst T
-      exact ⟨Empty,inferInstance,fun i => Empty.elim i,fun i => Empty.elim i,by simp,by simp⟩
-    by_cases simple : ∀ A, W.Stable A → A ≤ T → A = ⊥ ∨ A = T
-    · exact ⟨Unit,inferInstance,fun _ => T,fun _ => ⟨st,zero,simple⟩,by simp,by simp⟩
-    push Not at simple
-    obtain ⟨A,sa,sub,ne,proper⟩ := simple
-    obtain ⟨B,sb,apart,span⟩ := W.invariant_complement sa
-    have stable : W.Stable (B ⊓ T) :=
-      ⟨inf_le_left.trans sb.sub,fun a x hx => ⟨sb.graded a x hx.1,st.graded a x hx.2⟩,
-        fun t x hx => ⟨sb.acted t x hx.1,st.acted t x hx.2⟩⟩
-    have small : B ⊓ T < T := by
-      apply lt_of_le_of_ne inf_le_right
-      intro e
-      have l : T ≤ B := e ▸ (show B ⊓ T ≤ B from inf_le_left)
-      exact ne (le_bot_iff.mp ((le_inf le_rfl (sub.trans l)).trans apart.le_bot))
-    have sum : A ⊔ B ⊓ T = T := by
-      rw [← sup_inf_assoc_of_le B sub,span,inf_eq_right.mpr st.sub]
-    have da := ih _ (lt_of_lt_of_le (Submodule.finrank_lt_finrank_of_lt
-      (lt_of_le_of_ne sub proper)) dim) A sa le_rfl
-    have db := ih _ (lt_of_lt_of_le (Submodule.finrank_lt_finrank_of_lt small) dim)
-      (B ⊓ T) stable le_rfl
-    exact sum ▸ W.combine (apart.mono_right inf_le_left) da db
-
-theorem semisimple : W.Decomposed W.space :=
-  W.decompose ⟨le_rfl,W.grade_mem,W.act_mem⟩
-
-
-omit [FiniteDimensional ℂ V] in
-theorem regular_surjects {T : Submodule ℂ V} (stable : W.Stable T)
-    {ι : Type} (S : ι → Submodule ℂ (RegularSpace G)) (span : (⨆ i, S i) = ⊤)
-    (x : V) (hx : x ∈ T) (ne : x ≠ 0) :
-    ∃ f : W.fromRegular, (∀ y, f.val y ∈ T) ∧ ∃ i, S i ⊓ LinearMap.ker f.val ≠ S i := by
-  let v : W.space := ⟨x,stable.sub hx⟩
-  let f := (W.evaluation).symm v
-  have val : f.val (seed G) = x := congrArg Subtype.val (W.evaluation.apply_symm_apply v)
-  refine ⟨f,?_,?_⟩
-  · intro y
-    change W.extend v y ∈ T
-    rw [extend_apply]
-    exact T.sum_mem (fun p _ => T.smul_mem _ (stable.acted _ _ (stable.graded _ _ hx)))
-  · by_contra! all
-    have h : (⊤ : Submodule ℂ (RegularSpace G)) ≤ LinearMap.ker f.val := by
-      rw [← span]
-      exact iSup_le fun i => inf_eq_left.mp (all i)
-    exact ne (val.symm.trans (LinearMap.mem_ker.mp (h Submodule.mem_top)))
-
-omit [FiniteDimensional ℂ V] in
-theorem simple_appears {T : Submodule ℂ V} (simple : W.Simple T)
-    {ι : Type} (S : ι → Submodule ℂ (RegularSpace G))
-    (simples : ∀ i, (regular G).Simple (S i)) (span : (⨆ i, S i) = ⊤) :
-    ∃ i, ∃ f : W.fromRegular, S i ⊓ LinearMap.ker f.val = ⊥ ∧ (S i).map f.val = T := by
-  obtain ⟨x,hx,ne⟩ := Submodule.exists_mem_ne_zero_of_ne_bot simple.2.1
-  obtain ⟨f,into,i,proper⟩ := W.regular_surjects simple.1 S span x hx ne
-  have st := (simples i).1
-  have ker : (regular G).Stable (S i ⊓ LinearMap.ker f.val) := by
-    refine ⟨inf_le_left.trans st.sub,?_,?_⟩
-    · intro a y hy
-      refine ⟨st.graded a y hy.1,LinearMap.mem_ker.mpr ?_⟩
-      change f.val (projection G a y) = 0
-      rw [f.property.2.1,LinearMap.mem_ker.mp hy.2,map_zero]
-    · intro t y hy
-      refine ⟨st.acted t y hy.1,LinearMap.mem_ker.mpr ?_⟩
-      change f.val (translation G t y) = 0
-      rw [f.property.2.2,LinearMap.mem_ker.mp hy.2,map_zero]
-  have sub : (S i).map f.val ≤ T := by
-    rintro _ ⟨y,_,rfl⟩
-    exact into y
-  have img : W.Stable ((S i).map f.val) := by
-    refine ⟨sub.trans simple.1.sub,?_,?_⟩
-    · rintro a _ ⟨y,hy,rfl⟩
-      exact ⟨_,st.graded a y hy,f.property.2.1 a y⟩
-    · rintro t _ ⟨y,hy,rfl⟩
-      exact ⟨_,st.acted t y hy,f.property.2.2 t y⟩
-  refine ⟨i,f,((simples i).2.2 _ ker inf_le_left).resolve_right proper,?_⟩
-  apply (simple.2.2 _ img sub).resolve_left
-  intro h
-  apply proper
-  apply inf_eq_left.mpr
-  intro y hy
-  have hy' : f.val y ∈ (S i).map f.val := ⟨y,hy,rfl⟩
-  rw [h] at hy'
-  exact LinearMap.mem_ker.mpr (by simpa using hy')
-
-theorem finite_simples (G : Type w) [Group G] [Fintype G] [DecidableEq G] :
-    ∃ (ι : Type) (_ : Fintype ι) (S : ι → Submodule ℂ (RegularSpace G)),
-      (∀ i, (regular G).Simple (S i)) ∧
-      ∀ (V : Type w) [AddCommGroup V] [Module ℂ V] (M : DoubleModule G V)
-        (T : Submodule ℂ V), M.Simple T →
-        ∃ i, ∃ f : M.fromRegular, S i ⊓ LinearMap.ker f.val = ⊥ ∧ (S i).map f.val = T := by
-  obtain ⟨ι,fi,S,simples,span,_⟩ := (regular G).semisimple
-  exact ⟨ι,fi,S,simples,fun _ _ _ M _ h => M.simple_appears h S simples span⟩
+noncomputable def onSpace : DoubleModule G W.space where
+  space := ⊤
+  grade a := (W.grade a).restrict (W.grade_mem a)
+  act t := (W.act t).restrict (W.act_mem t)
+  grade_mem := by simp
+  act_mem := by simp
+  total x _ := by
+    apply Subtype.ext
+    rw [Submodule.coe_sum]
+    exact W.total _ x.property
+  orthogonal a b x _ := by
+    apply Subtype.ext
+    split
+    · next e => exact (W.orthogonal a b _ x.property).trans (ite_eq_left e)
+    · next e => exact (W.orthogonal a b _ x.property).trans (ite_eq_right e)
+  identity x _ := Subtype.ext (W.identity _ x.property)
+  product s t x _ := Subtype.ext (W.product s t _ x.property)
+  covariance a t x _ := Subtype.ext (W.covariance a t _ x.property)
 
 end WeylLib.Topo.DoubleModule
 

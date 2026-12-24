@@ -5,13 +5,13 @@ use smol_str::SmolStr;
 use weyl_canonical::{PauliAxis, Phase};
 use weyl_syntax::{DiagCode, Diagnostic, Span};
 
-use weyl_topo::AnyonTheory;
+use weyl_group::AnyonTheory;
 
 use crate::err::{Err, Trunc, Valuation, ValueInfo, add_err, mul_err};
 use crate::reps::{Exchange, Reps};
-use crate::traits::{AbelianTopoTheory, GradingGroup, PauliGrading};
+use crate::traits::AbelianTopoTheory;
 use crate::ty::{
-    AlgId, AnyonCharge, CellOffset, GradeSet, Herm, IndexVal, OpTy, OpTyId, Parity, PauliGrade,
+    AlgId, AnyonCharge, CellOffset, Herm, IndexVal, OpTy, OpTyId, Parity, PauliGrade,
     RegionClassId, StrictIndices, SuppTemplate, Ty, TypeInterner, Typed, VectorKind,
 };
 
@@ -123,15 +123,13 @@ pub fn synth_mul_in<T: AnyonTheory>(
     rhs: &Typed,
     span: Span,
 ) -> Result<Typed, Diagnostic> {
-    let (Some(lhs_id), Some(rhs_id)) = (lhs.ty.as_op(), rhs.ty.as_op()) else {
+    let (Some(a), Some(b)) = (lhs.ty.op_in(interner), rhs.ty.op_in(interner)) else {
         return Err(Diagnostic::error(
             DiagCode::E0101,
             "operator multiplication requires operator operands",
         )
         .with_primary_label(span, "expected operator"));
     };
-    let a = interner.get_op(lhs_id).clone();
-    let b = interner.get_op(rhs_id).clone();
 
     if a.alg != b.alg {
         return Err(Diagnostic::error(
@@ -159,6 +157,23 @@ pub fn synth_mul_in<T: AnyonTheory>(
     Ok(Typed::new(Ty::op(id), err))
 }
 
+/// `T-Adj`: the adjoint `a†` keeps algebra, support and Hermiticity class and carries the
+/// dual representation, so that `a† a` contains the vacuum channel.
+pub fn synth_adjoint_in<T: AnyonTheory>(
+    interner: &mut TypeInterner,
+    theory: &T,
+    inner: &Typed,
+) -> Typed {
+    let Some(op) = inner.ty.op_in(interner) else {
+        return inner.clone();
+    };
+    let dual = OpTy {
+        reps: op.reps.dual(theory),
+        ..op.clone()
+    };
+    Typed::new(Ty::op(interner.intern_op(dual)), inner.err.clone())
+}
+
 /// `T-Add`: synthesize operator sum `a + b`, verifying strict indices match and merging mixable ones.
 pub fn synth_add(
     interner: &mut TypeInterner,
@@ -177,15 +192,13 @@ pub fn synth_add_in_units(
     rhs: &Typed,
     span: Span,
 ) -> Result<Typed, Diagnostic> {
-    let (Some(lhs_id), Some(rhs_id)) = (lhs.ty.as_op(), rhs.ty.as_op()) else {
+    let (Some(a), Some(b)) = (lhs.ty.op_in(interner), rhs.ty.op_in(interner)) else {
         return Err(Diagnostic::error(
             DiagCode::E0101,
             "operator addition requires operator operands",
         )
         .with_primary_label(span, "expected operator"));
     };
-    let a = interner.get_op(lhs_id).clone();
-    let b = interner.get_op(rhs_id).clone();
 
     if a.alg != b.alg {
         return Err(Diagnostic::error(
@@ -216,14 +229,14 @@ pub fn synth_scale(
     coeff_info: &ValueInfo,
     op_typed: &Typed,
 ) -> Typed {
-    let Some(op_id) = op_typed.ty.as_op() else {
+    let Some(mut op) = op_typed.ty.op_in(interner).cloned() else {
         let err = mul_err(
             coeff_info,
             &ValueInfo::with_err(op_typed.err.clone(), Valuation::constant()),
         );
         return Typed::new(op_typed.ty.clone(), err);
     };
-    let mut op = interner.get_op(op_id).clone();
+
     op.herm = match coeff_class {
         ScalarClass::Real => op.herm,
         ScalarClass::PureImaginary => op.herm.flip(),
@@ -319,15 +332,13 @@ pub fn synth_comm_in<T: AnyonTheory>(
         let spacetime = st_a.mul(&st_b);
         return Ok((Typed::new(Ty::op_zero(alg_a, spacetime), err), Some(true)));
     }
-    let (Some(lhs_id), Some(rhs_id)) = (lhs.ty.as_op(), rhs.ty.as_op()) else {
+    let (Some(a), Some(b)) = (lhs.ty.op_in(interner), rhs.ty.op_in(interner)) else {
         return Err(Diagnostic::error(
             DiagCode::E0101,
             "commutator/anticommutator requires operator operands",
         )
         .with_primary_label(span, "expected operator"));
     };
-    let a = interner.get_op(lhs_id).clone();
-    let b = interner.get_op(rhs_id).clone();
 
     if a.alg != b.alg {
         return Err(Diagnostic::error(
@@ -367,7 +378,7 @@ pub fn check_operator_properties(
     claim_span: Span,
     def_span: Option<Span>,
 ) -> Result<(), Vec<Diagnostic>> {
-    let Some(op_id) = op_typed.ty.as_op() else {
+    let Some(op) = op_typed.ty.op_in(interner) else {
         return Err(vec![
             Diagnostic::error(
                 DiagCode::E0101,
@@ -376,7 +387,6 @@ pub fn check_operator_properties(
             .with_primary_label(claim_span, "not an operator"),
         ]);
     };
-    let op = interner.get_op(op_id);
     let mut diags = Vec::new();
 
     if (claim.hermitian || claim.hamiltonian) && op.herm != Herm::Herm {
@@ -400,7 +410,9 @@ pub fn check_operator_properties(
         diags.push(d);
     }
 
-    if (claim.hamiltonian || claim.locality.is_some()) && !op.reps.parity.is_even() {
+    if (claim.hamiltonian || claim.locality.is_some())
+        && !crate::ChargeTheory::is_trivial(&crate::traits::ParityCharges, &op.reps.parity)
+    {
         diags.push(
             Diagnostic::error(
                 DiagCode::E0305,
@@ -443,9 +455,31 @@ pub fn check_operator_properties(
     if diags.is_empty() { Ok(()) } else { Err(diags) }
 }
 
+fn translated_commute(a: &PauliGrade, b: &PauliGrade, dy: Option<i64>) -> bool {
+    let mut odd = std::collections::BTreeSet::new();
+    for ((u, label), axis) in &a.factors {
+        for ((v, other), rhs) in &b.factors {
+            if label != other || axis == rhs {
+                continue;
+            }
+            let shift = (
+                i64::from(u.0[0]) - i64::from(v.0[0]),
+                i64::from(u.0[1]) - i64::from(v.0[1]),
+            );
+            if dy.is_none_or(|y| y == shift.1) && !odd.insert(shift) {
+                odd.remove(&shift);
+            }
+        }
+    }
+    odd.is_empty()
+}
+
 /// Summary of one unperturbed Hamiltonian term for `T-Pcut` validation.
 #[derive(Debug, Clone)]
-pub struct PcutTermInfo {
+pub struct PcutTermInfo<T> {
+    pub placements: Option<Vec<(i32, PauliGrade)>>,
+    pub planar: bool,
+    pub operand: T,
     pub name: SmolStr,
     pub op_ty: OpTyId,
     pub coeff_is_integer: bool,
@@ -455,14 +489,25 @@ pub struct PcutTermInfo {
 
 /// `T-Pcut`: check pCUT preconditions on `H₀`.
 ///
-/// - Emits `E0412` if any unperturbed term has a non-integer/continuous symbol coefficient.
+/// - Emits `E0412` if any unperturbed term has a non-integer/continuous symbol coefficient,
+///   or is not shown to square to 1.
 /// - Emits `E0413` if any two terms in `H₀` fail to commute.
-pub fn check_pcut(
+pub fn check_pcut<T: Copy>(
     interner: &TypeInterner,
-    h0_terms: &[PcutTermInfo],
+    h0_terms: &[PcutTermInfo<T>],
+    normal_form: impl Fn(T, Option<T>) -> Option<bool>,
     expand_span: Span,
 ) -> Result<(), Vec<Diagnostic>> {
+    use weyl_syntax::{ClaimCause, ClaimFailure};
     let mut diags = Vec::new();
+    if h0_terms.is_empty() {
+        diags.push(
+            ClaimFailure::Undecided(ClaimCause::MissingInput)
+                .diagnostic("pCUT needs a quasiparticle number operator from H₀")
+                .with_primary_label(expand_span, "no unperturbed terms")
+                .with_help("supply a nonconstant H₀ or expand by SW"),
+        );
+    }
 
     // 1. Equidistant spectrum check (Assumption A3: integer/rational commensurable couplings)
     for term in h0_terms {
@@ -475,7 +520,7 @@ pub fn check_pcut(
                 .with_primary_label(
                     term.span,
                     format!(
-                        "term `{}` carries non-integer coupling `{}`; no common energy quantum exists",
+                        "term `{}` has coupling `{}` without a certified integer weight",
                         term.name, term.coeff_desc
                     ),
                 )
@@ -483,80 +528,126 @@ pub fn check_pcut(
                     "T-Pcut",
                     Some(expand_span),
                     format!(
-                        "coupling `{}` on `{}` is continuous, so H₀ eigenvalues are not provably integer multiples of a single quantum ε₀",
+                        "coupling `{}` on `{}` needs an integer weight in the chosen energy units",
                         term.coeff_desc, term.name
                     ),
                 )
                 .with_help(
-                    "declare the coupling as `positive integer` (assumption A3), or use epCUT (planned for Phase 2)",
+                    "declare the coupling as `positive integer` (assumption A3), or use SW with numeric level spacings",
                 ),
             );
         }
     }
 
-    // 2. Pairwise commutativity check across all terms in H₀
+    for term in h0_terms {
+        let op = interner.get_op(term.op_ty);
+        let (failure, reason) = if op.herm == Herm::Herm
+            && op
+                .reps
+                .transition_word()
+                .is_some_and(|g| !g.factors.is_empty())
+        {
+            continue;
+        } else {
+            match normal_form(term.operand, None) {
+                Some(true) => continue,
+                Some(false) => (
+                    ClaimFailure::Refuted(DiagCode::E0412),
+                    "its exact normal form violates Hermiticity or the square identity",
+                ),
+                None => (
+                    ClaimFailure::Undecided(ClaimCause::NormalForm),
+                    "the Hermitian square identity is undecided",
+                ),
+            }
+        };
+        diags.push(
+            failure
+                .diagnostic("pCUT requires a provably equidistant unperturbed spectrum")
+                .with_primary_label(
+                    term.span,
+                    format!("term `{}` must be Hermitian and square to 1", term.name),
+                )
+                .with_reasoning(
+                    "T-Pcut",
+                    Some(expand_span),
+                    format!(
+                        "for `{}` the solver needs a Hermitian involution, but {reason}",
+                        term.name
+                    ),
+                )
+                .with_help("expand by SW, which needs no equidistant spectrum"),
+        );
+    }
+
+    // 3. Pairwise commutativity check across all terms in H₀
     for i in 0..h0_terms.len() {
-        for j in (i + 1)..h0_terms.len() {
+        for j in i..h0_terms.len() {
             let ti = &h0_terms[i];
             let tj = &h0_terms[j];
+            if i == j && ti.placements.is_none() {
+                continue;
+            }
             let op_i = interner.get_op(ti.op_ty);
             let op_j = interner.get_op(tj.op_ty);
-            if op_i.reps.has_modes() && op_j.reps.has_modes() {
+            let commutes = if let (Some(left), Some(right)) = (&ti.placements, &tj.placements) {
+                Some(left.iter().all(|(y, a)| {
+                    right.iter().all(|(z, b)| {
+                        translated_commute(
+                            a,
+                            b,
+                            if ti.planar && tj.planar {
+                                None
+                            } else {
+                                Some(i64::from(*z) - i64::from(*y))
+                            },
+                        )
+                    })
+                }))
+            } else {
+                op_i.reps
+                    .bracket_vanishes(&op_j.reps, false)
+                    .or_else(|| normal_form(ti.operand, Some(tj.operand)))
+            };
+            if commutes.is_none() {
                 diags.push(
-                    Diagnostic::error(DiagCode::E0413, "the terms of H₀ are not shown to commute")
+                    ClaimFailure::Undecided(ClaimCause::NormalForm)
+                        .diagnostic("the terms of H₀ are not shown to commute")
                         .with_primary_label(
                             expand_span,
-                            format!(
-                                "`{}` and `{}` cannot be shown to commute",
-                                ti.name, tj.name
-                            ),
+                            format!("`{}` and `{}` cannot be shown to commute", ti.name, tj.name),
                         )
                         .with_reasoning(
                             "T-Pcut",
                             Some(expand_span),
                             format!(
-                                "`{}` and `{}` both contain fermion, boson or Majorana modes; the Pauli bicharacter does not decide their commutator",
+                                "the commutator of `{}` and `{}` has no exact normal form",
                                 ti.name, tj.name
                             ),
                         )
-                        .with_help("keep non-commuting terms in the perturbation V rather than H₀"),
+                        .with_help(
+                            "move these terms to V or use SW with a known level decomposition",
+                        ),
                 );
-            } else if op_i.reps.pauli.is_unknown() || op_j.reps.pauli.is_unknown() {
+            } else if commutes == Some(false) {
                 diags.push(
-                    Diagnostic::error(DiagCode::E0413, "the terms of H₀ are not shown to commute")
+                    ClaimFailure::Refuted(DiagCode::E0413)
+                        .diagnostic("the terms of H₀ do not commute")
                         .with_primary_label(
                             expand_span,
-                            format!(
-                                "`{}` and `{}` cannot be shown to commute",
-                                ti.name, tj.name
-                            ),
+                            if i==j {format!("overlapping translations of `{}` do not commute",ti.name)} else {format!("`{}` and `{}` do not commute",ti.name,tj.name)},
                         )
                         .with_reasoning(
                             "T-Pcut",
                             Some(expand_span),
                             format!(
-                                "the Pauli grade of `{}` or `{}` is unknown, so the bicharacter does not decide their commutator",
+                                "the commutator of overlapping placements of `{}` and `{}` is non-zero",
                                 ti.name, tj.name
                             ),
                         )
-                        .with_help("keep non-commuting terms in the perturbation V rather than H₀"),
-                );
-            } else if !grades_all_commute(&op_i.reps.pauli, &op_j.reps.pauli) {
-                diags.push(
-                    Diagnostic::error(DiagCode::E0413, "the terms of H₀ do not commute")
-                        .with_primary_label(
-                            expand_span,
-                            format!("`{}` and `{}` do not commute", ti.name, tj.name),
-                        )
-                        .with_reasoning(
-                            "T-Pcut",
-                            Some(expand_span),
-                            format!(
-                                "symplectic inner product between `{}` and `{}` is non-zero (ω = 1)",
-                                ti.name, tj.name
-                            ),
-                        )
-                        .with_help("keep non-commuting terms in the perturbation V rather than H₀"),
+                        .with_help(
+                            "move these terms to V or use SW with a known level decomposition",
+                        ),
                 );
             }
         }
@@ -671,10 +762,6 @@ impl UnitContext {
             }
         }
         cur.iter().all(|&x| x == 0)
-    }
-
-    pub fn is_in_span(&self, v: [i64; 4]) -> bool {
-        self.is_in_span_vec(&v)
     }
 
     pub fn dim_eq(&self, a: &crate::ty::DimVec, b: &crate::ty::DimVec) -> bool {
@@ -997,8 +1084,7 @@ pub fn check_symmetry_invariance(
                 VectorKind::Polar | VectorKind::PseudoScalar
             ))
     {
-        return Err(Diagnostic::error(
-            DiagCode::E0520,
+        return Err(weyl_syntax::ClaimFailure::Refuted(DiagCode::E0520).diagnostic(
             format!(
                 "`{label}` is not 𝒫-even and breaks inversion symmetry declared in `{}`",
                 sym.name
@@ -1015,32 +1101,28 @@ pub fn check_symmetry_invariance(
         ));
     }
     if sym.has_time_reversal && matches!(strict.t_parity, Some(Parity::Odd | Parity::Mixed)) {
-        return Err(Diagnostic::error(
-            DiagCode::E0520,
-            format!(
+        return Err(weyl_syntax::ClaimFailure::Refuted(DiagCode::E0520)
+            .diagnostic(format!(
                 "`{label}` is not 𝒯-even and breaks time-reversal symmetry declared in `{}`",
                 sym.name
-            ),
-        )
-        .with_primary_label(span, "term violates time-reversal symmetry")
-        .with_reasoning(
-            "T-Sym",
-            Some(span),
-            format!(
-                "term has t_parity={:?} while antiunitary 𝒯 ∈ {}",
-                strict.t_parity, sym.name
-            ),
-        ));
+            ))
+            .with_primary_label(span, "term violates time-reversal symmetry")
+            .with_reasoning(
+                "T-Sym",
+                Some(span),
+                format!(
+                    "term has t_parity={:?} while antiunitary 𝒯 ∈ {}",
+                    strict.t_parity, sym.name
+                ),
+            ));
     }
     if !irrep_is_trivial {
-        return Err(Diagnostic::error(
-            DiagCode::E0520,
-            format!(
+        return Err(weyl_syntax::ClaimFailure::Refuted(DiagCode::E0520)
+            .diagnostic(format!(
                 "`{label}` transforms in a non-trivial irrep and breaks symmetry `{}`",
                 sym.name
-            ),
-        )
-        .with_primary_label(span, "non-invariant under declared symmetry"));
+            ))
+            .with_primary_label(span, "non-invariant under declared symmetry"));
     }
     Ok(())
 }
@@ -1165,35 +1247,14 @@ fn herm_product(h1: Herm, h2: Herm, eps: Phase) -> Herm {
     if sign_flip { base.flip() } else { base }
 }
 
-fn grade_elems(gs: &GradeSet) -> Vec<&PauliGrade> {
-    match gs {
-        GradeSet::Single(g) => vec![g],
-        GradeSet::Mixed(list) => list.iter().collect(),
-    }
-}
-
-/// Whether every grade of `a` commutes with every grade of `b`; an unknown grade set
-/// (an empty `Mixed`) is never shown to commute.
-fn grades_all_commute(a: &GradeSet, b: &GradeSet) -> bool {
-    if a.is_unknown() || b.is_unknown() {
-        return false;
-    }
-    let gs_a = grade_elems(a);
-    let gs_b = grade_elems(b);
-    gs_a.iter().all(|ga| {
-        gs_b.iter()
-            .all(|gb| PauliGrading::comm_factor(ga, gb) == Phase::One)
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use smallvec::smallvec;
     use weyl_canonical::{Grade, PauliAxis};
-    use weyl_syntax::{DiagCode, Span};
-    use weyl_topo::{
+    use weyl_group::{
         AbelianDouble, AnyonId, AnyonSubgroup, AnyonTheory, FinGroup, FusionResult, RootOfUnity,
     };
+    use weyl_syntax::{DiagCode, Span};
 
     use super::*;
     use crate::algebra::refine_herm_grade;
@@ -1321,14 +1382,26 @@ mod tests {
             unreachable!()
         };
         let term = |name: &str| PcutTermInfo {
+            placements: None,
+            planar: false,
+            operand: (),
             name: SmolStr::new(name),
             op_ty: id,
             coeff_is_integer: true,
             coeff_desc: SmolStr::new("1"),
             span: Span::dummy(),
         };
-        let diags = check_pcut(&interner, &[term("n"), term("hop")], Span::dummy()).unwrap_err();
-        assert!(diags.iter().any(|d| d.code == DiagCode::E0413));
+        let diags = check_pcut(
+            &interner,
+            &[term("n"), term("hop")],
+            |_, _| None,
+            Span::dummy(),
+        )
+        .unwrap_err();
+        assert!(diags.iter().any(|d| d.claim
+            == Some(weyl_syntax::ClaimFailure::Undecided(
+                weyl_syntax::ClaimCause::NormalForm
+            ))));
     }
 
     // ---- PROBLEMS.md entry 4: a product fuses charges pairwise, a sum unions them ----
@@ -1400,6 +1473,30 @@ mod tests {
             ChargeSet::Single(AnyonCharge::single("A@(0,0)", aa)),
             "a × a in D(ℤ₃) is a², not the vacuum that XOR gives"
         );
+    }
+
+    #[test]
+    fn the_adjoint_carries_the_dual_charge() {
+        let theory = AbelianTopoTheory::new(AbelianDouble::from_group(FinGroup::cyclic(3)));
+        let a = *theory
+            .anyons()
+            .iter()
+            .find(|&&a| theory.inner().fuse_abelian(a, a).0 != 0)
+            .expect("D(Z3) has an anyon of order 3");
+        let mut interner = TypeInterner::default();
+        let x = pauli(&mut interner, PauliAxis::X, "l");
+        let q = with_charge(
+            &mut interner,
+            &x,
+            ChargeSet::Single(AnyonCharge::single("A@(0,0)", a)),
+        );
+        let dagger = synth_adjoint_in(&mut interner, &theory, &q);
+        assert_ne!(
+            op(&interner, &dagger).reps.anyon,
+            op(&interner, &q).reps.anyon
+        );
+        let p = synth_mul_in(&mut interner, &theory, &dagger, &q, Span::dummy()).unwrap();
+        assert_eq!(op(&interner, &p).reps.anyon, ChargeSet::trivial());
     }
 
     // ---- Non-abelian charges: the tensor product in the fusion ring is a direct sum ----

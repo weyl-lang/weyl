@@ -21,7 +21,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use weyl_mcp::sha256::sha256_hex;
+use weyl_syntax::sha256_hex;
 
 /// The axioms every Lean development may use.
 pub const STANDARD_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
@@ -100,31 +100,28 @@ impl LeanOutput {
     /// The axioms `#print axioms name` reported: `Some(vec![])` for none, `None` if the
     /// report is missing.
     pub fn axioms_of(&self, name: &str) -> Option<Vec<String>> {
-        let none = format!("'{name}' does not depend on any axioms");
-        let some = format!("'{name}' depends on axioms: [");
-        for m in self
-            .messages
-            .iter()
-            .rev()
-            .filter(|m| m.severity == Severity::Info)
-        {
-            let flat = m.text.replace('\n', " ");
-            if flat.contains(&none) {
-                return Some(Vec::new());
-            }
-            if let Some(at) = flat.find(&some) {
-                let rest = &flat[at + some.len()..];
-                let list = &rest[..rest.find(']')?];
-                return Some(
-                    list.split(',')
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect(),
-                );
-            }
-        }
-        None
+        self.infos()
+            .filter_map(axiom_report)
+            .filter(|(n, _)| *n == name)
+            .last()
+            .map(|(_, axioms)| axioms)
     }
+}
+
+fn axiom_report(message: &LeanMessage) -> Option<(&str, Vec<String>)> {
+    let report = message.text.trim().strip_prefix('\'')?;
+    if let Some(name) = report.strip_suffix("' does not depend on any axioms") {
+        return Some((name, Vec::new()));
+    }
+    let (name, list) = report.split_once("' depends on axioms: [")?;
+    let axioms = list
+        .strip_suffix(']')?
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    Some((name, axioms))
 }
 
 /// Cached `lake env` resolution so subsequent Lean checks invoke `lean` directly
@@ -457,6 +454,14 @@ impl LeanProject {
         )
     }
 
+    pub(crate) fn certify(&self, source: &str, names: &[String]) -> Result<(), String> {
+        let output = self.verified(source, names, &[])?;
+        match audit_error(&output, names, &[]) {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
     /// Resolve `lean` binary and `LEAN_PATH` / `LEAN_SRC_PATH` from `lake env` once and
     /// cache them for subsequent invocations.
     fn resolve_lean_env(&self) -> Option<LeanEnv> {
@@ -632,6 +637,16 @@ pub fn foreign_axioms(axioms: &[String], cited: &[String]) -> Vec<String> {
         .collect()
 }
 
+pub(crate) fn decide(source: &mut String, names: &mut Vec<String>, name: String, goal: &str) {
+    use std::fmt::Write;
+    writeln!(
+        source,
+        "theorem {name} : {goal} = true := by decide +kernel\n#print axioms {name}"
+    )
+    .unwrap();
+    names.push(name);
+}
+
 /// Lean finished without errors.
 fn clean(output: &LeanOutput) -> bool {
     output.success && output.errors().next().is_none()
@@ -640,13 +655,28 @@ fn clean(output: &LeanOutput) -> bool {
 /// Lean finished without errors and every name in a nonempty list has an axiom report
 /// within the standard axioms and `cited`.
 pub fn audited(output: &LeanOutput, names: &[String], cited: &[String]) -> bool {
-    clean(output)
-        && !names.is_empty()
-        && names.iter().all(|n| {
+    audit_error(output, names, cited).is_none()
+}
+
+pub fn audit_error(output: &LeanOutput, names: &[String], cited: &[String]) -> Option<String> {
+    if !clean(output) {
+        return Some(
             output
-                .axioms_of(n)
-                .is_some_and(|a| foreign_axioms(&a, cited).is_empty())
-        })
+                .first_error()
+                .unwrap_or_else(|| "Lean exited unsuccessfully".into()),
+        );
+    }
+    if names.is_empty() {
+        return Some("empty Lean certificate".into());
+    }
+    let reports: BTreeMap<_, _> = output.infos().filter_map(axiom_report).collect();
+    names.iter().find_map(|n| {
+        let Some(axioms) = reports.get(n.as_str()) else {
+            return Some(format!("missing axiom report for {n}"));
+        };
+        let foreign = foreign_axioms(axioms, cited);
+        (!foreign.is_empty()).then(|| format!("{n} depends on {}", foreign.join(", ")))
+    })
 }
 
 #[cfg(test)]

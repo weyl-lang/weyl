@@ -7,14 +7,14 @@ use std::collections::BTreeMap;
 use rustc_hash::FxHashMap;
 use smol_str::SmolStr;
 use weyl_canonical::PauliAxis;
-use weyl_syntax::{DiagCode, Diagnostic, Span};
-use weyl_topo::{AnyonId, AnyonSubgroup, AnyonTheory};
+use weyl_group::{AnyonId, AnyonSubgroup, AnyonTheory};
+use weyl_syntax::{ClaimCause, ClaimFailure, DiagCode, Diagnostic, Span};
 use weyl_types::{
     ActivePatchTerm, AlgId, AnyonCharge, BoundaryPatchSpec, CellOffset, ChargeSet,
-    ConservedLayerMask, ConservedSet, GradeSet, Herm, Kind, OpTy, PauliGrade, RegionClassId,
-    StabilizerCatalog, StabilizerFamilySpec, StrictIndices, SuppTemplate, YDomain,
-    check_boundary_charge_absorption, check_syndrome_braiding, diagnose_conserves, synth_syndrome,
-    synth_syndrome_at_row, verify_boundary_condensation,
+    ChargeTheory as _, ConservedLayerMask, ConservedSet, GradeSet, Herm, Kind, OpTy, PauliGrade,
+    RegionClassId, SiteRef, StabilizerCatalog, StabilizerFamilySpec, StrictIndices, SuppTemplate,
+    SyndromeCharges, YDomain, check_boundary_charge_absorption, check_syndrome_braiding,
+    diagnose_conserves, synth_syndrome, synth_syndrome_at_row, verify_boundary_condensation,
 };
 
 use super::Elaborator;
@@ -77,7 +77,14 @@ impl Elaborator {
             })
             .collect();
         for (id, group) in declared {
-            if crate::expand_model::parse_abelian_group(&group).is_none() {
+            if let Some(theory) =
+                <weyl_types::AbelianTopoTheory as weyl_types::TopoTheory>::from_declaration(&group)
+            {
+                if let Err(d) = weyl_types::TopoTheory::verify_axioms(&theory) {
+                    self.diagnostics.push(d);
+                }
+                self.topo = theory;
+            } else {
                 let span = self
                     .module
                     .spans
@@ -95,7 +102,6 @@ impl Elaborator {
                 );
             }
         }
-        self.topo = query::theory_of(&self.module);
     }
 
     pub(super) fn init_geometry(&mut self) {
@@ -188,6 +194,20 @@ impl Elaborator {
             ),
             _ => None,
         };
+        if sublattices.is_some() && self.geom.unit_cell.kind.vectors.len() > 2 {
+            let span = self
+                .define_spans
+                .get(&decl.name)
+                .copied()
+                .unwrap_or(Span::dummy());
+            self.diagnostics.push(
+                weyl_syntax::ClaimFailure::Undecided(weyl_syntax::ClaimCause::Unsupported)
+                    .diagnostic("edge templates require at most two independent translations")
+                    .with_primary_label(span, "the third displacement cannot be represented")
+                    .with_help("write the interaction on an explicit finite patch"),
+            );
+            return;
+        }
         if let Some(names) = sublattices
             && names.len() > 1
         {
@@ -517,13 +537,17 @@ impl Elaborator {
         region: RegionClassId,
         span: Span,
     ) -> AnyonCharge {
-        if self.catalog.families.is_empty() {
-            return AnyonCharge::trivial();
-        }
-        let grade = GradeSet::Single(PauliGrade::single(offset, label.clone(), axis));
-        match synth_syndrome(&self.catalog, &self.topo, &grade, region) {
-            Ok(ChargeSet::Single(c)) => c,
-            Ok(ChargeSet::Mixed(_)) => AnyonCharge::trivial(),
+        let charges = SyndromeCharges {
+            catalog: &self.catalog,
+            theory: &self.topo,
+        };
+        let site = SiteRef {
+            offset,
+            label: label.clone(),
+            region,
+        };
+        match charges.of_generator(axis, &site) {
+            Ok(charge) => charge,
             Err(e) => {
                 let msg = format!("the charge of this generator is not a single anyon: {e}");
                 if !self.diagnostics.iter().any(|d| d.message == msg) {
@@ -665,8 +689,7 @@ impl Elaborator {
                 });
                 for q in broken {
                     self.diagnostics.push(
-                        Diagnostic::error(
-                            DiagCode::E0320,
+                        ClaimFailure::Refuted(DiagCode::E0320).diagnostic(
                             format!("{target} does not conserve {q}"),
                         )
                         .with_primary_label(span, format!("[{q}, {target}] ≠ 0"))
@@ -690,14 +713,12 @@ impl Elaborator {
                     }
                 }
                 None => self.diagnostics.push(
-                    Diagnostic::error(
-                        DiagCode::E0320,
-                        format!(
+                    ClaimFailure::Undecided(ClaimCause::MissingInput)
+                        .diagnostic(format!(
                             "cannot compute Cons({target}): no stabilizers are labelled with anyons"
-                        ),
-                    )
-                    .with_primary_label(span, "no registered stabilizers")
-                    .with_help("declare the excitation map, e.g. `with e ↔ A_v = −1`"),
+                        ))
+                        .with_primary_label(span, "no registered stabilizers")
+                        .with_help("declare the excitation map, e.g. `with e ↔ A_v = −1`"),
                 ),
             }
         }
@@ -898,27 +919,22 @@ impl Elaborator {
     /// Decide finite Pauli identities, mode identities by CAR/CCR normal ordering,
     /// and symbolic Pauli identities on the reference strip.
     fn check_operator_equations(&mut self) {
-        let mut pauli = super::pauli::PauliNormalForms::new(self.sites_wrap());
         for (lhs, rhs, span) in std::mem::take(&mut self.deferred_equations) {
-            if let (Some(l), Some(r)) = (
-                pauli.normalize(&self.module, lhs),
-                pauli.normalize(&self.module, rhs),
-            ) {
+            if let (Expr::Comm { .. }, Expr::Number(n)) =
+                (&self.module.exprs[lhs], &self.module.exprs[rhs])
+            {
+                self.check_numeric_bracket_claim(lhs, *n, span);
+                continue;
+            }
+            if let (Some(l), Some(r)) = (self.pauli_normalize(lhs), self.pauli_normalize(rhs)) {
                 if l != r {
                     self.diagnostics.push(
-                        Diagnostic::error(
-                            DiagCode::E0340,
+                        ClaimFailure::Refuted(DiagCode::E0341).diagnostic(
                             "claimed identity does not hold: the two sides have different normal forms",
                         )
                         .with_primary_label(span, "the exact polynomial coefficients differ"),
                     );
                 }
-                continue;
-            }
-            if matches!(self.module.exprs[lhs], Expr::Comm { .. })
-                && matches!(self.module.exprs[rhs], Expr::Number(_))
-            {
-                self.check_numeric_bracket_claim(lhs, rhs, span);
                 continue;
             }
             let wrap = self.sites_wrap();
@@ -947,7 +963,7 @@ impl Elaborator {
                     if l.summed || r.summed {
                         return (l.poly == r.poly).then_some(true);
                     }
-                    Some(l.poly == r.poly)
+                    modes.equal(&l.poly, &r.poly)
                 })
             };
             // A sum is kept symbolic, which cannot bracket its bound site with another;
@@ -990,15 +1006,12 @@ impl Elaborator {
                 // Some order is realizable, so failing in all of them refutes the claim.
                 if approximate && verdicts.contains(&false) && verdicts.contains(&true) {
                     self.diagnostics.push(
-                        Diagnostic::error(
-                            DiagCode::E0340,
-                            "claimed operator identity is not decided: the sides differ only in relative orders of the parafermion sites that the closed lattice may not realize",
+                        ClaimFailure::Undecided(ClaimCause::SiteOrder).diagnostic("claimed operator identity is not decided: the sides differ only in relative orders of the parafermion sites that the closed lattice may not realize",
                         )
                         .with_primary_label(span, "undecided on a closed lattice"),
                     );
                 } else if verdicts.contains(&false) {
-                    let mut diag = Diagnostic::error(
-                        DiagCode::E0340,
+                    let mut diag = ClaimFailure::Refuted(DiagCode::E0341).diagnostic(
                         "claimed operator identity does not hold: the two sides have different normal forms",
                     )
                     .with_primary_label(span, "the sides differ under the canonical (anti)commutation relations");
@@ -1015,9 +1028,7 @@ impl Elaborator {
             // parafermion factor forgets its relations (`(S⁺)^{2S+1} = 0`), so such an
             // identity is neither confirmed nor refuted by it.
             let undecided = |span| {
-                Diagnostic::error(
-                    DiagCode::E0340,
-                    if modes {
+                ClaimFailure::Undecided(ClaimCause::NormalForm).diagnostic(if modes {
                         "claimed operator identity is not decided: its mode operators have no exact normal form here"
                     } else if operator {
                         "claimed operator identity is not decided: it has no exact normal form here"
@@ -1040,8 +1051,8 @@ impl Elaborator {
                 // Not reducible to core words (e.g. a product of sums, or an expectation
                 // weighted by a function of the summed momentum): no form decides it,
                 // unless it is on an exchange coefficient the `sw.observables` pass decides.
-                if !(self.module.depends_on_spin_exchange(lhs)
-                    || self.module.depends_on_spin_exchange(rhs))
+                if !(self.module.depends_on_spin_coefficient(lhs)
+                    || self.module.depends_on_spin_coefficient(rhs))
                 {
                     self.diagnostics.push(undecided(span));
                 }
@@ -1061,8 +1072,7 @@ impl Elaborator {
                     .unwrap_or_else(|| "0".to_string())
             };
             self.diagnostics.push(
-                Diagnostic::error(
-                    DiagCode::E0340,
+                ClaimFailure::Refuted(DiagCode::E0341).diagnostic(
                     "claimed operator identity does not hold: the two sides have different normal forms",
                 )
                 .with_primary_label(span, "the sides differ as operators")
@@ -1105,10 +1115,13 @@ impl Elaborator {
             }
         }
         let declared = AnyonSubgroup::new(ids);
-        if let Err(diag) = self.topo.inner().verify_lagrangian(&declared, span) {
-            self.diagnostics.push(diag);
-            return;
-        }
+        let condensation = match weyl_types::CondensationClaim::new(&self.topo, &declared, span) {
+            Ok(value) => value,
+            Err(diag) => {
+                self.diagnostics.push(diag);
+                return;
+            }
+        };
 
         // The boundary must be a declared end of the strip.
         let Some(region) = self.geom.region_of(boundary) else {
@@ -1383,8 +1396,17 @@ impl Elaborator {
             excluded_opposite_sites: self.geom.boundary_line_sites(!is_top, nx, w),
         };
 
-        match verify_boundary_condensation(&self.topo, &patch, &declared, span) {
+        match verify_boundary_condensation(condensation, &patch) {
             Ok(derived) => {
+                if let Some(check) = self.host.verify_condensate
+                    && let Err(e) = check(self.topo.inner(), &derived)
+                {
+                    self.diagnostics.push(
+                        Diagnostic::error(DiagCode::E0360, e)
+                            .with_primary_label(span, "boundary condensate"),
+                    );
+                    return;
+                }
                 let names: Vec<SmolStr> = derived
                     .elements
                     .iter()

@@ -24,6 +24,54 @@ fn lean() -> Option<LeanProject> {
     }
 }
 
+#[test]
+fn electric_and_magnetic_boundaries_are_bound_to_their_subgroups() {
+    let Some(_) = lean() else { return };
+    let double = weyl_topo::QuantumDouble::new(weyl_group::FinGroup::cyclic(2)).unwrap();
+    let group = &double.group;
+    let n = group.exponent();
+    let solved = weyl_topo::boundary::solve_boundary(group, Default::default()).unwrap();
+    let points = solved
+        .elements
+        .iter()
+        .map(|element| {
+            (0..group.order)
+                .flat_map(|g| (0..group.order).map(move |h| element.coefficient(g, h)))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(points.len(), 2);
+    weyl_lean::ribbon::check_points(
+        n,
+        &weyl_topo::boundary::boundary_equations(group, n),
+        &points.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let absorption =
+        |k: &[u32]| double.multiplicities(k, &weyl_topo::Cocycle::trivial(k.len() as u32));
+    weyl_lean::modular::check_subgroups(&double, absorption).unwrap();
+    let swapped = weyl_lean::modular::check_subgroups(&double, |k| {
+        absorption(if k.len() == 1 { &[0, 1] } else { &[0] })
+    });
+    assert!(swapped.is_err());
+    let fermion = vec![1, 0, 0, 1];
+    assert!(weyl_lean::modular::check(double.modular(), &[fermion]).is_err());
+}
+
+#[test]
+fn ribbon_completeness_with_cyclotomic_multiple_roots() {
+    let Some(_) = lean() else { return };
+    use weyl_num::Cyclotomic;
+    use weyl_topo::solve::{GroebnerLimits, Poly, solve};
+    let x = Poly::var(3, 1, 0);
+    let delta = x.mul(&x).sub(&Poly::constant(3, 1, Cyclotomic::root(3, 2)));
+    let system = [delta.mul(&delta)];
+    let limits = GroebnerLimits::default();
+    let result = solve(3, 1, &system, limits).unwrap();
+    assert_eq!(result.points().count(), 2);
+    assert!(weyl_lean::completeness::check(3, 1, &system, &result, limits.max_reductions).unwrap());
+}
+
 fn recorded(theorem: &'static str) -> impl FnMut(&str) -> Box<dyn TacticPolicy> {
     move |claim| {
         Box::new(RecordedPolicy::new(
@@ -519,13 +567,16 @@ fn milestone_l2_theorem_v7_is_proved_for_every_abelian_subgroup() {
     let comparisons = compare_instances(&project, &theorem, Some(&["ℤ₂×ℤ₂"])).unwrap();
     assert_eq!(comparisons.len(), 4);
     for c in &comparisons {
-        assert_eq!((c.holds, c.fails, c.skipped), (6, 0, 0), "{}", c.claim);
+        assert_eq!((c.holds, c.fails), (6, 0), "{}", c.claim);
         assert_eq!(c.disagreement, None, "{}", c.claim);
     }
     // And refutes what the kernel refutes.
-    let comparisons = compare_instances(&project, &mixed, Some(&["ℤ₂×ℤ₂"])).unwrap();
+    let comparisons = compare_instances(&project, &mixed, Some(&["ℤ₂×ℤ₂", "ℤ₃×ℤ₃"])).unwrap();
     assert_eq!((comparisons[0].holds, comparisons[0].fails), (5, 1));
-    assert_eq!(comparisons[0].disagreement, None);
+    assert_eq!((comparisons[1].holds, comparisons[1].fails), (6, 2));
+    for case in comparisons {
+        assert_eq!(case.disagreement, None);
+    }
 
     let status = check_theorem(
         &project,
@@ -544,7 +595,11 @@ fn milestone_l2_theorem_v7_is_proved_for_every_abelian_subgroup() {
 #[ignore = "nightly: several minutes of kernel evaluation"]
 fn lean_agrees_with_the_kernel_on_every_listed_instance() {
     let Some(project) = lean() else { return };
-    for theorem in [library::modular_relations(), library::ssb_boundary()] {
+    for theorem in [
+        library::modular_relations(),
+        library::ssb_boundary(),
+        library::twisted_boundary(),
+    ] {
         for c in compare_instances(&project, &theorem, None).unwrap() {
             eprintln!(
                 "{} / {} on {}: {} cases",

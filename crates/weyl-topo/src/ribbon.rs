@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 use weyl_num::{Cyclotomic, Rational};
 
 use crate::cohomology::Cocycle;
-use crate::group::FinGroup;
+use weyl_group::group::FinGroup;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RibbonProduct {
@@ -56,6 +56,7 @@ pub struct RibbonElement {
     terms: BTreeMap<(u32, u32), Cyclotomic>,
 }
 
+#[cfg(test)]
 /// Which of the four consistency conditions an element violates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Inconsistency {
@@ -246,6 +247,7 @@ impl RibbonElement {
         out
     }
 
+    #[cfg(test)]
     /// Check the four consistency conditions, reporting the first that fails.
     pub fn check_boundary(&self, group: &FinGroup) -> Result<(), Inconsistency> {
         let omega = Self::vacuum(self.n, group);

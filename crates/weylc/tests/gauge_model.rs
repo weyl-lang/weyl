@@ -286,6 +286,7 @@ fn solve_statements_from_source() {
     assert_eq!(checked.exact.solves[0].instances, ["ℤ₂", "S₃"]);
     assert_eq!(checked.exact.theorems.len(), 1);
     let report = weylc::exact::execute(&checked.exact, false);
+    assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
     let (_, outcomes) = &report.solved[0];
     // 2 boundaries of D(ℤ₂); 4 classes (6 solutions) for D(S₃),
     // each one of the constructed A_H.
@@ -296,6 +297,7 @@ fn solve_statements_from_source() {
     assert_eq!(summary, [(2, 2), (6, 4)]);
     for outcome in outcomes {
         assert!(outcome.complete && outcome.unresolved == 0);
+        assert!(outcome.lean_exhaustive, "{}", outcome.instance);
         assert!(outcome.known.iter().all(Option::is_some));
     }
     let text = weylc::exact::render(&checked.exact, &report);
@@ -315,7 +317,7 @@ fn solve_ribbon_products_and_ground_projection() {
     assert!(report.ok(), "{:?}", report.diagnostics);
     let text = weylc::exact::render(&checked.exact, &report);
     assert!(text.contains("Ribbon(G, endpoint)") && text.contains("representative: q"));
-    let group = weyl_topo::FinGroup::symmetric(3);
+    let group = weyl_group::FinGroup::symmetric(3);
     let fixed = &report.solved[0].1;
     let endpoint = &report.solved[1].1;
     let i = fixed
@@ -456,7 +458,8 @@ fn solve_diagnostics() {
     assert_eq!((family.orbit, family.stabilizer, family.kernel), (0, 1, 1));
     let text = weylc::exact::render(&checked.exact, &report);
     assert!(
-        text.contains("irreducible family of dimension") && text.contains("complete and verified"),
+        text.contains("irreducible family of dimension")
+            && text.contains("Rust reports a complete decomposition"),
         "{text}"
     );
     // Under `modulo G` both elements of ℤ₂ map it to itself, trivially (conjugation in an
@@ -561,16 +564,17 @@ fn the_operator_theorem_is_proved_for_every_group() {
     }
     assert!(statement.prop.ends_with("= 0"));
     let report = weylc::exact::execute(&checked.exact, true);
-    let weylc::exact::OperatorStatus::Checked {
-        compared,
-        skipped,
-        proof,
-    } = &report.operator_theorems[0].1
+    assert_eq!(
+        report.checked_boundaries,
+        ["S₃"],
+        "{:?}",
+        report.diagnostics
+    );
+    let weylc::exact::OperatorStatus::Checked { compared, proof } = &report.operator_theorems[0].1
     else {
         panic!("{:?}", report.operator_theorems[0].1)
     };
     assert_eq!(compared, &["ℤ₂ (8 cases)", "S₃ (6 cases)", "D₄ (10 cases)"]);
-    assert!(skipped.is_empty());
     let weyl_lean::prove::Outcome::Proved { axioms, .. } = &proof.outcome else {
         panic!("{:?}", proof.outcome)
     };
@@ -589,9 +593,8 @@ fn the_operator_theorem_is_proved_for_every_group() {
     let checked = session.check();
     let gauge = &checked.exact.gauge;
     let (source, names) = gauge
-        .lean_instance_source(&gauge.theorems[0], &weyl_topo::FinGroup::symmetric(3))
-        .unwrap()
-        .expect("S₃ is small enough");
+        .lean_instance_source(&gauge.theorems[0], &weyl_group::FinGroup::symmetric(3))
+        .unwrap();
     assert!(source.contains("¬ ("), "some cases fail on S₃");
     let output = project.run(&source).unwrap();
     assert_eq!(output.first_error(), None);
@@ -631,16 +634,11 @@ fn proved_for_every_group(statement: &str, assumes_lattice: bool) {
         lean.binders
     );
     let report = weylc::exact::execute(&checked.exact, true);
-    let weylc::exact::OperatorStatus::Checked {
-        compared,
-        skipped,
-        proof,
-    } = &report.operator_theorems[0].1
+    let weylc::exact::OperatorStatus::Checked { compared, proof } = &report.operator_theorems[0].1
     else {
         panic!("{statement}: {:?}", report.operator_theorems[0].1)
     };
     assert_eq!(compared.len(), 3, "{statement}: {compared:?}");
-    assert!(skipped.is_empty(), "{statement}: {skipped:?}");
     let weyl_lean::prove::Outcome::Proved { axioms, .. } = &proof.outcome else {
         panic!("{statement}: {:?}", proof.outcome)
     };
@@ -693,9 +691,8 @@ fn a_false_statement_about_the_plaquette_term_is_refuted() {
     }
     let gauge = &checked.exact.gauge;
     let (source, _) = gauge
-        .lean_instance_source(&gauge.theorems[0], &weyl_topo::FinGroup::cyclic(2))
-        .unwrap()
-        .expect("ℤ₂ is small enough");
+        .lean_instance_source(&gauge.theorems[0], &weyl_group::FinGroup::cyclic(2))
+        .unwrap();
     assert!(source.contains("¬ (") && source.contains("Gauge.holProj"));
     assert_eq!(project.run(&source).unwrap().first_error(), None);
     let flipped = source.replacen("¬ (", "(", 1);

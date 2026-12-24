@@ -11,7 +11,7 @@ use crate::statement::{
     CHECK, CLAIM, COMPARE, DEFINE, ESTIMATE, EXPAND, REQUIRE, SOLVE, THEOREM, UNITS,
     begins_theorem_clause,
 };
-use crate::token::{TokenForm, TokenKind};
+use crate::token::TokenKind;
 
 /// Output of parsing a Weyl source file.
 #[derive(Debug, Clone)]
@@ -1849,11 +1849,6 @@ impl<'a> Parser<'a> {
             .copied()
             .unwrap_or(false)
     }
-}
-
-/// Helper to check whether a token was written with an ASCII fallback.
-pub fn is_ascii_fallback(form: TokenForm) -> bool {
-    form == TokenForm::AsciiFallback
 }
 
 #[cfg(test)]

@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "weyl-lang"
 dynamic = ["version"]
-description = "Numerical kernels and native artifacts from the Weyl compiler"
+description = "Numerical kernels from the Weyl compiler"
 readme = "README.md"
 license = "MIT"
 # The bindings take and return NumPy arrays.
