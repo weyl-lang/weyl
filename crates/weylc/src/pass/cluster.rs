@@ -456,6 +456,7 @@ impl Pass for ClusterEvalPass {
             mem_bytes: Some(u64::from(mem_gb) << 30),
             threads: p.threads.filter(|&t| t > 0),
             spill: coefficient_cache_dir().map(|d| d.join("spill")),
+            unreduced: false,
         };
         // Work of every evaluation of this node, for the telemetry.
         let mut work = weyl_series::cluster::EvalStats::default();

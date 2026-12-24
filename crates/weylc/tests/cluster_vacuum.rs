@@ -818,3 +818,124 @@ fn operator_clusters_on_the_triangular_lattice() {
         assert_eq!(hs.hops[&bond], hs.hops[&[1, 0]], "{bond:?}");
     }
 }
+
+/// Point-group orbit reduction evaluates strictly fewer clusters while matching the
+/// unreduced translation-class sum bit-for-bit on isotropic and anisotropic lattices.
+#[test]
+fn point_group_orbits_match_unreduced_operator_clusters() {
+    let tables = PcutExpansion::with_order(&[-2, 0, 2], 4);
+    let check_case =
+        |name: &str, source: &str, roles: ParamRoles, order: u32, expect_drop: bool| {
+            let c = CompileSession::from_source(name, source).check();
+            assert!(!c.has_errors(), "{name}: {:?}", c.diagnostics);
+            let (sir, _) = weyl_hir::lower_to_sir(&c.hir);
+            let (rv, rh) = operator_cluster_series(
+                &sir,
+                &c.hir.lattice,
+                &roles,
+                order,
+                &tables,
+                &EvalOpts::default(),
+            )
+            .unwrap();
+            let (uv, uh) = operator_cluster_series(
+                &sir,
+                &c.hir.lattice,
+                &roles,
+                order,
+                &tables,
+                &EvalOpts {
+                    unreduced: true,
+                    ..EvalOpts::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(rv.terms, uv.terms, "{name}: vacuum mismatch");
+            assert_eq!(rh.terms, uh.terms, "{name}: hopping mismatch");
+            if expect_drop {
+                assert!(
+                    rv.stats.segments < uv.stats.segments,
+                    "{name}: expected vacuum orbit reduction ({} < {})",
+                    rv.stats.segments,
+                    uv.stats.segments
+                );
+                assert!(
+                    rh.stats.segments < uh.stats.segments,
+                    "{name}: expected hopping orbit reduction ({} < {})",
+                    rh.stats.segments,
+                    uh.stats.segments
+                );
+            }
+        };
+
+    check_case("square", SQUARE, ParamRoles::single("J", &[], &[]), 4, true);
+    check_case(
+        "triangular",
+        &SQUARE.replace("square lattice", "triangular lattice"),
+        ParamRoles::single("J", &[], &[]),
+        4,
+        true,
+    );
+    check_case("chain", ISING, ParamRoles::single("J", &[], &[]), 4, false);
+
+    let chain_nnn = "
+given Λ : periodic chain of L sites
+given σ : qubit on vertices(Λ)
+given J, g : small parameter
+define H₀ ≔ − Σ_i σᶻ_i
+define V  ≔ − J Σ_i σˣ_i σˣ_{i+1} − g Σ_i σˣ_i σˣ_{i+2}
+define H  ≔ H₀ + V
+expand H_eff ≔ pCUT of H around H₀ to total order 4 in (J, g)
+define e₀   ≔ ⟨vac| H_eff |vac⟩ / L
+define ω(k) ≔ one-particle dispersion of H_eff
+";
+    check_case(
+        "chain_nnn",
+        chain_nnn,
+        ParamRoles {
+            vars: vec!["J".into(), "g".into()],
+            zeroed: vec![],
+            integers: vec![],
+            fixed: None,
+        },
+        4,
+        true,
+    );
+
+    let anisotropic = "
+given Λ : square lattice on a torus (L by M)
+given σ : qubit on vertices(Λ)
+given J, g : small parameter
+define H₀ ≔ − Σ_{i ∈ vertices(Λ)} σᶻ_i
+define V  ≔ − J Σ_⟨i,j⟩ σˣ_i σˣ_j − g Σ_i σˣ_i σˣ_{i+1}
+define H  ≔ H₀ + V
+expand H_eff ≔ pCUT of H around H₀ to total order 4 in (J, g)
+define e₀   ≔ ⟨vac| H_eff |vac⟩ / (L M)
+define ω(k) ≔ one-particle dispersion of H_eff
+";
+    let aniso_roles = ParamRoles {
+        vars: vec!["J".into(), "g".into()],
+        zeroed: vec![],
+        integers: vec![],
+        fixed: None,
+    };
+    check_case(
+        "anisotropic_square",
+        anisotropic,
+        aniso_roles.clone(),
+        4,
+        true,
+    );
+    let c = CompileSession::from_source("anisotropic_square", anisotropic).check();
+    let (sir, _) = weyl_hir::lower_to_sir(&c.hir);
+    let (_, rh) = operator_cluster_series(
+        &sir,
+        &c.hir.lattice,
+        &aniso_roles,
+        4,
+        &tables,
+        &EvalOpts::default(),
+    )
+    .unwrap();
+    assert_ne!(rh.terms.get(&[1, 0]), rh.terms.get(&[0, 1]));
+}

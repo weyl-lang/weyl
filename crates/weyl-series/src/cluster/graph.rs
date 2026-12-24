@@ -115,13 +115,454 @@ impl Frame {
     }
 }
 
-/// The clusters of at most `max_size` operators, one per translation class, each sorted.
+/// One point-group symmetry of the infinite periodic lattice model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PointSym {
+    /// Crystal symmetry on `(cell, sublattice)`.
+    crystal: weyl_rep::crystal::Symmetry,
+    /// Linear action on cell coordinates `[x, y]`.
+    linear: [[i32; 2]; 2],
+    /// Action on each perturbation template `k` anchored at `(0, 0)`:
+    /// `g(T_k + R) = T_{next_k} + (linear * R + shift)`.
+    v_map: Vec<(Shift, usize)>,
+    /// Action on each `H₀` template index at `(0, 0)` (maps `m` to `next_m`).
+    h0_map: Vec<usize>,
+}
+
+/// One orbit of translation-class clusters under a lattice point group.
+#[derive(Debug, Clone)]
+struct Orbit {
+    /// Box operator indices of the representative cluster (sorted).
+    ops: Vec<usize>,
+    /// Linear transforms `A_g` mapping the representative onto each distinct cluster in its orbit.
+    transforms: Vec<[[i32; 2]; 2]>,
+}
+
+type FactorList = Vec<(Shift, u32, weyl_canonical::PauliAxis)>;
+type OpPos = (i32, i32, usize);
+
+fn apply_linear(mat: [[i32; 2]; 2], v: Shift) -> Shift {
+    [
+        mat[0][0] * v[0] + mat[0][1] * v[1],
+        mat[1][0] * v[0] + mat[1][1] * v[1],
+    ]
+}
+
+fn apply_factors(
+    g: &weyl_rep::crystal::Symmetry,
+    factors: &[(Shift, u32, weyl_canonical::PauliAxis)],
+) -> FactorList {
+    let mut out: FactorList = factors
+        .iter()
+        .map(|&([x, y], s, axis)| {
+            let ([u, v, _], t) = g.apply(([x, y, 0], s));
+            ([u, v], t, axis)
+        })
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+/// If `img` is a cell translation of `target`, return the shift `s` with `target + s == img`.
+fn match_shifted(
+    target: &[(Shift, u32, weyl_canonical::PauliAxis)],
+    img: &[(Shift, u32, weyl_canonical::PauliAxis)],
+) -> Option<Shift> {
+    if target.len() != img.len() {
+        return None;
+    }
+    let Some(&(t0, _, _)) = target.first() else {
+        return Some([0, 0]);
+    };
+    let (i0, _, _) = img[0];
+    let shift = [i0[0] - t0[0], i0[1] - t0[1]];
+    target
+        .iter()
+        .zip(img)
+        .all(|(&(tp, ts, ta), &(ip, is_, ia))| {
+            ts == is_ && ta == ia && tp[0] + shift[0] == ip[0] && tp[1] + shift[1] == ip[1]
+        })
+        .then_some(shift)
+}
+
+fn decode_word_factors(word: &PauliWord, frame: &Frame, n_sub: u32) -> FactorList {
+    let mut factors: FactorList = word
+        .entries()
+        .map(|(q, axis)| {
+            let s = q % n_sub;
+            let rem = (q / n_sub) as i32;
+            let row = rem % frame.rows;
+            let cell = rem / frame.rows;
+            (frame.unwrap(cell, row), s, axis)
+        })
+        .collect();
+    factors.sort_unstable();
+    factors
+}
+
+fn decode_relative_factors(
+    word: &PauliWord,
+    origin: Shift,
+    frame: &Frame,
+    n_sub: u32,
+) -> FactorList {
+    let lc = frame.size.lc;
+    let rows = frame.rows;
+    let mut factors: FactorList = word
+        .entries()
+        .map(|(q, axis)| {
+            let s = q % n_sub;
+            let rem = (q / n_sub) as i32;
+            let row = rem % rows;
+            let cell = rem / rows;
+            let dx = (cell - origin[0]).rem_euclid(lc);
+            let dy = (row - origin[1]).rem_euclid(rows);
+            let sx = if dx > lc / 2 { dx - lc } else { dx };
+            let sy = if dy > rows / 2 { dy - rows } else { dy };
+            ([sx, sy], s, axis)
+        })
+        .collect();
+    factors.sort_unstable();
+    factors
+}
+
+/// Exact point-group symmetries of the infinite periodic model `(H₀, V)`.
+fn point_group(prep: &Prepared, lattice: &Lattice, frame: &Frame) -> Vec<PointSym> {
+    if frame.open {
+        return Vec::new();
+    }
+    let (strip0, dyn0) = &prep.models[0];
+    // When logical qubits exist, Evaluation::weight evaluates in the specific tableau state
+    // with logical bits zero; a lattice symmetry can map that state to another logical sector
+    // with different logical-Z-dependent diagonal amplitudes.
+    if dyn0.n_logical != 0 {
+        return Vec::new();
+    }
+    let cells = frame.size.lc as usize * frame.rows as usize;
+    if cells == 0 || strip0.n_qubits == 0 || !strip0.n_qubits.is_multiple_of(cells) {
+        return Vec::new();
+    }
+    let n_sub = (strip0.n_qubits / cells) as u32;
+
+    // Collect `v` templates anchored at `(0, 0)` and verify every cell has the same template count.
+    let v0_indices: Vec<usize> = strip0
+        .v
+        .iter()
+        .enumerate()
+        .filter(|(_, op)| (op.cell, op.row) == (0, 0))
+        .map(|(i, _)| i)
+        .collect();
+    let n_kinds = v0_indices.len();
+    if n_kinds == 0 || strip0.v.len() != n_kinds * cells {
+        return Vec::new();
+    }
+    let mut per_cell = vec![0usize; cells];
+    for op in &strip0.v {
+        let idx = op.cell as usize * frame.rows as usize + op.row as usize;
+        per_cell[idx] += 1;
+    }
+    if per_cell.iter().any(|&c| c != n_kinds) {
+        return Vec::new();
+    }
+
+    struct VTmpl {
+        var: usize,
+        phase: Phase,
+        coeffs: Vec<Rational>,
+        factors: FactorList,
+    }
+    let v_tmpls: Vec<VTmpl> = v0_indices
+        .iter()
+        .map(|&idx| {
+            let op0 = &strip0.v[idx];
+            VTmpl {
+                var: op0.var,
+                phase: op0.phase,
+                coeffs: prep
+                    .models
+                    .iter()
+                    .map(|(s, _)| s.v[idx].coeff.clone())
+                    .collect(),
+                factors: decode_word_factors(&op0.word, frame, n_sub),
+            }
+        })
+        .collect();
+
+    let h0_indices: Vec<usize> = strip0
+        .h0_cells
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| **c == (0, 0))
+        .map(|(i, _)| i)
+        .collect();
+    if h0_indices.is_empty() || strip0.h0.len() != h0_indices.len() * cells {
+        return Vec::new();
+    }
+    struct H0Tmpl {
+        phase: Phase,
+        weights: Vec<u64>,
+        factors: FactorList,
+    }
+    let h0_tmpls: Vec<H0Tmpl> = h0_indices
+        .iter()
+        .map(|&idx| {
+            let t0 = &strip0.h0[idx];
+            H0Tmpl {
+                phase: t0.phase,
+                weights: prep.models.iter().map(|(s, _)| s.h0[idx].weight).collect(),
+                factors: decode_word_factors(&t0.word, frame, n_sub),
+            }
+        })
+        .collect();
+
+    let mut bonds: Vec<(u32, u32, [i32; 3])> = Vec::new();
+    for factors in h0_tmpls
+        .iter()
+        .map(|t| &t.factors)
+        .chain(v_tmpls.iter().map(|t| &t.factors))
+    {
+        for i in 0..factors.len() {
+            for j in i + 1..factors.len() {
+                let (pi, si, _) = factors[i];
+                let (pj, sj, _) = factors[j];
+                bonds.push((si, sj, [pj[0] - pi[0], pj[1] - pi[1], 0]));
+            }
+        }
+    }
+    if bonds.is_empty() {
+        return Vec::new();
+    }
+
+    let rank = if lattice.chain { 1 } else { 2 };
+    let candidates = weyl_rep::crystal::point_group(n_sub, rank, bonds);
+    let mut syms: Vec<PointSym> = Vec::new();
+    'cand: for g in candidates {
+        let mut h0_map = Vec::with_capacity(h0_tmpls.len());
+        let mut used_h0 = vec![false; h0_tmpls.len()];
+        for t in &h0_tmpls {
+            let img = apply_factors(&g, &t.factors);
+            let found = h0_tmpls.iter().enumerate().find(|&(m, other)| {
+                !used_h0[m]
+                    && other.phase == t.phase
+                    && other.weights == t.weights
+                    && match_shifted(&other.factors, &img).is_some()
+            });
+            let Some((m, _)) = found else {
+                continue 'cand;
+            };
+            used_h0[m] = true;
+            h0_map.push(m);
+        }
+
+        let mut v_map = Vec::with_capacity(v_tmpls.len());
+        let mut used_v = vec![false; v_tmpls.len()];
+        for t in &v_tmpls {
+            let img = apply_factors(&g, &t.factors);
+            let found = v_tmpls.iter().enumerate().find_map(|(k, other)| {
+                if !used_v[k]
+                    && other.var == t.var
+                    && other.phase == t.phase
+                    && other.coeffs == t.coeffs
+                {
+                    match_shifted(&other.factors, &img).map(|shift| (shift, k))
+                } else {
+                    None
+                }
+            });
+            let Some((shift, k)) = found else {
+                continue 'cand;
+            };
+            used_v[k] = true;
+            v_map.push((shift, k));
+        }
+
+        let linear = [
+            [g.linear[0][0], g.linear[0][1]],
+            [g.linear[1][0], g.linear[1][1]],
+        ];
+        syms.push(PointSym {
+            crystal: g,
+            linear,
+            v_map,
+            h0_map,
+        });
+    }
+
+    // Verify closure under composition; fall back to trivial if not a closed subgroup.
+    let closed = syms.iter().all(|a| {
+        syms.iter().all(|b| {
+            let c = a.crystal.compose(&b.crystal);
+            syms.iter().any(|s| s.crystal == c)
+        })
+    });
+    if !closed {
+        return Vec::new();
+    }
+    syms
+}
+
+/// Filter `group` to the subgroup that also leaves the one-particle band basis covariant
+/// with a uniform phase across all unit cells, so `W(g(C); g(p) → g(q)) = W(C; p → q)`.
+fn band_point_group(
+    group: &[PointSym],
+    prep: &Prepared,
+    frame: &Frame,
+    band: &Band,
+) -> Vec<PointSym> {
+    if group.len() <= 1 || frame.open {
+        return Vec::new();
+    }
+    let (strip0, _) = &prep.models[0];
+    let cells = frame.size.lc as usize * frame.rows as usize;
+    if cells == 0 || strip0.n_qubits == 0 || !strip0.n_qubits.is_multiple_of(cells) {
+        return Vec::new();
+    }
+    let n_sub = (strip0.n_qubits / cells) as u32;
+    let h0_templates_at_0: Vec<&SmolStr> = strip0
+        .h0_cells
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| **c == (0, 0))
+        .map(|(i, _)| &strip0.h0_templates[i])
+        .collect();
+    let Ok(rule) = DeltaQRule::from_weighted_terms(strip0.n_qubits, &strip0.h0) else {
+        return Vec::new();
+    };
+    let tab = rule.tableau();
+    let destabs = tab.destabilizers();
+    let mut common_destab: Option<(Phase, FactorList)> = None;
+    for &(origin, _, ref key) in &band.members {
+        let mut phase = Phase::One;
+        let mut word = PauliWord::identity();
+        for (j, (dp, dw)) in destabs.iter().enumerate() {
+            if key[j / 64] >> (j % 64) & 1 == 1 {
+                let (p, prod) = word.mul_word(dw);
+                phase = phase * *dp * p;
+                word = prod;
+            }
+        }
+        let rel = decode_relative_factors(&word, origin, frame, n_sub);
+        match &common_destab {
+            None => common_destab = Some((phase, rel)),
+            Some((p0, f0)) if *p0 == phase && *f0 == rel => {}
+            Some(_) => return Vec::new(),
+        }
+    }
+    let Some((_, local_destab)) = common_destab else {
+        return Vec::new();
+    };
+
+    let filtered: Vec<PointSym> = group
+        .iter()
+        .filter(|sym| {
+            let preserves_band = h0_templates_at_0
+                .iter()
+                .enumerate()
+                .filter(|(_, name)| ***name == band.template)
+                .all(|(m, _)| h0_templates_at_0[sym.h0_map[m]] == &band.template);
+            if !preserves_band {
+                return false;
+            }
+            let img = apply_factors(&sym.crystal, &local_destab);
+            match_shifted(&local_destab, &img).is_some()
+        })
+        .cloned()
+        .collect();
+
+    let closed = filtered.iter().all(|a| {
+        filtered.iter().all(|b| {
+            let c = a.crystal.compose(&b.crystal);
+            filtered.iter().any(|s| s.crystal == c)
+        })
+    });
+    if !closed {
+        return Vec::new();
+    }
+    filtered
+}
+
+fn trivial_orbits(clusters: &[Vec<usize>]) -> Vec<Orbit> {
+    const ID: [[i32; 2]; 2] = [[1, 0], [0, 1]];
+    clusters
+        .iter()
+        .map(|ops| Orbit {
+            ops: ops.clone(),
+            transforms: vec![ID],
+        })
+        .collect()
+}
+
+/// Group translation-class `clusters` into orbits under `group`.
+fn build_orbits(
+    clusters: &[Vec<usize>],
+    position: &[(i32, i32, usize)],
+    group: &[PointSym],
+) -> Vec<Orbit> {
+    if group.len() <= 1 || clusters.is_empty() {
+        return trivial_orbits(clusters);
+    }
+    type ClusterKey = Vec<(i32, i32, usize)>;
+    let mut keys: Vec<ClusterKey> = Vec::with_capacity(clusters.len());
+    let mut key_to_idx: BTreeMap<ClusterKey, usize> = BTreeMap::new();
+    for (idx, ops) in clusters.iter().enumerate() {
+        let mut key: ClusterKey = ops.iter().map(|&o| position[o]).collect();
+        key.sort_unstable();
+        if key_to_idx.insert(key.clone(), idx).is_some() {
+            return trivial_orbits(clusters);
+        }
+        keys.push(key);
+    }
+    let mut visited = vec![false; clusters.len()];
+    let mut orbits = Vec::new();
+    for idx in 0..clusters.len() {
+        if visited[idx] {
+            continue;
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut transforms = Vec::new();
+        for sym in group {
+            let mut img: ClusterKey = keys[idx]
+                .iter()
+                .map(|&(y, x, kind)| {
+                    let (shift, next_kind) = sym.v_map[kind];
+                    let [nx, ny] = apply_linear(sym.linear, [x, y]);
+                    (ny + shift[1], nx + shift[0], next_kind)
+                })
+                .collect();
+            img.sort_unstable();
+            if let Some(&(y0, x0, _)) = img.first() {
+                for (y, x, _) in &mut img {
+                    *y -= y0;
+                    *x -= x0;
+                }
+            }
+            let Some(&member) = key_to_idx.get(&img) else {
+                return trivial_orbits(clusters);
+            };
+            if seen.insert(member) {
+                if visited[member] {
+                    return trivial_orbits(clusters);
+                }
+                visited[member] = true;
+                transforms.push(sym.linear);
+            }
+        }
+        orbits.push(Orbit {
+            ops: clusters[idx].clone(),
+            transforms,
+        });
+    }
+    orbits
+}
+
+/// The clusters of at most `max_size` operators, one per translation class, each sorted,
+/// together with each box operator's translation-invariant `(row, cell, kind)` position.
 fn clusters(
     strip: &StripModel,
     dyn_: &Dynamics,
     frame: &Frame,
     max_size: usize,
-) -> Vec<Vec<usize>> {
+) -> (Vec<Vec<usize>>, Vec<OpPos>) {
     let n = strip.v.len();
     // Translation-invariant position of every operator: row, cell, kind within the cell.
     let mut kinds: BTreeMap<(i32, i32), usize> = BTreeMap::new();
@@ -195,7 +636,7 @@ fn clusters(
         out: Vec::new(),
     };
     if max_size == 0 {
-        return walk.out;
+        return (walk.out, position);
     }
     for &root in near
         .iter()
@@ -212,7 +653,7 @@ fn clusters(
         walk.members = vec![root];
         walk.extend(frontier);
     }
-    walk.out
+    (walk.out, position)
 }
 
 /// The one-particle band of the box.
@@ -437,11 +878,11 @@ impl Evaluation<'_> {
     }
 }
 
-/// The sum of the weights of `clusters` at the order of `eval.plan`, evaluated side by
+/// The sum of the weights of `orbits` at the order of `eval.plan`, evaluated side by
 /// side. `None` when the deadline passed.
 fn order_sum(
     eval: &Evaluation<'_>,
-    clusters: &[&Vec<usize>],
+    orbits: &[&Orbit],
     workers: usize,
 ) -> Result<Option<Weight>, ClusterError> {
     let n_mono = eval.plan.monomials.len();
@@ -459,17 +900,24 @@ fn order_sum(
                 return (sum, None, true);
             }
             let i = cursor.fetch_add(1, Ordering::Relaxed);
-            let Some(ops) = clusters.get(i) else {
+            let Some(orbit) = orbits.get(i) else {
                 return (sum, None, false);
             };
-            match eval.weight(ops) {
+            match eval.weight(&orbit.ops) {
                 Ok(Some(part)) => {
+                    let mult = Rational::from_i64(orbit.transforms.len() as i64);
                     for (total, v) in sum.vacuum.iter_mut().zip(&part.vacuum) {
-                        *total = &*total + v;
+                        if !v.is_zero() {
+                            *total = &*total + &(v * &mult);
+                        }
                     }
-                    for (key, v) in part.hops {
-                        let entry = sum.hops.entry(key).or_insert_with(Rational::zero);
-                        *entry = &*entry + &v;
+                    for (d, mi) in part.hops.keys().copied().collect::<Vec<_>>() {
+                        let v = &part.hops[&(d, mi)];
+                        for &mat in &orbit.transforms {
+                            let td = apply_linear(mat, d);
+                            let entry = sum.hops.entry((td, mi)).or_insert_with(Rational::zero);
+                            *entry = &*entry + v;
+                        }
                     }
                     sum.stats.absorb(&part.stats);
                 }
@@ -485,7 +933,7 @@ fn order_sum(
         }
     };
     let parts: Vec<_> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..workers.min(clusters.len()).max(1))
+        let handles: Vec<_> = (0..workers.min(orbits.len()).max(1))
             .map(|_| scope.spawn(work))
             .collect();
         handles
@@ -524,6 +972,9 @@ struct Expansion {
     frame: Frame,
     prep: Prepared,
     clusters: Vec<Vec<usize>>,
+    position: Vec<(i32, i32, usize)>,
+    group: Vec<PointSym>,
+    vacuum_orbits: Vec<Orbit>,
 }
 
 impl Expansion {
@@ -532,6 +983,7 @@ impl Expansion {
         lattice: &Lattice,
         roles: &ParamRoles,
         max_order: u32,
+        unreduced: bool,
     ) -> Result<Self, ClusterError> {
         let frame = Frame::new(sir, lattice, roles, max_order)?;
         let prep = prepare_within(
@@ -543,20 +995,30 @@ impl Expansion {
             max_order.max(1) as usize,
         )?;
         let (strip, dyn_) = &prep.models[0];
-        let clusters = clusters(strip, dyn_, &frame, max_order as usize);
+        let (clusters, position) = clusters(strip, dyn_, &frame, max_order as usize);
+        let group = if unreduced {
+            Vec::new()
+        } else {
+            point_group(&prep, lattice, &frame)
+        };
+        let vacuum_orbits = build_orbits(&clusters, &position, &group);
         Ok(Self {
             frame,
             prep,
             clusters,
+            position,
+            group,
+            vacuum_orbits,
         })
     }
 
-    /// The sum over the clusters of at most `k` operators at order `k`.
+    /// The sum over the orbits of at most `k` operators at order `k`.
     fn order(
         &self,
         tables: &PcutExpansion,
         k: u32,
         band: Option<&Band>,
+        orbits: &[Orbit],
         opts: &EvalOpts,
     ) -> Result<Option<(OrderPlan, Weight)>, ClusterError> {
         let single = EvalOpts {
@@ -571,12 +1033,11 @@ impl Expansion {
             band,
             deadline: opts.deadline,
         };
-        let clusters: Vec<&Vec<usize>> = self
-            .clusters
+        let selected: Vec<&Orbit> = orbits
             .iter()
-            .filter(|c| c.len() <= k as usize)
+            .filter(|o| o.ops.len() <= k as usize)
             .collect();
-        let sum = order_sum(&eval, &clusters, opts.workers())?;
+        let sum = order_sum(&eval, &selected, opts.workers())?;
         Ok(sum.map(|sum| (plan, sum)))
     }
 }
@@ -592,7 +1053,7 @@ pub(super) fn vacuum(
     prefix: Option<VacuumSeries>,
 ) -> Result<VacuumSeries, ClusterError> {
     let max_order = max_order.min(tables.max_order());
-    let expansion = Expansion::new(sir, lattice, roles, max_order)?;
+    let expansion = Expansion::new(sir, lattice, roles, max_order, opts.unreduced)?;
     let dyn_ = &expansion.prep.models[0].1;
     let cells = i64::from(expansion.frame.size.lc) * i64::from(expansion.frame.rows);
     let mut sum = VacuumSum::new(dyn_, cells, roles, EvalStats::default())?;
@@ -607,7 +1068,9 @@ pub(super) fn vacuum(
             break;
         }
         let t0 = Instant::now();
-        let Some((plan, order)) = expansion.order(tables, k, None, opts)? else {
+        let Some((plan, order)) =
+            expansion.order(tables, k, None, &expansion.vacuum_orbits, opts)?
+        else {
             break;
         };
         sum.log.stats.absorb(&order.stats);
@@ -637,9 +1100,11 @@ pub(super) fn hopping(
     prefix: Option<HoppingSeries>,
 ) -> Result<HoppingSeries, ClusterError> {
     let max_order = max_order.min(tables.max_order());
-    let expansion = Expansion::new(sir, lattice, roles, max_order)?;
+    let expansion = Expansion::new(sir, lattice, roles, max_order, opts.unreduced)?;
     let dyn_ = &expansion.prep.models[0].1;
     let band = Band::find(&expansion.prep, &expansion.frame, roles)?;
+    let band_group = band_point_group(&expansion.group, &expansion.prep, &expansion.frame, &band);
+    let hopping_orbits = build_orbits(&expansion.clusters, &expansion.position, &band_group);
     let mut sum = HoppingSum::new(dyn_.epsilon_0, roles);
     if let Some(old) = prefix.filter(|h| {
         OrderLog::resumable(h.reached, &h.primes_per_order, max_order, opts)
@@ -653,7 +1118,8 @@ pub(super) fn hopping(
             break;
         }
         let t0 = Instant::now();
-        let Some((plan, order)) = expansion.order(tables, k, Some(&band), opts)? else {
+        let Some((plan, order)) = expansion.order(tables, k, Some(&band), &hopping_orbits, opts)?
+        else {
             break;
         };
         sum.log.stats.absorb(&order.stats);

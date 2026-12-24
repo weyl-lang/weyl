@@ -1300,6 +1300,8 @@ pub struct EvalOpts {
     pub threads: Option<usize>,
     /// Where the term-stream kernel spills sorted runs.
     pub spill: Option<std::path::PathBuf>,
+    /// Evaluate every translation class without point-group orbit reduction (control check).
+    pub unreduced: bool,
 }
 
 impl EvalOpts {
