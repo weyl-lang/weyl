@@ -491,6 +491,33 @@ impl Pass for SwExpandPass {
         if let Some(lattice) = model.lattice {
             return run_lattice(node, cx, &model, lattice, &opts, p.clusters.as_ref(), t0);
         }
+        if p.max_terms.is_none()
+            && let Some((cached_model, cached)) = cx.hir.expanded_sw.get(model.name.as_str())
+            && cached_model == &model
+            && cached.order == order
+        {
+            let cached = cached.clone();
+            let vars: Vec<&str> = cached.vars.iter().map(smol_str::SmolStr::as_str).collect();
+            let progress = Progress {
+                trunc: weyl_types::Trunc::total_trunc(&vars, cached.order + 1),
+                terms_peak: cached
+                    .reduced
+                    .as_ref()
+                    .and_then(|r| r.seed_peak)
+                    .unwrap_or_else(|| {
+                        cached.terms.iter().map(|(_, t)| t.len()).max().unwrap_or(0)
+                    }),
+                requested: opts.order,
+                stopped: None,
+            };
+            let mut outcome = record(node, cx, cached, progress, t0);
+            if let PassOutcome::Done { telemetry } = &mut outcome {
+                telemetry
+                    .hints
+                    .push("reused SW expansion from elaboration cache".into());
+            }
+            return outcome;
+        }
         if !model.bose_modes.is_empty() || !model.spins.is_empty() {
             return run_mixed(node, cx, &model, &opts, t0);
         }
@@ -648,8 +675,26 @@ fn expand_finite(
     };
     let failed = |err: SwError| format!("the expansion of `{}` fails: {err}", model.name);
     let (effective, stopped) = if model.bose_modes.is_empty() && model.spins.is_empty() {
+        let ground = ground_space_bound(model);
         let result = expand(model, &fermi_problem(model), &opts).map_err(failed)?;
-        (fermi_effective(model, &result, None), result.stopped)
+        let reduced = match model
+            .symmetry
+            .as_ref()
+            .map(|sym| reduce(model, sym, &result.h_eff, &result.seeds, ground.as_ref()))
+        {
+            None => None,
+            Some(Ok(mut r)) => {
+                r.seed_peak = (result.frame_order > 1).then_some(result.peak_terms);
+                Some(r)
+            }
+            Some(Err(msg)) => {
+                return Err(format!(
+                    "internal: Schrieffer–Wolff expansion of `{}`: {msg}",
+                    model.name
+                ));
+            }
+        };
+        (fermi_effective(model, &result, reduced), result.stopped)
     } else {
         let problem = mixed_problem(model).ok_or_else(|| {
             format!(
@@ -1310,6 +1355,9 @@ impl Pass for SwSpectrumOraclePass {
         );
         rec.status = status.to_string();
         if let Some(mut error) = numerical {
+            if !verdict.is_pass() {
+                error.certified_bound = None;
+            }
             if let Some(previous) = cx
                 .spectral_errors
                 .iter()
@@ -1333,6 +1381,18 @@ impl Pass for SwSpectrumOraclePass {
             if let Some(order) = error.observed_order {
                 rec.hints
                     .push(format!("observed spectral remainder order: {order:.3}"));
+            }
+            if let Some(b) = &error.certified_bound {
+                rec.hints.push(format!(
+                    "certified SW remainder bound [{}] at {} = {}: ≤ {:.6e} (Δ = {}, ‖V‖₁ ≤ {}, C = {})",
+                    error.target,
+                    error.parameter,
+                    error.value,
+                    b.bound,
+                    b.gap,
+                    b.perturbation_norm,
+                    b.resolvent
+                ));
             }
             cx.spectral_errors.push(error);
         }

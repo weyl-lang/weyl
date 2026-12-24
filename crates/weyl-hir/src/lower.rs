@@ -304,6 +304,11 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
                         .iter()
                         .map(|(n, v)| json!([n, v.to_string()]))
                         .collect::<Vec<_>>(),
+                    "estimated": infer
+                        .estimated
+                        .iter()
+                        .map(|e| json!([e.parameter, e.estimate]))
+                        .collect::<Vec<_>>(),
                 });
                 if let Some((file, columns)) = dataset_of(hir, &infer.dataset) {
                     params["file"] = json!(file);
@@ -326,6 +331,11 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
                     .copied()
                     .unwrap_or(model_node);
                 graph.add_edge(src_node, node, ValueKind::Series);
+                for e in &infer.estimated {
+                    if let Some(source) = produced_by.get(&e.estimate) {
+                        graph.add_edge(*source, node, ValueKind::Series);
+                    }
+                }
                 for t in names {
                     produced_by.insert(t, node);
                 }

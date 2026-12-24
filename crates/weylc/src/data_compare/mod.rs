@@ -117,6 +117,9 @@ pub struct EstimatedInput {
     pub truncation_shift: Option<f64>,
     #[serde(flatten)]
     pub data: Option<InputData>,
+    /// Transitive upstream data sources from earlier fits that produced this estimate.
+    #[serde(skip)]
+    pub upstream: Vec<InputData>,
     /// The covariance of the estimate with the other estimates of the same fit that the
     /// statement takes, by the names they are bound to.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -167,6 +170,12 @@ fn inputs(cx: &PassCx, p: &Params) -> Result<Vec<EstimatedInput>, Undecided> {
                     Some((with.name.clone(), value))
                 })
                 .collect();
+            let upstream: Vec<InputData> = inference
+                .inputs
+                .iter()
+                .flat_map(|i| i.data.iter().chain(&i.upstream))
+                .cloned()
+                .collect();
             Ok(EstimatedInput {
                 covariances,
                 parameter: parameter.clone(),
@@ -181,6 +190,7 @@ fn inputs(cx: &PassCx, p: &Params) -> Result<Vec<EstimatedInput>, Undecided> {
                     sha256: inference.sha256.clone(),
                     correlations: inference.correlations.clone(),
                 }),
+                upstream,
                 contribution: 0.0,
             })
         })
@@ -210,6 +220,7 @@ fn inputs(cx: &PassCx, p: &Params) -> Result<Vec<EstimatedInput>, Undecided> {
             standard_error: sigma,
             truncation_shift: None,
             data: None,
+            upstream: Vec::new(),
             covariances: BTreeMap::new(),
             contribution: 0.,
         });
@@ -345,7 +356,7 @@ fn data_err(theory: &Err, table: &Table, file: &str, inputs: &[EstimatedInput]) 
     };
     let epi = inputs
         .iter()
-        .filter_map(|i| i.data.as_ref())
+        .flat_map(|i| i.data.iter().chain(&i.upstream))
         .flat_map(|input| {
             std::iter::once((&input.file, &input.sha256))
                 .chain(input.correlations.as_ref().map(|c| (&c.file, &c.sha256)))

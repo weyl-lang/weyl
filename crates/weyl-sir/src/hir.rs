@@ -1457,6 +1457,9 @@ pub struct InferDecl {
     /// Parameters fixed for every row.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub at: Vec<(SmolStr, PointValue)>,
+    /// Parameters taken from earlier least-squares estimates on other data.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub estimated: Vec<Estimated>,
     /// The number of standard deviations of the interval and of the test of the fit.
     pub sigmas: u32,
 }

@@ -356,25 +356,51 @@ pub fn error_budget(inputs: &BudgetInputs) -> Vec<ErrorBudget> {
                 standing: BudgetStanding::Bound(0.0),
             });
         }
+        let mut scoped_spectral = Vec::new();
         for e in spectral_errors.iter().filter(|e| e.target == eff.name) {
-            entries.push(BudgetEntry {
+            let diag_entry = BudgetEntry {
                 source: BudgetSource::FiniteCluster,
                 detail: format!(
                     "spectrum of {} low-energy levels against diagonalization at {} = {}",
                     e.levels, e.parameter, e.value
                 ),
                 standing: BudgetStanding::Diagnostic(e.max_error),
-            });
-            entries.push(BudgetEntry {
+            };
+            let res_entry = BudgetEntry {
                 source: BudgetSource::Backend,
                 detail: format!(
                     "residual of the diagonalization at {} = {}",
                     e.parameter, e.value
                 ),
                 standing: BudgetStanding::Diagnostic(e.solver_residual),
-            });
+            };
+            entries.push(diag_entry.clone());
+            entries.push(res_entry.clone());
+            if let Some(b) = &e.certified_bound {
+                let source = format!(
+                    "certified SW remainder bound through order {} at {} = {} (Δ = {}, ‖V‖₁ ≤ {}, C = {}; WeylLib.SchriefferWolff.low_spectrum)",
+                    e.order, e.parameter, e.value, b.gap, b.perturbation_norm, b.resolvent
+                );
+                let bound_entry = BudgetEntry {
+                    source: BudgetSource::Truncation,
+                    detail: source.clone(),
+                    standing: BudgetStanding::Bound(b.bound),
+                };
+                scoped_spectral.push(ErrorBudget {
+                    targets: vec![format!(
+                        "{} spectrum ({} levels) at {} = {}",
+                        e.target, e.levels, e.parameter, e.value
+                    )],
+                    entries: vec![bound_entry, diag_entry, res_entry],
+                    certified: Some(CertifiedBound {
+                        bound: b.bound,
+                        source,
+                    }),
+                });
+            }
         }
         push(&mut budgets, eff.name.to_string(), entries);
+        budgets.extend(scoped_spectral);
     }
     for s in series {
         let Some(err) = kernel_err(&s.kernel) else {

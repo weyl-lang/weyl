@@ -496,3 +496,100 @@ claim H : invariant under 𝒢
         assert_eq!(!checked.has_errors(), valid, "{:?}", checked.diagnostics);
     }
 }
+
+/// R8 composability: an SW expansion referenced by downstream claims or nested expansions
+/// is computed once during elaboration and reused verbatim (including its symmetry
+/// reduction) by `sw.expand`, and adjacent derivation stages compose end-to-end.
+#[test]
+fn referenced_sw_expansion_is_shared_and_composes_end_to_end() {
+    let hubbard = include_str!("../../../examples/hubbard_dimer_sw.weyl");
+    let baseline = CompileSession::from_source("hubbard-base.weyl", hubbard)
+        .run_pipeline()
+        .unwrap();
+    assert!(!baseline.hir.expanded_sw.contains_key("H_eff"));
+
+    let referenced_src = format!(
+        "{hubbard}\n\
+claim H_eff : Hermitian
+claim H_eff : invariant under 𝒢
+expand Same ≔ SW of H_eff around H₀ to O(t⁵)
+define J2 ≔ spin_exchange(H_eff, 1, 2, 2)
+define J2_same ≔ spin_exchange(Same, 1, 2, 2)
+claim J2 = J2_same
+claim J2 = 4
+compare H_eff with exact diagonalization at t = 1/20
+"
+    );
+    let referenced = CompileSession::from_source("hubbard-ref.weyl", &referenced_src)
+        .run_pipeline()
+        .unwrap();
+    assert!(referenced.hir.expanded_sw.contains_key("H_eff"));
+    assert!(
+        referenced.telemetry.iter().any(|t| {
+            t.node == "sw.expand"
+                && t.hints
+                    .iter()
+                    .any(|h| h.contains("reused SW expansion from elaboration cache"))
+        }),
+        "expected sw.expand to reuse elaboration cache: {:?}",
+        referenced.telemetry
+    );
+    let h_eff = referenced
+        .effective
+        .iter()
+        .find(|e| e.name == "H_eff")
+        .unwrap();
+    assert_eq!(h_eff, &baseline.effective[0]);
+    assert!(h_eff.reduced.is_some());
+    assert_eq!(
+        referenced.observables["J2"],
+        weyl_num::Rational::from_i64(4)
+    );
+    assert!(referenced.spectral_errors[0].certified_bound.is_some());
+
+    // Chained SW -> nested SW -> symmetry/Hermitian claims -> spectrum oracle.
+    let nested_src = "
+given Λ : dimer
+given c : fermion on vertices(Λ)
+given x, y : small parameter
+define H₀ ≔ c†_1 c_1
+define H₁ ≔ H₀ + x (c†_1 c_2 + c†_2 c_1)
+expand E₁ ≔ SW of H₁ around H₀ to O(x³)
+define H₂ ≔ E₁ + y (c†_1 c_2 + c†_2 c_1)
+expand E₂ ≔ SW of H₂ around H₀ to total order 2 in (x, y)
+claim E₂ : Hermitian
+compare E₂ with exact spectrum
+";
+    let nested = CompileSession::from_source("nested-sw.weyl", nested_src)
+        .run_pipeline()
+        .unwrap();
+    assert_eq!(nested.status(), "completed");
+    assert_eq!(nested.verification(), "pass");
+    assert!(nested.hir.expanded_sw.contains_key("E₁"));
+    assert_eq!(nested.effective.len(), 2);
+
+    // Lattice SW -> one-particle dispersion -> band edge -> data comparison.
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("compose-sw-data");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("gap.dat"), "0.1 1.8 0.01\n").unwrap();
+    let sw_to_data = "
+given Λ : periodic chain of L sites
+given σ : qubit on vertices(Λ)
+given J : small parameter
+define H₀ ≔ − Σ_i σᶻ_i
+define H  ≔ H₀ − J Σ_i σˣ_i σˣ_{i+1}
+expand H_eff ≔ SW of H around H₀ to O(J³)
+define ω(k) ≔ one-particle dispersion of H_eff
+define Δ    ≔ ω(0)
+given D : data from \"gap.dat\" with columns J, Δ ± σ
+compare Δ with Δ of D
+";
+    let mut session = CompileSession::from_source("sw-data.weyl", sw_to_data);
+    session.data_root = Some(dir);
+    let report = session
+        .run_pipeline()
+        .unwrap_or_else(|d| panic!("{}", session.render_diagnostics(&d)));
+    assert_eq!(report.status(), "completed");
+    assert_eq!(report.verification(), "pass");
+    assert_eq!(report.data_comparisons.len(), 1);
+}

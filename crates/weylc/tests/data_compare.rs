@@ -792,3 +792,315 @@ fn an_undecided_estimate_leaves_the_comparison_that_uses_it_undecided() {
     };
     assert!(reason.contains("`J @ E of K` has no value"), "{reason}");
 }
+
+#[test]
+fn multi_parameter_fit_propagates_covariance_into_a_later_comparison() {
+    let model = "
+given Λ : periodic chain of L sites
+given σ : qubit on vertices(Λ)
+given J, g : small parameter
+define H₀ ≔ − Σ_i σᶻ_i
+define H  ≔ H₀ − J Σ_i σˣ_i σˣ_{i+1} − g Σ_i σˣ_i σˣ_{i+2}
+expand H_eff ≔ pCUT of H around H₀ to total order 3 in (J, g)
+define ω(k) ≔ one-particle dispersion of H_eff
+define Δ    ≔ ω(0)
+given K : data from \"omega_nnn.dat\" with columns k, E ± s
+given G : data from \"gap_nnn.dat\" with columns Δ ± σ
+estimate (J, g) from ω with E of K by least squares
+compare Δ with Δ of G using J estimated with E of K, g estimated with E of K
+";
+    // Compute exact 3rd-order series values at (J0, g0) = (0.05, 0.02) on clustered momenta
+    // so that cos(k) and cos(2k) are strongly correlated and cov(J, g) != 0.
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("data-multi-cov");
+    std::fs::create_dir_all(&dir).unwrap();
+    // First derive the series to evaluate synthetic noiseless data from the same model.
+    let base_session =
+        CompileSession::from_source("nnn-base.weyl", model.split("given K :").next().unwrap());
+    let base = base_session.run_pipeline().unwrap();
+    let eval_multi = |name: &str, j: f64, g: f64| -> f64 {
+        let s = base.series.iter().find(|s| s.name == name).unwrap();
+        let weyl_tir::TirKernel::MultiSeriesTable { terms, .. } = &s.kernel else {
+            panic!("{name}")
+        };
+        terms
+            .iter()
+            .map(|(e, c)| c.to_f64() * j.powi(e[0] as i32) * g.powi(e[1] as i32))
+            .sum()
+    };
+    let omega_at = |k: f64, j: f64, g: f64| -> f64 {
+        base.series
+            .iter()
+            .filter_map(|s| match &s.kind {
+                weylc::pass::SeriesKind::Hopping {
+                    dispersion,
+                    delta,
+                    row: 0,
+                    imaginary: false,
+                } if dispersion == "ω" => {
+                    let v = eval_multi(&s.name, j, g);
+                    Some(if *delta == 0 {
+                        v
+                    } else {
+                        2.0 * v * (f64::from(*delta) * k).cos()
+                    })
+                }
+                _ => None,
+            })
+            .sum()
+    };
+    let (j0, g0) = (0.05, 0.02);
+    let ks = [0.1, 0.25, 0.4, 0.55, 0.7, 0.85];
+    let sigma_k = 0.002;
+    let shifts = [0.4, -0.3, 0.2, -0.5, 0.3, -0.1];
+    let omega_rows: String = ks
+        .iter()
+        .zip(shifts)
+        .map(|(&k, s)| format!("{k} {} {sigma_k}\n", omega_at(k, j0, g0) + s * sigma_k))
+        .collect();
+    let gap0 = eval_multi("Δ", j0, g0);
+    std::fs::write(dir.join("omega_nnn.dat"), &omega_rows).unwrap();
+    std::fs::write(
+        dir.join("gap_nnn.dat"),
+        format!("{} 0.0005\n", gap0 + 0.002),
+    )
+    .unwrap();
+
+    let mut session = CompileSession::from_source("nnn.weyl", model);
+    session.data_root = Some(dir);
+    let report = session
+        .run_pipeline()
+        .unwrap_or_else(|d| panic!("{}", session.render_diagnostics(&d)));
+    assert!(
+        verdict_of(&report, "infer.least_squares").is_pass(),
+        "{:?}",
+        report.verdicts
+    );
+    let [inference] = &report.inferences[..] else {
+        panic!("{:?}", report.inferences)
+    };
+    assert_eq!(inference.parameters.len(), 2);
+    let cov_jg = inference.covariance[0][1];
+    assert!(
+        cov_jg.abs() > 1e-10,
+        "expected non-zero cov(J, g): {cov_jg}"
+    );
+
+    let [comparison] = &report.data_comparisons[..] else {
+        panic!("{:?}", report.data_comparisons)
+    };
+    assert_eq!(comparison.inputs.len(), 2);
+    let [in_j, in_g] = &comparison.inputs[..] else {
+        unreachable!()
+    };
+    assert!((in_j.covariances[&in_g.estimate] - cov_jg).abs() < 1e-15);
+    assert!((in_g.covariances[&in_j.estimate] - cov_jg).abs() < 1e-15);
+
+    // Check chi2_data uses the full 2x2 covariance (including off-diagonal cov(J, g)),
+    // not just the diagonal variances.
+    let j_hat = in_j.value;
+    let g_hat = in_g.value;
+    let eps = 1e-7;
+    let dj =
+        (eval_multi("Δ", j_hat + eps, g_hat) - eval_multi("Δ", j_hat - eps, g_hat)) / (2.0 * eps);
+    let dg =
+        (eval_multi("Δ", j_hat, g_hat + eps) - eval_multi("Δ", j_hat, g_hat - eps)) / (2.0 * eps);
+    let r = (gap0 + 0.002) - eval_multi("Δ", j_hat, g_hat);
+    let var_diag =
+        0.0005f64.powi(2) + (dj * in_j.standard_error).powi(2) + (dg * in_g.standard_error).powi(2);
+    let var_full = var_diag + 2.0 * dj * dg * cov_jg;
+    let chi2_full = r * r / var_full;
+    let chi2_diag = r * r / var_diag;
+    assert!(
+        (comparison.chi2_data - chi2_full).abs() < 1e-4 * chi2_full.max(1.0),
+        "chi2_data {} != full-covariance {}",
+        comparison.chi2_data,
+        chi2_full
+    );
+    assert!(
+        (comparison.chi2_data - chi2_diag).abs() > 0.05 * chi2_full,
+        "chi2_data {} should differ from diagonal-only {}",
+        comparison.chi2_data,
+        chi2_diag
+    );
+}
+
+#[test]
+fn a_subsequent_estimate_can_use_an_earlier_estimate_from_other_data() {
+    // Stage 1 estimates J from the nearest-neighbor Ising dispersion (g = 0), then Stage 2
+    // estimates g on a second dataset of the NNN dispersion using J estimated in Stage 1.
+    let model = "
+given Λ : periodic chain of L sites
+given σ : qubit on vertices(Λ)
+given J, g : small parameter
+define H₀ ≔ − Σ_i σᶻ_i
+define H  ≔ H₀ − J Σ_i σˣ_i σˣ_{i+1} − g Σ_i σˣ_i σˣ_{i+2}
+expand H_eff ≔ pCUT of H around H₀ to total order 3 in (J, g)
+define ω(k) ≔ one-particle dispersion of H_eff
+given K : data from \"omega_j.dat\" with columns k, E ± s
+given M : data from \"omega_g.dat\" with columns k, E ± s
+estimate J from ω with E of K at g = 0 by least squares
+estimate g from ω with E of M using J estimated with E of K by least squares
+";
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("data-seq-infer");
+    std::fs::create_dir_all(&dir).unwrap();
+    let base =
+        CompileSession::from_source("seq-base.weyl", model.split("given K :").next().unwrap())
+            .run_pipeline()
+            .unwrap();
+    let omega_at = |k: f64, j: f64, g: f64| -> f64 {
+        base.series
+            .iter()
+            .filter_map(|s| match &s.kind {
+                weylc::pass::SeriesKind::Hopping {
+                    dispersion,
+                    delta,
+                    row: 0,
+                    imaginary: false,
+                } if dispersion == "ω" => {
+                    let weyl_tir::TirKernel::MultiSeriesTable { terms, .. } = &s.kernel else {
+                        panic!()
+                    };
+                    let v: f64 = terms
+                        .iter()
+                        .map(|(e, c)| c.to_f64() * j.powi(e[0] as i32) * g.powi(e[1] as i32))
+                        .sum();
+                    Some(if *delta == 0 {
+                        v
+                    } else {
+                        2.0 * v * (f64::from(*delta) * k).cos()
+                    })
+                }
+                _ => None,
+            })
+            .sum()
+    };
+    let rows_j: String = MOMENTA
+        .iter()
+        .map(|&k| format!("{k} {} 0.002\n", omega_at(k, 0.05, 0.0)))
+        .collect();
+    let rows_g: String = MOMENTA
+        .iter()
+        .map(|&k| format!("{k} {} 0.002\n", omega_at(k, 0.05, 0.03)))
+        .collect();
+    std::fs::write(dir.join("omega_j.dat"), rows_j).unwrap();
+    std::fs::write(dir.join("omega_g.dat"), rows_g).unwrap();
+
+    let mut session = CompileSession::from_source("seq.weyl", model);
+    session.data_root = Some(dir);
+    let report = session
+        .run_pipeline()
+        .unwrap_or_else(|d| panic!("{}", session.render_diagnostics(&d)));
+    assert_eq!(report.inferences.len(), 2);
+    let [first, second] = &report.inferences[..] else {
+        unreachable!()
+    };
+    assert!((first.parameters[0].value - 0.05).abs() < 1e-4);
+    assert!((second.parameters[0].value - 0.03).abs() < 1e-4);
+    assert_eq!(second.inputs.len(), 1);
+    assert_eq!(second.inputs[0].estimate, "J @ E of K");
+    assert!(second.inputs[0].contribution > 0.0);
+    let budget = report
+        .budget
+        .iter()
+        .find(|b| b.targets == ["g @ E of M"])
+        .expect("budget for g @ E of M");
+    assert!(
+        budget
+            .entries
+            .iter()
+            .any(|e| e.detail.starts_with("standard error of J @ E of K"))
+    );
+    // The inferred type of g @ E of M inherits the epistemic provenance of J @ E of K.
+    let g_ty = report
+        .hir
+        .types
+        .named_types
+        .get("g @ E of M")
+        .expect("type for g @ E of M");
+    let g_err = format!("{:?}", g_ty.err.epi);
+    assert!(
+        g_err.contains("E of K"),
+        "expected transitive epistemic provenance from E of K: {g_err}"
+    );
+
+    // Reject self-conflicting target.
+    let bad = model.replace(
+        "estimate g from ω with E of M using J estimated with E of K by least squares",
+        "estimate J from ω with E of M using J estimated with E of K by least squares",
+    );
+    let errs = CompileSession::from_source("seq-bad.weyl", bad)
+        .check()
+        .diagnostics;
+    assert!(
+        errs.iter()
+            .any(|d| d.message.contains("estimated and taken from an estimate")),
+        "{errs:?}"
+    );
+
+    // Reject transitive reuse of K's data through g (which depended on J from K).
+    let transitive =
+        format!("{model}compare ω with E of K at J = 1/20 using g estimated with E of M\n");
+    let errs = CompileSession::from_source("seq-trans.weyl", transitive)
+        .check()
+        .diagnostics;
+    assert!(
+        errs.iter().any(|d| d.message.contains("not independent")),
+        "{errs:?}"
+    );
+
+    // Reject dataset aliases pointing to the same file and column.
+    let aliased = format!(
+        "{model}given K2 : data from \"./omega_j.dat\" with columns k, E2 ± s2\n\
+compare ω with E2 of K2 at g = 0 using J estimated with E of K\n"
+    );
+    let errs = CompileSession::from_source("seq-alias.weyl", aliased)
+        .check()
+        .diagnostics;
+    assert!(
+        errs.iter().any(|d| d.message.contains("not independent")),
+        "{errs:?}"
+    );
+
+    // Reject joint use of sequentially dependent estimates (J from K, and g from M using J).
+    let joint_dep = format!(
+        "{model}given G : data from \"gap.dat\" with columns k, E ± s\n\
+compare ω with E of G using J estimated with E of K, g estimated with E of M\n"
+    );
+    let errs = CompileSession::from_source("seq-joint.weyl", joint_dep)
+        .check()
+        .diagnostics;
+    assert!(
+        errs.iter()
+            .any(|d| d.message.contains("cross-stage covariance")),
+        "{errs:?}"
+    );
+
+    // A downstream comparison consuming g (fitted from M using J from K) inherits K's
+    // data provenance in its runtime error tag as well.
+    let chain_cmp = format!(
+        "{model}given N : data from \"omega_n.dat\" with columns k, E ± s\n\
+compare ω with E of N at J = 1/20 using g estimated with E of M\n"
+    );
+    let dir2 = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("data-seq-infer");
+    let rows_n: String = MOMENTA
+        .iter()
+        .map(|&k| format!("{k} {} 0.002\n", omega_at(k, 0.05, 0.03)))
+        .collect();
+    std::fs::write(dir2.join("omega_n.dat"), rows_n).unwrap();
+    let mut session2 = CompileSession::from_source("seq-chain.weyl", chain_cmp);
+    session2.data_root = Some(dir2);
+    let report2 = session2
+        .run_pipeline()
+        .unwrap_or_else(|d| panic!("{}", session2.render_diagnostics(&d)));
+    let (_, cmp_node) = report2
+        .graph
+        .nodes
+        .iter()
+        .find(|(_, n)| n.pass == "compare.data")
+        .expect("compare.data node");
+    let cmp_epi = format!("{:?}", cmp_node.out_err.epi);
+    assert!(
+        cmp_epi.contains("omega_j.dat") && cmp_epi.contains("omega_g.dat"),
+        "expected transitive data provenance in compare.data out_err: {cmp_epi}"
+    );
+}

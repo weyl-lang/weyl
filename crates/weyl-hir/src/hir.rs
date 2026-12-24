@@ -371,6 +371,13 @@ pub struct HirModule {
     /// Every unknown of a ribbon algebra named outside the equations of a `solve`, with
     /// the statement that names it.
     pub misplaced_unknowns: Vec<(SmolStr, Span)>,
+    /// Finite-cluster SW expansions computed during elaboration for statements that read
+    /// them as operators, stored alongside the exact producing model snapshot so the pass
+    /// pipeline only reuses a cached result when the model matches.
+    pub expanded_sw: std::collections::BTreeMap<
+        SmolStr,
+        (crate::sir::FermiSwModel, crate::sir::EffectiveHamiltonian),
+    >,
     /// Lattice geometry produced by structure expansion.
     pub lattice: crate::lattice::Lattice,
     /// Per-region templates of every indexed operator family.

@@ -831,11 +831,11 @@ impl Elaborator {
         {
             return Err(format!("`{name}` is expanded on another cluster"));
         }
-        let effective = self
+        let (_, effective) = self
             .effective
             .borrow_mut()
             .entry(name.clone())
-            .or_insert_with(|| (self.host.expand)(model))
+            .or_insert_with(|| (self.host.expand)(model).map(|eff| (model.clone(), eff)))
             .clone()?;
         let lift = |terms: &[crate::sir::FermiTerm]| {
             let poly = crate::sir::mixed_poly(terms, &model.spins)

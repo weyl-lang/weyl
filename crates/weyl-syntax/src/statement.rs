@@ -33,7 +33,7 @@ pub static ESTIMATE: &[Production] = &[
     },
     Production {
         kind: SyntaxKind::Inference,
-        form: "(J, h) from Δ [through [total] order N] with gap of D [at g = 1/2] [within 2σ] by least squares",
+        form: "(J, h) from Δ [through [total] order N] with gap of D [at g = 1/2] [using J estimated with E of K [through [total] order M], …] [within 2σ] by least squares",
         parse: inference,
     },
 ];
@@ -572,13 +572,6 @@ fn tolerance(p: &mut Phrase<'_, '_>) -> bool {
 }
 
 /// `gap of D [at J = 1/2] [within 2σ]`.
-fn data_reference(p: &mut Phrase<'_, '_>) -> bool {
-    data_column(p) && {
-        p.optional(point);
-        tolerance(p)
-    }
-}
-
 /// `J estimated with E of K [through [total] order N]`.
 fn estimated_value(p: &mut Phrase<'_, '_>) -> bool {
     p.node(SyntaxKind::EstimatedValue, |p| {
@@ -616,7 +609,7 @@ fn inference(p: &mut Phrase<'_, '_>) -> bool {
     target_list(p)
         && p.word("from")
         && compared(p)
-        && data_reference(p)
+        && tested_reference(p)
         && p.word("by")
         && p.node(SyntaxKind::Method, |p| p.words(&["least", "squares"]))
 }

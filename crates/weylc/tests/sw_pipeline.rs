@@ -117,6 +117,54 @@ compare H_eff with exact diagonalization at t = 1/20
     let truncated = -4. * t * t + 16. * t.powi(4);
     assert_eq!(ed.levels, 4);
     assert!((ed.max_error - (exact - truncated).abs()).abs() < 1e-13);
+    let cert = ed
+        .certified_bound
+        .as_ref()
+        .expect("t = 1/20 is inside the certified SW convergence domain");
+    assert!(cert.two_level);
+    assert!(
+        cert.bound >= ed.max_error && cert.bound < 1e-3,
+        "certified bound {} vs exact error {}",
+        cert.bound,
+        ed.max_error
+    );
+    let op_budget = report
+        .budget
+        .iter()
+        .find(|b| b.targets == ["H_eff"])
+        .expect("budget for H_eff");
+    assert!(
+        op_budget.certified.is_none(),
+        "unqualified H_eff must not carry a pointwise total bound"
+    );
+    assert!(
+        !op_budget.entries.iter().any(|e| {
+            e.source == weyl_types::BudgetSource::Truncation
+                && matches!(e.standing, weyl_types::BudgetStanding::Bound(_))
+        }),
+        "pointwise spectral bound must not be duplicated into the operator budget"
+    );
+    let spectral_budget = report
+        .budget
+        .iter()
+        .find(|b| b.targets == ["H_eff spectrum (4 levels) at t = 1/20"])
+        .expect("scoped spectral budget");
+    assert_eq!(
+        spectral_budget.certified.as_ref().map(|c| c.bound),
+        Some(cert.bound)
+    );
+    assert!(spectral_budget.entries.iter().any(|e| {
+        e.source == weyl_types::BudgetSource::Truncation
+            && matches!(e.standing, weyl_types::BudgetStanding::Bound(v) if v == cert.bound)
+    }));
+
+    // Outside the proven convergence domain, no certified bound is fabricated.
+    let large_t = source.replace("at t = 1/20", "at t = 1/2");
+    let large_report = CompileSession::from_source("exchange-large.weyl", &large_t)
+        .run_pipeline()
+        .expect("ED executes outside SW convergence domain");
+    assert!(large_report.spectral_errors[0].certified_bound.is_none());
+    assert!(large_report.budget.iter().all(|b| b.certified.is_none()));
     let bad = source.replace("claim J4 = −16", "claim J4 = −15");
     let errors = CompileSession::from_source("wrong-exchange.weyl", bad)
         .run_pipeline()

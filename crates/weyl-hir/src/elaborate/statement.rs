@@ -610,9 +610,18 @@ impl Elaborator {
             err.epi = err.epi.join(&remainder.epi);
             err
         };
+        let mut ty = target.ty;
+        if decl.method == ExpansionMethod::SchriefferWolff
+            && self.module.sw_models.iter().any(|m| m.name == decl.name)
+            && let Some(op_id) = ty.as_op()
+        {
+            let mut op = self.module.interner.get_op(op_id).clone();
+            op.herm = weyl_types::Herm::Herm;
+            ty = Ty::op(self.module.interner.intern_op(op));
+        }
         self.module
             .types
-            .set_item(item_id, decl.name.clone(), Typed::new(target.ty, err));
+            .set_item(item_id, decl.name.clone(), Typed::new(ty, err));
         self.module.items[item_id] = Item::Expand(decl);
     }
 
@@ -770,7 +779,11 @@ impl Elaborator {
     }
 
     /// The comparison a statement declares, or why it declares none.
-    pub(super) fn compare_decl(&self, comparison: &ast::Comparison) -> Result<CompareDecl, String> {
+    pub(super) fn compare_decl(
+        &self,
+        comparison: &ast::Comparison,
+        item_id: ItemId,
+    ) -> Result<CompareDecl, String> {
         let order = match &comparison.order {
             None => None,
             Some(written) => Some(
@@ -861,7 +874,7 @@ impl Elaborator {
             } => {
                 let (at, sigmas) =
                     self.data_reference(column, dataset, at.as_ref(), tolerance.as_ref())?;
-                let estimated = self.estimated(estimated, column, dataset, &at)?;
+                let estimated = self.estimated(estimated, column, dataset, &at, item_id)?;
                 let rival = match rival {
                     None => None,
                     Some((name, written)) => {
@@ -901,6 +914,65 @@ impl Elaborator {
         })
     }
 
+    /// Canonical identity `(normalized_file, column_index)` of a measured column, so two
+    /// dataset bindings to the same file and column position are recognized as the same data.
+    fn data_source_key(&self, column: &SmolStr, dataset: &SmolStr) -> Option<(SmolStr, usize)> {
+        self.module.items.iter().find_map(|(_, item)| match item {
+            Item::Given(given) if given.names.contains(dataset) => match &given.identity {
+                GivenIdentity::Dataset { file, columns } => {
+                    let pos = columns.iter().position(|c| c.name == *column)?;
+                    let norm: String = std::path::Path::new(file)
+                        .components()
+                        .filter_map(|c| match c {
+                            std::path::Component::CurDir => None,
+                            other => Some(other.as_os_str().to_string_lossy().into_owned()),
+                        })
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    Some((SmolStr::new(norm), pos))
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+    }
+
+    /// Every canonical data source `(file, col_index)` that `infer` depends on, directly
+    /// or transitively through earlier estimates named in its `using` clause.
+    fn transitive_data_deps(
+        &self,
+        start_id: ItemId,
+        start: &InferDecl,
+    ) -> std::collections::BTreeMap<(SmolStr, usize), (SmolStr, SmolStr)> {
+        let mut deps = std::collections::BTreeMap::new();
+        let mut stack: Vec<(ItemId, &InferDecl)> = vec![(start_id, start)];
+        let mut visited = std::collections::BTreeSet::from([start_id]);
+        while let Some((cur_id, cur)) = stack.pop() {
+            if let Some(key) = self.data_source_key(&cur.column, &cur.dataset) {
+                deps.entry(key)
+                    .or_insert_with(|| (cur.column.clone(), cur.dataset.clone()));
+            }
+            for est in &cur.estimated {
+                if let Some((up_id, up)) = self
+                    .module
+                    .items
+                    .iter()
+                    .take_while(|(id, _)| *id != cur_id)
+                    .find_map(|(id, item)| match item {
+                        Item::Infer(infer) if infer.qualified_targets().contains(&est.estimate) => {
+                            Some((id, infer))
+                        }
+                        _ => None,
+                    })
+                    && visited.insert(up_id)
+                {
+                    stack.push((up_id, up));
+                }
+            }
+        }
+        deps
+    }
+
     /// `using J estimated with E of K`: each parameter with the estimate, made by an
     /// earlier statement from other data, that it is taken from.
     fn estimated(
@@ -909,9 +981,13 @@ impl Elaborator {
         column: &SmolStr,
         dataset: &SmolStr,
         at: &[(SmolStr, PointValue)],
+        before: ItemId,
     ) -> Result<Vec<crate::hir::Estimated>, String> {
+        type DataDeps = std::collections::BTreeMap<(SmolStr, usize), (SmolStr, SmolStr)>;
         let columns = self.dataset_columns(dataset)?;
+        let tested_key = self.data_source_key(column, dataset);
         let mut out: Vec<crate::hir::Estimated> = Vec::new();
+        let mut sources: Vec<(ItemId, SmolStr, DataDeps)> = Vec::new();
         for e in written {
             let order = match &e.order {
                 None => None,
@@ -937,18 +1013,23 @@ impl Elaborator {
             if out.iter().any(|seen| seen.parameter == *parameter) {
                 return Err(format!("`{parameter}` is taken from two estimates"));
             }
-            let found = self.module.items.iter().find_map(|(_, item)| match item {
-                Item::Infer(infer)
-                    if infer.column == e.column
-                        && infer.dataset == e.dataset
-                        && infer.order == order
-                        && infer.targets.contains(parameter) =>
-                {
-                    Some(infer)
-                }
-                _ => None,
-            });
-            let Some(infer) = found else {
+            let found = self
+                .module
+                .items
+                .iter()
+                .take_while(|(id, _)| *id != before)
+                .find_map(|(id, item)| match item {
+                    Item::Infer(infer)
+                        if infer.column == e.column
+                            && infer.dataset == e.dataset
+                            && infer.order == order
+                            && infer.targets.contains(parameter) =>
+                    {
+                        Some((id, infer))
+                    }
+                    _ => None,
+                });
+            let Some((infer_id, infer)) = found else {
                 return Err(format!(
                     "no earlier statement estimates `{parameter}` with `{} of {}`{}",
                     e.column,
@@ -956,11 +1037,26 @@ impl Elaborator {
                     order.map_or(String::new(), |n| format!(" through order {n}"))
                 ));
             };
-            if infer.column == *column && infer.dataset == *dataset {
+            let deps = self.transitive_data_deps(infer_id, infer);
+            if let Some(key) = &tested_key
+                && let Some((src_col, src_ds)) = deps.get(key)
+            {
                 return Err(format!(
-                    "`{parameter}` was estimated from `{column} of {dataset}`, the column this statement tests: the two are not independent"
+                    "`{parameter}` was estimated from `{src_col} of {src_ds}`, the same data as `{column} of {dataset}`: the two are not independent"
                 ));
             }
+            for (prev_id, prev_param, prev_deps) in &sources {
+                if *prev_id != infer_id
+                    && let Some((shared_col, shared_ds)) = deps
+                        .iter()
+                        .find_map(|(k, v)| prev_deps.contains_key(k).then_some(v))
+                {
+                    return Err(format!(
+                        "`{parameter}` and `{prev_param}` come from separate fits that both depend on `{shared_col} of {shared_ds}`; their cross-stage covariance is not modeled (fit them jointly or from independent data)"
+                    ));
+                }
+            }
+            sources.push((infer_id, parameter.clone(), deps));
             out.push(crate::hir::Estimated {
                 parameter: parameter.clone(),
                 estimate: SmolStr::new(format!("{parameter} @ {}", infer.label())),
@@ -1027,7 +1123,7 @@ impl Elaborator {
     }
 
     /// `estimate (J, h) from Δ with gap of D by least squares`.
-    fn infer_decl(&self, inference: &ast::Inference) -> Result<InferDecl, String> {
+    fn infer_decl(&self, inference: &ast::Inference, item_id: ItemId) -> Result<InferDecl, String> {
         let order = match &inference.order {
             None => None,
             Some(written) => Some(
@@ -1043,6 +1139,13 @@ impl Elaborator {
             &inference.dataset,
             inference.point.as_ref(),
             inference.tolerance.as_ref(),
+        )?;
+        let estimated = self.estimated(
+            &inference.estimated,
+            &inference.column,
+            &inference.dataset,
+            &at,
+            item_id,
         )?;
         let targets = &inference.targets;
         if targets.is_empty() || targets.len() > 5 {
@@ -1066,6 +1169,11 @@ impl Elaborator {
             if at.iter().any(|(fixed, _)| fixed == target) {
                 return Err(format!("`{target}` is fixed by `at` and estimated as well"));
             }
+            if estimated.iter().any(|e| e.parameter == *target) {
+                return Err(format!(
+                    "`{target}` is estimated and taken from an estimate as well"
+                ));
+            }
         }
         Ok(InferDecl {
             targets: targets.clone(),
@@ -1074,12 +1182,13 @@ impl Elaborator {
             column: inference.column.clone(),
             dataset: inference.dataset.clone(),
             at,
+            estimated,
             sigmas,
         })
     }
 
     fn elaborate_infer(&mut self, inference: &ast::Inference, span: Span, item_id: ItemId) {
-        let decl = match self.infer_decl(inference) {
+        let decl = match self.infer_decl(inference, item_id) {
             Ok(decl) => decl,
             std::result::Result::Err(why) => {
                 self.diagnostics.push(
@@ -1127,6 +1236,11 @@ impl Elaborator {
                 ));
             }
         }
+        for est in &decl.estimated {
+            if let Some(input) = self.module.types.named_types.get(&est.estimate) {
+                epi = epi.join(&input.err.epi);
+            }
+        }
         for t in decl.qualified_targets() {
             self.module.types.set_item(
                 item_id,
@@ -1141,7 +1255,7 @@ impl Elaborator {
         let Some(comparison) = ast::comparison(stmt) else {
             return;
         };
-        match self.compare_decl(&comparison) {
+        match self.compare_decl(&comparison, item_id) {
             Ok(decl) => self.module.items[item_id] = Item::Compare(decl),
             std::result::Result::Err(why) => self.diagnostics.push(
                 Diagnostic::error(DiagCode::E0101, why)

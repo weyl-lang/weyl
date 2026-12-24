@@ -261,11 +261,7 @@ fn elaborate_hamiltonian(
         let refused = without_pcut.len();
         without_pcut.append(&mut elab.without_pcut);
         if without_pcut.len() == refused {
-            let result = ElaborateResult {
-                module: elab.module,
-                diagnostics: elab.diagnostics,
-            };
-            break (expansion, parsed, result);
+            break (expansion, parsed, elab.into_result());
         }
     };
     let mut diagnostics = expansion.diagnostics.clone();
@@ -292,13 +288,21 @@ fn elaborate_core(
 ) -> ElaborateResult {
     let mut elab = Elaborator::new(file, host, expanded_models, expanded_morphisms);
     elab.run(root, graph);
-    ElaborateResult {
-        module: elab.module,
-        diagnostics: elab.diagnostics,
-    }
+    elab.into_result()
 }
 
 impl Elaborator {
+    fn into_result(mut self) -> ElaborateResult {
+        for (name, res) in self.effective.into_inner() {
+            if let Ok(entry) = res {
+                self.module.expanded_sw.insert(name, entry);
+            }
+        }
+        ElaborateResult {
+            module: self.module,
+            diagnostics: self.diagnostics,
+        }
+    }
     fn new(
         file: FileId,
         host: Host,
@@ -588,6 +592,8 @@ impl BracketValue {
     }
 }
 
+type CachedSw = Result<(crate::sir::FermiSwModel, crate::sir::EffectiveHamiltonian), String>;
+
 struct Elaborator {
     brackets: FxHashMap<ExprId, BracketJudgment>,
     /// The expansions written `integrate out S in M`: their method follows the preconditions.
@@ -597,9 +603,9 @@ struct Elaborator {
     host: Host,
     /// Target and unperturbed part of every expansion.
     expansion_roots: FxHashMap<SmolStr, (crate::hir::ExprId, crate::hir::ExprId)>,
-    /// The effective Hamiltonians the host computed, by the name of their expansion.
-    effective:
-        std::cell::RefCell<FxHashMap<SmolStr, Result<crate::sir::EffectiveHamiltonian, String>>>,
+    /// The effective Hamiltonians the host computed alongside their producing models, by
+    /// the name of their expansion.
+    effective: std::cell::RefCell<FxHashMap<SmolStr, CachedSw>>,
     expanded_morphisms: BTreeMap<u32, TheoryMorphism>,
     expanded_models: Vec<SmolStr>,
     file: FileId,
@@ -814,6 +820,7 @@ impl Elaborator {
                             column: inference.column,
                             dataset: inference.dataset,
                             at: Vec::new(),
+                            estimated: Vec::new(),
                             sigmas: 2,
                         };
                         let targets = decl.qualified_targets();

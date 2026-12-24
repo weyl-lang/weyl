@@ -36,10 +36,12 @@ use weyl_sir::{EffectiveHamiltonian, FermiSwModel, FermiTerm, SpinPower, Symmetr
 
 use crate::{OracleCounterexample, OracleDiag, Verdict};
 
+mod bound;
 mod eigen;
 mod footprint;
 mod manifold;
 
+pub use bound::{SwTruncationBound, certified_remainder_bound, verify_canonical_sw_on_ground};
 pub use footprint::{FootprintReport, check_sw_footprint};
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -52,6 +54,8 @@ pub struct SpectralError {
     pub max_error: f64,
     pub solver_residual: f64,
     pub observed_order: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub certified_bound: Option<SwTruncationBound>,
 }
 
 /// Direct finite-cluster diagonalization, independent of the SW algebra and spin extraction.
@@ -89,45 +93,57 @@ pub fn diagonalize_sw(
     let spins: Vec<u64> = (0..1usize << sites)
         .map(|s| (0..sites).map(|i| 1u64 << (2 * i + ((s >> i) & 1))).sum())
         .collect();
-    let matrix = |terms: &[FermiTerm], basis: &[u64]| -> Result<Vec<Vec<f64>>, String> {
-        let mut out = vec![vec![0.; basis.len()]; basis.len()];
-        for (col, state) in basis.iter().enumerate() {
-            let mut images = std::collections::BTreeMap::<u64, Rational>::new();
-            for term in terms {
-                if !term.im.is_zero() {
-                    return Err("real symmetric ED requires real operator coefficients".into());
+    let rational_matrix =
+        |terms: &[FermiTerm], basis: &[u64]| -> Result<Vec<Vec<Rational>>, String> {
+            let mut out = vec![vec![Rational::zero(); basis.len()]; basis.len()];
+            for (col, state) in basis.iter().enumerate() {
+                let mut images = std::collections::BTreeMap::<u64, Rational>::new();
+                for term in terms {
+                    if !term.im.is_zero() {
+                        return Err("real symmetric ED requires real operator coefficients".into());
+                    }
+                    if let Some((image, negative)) = act(term, *state) {
+                        let c = if negative {
+                            -term.re.clone()
+                        } else {
+                            term.re.clone()
+                        };
+                        let v = images.entry(image).or_insert_with(Rational::zero);
+                        *v = v.clone() + c;
+                    }
                 }
-                if let Some((image, negative)) = act(term, *state) {
-                    let c = if negative {
-                        -term.re.clone()
-                    } else {
-                        term.re.clone()
-                    };
-                    let v = images.entry(image).or_insert_with(Rational::zero);
-                    *v = v.clone() + c;
+                for (image, v) in images {
+                    if let Some(row) = basis.iter().position(|s| *s == image) {
+                        out[row][col] = v;
+                    } else if !v.is_zero() {
+                        return Err("operator leaves the requested ED sector".into());
+                    }
                 }
             }
-            for (image, v) in images {
-                if let Some(row) = basis.iter().position(|s| *s == image) {
-                    out[row][col] = v.to_f64();
-                } else if !v.is_zero() {
-                    return Err("operator leaves the requested ED sector".into());
+            for i in 0..out.len() {
+                for j in 0..i {
+                    if out[i][j] != out[j][i] {
+                        return Err("ED matrix is not real symmetric".into());
+                    }
                 }
             }
-        }
+            Ok(out)
+        };
+    let to_f64_matrix = |mat: &[Vec<Rational>]| -> Result<Vec<Vec<f64>>, String> {
+        let out: Vec<Vec<f64>> = mat
+            .iter()
+            .map(|row| row.iter().map(Rational::to_f64).collect())
+            .collect();
         if out.iter().flatten().any(|x| !x.is_finite()) {
             return Err("nonfinite ED matrix".into());
         }
-        for i in 0..out.len() {
-            for j in 0..i {
-                if out[i][j] != out[j][i] {
-                    return Err("ED matrix is not real symmetric".into());
-                }
-            }
-        }
         Ok(out)
     };
-    let mut exact = matrix(&model.h0, &states)?;
+    let matrix = |terms: &[FermiTerm], basis: &[u64]| -> Result<Vec<Vec<f64>>, String> {
+        to_f64_matrix(&rational_matrix(terms, basis)?)
+    };
+    let exact_h0_q = rational_matrix(&model.h0, &states)?;
+    let mut exact = to_f64_matrix(&exact_h0_q)?;
     let mut approx = matrix(&model.h0, &spins)?;
     let e0 = approx[0][0];
     if !model.h0.iter().all(|term| term.create == term.annihilate)
@@ -145,15 +161,16 @@ pub fn diagonalize_sw(
     if !hopping.is_finite() {
         return Err("nonfinite ED parameter".into());
     }
-    let powers = std::iter::once((1, &model.perturbations[0].1)).chain(
-        model
-            .higher
-            .iter()
-            .map(|(e, terms)| (i32::from(e[0]), terms)),
-    );
-    for (power, terms) in powers {
+    let v1_q = rational_matrix(&model.perturbations[0].1, &states)?;
+    let v1 = to_f64_matrix(&v1_q)?;
+    for i in 0..states.len() {
+        for j in 0..states.len() {
+            exact[i][j] += hopping * v1[i][j];
+        }
+    }
+    for (e, terms) in &model.higher {
         let perturbation = matrix(terms, &states)?;
-        let weight = hopping.powi(power);
+        let weight = hopping.powi(i32::from(e[0]));
         for i in 0..states.len() {
             for j in 0..states.len() {
                 exact[i][j] += weight * perturbation[i][j];
@@ -172,6 +189,8 @@ pub fn diagonalize_sw(
     if effective.modes != model.modes {
         return Err("effective Hamiltonian modes do not match microscopic model".into());
     }
+    let mut eff_by_order: std::collections::BTreeMap<u32, Vec<Vec<Rational>>> =
+        std::collections::BTreeMap::new();
     for (exponent, terms) in &effective.terms {
         if exponent.len() != 1 {
             return Err(format!(
@@ -179,7 +198,17 @@ pub fn diagonalize_sw(
                 exponent.len()
             ));
         }
-        let coefficient = matrix(terms, &spins)?;
+        let coeff_q = rational_matrix(terms, &spins)?;
+        let deg = u32::from(exponent[0]);
+        let entry = eff_by_order
+            .entry(deg)
+            .or_insert_with(|| vec![vec![Rational::zero(); spins.len()]; spins.len()]);
+        for i in 0..spins.len() {
+            for j in 0..spins.len() {
+                entry[i][j] = &entry[i][j] + &coeff_q[i][j];
+            }
+        }
+        let coefficient = to_f64_matrix(&coeff_q)?;
         let weight = hopping.powi(i32::from(exponent[0]));
         if !weight.is_finite() {
             return Err("nonfinite ED expansion weight".into());
@@ -190,6 +219,30 @@ pub fn diagonalize_sw(
             }
         }
     }
+    let certified_bound = if model.higher.is_empty() {
+        let h0_diag: Vec<Rational> = (0..states.len())
+            .map(|i| exact_h0_q[i][i].clone())
+            .collect();
+        let ground_indices: Vec<usize> = spins
+            .iter()
+            .filter_map(|s| states.iter().position(|st| st == s))
+            .collect();
+        if ground_indices.len() == spins.len()
+            && verify_canonical_sw_on_ground(
+                &h0_diag,
+                &v1_q,
+                &ground_indices,
+                &eff_by_order,
+                effective.order,
+            )
+        {
+            certified_remainder_bound(&h0_diag, &v1_q, &value, effective.order)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     if approx.iter().flatten().any(|x| !x.is_finite()) {
         return Err("nonfinite assembled effective ED matrix".into());
     }
@@ -217,6 +270,7 @@ pub fn diagonalize_sw(
         max_error,
         solver_residual: exact_residual + approx_residual,
         observed_order: None,
+        certified_bound,
     })
 }
 

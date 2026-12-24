@@ -225,7 +225,7 @@ pub fn estimation(stmt: &SyntaxNode) -> Option<Estimation> {
     })
 }
 
-/// `estimate (J, h) from Δ through order 4 with gap of D at g = 1/2 within 2σ by least
+/// `estimate (J, h) from Δ through order 4 with gap of D at g = 1/2 using K estimated with E of M within 2σ by least
 /// squares`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Inference {
@@ -235,6 +235,7 @@ pub struct Inference {
     pub column: SmolStr,
     pub dataset: SmolStr,
     pub point: Option<Vec<Assignment>>,
+    pub estimated: Vec<Estimated>,
     pub tolerance: Option<SmolStr>,
 }
 
@@ -250,6 +251,13 @@ pub fn inference(stmt: &SyntaxNode) -> Option<Inference> {
         column: reference.next()?,
         dataset: reference.next()?,
         point: point(&inference),
+        estimated: match node(&inference, SyntaxKind::EstimatedClause) {
+            Some(clause) => nodes(&clause, SyntaxKind::EstimatedValue)
+                .iter()
+                .map(estimated)
+                .collect::<Option<_>>()?,
+            None => Vec::new(),
+        },
         tolerance: node(&inference, SyntaxKind::Tolerance)
             .and_then(|tolerance| node(&tolerance, SyntaxKind::NumberLit))
             .map(|sigmas| spelled(&sigmas)),
