@@ -47,6 +47,8 @@ pub fn parse(src: &str, file: FileId) -> Parse {
     };
     parser.parse_source_file();
     let green = parser.builder.finish();
+    let root = SyntaxNode::new_root(std::sync::Arc::clone(&green));
+    crate::ast::core::validate_core_syntax(&root, file, &mut parser.diagnostics);
     Parse {
         green,
         diagnostics: parser.diagnostics,
@@ -597,6 +599,13 @@ impl<'a> Parser<'a> {
                     self.parse_statement(SyntaxKind::CompareStmt, COMPARE, "`compare` statement")
                 }
                 Some(TokenKind::KwTheorem) => self.parse_theorem_stmt(),
+                Some(TokenKind::KwTheory) => self.parse_core_stmt(SyntaxKind::TheoryStmt, true),
+                Some(TokenKind::KwRule) => self.parse_core_stmt(SyntaxKind::RuleStmt, false),
+                Some(TokenKind::KwTransform) => {
+                    self.parse_core_stmt(SyntaxKind::TransformStmt, false)
+                }
+                Some(TokenKind::KwDerive) => self.parse_core_stmt(SyntaxKind::DeriveStmt, true),
+                Some(TokenKind::KwRealize) => self.parse_core_stmt(SyntaxKind::RealizeStmt, true),
                 Some(_) => self.parse_error_stmt(),
                 None => break,
             }
@@ -636,6 +645,81 @@ impl<'a> Parser<'a> {
             self.bump_verbatim(); // A model title is free-form prose.
         }
         self.eat_inline_trivia();
+        self.builder.finish_node();
+    }
+
+    fn parse_core_stmt(&mut self, kind: SyntaxKind, expects_block: bool) {
+        self.builder.start_node(kind);
+        self.bump(); // leading keyword (`theory`, `rule`, `transform`, `derive`, `realize`)
+        let mut paren_depth = 0usize;
+        let mut bracket_depth = 0usize;
+        while !self.at_eof() {
+            match self.raw_kind() {
+                Some(TokenKind::LBrace)
+                    if expects_block && paren_depth == 0 && bracket_depth == 0 =>
+                {
+                    self.parse_core_block();
+                    break;
+                }
+                Some(TokenKind::LParen) => {
+                    paren_depth += 1;
+                    self.bump();
+                }
+                Some(TokenKind::RParen) => {
+                    paren_depth = paren_depth.saturating_sub(1);
+                    self.bump();
+                }
+                Some(TokenKind::LBracket) => {
+                    bracket_depth += 1;
+                    self.bump();
+                }
+                Some(TokenKind::RBracket | TokenKind::RBracketPlus) => {
+                    bracket_depth = bracket_depth.saturating_sub(1);
+                    self.bump();
+                }
+                Some(TokenKind::Newline)
+                    if paren_depth == 0
+                        && bracket_depth == 0
+                        && (!expects_block || self.at_stmt_boundary()) =>
+                {
+                    if expects_block && self.peek_non_trivia_kind() == Some(TokenKind::LBrace) {
+                        self.eat_all_trivia();
+                        self.parse_core_block();
+                        break;
+                    }
+                    break;
+                }
+                _ => self.bump(),
+            }
+        }
+        self.eat_inline_trivia();
+        self.builder.finish_node();
+    }
+
+    fn peek_non_trivia_kind(&self) -> Option<TokenKind> {
+        self.next_non_trivia_index(self.pos)
+            .map(|i| self.tokens[i].kind)
+    }
+
+    fn parse_core_block(&mut self) {
+        self.builder.start_node(SyntaxKind::CoreBlock);
+        let mut depth = 0usize;
+        while !self.at_eof() {
+            match self.raw_kind() {
+                Some(TokenKind::LBrace) => {
+                    depth += 1;
+                    self.bump();
+                }
+                Some(TokenKind::RBrace) => {
+                    self.bump();
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => self.bump(),
+            }
+        }
         self.builder.finish_node();
     }
 

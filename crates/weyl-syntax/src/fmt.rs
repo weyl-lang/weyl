@@ -1,18 +1,33 @@
-//! Lossless canonical Unicode formatter (`weylc fmt`).
+//! Lossless bidirectional formatter (`weylc fmt` / `weylc fmt --ascii`).
 //!
 //! The formatter:
-//! - Converts ASCII fallback operators (`:=`, `\sum`, `\prod`, `]_+`, `\dagger`, etc.)
-//!   to canonical Unicode symbols.
+//! - In Unicode mode (default), converts ASCII fallback operators (`:=`, `~>`, `->`, `\sum`,
+//!   `\prod`, `]_+`, `\dagger`, etc.) to canonical Unicode symbols.
+//! - In ASCII mode (`--ascii`), converts Unicode operators (`≔`, `⇝`, `→`, `Σ`, `∏`, `]₊`,
+//!   `†`, `−`, etc.) to unambiguous ASCII spellings.
 //! - Normalizes line endings, tabs, and trailing whitespace without rearranging,
 //!   expanding, or destroying intentional column alignment.
 
 use crate::cst::{SyntaxKind, SyntaxNode, SyntaxToken};
 use crate::token::{TokenForm, TokenKind};
 
+/// Target lexical representation for bidirectional formatting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FormatMode {
+    #[default]
+    Unicode,
+    Ascii,
+}
+
 /// Format a parsed CST into canonical Unicode Weyl source text.
 ///
 /// Idempotent: `format_cst(&parse(&format_cst(root), f).syntax()) == format_cst(root)`.
 pub fn format_cst(root: &SyntaxNode) -> String {
+    format_cst_with_mode(root, FormatMode::Unicode)
+}
+
+/// Format a parsed CST into either canonical Unicode or unambiguous ASCII source text.
+pub fn format_cst_with_mode(root: &SyntaxNode, mode: FormatMode) -> String {
     let tokens = root.descendants_tokens();
     if tokens.is_empty() {
         return String::new();
@@ -64,42 +79,80 @@ pub fn format_cst(root: &SyntaxNode) -> String {
                     }
                 }
             }
-            TokenKind::Minus if tok.form() == TokenForm::AsciiFallback => {
-                // Keep ASCII `-` inside hyphenated prose/identifiers like `dlog-Padé`, `one-particle`,
-                // `double-double`, and in a label such as `spin-1`. Convert standalone math minus
-                // to canonical `−`.
-                let is_hyphenated_word = matches!(
-                    (prev.map(SyntaxToken::kind), next.map(SyntaxToken::kind)),
-                    (Some(TokenKind::Ident), Some(TokenKind::Ident))
-                ) || label_hyphens.contains(&tok.offset());
-                if is_hyphenated_word {
-                    out.push('-');
-                } else {
-                    emit_binary_spaced(&mut out, "−", prev, next, brace_depth, false);
-                }
-            }
-            kind => {
-                if let Some(canon) = kind.canonical_symbol() {
-                    let is_spaced_op = matches!(
-                        kind,
-                        TokenKind::ColonEq
-                            | TokenKind::ElemOf
-                            | TokenKind::NotElemOf
-                            | TokenKind::Contains
-                            | TokenKind::BiArrow
-                            | TokenKind::Arrow
-                            | TokenKind::Mapsto
-                            | TokenKind::Approx
-                    );
-                    if is_spaced_op && tok.form() == TokenForm::AsciiFallback {
-                        emit_binary_spaced(&mut out, canon, prev, next, brace_depth, true);
+            TokenKind::Minus => match mode {
+                FormatMode::Ascii => out.push('-'),
+                FormatMode::Unicode if tok.form() == TokenForm::AsciiFallback => {
+                    // Keep ASCII `-` inside hyphenated prose/identifiers like `dlog-Padé`,
+                    // `one-particle`, `double-double`, and in a label such as `spin-1`.
+                    // Convert standalone math minus to canonical `−`.
+                    let is_hyphenated_word = matches!(
+                        (prev.map(SyntaxToken::kind), next.map(SyntaxToken::kind)),
+                        (Some(TokenKind::Ident), Some(TokenKind::Ident))
+                    ) || label_hyphens.contains(&tok.offset());
+                    if is_hyphenated_word {
+                        out.push('-');
                     } else {
-                        out.push_str(canon);
+                        emit_binary_spaced(&mut out, "−", prev, next, brace_depth, false);
                     }
-                } else {
-                    out.push_str(tok.text());
                 }
-            }
+                FormatMode::Unicode => out.push_str(tok.text()),
+            },
+            kind => match mode {
+                FormatMode::Unicode => {
+                    if let Some(canon) = kind.canonical_symbol() {
+                        let is_spaced_op = matches!(
+                            kind,
+                            TokenKind::ColonEq
+                                | TokenKind::ElemOf
+                                | TokenKind::NotElemOf
+                                | TokenKind::Contains
+                                | TokenKind::BiArrow
+                                | TokenKind::Arrow
+                                | TokenKind::Mapsto
+                                | TokenKind::RewriteArrow
+                                | TokenKind::BiRewriteArrow
+                                | TokenKind::FatArrow
+                                | TokenKind::Approx
+                        );
+                        if is_spaced_op && tok.form() == TokenForm::AsciiFallback {
+                            emit_binary_spaced(&mut out, canon, prev, next, brace_depth, true);
+                        } else {
+                            out.push_str(canon);
+                        }
+                    } else {
+                        out.push_str(tok.text());
+                    }
+                }
+                FormatMode::Ascii => {
+                    if let Some(ascii) = kind.ascii_symbol() {
+                        let needs_sep = ascii.starts_with('\\')
+                            && next.is_some_and(|n| {
+                                matches!(
+                                    n.kind(),
+                                    TokenKind::Ident
+                                        | TokenKind::KwFor
+                                        | TokenKind::KwIn
+                                        | TokenKind::KwOn
+                                        | TokenKind::KwOf
+                                        | TokenKind::KwTo
+                                        | TokenKind::KwBy
+                                        | TokenKind::KwAt
+                                        | TokenKind::KwFrom
+                                        | TokenKind::KwAnd
+                                        | TokenKind::KwOr
+                                        | TokenKind::KwWhere
+                                        | TokenKind::KwWith
+                                )
+                            });
+                        out.push_str(ascii);
+                        if needs_sep {
+                            out.push(' ');
+                        }
+                    } else {
+                        out.push_str(tok.text());
+                    }
+                }
+            },
         }
     }
 

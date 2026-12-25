@@ -1,0 +1,37 @@
+model  Fibonacci braided fusion category string-diagram derivation
+
+theory Fibonacci {
+    obj 1, tau
+    gen v : tau * tau → tau
+    gen cap : tau * tau → I
+
+    def twisted_bubble ≔ adj(v) ; braid(tau, tau) ; v
+    def twisted_theta ≔ adj(cap) ; (id(tau) * twisted_bubble) ; cap
+
+    rule bubble : adj(v) ; v ⇝ scale(phi_inv, id(tau)) @ exact
+    rule loop_tau : adj(cap) ; cap ⇝ scale(phi, id(I)) @ exact
+    rule r_move : braid(tau, tau) ; v ⇝ scale(R_tau, v) @ exact
+    rule r_move_inv : braid_inv(tau, tau) ; v ⇝ scale(R_tau_inv, v) @ exact
+    rule theta_norm : scale(phi*phi_inv, id(I)) ⇝ id(I) @ exact
+
+    derive derive_twisted_theta from twisted_theta {
+        saturate(r_move, bubble, loop_tau, theta_norm, limit = 20, nodes = 4000)
+        extract(min_crossings)
+    }
+
+    derive derive_reidemeister from adj(v) ; braid(tau, tau) ; braid_inv(tau, tau) ; v {
+        saturate(bubble, limit = 16, nodes = 2000)
+        normalize(monoidal)
+        extract(min_size)
+    }
+
+    derive derive_double_bubble from (adj(v) ; v) ; (adj(v) ; v) {
+        saturate(bubble, limit = 16, nodes = 2000)
+        extract(min_size)
+    }
+
+    derive derive_snake from (coeval(tau) * id(tau)) ; (id(tau) * eval(tau)) {
+        saturate(*, limit = 10, nodes = 1000)
+        extract(min_size)
+    }
+}

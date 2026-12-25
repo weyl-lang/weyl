@@ -314,6 +314,37 @@ fn print_report(
     for inference in &report.inferences {
         println!("estimate: {}", inference.summary());
     }
+    for trace in &report.core_derivations {
+        let grade = if trace.final_grade.is_exact() {
+            "exact".to_string()
+        } else {
+            trace.final_grade.to_string()
+        };
+        println!(
+            "derive {} [{}]: {} => {} ({} step(s), grade: {grade})",
+            trace.name,
+            trace.theory,
+            weyl_core::format_term(&trace.start, weyl_core::FormatStyle::Ascii),
+            weyl_core::format_term(&trace.result, weyl_core::FormatStyle::Ascii),
+            trace.steps.len()
+        );
+    }
+    for analysis in &report.symtft_analyses {
+        println!(
+            "symtft {} ({} -> {}, {}): {} [{}] — {}",
+            analysis.transform,
+            analysis.bulk_theory,
+            analysis.target_theory,
+            analysis.kind,
+            if analysis.admissible {
+                "ADMISSIBLE"
+            } else {
+                "OBSTRUCTED"
+            },
+            analysis.boundary_category,
+            analysis.detail
+        );
+    }
     print!("{}", weylc::budget::format_budget(&report.budget));
     for step in &report.next_steps {
         println!("next: {step}");

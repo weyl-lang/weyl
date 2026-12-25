@@ -144,7 +144,14 @@ pub(crate) fn elaborate_incremental(
         module: declared.module,
         diagnostics: declared.diagnostics,
     };
-    let (result, expansion) = elaborate_family(root, file, declared, host, graph.as_deref_mut());
+    let (mut result, expansion) =
+        elaborate_family(root, file, declared, host, graph.as_deref_mut());
+    crate::core_lower::elaborate_core_items(
+        root,
+        file,
+        &mut result.module,
+        &mut result.diagnostics,
+    );
     if let Some(g) = graph {
         match &expansion {
             Some(expansion) => g.commit(&result.module, false, |span| expansion.remap(span)),

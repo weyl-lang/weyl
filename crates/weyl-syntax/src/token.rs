@@ -18,7 +18,7 @@ pub enum TokenKind {
     Newline,
     Comment,
 
-    // --- 12 statement-leading keywords ---
+    // --- Statement-leading keywords ---
     KwModel,
     KwUnits,
     KwGiven,
@@ -31,6 +31,11 @@ pub enum TokenKind {
     KwEstimate,
     KwCompare,
     KwTheorem,
+    KwTheory,
+    KwRule,
+    KwTransform,
+    KwDerive,
+    KwRealize,
 
     // --- Derivation phrase auxiliaries ---
     KwFor,
@@ -97,8 +102,18 @@ pub enum TokenKind {
     Colon,
     /// `,`
     Comma,
-    /// `;`, separating the layers of an LU circuit.
+    /// `;`, separating the layers of an LU circuit or diagrammatic sequential composition.
     Semicolon,
+    /// `⨟`, Unicode diagrammatic sequential composition sugar for `;`.
+    DiagComp,
+    /// `⇝` or `~>` or `\leadsto`, directed rewrite rule arrow.
+    RewriteArrow,
+    /// `↭` or `<~>`, bidirectional rewrite rule arrow.
+    BiRewriteArrow,
+    /// `⇒` or `=>` or `\Rightarrow`, lambda/realization mapping arrow.
+    FatArrow,
+    /// `@`, grade/annotation introducer (`@ exact`, `@ assumed "..."`).
+    AtSign,
     /// `.`
     Dot,
     /// `=`
@@ -165,7 +180,7 @@ impl TokenKind {
         matches!(self, Self::Whitespace | Self::Newline | Self::Comment)
     }
 
-    /// True if this token is one of the 12 statement-leading verbs.
+    /// True if this token is one of the statement-leading verbs.
     pub const fn is_stmt_keyword(self) -> bool {
         matches!(
             self,
@@ -181,6 +196,11 @@ impl TokenKind {
                 | Self::KwEstimate
                 | Self::KwCompare
                 | Self::KwTheorem
+                | Self::KwTheory
+                | Self::KwRule
+                | Self::KwTransform
+                | Self::KwDerive
+                | Self::KwRealize
         )
     }
 
@@ -228,6 +248,10 @@ impl TokenKind {
             Self::Cohomologous => Some("~"),
             Self::NotSimilar => Some("≁"),
             Self::Semicolon => Some(";"),
+            Self::DiagComp => Some("⨟"),
+            Self::RewriteArrow => Some("⇝"),
+            Self::BiRewriteArrow => Some("↭"),
+            Self::FatArrow => Some("⇒"),
             Self::Cross => Some("×"),
             Self::Cdot => Some("·"),
             Self::Le => Some("≤"),
@@ -238,6 +262,37 @@ impl TokenKind {
             Self::BiArrow => Some("↔"),
             Self::Arrow => Some("→"),
             Self::Mapsto => Some("↦"),
+            _ => None,
+        }
+    }
+
+    /// Return the unambiguous ASCII spelling for operator tokens (bidirectional inverse of `canonical_symbol`).
+    pub const fn ascii_symbol(self) -> Option<&'static str> {
+        match self {
+            Self::ColonEq => Some(":="),
+            Self::Sum => Some("\\sum"),
+            Self::Prod => Some("\\prod"),
+            Self::Dagger => Some("\\dagger"),
+            Self::Tensor => Some("\\otimes"),
+            Self::DirectSum => Some("\\oplus"),
+            Self::BoxTimes => Some("\\boxtimes"),
+            Self::Act => Some("\\triangleright"),
+            Self::RBracketPlus => Some("]_+"),
+            Self::Approx => Some("~="),
+            Self::Semicolon | Self::DiagComp => Some(";"),
+            Self::RewriteArrow => Some("~>"),
+            Self::BiRewriteArrow => Some("<~>"),
+            Self::FatArrow => Some("=>"),
+            Self::Minus => Some("-"),
+            Self::Cdot => Some("\\cdot"),
+            Self::Le => Some("<="),
+            Self::Ge => Some(">="),
+            Self::ElemOf => Some("\\in"),
+            Self::NotElemOf => Some("\\notin"),
+            Self::Contains => Some("\\ni"),
+            Self::BiArrow => Some("<->"),
+            Self::Arrow => Some("->"),
+            Self::Mapsto => Some("|->"),
             _ => None,
         }
     }
@@ -257,6 +312,11 @@ impl TokenKind {
             "estimate" => Self::KwEstimate,
             "compare" => Self::KwCompare,
             "theorem" => Self::KwTheorem,
+            "theory" => Self::KwTheory,
+            "rule" => Self::KwRule,
+            "transform" => Self::KwTransform,
+            "derive" => Self::KwDerive,
+            "realize" => Self::KwRealize,
             "for" => Self::KwFor,
             "in" => Self::KwIn,
             "on" => Self::KwOn,

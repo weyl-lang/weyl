@@ -18,6 +18,7 @@ pub mod sched_eval;
 pub mod string_net_model;
 pub mod sw_observables;
 pub mod sw_pass;
+pub mod symtft;
 pub mod tensor_model;
 
 pub use driver::{CheckOutput, CompileSession, PipelineReport, PlanOverrides};

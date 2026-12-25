@@ -326,6 +326,9 @@ pub(crate) fn part_amplitude(coeff: &Rational, imaginary: bool) -> CRational {
 /// Complete typed HIR module.
 #[derive(Debug, Default, Clone)]
 pub struct HirModule {
+    /// Unified Core Weyl module lowered from explicit `theory`/`rule`/`transform`/`derive`/`realize`
+    /// items plus synthesized projections of declared surface models.
+    pub core: weyl_core::CoreModule,
     pub spaces: std::collections::BTreeMap<SmolStr, weyl_types::space::FiniteSpace>,
     /// Finite-group operators, claims and their normal-form checks.
     pub gauge: Option<std::sync::Arc<weyl_models::gauge_model::GaugeProgram>>,

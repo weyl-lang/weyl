@@ -7,6 +7,7 @@
 //! normal-form checker that also gates externally proposed rewrites
 //! ([`SirRewriter::accept_candidate`]).
 
+pub mod core_rewrite;
 pub mod egraph;
 pub mod proof;
 

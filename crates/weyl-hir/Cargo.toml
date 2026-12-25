@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+weyl-core = { path = "../weyl-core" }
 weyl-sir = { path = "../weyl-sir" }
 weyl-models = { path = "../weyl-models" }
 indexmap.workspace = true

@@ -1,0 +1,116 @@
+model  SymTFT Drinfeld center condensation, Kramers-Wannier duality, and Ising lattice realization
+
+given  Λ : ring of 6 sites
+given  σ : qubit on vertices(Λ)
+define H_Ising ≔ − Σ_i σᶻ_i σᶻ_{i+1} − Σ_i σˣ_i
+claim  H_Ising : Hermitian
+
+theory Z_Vec_Z2 {
+    carrier drinfeld(Z2)
+    obj 1, e, m, f
+    gen fuse_e : e * e → I unitary
+    gen fuse_m : m * m → I unitary
+    gen line_e : e → e Hermitian unitary
+    gen line_m : m → m Hermitian unitary
+}
+
+theory Bdy_Dirichlet {
+    obj 1, eta
+    gen op_order : eta → eta Hermitian unitary
+    gen op_disorder : eta → eta Hermitian unitary
+    gen op_ham : eta → eta Hermitian
+    def H_bdy ≔ op_order + op_disorder
+}
+
+theory Bdy_Neumann {
+    obj 1, eta_hat
+    gen dual_order : eta_hat → eta_hat Hermitian unitary
+    gen dual_disorder : eta_hat → eta_hat Hermitian unitary
+}
+
+theory D_omega_Z2 {
+    carrier drinfeld_twisted(Z2, 1)
+    obj 1, s, sbar, b
+    gen line_b : b → b Hermitian unitary
+}
+
+theory Bdy_DS {
+    obj 1, anom_eta
+}
+
+theory D_S3 {
+    carrier drinfeld(S3)
+    obj A, B, C, D, E, F, G, H
+}
+
+theory Bdy_Vec_S3 {
+    obj 1, g_defect
+}
+
+theory Bdy_Rep_S3 {
+    obj 1, sign_rep, two_rep
+}
+
+theory IsingLattice {
+    obj Q
+    gen sigma.x[i] : Q → Q Hermitian unitary
+    gen sigma.z[i] : Q → Q Hermitian unitary
+    gen ZZ : Q → Q Hermitian unitary
+    gen X : Q → Q Hermitian unitary
+    rule kw_self_dual : X + ZZ ⇝ ZZ + X @ exact
+}
+
+realize Condense_e_Map : Z_Vec_Z2 → Bdy_Dirichlet {
+    obj e ⇒ I
+    obj m ⇒ eta
+    gen line_e ⇒ id(I)
+    gen line_m ⇒ op_disorder
+}
+
+realize KW_Map : Bdy_Dirichlet → Bdy_Neumann {
+    obj eta ⇒ eta_hat
+    gen op_order ⇒ dual_disorder
+    gen op_disorder ⇒ dual_order
+}
+
+realize IsingRealization : Bdy_Dirichlet → IsingLattice {
+    obj eta ⇒ Q
+    gen op_order ⇒ ZZ
+    gen op_disorder ⇒ X
+}
+
+realize IsingDualRealization : Bdy_Neumann → IsingLattice {
+    obj eta_hat ⇒ Q
+    gen dual_order ⇒ ZZ
+    gen dual_disorder ⇒ X
+}
+
+realize IsingSurfaceBridge : Bdy_Dirichlet → SurfaceModel {
+    obj eta ⇒ Hilbert
+    gen op_ham ⇒ H_Ising
+}
+
+transform Condense_e : Z_Vec_Z2 → Bdy_Dirichlet = condense {1, e}
+transform Condense_m : Z_Vec_Z2 → Bdy_Neumann = condense {1, m}
+transform EM_Auto : Z_Vec_Z2 → Z_Vec_Z2 = dual EM
+transform DS_Dirichlet : D_omega_Z2 → Bdy_DS = condense {1, b}
+transform DS_Anomalous_Neumann : D_omega_Z2 → Bdy_DS = condense {1, s}
+transform S3_Electric : D_S3 → Bdy_Vec_S3 = condense {A_Vec}
+transform S3_Magnetic : D_S3 → Bdy_Rep_S3 = condense {A_Rep}
+
+derive condense_electric_line in Z_Vec_Z2 from line_e ; line_e {
+    transform(Condense_e)
+    normalize(monoidal)
+    extract(min_size)
+}
+
+derive kw_ising_duality in Bdy_Dirichlet from H_bdy {
+    realize(KW_Map)
+    realize(IsingDualRealization)
+    saturate(kw_self_dual, limit = 10, nodes = 1000)
+    extract(min_size)
+}
+
+derive pauli_canonical_check in IsingLattice from sigma.x[0] ; sigma.x[0] {
+    normalize(canonical)
+}

@@ -2440,13 +2440,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "weyl-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "smol_str",
+ "weyl-canonical",
+ "weyl-num",
+ "weyl-types",
+]
+
+[[package]]
 name = "weyl-egraph"
 version = "0.1.0"
 dependencies = [
  "egg",
  "serde",
+ "serde_json",
  "smol_str",
  "weyl-canonical",
+ "weyl-core",
  "weyl-hir",
  "weyl-num",
  "weyl-sir",
@@ -2502,6 +2515,7 @@ dependencies = [
  "smallvec",
  "smol_str",
  "weyl-canonical",
+ "weyl-core",
  "weyl-group",
  "weyl-models",
  "weyl-num",
@@ -2704,6 +2718,7 @@ dependencies = [
  "tokio",
  "weyl-canonical",
  "weyl-cas",
+ "weyl-core",
  "weyl-egraph",
  "weyl-ffi",
  "weyl-group",

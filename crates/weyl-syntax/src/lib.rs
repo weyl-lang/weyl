@@ -23,7 +23,7 @@ pub use diag::{
     ClaimCause, ClaimDecision, ClaimFailure, DiagCode, DiagLabel, Diagnostic, ReasoningStep,
     Severity,
 };
-pub use fmt::format_cst;
+pub use fmt::{FormatMode, format_cst, format_cst_with_mode};
 pub use lexer::{LexToken, lex};
 pub use parser::{Parse, parse};
 pub use sha256::sha256_hex;

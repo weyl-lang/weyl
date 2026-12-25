@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
 pub mod claim;
+pub mod core;
 pub mod statement;
 pub mod term;
 

@@ -2,6 +2,7 @@
 //! two-pass type-guided `CST → HIR` elaboration and `HIR → SIR` lowering.
 
 pub use weyl_sir::{arena, lattice, sir};
+pub mod core_lower;
 pub mod elaborate;
 pub mod expand_model;
 #[cfg(test)]

@@ -11,7 +11,7 @@ use weyl_hir::{
 };
 use weyl_mcp::{CompilerObligation, SessionBudget, TelemetryRecord};
 use weyl_oracle::{InconclusiveCause, Verdict};
-use weyl_syntax::{Diagnostic, FileId, Parse, SourceMap, format_cst, parse};
+use weyl_syntax::{Diagnostic, FileId, FormatMode, Parse, SourceMap, format_cst_with_mode, parse};
 use weyl_tir::TirKernel;
 
 use crate::pass::{CriticalSlice, Estimate, HeuristicScheduler, NamedSeries, PassCx};
@@ -187,6 +187,12 @@ pub struct PipelineReport {
     pub data_comparisons: Vec<crate::data_compare::DataComparison>,
     pub inferences: Vec<crate::data_compare::Inference>,
     pub model_comparisons: Vec<crate::data_compare::ModelComparison>,
+    /// Executed Core Weyl programmable derivation traces.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub core_derivations: Vec<weyl_core::DerivationTrace>,
+    /// Exact SymTFT condensation & duality analyses.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub symtft_analyses: Vec<crate::symtft::SymTftAnalysis>,
     /// What the built-in scheduler would do about each verdict the data left undecided.
     pub next_steps: Vec<crate::budget::NextStep>,
     /// The sources of error of every result that is not exact.
@@ -269,8 +275,13 @@ impl CompileSession {
 
     /// Canonical Unicode lossless formatting (`weylc fmt`).
     pub fn format(&self) -> String {
+        self.format_with_mode(FormatMode::Unicode)
+    }
+
+    /// Bidirectional lossless formatting (`weylc fmt` / `weylc fmt --ascii`).
+    pub fn format_with_mode(&self, mode: FormatMode) -> String {
         let parsed = self.parse();
-        format_cst(&parsed.syntax())
+        format_cst_with_mode(&parsed.syntax(), mode)
     }
 
     /// Stage 2: two-pass CST → HIR elaboration and physical type checking.
@@ -401,6 +412,30 @@ impl CompileSession {
                 topo.description,
                 anyons.join(", ")
             );
+        }
+        if !checked.hir.core.theories.is_empty() {
+            let _ = writeln!(out, "\n-- core theories");
+            for (tname, theory) in &checked.hir.core.theories {
+                let _ = writeln!(
+                    out,
+                    "theory {tname}: {} object(s), {} generator(s), {} rule(s), {} derive(s)",
+                    theory.objects.len(),
+                    theory.generators.len(),
+                    theory.rules.len(),
+                    theory.derives.len()
+                );
+            }
+            for real in &checked.hir.core.global_realizations {
+                let _ = writeln!(
+                    out,
+                    "realize {} : {} -> {} ({} object map(s), {} generator map(s))",
+                    real.name,
+                    real.source_theory,
+                    real.target_theory,
+                    real.obj_map.len(),
+                    real.gen_map.len()
+                );
+            }
         }
         let mut sources: Vec<(Vec<weyl_types::BudgetEntry>, Vec<&str>)> = Vec::new();
         for (name, typed) in &checked.hir.types.named_types {
@@ -578,6 +613,34 @@ impl CompileSession {
                 series.mark_coverage(None);
             }
         }
+        let symtft_analyses = crate::symtft::analyze_core_module(&cx.hir.core);
+        let transform_gate: BTreeMap<smol_str::SmolStr, Result<(), String>> = symtft_analyses
+            .iter()
+            .map(|a| {
+                let verdict = if a.admissible {
+                    Ok(())
+                } else {
+                    Err(a.detail.clone())
+                };
+                (smol_str::SmolStr::from(a.transform.as_str()), verdict)
+            })
+            .collect();
+        let mut core_derivations = Vec::with_capacity(cx.hir.core.global_derives.len());
+        for derive in &cx.hir.core.global_derives {
+            match weyl_egraph::core_rewrite::execute_derive_with_gate(
+                &cx.hir.core,
+                derive,
+                &transform_gate,
+            ) {
+                Ok(trace) => core_derivations.push(trace),
+                Err(msg) => {
+                    return Err(vec![Diagnostic::error(
+                        weyl_syntax::DiagCode::E0201,
+                        format!("core derivation `{}` failed: {msg}", derive.name),
+                    )]);
+                }
+            }
+        }
         Ok(PipelineReport {
             budget,
             next_steps,
@@ -598,6 +661,8 @@ impl CompileSession {
             data_comparisons: cx.data_comparisons,
             inferences: cx.inferences,
             model_comparisons: cx.model_comparisons,
+            core_derivations,
+            symtft_analyses,
         })
     }
 

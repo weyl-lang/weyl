@@ -188,6 +188,8 @@ pub fn lex(src: &str) -> Vec<LexToken<'_>> {
                 "\\leftrightarrow" => Some(TokenKind::BiArrow),
                 "\\to" | "\\rightarrow" => Some(TokenKind::Arrow),
                 "\\mapsto" => Some(TokenKind::Mapsto),
+                "\\leadsto" => Some(TokenKind::RewriteArrow),
+                "\\Rightarrow" => Some(TokenKind::FatArrow),
                 "\\approx" => Some(TokenKind::Approx),
                 "\\cdot" => Some(TokenKind::Cdot),
                 "\\le" | "\\leq" => Some(TokenKind::Le),
@@ -213,12 +215,18 @@ pub fn lex(src: &str) -> Vec<LexToken<'_>> {
             Some((3, TokenKind::RBracketPlus, TokenForm::AsciiFallback))
         } else if rest.starts_with(":=") {
             Some((2, TokenKind::ColonEq, TokenForm::AsciiFallback))
+        } else if rest.starts_with("<~>") {
+            Some((3, TokenKind::BiRewriteArrow, TokenForm::AsciiFallback))
         } else if rest.starts_with("<->") {
             Some((3, TokenKind::BiArrow, TokenForm::AsciiFallback))
         } else if rest.starts_with("|->") {
             Some((3, TokenKind::Mapsto, TokenForm::AsciiFallback))
         } else if rest.starts_with("->") {
             Some((2, TokenKind::Arrow, TokenForm::AsciiFallback))
+        } else if rest.starts_with("~>") {
+            Some((2, TokenKind::RewriteArrow, TokenForm::AsciiFallback))
+        } else if rest.starts_with("=>") {
+            Some((2, TokenKind::FatArrow, TokenForm::AsciiFallback))
         } else if rest.starts_with("~=") {
             Some((2, TokenKind::Approx, TokenForm::AsciiFallback))
         } else if rest.starts_with("<=") {
@@ -263,6 +271,11 @@ pub fn lex(src: &str) -> Vec<LexToken<'_>> {
             ':' => Some((TokenKind::Colon, TokenForm::Canonical)),
             ',' => Some((TokenKind::Comma, TokenForm::Canonical)),
             ';' => Some((TokenKind::Semicolon, TokenForm::Canonical)),
+            '⨟' => Some((TokenKind::DiagComp, TokenForm::Canonical)),
+            '⇝' => Some((TokenKind::RewriteArrow, TokenForm::Canonical)),
+            '↭' => Some((TokenKind::BiRewriteArrow, TokenForm::Canonical)),
+            '⇒' => Some((TokenKind::FatArrow, TokenForm::Canonical)),
+            '@' => Some((TokenKind::AtSign, TokenForm::Canonical)),
             '≁' => Some((TokenKind::NotSimilar, TokenForm::Canonical)),
             '.' => Some((TokenKind::Dot, TokenForm::Canonical)),
             '=' => Some((TokenKind::Eq, TokenForm::Canonical)),

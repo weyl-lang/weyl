@@ -22,6 +22,7 @@ struct Cli {
 pub(crate) enum EmitIr {
     Lean,
     Cst,
+    Core,
     Hir,
     Sir,
     Tir,
@@ -58,10 +59,13 @@ enum Commands {
         #[arg(long)]
         watch: bool,
     },
-    /// Lossless canonical Unicode formatter.
+    /// Lossless bidirectional formatter (Unicode by default, or ASCII with `--ascii`).
     Fmt {
         #[arg(long)]
         check: bool,
+        /// Render in unambiguous ASCII Core syntax instead of canonical Unicode.
+        #[arg(long)]
+        ascii: bool,
         file: PathBuf,
     },
     /// Print the intermediate representation at the chosen pipeline stage.
@@ -252,7 +256,7 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
             tolerance,
         } => cli::sdp(file, output, solve, csdp, tolerance),
         Commands::Check { file, json, watch } => cli::check(file, json, watch),
-        Commands::Fmt { check, file } => cli::fmt(check, file),
+        Commands::Fmt { check, ascii, file } => cli::fmt(check, ascii, file),
         Commands::DumpIr { emit, order, file } => cli::dump_ir(emit, order, file),
         Commands::Explain { file, expand } => cli::explain(file, expand),
         Commands::Run {

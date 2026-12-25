@@ -62,9 +62,14 @@ pub fn check(file: PathBuf, json: bool, watch: bool) -> anyhow::Result<ExitCode>
     Ok(report_check(&session, &file, &out, json))
 }
 
-pub fn fmt(check: bool, file: PathBuf) -> anyhow::Result<ExitCode> {
+pub fn fmt(check: bool, ascii: bool, file: PathBuf) -> anyhow::Result<ExitCode> {
     let session = CompileSession::from_file(&file)?;
-    let formatted = session.format();
+    let mode = if ascii {
+        weyl_syntax::FormatMode::Ascii
+    } else {
+        weyl_syntax::FormatMode::Unicode
+    };
+    let formatted = session.format_with_mode(mode);
     if check {
         if formatted == session.source_text() {
             println!("ok: `{}` is canonically formatted", file.display());
@@ -87,6 +92,20 @@ pub fn dump_ir(emit: EmitIr, order: Option<u32>, file: PathBuf) -> anyhow::Resul
         EmitIr::Cst => {
             let parsed = session.parse();
             print!("{}", parsed.syntax().dump_tree());
+            Ok(ExitCode::SUCCESS)
+        }
+        EmitIr::Core => {
+            let out = session.check();
+            if out.has_errors() {
+                eprint!("{}", session.render_diagnostics(&out.diagnostics));
+                return Ok(ExitCode::FAILURE);
+            }
+            for theory in out.hir.core.theories.values() {
+                println!(
+                    "{}",
+                    weyl_core::format_theory(theory, weyl_core::FormatStyle::Ascii)
+                );
+            }
             Ok(ExitCode::SUCCESS)
         }
         EmitIr::Hir | EmitIr::Lean => {

@@ -40,8 +40,8 @@ fn crate_layer(name: &str) -> Option<u8> {
         "weyl-canonical" | "weyl-group" | "weyl-topo" => Some(1),
         // Layer 2 · Type system, representation layer & error lattice
         "weyl-types" | "weyl-rep" => Some(2),
-        // Layer 3 · Frontend IR (HIR + SIR)
-        "weyl-hir" | "weyl-models" | "weyl-sir" => Some(3),
+        // Layer 3 · Frontend IR (Core + HIR + SIR)
+        "weyl-core" | "weyl-hir" | "weyl-models" | "weyl-sir" => Some(3),
         // Layer 4 · Symbolic middle-end
         "weyl-cas" | "weyl-series" | "weyl-egraph" => Some(4),
         // Layer 5 · Numerical backend & independent oracle
@@ -59,7 +59,8 @@ fn intra_layer_allowed(from: &str, to: &str) -> bool {
         ("weyl-group", "weyl-canonical")
             | ("weyl-topo", "weyl-canonical")
             | ("weyl-hir", "weyl-models")
-            | ("weyl-hir" | "weyl-models", "weyl-sir")
+            | ("weyl-hir" | "weyl-models", "weyl-core")
+            | ("weyl-hir" | "weyl-models" | "weyl-core", "weyl-sir")
             | ("weyl-topo", "weyl-group")
             | ("weyl-series", "weyl-cas")
             | ("weyl-oracle", "weyl-tir")

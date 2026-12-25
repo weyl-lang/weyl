@@ -33,6 +33,12 @@ pub enum SyntaxKind {
     EstimateStmt,
     CompareStmt,
     TheoremStmt,
+    TheoryStmt,
+    RuleStmt,
+    TransformStmt,
+    DeriveStmt,
+    RealizeStmt,
+    CoreBlock,
     ErrorStmt,
 
     // --- Statement clauses ---

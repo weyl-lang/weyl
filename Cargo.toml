@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/weyl-canonical",
     "crates/weyl-cas",
+    "crates/weyl-core",
     "crates/weyl-egraph",
     "crates/weyl-ffi",
     "crates/weyl-group",
@@ -25,6 +26,7 @@ members = [
 default-members = [
     "crates/weyl-canonical",
     "crates/weyl-cas",
+    "crates/weyl-core",
     "crates/weyl-egraph",
     "crates/weyl-ffi",
     "crates/weyl-group",

@@ -7,8 +7,10 @@ license.workspace = true
 [dependencies]
 egg.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 smol_str.workspace = true
 weyl-canonical = { path = "../weyl-canonical" }
+weyl-core = { path = "../weyl-core" }
 weyl-sir = { path = "../weyl-sir" }
 weyl-num = { path = "../weyl-num" }
 weyl-types = { path = "../weyl-types" }
