@@ -376,7 +376,16 @@ define K ≔ integrate out H₀ in H_eff to O(λ³)
             assert!(hir.items.iter().any(|(_, item)| matches!(item, Item::Expand(d) if d.name == "H_eff" && d.primary_trunc == order)));
             assert_eq!(hir.sw_models.len(), 1);
             let result_type = &hir.types.named_types["H_eff"];
-            assert_eq!(result_type.ty, hir.types.named_types["H"].ty);
+            let src_op = hir.types.named_types["H"].ty.op_in(&hir.interner).unwrap();
+            let eff_op = result_type.ty.op_in(&hir.interner).unwrap();
+            assert_eq!(eff_op.alg, src_op.alg);
+            assert_eq!(
+                eff_op.frame,
+                weyl_types::OpFrame::Effective {
+                    expansion: "H_eff".into(),
+                }
+            );
+            assert_eq!(src_op.frame, weyl_types::OpFrame::Bare);
             assert_eq!(result_type.err.trunc, order);
         }
     }

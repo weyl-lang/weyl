@@ -196,6 +196,9 @@ pub type MixedWord = Tensor<FermiWord, Tensor<BoseWord, SpinWord>>;
 /// An operator on a mixed cluster.
 pub type MixedPoly = Poly<MixedWord>;
 
+/// Perturbative operator series indexed by small-parameter exponent vector.
+pub type SwTermSeries = Vec<(Vec<u8>, Vec<FermiTerm>)>;
+
 /// A fermion model on a finite cluster prepared for a Schrieffer–Wolff expansion:
 /// `H = H₀ + Σ_j x_j V_j + Σ_e x^e V_e` with numeric `H₀`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -246,6 +249,10 @@ pub struct FermiSwModel {
     /// frame of the effective Hamiltonian.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub probes: Vec<(SmolStr, Vec<FermiTerm>)>,
+    /// Observables explicitly dressed via `dress O in H_eff` (including optional small-parameter
+    /// monomial weights `x^e O_e`), transformed with the exact same generator `S` as `H_eff`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dressed_probes: Vec<(SmolStr, SwTermSeries)>,
 }
 
 /// A periodic box of `dims.0 × dims.1` unit cells with `per_cell` sites each. Site
@@ -662,6 +669,10 @@ pub struct EffectiveHamiltonian {
     pub spins: Vec<SpinSite>,
     /// `(exponent vector, operator)` for every monomial of total degree `1..=order`.
     pub terms: Vec<(Vec<u8>, Vec<FermiTerm>)>,
+    /// Observables dressed into this expansion's frame using the exact same generator `S`:
+    /// `observable_name ↦ [(exponent vector, e^S O e^{-S} component)]` for `0 ≤ |e| ≤ order`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dressed: BTreeMap<SmolStr, SwTermSeries>,
     /// The energy transfers of each perturbation under `H₀`, as text.
     pub transfers: Vec<Vec<String>>,
     /// `terms` in a basis of operators invariant under the model's symmetry group.

@@ -433,3 +433,690 @@ derive d in A from f { transform(BadF) }
             .is_err()
     );
 }
+
+#[test]
+fn realize_enforces_source_relation_preservation() {
+    // Counterexample: source theory declares a;b = -b;a, realization maps both a and b to the
+    // same Hermitian unitary generator x (which would derive id = -id, i.e. 1 = -1).
+    let broken = "\
+theory AntiComm {
+    obj H
+    gen a : H -> H Hermitian unitary
+    gen b : H -> H Hermitian unitary
+    rel anticomm : a ; b = scale(-1, b ; a)
+}
+theory SingleGen {
+    obj H
+    gen x : H -> H Hermitian unitary
+}
+realize BadCollapse : AntiComm -> SingleGen {
+    obj H => H
+    gen a => x
+    gen b => x
+}
+";
+    let bad_checked = CompileSession::from_source("bad_collapse.weyl", broken).check();
+    assert!(
+        bad_checked
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("C0307") && d.message.contains("anticomm")),
+        "realization violating a;b = -b;a must be rejected with C0307, got {:?}",
+        bad_checked.diagnostics
+    );
+
+    // Valid realization: target theory satisfies x;y = -y;x, so a => x, b => y preserves anticomm.
+    let preserved = "\
+theory AntiComm {
+    obj H
+    gen a : H -> H Hermitian unitary
+    gen b : H -> H Hermitian unitary
+    rel anticomm : a ; b = scale(-1, b ; a)
+}
+theory PauliPair {
+    obj H
+    gen x : H -> H Hermitian unitary
+    gen y : H -> H Hermitian unitary
+    rel xy_anticomm : x ; y = scale(-1, y ; x)
+}
+realize GoodEmbed : AntiComm -> PauliPair {
+    obj H => H
+    gen a => x
+    gen b => y
+}
+";
+    let good_checked = CompileSession::from_source("good_embed.weyl", preserved).check();
+    assert!(
+        !good_checked.has_errors(),
+        "valid relation-preserving realization must pass, got {:?}",
+        good_checked.diagnostics
+    );
+}
+
+#[test]
+fn hubbard_dimer_double_occupancy_and_frame_mixing_checks() {
+    let example = include_str!("../../../examples/hubbard_dimer_double_occupancy.weyl");
+    let session =
+        CompileSession::from_source("examples/hubbard_dimer_double_occupancy.weyl", example);
+    let checked = session.check();
+    assert!(
+        !checked.has_errors(),
+        "Hubbard dimer double occupancy benchmark must check cleanly: {:?}",
+        checked.diagnostics
+    );
+    let report = session
+        .run_pipeline()
+        .expect("Hubbard dimer double occupancy benchmark runs cleanly");
+    assert_eq!(report.observables["d2_dressed"].to_string(), "4");
+    assert_eq!(report.observables["d4_dressed"].to_string(), "-48");
+    assert_eq!(report.observables["d2_sq"].to_string(), "4");
+    assert_eq!(report.observables["e2_gs"].to_string(), "-4");
+    assert_eq!(report.observables["e4_gs"].to_string(), "16");
+
+    // Frame mixing rejections: bare H / D cannot be added, multiplied, commuted, or passed
+    // into sw_expectation alongside H_eff without explicit `dress ... in H_eff`.
+    let base = "\
+units  U = 1
+given  Λ : open chain of 2 sites
+given  c↑, c↓ : fermion on vertices(Λ)
+given  U : energy
+given  t : small parameter
+define H₀ ≔ U Σ_i c↑†_i c↑_i c↓†_i c↓_i
+define V  ≔ − t Σ_i (c↑†_i c↑_{i+1} + c↑†_{i+1} c↑_i + c↓†_i c↓_{i+1} + c↓†_{i+1} c↓_i)
+define H  ≔ H₀ + V
+define D  ≔ Σ_i c↑†_i c↑_i c↓†_i c↓_i
+expand H_eff ≔ SW of H around H₀ to O(t⁵)
+expand H_eff2 ≔ SW of H around H₀ to O(t³)
+define D_eff2 ≔ dress D in H_eff2
+";
+    for bad_line in [
+        "define BadAdd ≔ H_eff + H\n",
+        "define BadMul ≔ H_eff D\n",
+        "define BadComm ≔ [H_eff, D]\n",
+        "define BadExp ≔ sw_expectation(D, H_eff, 2)\n",
+        "define BadCrossFrame ≔ sw_expectation(D_eff2, H_eff, 2)\n",
+        "define BadTwoExp ≔ H_eff + H_eff2\n",
+    ] {
+        let src = format!("{base}{bad_line}");
+        let res = CompileSession::from_source("bad_frame.weyl", &src).check();
+        assert!(
+            res.diagnostics.iter().any(|d| d.code == DiagCode::E0305),
+            "expected E0305 frame mismatch for `{bad_line}`, got {:?}",
+            res.diagnostics
+        );
+    }
+}
+
+#[test]
+fn cascaded_expansion_substitution_detects_negative_power() {
+    use smol_str::SmolStr;
+    use std::collections::BTreeMap;
+    use weyl_hir::TheoryMorphism;
+    use weyl_types::{EpiKind, EpiMethod, EpiSource, Err, ScaleLaw, Trunc};
+
+    let stage1 = Err {
+        trunc: Trunc::box_trunc(&[("t", 5)]),
+        epi: EpiKind::from_source(
+            EpiSource::External("finite-cluster".into()),
+            EpiMethod::ConservativeBound,
+        ),
+    };
+    let stage2_trunc = Trunc::box_trunc(&[("eps2", 3)]);
+    let sw = TheoryMorphism::SchriefferWolff {
+        target: weyl_hir::ExprId::from_raw(0),
+        around: weyl_hir::ExprId::from_raw(1),
+        trunc: stage2_trunc.clone(),
+        alt_trunc: None,
+        sector: None,
+    };
+    // Stage 1 derived J ~ 4 t²/U; Stage 2 expands in eps2 = h / J => h · t^{-2}.
+    let subs = vec![
+        ScaleLaw {
+            var: SmolStr::new("eps2"),
+            exponents: BTreeMap::from([(SmolStr::new("h"), 1), (SmolStr::new("J"), -1)]),
+        },
+        ScaleLaw {
+            var: SmolStr::new("J"),
+            exponents: BTreeMap::from([(SmolStr::new("t"), 2)]),
+        },
+    ];
+    let neg = sw
+        .compose_with_substitution(&stage1, &stage2_trunc, &subs, &[])
+        .expect_err("substituting J ~ t² into h/J must reject negative power t^{-2}");
+    assert_eq!(neg.singular_var, "t");
+    assert_eq!(neg.power, -2);
+
+    // With explicit joint power counting h ~ t³ (so eps2 = h/J ~ t¹), composition succeeds
+    // and preserves both Trunc (O(t³)) and EpiKind in the product structure.
+    let joint = vec![ScaleLaw {
+        var: SmolStr::new("h"),
+        exponents: BTreeMap::from([(SmolStr::new("t"), 3)]),
+    }];
+    let composed = sw
+        .compose_with_substitution(&stage1, &stage2_trunc, &subs, &joint)
+        .expect("explicit joint scaling h ~ t³ resolves negative power");
+    assert_eq!(composed.trunc, Trunc::box_trunc(&[("t", 3)]));
+    assert_eq!(composed.epi, stage1.epi);
+}
+
+#[test]
+fn double_semion_czx_anomaly_pullback_and_equivariant_anchors() {
+    use smol_str::SmolStr;
+    use std::collections::BTreeMap;
+    use weyl_group::group::FinGroup;
+    use weyl_hir::{
+        DiagnosticEvidence, IrFieldTerm, OperatorAnchor, SupportClass, SymmetryGenKind,
+        SymmetryHom, TheoryMorphism,
+    };
+    use weyl_types::{BudgetStanding, EpiKind, EpiMethod, EpiSource, Err, Herm, RatExp};
+
+    let z2 = FinGroup::cyclic(2);
+    let z4 = FinGroup::cyclic(4);
+    let scaling_err = Err::epistemic(EpiKind::from_source(
+        EpiSource::ScalingLimit,
+        EpiMethod::ConservativeBound,
+    ));
+
+    // 1. CZX / Double Semion nontrivial ω ∈ H³(Z₂, U(1)) with φ = id : Z₂ → Z₂ (Exact premise).
+    let pb_exact =
+        weylc::symtft::evaluate_anomaly_pullback(&z2, &z2, &[0, 1], &[1], 3, false, Err::exact())
+            .expect("exact Z2 pullback");
+    assert_eq!(pb_exact.uv_pullback_class, vec![1]);
+    assert!(pb_exact.obstructs_uv_gapped_unique_gs());
+    assert!(pb_exact.conclusion_grade().is_exact());
+
+    // 2. Same nontrivial pullback under a ScalingLimit premise: conclusion inherits ScalingLimit!
+    let pb_scaling = weylc::symtft::evaluate_anomaly_pullback(
+        &z2,
+        &z2,
+        &[0, 1],
+        &[1],
+        3,
+        false,
+        scaling_err.clone(),
+    )
+    .expect("scaling-limit Z2 pullback");
+    assert!(pb_scaling.obstructs_uv_gapped_unique_gs());
+    assert!(
+        pb_scaling
+            .conclusion_grade()
+            .epi
+            .sources
+            .contains(&EpiSource::ScalingLimit)
+    );
+
+    // 3. Symmetry extension φ : Z₄ → Z₂ (x ↦ x mod 2) trivializes the CZX 3-cocycle: φ*ω = 0!
+    let pb_triv = weylc::symtft::evaluate_anomaly_pullback(
+        &z4,
+        &z2,
+        &[0, 1, 0, 1],
+        &[1],
+        3,
+        false,
+        Err::exact(),
+    )
+    .expect("Z4 -> Z2 pullback");
+    assert_eq!(pb_triv.uv_pullback_class, vec![0]);
+    assert!(!pb_triv.obstructs_uv_gapped_unique_gs());
+
+    // 4. Emergent IR Z₂ anomaly (φ : Z₂ → Z₂ trivial map x ↦ 0, emergent_in_ir = true)
+    //    cannot constrain the full UV spectrum.
+    let pb_emergent =
+        weylc::symtft::evaluate_anomaly_pullback(&z2, &z2, &[0, 0], &[1], 3, true, Err::exact())
+            .expect("emergent IR pullback");
+    assert_eq!(pb_emergent.uv_pullback_class, vec![0]);
+    assert!(!pb_emergent.obstructs_uv_gapped_unique_gs());
+
+    // 5. Equivariant anchors along φ (including lattice translation T_x mapping staggered
+    //    magnetization to IR internal chiral Z₂), gauge-invariance gate, and Diagnostic fit.
+    let hom = SymmetryHom {
+        uv_group: SmolStr::new("Z2 x T_x x TimeRev"),
+        ir_group: SmolStr::new("Z2_int x Z2_chiral x TimeRev"),
+        uv_generators: BTreeMap::from([
+            (SmolStr::new("g_Z2"), SymmetryGenKind::Internal),
+            (
+                SmolStr::new("T_x"),
+                SymmetryGenKind::LatticeTranslation {
+                    axis: SmolStr::new("x"),
+                },
+            ),
+            (SmolStr::new("Theta"), SymmetryGenKind::AntiUnitary),
+        ]),
+        ir_generators: BTreeMap::from([
+            (SmolStr::new("g_Z2"), SymmetryGenKind::Internal),
+            (SmolStr::new("chiral"), SymmetryGenKind::Internal),
+            (SmolStr::new("Theta"), SymmetryGenKind::AntiUnitary),
+        ]),
+        generator_images: BTreeMap::from([
+            (SmolStr::new("g_Z2"), Some(SmolStr::new("g_Z2"))),
+            (SmolStr::new("T_x"), Some(SmolStr::new("chiral"))),
+            (SmolStr::new("Theta"), Some(SmolStr::new("Theta"))),
+        ]),
+        emergent_ir_generators: vec![SmolStr::new("U1_emergent")],
+    };
+    let morphism = TheoryMorphism::ScalingLimit {
+        model: SmolStr::new("CZX_Boundary"),
+        theorem: None,
+    };
+
+    // Staggered magnetization (-1)^i S_i^z (T_x = -1, g_Z2 = -1, Theta = -1) maps to a multi-term
+    // IR expansion n^z + ∂_x² n^z: passes equivariant anchor veto!
+    let staggered_anchor = OperatorAnchor {
+        uv_name: SmolStr::new("N_z_staggered"),
+        gauge_invariant: true,
+        uv_charges: BTreeMap::from([
+            (SmolStr::new("g_Z2"), -1),
+            (SmolStr::new("T_x"), -1),
+            (SmolStr::new("Theta"), -1),
+        ]),
+        support: SupportClass::Local,
+        herm: Herm::Herm,
+        ir_expansion: vec![
+            IrFieldTerm {
+                name: SmolStr::new("n_z"),
+                ir_charges: BTreeMap::from([
+                    (SmolStr::new("g_Z2"), -1),
+                    (SmolStr::new("chiral"), -1),
+                    (SmolStr::new("Theta"), -1),
+                ]),
+                support: SupportClass::Local,
+                herm: Herm::Herm,
+                scaling_dim: Some(RatExp::new(1, 2)),
+            },
+            IrFieldTerm {
+                name: SmolStr::new("d2_n_z"),
+                ir_charges: BTreeMap::from([
+                    (SmolStr::new("g_Z2"), -1),
+                    (SmolStr::new("chiral"), -1),
+                    (SmolStr::new("Theta"), -1),
+                ]),
+                support: SupportClass::Local,
+                herm: Herm::Herm,
+                scaling_dim: Some(RatExp::new(5, 2)),
+            },
+        ],
+    };
+    assert!(
+        morphism
+            .validate_anchors(&hom, std::slice::from_ref(&staggered_anchor))
+            .is_ok()
+    );
+
+    // Uniform magnetization (T_x = +1) anchored to staggered IR field n_z (chiral = -1) is vetoed.
+    let mut bad_uniform = staggered_anchor.clone();
+    bad_uniform.uv_name = SmolStr::new("M_z_uniform");
+    bad_uniform.uv_charges.insert(SmolStr::new("T_x"), 1);
+    let uniform_errs = morphism
+        .validate_anchors(&hom, &[bad_uniform])
+        .expect_err("uniform magnetization must fail T_x -> chiral equivariance");
+    assert!(uniform_errs[0].contains("T_x"));
+
+    // Non-gauge-invariant operator is rejected at the admission gate.
+    let mut non_gauge = staggered_anchor;
+    non_gauge.uv_name = SmolStr::new("bare_gauge_link");
+    non_gauge.gauge_invariant = false;
+    let gauge_errs = morphism
+        .validate_anchors(&hom, &[non_gauge])
+        .expect_err("non-gauge-invariant operator must be rejected at gate");
+    assert!(gauge_errs[0].contains("gauge-invariant"));
+
+    // Passing anchors + attaching numerical fit NEVER clears ScalingLimit; fit is Diagnostic only.
+    let (grade, budget) = morphism.diagnostic_budget(
+        &Err::exact(),
+        false,
+        &[DiagnosticEvidence {
+            label: SmolStr::new("ED finite-size fit L=16"),
+            residual: 2.5e-3,
+        }],
+    );
+    assert!(grade.epi.sources.contains(&EpiSource::ScalingLimit));
+    assert!(budget.iter().any(
+        |b| matches!(b.standing, BudgetStanding::Diagnostic(r) if (r - 2.5e-3).abs() < 1e-12)
+    ));
+}
+
+#[test]
+fn codex_regressions_for_substitution_skolem_and_spin_doublet_guards() {
+    use smol_str::SmolStr;
+    use std::collections::BTreeMap;
+    use weyl_hir::TheoryMorphism;
+    use weyl_types::{Err, ScaleLaw, Trunc};
+
+    let sw = TheoryMorphism::SchriefferWolff {
+        target: weyl_hir::ExprId::from_raw(0),
+        around: weyl_hir::ExprId::from_raw(1),
+        trunc: Trunc::exact(),
+        alt_trunc: None,
+        sector: None,
+    };
+
+    // 1. Multivariate total_trunc must NOT be discarded during substitution.
+    let total_stage1 = Err::perturbative(Trunc::total_trunc(&["t", "h"], 3));
+    let kept = sw
+        .compose_with_substitution(&total_stage1, &Trunc::exact(), &[], &[])
+        .expect("exact stage2 keeps stage1 total_trunc");
+    assert!(!kept.trunc.is_exact());
+    assert_eq!(kept.trunc, Trunc::total_trunc(&["t", "h"], 3));
+
+    // 2. Order-1 substituted parameter (eps = h/J, J ~ t², h ~ t² => eps ~ t^0) must be rejected.
+    let subs_o1 = vec![
+        ScaleLaw {
+            var: SmolStr::new("eps"),
+            exponents: BTreeMap::from([(SmolStr::new("h"), 1), (SmolStr::new("J"), -1)]),
+        },
+        ScaleLaw {
+            var: SmolStr::new("J"),
+            exponents: BTreeMap::from([(SmolStr::new("t"), 2)]),
+        },
+    ];
+    let joint_o1 = vec![ScaleLaw {
+        var: SmolStr::new("h"),
+        exponents: BTreeMap::from([(SmolStr::new("t"), 2)]),
+    }];
+    let o1_err = sw
+        .compose_with_substitution(
+            &Err::perturbative(Trunc::box_trunc(&[("t", 5)])),
+            &Trunc::box_trunc(&[("eps", 3)]),
+            &subs_o1,
+            &joint_o1,
+        )
+        .expect_err("order-1 substituted parameter must not be silently dropped");
+    assert_eq!(o1_err.power, 0);
+
+    // 3. Long substitution chain (>8 steps) ending in t^{-1} must still be caught, and cycles rejected.
+    let mut long_chain = Vec::new();
+    for k in 0..10 {
+        let next = if k == 9 {
+            BTreeMap::from([(SmolStr::new("t"), -1)])
+        } else {
+            BTreeMap::from([(SmolStr::new(format!("p{}", k + 1)), 1)])
+        };
+        long_chain.push(ScaleLaw {
+            var: SmolStr::new(format!("p{k}")),
+            exponents: next,
+        });
+    }
+    let deep_err = sw
+        .compose_with_substitution(
+            &Err::perturbative(Trunc::box_trunc(&[("t", 4)])),
+            &Trunc::box_trunc(&[("p0", 2)]),
+            &long_chain,
+            &[],
+        )
+        .expect_err("10-step chain ending in t^{-1} must still detect negative power");
+    assert_eq!(deep_err.singular_var, "t");
+    assert_eq!(deep_err.power, -1);
+
+    let cycle = vec![
+        ScaleLaw {
+            var: SmolStr::new("a"),
+            exponents: BTreeMap::from([(SmolStr::new("b"), 1)]),
+        },
+        ScaleLaw {
+            var: SmolStr::new("b"),
+            exponents: BTreeMap::from([(SmolStr::new("a"), 1)]),
+        },
+    ];
+    assert!(
+        sw.compose_with_substitution(
+            &Err::perturbative(Trunc::box_trunc(&[("t", 4)])),
+            &Trunc::box_trunc(&[("a", 2)]),
+            &cycle,
+            &[],
+        )
+        .is_err()
+    );
+
+    // 4. Quantified realization parameter `x` must NOT capture a Hermitian target generator `x`,
+    //    and a law parameter `x` must shadow a theory `def x` instead of substituting `def x`.
+    let skolem_capture = "\
+theory Src {
+    obj H
+    rule all_herm(x : H -> H) : adj(x) ~> x @ exact
+}
+theory Dst {
+    obj H
+    gen x : H -> H Hermitian
+}
+realize BadSkolem : Src -> Dst {
+    obj H => H
+}
+";
+    let cap_res = CompileSession::from_source("skolem_capture.weyl", skolem_capture).check();
+    assert!(
+        cap_res
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("C0307")),
+        "quantified parameter x must not inherit Hermiticity from target generator x: {:?}",
+        cap_res.diagnostics
+    );
+
+    let shadow_def = "\
+theory Src {
+    obj H
+    def x := id(H)
+    rule all_id(x : H -> H) : x ~> id(H) @ exact
+}
+theory Dst {
+    obj H
+}
+realize BadShadow : Src -> Dst {
+    obj H => H
+}
+";
+    let shadow_res = CompileSession::from_source("shadow_def.weyl", shadow_def).check();
+    assert!(
+        shadow_res
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("C0307")),
+        "bound law parameter x must not expand to `def x := id(H)`: {:?}",
+        shadow_res.diagnostics
+    );
+
+    // 5. Parameter-eliminating target rule `f ; z ~> f` must still compile its forward direction.
+    let param_elim = "\
+theory Src {
+    obj H
+    gen g : H -> H
+    rule absorb(y : H -> H) : g ; y ~> g @ exact
+}
+theory Dst {
+    obj H
+    gen f : H -> H
+    rule absorb(z : H -> H) : f ; z ~> f @ exact
+}
+realize GoodElim : Src -> Dst {
+    obj H => H
+    gen g => f
+}
+";
+    let elim_res = CompileSession::from_source("param_elim.weyl", param_elim).check();
+    assert!(
+        !elim_res.has_errors(),
+        "parameter-eliminating rule must discharge forward direction cleanly: {:?}",
+        elim_res.diagnostics
+    );
+
+    // 6. Negative power of a stage-2 small parameter (`eps = t / h` with stage2 in `(eps, h)`)
+    //    must be rejected rather than silently dropping `h^{-1}`.
+    let stage2_neg = sw
+        .compose_with_substitution(
+            &Err::perturbative(Trunc::box_trunc(&[("t", 4)])),
+            &Trunc::box_trunc(&[("eps", 2), ("h", 2)]),
+            &[ScaleLaw {
+                var: SmolStr::new("eps"),
+                exponents: BTreeMap::from([(SmolStr::new("t"), 1), (SmolStr::new("h"), -1)]),
+            }],
+            &[],
+        )
+        .expect_err("eps = t/h with h a stage-2 small parameter must reject h^{-1}");
+    assert_eq!(stage2_neg.singular_var, "h");
+    assert_eq!(stage2_neg.power, -1);
+
+    // 7. Omitting a UV generator (T_x) from an anchor must NOT bypass equivariance when the
+    //    IR field is odd under φ(T_x).
+    let hom = weyl_hir::SymmetryHom {
+        uv_group: SmolStr::new("T_x"),
+        ir_group: SmolStr::new("chiral"),
+        uv_generators: BTreeMap::from([(
+            SmolStr::new("T_x"),
+            weyl_hir::SymmetryGenKind::LatticeTranslation {
+                axis: SmolStr::new("x"),
+            },
+        )]),
+        ir_generators: BTreeMap::from([(
+            SmolStr::new("chiral"),
+            weyl_hir::SymmetryGenKind::Internal,
+        )]),
+        generator_images: BTreeMap::from([(SmolStr::new("T_x"), Some(SmolStr::new("chiral")))]),
+        emergent_ir_generators: vec![],
+    };
+    let omitted_anchor = weyl_hir::OperatorAnchor {
+        uv_name: SmolStr::new("O_omitted_tx"),
+        gauge_invariant: true,
+        uv_charges: BTreeMap::new(),
+        support: weyl_hir::SupportClass::Local,
+        herm: weyl_types::Herm::Herm,
+        ir_expansion: vec![weyl_hir::IrFieldTerm {
+            name: SmolStr::new("n_z"),
+            ir_charges: BTreeMap::from([(SmolStr::new("chiral"), -1)]),
+            support: weyl_hir::SupportClass::Local,
+            herm: weyl_types::Herm::Herm,
+            scaling_dim: None,
+        }],
+    };
+    let scaling = TheoryMorphism::ScalingLimit {
+        model: SmolStr::new("M"),
+        theorem: None,
+    };
+    assert!(
+        scaling
+            .validate_anchors(&hom, std::slice::from_ref(&omitted_anchor))
+            .is_err(),
+        "omitting T_x from uv_charges must not bypass φ(T_x) equivariance"
+    );
+
+    // 8. Spinless 4-site fermion chain (even mode count 4, 1 mode per site) must be rejected by
+    //    sw_ground_energy rather than misinterpreted as 2 spin-doublet sites.
+    let spinless = "\
+units  U = 1
+given  Λ : open chain of 4 sites
+given  c : fermion on vertices(Λ)
+given  U : energy
+given  t : small parameter
+define H₀ ≔ U (c†_1 c_1 + c†_2 c_2)
+define V  ≔ − t (c†_1 c_2 + c†_2 c_1 + c†_2 c_3 + c†_3 c_2 + c†_3 c_4 + c†_4 c_3)
+define H  ≔ H₀ + V
+expand H_eff ≔ SW of H around H₀ to O(t³)
+define e2 ≔ sw_ground_energy(H_eff, 2)
+";
+    let spinless_res = CompileSession::from_source("spinless.weyl", spinless).check();
+    assert!(
+        spinless_res.has_errors(),
+        "4-site spinless fermion chain must not pass as 2 spin-doublet sites"
+    );
+
+    // 9. Target `def x := id(H)` referenced in `gen g => x` must NOT be captured by quantified
+    //    source law parameter `x` (`rule all_eq(x : H -> H) : x ~> g`).
+    let image_capture = "\
+theory Src {
+    obj H
+    gen g : H -> H
+    rule all_eq(x : H -> H) : x ~> g @ exact
+}
+theory Dst {
+    obj H
+    def x := id(H)
+}
+realize BadImgCapture : Src -> Dst {
+    obj H => H
+    gen g => x
+}
+";
+    let img_cap_res = CompileSession::from_source("img_cap.weyl", image_capture).check();
+    assert!(
+        img_cap_res
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("C0307")),
+        "generator image referencing target def x must not be captured by law param x: {:?}",
+        img_cap_res.diagnostics
+    );
+
+    // 10. Stage-1 truncation `O(h²)` with joint scaling `h ~ t³` and stage-2 `O(t⁸)` must compose
+    //     to `O(t⁶)` (applying joint scaling to both stages).
+    let stage1_joint = sw
+        .compose_with_substitution(
+            &Err::perturbative(Trunc::box_trunc(&[("h", 2)])),
+            &Trunc::box_trunc(&[("t", 8)]),
+            &[],
+            &[ScaleLaw {
+                var: SmolStr::new("h"),
+                exponents: BTreeMap::from([(SmolStr::new("t"), 3)]),
+            }],
+        )
+        .expect("stage-1 joint scaling composes cleanly");
+    assert_eq!(stage1_joint.trunc, Trunc::box_trunc(&[("t", 6)]));
+
+    // 11. Homomorphism image naming an undeclared IR generator must be rejected.
+    let bad_hom = weyl_hir::SymmetryHom {
+        uv_group: SmolStr::new("T_x"),
+        ir_group: SmolStr::new("chiral"),
+        uv_generators: BTreeMap::from([(
+            SmolStr::new("T_x"),
+            weyl_hir::SymmetryGenKind::LatticeTranslation {
+                axis: SmolStr::new("x"),
+            },
+        )]),
+        ir_generators: BTreeMap::from([(
+            SmolStr::new("chiral"),
+            weyl_hir::SymmetryGenKind::Internal,
+        )]),
+        generator_images: BTreeMap::from([(SmolStr::new("T_x"), Some(SmolStr::new("chirl_typo")))]),
+        emergent_ir_generators: vec![],
+    };
+    let neutral_anchor = weyl_hir::OperatorAnchor {
+        uv_name: SmolStr::new("O_neutral"),
+        gauge_invariant: true,
+        uv_charges: BTreeMap::from([(SmolStr::new("T_x"), 1)]),
+        support: weyl_hir::SupportClass::Local,
+        herm: weyl_types::Herm::Herm,
+        ir_expansion: vec![weyl_hir::IrFieldTerm {
+            name: SmolStr::new("eps"),
+            ir_charges: BTreeMap::from([(SmolStr::new("chiral"), -1)]),
+            support: weyl_hir::SupportClass::Local,
+            herm: weyl_types::Herm::Herm,
+            scaling_dim: None,
+        }],
+    };
+    assert!(
+        scaling
+            .validate_anchors(&bad_hom, std::slice::from_ref(&neutral_anchor))
+            .is_err(),
+        "undeclared IR generator in φ must be rejected"
+    );
+
+    // 12. Model whose vacuum has strictly lower H₀ energy than the one-fermion-per-site sector
+    //     must be rejected by sw_ground_energy instead of returning an excited-sector energy.
+    let excited_p0 = "\
+units  U = 1
+given  Λ : open chain of 1 site
+given  c↑, c↓ : fermion on vertices(Λ)
+given  U : energy
+given  t : small parameter
+given  𝒮 : spin rotations of (c↑, c↓)
+define H₀ ≔ U (c↑†_1 c↑_1 + 2 c↓†_1 c↓_1)
+define V  ≔ t (c↑†_1 c↓_1 + c↓†_1 c↑_1)
+define H  ≔ H₀ + V
+expand H_eff ≔ SW of H around H₀ to O(t³)
+define e0 ≔ sw_ground_energy(H_eff, 0)
+";
+    assert!(
+        CompileSession::from_source("excited_p0.weyl", excited_p0)
+            .run_pipeline()
+            .is_err(),
+        "P₀ sector strictly above Fock vacuum energy must not be reported as ground state"
+    );
+}

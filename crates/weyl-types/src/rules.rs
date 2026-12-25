@@ -11,7 +11,7 @@ use crate::err::{Err, Trunc, Valuation, ValueInfo, add_err, mul_err};
 use crate::reps::{Exchange, Reps};
 use crate::traits::AbelianTopoTheory;
 use crate::ty::{
-    AlgId, AnyonCharge, CellOffset, Herm, IndexVal, OpTy, OpTyId, Parity, PauliGrade,
+    AlgId, AnyonCharge, CellOffset, Herm, IndexVal, OpFrame, OpTy, OpTyId, Parity, PauliGrade,
     RegionClassId, StrictIndices, SuppTemplate, Ty, TypeInterner, Typed, VectorKind,
 };
 
@@ -65,6 +65,7 @@ pub fn synth_mode_gen(
         supp: SuppTemplate::single(region, offset, site_label.into()),
         herm: Herm::Gen,
         reps,
+        frame: OpFrame::Bare,
     };
     let id = interner.intern_op(op);
     Typed::exact(Ty::op(id))
@@ -86,6 +87,7 @@ pub fn synth_gen(
         supp: SuppTemplate::single(region, offset, label.clone()),
         herm: Herm::Herm,
         reps: Reps::pauli(PauliGrade::single(offset, label, axis), charge),
+        frame: OpFrame::Bare,
     };
     let id = interner.intern_op(op);
     Typed::exact(Ty::op(id))
@@ -139,6 +141,21 @@ pub fn synth_mul_in<T: AnyonTheory>(
         .with_primary_label(span, "algebra mismatch"));
     }
 
+    if a.frame != b.frame {
+        return Err(Diagnostic::error(
+            DiagCode::E0305,
+            format!(
+                "cannot multiply operators from incompatible frames: {} vs {}",
+                a.frame, b.frame
+            ),
+        )
+        .with_primary_label(span, "frame mismatch")
+        .with_reasoning("T-Frame", Some(span), format!("{} != {}", a.frame, b.frame))
+        .with_help(
+            "transform bare operators into the expansion frame via `dress O in H_eff` using the same generator S before combining",
+        ));
+    }
+
     let herm = match a.reps.exchange(&b.reps) {
         Exchange::Uniform(eps) => herm_product(a.herm, b.herm, eps),
         Exchange::Mixed | Exchange::Unknown => Herm::Gen,
@@ -148,6 +165,7 @@ pub fn synth_mul_in<T: AnyonTheory>(
         supp: a.supp.union(&b.supp),
         herm,
         reps: a.reps.tensor(&b.reps, theory),
+        frame: a.frame.clone(),
     };
     let id = interner.intern_op(op);
     let err = mul_err(
@@ -208,11 +226,27 @@ pub fn synth_add_in_units(
         .with_primary_label(span, "algebra mismatch"));
     }
 
+    if a.frame != b.frame {
+        return Err(Diagnostic::error(
+            DiagCode::E0305,
+            format!(
+                "cannot add operators from incompatible frames: {} vs {}",
+                a.frame, b.frame
+            ),
+        )
+        .with_primary_label(span, "frame mismatch")
+        .with_reasoning("T-Frame", Some(span), format!("{} != {}", a.frame, b.frame))
+        .with_help(
+            "transform bare operators into the expansion frame via `dress O in H_eff` using the same generator S before combining",
+        ));
+    }
+
     let op = OpTy {
         alg: a.alg,
         supp: a.supp.union(&b.supp),
         herm: a.herm.intersect(b.herm),
         reps: a.reps.direct_sum(&b.reps, units, span)?,
+        frame: a.frame.clone(),
     };
     let id = interner.intern_op(op);
     let err = add_err(
@@ -346,6 +380,21 @@ pub fn synth_comm_in<T: AnyonTheory>(
             "cannot take bracket of operators from incompatible algebras",
         )
         .with_primary_label(span, "algebra mismatch"));
+    }
+
+    if a.frame != b.frame {
+        return Err(Diagnostic::error(
+            DiagCode::E0305,
+            format!(
+                "cannot take bracket of operators from incompatible frames: {} vs {}",
+                a.frame, b.frame
+            ),
+        )
+        .with_primary_label(span, "frame mismatch")
+        .with_reasoning("T-Frame", Some(span), format!("{} != {}", a.frame, b.frame))
+        .with_help(
+            "transform bare operators into the expansion frame via `dress O in H_eff` using the same generator S before taking a commutator",
+        ));
     }
 
     let is_zero = a.reps.bracket_vanishes(&b.reps, anti);

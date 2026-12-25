@@ -8,7 +8,7 @@ use weyl_canonical::CRational;
 use weyl_core::{
     BulkCarrier, Coeff, CondensationSector, CoreDerive, CoreModule, CoreRealize, CoreRelation,
     CoreRule, CoreTerm, CoreTheory, CoreTransform, CostMetric, DeriveStep, DualityKind, GenDecl,
-    IndexArg, IndexDomain, Obj, RuleSoundness, TransformKind, check_module,
+    IndexArg, IndexDomain, Obj, RuleSoundness, TransformKind, check_module_with_prover,
 };
 use weyl_syntax::ast::core::{
     CoreBulkCarrierAst, CoreCoeffAst, CoreCondenseSectorAst, CoreCostMetricAst, CoreDeriveAst,
@@ -28,6 +28,7 @@ pub fn elaborate_core_items(
     file: FileId,
     module: &mut HirModule,
     diagnostics: &mut Vec<Diagnostic>,
+    prove_equiv: &weyl_core::ExactEquivProver<'_>,
 ) {
     let (items, _syntax_diags) = read_core_items(root, file);
 
@@ -228,7 +229,7 @@ pub fn elaborate_core_items(
     }
 
     // Authoritative static checking of the entire Core module.
-    if let Err(errors) = check_module(&core) {
+    if let Err(errors) = check_module_with_prover(&core, Some(prove_equiv)) {
         for err in errors {
             let span = item_spans
                 .iter()
@@ -710,6 +711,7 @@ theory Fib {
 theory Lattice {
     obj Q
     gen M : Q * Q -> Q
+    rel m_bubble : adj(M) ; M = scale(phi_inv, id(Q))
 }
 
 realize R : Fib -> Lattice {

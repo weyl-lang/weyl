@@ -1713,6 +1713,7 @@ mod tests {
                     anyon: charge,
                     spacetime: StrictIndices::default(),
                 },
+                frame: crate::ty::OpFrame::Bare,
             }
         };
 
@@ -1737,6 +1738,7 @@ mod tests {
                 anyon: ChargeSet::Single(AnyonCharge::single("A_v@(0,1)", e)),
                 spacetime: StrictIndices::default(),
             },
+            frame: crate::ty::OpFrame::Bare,
         };
         let bulk_err = check_boundary_charge_absorption(
             &catalog,
@@ -1760,6 +1762,7 @@ mod tests {
                 anyon: ChargeSet::Single(AnyonCharge::single("B_p@(0,0)", m)),
                 spacetime: StrictIndices::default(),
             },
+            frame: crate::ty::OpFrame::Bare,
         };
         let bdy_m_err = check_boundary_charge_absorption(
             &catalog,

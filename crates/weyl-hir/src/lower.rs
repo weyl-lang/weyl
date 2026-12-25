@@ -245,6 +245,10 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
                     DefinitionForm::Project { operator, .. } => {
                         read.insert(operator.clone());
                     }
+                    DefinitionForm::Dress { observable, of } => {
+                        read.insert(observable.clone());
+                        read.insert(of.clone());
+                    }
                     _ => {}
                 }
                 let source = read

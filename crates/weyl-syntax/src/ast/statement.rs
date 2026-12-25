@@ -846,6 +846,11 @@ pub enum DefinitionBody {
         operator: SmolStr,
         constraint: ProjectionConstraint,
     },
+    /// `dress D in H_eff`: carry `D` into the canonical frame `e^S D e^{-S}` of `H_eff`.
+    Dress {
+        observable: SmolStr,
+        of: SmolStr,
+    },
     /// `generator 1 of H³(G, U(1))`, or the trivial class `0 of H³(G, U(1))`.
     Cocycle {
         generator: Option<SmolStr>,
@@ -980,6 +985,10 @@ pub fn definition(stmt: &SyntaxNode) -> Option<Definition> {
                 constraint: projection_constraint(&charge_op.term, &value.term),
             }
         }
+        (SyntaxKind::DressDefinition, _, [observable, of]) => DefinitionBody::Dress {
+            observable: observable.clone(),
+            of: of.clone(),
+        },
         (SyntaxKind::CocycleDefinition, _, _) => DefinitionBody::Cocycle {
             generator: has(&production, "generator")
                 .then(|| node(&production, SyntaxKind::NumberLit).map(|n| spelled(&n)))

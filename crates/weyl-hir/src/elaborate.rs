@@ -90,6 +90,13 @@ fn modular_module(
 pub type CondensateVerifier =
     fn(&weyl_group::AbelianDouble, &weyl_group::AnyonSubgroup) -> Result<(), String>;
 
+pub type CoreEquivProver = fn(
+    &weyl_core::CoreTheory,
+    &[(SmolStr, weyl_core::Obj)],
+    &weyl_core::CoreTerm,
+    &weyl_core::CoreTerm,
+) -> bool;
+
 /// What elaboration asks of the program that runs it.
 #[derive(Clone, Copy)]
 pub struct Host {
@@ -101,6 +108,9 @@ pub struct Host {
     /// it as an operator.
     pub expand:
         fn(&crate::sir::FermiSwModel) -> Result<crate::sir::EffectiveHamiltonian, Diagnostic>,
+    /// Optional exact equational prover for verifying strict Core realizations preserve
+    /// source relations in the target theory.
+    pub prove_core_equiv: CoreEquivProver,
 }
 
 impl Default for Host {
@@ -117,6 +127,7 @@ impl Default for Host {
                     ),
                 ))
             },
+            prove_core_equiv: |_, _, _, _| false,
         }
     }
 }
@@ -151,6 +162,7 @@ pub(crate) fn elaborate_incremental(
         file,
         &mut result.module,
         &mut result.diagnostics,
+        &host.prove_core_equiv,
     );
     if let Some(g) = graph {
         match &expansion {
@@ -348,6 +360,7 @@ impl Elaborator {
             host,
             effective: Default::default(),
             projected_defs: FxHashMap::default(),
+            dressed_defs: FxHashMap::default(),
             expansion_roots: Default::default(),
             expanded_models,
             file,
@@ -641,6 +654,8 @@ struct Elaborator {
     effective: std::cell::RefCell<FxHashMap<SmolStr, CachedSw>>,
     /// Definitions written `define H_p ≔ project H to …`, resolved on the cluster.
     projected_defs: FxHashMap<SmolStr, (SmolStr, crate::hir::ProjectionConstraint)>,
+    /// Definitions written `D_eff ≔ dress D in H_eff`: `name ↦ (observable, expansion)`.
+    dressed_defs: FxHashMap<SmolStr, (SmolStr, SmolStr)>,
     expanded_morphisms: BTreeMap<u32, TheoryMorphism>,
     expanded_models: Vec<SmolStr>,
     file: FileId,
@@ -1465,6 +1480,8 @@ impl Elaborator {
                     id,
                     stmt.span(self.file),
                 );
+            } else if let DefinitionForm::Dress { observable, of } = &decl_clone.form {
+                self.check_dress(&decl_clone.name, observable, of, id, stmt.span(self.file));
             } else if let Some(source) = &source
                 && weighs.is_none()
                 && let Some(bands) = self.module.band_structures.get(source.as_str())

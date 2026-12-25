@@ -611,12 +611,16 @@ impl Elaborator {
             err
         };
         let mut ty = target.ty;
-        if decl.method == ExpansionMethod::SchriefferWolff
-            && self.module.sw_models.iter().any(|m| m.name == decl.name)
-            && let Some(op_id) = ty.as_op()
-        {
+        if let Some(op_id) = ty.as_op() {
             let mut op = self.module.interner.get_op(op_id).clone();
-            op.herm = weyl_types::Herm::Herm;
+            if decl.method == ExpansionMethod::SchriefferWolff
+                && self.module.sw_models.iter().any(|m| m.name == decl.name)
+            {
+                op.herm = weyl_types::Herm::Herm;
+            }
+            op.frame = weyl_types::OpFrame::Effective {
+                expansion: decl.name.clone(),
+            };
             ty = Ty::op(self.module.interner.intern_op(op));
         }
         self.module

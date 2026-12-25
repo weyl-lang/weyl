@@ -813,6 +813,7 @@ mod tests {
             },
             lattice: None,
             probes: Vec::new(),
+            dressed_probes: Vec::new(),
             physical: BTreeMap::new(),
         };
         // Per-cell H_eff at order 1: -c†_0 c_1 - c†_1 c_0.
@@ -846,6 +847,7 @@ mod tests {
             )],
             transfers: vec![vec!["0".into()]],
             reduced: None,
+            dressed: BTreeMap::new(),
             cell: Some(CellModes {
                 fermion_at: vec![(0, 0, 0, 0), (1, 0, 0, 0)],
                 boson_at: Vec::new(),
@@ -907,6 +909,7 @@ mod tests {
             },
             lattice: None,
             probes: Vec::new(),
+            dressed_probes: Vec::new(),
             physical: BTreeMap::new(),
         };
         let effective = EffectiveHamiltonian {
@@ -960,6 +963,7 @@ mod tests {
             )],
             transfers: vec![vec!["0".into()]],
             reduced: None,
+            dressed: BTreeMap::new(),
             cell: Some(CellModes {
                 fermion_at: vec![(0, 0, 0, 0), (0, 0, 0, 1), (1, 0, 0, 0), (1, 0, 0, 1)],
                 boson_at: Vec::new(),
@@ -1085,6 +1089,7 @@ mod tests {
             perturbations: vec![("t".into(), Vec::new())],
             higher: Vec::new(),
             probes: Vec::new(),
+            dressed_probes: Vec::new(),
             symmetry: None,
             spin: None,
             lattice: None,
@@ -1100,6 +1105,7 @@ mod tests {
             terms: vec![(vec![0], cell.h0.clone())],
             transfers: vec![vec!["0".into()]],
             reduced: None,
+            dressed: BTreeMap::new(),
             cell: Some(CellModes {
                 fermion_at: vec![(0, 0, 0, 0)],
                 boson_at: Vec::new(),

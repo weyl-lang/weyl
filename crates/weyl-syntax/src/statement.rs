@@ -123,6 +123,11 @@ pub static DEFINE: &[Production] = &[
         parse: project_definition,
     },
     Production {
+        kind: SyntaxKind::DressDefinition,
+        form: "D_eff ≔ dress D in H_eff",
+        parse: dress_definition,
+    },
+    Production {
         kind: SyntaxKind::CocycleDefinition,
         form: "ω ≔ generator 1 of H³(G, U(1)) | ω ≔ 0 of H³(G, U(1))",
         parse: cocycle_definition,
@@ -994,6 +999,10 @@ fn project_definition(p: &mut Phrase<'_, '_>) -> bool {
         return true;
     }
     p.expr_before(&[TokenKind::Eq]) && p.eat(TokenKind::Eq) && p.expr_until(|_| false)
+}
+
+fn dress_definition(p: &mut Phrase<'_, '_>) -> bool {
+    definition_head(p) && p.word("dress") && p.name() && p.word("in") && p.name()
 }
 
 /// `H³(G, U(1))`.

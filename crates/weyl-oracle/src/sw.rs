@@ -1589,6 +1589,7 @@ mod tests {
             geometry: Default::default(),
             lattice: None,
             probes: Vec::new(),
+            dressed_probes: Vec::new(),
         }
     }
 
@@ -1603,6 +1604,7 @@ mod tests {
             terms: vec![(vec![1], first)],
             transfers: vec![],
             reduced: None,
+            dressed: Default::default(),
             cell: None,
         }
     }
@@ -1732,6 +1734,7 @@ mod tests {
             geometry: Default::default(),
             lattice: None,
             probes: Vec::new(),
+            dressed_probes: Vec::new(),
         };
         let wrong = EffectiveHamiltonian {
             name: "H_eff".into(),
@@ -1742,6 +1745,7 @@ mod tests {
             order: 1,
             terms: vec![(vec![0, 0, 0, 0, 1], diag)],
             reduced: None,
+            dressed: Default::default(),
             cell: None,
             transfers: vec![],
         };
@@ -1772,6 +1776,7 @@ mod tests {
             geometry: Default::default(),
             lattice: None,
             probes: Vec::new(),
+            dressed_probes: Vec::new(),
         };
         let eff = EffectiveHamiltonian {
             name: "H_eff".into(),
@@ -1782,6 +1787,7 @@ mod tests {
             order: 1,
             terms: vec![],
             reduced: None,
+            dressed: Default::default(),
             cell: None,
             transfers: vec![],
         };
@@ -1836,6 +1842,7 @@ mod tests {
             geometry: Default::default(),
             lattice: None,
             probes: Vec::new(),
+            dressed_probes: Vec::new(),
         };
         let effective = EffectiveHamiltonian {
             name: "H_eff".into(),
@@ -1847,6 +1854,7 @@ mod tests {
             terms: vec![(vec![2], second)],
             transfers: vec![],
             reduced: None,
+            dressed: Default::default(),
             cell: None,
         };
         (model, effective)
@@ -1906,6 +1914,7 @@ mod tests {
             terms: vec![(vec![2], vec![term(n0, &[0], &[0]), term(-1, &[1], &[1])])],
             transfers: vec![],
             reduced: None,
+            dressed: Default::default(),
             cell: None,
         };
         let (verdict, report) = check_sw_spectrum(&m, &eff(1));
@@ -1935,6 +1944,7 @@ mod tests {
             terms,
             transfers: vec![],
             reduced: None,
+            dressed: Default::default(),
             cell: None,
         };
         // Two bonds sharing site 1 reach 0 and 2; the constant H₀ part is always allowed.
@@ -1984,6 +1994,7 @@ mod tests {
             terms: vec![(vec![1], vec![t])],
             transfers: vec![],
             reduced: None,
+            dressed: Default::default(),
             cell: None,
         };
         assert_eq!(

@@ -14,14 +14,15 @@ pub mod query;
 pub use arena::{Arena, Idx};
 pub use elaborate::{ElaborateResult, Host, elaborate, elaborate_with_host};
 pub use hir::{
-    Arithmetic, BoundaryTermination, CheckDecl, ClaimDecl, ClaimKind, CompIdx, CompareDecl,
-    ComparedSector, ConservedSummary, DefineDecl, Diagonalization, DomainExpr, Equation,
-    EstimateDecl, EstimateMethod, Estimated, ExpandDecl, Expr, ExprId, Fallback, FamilyTemplates,
-    FourierDirection, GivenDecl, GivenIdentity, GroupBinding, GroupRange, HirModule, InferDecl,
-    Item, ItemId, ModuloDecl, ModuloGenerator, ParamKind, PointValue, ProofSource, Reference,
-    RequireDecl, RequireKind, Rival, ScalarExpr, SectorValue, SiteExpr, SolveDecl, SpanMap,
-    StateExpr, SymbolInfo, SymbolTable, Term, TheoremClaim, TheoremDecl, TheoremParam, TheoremStep,
-    TheoryMorphism, Threshold, TypeTable, UnitsDecl, VarId, is_spin_coefficient,
+    AnomalyPullback, Arithmetic, BoundaryTermination, CheckDecl, ClaimDecl, ClaimKind, CompIdx,
+    CompareDecl, ComparedSector, ConservedSummary, DefineDecl, DiagnosticEvidence, Diagonalization,
+    DomainExpr, Equation, EstimateDecl, EstimateMethod, Estimated, ExpandDecl, Expr, ExprId,
+    Fallback, FamilyTemplates, FourierDirection, GivenDecl, GivenIdentity, GroupBinding,
+    GroupRange, HirModule, InferDecl, IrFieldTerm, Item, ItemId, ModuloDecl, ModuloGenerator,
+    OperatorAnchor, ParamKind, PointValue, ProofSource, Reference, RequireDecl, RequireKind, Rival,
+    ScalarExpr, SectorValue, SiteExpr, SolveDecl, SpanMap, StateExpr, SupportClass, SymbolInfo,
+    SymbolTable, SymmetryGenKind, SymmetryHom, Term, TheoremClaim, TheoremDecl, TheoremParam,
+    TheoremStep, TheoryMorphism, Threshold, TypeTable, UnitsDecl, VarId, is_spin_coefficient,
 };
 pub use lattice::{Extent, IndexError, Lattice, RegionClass, RegionKind, Topology};
 pub use lower::{lower_sir_for_expand, lower_to_sir};

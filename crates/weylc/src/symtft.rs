@@ -616,3 +616,44 @@ fn verify_duality(
         },
     }
 }
+
+/// Evaluate exact 't Hooft anomaly pullback `φ*ω ∈ H^{degree}(G_UV, U(1))` along a group
+/// homomorphism `φ : G_UV → G_IR` using `weyl-topo`'s exact bar-resolution cohomology.
+///
+/// - Verifies `hom` is a valid group homomorphism `uv_group → ir_group`.
+/// - Pulls back the IR cocycle class `ir_class` via [`NCocycle::pullback`] and classifies
+///   `φ*ω` in `H^{degree}(G_UV, U(1))` via [`GroupCohomology::class_of`].
+/// - Preserves `premise_grade` verbatim on the returned [`weyl_hir::AnomalyPullback`]
+///   (never auto-promoting an approximate or scaling-limit premise to `Exact`).
+pub fn evaluate_anomaly_pullback(
+    uv_group: &FinGroup,
+    ir_group: &FinGroup,
+    hom: &[u32],
+    ir_class: &[u32],
+    degree: usize,
+    emergent_in_ir: bool,
+    premise_grade: weyl_types::Err,
+) -> Result<weyl_hir::AnomalyPullback, String> {
+    let ir_coh = GroupCohomology::compute(ir_group, degree)?;
+    if ir_class.len() != ir_coh.invariants().len() {
+        return Err(format!(
+            "IR cohomology class length {} does not match H^{degree}({}, U(1)) invariants {:?}",
+            ir_class.len(),
+            ir_group.name,
+            ir_coh.invariants()
+        ));
+    }
+    let ir_cocycle = ir_coh.cocycle(ir_class);
+    let pulled = ir_cocycle.pullback(uv_group, ir_group, hom)?;
+    let uv_coh = GroupCohomology::compute(uv_group, degree)?;
+    let uv_pullback_class = uv_coh.class_of(&pulled)?;
+    Ok(weyl_hir::AnomalyPullback {
+        uv_group: uv_group.name.clone().into(),
+        ir_group: ir_group.name.clone().into(),
+        degree,
+        ir_class: ir_class.to_vec(),
+        uv_pullback_class,
+        emergent_in_ir,
+        premise_grade,
+    })
+}

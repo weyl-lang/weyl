@@ -260,6 +260,8 @@ pub enum SyntaxKind {
     StructureFactorDefinition,
     /// `H_p ≔ project H to S_z = M | no double occupancy`.
     ProjectDefinition,
+    /// `D_eff ≔ dress D in H_eff`.
+    DressDefinition,
     /// `ω ≔ generator 1 of H³(G, U(1))`.
     CocycleDefinition,
     /// `μ ≔ trivialization of ω on K`.

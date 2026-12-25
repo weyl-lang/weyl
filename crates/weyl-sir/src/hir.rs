@@ -1,6 +1,8 @@
 //! High-Level Intermediate Representation (HIR) corresponding 1-to-1 with typed surface declarations
 //!.
 
+use std::collections::BTreeMap;
+
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
@@ -95,8 +97,110 @@ pub enum FourierDirection {
     ToReal,
 }
 
+/// Kind of symmetry generator participating in a group homomorphism `φ : G_UV → G_IR`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SymmetryGenKind {
+    Internal,
+    FermionParity,
+    AntiUnitary,
+    LatticeTranslation { axis: SmolStr },
+}
+
+/// Group homomorphism `φ : G_UV → G_IR` carried by a [`TheoryMorphism`].
+///
+/// `G_UV` and `G_IR` unify internal symmetries, fermion parity, anti-unitary elements
+/// (e.g. time reversal), and lattice translations (so staggered observables map translation
+/// charge onto IR internal symmetry charge). IR generators outside `im(φ)` are recorded
+/// explicitly as `emergent_ir_generators` and cannot constrain the UV full spectrum.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SymmetryHom {
+    pub uv_group: SmolStr,
+    pub ir_group: SmolStr,
+    pub uv_generators: BTreeMap<SmolStr, SymmetryGenKind>,
+    pub ir_generators: BTreeMap<SmolStr, SymmetryGenKind>,
+    /// `uv_gen ↦ Some(ir_gen)` (or `None` when mapped to the identity of `G_IR`).
+    pub generator_images: BTreeMap<SmolStr, Option<SmolStr>>,
+    /// Generators of `G_IR` outside `im(φ)`.
+    pub emergent_ir_generators: Vec<SmolStr>,
+}
+
+/// Support / locality class used as a veto anchor across a [`TheoryMorphism`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SupportClass {
+    OnSite,
+    Local,
+    String,
+    BulkBoundary,
+}
+
+/// One field term inside the IR expansion `O_UV ↔ Σ_α c_α O_α^IR` of a UV operator.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IrFieldTerm {
+    pub name: SmolStr,
+    /// Multiplicative charge (`+1` even / `-1` odd) under each IR symmetry generator.
+    pub ir_charges: BTreeMap<SmolStr, i8>,
+    pub support: SupportClass,
+    pub herm: weyl_types::Herm,
+    pub scaling_dim: Option<weyl_types::RatExp>,
+}
+
+/// Veto-only semantic anchor mapping a gauge-invariant UV operator to a sum of IR fields.
+///
+/// Anchors can only reject incompatible correspondences; passing every anchor never
+/// upgrades `Err` or discharges `EpiSource::ScalingLimit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperatorAnchor {
+    pub uv_name: SmolStr,
+    /// Admission precondition: non-gauge-invariant operators cannot cross a theory morphism.
+    pub gauge_invariant: bool,
+    /// Multiplicative charge (`+1` even / `-1` odd) under each UV symmetry generator.
+    pub uv_charges: BTreeMap<SmolStr, i8>,
+    pub support: SupportClass,
+    pub herm: weyl_types::Herm,
+    /// Explicit IR operator expansion `Σ_α c_α O_α^IR` (not restricted to a single field).
+    pub ir_expansion: Vec<IrFieldTerm>,
+}
+
+/// Numerical fit or diagnostic check attached to a [`TheoryMorphism`].
+/// Always stands as [`weyl_types::BudgetStanding::Diagnostic`] and never removes
+/// [`weyl_types::EpiSource::ScalingLimit`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiagnosticEvidence {
+    pub label: SmolStr,
+    pub residual: f64,
+}
+
+/// Pulled-back 't Hooft anomaly `φ*ω ∈ H^{d+1}(G_UV, U(1))` transported along a
+/// [`TheoryMorphism`].
+///
+/// The obstruction status depends on `uv_pullback_class` (which may trivialize even when
+/// `ir_class` is nontrivial) and on whether the IR symmetry is emergent; the conclusion's
+/// error grade strictly follows `premise_grade` and is never auto-promoted to `Exact`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnomalyPullback {
+    pub uv_group: SmolStr,
+    pub ir_group: SmolStr,
+    pub degree: usize,
+    pub ir_class: Vec<u32>,
+    pub uv_pullback_class: Vec<u32>,
+    pub emergent_in_ir: bool,
+    pub premise_grade: Err,
+}
+
+impl AnomalyPullback {
+    /// Whether the pulled-back anomaly obstructs a symmetric gapped unique UV ground state.
+    pub fn obstructs_uv_gapped_unique_gs(&self) -> bool {
+        !self.emergent_in_ir && self.uv_pullback_class.iter().any(|&c| c != 0)
+    }
+
+    /// The grade of the transported obstruction conclusion is determined by its premise.
+    pub fn conclusion_grade(&self) -> Err {
+        self.premise_grade.clone()
+    }
+}
+
 /// A theory morphism with a premise and an error contract (the family of `dual`,
-/// `gauge` and the Schrieffer–Wolff `expand`).
+/// `gauge`, `scaling_limit`, `fourier`, `dress`, and the Schrieffer–Wolff `expand`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TheoryMorphism {
     Fourier {
@@ -123,6 +227,12 @@ pub enum TheoryMorphism {
         alt_trunc: Option<Trunc>,
         sector: Option<SmolStr>,
     },
+    /// `dress O in H_eff`: carry a bare observable into `H_eff`'s canonical frame using
+    /// the exact same anti-Hermitian generator `S` (`O ↦ e^S O e^{-S}`).
+    Dress {
+        observable: SmolStr,
+        expansion: SmolStr,
+    },
 }
 
 impl TheoryMorphism {
@@ -134,6 +244,7 @@ impl TheoryMorphism {
             Self::Gauge { model, .. }
             | Self::Dual { model, .. }
             | Self::ScalingLimit { model, .. } => Some(model),
+            Self::Dress { observable, .. } => Some(observable),
             Self::SchriefferWolff { .. } => None,
         }
     }
@@ -153,6 +264,136 @@ impl TheoryMorphism {
             _ => {}
         }
         err
+    }
+
+    /// Compose two cascaded expansions using explicit small-parameter substitution laws
+    /// (rejecting negative powers such as `h/J` with `J ~ t²`).
+    pub fn compose_with_substitution(
+        &self,
+        stage1_err: &Err,
+        stage2_trunc: &Trunc,
+        substitutions: &[weyl_types::ScaleLaw],
+        joint_scaling: &[weyl_types::ScaleLaw],
+    ) -> Result<Err, weyl_types::NegativePowerError> {
+        let composed_trunc = weyl_types::compose_trunc_with_substitution(
+            &stage1_err.trunc,
+            stage2_trunc,
+            substitutions,
+            joint_scaling,
+        )?;
+        Ok(Err {
+            trunc: composed_trunc,
+            epi: stage1_err.epi.clone(),
+        })
+    }
+
+    /// Run veto-only semantic anchor checks along `φ : G_UV → G_IR`.
+    ///
+    /// - Admission gate: non-gauge-invariant UV operators are immediately rejected.
+    /// - Veto checks: every term in `ir_expansion` must be `φ`-equivariant across every UV
+    ///   generator (internal, fermion parity, anti-unitary, and lattice translation),
+    ///   preserve support class (unless `Dual`), and match Hermiticity.
+    /// - Passing anchors NEVER upgrades `Err` or removes `EpiSource::ScalingLimit`.
+    pub fn validate_anchors(
+        &self,
+        hom: &SymmetryHom,
+        anchors: &[OperatorAnchor],
+    ) -> Result<(), Vec<String>> {
+        let allows_support_change = matches!(self, Self::Dual { .. } | Self::Gauge { .. });
+        let mut errors = Vec::new();
+        for anchor in anchors {
+            if !anchor.gauge_invariant {
+                errors.push(format!(
+                    "operator `{}` is not gauge-invariant and cannot cross morphism",
+                    anchor.uv_name
+                ));
+                continue;
+            }
+            if anchor.ir_expansion.is_empty() {
+                errors.push(format!(
+                    "operator `{}` declares an empty IR field expansion",
+                    anchor.uv_name
+                ));
+                continue;
+            }
+            for term in &anchor.ir_expansion {
+                if !allows_support_change && anchor.support != term.support {
+                    errors.push(format!(
+                        "anchor `{}` -> `{}` violates support compatibility ({:?} vs {:?})",
+                        anchor.uv_name, term.name, anchor.support, term.support
+                    ));
+                }
+                if anchor.herm != weyl_types::Herm::Gen
+                    && term.herm != weyl_types::Herm::Gen
+                    && anchor.herm != term.herm
+                {
+                    errors.push(format!(
+                        "anchor `{}` -> `{}` violates Hermiticity ({} vs {})",
+                        anchor.uv_name, term.name, anchor.herm, term.herm
+                    ));
+                }
+                // Check equivariance across EVERY declared UV generator in φ (defaulting omitted
+                // charges to neutral +1), as well as any extra UV charges named by the anchor.
+                let mut checked_uv = std::collections::BTreeSet::new();
+                for uv_gen in hom.uv_generators.keys().chain(anchor.uv_charges.keys()) {
+                    if !checked_uv.insert(uv_gen.clone()) {
+                        continue;
+                    }
+                    let uv_charge = *anchor.uv_charges.get(uv_gen).unwrap_or(&1);
+                    let Some(mapped) = hom.generator_images.get(uv_gen) else {
+                        errors.push(format!(
+                            "anchor `{}` uses UV symmetry `{uv_gen}` missing from homomorphism φ : {} -> {}",
+                            anchor.uv_name, hom.uv_group, hom.ir_group
+                        ));
+                        continue;
+                    };
+                    let expected_ir_charge = match mapped {
+                        None => 1i8,
+                        Some(ir_gen) => {
+                            if !hom.ir_generators.contains_key(ir_gen) {
+                                errors.push(format!(
+                                    "homomorphism φ maps UV generator `{uv_gen}` to undeclared IR generator `{ir_gen}` of `{}`",
+                                    hom.ir_group
+                                ));
+                                continue;
+                            }
+                            *term.ir_charges.get(ir_gen).unwrap_or(&1)
+                        }
+                    };
+                    if uv_charge != expected_ir_charge {
+                        errors.push(format!(
+                            "anchor `{}` -> `{}` breaks φ-equivariance on UV generator `{uv_gen}` (UV charge {uv_charge} != IR charge {expected_ir_charge} under φ({uv_gen}) = {:?})",
+                            anchor.uv_name, term.name, mapped
+                        ));
+                    }
+                }
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+
+    /// Attach numerical diagnostic evidence strictly as [`weyl_types::BudgetStanding::Diagnostic`],
+    /// preserving the morphism's error grade (never clearing `EpiSource::ScalingLimit`).
+    pub fn diagnostic_budget(
+        &self,
+        input_err: &Err,
+        verified: bool,
+        diagnostics: &[DiagnosticEvidence],
+    ) -> (Err, Vec<weyl_types::BudgetEntry>) {
+        let grade = self.error_contract(input_err, verified);
+        let mut entries = grade.budget();
+        for ev in diagnostics {
+            entries.push(weyl_types::BudgetEntry {
+                source: weyl_types::BudgetSource::Extrapolation,
+                detail: format!("diagnostic fit: {}", ev.label),
+                standing: weyl_types::BudgetStanding::Diagnostic(ev.residual),
+            });
+        }
+        (grade, entries)
     }
 }
 
@@ -679,6 +920,11 @@ pub enum DefinitionForm {
         operator: SmolStr,
         constraint: ProjectionConstraint,
     },
+    /// `dress D in H_eff`: carry `D` into `H_eff`'s canonical frame `e^S D e^{-S}`.
+    Dress {
+        observable: SmolStr,
+        of: SmolStr,
+    },
     /// `generator 1 of H³(G, U(1))`.
     Cocycle {
         /// `None` for the trivial class `0 of H³(G, U(1))`.
@@ -930,6 +1176,9 @@ impl DefinitionForm {
                     }
                 }
                 Term::Construction(parts)
+            }
+            Self::Dress { observable, of } => {
+                Term::Construction(vec![word("dress"), name(observable), word("in"), name(of)])
             }
             Self::Cocycle {
                 generator,
@@ -1976,6 +2225,10 @@ pub fn definition_form(body: &ast::statement::DefinitionBody) -> DefinitionForm 
         } => DefinitionForm::Project {
             operator: operator.clone(),
             constraint: constraint.clone(),
+        },
+        DefinitionBody::Dress { observable, of } => DefinitionForm::Dress {
+            observable: observable.clone(),
+            of: of.clone(),
         },
         DefinitionBody::Cocycle {
             generator,

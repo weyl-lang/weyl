@@ -1212,14 +1212,48 @@ impl ChargeSet {
     }
 }
 
-/// Operator type: the algebra it lives in, where it is supported, its Hermiticity, and
-/// its representation content under every symmetry it is graded by ([`Reps`]).
+/// Representation / canonical-transformation frame of an operator.
+///
+/// Operators in different frames (e.g. a bare operator `H` vs a Schrieffer–Wolff
+/// effective Hamiltonian `H_eff = e^S H e^{-S}`, or two distinct expansions with
+/// potentially different gauge choices `S_1 != S_2`) cannot be added, multiplied, or
+/// commuted directly without first transforming through the expansion's `TheoryMorphism`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OpFrame {
+    #[default]
+    Bare,
+    Effective {
+        expansion: SmolStr,
+    },
+    Projected {
+        base: Box<OpFrame>,
+        sector: SmolStr,
+    },
+}
+
+impl fmt::Display for OpFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bare => f.write_str("bare"),
+            Self::Effective { expansion } => write!(f, "effective frame of `{expansion}`"),
+            Self::Projected { base, sector } => {
+                write!(f, "projected subspace `{sector}` of {base}")
+            }
+        }
+    }
+}
+
+/// Operator type: the algebra it lives in, where it is supported, its Hermiticity,
+/// its representation content under every symmetry it is graded by ([`Reps`]), and
+/// the canonical-transformation frame ([`OpFrame`]) in which it is expressed.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct OpTy {
     pub alg: AlgId,
     pub supp: SuppTemplate,
     pub herm: Herm,
     pub reps: Reps,
+    #[serde(default)]
+    pub frame: OpFrame,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

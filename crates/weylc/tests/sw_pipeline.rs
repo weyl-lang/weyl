@@ -270,8 +270,18 @@ expand H_eff ≔ SW of H around H₀ to total order 3 in (λ)
 
 #[test]
 fn an_expansion_is_an_operator_that_later_statements_expand_again() {
+    // Bare W cannot be added directly to H_eff (different canonical frames).
+    let bare_mix = format!("{DIMERIZED}define H₂ ≔ H_eff + W\n");
+    assert!(
+        codes(&bare_mix).contains(&DiagCode::E0305),
+        "mixing bare W with H_eff must fail with E0305, got {:?}",
+        codes(&bare_mix)
+    );
+
+    // Dressing W into H_eff's frame using the same generator S allows valid composition.
     let src = format!(
-        "{DIMERIZED}define H₂ ≔ H_eff + W
+        "{DIMERIZED}define W_eff ≔ dress W in H_eff
+define H₂ ≔ H_eff + W_eff
 claim  H₂ : Hermitian
 expand Same ≔ SW of H_eff around H₀ to total order 3 in (λ)
 define J_same ≔ spin_exchange(Same, 2, 3, 2)
@@ -326,14 +336,14 @@ define K₂ ≔ integrate out H₀ in H₂ to O(λ³)
 fn integrate_out_nests_inside_expressions_and_inside_itself() {
     let nested = format!(
         "{DIMERIZED}claim  (integrate out H₀ in H to O(λ³)) : Hermitian
-define K ≔ integrate out H₀ in ((integrate out H₀ in H to O(λ⁴)) + W) to O(λ⁴)
+define K ≔ integrate out H₀ in (integrate out H₀ in H to O(λ⁴)) to O(λ⁴)
 "
     );
     let session = CompileSession::from_source("test.weyl", &nested);
     assert_eq!(session.check().diagnostics, []);
     let report = session.run_pipeline().expect("the model compiles and runs");
     let named = format!(
-        "{DIMERIZED}define K ≔ integrate out H₀ in (H_eff + W) to O(λ⁴)
+        "{DIMERIZED}define K ≔ integrate out H₀ in H_eff to O(λ⁴)
 "
     );
     let reference = CompileSession::from_source("test.weyl", &named)
@@ -358,7 +368,7 @@ given  λ : small parameter
 define H₀ ≔ σᶻ_1 + σᶻ_2 + σᶻ_3
 define V  ≔ λ (σˣ_1 σˣ_2 + σˣ_2 σˣ_3)
 define H  ≔ H₀ + V
-define K ≔ integrate out H₀ in ((integrate out H₀ in H to O(λ³)) + λ σˣ_1 σˣ_3) to O(λ³)
+define K ≔ integrate out H₀ in (integrate out H₀ in H to O(λ³)) to O(λ³)
 ";
     let explicit = format!(
         "{}expand K ≔ pCUT of H around H₀ to O(λ³)\n",
@@ -381,7 +391,7 @@ given σ : qubit on vertices(Λ)
 given λ : small parameter
 define H₀ ≔ − Σ_i σᶻ_i
 define H ≔ H₀ + λ Σ_i σˣ_i σˣ_{i+1}
-define K ≔ integrate out H₀ in ((integrate out H₀ in H to O(λ³)) + λ Σ_i σˣ_i σˣ_{i+2}) to O(λ³)
+define K ≔ integrate out H₀ in (integrate out H₀ in H to O(λ³)) to O(λ³)
 ";
     let diagnostics = CompileSession::from_source("test.weyl", series)
         .check()

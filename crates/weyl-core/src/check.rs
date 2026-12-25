@@ -8,7 +8,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use smol_str::SmolStr;
 use weyl_types::{Err, ErrLattice};
 
+use crate::canonical_carrier::CanonicalAlgebraCarrier;
+use crate::eval::{CarrierEval, MonoidalLinearCarrier, apply_realization};
 use crate::ir::*;
+
+/// Optional exact equational prover invoked to verify that a strict realization preserves
+/// every source theory relation and exact rule in the target theory.
+pub type ExactEquivProver<'a> =
+    dyn Fn(&CoreTheory, &[(SmolStr, Obj)], &CoreTerm, &CoreTerm) -> bool + 'a;
 
 /// Static typing and error-grading judgment for a core term.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +74,13 @@ impl TypeEnv {
         next.vars.insert(name, judgment);
         next
     }
+}
+
+/// Collect all free variable names occurring in `term`.
+pub fn term_free_vars(term: &CoreTerm) -> BTreeSet<SmolStr> {
+    let mut out = BTreeSet::new();
+    free_vars(term, &mut out);
+    out
 }
 
 fn free_vars(term: &CoreTerm, out: &mut BTreeSet<SmolStr>) {
@@ -980,8 +994,20 @@ pub fn map_obj(real: &CoreRealize, obj: &Obj) -> Obj {
 }
 
 /// Type-check an exact-to-physical realization `realize R : C_exact -> Model_phys`,
-/// verifying functoriality on every mapped generator (`R(g) : R(dom(g)) -> R(cod(g))`).
+/// verifying functoriality on every mapped generator (`R(g) : R(dom(g)) -> R(cod(g))`),
+/// target object declaration, Hermiticity/unitarity preservation, and exact preservation
+/// of every source relation and exact rule in the target theory.
 pub fn check_realization(module: &CoreModule, real: &CoreRealize) -> Result<(), Vec<CheckError>> {
+    check_realization_with_prover(module, real, None)
+}
+
+/// Same as [`check_realization`], with an optional exact equational prover (e.g. a typed
+/// E-graph over target exact relations/rules) to discharge non-trivial target identities.
+pub fn check_realization_with_prover(
+    module: &CoreModule,
+    real: &CoreRealize,
+    prover: Option<&ExactEquivProver<'_>>,
+) -> Result<(), Vec<CheckError>> {
     let mut errors = Vec::new();
     let Some(src) = module.theories.get(&real.source_theory) else {
         return Err(vec![CheckError::new(
@@ -997,6 +1023,18 @@ pub fn check_realization(module: &CoreModule, real: &CoreRealize) -> Result<(), 
             format!("unknown target theory `{}`", real.target_theory),
         )]);
     };
+    for (src_obj, dst_obj) in &real.obj_map {
+        if let Err(msg) = check_obj_declared(dst, dst_obj) {
+            errors.push(CheckError::new(
+                "C0308",
+                real.name.clone(),
+                format!(
+                    "realization `{}` maps object `{src_obj}` to undeclared target object: {msg}",
+                    real.name
+                ),
+            ));
+        }
+    }
     let dst_env = TypeEnv::default();
     for (gen_name, image) in &real.gen_map {
         let Some(decl) = src.generators.get(gen_name) else {
@@ -1045,11 +1083,319 @@ pub fn check_realization(module: &CoreModule, real: &CoreRealize) -> Result<(), 
             Err(e) => errors.push(e),
         }
     }
+
+    // Strict functoriality requires preserving every source equational relation and exact rule.
+    if errors.is_empty() {
+        // Resolve target-local defs inside generator images up front so target def names
+        // cannot be accidentally captured by quantified source law parameters.
+        let mut resolved_real = real.clone();
+        for img in resolved_real.gen_map.values_mut() {
+            *img = expand_defs_in_term(dst, img, &BTreeSet::new(), 0);
+        }
+        type LawRef<'a> = (
+            &'a SmolStr,
+            &'a [(SmolStr, Obj)],
+            &'a CoreTerm,
+            &'a CoreTerm,
+        );
+        let laws: Vec<LawRef<'_>> = src
+            .relations
+            .iter()
+            .map(|r| (&r.name, r.params.as_slice(), &r.lhs, &r.rhs))
+            .chain(
+                src.rules
+                    .iter()
+                    .filter(|r| matches!(r.soundness, RuleSoundness::Exact))
+                    .map(|r| (&r.name, r.params.as_slice(), &r.lhs, &r.rhs)),
+            )
+            .collect();
+
+        for (law_name, params, lhs, rhs) in laws {
+            let law_bound: BTreeSet<SmolStr> = params.iter().map(|(p, _)| p.clone()).collect();
+            let lhs_src = expand_defs_in_term(src, lhs, &law_bound, 0);
+            let rhs_src = expand_defs_in_term(src, rhs, &law_bound, 0);
+            if src.name != dst.name {
+                let mut used = BTreeSet::new();
+                collect_generators(&lhs_src, &mut used);
+                collect_generators(&rhs_src, &mut used);
+                let unmapped: Vec<String> = used
+                    .into_iter()
+                    .filter(|g| src.generators.contains_key(g) && !real.gen_map.contains_key(g))
+                    .map(|g| g.to_string())
+                    .collect();
+                if !unmapped.is_empty() {
+                    errors.push(CheckError::new(
+                        "C0307",
+                        real.name.clone(),
+                        format!(
+                            "realization `{}` cannot verify source relation `{law_name}`: unmapped source generator(s) {}",
+                            real.name,
+                            unmapped.join(", ")
+                        ),
+                    ));
+                    continue;
+                }
+            }
+
+            let lhs_img = apply_realization(&resolved_real, &lhs_src);
+            let rhs_img = apply_realization(&resolved_real, &rhs_src);
+            let mapped_params: Vec<(SmolStr, Obj)> = params
+                .iter()
+                .map(|(p, o)| (p.clone(), map_obj(real, o)))
+                .collect();
+            let mut env = TypeEnv::default();
+            for (p, ty) in &mapped_params {
+                env.vars.insert(p.clone(), Judgment::exact(ty.clone()));
+            }
+            match (
+                check_term(dst, &env, &lhs_img),
+                check_term(dst, &env, &rhs_img),
+            ) {
+                (Ok(lj), Ok(rj)) if lj.ty != rj.ty => {
+                    errors.push(CheckError::new(
+                        "C0307",
+                        real.name.clone(),
+                        format!(
+                            "realization `{}` maps source relation `{law_name}` to mismatched types `{:?}` and `{:?}` in `{}`",
+                            real.name, lj.ty, rj.ty, dst.name
+                        ),
+                    ));
+                    continue;
+                }
+                (Err(e), _) | (_, Err(e)) => {
+                    errors.push(e);
+                    continue;
+                }
+                _ => {}
+            }
+
+            if !verify_target_relation_equiv(dst, &mapped_params, &lhs_img, &rhs_img, prover) {
+                errors.push(CheckError::new(
+                    "C0307",
+                    real.name.clone(),
+                    format!(
+                        "realization `{}` fails to preserve source relation `{law_name}` in target theory `{}`",
+                        real.name, dst.name
+                    ),
+                ));
+            }
+        }
+    }
+
     if errors.is_empty() {
         Ok(())
     } else {
         Err(errors)
     }
+}
+
+fn check_obj_declared(theory: &CoreTheory, obj: &Obj) -> Result<(), String> {
+    match obj {
+        Obj::Unit | Obj::Scalar(_) | Obj::Index(_) | Obj::Theory(_) => Ok(()),
+        Obj::Named(n) => {
+            if theory.objects.contains(n) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "object `{n}` is not declared in target theory `{}`",
+                    theory.name
+                ))
+            }
+        }
+        Obj::Tensor(a, b) | Obj::DirectSum(a, b) | Obj::Hom(a, b) => {
+            check_obj_declared(theory, a)?;
+            check_obj_declared(theory, b)
+        }
+        Obj::Dual(a) | Obj::Forall { body: a, .. } => check_obj_declared(theory, a),
+    }
+}
+
+fn collect_generators(term: &CoreTerm, out: &mut BTreeSet<SmolStr>) {
+    match term {
+        CoreTerm::Gen { name, .. } => {
+            out.insert(name.clone());
+        }
+        CoreTerm::Comp(a, b)
+        | CoreTerm::Tensor(a, b)
+        | CoreTerm::Add(a, b)
+        | CoreTerm::App { func: a, arg: b } => {
+            collect_generators(a, out);
+            collect_generators(b, out);
+        }
+        CoreTerm::Scale { body, .. }
+        | CoreTerm::Adj(body)
+        | CoreTerm::Trace { body, .. }
+        | CoreTerm::Lam { body, .. }
+        | CoreTerm::Sum { body, .. }
+        | CoreTerm::Prod { body, .. } => collect_generators(body, out),
+        _ => {}
+    }
+}
+
+fn expand_defs_in_term(
+    theory: &CoreTheory,
+    term: &CoreTerm,
+    bound: &BTreeSet<SmolStr>,
+    depth: usize,
+) -> CoreTerm {
+    if depth > 32 {
+        return term.clone();
+    }
+    match term {
+        CoreTerm::Var(v) => {
+            if !bound.contains(v)
+                && let Some(def) = theory.defs.get(v)
+            {
+                expand_defs_in_term(theory, def, bound, depth + 1)
+            } else {
+                term.clone()
+            }
+        }
+        CoreTerm::Comp(a, b) => CoreTerm::comp(
+            expand_defs_in_term(theory, a, bound, depth + 1),
+            expand_defs_in_term(theory, b, bound, depth + 1),
+        ),
+        CoreTerm::Tensor(a, b) => CoreTerm::tensor(
+            expand_defs_in_term(theory, a, bound, depth + 1),
+            expand_defs_in_term(theory, b, bound, depth + 1),
+        ),
+        CoreTerm::Add(a, b) => CoreTerm::plus(
+            expand_defs_in_term(theory, a, bound, depth + 1),
+            expand_defs_in_term(theory, b, bound, depth + 1),
+        ),
+        CoreTerm::Scale { coeff, body } => CoreTerm::scale(
+            coeff.clone(),
+            expand_defs_in_term(theory, body, bound, depth + 1),
+        ),
+        CoreTerm::Adj(body) => CoreTerm::adj(expand_defs_in_term(theory, body, bound, depth + 1)),
+        CoreTerm::Trace { traced, body } => CoreTerm::trace(
+            traced.clone(),
+            expand_defs_in_term(theory, body, bound, depth + 1),
+        ),
+        CoreTerm::Lam {
+            param,
+            param_ty,
+            body,
+        } => {
+            let mut next = bound.clone();
+            next.insert(param.clone());
+            CoreTerm::Lam {
+                param: param.clone(),
+                param_ty: param_ty.clone(),
+                body: Box::new(expand_defs_in_term(theory, body, &next, depth + 1)),
+            }
+        }
+        CoreTerm::App { func, arg } => CoreTerm::App {
+            func: Box::new(expand_defs_in_term(theory, func, bound, depth + 1)),
+            arg: Box::new(expand_defs_in_term(theory, arg, bound, depth + 1)),
+        },
+        CoreTerm::Sum {
+            binder,
+            domain,
+            body,
+        } => {
+            let mut next = bound.clone();
+            next.insert(binder.clone());
+            CoreTerm::Sum {
+                binder: binder.clone(),
+                domain: domain.clone(),
+                body: Box::new(expand_defs_in_term(theory, body, &next, depth + 1)),
+            }
+        }
+        CoreTerm::Prod {
+            binder,
+            domain,
+            body,
+        } => {
+            let mut next = bound.clone();
+            next.insert(binder.clone());
+            CoreTerm::Prod {
+                binder: binder.clone(),
+                domain: domain.clone(),
+                body: Box::new(expand_defs_in_term(theory, body, &next, depth + 1)),
+            }
+        }
+        _ => term.clone(),
+    }
+}
+
+fn verify_target_relation_equiv(
+    dst: &CoreTheory,
+    params: &[(SmolStr, Obj)],
+    lhs: &CoreTerm,
+    rhs: &CoreTerm,
+    prover: Option<&ExactEquivProver<'_>>,
+) -> bool {
+    let bound: BTreeSet<SmolStr> = params.iter().map(|(p, _)| p.clone()).collect();
+    let lhs_exp = expand_defs_in_term(dst, lhs, &bound, 0);
+    let rhs_exp = expand_defs_in_term(dst, rhs, &bound, 0);
+    let lhs_norm = MonoidalLinearCarrier
+        .normalize(dst, &lhs_exp)
+        .unwrap_or_else(|_| lhs_exp.clone());
+    let rhs_norm = MonoidalLinearCarrier
+        .normalize(dst, &rhs_exp)
+        .unwrap_or_else(|_| rhs_exp.clone());
+    if lhs_norm == rhs_norm {
+        return true;
+    }
+
+    if params.is_empty()
+        && let (Ok(cl), Ok(cr)) = (
+            CanonicalAlgebraCarrier.normalize(dst, &lhs_norm),
+            CanonicalAlgebraCarrier.normalize(dst, &rhs_norm),
+        )
+        && cl == cr
+    {
+        return true;
+    }
+
+    // Direct match against a declared exact relation or exact rule in the target theory.
+    for rel in &dst.relations {
+        if rel.params.is_empty() {
+            let rl = MonoidalLinearCarrier
+                .normalize(
+                    dst,
+                    &expand_defs_in_term(dst, &rel.lhs, &BTreeSet::new(), 0),
+                )
+                .unwrap_or_else(|_| rel.lhs.clone());
+            let rr = MonoidalLinearCarrier
+                .normalize(
+                    dst,
+                    &expand_defs_in_term(dst, &rel.rhs, &BTreeSet::new(), 0),
+                )
+                .unwrap_or_else(|_| rel.rhs.clone());
+            if (lhs_norm == rl && rhs_norm == rr) || (lhs_norm == rr && rhs_norm == rl) {
+                return true;
+            }
+        }
+    }
+    for rule in &dst.rules {
+        if matches!(rule.soundness, RuleSoundness::Exact) && rule.params.is_empty() {
+            let rl = MonoidalLinearCarrier
+                .normalize(
+                    dst,
+                    &expand_defs_in_term(dst, &rule.lhs, &BTreeSet::new(), 0),
+                )
+                .unwrap_or_else(|_| rule.lhs.clone());
+            let rr = MonoidalLinearCarrier
+                .normalize(
+                    dst,
+                    &expand_defs_in_term(dst, &rule.rhs, &BTreeSet::new(), 0),
+                )
+                .unwrap_or_else(|_| rule.rhs.clone());
+            if (lhs_norm == rl && rhs_norm == rr) || (lhs_norm == rr && rhs_norm == rl) {
+                return true;
+            }
+        }
+    }
+
+    if let Some(p) = prover
+        && p(dst, params, &lhs_norm, &rhs_norm)
+    {
+        return true;
+    }
+
+    false
 }
 
 fn term_is_hermitian(theory: &CoreTheory, term: &CoreTerm) -> bool {
@@ -1086,6 +1432,15 @@ fn term_is_unitary(theory: &CoreTheory, term: &CoreTerm) -> bool {
 
 /// Authoritative module-wide check across all theories, global rules, derives, and realizations.
 pub fn check_module(module: &CoreModule) -> Result<(), Vec<CheckError>> {
+    check_module_with_prover(module, None)
+}
+
+/// Same as [`check_module`], with an optional exact equational prover for strict realization
+/// relation verification.
+pub fn check_module_with_prover(
+    module: &CoreModule,
+    prover: Option<&ExactEquivProver<'_>>,
+) -> Result<(), Vec<CheckError>> {
     let mut errors = Vec::new();
     for theory in module.theories.values() {
         if let Err(es) = check_theory(theory) {
@@ -1119,13 +1474,13 @@ pub fn check_module(module: &CoreModule) -> Result<(), Vec<CheckError>> {
         }
     }
     for real in &module.global_realizations {
-        if let Err(es) = check_realization(module, real) {
+        if let Err(es) = check_realization_with_prover(module, real, prover) {
             errors.extend(es);
         }
     }
     for theory in module.theories.values() {
         for real in &theory.realizations {
-            if let Err(es) = check_realization(module, real) {
+            if let Err(es) = check_realization_with_prover(module, real, prover) {
                 errors.extend(es);
             }
         }

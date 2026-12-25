@@ -109,6 +109,7 @@ const HOST: weyl_hir::Host = weyl_hir::Host {
     verify_condensate: Some(weyl_lean::modular::lagrangian),
     verify_scaling,
     expand: crate::sw_pass::effective_hamiltonian,
+    prove_core_equiv: weyl_egraph::core_rewrite::prove_exact_equiv_in_theory,
 };
 
 /// Revision of everything [`verify_scaling`] depends on besides the Weyl source.

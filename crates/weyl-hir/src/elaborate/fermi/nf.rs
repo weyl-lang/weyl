@@ -1214,6 +1214,9 @@ impl Elaborator {
                         break;
                     }
                 }
+                if let Some((_, exp)) = self.dressed_defs.get(root) {
+                    root = exp;
+                }
                 if root != name {
                     if let Some(&(target, around)) = self.expansion_roots.get(root) {
                         any(&[target, around])

@@ -84,6 +84,79 @@ impl NCocycle {
             && tuples(self.order, self.degree).all(|a| !a.contains(&0) || self.value(&a) == 0)
             && self.coboundary(group).values.iter().all(|v| *v == 0)
     }
+
+    /// Pull back an `n`-cocycle `ω` on `dst_group` along a group homomorphism
+    /// `φ : src_group → dst_group` (`hom[g] = φ(g)`): `(φ*ω)(g_1, …, g_n) = ω(φ(g_1), …, φ(g_n))`.
+    /// Verifies that `hom` is a valid group homomorphism before pulling back.
+    pub fn pullback(
+        &self,
+        src_group: &FinGroup,
+        dst_group: &FinGroup,
+        hom: &[u32],
+    ) -> Result<Self, String> {
+        if !self.valid(dst_group) {
+            return Err(format!(
+                "source cocycle is not a valid {}-cochain on {}",
+                self.degree, dst_group.name
+            ));
+        }
+        if hom.len() != src_group.order as usize {
+            return Err(format!(
+                "homomorphism table length {} does not match |{}| = {}",
+                hom.len(),
+                src_group.name,
+                src_group.order
+            ));
+        }
+        if hom.first().copied() != Some(0) {
+            return Err("group homomorphism must map identity 0 to identity 0".into());
+        }
+        if let Some(&bad) = hom.iter().find(|&&img| img >= dst_group.order) {
+            return Err(format!(
+                "homomorphism image {bad} is out of range for |{}| = {}",
+                dst_group.name, dst_group.order
+            ));
+        }
+        for a in 0..src_group.order {
+            for b in 0..src_group.order {
+                let lhs = hom[src_group.multiply(a, b) as usize];
+                let rhs = dst_group.multiply(hom[a as usize], hom[b as usize]);
+                if lhs != rhs {
+                    return Err(format!(
+                        "map is not a group homomorphism: φ({a}·{b}) = {lhs} != φ({a})·φ({b}) = {rhs}"
+                    ));
+                }
+            }
+        }
+        const MAX_PULLBACK_ENTRIES: usize = 2_000_000;
+        let Some(deg_u32) = u32::try_from(self.degree).ok() else {
+            return Err(format!("cochain degree {} overflows u32", self.degree));
+        };
+        let Some(table_len) = (src_group.order as usize).checked_pow(deg_u32) else {
+            return Err(format!(
+                "pullback table size |{}|^{} overflows usize",
+                src_group.name, self.degree
+            ));
+        };
+        if table_len > MAX_PULLBACK_ENTRIES {
+            return Err(format!(
+                "pullback table size |{}|^{} = {table_len} exceeds limit {MAX_PULLBACK_ENTRIES}",
+                src_group.name, self.degree
+            ));
+        }
+        let values = tuples(src_group.order, self.degree)
+            .map(|args| {
+                let mapped: Vec<u32> = args.iter().map(|&g| hom[g as usize]).collect();
+                self.value(&mapped)
+            })
+            .collect();
+        Ok(Self {
+            degree: self.degree,
+            order: src_group.order,
+            den: self.den,
+            values,
+        })
+    }
     pub fn coboundary(&self, group: &FinGroup) -> Self {
         assert!(self.valid(group), "invalid cochain");
         let values = tuples(self.order, self.degree + 1)

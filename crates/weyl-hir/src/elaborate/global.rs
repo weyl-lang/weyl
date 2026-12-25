@@ -805,6 +805,7 @@ impl Elaborator {
                         anyon: charge,
                         spacetime: StrictIndices::default(),
                     },
+                    frame: weyl_types::OpFrame::Bare,
                 };
                 if !reported
                     && let Err(d) = check_boundary_charge_absorption(
@@ -1021,6 +1022,21 @@ impl Elaborator {
                         );
                     }
                     self.diagnostics.push(diag);
+                }
+                continue;
+            }
+            if let Some(equal) = self.decide_cluster_equation(lhs, rhs) {
+                if !equal {
+                    self.diagnostics.push(
+                        ClaimFailure::Refuted(DiagCode::E0341)
+                            .diagnostic(
+                                "claimed operator identity does not hold: the two sides have different normal forms",
+                            )
+                            .with_primary_label(
+                                span,
+                                "the sides differ on the finite cluster normal form",
+                            ),
+                    );
                 }
                 continue;
             }

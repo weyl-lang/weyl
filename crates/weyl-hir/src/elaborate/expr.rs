@@ -790,6 +790,7 @@ impl Elaborator {
                             },
                             herm: weyl_types::Herm::Herm,
                             reps: weyl_types::Reps::trivial(),
+                            frame: weyl_types::OpFrame::Bare,
                         };
                         bt.ty = Ty::op(self.module.interner.intern_op(identity));
                     }
@@ -982,6 +983,73 @@ impl Elaborator {
                 err
             })
             .fold(Err::exact(), |acc, arg| acc.join(&arg));
+        if name == "sw_expectation" {
+            if args.len() != 3 {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        DiagCode::E0101,
+                        format!(
+                            "`sw_expectation(obs, H_eff, order)` expects 3 arguments, got {}",
+                            args.len()
+                        ),
+                    )
+                    .with_primary_label(span, "invalid arity"),
+                );
+            } else {
+                let obs_name = match &self.module.exprs[args[0]] {
+                    Expr::Ref { name, .. } => Some(name.clone()),
+                    _ => None,
+                };
+                let exp_name = match &self.module.exprs[args[1]] {
+                    Expr::Ref { name, .. } => Some(name.clone()),
+                    _ => None,
+                };
+                if let Some(exp) = exp_name {
+                    let obs_frame = self
+                        .module
+                        .types
+                        .get_expr(args[0])
+                        .and_then(|t| t.ty.op_in(&self.module.interner))
+                        .map(|op| op.frame.clone());
+                    let valid = matches!(
+                        obs_frame.as_ref(),
+                        Some(weyl_types::OpFrame::Effective { expansion }) if *expansion == exp
+                    ) || matches!(
+                        obs_frame.as_ref(),
+                        Some(weyl_types::OpFrame::Projected { base, .. })
+                            if matches!(base.as_ref(), weyl_types::OpFrame::Effective { expansion } if *expansion == exp)
+                    );
+                    if !valid {
+                        let obs_label = obs_name.as_deref().unwrap_or("observable");
+                        let got = obs_frame
+                            .map(|f| f.to_string())
+                            .unwrap_or_else(|| "non-operator".to_string());
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                DiagCode::E0305,
+                                format!(
+                                    "cannot take ground-state expectation of `{obs_label}` ({got}) in `{exp}`: observable must be dressed in `{exp}`'s frame"
+                                ),
+                            )
+                            .with_primary_label(span, "frame mismatch")
+                            .with_reasoning("T-Frame", Some(span), format!("{got} != effective frame of `{exp}`"))
+                            .with_help(format!("dress `{obs_label}` first via `define {obs_label}_eff ≔ dress {obs_label} in {exp}`")),
+                        );
+                    }
+                }
+            }
+        } else if name == "sw_ground_energy" && args.len() != 2 {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    DiagCode::E0101,
+                    format!(
+                        "`sw_ground_energy(H_eff, order)` expects 2 arguments, got {}",
+                        args.len()
+                    ),
+                )
+                .with_primary_label(span, "invalid arity"),
+            );
+        }
         if trig && args.len() != 1 {
             self.diagnostics.push(
                 Diagnostic::error(
@@ -1821,6 +1889,7 @@ impl Elaborator {
                 spacetime,
                 ..weyl_types::Reps::trivial()
             },
+            frame: of.frame.clone(),
         };
         Typed::new(
             Ty::op(self.module.interner.intern_op(identity)),

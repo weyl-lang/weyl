@@ -786,6 +786,9 @@ impl Elaborator {
                     let p = self.projector_nf(constraint, cluster)?;
                     return within_nf(p.mul(&h)).ok_or_else(|| OVER_BUDGET.to_owned());
                 }
+                if let Some((obs_name, exp_name)) = self.dressed_defs.get(name) {
+                    return self.dressed_nf(obs_name, exp_name, cluster, table);
+                }
                 let Some(&body) = self.define_exprs.get(name) else {
                     return self.effective_nf(name, cluster, table);
                 };
@@ -886,6 +889,71 @@ impl Elaborator {
         Ok(total)
     }
 
+    fn dressed_nf(
+        &self,
+        observable: &SmolStr,
+        expansion: &SmolStr,
+        cluster: &Cluster,
+        table: &mut ModeTable,
+    ) -> Result<SymFermi, String> {
+        let model = self
+            .module
+            .sw_models
+            .iter()
+            .find(|m| m.name == *expansion)
+            .ok_or_else(|| format!("`{expansion}` is not a Schrieffer–Wolff expansion"))?;
+        if model.lattice.is_some() || cluster.lattice.is_some() {
+            return Err(format!(
+                "`{expansion}` is expanded on a lattice of symbolic size; dressed operator normal form requires a finite cluster"
+            ));
+        }
+        if model.modes != cluster.mode_names()
+            || model.bose_modes != cluster.boson_names()
+            || model.spins != cluster.spin_sites()
+        {
+            return Err(format!("`{expansion}` is expanded on another cluster"));
+        }
+        let (_, effective) = self
+            .effective
+            .borrow_mut()
+            .entry(expansion.clone())
+            .or_insert_with(|| (self.host.expand)(model).map(|eff| (model.clone(), eff)))
+            .clone()
+            .map_err(|d| d.message)?;
+        let Some(series) = effective.dressed.get(observable) else {
+            return Err(format!(
+                "dressed observable `{observable}` was not computed for `{expansion}`"
+            ));
+        };
+        let lift = |terms: &[crate::sir::FermiTerm]| {
+            let poly =
+                crate::sir::mixed_poly_with_bose_caps(terms, &model.spins, &model.bose_max_occ)
+                    .ok_or_else(|| {
+                        format!("`{expansion}` names a spin its cluster does not have")
+                    })?;
+            Ok::<_, String>(SymFermi::from_terms(poly.terms().map(
+                |(Tensor(fermi, Tensor(bose, spin)), c)| {
+                    let word = Tensor(
+                        fermi.clone(),
+                        Tensor(bose.clone(), Tensor(spin.clone(), ParaWord::identity())),
+                    );
+                    (Tensor(ParamWord::identity(), word), c.clone())
+                },
+            )))
+        };
+        let mut total = SymFermi::zero();
+        for (exponent, terms) in series {
+            let mut term = lift(terms)?;
+            for (var, power) in effective.vars.iter().zip(exponent) {
+                let x = bounded_pow(&self.cluster_param(var, table)?, u32::from(*power))
+                    .ok_or(OVER_BUDGET)?;
+                term = bounded_mul(&x, &term).ok_or(OVER_BUDGET)?;
+            }
+            total = within_nf(total.add(&term)).ok_or(OVER_BUDGET)?;
+        }
+        Ok(total)
+    }
+
     fn resolve_named_op_nf(
         &self,
         name: &SmolStr,
@@ -897,6 +965,9 @@ impl Elaborator {
             let h = self.resolve_named_op_nf(inner_op, cluster, table, depth + 1)?;
             let p = self.projector_nf(constraint, cluster)?;
             return within_nf(p.mul(&h)).ok_or_else(|| OVER_BUDGET.to_owned());
+        }
+        if let Some((obs_name, exp_name)) = self.dressed_defs.get(name) {
+            return self.dressed_nf(obs_name, exp_name, cluster, table);
         }
         if let Some(&body) = self.define_exprs.get(name) {
             self.cluster_nf(body, &mut Vec::new(), cluster, table, depth + 1)
@@ -1189,7 +1260,251 @@ impl Elaborator {
         }
         self.projected_defs
             .insert(name.clone(), (operator.clone(), constraint.clone()));
-        self.module.types.set_expr(body_id, input_ty);
+        let mut proj_ty = input_ty;
+        if let Some(op_id) = proj_ty.ty.as_op() {
+            let mut op = self.module.interner.get_op(op_id).clone();
+            let sector = match constraint {
+                crate::hir::ProjectionConstraint::NoDoubleOccupancy => {
+                    SmolStr::new("no double occupancy")
+                }
+                crate::hir::ProjectionConstraint::SpinZ { two_m } => {
+                    SmolStr::new(format!("2 S_z = {two_m}"))
+                }
+                crate::hir::ProjectionConstraint::ParticleNumber { n } => {
+                    SmolStr::new(format!("N = {n}"))
+                }
+                crate::hir::ProjectionConstraint::Other { operator, value } => {
+                    SmolStr::new(format!("{operator} = {value}"))
+                }
+            };
+            op.frame = weyl_types::OpFrame::Projected {
+                base: Box::new(op.frame),
+                sector,
+            };
+            proj_ty.ty = weyl_types::Ty::op(self.module.interner.intern_op(op));
+        }
+        self.module.types.set_expr(body_id, proj_ty);
+    }
+
+    /// Type-check `define name ≔ dress observable in of`: verify `of` is a Schrieffer–Wolff
+    /// expansion, `observable` is a bare operator representable on `of`'s cluster, register
+    /// the probe for `e^S O e^{-S}` using the exact same generator `S`, and tag `name` with
+    /// `OpFrame::Effective { expansion: of }`.
+    pub(in crate::elaborate) fn check_dress(
+        &mut self,
+        name: &SmolStr,
+        observable: &SmolStr,
+        of: &SmolStr,
+        body_id: ExprId,
+        span: weyl_syntax::Span,
+    ) {
+        use weyl_syntax::{DiagCode, Diagnostic};
+        let fail = |code: DiagCode, msg: String, label: &str, help: &str| {
+            let mut d = Diagnostic::error(code, msg)
+                .with_primary_label(span, label)
+                .with_reasoning("T-Dress", Some(span), label.to_owned());
+            if !help.is_empty() {
+                d = d.with_help(help);
+            }
+            d
+        };
+        let Some(cluster) = self.sw_clusters.get(of).cloned() else {
+            self.diagnostics.push(fail(
+                DiagCode::E0412,
+                format!("`{name}`: `dress` requires a Schrieffer–Wolff expansion, got `{of}`"),
+                "not a Schrieffer–Wolff expansion",
+                "",
+            ));
+            return;
+        };
+        let Some(obs_typed) = self.module.types.named_types.get(observable).cloned() else {
+            self.diagnostics.push(fail(
+                DiagCode::E0101,
+                format!("`{name}`: dressed observable `{observable}` is not defined"),
+                "undefined observable",
+                "",
+            ));
+            return;
+        };
+        let Some(obs_op_id) = obs_typed.ty.as_op() else {
+            self.diagnostics.push(fail(
+                DiagCode::E0101,
+                format!("`{name}`: `{observable}` is not an operator"),
+                "expected an operator",
+                "",
+            ));
+            return;
+        };
+        let obs_op = self.module.interner.get_op(obs_op_id).clone();
+        if obs_op.frame != weyl_types::OpFrame::Bare {
+            self.diagnostics.push(fail(
+                DiagCode::E0305,
+                format!(
+                    "`{name}`: cannot dress `{observable}` from {}; only bare operators can be dressed into `{of}`",
+                    obs_op.frame
+                ),
+                "frame mismatch",
+                "multiply bare operators first, then dress into `H_eff`, and project last",
+            ));
+            return;
+        }
+        let Some(obs_body) = self.module.define_body(observable) else {
+            self.diagnostics.push(fail(
+                DiagCode::E0101,
+                format!("`{name}`: `{observable}` has no operator definition body"),
+                "missing operator body",
+                "",
+            ));
+            return;
+        };
+        let mut table = ModeTable::default();
+        let nf = match self.cluster_nf(obs_body, &mut Vec::new(), &cluster, &mut table, 0) {
+            Ok(nf) => nf,
+            Err(reason) => {
+                self.diagnostics.push(fail(
+                    DiagCode::E0412,
+                    format!(
+                        "`{name}`: observable `{observable}` cannot be written on the cluster of `{of}`: {reason}"
+                    ),
+                    "not an operator on the cluster",
+                    "",
+                ));
+                return;
+            }
+        };
+
+        let Some(model_idx) = self.module.sw_models.iter().position(|m| m.name == *of) else {
+            self.diagnostics.push(fail(
+                DiagCode::E0412,
+                format!("`{name}`: internal: missing SW model for `{of}`"),
+                "missing SW model",
+                "",
+            ));
+            return;
+        };
+        let vars: Vec<SmolStr> = self.module.sw_models[model_idx]
+            .perturbations
+            .iter()
+            .map(|(v, _)| v.clone())
+            .collect();
+        let n_vars = vars.len();
+        let mut by_exp: BTreeMap<Vec<u8>, SymFermi> = BTreeMap::new();
+        for (Tensor(param, word), coeff) in nf.terms() {
+            let mut exp = vec![0u8; n_vars];
+            for (p_idx, p_pow) in param.powers() {
+                let Some(pname) = table.params.get(*p_idx as usize) else {
+                    self.diagnostics.push(fail(
+                        DiagCode::E0412,
+                        format!(
+                            "`{name}`: `{observable}` depends on an unnamed symbolic parameter"
+                        ),
+                        "unsupported parameter",
+                        "",
+                    ));
+                    return;
+                };
+                let Some(vpos) = vars.iter().position(|v| v == pname) else {
+                    self.diagnostics.push(fail(
+                        DiagCode::E0412,
+                        format!(
+                            "`{name}`: `{observable}` depends on symbolic parameter `{pname}` which is not an expansion parameter of `{of}`"
+                        ),
+                        "unknown expansion parameter",
+                        "",
+                    ));
+                    return;
+                };
+                let Ok(pow_u8) = u8::try_from(*p_pow) else {
+                    self.diagnostics.push(fail(
+                        DiagCode::E0412,
+                        format!("`{name}`: parameter power in `{observable}` exceeds u8 range"),
+                        "power overflow",
+                        "",
+                    ));
+                    return;
+                };
+                exp[vpos] = pow_u8;
+            }
+            let entry = by_exp.entry(exp).or_insert_with(SymFermi::zero);
+            *entry = entry.add(&SymFermi::from_terms([(
+                Tensor(ParamWord::identity(), word.clone()),
+                coeff.clone(),
+            )]));
+        }
+
+        let mut poly_terms: Vec<(Vec<u8>, Vec<crate::sir::FermiTerm>)> = Vec::new();
+        for (exp, part) in by_exp {
+            match terms_of(&part) {
+                Ok(ts) if !ts.is_empty() => poly_terms.push((exp, ts)),
+                Ok(_) => {}
+                Err(reason) => {
+                    self.diagnostics.push(fail(
+                        DiagCode::E0412,
+                        format!(
+                            "`{name}`: cannot lower `{observable}` onto `{of}`'s cluster: {reason}"
+                        ),
+                        "cannot lower observable",
+                        "",
+                    ));
+                    return;
+                }
+            }
+        }
+        if poly_terms.is_empty() {
+            poly_terms.push((vec![0u8; n_vars], Vec::new()));
+        }
+
+        let model = &mut self.module.sw_models[model_idx];
+        if !model.dressed_probes.iter().any(|(n, _)| n == observable) {
+            model.dressed_probes.push((observable.clone(), poly_terms));
+            // Invalidate cached expansion so downstream checks recompute with this probe.
+            self.effective.borrow_mut().remove(of);
+        }
+
+        let exp_err = self
+            .module
+            .types
+            .named_types
+            .get(of)
+            .map_or_else(weyl_types::Err::exact, |t| t.err.clone());
+        let mut dressed_op = obs_op;
+        dressed_op.frame = weyl_types::OpFrame::Effective {
+            expansion: of.clone(),
+        };
+        use weyl_types::ErrLattice;
+        let dressed_ty = weyl_types::Typed::new(
+            weyl_types::Ty::op(self.module.interner.intern_op(dressed_op)),
+            obs_typed.err.join(&exp_err),
+        );
+        self.dressed_defs
+            .insert(name.clone(), (observable.clone(), of.clone()));
+        self.module.exprs[body_id] =
+            crate::hir::Expr::Morphism(crate::hir::TheoryMorphism::Dress {
+                observable: observable.clone(),
+                expansion: of.clone(),
+            });
+        self.module.types.set_expr(body_id, dressed_ty);
+    }
+
+    /// Decide an exact operator equality `lhs = rhs` on a finite cluster when either side
+    /// references a projected, dressed, or expanded finite-cluster operator.
+    pub(in crate::elaborate) fn decide_cluster_equation(
+        &self,
+        lhs: ExprId,
+        rhs: ExprId,
+    ) -> Option<bool> {
+        let cluster = self.cluster_in(&[lhs, rhs], None).ok()?;
+        if cluster.lattice.is_some() || cluster.check_modes().is_err() {
+            return None;
+        }
+        let mut table = ModeTable::default();
+        let l = self
+            .cluster_nf(lhs, &mut Vec::new(), &cluster, &mut table, 0)
+            .ok()?;
+        let r = self
+            .cluster_nf(rhs, &mut Vec::new(), &cluster, &mut table, 0)
+            .ok()?;
+        Some(l.sub(&r).is_zero())
     }
 
     /// `expand X ≔ SW of H around H₀ to O(…)`: check the premises of the expansion
@@ -1648,6 +1963,7 @@ impl Elaborator {
             geometry: cluster.geometry(),
             lattice: cluster.lattice,
             probes: Vec::new(),
+            dressed_probes: Vec::new(),
         });
         self.sw_clusters.insert(name.clone(), cluster);
     }

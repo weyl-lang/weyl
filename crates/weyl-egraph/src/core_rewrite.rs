@@ -1566,6 +1566,12 @@ fn apply_checked_realization(
             ));
         }
     }
+    if let Err(errs) =
+        weyl_core::check_realization_with_prover(module, real, Some(&prove_exact_equiv_in_theory))
+    {
+        let msgs: Vec<String> = errs.into_iter().map(|e| e.message).collect();
+        return Err(msgs.join("; "));
+    }
     let transported = apply_realization(real, term);
     check_term(next_theory, &TypeEnv::default(), &transported).map_err(|e| {
         format!(
@@ -1575,6 +1581,221 @@ fn apply_checked_realization(
     })?;
     let normalized = MonoidalLinearCarrier.normalize(next_theory, &transported)?;
     Ok((normalized, real.target_theory.clone()))
+}
+
+/// Prove `lhs == rhs` inside `theory` using ONLY structural exact laws, declared `relations`,
+/// and `@ exact` rules (never `Approx` or `Assumed` rules). Used to verify that strict
+/// `realize` functors preserve every equational law of their source theory.
+pub fn prove_exact_equiv_in_theory(
+    theory: &CoreTheory,
+    params: &[(SmolStr, Obj)],
+    lhs: &CoreTerm,
+    rhs: &CoreTerm,
+) -> bool {
+    let mut skolem = theory.clone();
+    let mut skolem_map: BTreeMap<SmolStr, SmolStr> = BTreeMap::new();
+    for (idx, (p, ty)) in params.iter().enumerate() {
+        let mut fresh = SmolStr::new(format!("__skolem_{idx}_{p}"));
+        let mut salt = 0usize;
+        while skolem.generators.contains_key(&fresh)
+            || skolem.defs.contains_key(&fresh)
+            || skolem.objects.contains(&fresh)
+        {
+            salt += 1;
+            fresh = SmolStr::new(format!("__skolem_{idx}_{salt}_{p}"));
+        }
+        skolem_map.insert(p.clone(), fresh.clone());
+        let (dom, cod) = match ty {
+            Obj::Hom(d, c) => ((**d).clone(), (**c).clone()),
+            other => (Obj::Unit, other.clone()),
+        };
+        skolem.generators.insert(
+            fresh.clone(),
+            weyl_core::GenDecl {
+                name: fresh,
+                index_params: vec![],
+                dom,
+                cod,
+                hermitian: false,
+                unitary: false,
+            },
+        );
+    }
+    fn skolemize(
+        term: &CoreTerm,
+        map: &BTreeMap<SmolStr, SmolStr>,
+        bound: &BTreeSet<SmolStr>,
+    ) -> CoreTerm {
+        match term {
+            CoreTerm::Var(v) if !bound.contains(v) => {
+                if let Some(fresh) = map.get(v) {
+                    CoreTerm::generator(fresh.clone(), vec![])
+                } else {
+                    term.clone()
+                }
+            }
+            CoreTerm::Comp(a, b) => {
+                CoreTerm::comp(skolemize(a, map, bound), skolemize(b, map, bound))
+            }
+            CoreTerm::Tensor(a, b) => {
+                CoreTerm::tensor(skolemize(a, map, bound), skolemize(b, map, bound))
+            }
+            CoreTerm::Add(a, b) => {
+                CoreTerm::plus(skolemize(a, map, bound), skolemize(b, map, bound))
+            }
+            CoreTerm::Scale { coeff, body } => {
+                CoreTerm::scale(coeff.clone(), skolemize(body, map, bound))
+            }
+            CoreTerm::Adj(body) => CoreTerm::adj(skolemize(body, map, bound)),
+            CoreTerm::Trace { traced, body } => {
+                CoreTerm::trace(traced.clone(), skolemize(body, map, bound))
+            }
+            CoreTerm::Lam {
+                param,
+                param_ty,
+                body,
+            } => {
+                let mut next = bound.clone();
+                next.insert(param.clone());
+                CoreTerm::Lam {
+                    param: param.clone(),
+                    param_ty: param_ty.clone(),
+                    body: Box::new(skolemize(body, map, &next)),
+                }
+            }
+            CoreTerm::App { func, arg } => CoreTerm::App {
+                func: Box::new(skolemize(func, map, bound)),
+                arg: Box::new(skolemize(arg, map, bound)),
+            },
+            CoreTerm::Sum {
+                binder,
+                domain,
+                body,
+            } => {
+                let mut next = bound.clone();
+                next.insert(binder.clone());
+                CoreTerm::Sum {
+                    binder: binder.clone(),
+                    domain: domain.clone(),
+                    body: Box::new(skolemize(body, map, &next)),
+                }
+            }
+            CoreTerm::Prod {
+                binder,
+                domain,
+                body,
+            } => {
+                let mut next = bound.clone();
+                next.insert(binder.clone());
+                CoreTerm::Prod {
+                    binder: binder.clone(),
+                    domain: domain.clone(),
+                    body: Box::new(skolemize(body, map, &next)),
+                }
+            }
+            other => other.clone(),
+        }
+    }
+
+    let param_bound: BTreeSet<SmolStr> = params.iter().map(|(p, _)| p.clone()).collect();
+    let lhs_sk = skolemize(
+        &expand_theory_defs(&skolem, lhs, &param_bound, 0),
+        &skolem_map,
+        &BTreeSet::new(),
+    );
+    let rhs_sk = skolemize(
+        &expand_theory_defs(&skolem, rhs, &param_bound, 0),
+        &skolem_map,
+        &BTreeSet::new(),
+    );
+    let lhs_norm = MonoidalLinearCarrier
+        .normalize(&skolem, &lhs_sk)
+        .unwrap_or(lhs_sk);
+    let rhs_norm = MonoidalLinearCarrier
+        .normalize(&skolem, &rhs_sk)
+        .unwrap_or(rhs_sk);
+    if lhs_norm == rhs_norm {
+        return true;
+    }
+
+    let (Ok(lhs_expr), Ok(rhs_expr)) = (term_to_recexpr(&lhs_norm), term_to_recexpr(&rhs_norm))
+    else {
+        return false;
+    };
+
+    let mut rewrites = builtin_structural_rewrites(&skolem);
+    let mut soundness_map = BTreeMap::new();
+    let mut compile_usable_directions =
+        |base_name: String, params: &[(SmolStr, Obj)], lhs: CoreTerm, rhs: CoreTerm| {
+            let lhs_fvs = weyl_core::check::term_free_vars(&lhs);
+            let rhs_fvs = weyl_core::check::term_free_vars(&rhs);
+            let fwd_ok = params
+                .iter()
+                .all(|(p, _)| !rhs_fvs.contains(p) || lhs_fvs.contains(p));
+            let rev_ok = params
+                .iter()
+                .all(|(p, _)| !lhs_fvs.contains(p) || rhs_fvs.contains(p));
+            if fwd_ok {
+                let fwd = CoreRule {
+                    name: SmolStr::new(format!("{base_name}_fwd")),
+                    params: params.to_vec(),
+                    lhs: lhs.clone(),
+                    rhs: rhs.clone(),
+                    soundness: RuleSoundness::Exact,
+                    bidirectional: false,
+                };
+                if let Ok(compiled) = compile_core_rule(&fwd, &mut soundness_map) {
+                    rewrites.extend(compiled);
+                }
+            }
+            if rev_ok {
+                let rev = CoreRule {
+                    name: SmolStr::new(format!("{base_name}_rev")),
+                    params: params.to_vec(),
+                    lhs: rhs,
+                    rhs: lhs,
+                    soundness: RuleSoundness::Exact,
+                    bidirectional: false,
+                };
+                if let Ok(compiled) = compile_core_rule(&rev, &mut soundness_map) {
+                    rewrites.extend(compiled);
+                }
+            }
+        };
+
+    for rel in &skolem.relations {
+        let rel_bound: BTreeSet<SmolStr> = rel.params.iter().map(|(p, _)| p.clone()).collect();
+        compile_usable_directions(
+            format!("rel_{}", rel.name),
+            &rel.params,
+            expand_theory_defs(&skolem, &rel.lhs, &rel_bound, 0),
+            expand_theory_defs(&skolem, &rel.rhs, &rel_bound, 0),
+        );
+    }
+    for rule in &skolem.rules {
+        if !matches!(rule.soundness, RuleSoundness::Exact) {
+            continue;
+        }
+        let rule_bound: BTreeSet<SmolStr> = rule.params.iter().map(|(p, _)| p.clone()).collect();
+        compile_usable_directions(
+            format!("rule_{}", rule.name),
+            &rule.params,
+            expand_theory_defs(&skolem, &rule.lhs, &rule_bound, 0),
+            expand_theory_defs(&skolem, &rule.rhs, &rule_bound, 0),
+        );
+    }
+
+    let mut egraph = EGraph::new(CoreTypeAnalysis::from_theory(&skolem));
+    let lhs_id = egraph.add_expr(&lhs_expr);
+    let rhs_id = egraph.add_expr(&rhs_expr);
+    let runner: TypedRunner = Runner::new(CoreTypeAnalysis::from_theory(&skolem))
+        .with_egraph(egraph)
+        .with_scheduler(SimpleScheduler)
+        .with_iter_limit(12)
+        .with_node_limit(5_000)
+        .run(&rewrites);
+
+    runner.egraph.find(lhs_id) == runner.egraph.find(rhs_id)
 }
 
 /// Execute a programmable [`CoreDerive`] pipeline deterministically.

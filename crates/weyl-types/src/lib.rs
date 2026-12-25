@@ -32,8 +32,8 @@ pub use combinators::{
 };
 pub use err::{
     BudgetEntry, BudgetSource, BudgetStanding, EpiKind, EpiMethod, EpiSource, Err, ErrLattice,
-    ExponentVector, RuntimeUncertainty, Trunc, Valuation, ValueInfo, VarSet, add_err, div_err,
-    mul_err,
+    ExponentVector, NegativePowerError, RuntimeUncertainty, ScaleLaw, Trunc, Valuation, ValueInfo,
+    VarSet, add_err, compose_trunc_with_substitution, div_err, mul_err,
 };
 pub use fiber::{
     Quantity, Reciprocity, ResponsePart, Slot, SpinGroup, SpinGroupElem, SpinGroupError, TensorTy,
@@ -56,9 +56,9 @@ pub use ty::{
     AlgId, AnyonCharge, BoundaryCondensate, CellOffset, ChargeSet, CovTy, DimVec,
     FixedPointCondition, FunctionalTy, GradeSet, HamTy, Herm, IndexKind, IndexMismatch,
     IndexRegistry, IndexVal, Kind, ModelAlgebra, ModelGroup, ModelOrder, ModelSymmetry, ModelTy,
-    NonUniqueFusion, OpTy, OpTyId, Parity, PauliGrade, RatExp, RegionClassId, ScalarTy, StateTy,
-    StrictIndices, SuppTemplate, SyndromeError, TheoryTy, TopoIndex, Ty, TypeInterner, Typed,
-    VectorKind, ZeroOf, fuse_unique,
+    NonUniqueFusion, OpFrame, OpTy, OpTyId, Parity, PauliGrade, RatExp, RegionClassId, ScalarTy,
+    StateTy, StrictIndices, SuppTemplate, SyndromeError, TheoryTy, TopoIndex, Ty, TypeInterner,
+    Typed, VectorKind, ZeroOf, fuse_unique,
 };
 
 #[cfg(test)]
@@ -447,6 +447,7 @@ mod tests {
                 anyon: ChargeSet::trivial(),
                 spacetime: StrictIndices::scalar_even([0, 0, 0, 0]),
             },
+            frame: OpFrame::Bare,
         });
         let scaled_i = synth_scale(
             &mut interner,

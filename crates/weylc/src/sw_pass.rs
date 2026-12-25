@@ -553,7 +553,10 @@ impl Pass for SwExpandPass {
                 );
             }
         };
-        let effective = fermi_effective(&model, &result, reduced);
+        let effective = match fermi_effective(&model, &result, reduced) {
+            Ok(eff) => eff,
+            Err(err) => return sw_failure(node, &err),
+        };
         let progress = Progress::of(&result, opts.order);
         record(node, cx, effective, progress, t0)
     }
@@ -583,12 +586,131 @@ fn transfers_of<W: weyl_canonical::Monomial>(result: &SwResult<W>) -> Vec<Vec<St
         .collect()
 }
 
+fn dress_fermi_probes(
+    model: &FermiSwModel,
+    result: &SwResult<weyl_canonical::FermiWord>,
+) -> Result<std::collections::BTreeMap<smol_str::SmolStr, weyl_hir::sir::SwTermSeries>, SwError> {
+    use std::collections::BTreeMap;
+    let mut out = BTreeMap::new();
+    let n_vars = result.vars.len();
+    let opts = SwOptions {
+        order: result.order,
+        ..SwOptions::default()
+    };
+    for (name, poly_terms) in &model.dressed_probes {
+        let mut combined: BTreeMap<Vec<u8>, weyl_canonical::Poly<weyl_canonical::FermiWord>> =
+            BTreeMap::new();
+        for (base_exp, terms) in poly_terms {
+            let base_deg: u32 = base_exp.iter().map(|&k| u32::from(k)).sum();
+            if base_deg > result.order {
+                continue;
+            }
+            let rem_order = result.order - base_deg;
+            let op = weyl_hir::fermi_poly(terms);
+            let tr = weyl_series::sw::transformed_fermi(
+                &result.generator,
+                &op,
+                n_vars,
+                rem_order,
+                &opts,
+            );
+            if let Some(limit) = tr.stopped {
+                return Err(limit);
+            }
+            if tr.order < rem_order {
+                return Err(SwError::Internal(format!(
+                    "dressed observable `{name}` completed only through order {} of {rem_order}",
+                    tr.order
+                )));
+            }
+            for (e, part) in tr.series {
+                let shifted: Vec<u8> = base_exp.iter().zip(&e).map(|(&a, &b)| a + b).collect();
+                *combined
+                    .entry(shifted)
+                    .or_insert_with(weyl_canonical::Poly::zero) += part;
+            }
+        }
+        combined.retain(|_, op| !op.is_zero());
+        out.insert(
+            name.clone(),
+            combined
+                .into_iter()
+                .map(|(e, op)| (e, fermi_terms(&op)))
+                .collect(),
+        );
+    }
+    Ok(out)
+}
+
+fn dress_mixed_probes(
+    model: &FermiSwModel,
+    result: &SwResult<weyl_hir::MixedWord>,
+) -> Result<std::collections::BTreeMap<smol_str::SmolStr, weyl_hir::sir::SwTermSeries>, SwError> {
+    use std::collections::BTreeMap;
+    let mut out = BTreeMap::new();
+    let n_vars = result.vars.len();
+    let opts = SwOptions {
+        order: result.order,
+        ..SwOptions::default()
+    };
+    for (name, poly_terms) in &model.dressed_probes {
+        let mut combined: BTreeMap<Vec<u8>, weyl_canonical::Poly<weyl_hir::MixedWord>> =
+            BTreeMap::new();
+        for (base_exp, terms) in poly_terms {
+            let base_deg: u32 = base_exp.iter().map(|&k| u32::from(k)).sum();
+            if base_deg > result.order {
+                continue;
+            }
+            let rem_order = result.order - base_deg;
+            let Some(op) = mixed_poly_with_bose_caps(terms, &model.spins, &model.bose_max_occ)
+            else {
+                return Err(SwError::Internal(format!(
+                    "dressed observable `{name}` names a spin or boson cap outside `{}`",
+                    model.name
+                )));
+            };
+            let tr = weyl_series::sw::transformed_mixed(
+                &result.generator,
+                &op,
+                n_vars,
+                rem_order,
+                &opts,
+            );
+            if let Some(limit) = tr.stopped {
+                return Err(limit);
+            }
+            if tr.order < rem_order {
+                return Err(SwError::Internal(format!(
+                    "dressed observable `{name}` completed only through order {} of {rem_order}",
+                    tr.order
+                )));
+            }
+            for (e, part) in tr.series {
+                let shifted: Vec<u8> = base_exp.iter().zip(&e).map(|(&a, &b)| a + b).collect();
+                *combined
+                    .entry(shifted)
+                    .or_insert_with(weyl_canonical::Poly::zero) += part;
+            }
+        }
+        combined.retain(|_, op| !op.is_zero());
+        out.insert(
+            name.clone(),
+            combined
+                .into_iter()
+                .map(|(e, op)| (e, mixed_terms(&op)))
+                .collect(),
+        );
+    }
+    Ok(out)
+}
+
 fn fermi_effective(
     model: &FermiSwModel,
     result: &SwResult<weyl_canonical::FermiWord>,
     reduced: Option<ReducedForm>,
-) -> EffectiveHamiltonian {
-    EffectiveHamiltonian {
+) -> Result<EffectiveHamiltonian, SwError> {
+    let dressed = dress_fermi_probes(model, result)?;
+    Ok(EffectiveHamiltonian {
         name: model.name.clone(),
         vars: result.vars.clone(),
         order: result.order,
@@ -600,10 +722,11 @@ fn fermi_effective(
             .iter()
             .map(|(e, op)| (e.clone(), fermi_terms(op)))
             .collect(),
+        dressed,
         transfers: transfers_of(result),
         reduced,
         cell: None,
-    }
+    })
 }
 
 /// `None` when a term names a spin or a weight the cluster does not declare.
@@ -629,8 +752,9 @@ fn mixed_problem(model: &FermiSwModel) -> Option<SwProblem<weyl_hir::MixedWord>>
 fn mixed_effective(
     model: &FermiSwModel,
     result: &SwResult<weyl_hir::MixedWord>,
-) -> EffectiveHamiltonian {
-    EffectiveHamiltonian {
+) -> Result<EffectiveHamiltonian, SwError> {
+    let dressed = dress_mixed_probes(model, result)?;
+    Ok(EffectiveHamiltonian {
         name: model.name.clone(),
         vars: result.vars.clone(),
         order: result.order,
@@ -642,10 +766,11 @@ fn mixed_effective(
             .iter()
             .map(|(e, op)| (e.clone(), mixed_terms(op)))
             .collect(),
+        dressed,
         transfers: transfers_of(result),
         reduced: None,
         cell: None,
-    }
+    })
 }
 
 /// Wall-clock seconds an expansion may take while a program is checked.
@@ -700,7 +825,10 @@ fn expand_finite(
                 .with_help("the expansion broke a symmetry of H₀ and V; please report this"));
             }
         };
-        (fermi_effective(model, &result, reduced), result.stopped)
+        (
+            fermi_effective(model, &result, reduced).map_err(failed)?,
+            result.stopped,
+        )
     } else {
         let problem = mixed_problem(model).ok_or_else(|| {
             Diagnostic::error(
@@ -712,7 +840,10 @@ fn expand_finite(
             )
         })?;
         let result = schrieffer_wolff_mixed(&problem, &opts).map_err(failed)?;
-        (mixed_effective(model, &result), result.stopped)
+        (
+            mixed_effective(model, &result).map_err(failed)?,
+            result.stopped,
+        )
     };
     match stopped {
         Some(limit) => Err(Diagnostic::error(
@@ -754,7 +885,10 @@ fn run_mixed(
         Ok(r) => r,
         Err(err) => return sw_failure(node, &err),
     };
-    let effective = mixed_effective(model, &result);
+    let effective = match mixed_effective(model, &result) {
+        Ok(eff) => eff,
+        Err(err) => return sw_failure(node, &err),
+    };
     let progress = Progress::of(&result, opts.order);
     record(node, cx, effective, progress, t0)
 }

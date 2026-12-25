@@ -963,6 +963,7 @@ impl<'a> Host<'a> {
                     )
                 })
                 .collect(),
+            dressed_probes: Vec::new(),
         }
     }
 
@@ -1030,6 +1031,7 @@ impl<'a> Host<'a> {
                 .collect(),
             transfers: transfers.to_vec(),
             reduced: None,
+            dressed: BTreeMap::new(),
             cell: Some(CellModes {
                 fermion_at: at(&fermions),
                 boson_at: at(&bosons),
@@ -1889,6 +1891,7 @@ pub fn expand_lattice(
                     .map(|ts| ts.iter().map(ToString::to_string).collect())
                     .collect(),
                 reduced: None,
+                dressed: BTreeMap::new(),
                 cell: None,
             };
             Some((m, effective))
@@ -1970,6 +1973,7 @@ mod tests {
             },
             lattice: Some(lattice),
             probes: Vec::new(),
+            dressed_probes: Vec::new(),
         };
         let err = Host::new(&model, lattice).err().unwrap();
         assert!(err.contains("cannot be reconstructed"), "{err}");

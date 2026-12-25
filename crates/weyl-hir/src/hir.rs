@@ -753,13 +753,24 @@ pub fn format_expr(id: ExprId, hir: &HirModule) -> String {
             }
             text
         }
+        Expr::Morphism(TheoryMorphism::Dress {
+            observable,
+            expansion,
+        }) => format!("dress {observable} in {expansion}"),
         Expr::Written(written) => format!("<{written}>"),
     }
 }
 
-/// Whether `name` is a function that reads a spin coupling off an SW result:
-/// `spin_exchange` for `S_i·S_j`, `spin_chirality` for `S_i·(S_j×S_k)` and
-/// `ring_exchange` for `(S_i·S_j)(S_k·S_l)`.
+/// Whether `name` is a function that reads an exact coupling or ground-state observable
+/// off an SW result: `spin_exchange`, `spin_chirality`, `ring_exchange`,
+/// `sw_expectation`, or `sw_ground_energy`.
 pub fn is_spin_coefficient(name: &str) -> bool {
-    matches!(name, "spin_exchange" | "spin_chirality" | "ring_exchange")
+    matches!(
+        name,
+        "spin_exchange"
+            | "spin_chirality"
+            | "ring_exchange"
+            | "sw_expectation"
+            | "sw_ground_energy"
+    )
 }

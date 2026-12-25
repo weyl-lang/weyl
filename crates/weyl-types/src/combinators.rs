@@ -436,6 +436,7 @@ pub fn hermitian_op_skeleton() -> OpTy {
         supp: crate::ty::SuppTemplate::default(),
         herm: Herm::Herm,
         reps: crate::reps::Reps::trivial(),
+        frame: crate::ty::OpFrame::Bare,
     }
 }
 
