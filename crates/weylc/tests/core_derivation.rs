@@ -2494,16 +2494,45 @@ transform Unfounded : Bare -> Vec_Z2 := condense { 1, e }
 }
 
 #[test]
-fn a_duality_beyond_the_search_is_undetermined() {
-    // D(Z2³) has electric-magnetic dualities, and rank 64 is beyond the search for them.
+fn a_cocycle_can_exchange_boundaries_beyond_the_duality_search_bound() {
+    // A nontrivial group cocycle supplies the permutation directly at rank 64.
     let source = "\
 theory Bulk { carrier double(Vec(Z2xZ2xZ2)) obj 1 }
+transform T : Bulk -> Bulk = dual
+";
+    let report = CompileSession::from_source("cocycle-duality.weyl", source)
+        .run_pipeline()
+        .unwrap();
+    let analysis = &report.symtft_analyses[0];
+    assert_eq!(analysis.bulk_anyon_count, 64);
+    assert!(analysis.admissible && !analysis.undetermined);
+    let instance = &report.symtft_instances[0];
+    let [(0, weyl_topo::condensation::ModularClaim::Symmetry(perm))] = instance.claims.as_slice()
+    else {
+        panic!("expected a symmetry witness for the declared duality");
+    };
+    let action = instance.category.boundary_action(perm);
+    assert!(action.iter().enumerate().any(|(i, &j)| i != j));
+    for (i, &j) in action.iter().enumerate() {
+        assert_eq!(action.get(j), Some(&i), "boundary {i} did not return");
+    }
+    // The offline pipeline still needs a kernel proof of the lift and transport.
+    assert!(!analysis.lean.is_complete());
+    assert_eq!(report.verification(), "inconclusive");
+}
+
+#[test]
+fn a_duality_beyond_the_search_is_undetermined() {
+    // D(Q₈) has rank 22 and no boundary exchange from a group cocycle.
+    let source = "\
+theory Bulk { carrier double(Vec(Q8)) obj 1 }
 transform T : Bulk -> Bulk = dual
 ";
     let report = CompileSession::from_source("skipped-search.weyl", source)
         .run_pipeline()
         .unwrap();
     let analysis = &report.symtft_analyses[0];
+    assert_eq!(analysis.bulk_anyon_count, 22);
     assert!(
         analysis.undetermined && !analysis.admissible,
         "{analysis:?}"
