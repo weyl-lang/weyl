@@ -1155,12 +1155,7 @@ impl Elaborator {
         }
         let child = |id| self.quadratic_coefficient(id, depth + 1);
         match &self.module.exprs[id] {
-            Expr::ScalarRef(name)
-                if name == "i"
-                    && self.module.types.get_expr(id).is_some_and(|t| {
-                        t.ty == weyl_types::Ty::Scalar(weyl_types::ScalarTy::Complex)
-                    }) =>
-            {
+            Expr::ScalarRef(_) if self.module.is_imaginary_unit(id) => {
                 self.quadratic_scalar(&ScalarExpr::ImagUnit, depth)
             }
             Expr::ScalarRef(name) if self.define_exprs.contains_key(name) => {

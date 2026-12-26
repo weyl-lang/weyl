@@ -7,12 +7,13 @@
 
 use smol_str::SmolStr;
 use weyl_syntax::{DiagCode, Diagnostic, Span};
+use weyl_types::FusionCatRef;
 
 use crate::cohomology_model::applied;
 use crate::hir::Extent;
 use crate::hir::{
-    CellSet, ClaimKind, Declarations, DefinitionForm, FSymbolEntry, FusionCategoryExpr,
-    GivenIdentity, Item, ItemId, Property, SiteSet,
+    CellSet, ClaimKind, Declarations, DefinitionForm, FSymbolEntry, GivenIdentity, Item, ItemId,
+    Property, SiteSet,
 };
 use crate::steps::ModelSteps;
 
@@ -21,7 +22,7 @@ use crate::steps::ModelSteps;
 pub struct LevinWen {
     /// The name of the Hamiltonian.
     pub name: SmolStr,
-    pub category: FusionCategoryExpr,
+    pub category: FusionCatRef,
     pub f_symbols: Vec<FSymbolEntry>,
     /// Where the category is declared.
     pub category_span: Span,
@@ -144,7 +145,7 @@ fn claimed(clause: &ClaimKind, ham: &SmolStr) -> Result<Option<i64>, ()> {
 /// degeneracies, or why they do not fit together.
 fn configure(declared: &Declarations, whole: Option<Span>) -> (Vec<Diagnostic>, Option<LevinWen>) {
     let mut lattice: Option<(SmolStr, u32, u32)> = None;
-    let mut data: Option<(SmolStr, FusionCategoryExpr, Vec<FSymbolEntry>, Span)> = None;
+    let mut data: Option<(SmolStr, FusionCatRef, Vec<FSymbolEntry>, Span)> = None;
     let mut space: Option<(SmolStr, SmolStr, SiteSet, Span)> = None;
     let mut definition = None;
     let mut out = StringNetModel::default();

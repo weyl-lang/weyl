@@ -62,6 +62,24 @@ impl DiagramReport {
 
 /// Run the pipeline on the text of a theory.
 pub fn run(text: &str, options: &DiagramOptions) -> Result<DiagramReport, String> {
+    run_with_exports(text, options.limits, |file, source| {
+        let Some(dir) = &options.emit else {
+            return Ok(());
+        };
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let path = dir.join(file);
+        std::fs::write(&path, source).map_err(|e| format!("{}: {e}", path.display()))
+    })
+}
+
+/// Send each generated module to a sink before checking those exact bytes.
+/// The sink receives the suggested file name and Lean source, even if Lean
+/// subsequently rejects the proof.
+pub fn run_with_exports(
+    text: &str,
+    limits: SearchLimits,
+    mut emit: impl FnMut(&str, &str) -> Result<(), String>,
+) -> Result<DiagramReport, String> {
     let theory = certified_theory(text)?;
     let signature = &theory.signature;
     let mut models = Vec::new();
@@ -117,7 +135,7 @@ pub fn run(text: &str, options: &DiagramOptions) -> Result<DiagramReport, String
             allowed.as_deref(),
             &theorem.lhs,
             &theorem.rhs,
-            options.limits,
+            limits,
         )?
         else {
             statements.push((
@@ -142,12 +160,7 @@ pub fn run(text: &str, options: &DiagramOptions) -> Result<DiagramReport, String
         rules.sort();
         rules.dedup();
         let export = export_proof(signature, &theory.rules, &theorem.name, &proof)?;
-        if let Some(dir) = &options.emit {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-            let path = dir.join(format!("{}.lean", export.theorem));
-            std::fs::write(&path, &export.source)
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-        }
+        emit(&format!("{}.lean", export.theorem), &export.source)?;
         let verdict = match check_proof(&project, &export) {
             Err(error) => Verdict::LeanRejected { steps, error },
             Ok(axioms) => Verdict::Proved {

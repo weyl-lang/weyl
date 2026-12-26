@@ -10,13 +10,14 @@
 use weyl_canonical::{CRational, FermiPoly, FermiWord, OperatorAlgebra};
 use weyl_num::Rational;
 
+use crate::action::Auto;
 use crate::group::SymmetryGroup;
 
 /// A Fock basis state: bit `m` set means mode `m` is occupied.
 pub type Occupation = u64;
 
 /// `|occ⟩ = c†_{m₁} c†_{m₂} … |0⟩` with `m₁ < m₂ < …`, as an operator applied to the vacuum.
-pub(crate) fn state_word(occ: Occupation) -> FermiPoly {
+fn state_word(occ: Occupation) -> FermiPoly {
     (0..64u32)
         .filter(|m| occ >> m & 1 == 1)
         .fold(FermiPoly::identity(), |acc, m| {
@@ -24,45 +25,22 @@ pub(crate) fn state_word(occ: Occupation) -> FermiPoly {
         })
 }
 
-/// The components of `op |0⟩` on the Fock basis.
-pub(crate) fn on_vacuum(op: &FermiPoly) -> Vec<(Occupation, CRational)> {
-    let mut out = Vec::new();
-    for (word, c) in op.terms() {
-        if !word.annihilators().is_empty() || word.creators().iter().any(|&m| m >= 64) {
-            continue;
-        }
-        let occ = word
-            .creators()
-            .iter()
-            .fold(0u64, |acc, m| acc | (1u64 << m));
-        // The normal form orders creators like `state_word`, up to a sign it records.
-        let reference = state_word(occ);
-        let (ref_word, ref_c) = reference
-            .terms()
-            .next()
-            .expect("a non-empty product of creators");
-        debug_assert_eq!(ref_word, word);
-        out.push((occ, c * &ref_c.inv().expect("±1")));
-    }
-    out
-}
-
-fn creators_only(word: &FermiWord) -> bool {
-    word.annihilators().is_empty()
-}
-
-/// `⟨out| op |inp⟩`.
+/// `⟨out| op |inp⟩` in the occupation basis (all modes must fit in a u64).
 pub fn matrix_element(op: &FermiPoly, out: Occupation, inp: Occupation) -> CRational {
-    on_vacuum(&op.mul(&state_word(inp)))
+    op.apply(inp)
         .into_iter()
-        .find(|(o, _)| *o == out)
-        .map_or_else(CRational::zero, |(_, c)| c)
+        .filter(|(o, _)| *o == out)
+        .fold(CRational::zero(), |acc, (_, c)| &acc + &c)
 }
 
 /// The states of lowest energy when `h0` is diagonal in the occupation basis; `None`
 /// when it is not (or has a complex diagonal).
 pub fn ground_space(h0: &FermiPoly, n_modes: u32) -> Option<Vec<Occupation>> {
-    if !h0.terms().all(|(w, _)| w.creators() == w.annihilators()) || n_modes > 20 {
+    if !h0
+        .terms()
+        .all(|(w, _)| w.creators() == w.annihilators() && w.creators().iter().all(|&m| m < n_modes))
+        || n_modes > 20
+    {
         return None;
     }
     let mut energies = Vec::with_capacity(1 << n_modes);
@@ -91,32 +69,50 @@ pub fn character(
     if group.has_antilinear() {
         return Err("a Fock-space character needs a group of linear symmetries".into());
     }
+    let states = sorted_basis(states)?;
+    group
+        .elements
+        .iter()
+        .map(|g| trace(g, &states, &states))
+        .collect()
+}
+
+pub(crate) fn sorted_basis(states: &[Occupation]) -> Result<Vec<Occupation>, String> {
     let mut sorted = states.to_vec();
     sorted.sort_unstable();
     if sorted.windows(2).any(|w| w[0] == w[1]) {
         return Err("duplicate occupation state in basis".into());
     }
-    let states = &sorted[..];
-    let mut chi = Vec::with_capacity(group.order());
-    for g in &group.elements {
-        let mut trace = CRational::zero();
-        for &s in states {
-            let image = g.apply(&state_word(s));
-            if !image.terms().all(|(w, _)| creators_only(w)) {
+    Ok(sorted)
+}
+
+/// Trace on a sector of a sorted invariant Fock basis.
+pub(crate) fn trace(
+    g: &Auto<FermiWord>,
+    sector: &[Occupation],
+    basis: &[Occupation],
+) -> Result<CRational, String> {
+    let mut tr = CRational::zero();
+    for &s in sector {
+        let image = g.apply(&state_word(s));
+        for (word, _) in image.terms() {
+            if !word.annihilators().is_empty() {
                 return Err("a group element does not fix the vacuum".into());
             }
-            for (o, c) in on_vacuum(&image) {
-                if states.binary_search(&o).is_err() {
-                    return Err("the subspace is not invariant under the group".into());
-                }
-                if o == s {
-                    trace = &trace + &c;
-                }
+            if word.creators().iter().any(|&m| m >= 64) {
+                return Err("a group element maps a state outside the occupation basis".into());
             }
         }
-        chi.push(trace);
+        for (o, c) in image.apply(0) {
+            if basis.binary_search(&o).is_err() {
+                return Err("the subspace is not invariant under the group".into());
+            }
+            if o == s {
+                tr = &tr + &c;
+            }
+        }
     }
-    Ok(chi)
+    Ok(tr)
 }
 
 /// `dim End_G(P) = |G|⁻¹ Σ_g |χ(g)|²`: the number of independent Hermitian operators on
@@ -125,19 +121,7 @@ pub fn commutant_dimension(
     group: &SymmetryGroup<FermiWord>,
     states: &[Occupation],
 ) -> Result<u64, String> {
-    let chi = character(group, states)?;
-    let sum = chi.iter().fold(Rational::zero(), |acc, c| {
-        &acc + &(&(&c.re * &c.re) + &(&c.im * &c.im))
-    });
-    let dim = &sum / &Rational::from_i64(group.order() as i64);
-    if !dim.is_integer() {
-        return Err(format!(
-            "⟨χ, χ⟩ = {dim} is not an integer: the character is wrong"
-        ));
-    }
-    dim.to_string()
-        .parse()
-        .map_err(|_| format!("⟨χ, χ⟩ = {dim} is out of range"))
+    dimension(group, states, None)
 }
 
 /// `dim Hom_G(P, P ⊗ ψ) = |G|⁻¹ Σ_g ψ(g)* |χ(g)|²`: the number of independent operators on
@@ -148,19 +132,48 @@ pub fn covariant_dimension(
     states: &[Occupation],
     psi: &[CRational],
 ) -> Result<u64, String> {
-    if psi.len() != group.order() {
+    dimension(group, states, Some(psi))
+}
+
+pub(crate) fn check_weights(order: usize, psi: Option<&[CRational]>) -> Result<(), String> {
+    if let Some(p) = psi
+        && p.len() != order
+    {
         return Err(format!(
-            "character has {} entries for a group of order {}",
-            psi.len(),
-            group.order()
+            "character has {} entries for a group of order {order}",
+            p.len()
         ));
     }
+    Ok(())
+}
+
+fn dimension(
+    group: &SymmetryGroup<FermiWord>,
+    states: &[Occupation],
+    psi: Option<&[CRational]>,
+) -> Result<u64, String> {
+    check_weights(group.order(), psi)?;
+    let one = CRational::one();
     let chi = character(group, states)?;
-    let sum = chi.iter().zip(psi).fold(CRational::zero(), |acc, (c, p)| {
-        let norm = CRational::real(&(&c.re * &c.re) + &(&c.im * &c.im));
-        &acc + &(&p.conj() * &norm)
-    });
-    let dim = &sum.re / &Rational::from_i64(group.order() as i64);
+    multiplicity(
+        chi.into_iter()
+            .enumerate()
+            .map(|(i, c)| Ok((c, psi.map_or(&one, |p| &p[i])))),
+    )
+}
+
+/// Character inner product ⟨ψ, χ*χ⟩ for the given action.
+pub(crate) fn multiplicity<'a>(
+    terms: impl ExactSizeIterator<Item = Result<(CRational, &'a CRational), String>>,
+) -> Result<u64, String> {
+    let order = Rational::from_i64(terms.len() as i64);
+    let mut sum = CRational::zero();
+    for term in terms {
+        let (chi, weight) = term?;
+        let norm = CRational::real(&(&chi.re * &chi.re) + &(&chi.im * &chi.im));
+        sum = &sum + &(&weight.conj() * &norm);
+    }
+    let dim = &sum.re / &order;
     if !sum.im.is_zero() || !dim.is_integer() || dim < Rational::zero() {
         return Err(format!(
             "the multiplicity {sum}/|G| is not a natural number"
@@ -221,6 +234,14 @@ mod tests {
 
     fn n(m: u32) -> FermiPoly {
         FermiPoly::create(m).mul(&FermiPoly::annihilate(m))
+    }
+
+    #[test]
+    fn matrix_element_adds_all_paths_with_fermion_signs() {
+        let op = FermiPoly::identity().sub(&n(0));
+        assert_eq!(matrix_element(&op, 1, 1), CRational::zero());
+        assert_eq!(matrix_element(&c(1), 1, 3), CRational::from_i64(-1));
+        assert!(ground_space(&n(2), 2).is_none());
     }
 
     #[test]

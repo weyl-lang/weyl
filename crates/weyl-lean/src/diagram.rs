@@ -25,7 +25,7 @@ use crate::string_diagram::{
     Diagram, Focus, Layer, Node, Obj, Origin, Proof, Rule, Signature, Step,
 };
 
-use crate::lean::{LeanProject, foreign_axioms};
+use crate::lean::LeanProject;
 
 /// A Lean file stating and proving one diagram equation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -458,21 +458,10 @@ fn exchange(
 /// Have Lean check an exported proof. Returns the axioms the theorem depends on, all of
 /// them standard; an error is Lean's first complaint or the list of foreign axioms.
 pub fn check_proof(project: &LeanProject, export: &DiagramExport) -> Result<Vec<String>, String> {
-    let output = project.run(&export.source)?;
-    if let Some(error) = output.first_error() {
-        return Err(error);
-    }
-    if !output.success {
-        return Err("Lean failed to check the diagram proof".into());
-    }
-    let axioms = output
+    project
+        .certified_output(&export.source, std::slice::from_ref(&export.theorem))?
         .axioms_of(&export.theorem)
-        .ok_or("Lean did not report the axioms of the theorem")?;
-    let foreign = foreign_axioms(&axioms, &[]);
-    if !foreign.is_empty() {
-        return Err(format!("the proof depends on {}", foreign.join(", ")));
-    }
-    Ok(axioms)
+        .ok_or_else(|| format!("missing axiom report for {}", export.theorem))
 }
 
 #[cfg(test)]

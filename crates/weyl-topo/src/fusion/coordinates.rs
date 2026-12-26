@@ -43,6 +43,10 @@ impl Coordinates {
     }
 
     pub(super) fn check(&mut self, n: u32, eq: &super::CoherenceEquation<'_>) -> bool {
+        !self.record_equation(eq) || eq.holds(n)
+    }
+
+    pub(crate) fn record_equation(&mut self, eq: &super::CoherenceEquation<'_>) -> bool {
         let mut lhs = Vec::new();
         let mut rhs = Vec::new();
         for pair in &eq.pairs {
@@ -55,7 +59,7 @@ impl Coordinates {
             rhs.push(triple.map(|z| self.symbol(z)).to_vec());
         }
 
-        !self.insert(lhs, rhs) || eq.holds(n)
+        self.insert(lhs, rhs)
     }
 
     pub fn entries(&mut self, op: &MatrixUnitOp, sites: &[u32]) -> Rows {
@@ -88,5 +92,74 @@ impl Coordinates {
             }
         }
         self.record(rows);
+    }
+
+    pub fn multiplication(&mut self, a: &MatrixUnitOp, b: &MatrixUnitOp, rhs: &[&MatrixUnitOp]) {
+        let sites = [a, b]
+            .into_iter()
+            .chain(rhs.iter().copied())
+            .flat_map(MatrixUnitOp::sites)
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let left = self.entries(a, &sites);
+        let right = self.entries(b, &sites);
+        let sum = rhs
+            .iter()
+            .map(|op| self.entries(op, &sites))
+            .collect::<Vec<_>>();
+        self.product(&left, &right, &sum);
+    }
+
+    pub fn record_steps(
+        &mut self,
+        n: u32,
+    ) -> impl FnMut(crate::string_net::ContractionStep<'_>) + '_ {
+        use crate::string_net::ContractionStep;
+        let mut rows = BTreeMap::<Vec<u32>, (Sum, Sum)>::new();
+        let mut diagonal = BTreeMap::<usize, i64>::new();
+        move |step| match step {
+            ContractionStep::Projectors(blocks) => {
+                for p in blocks.sectors.values() {
+                    self.multiplication(p, p, &[p]);
+                }
+            }
+            ContractionStep::Product(key, a, b) => {
+                rows.entry(key.to_vec())
+                    .or_default()
+                    .0
+                    .push(vec![self.symbol(a), self.symbol(b)]);
+            }
+            ContractionStep::ReverseProduct(key, a, b) => {
+                rows.entry(key.to_vec())
+                    .or_default()
+                    .1
+                    .push(vec![self.symbol(a), self.symbol(b)]);
+            }
+            ContractionStep::EndCommutator => {
+                self.record(std::mem::take(&mut rows));
+            }
+            ContractionStep::Column(values) => {
+                for (key, v) in values {
+                    rows.entry(key.clone())
+                        .or_default()
+                        .1
+                        .push(vec![self.symbol(v)]);
+                }
+                self.record(std::mem::take(&mut rows));
+            }
+            ContractionStep::Diagonal(c) => {
+                *diagonal.entry(self.symbol(c)).or_default() += 1;
+            }
+            ContractionStep::Trace(c) => {
+                let lhs = diagonal
+                    .iter()
+                    .map(|(&v, &k)| vec![v, self.symbol(&Cyclotomic::from_i64(n, k))])
+                    .collect();
+                let rhs = vec![vec![self.symbol(c)]];
+                self.record(BTreeMap::from([((), (lhs, rhs))]));
+            }
+        }
     }
 }

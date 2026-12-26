@@ -17,9 +17,12 @@ pub use canonical_carrier::CanonicalAlgebraCarrier;
 
 pub use check::{
     CheckError, ExactEquivProver, Judgment, TypeEnv, beta_reduce, check_module,
-    check_module_with_prover, check_realization, check_realization_with_prover, check_term,
+    check_module_with_host, check_realization, check_realization_with_prover, check_term,
     check_theory,
 };
-pub use eval::{CarrierEval, DerivationTrace, MonoidalLinearCarrier, TraceStep, apply_realization};
+pub use eval::{
+    CarrierEval, DerivationTrace, HostCarriers, LeanCheck, MonoidalLinearCarrier, TraceStep,
+    apply_realization, apply_realization_in_theory, find_carrier,
+};
 pub use format::{FormatStyle, format_obj, format_rule, format_term, format_theory};
 pub use ir::*;

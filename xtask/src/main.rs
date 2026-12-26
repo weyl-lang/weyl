@@ -9,6 +9,7 @@ use serde::Deserialize;
 struct Metadata {
     packages: Vec<Package>,
     workspace_members: Vec<String>,
+    target_directory: std::path::PathBuf,
 }
 
 #[derive(Debug, Deserialize)]
@@ -43,7 +44,7 @@ fn crate_layer(name: &str) -> Option<u8> {
         // Layer 3 · Frontend IR (Core + HIR + SIR)
         "weyl-core" | "weyl-hir" | "weyl-models" | "weyl-sir" => Some(3),
         // Layer 4 · Symbolic middle-end
-        "weyl-cas" | "weyl-series" | "weyl-egraph" => Some(4),
+        "weyl-cas" | "weyl-series" | "weyl-egraph" | "weyl-symtft" => Some(4),
         // Layer 5 · Numerical backend & independent oracle
         "weyl-tir" | "weyl-oracle" | "weyl-ffi" => Some(5),
         // Layer 6 · Orchestration & CLI driver
@@ -114,10 +115,10 @@ fn grammar_table(write: bool) -> Result<()> {
     Ok(())
 }
 
-fn check_layers() -> Result<()> {
-    grammar_table(false)?;
+fn cargo_metadata(tree: &std::path::Path) -> Result<Metadata> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
     let output = Command::new(cargo)
+        .current_dir(tree)
         .args(["metadata", "--no-deps", "--format-version", "1"])
         .output()
         .context("failed to execute `cargo metadata`")?;
@@ -127,8 +128,12 @@ fn check_layers() -> Result<()> {
         bail!("`cargo metadata` failed: {stderr}");
     }
 
-    let meta: Metadata =
-        serde_json::from_slice(&output.stdout).context("failed to parse cargo metadata JSON")?;
+    serde_json::from_slice(&output.stdout).context("failed to parse cargo metadata JSON")
+}
+
+fn check_layers() -> Result<()> {
+    grammar_table(false)?;
+    let meta = cargo_metadata(&std::env::current_dir()?)?;
 
     let member_ids: BTreeSet<&str> = meta.workspace_members.iter().map(String::as_str).collect();
     let workspace_pkgs: Vec<&Package> = meta
@@ -310,7 +315,9 @@ fn check_layers() -> Result<()> {
     //    oracle and the back ends) builds on `weyl-group`; the topological-order data
     //    generators of `weyl-topo` are named only by the crates that read those models.
     for (&from, deps) in &adj {
-        if deps.contains(&"weyl-topo") && !matches!(from, "weyl-models" | "weyl-lean" | "weylc") {
+        if deps.contains(&"weyl-topo")
+            && !matches!(from, "weyl-models" | "weyl-symtft" | "weyl-lean" | "weylc")
+        {
             violations.push(format!(
                 "`{from}` depends on `weyl-topo`; the groups, characters and stabilizer formalism it needs are in `weyl-group`"
             ));
@@ -387,28 +394,33 @@ fn read_bench_estimates(
     Ok(out)
 }
 
-/// Run the tracked benchmarks in `tree` with criterion output under `target_dir`.
+/// Both worktrees use the invoking workspace's Cargo target and its lock.
+/// Only the reference may have a different default, e.g. on a fresh CI runner.
+fn bench_command(
+    tree: &std::path::Path,
+    criterion_dir: &std::path::Path,
+    shared_target: Option<&std::path::Path>,
+) -> Command {
+    let mut command = Command::new(env!("CARGO"));
+    command
+        .current_dir(tree)
+        .env("CRITERION_HOME", criterion_dir)
+        .args(["bench", "--locked", "-p", "weylc", "--bench", "kernel"]);
+    if let Some(target) = shared_target {
+        command.arg("--target-dir").arg(target);
+    }
+    command
+}
+
 fn run_benches(
     tree: &std::path::Path,
-    target_dir: &std::path::Path,
+    criterion_dir: std::path::PathBuf,
+    shared_target: Option<&std::path::Path>,
 ) -> Result<std::collections::BTreeMap<String, BenchEstimate>> {
-    let criterion_dir = target_dir.join("criterion");
-    // Stale results must not stand in for a benchmark that no longer runs.
-    if let Err(e) = std::fs::remove_dir_all(&criterion_dir)
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        return Err(e).with_context(|| {
-            format!(
-                "removing stale criterion directory {}",
-                criterion_dir.display()
-            )
-        });
-    }
-    let status = std::process::Command::new(env!("CARGO"))
-        .current_dir(tree)
-        .env("CARGO_TARGET_DIR", target_dir)
-        .env("CARGO_BUILD_BUILD_DIR", target_dir)
-        .args(["bench", "--locked", "-p", "weylc", "--bench", "kernel"])
+    // An existing directory could hide a benchmark missing from this round.
+    std::fs::create_dir(&criterion_dir)
+        .with_context(|| format!("creating Criterion output {}", criterion_dir.display()))?;
+    let status = bench_command(tree, &criterion_dir, shared_target)
         .status()
         .context("running cargo bench")?;
     if !status.success() {
@@ -547,16 +559,10 @@ fn print_bench_pass(count: usize) {
 fn bench_gate_git_ref(
     root: &std::path::Path,
     target: &std::path::Path,
+    results: &std::path::Path,
     git_ref: &str,
 ) -> Result<()> {
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tag = format!("bench-base-{}-{stamp}", std::process::id());
-    let tree = target.join(format!("{tag}-tree"));
-    let base_target = target.join(format!("{tag}-target"));
-    let cur_target = target.join(format!("bench-cur-{}-{stamp}", std::process::id()));
+    let tree = results.join("reference-tree");
     let git = |args: &[&str]| -> Result<()> {
         let status = std::process::Command::new("git")
             .current_dir(root)
@@ -576,14 +582,15 @@ fn bench_gate_git_ref(
         git_ref,
     ])?;
     let result = (|| -> Result<()> {
+        let shared = (cargo_metadata(&tree)?.target_directory != target).then_some(target);
         println!("Benchmarking reference {git_ref} ...");
-        let baseline = run_benches(&tree, &base_target)?;
+        let baseline = run_benches(&tree, results.join("reference"), shared)?;
         println!("Benchmarking the current tree ...");
-        let measured = run_benches(root, &cur_target)?;
+        let measured = run_benches(root, results.join("current"), None)?;
         let first = compare_benches(&baseline, &measured, false);
         println!("Repeating in reverse order (current, then reference) ...");
-        let reverse_measured = run_benches(root, &cur_target)?;
-        let reverse_baseline = run_benches(&tree, &base_target)?;
+        let reverse_measured = run_benches(root, results.join("current-reverse"), None)?;
+        let reverse_baseline = run_benches(&tree, results.join("reference-reverse"), shared)?;
         let reverse = compare_benches(&reverse_baseline, &reverse_measured, false);
         let persistent = persistent_failures(&first, &reverse);
         if persistent.is_empty() {
@@ -597,10 +604,8 @@ fn bench_gate_git_ref(
             persistent.join("\n  ")
         )
     })();
-    let _ = git(&["worktree", "remove", "--force", &tree.to_string_lossy()]);
-    let _ = std::fs::remove_dir_all(&base_target);
-    let _ = std::fs::remove_dir_all(&cur_target);
-    result
+    let cleanup = git(&["worktree", "remove", "--force", &tree.to_string_lossy()]);
+    result.and(cleanup)
 }
 
 /// Run the tracked benchmarks and compare them with a reference; `--update` writes the
@@ -613,26 +618,27 @@ fn bench_gate(update: bool, reference: BenchReference) -> Result<()> {
         .parent()
         .context("workspace root")?
         .to_path_buf();
-    let target = root.join("target");
+    let target = cargo_metadata(&root)?.target_directory;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let reports = target.join("criterion").join("bench-gate");
+    std::fs::create_dir_all(&reports)?;
+    let results = reports.join(format!("{stamp}-{}", std::process::id()));
+    std::fs::create_dir(&results)?;
+    println!("Criterion reports in {}", results.display());
     let baseline_path = root.join(BENCH_BASELINE);
 
     let (baseline, strict) = match reference {
         BenchReference::File if update => (Default::default(), true),
         BenchReference::File => (read_baseline_file(&baseline_path)?, true),
         BenchReference::GitRef(git_ref) => {
-            return bench_gate_git_ref(&root, &target, &git_ref);
+            return bench_gate_git_ref(&root, &target, &results, &git_ref);
         }
     };
 
     println!("Benchmarking the current tree ...");
-    let cur_stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let cur_target = target.join(format!("bench-cur-{}-{cur_stamp}", std::process::id()));
-    let measured = run_benches(&root, &cur_target);
-    let _ = std::fs::remove_dir_all(&cur_target);
-    let measured = measured?;
+    let measured = run_benches(&root, results.join("current"), None)?;
     if update {
         std::fs::create_dir_all(baseline_path.parent().context("baseline directory")?)?;
         let medians: std::collections::BTreeMap<&String, f64> =
@@ -686,6 +692,31 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn benchmark_commands_share_builds_and_separate_measurements() {
+        use std::ffi::OsStr;
+        use std::path::Path;
+
+        let tree = Path::new("workspace");
+        let shared = Path::new("shared");
+        let reports = shared.join("criterion").join("bench-gate");
+        for (round, target) in [("current", None), ("reference", Some(shared))] {
+            let output = reports.join(round);
+            let command = bench_command(tree, &output, target);
+            assert_eq!(
+                command.get_envs().collect::<Vec<_>>(),
+                [(OsStr::new("CRITERION_HOME"), Some(output.as_os_str()))]
+            );
+            let mut args = command.get_args();
+            assert_eq!(args.next(), Some(OsStr::new("bench")));
+            let mut expected = vec!["--locked", "-p", "weylc", "--bench", "kernel"];
+            if target.is_some() {
+                expected.extend(["--target-dir", "shared"]);
+            }
+            assert!(args.eq(expected));
+        }
+    }
 
     #[test]
     fn noisy_intervals_do_not_fail_but_clear_slowdowns_do() {

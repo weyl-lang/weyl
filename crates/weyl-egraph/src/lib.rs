@@ -9,7 +9,9 @@
 
 pub mod core_rewrite;
 pub mod egraph;
+pub mod operator;
 pub mod proof;
+pub mod trace;
 
 use std::collections::{BTreeMap, BTreeSet};
 

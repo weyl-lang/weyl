@@ -582,16 +582,6 @@ impl Theory {
     pub fn double_of(&self) -> Option<&GroupExpr> {
         self.group.as_ref().filter(|_| self.name == "D")
     }
-
-    /// The group `G` of the pointed category `Vec(G)`.
-    pub fn pointed_group(&self) -> Option<&GroupExpr> {
-        self.group.as_ref().filter(|_| self.name == "Vec")
-    }
-
-    /// The Fibonacci category, named without arguments.
-    pub fn is_fibonacci(&self) -> bool {
-        self.group.is_none() && self.name == "Fibonacci"
-    }
 }
 
 fn theory(parent: &SyntaxNode) -> Option<Theory> {
@@ -1556,7 +1546,7 @@ mod tests {
         else {
             panic!()
         };
-        assert!(theory.pointed_group().is_some());
+        assert!(theory.name == "Vec" && theory.group.is_some());
         assert_eq!(f_symbols[0].labels, ["1", "1", "1", "1", "0", "0"]);
         assert!(f_symbols[0].value.negative);
     }

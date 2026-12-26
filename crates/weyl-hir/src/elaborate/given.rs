@@ -4,14 +4,16 @@ use weyl_num::Rational;
 use weyl_syntax::ast::term::{self, Term};
 use weyl_syntax::ast::{self, Given, PhysicalClause};
 use weyl_syntax::{DiagCode, Diagnostic, Span, SyntaxElement, SyntaxKind, SyntaxNode, TokenKind};
-use weyl_types::{CovTy, FunctionalTy, Kind, Quantity, ResponsePart, Slot, TensorTy, Ty};
+use weyl_types::{
+    CovTy, FunctionalTy, FusionCatRef, Kind, Quantity, ResponsePart, Slot, TensorTy, Ty,
+};
 
 use super::symmetry::{DeclaredState, TensorQuantity, axis_of};
 use super::{Elaborator, IndexedFermion, SiteIndex, action, compact_atom_name, states, strict};
 use crate::hir::{
-    BoundaryTermination, CellSet, ClusterShape, Detector, Excitation, FSymbolEntry,
-    FusionCategoryExpr, GivenDecl, GivenIdentity, HirModule, Item, LatticeCell, LatticeConstant,
-    LatticeGeometry, LatticeSpec, ResponseSpec, SiteSet,
+    BoundaryTermination, CellSet, ClusterShape, Detector, Excitation, FSymbolEntry, GivenDecl,
+    GivenIdentity, HirModule, Item, LatticeCell, LatticeConstant, LatticeGeometry, LatticeSpec,
+    ResponseSpec, SiteSet,
 };
 use crate::lattice::Extent;
 
@@ -710,13 +712,8 @@ impl Elaborator {
                 (Kind::Real, GivenIdentity::Dataset { file, columns })
             }
             Given::FusionCategory { theory, f_symbols } => {
-                let category = if theory.is_fibonacci() {
-                    FusionCategoryExpr::Fibonacci
-                } else if let Some(group) = theory.pointed_group() {
-                    FusionCategoryExpr::Pointed(group_factors(group))
-                } else {
-                    FusionCategoryExpr::Named(theory.name)
-                };
+                let group = theory.group.as_ref().map(ast::GroupExpr::spelled);
+                let category = FusionCatRef::from_spelling(&theory.name, group.as_deref());
                 let mut entries = Vec::new();
                 for symbol in f_symbols {
                     match rational(&symbol.value) {

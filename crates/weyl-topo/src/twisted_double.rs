@@ -1,9 +1,8 @@
 //! D^ω(G) from central-extension characters and DPR character transport.
 //! The twisted multiplication and transport use θ of arXiv:0705.0665, §4 (19–20).
-use crate::{DoubleAnyon, NCocycle, trivializes_on_subgroup};
-use num_integer::Integer;
+use crate::{DoubleAnyon, NCocycle, RibbonElement, trivializes_on_subgroup};
 use weyl_group::{CharacterTable, FinGroup};
-use weyl_num::{Cyclotomic, Rational};
+use weyl_num::Cyclotomic;
 
 #[derive(Debug, Clone)]
 pub struct ProjectiveCentralizer {
@@ -15,14 +14,28 @@ pub struct ProjectiveCentralizer {
 }
 #[derive(Debug, Clone)]
 pub struct TwistedQuantumDouble {
+    pub characters: TwistedCharacters,
+    pub s: Vec<Vec<Cyclotomic>>,
+    pub t: Vec<Cyclotomic>,
+}
+
+impl std::ops::Deref for TwistedQuantumDouble {
+    type Target = TwistedCharacters;
+
+    fn deref(&self) -> &Self::Target {
+        &self.characters
+    }
+}
+
+/// Character data independent of the generated modular matrices.
+#[derive(Debug, Clone)]
+pub struct TwistedCharacters {
     pub group: FinGroup,
     pub omega: NCocycle,
     pub n: u32,
     pub classes: Vec<Vec<u32>>,
     pub centralizers: Vec<ProjectiveCentralizer>,
     pub anyons: Vec<DoubleAnyon>,
-    pub s: Vec<Vec<Cyclotomic>>,
-    pub t: Vec<Cyclotomic>,
 }
 impl TwistedQuantumDouble {
     pub fn new(group: FinGroup, omega: NCocycle) -> Result<Self, String> {
@@ -37,42 +50,16 @@ impl TwistedQuantumDouble {
             let elements = group.centralizer(class[0]);
             let local = group.subgroup(&elements);
             let beta = omega.slant(&group, class[0], &elements);
-            let size = local
-                .order
-                .checked_mul(den)
-                .ok_or("central extension is too large")?;
-            if size > 512 {
-                return Err("central extension exceeds 512 elements".into());
-            }
-            let table: Vec<Vec<_>> = (0..size)
-                .map(|a| {
-                    (0..size)
-                        .map(|b| {
-                            local.multiply(a / den, b / den) * den
-                                + ((u64::from(a % den)
-                                    + u64::from(b % den)
-                                    + u64::from(beta.value(a / den, b / den)))
-                                    % u64::from(den)) as u32
-                        })
-                        .collect()
-                })
-                .collect();
-            let extension = FinGroup::from_table("projective central extension", &table)
-                .ok_or("invalid central extension")?;
-            n = n.lcm(&extension.exponent());
+            let extension = beta.central_extension(&local)?;
+            n = Cyclotomic::common_order(n, extension.exponent())
+                .ok_or("projective character field order overflow")?;
             extensions.push((elements, extension));
         }
         let mut centralizers = Vec::new();
         let mut anyons = Vec::new();
         for (c, (elements, extension)) in extensions.into_iter().enumerate() {
             let table = CharacterTable::compute(&extension, n)?;
-            let mut irreps: Vec<_> = (0..table.n_irreps())
-                .filter(|&i| {
-                    *table.value(i, 1 % den)
-                        == Cyclotomic::root(n, i64::from(n / den))
-                            .scale(&Rational::from_i64(i64::from(table.degree(i))))
-                })
-                .collect();
+            let mut irreps = crate::cohomology::projective_irreps(&table, den);
             if c == 0 {
                 irreps.sort_by_key(|&r| {
                     !((0..elements.len() as u32).all(|z| table.value(r, z * den).is_one()))
@@ -93,80 +80,21 @@ impl TwistedQuantumDouble {
                 irreps,
             });
         }
-        let mut out = Self {
+        let characters = TwistedCharacters {
             group,
             omega,
             n,
             classes,
             centralizers,
             anyons,
-            s: vec![],
-            t: vec![],
         };
-        out.t = out
-            .anyons
-            .iter()
-            .map(|a| {
-                let z = &out.centralizers[a.class];
-                let r = z.irreps[a.irrep];
-                out.character(a, z.representative)
-                    .scale(&Rational::new_i64(1, i64::from(z.table.degree(r))).unwrap())
-            })
-            .collect();
-        // Trace of inverse double braiding over all commuting flux pairs, divided by |G|.
-        out.s = out
-            .anyons
-            .iter()
-            .map(|a| {
-                out.anyons
-                    .iter()
-                    .map(|b| {
-                        let mut sum = Cyclotomic::zero(n);
-                        for &g in &out.classes[a.class] {
-                            for &h in &out.classes[b.class] {
-                                if out.group.commute(g, h) {
-                                    sum = &sum
-                                        + &(&out.transported(a, g, h).conj()
-                                            * &out.transported(b, h, g).conj());
-                                }
-                            }
-                        }
-                        sum.scale(&Rational::new_i64(1, i64::from(out.group.order)).unwrap())
-                    })
-                    .collect()
-            })
-            .collect();
-        Ok(out)
-    }
-    fn character(&self, a: &DoubleAnyon, h: u32) -> Cyclotomic {
-        let z = &self.centralizers[a.class];
-        let at = z.elements.binary_search(&h).expect("centralizer element") as u32;
-        z.table
-            .value(z.irreps[a.irrep], at * self.omega.den)
-            .clone()
-    }
-    /// θ_g(x,y)=ω(g,x,y)ω(x,y,(xy)⁻¹gxy)/ω(x,x⁻¹gx,y).
-    fn theta(&self, g: u32, x: u32, y: u32) -> i64 {
-        let group = &self.group;
-        let w = &self.omega;
-        i64::from(w.value(&[g, x, y]))
-            + i64::from(w.value(&[
-                x,
-                y,
-                group.conjugate(g, group.inverse(group.multiply(x, y))),
-            ]))
-            - i64::from(w.value(&[x, group.conjugate(g, group.inverse(x)), y]))
-    }
-    /// Induce the projective representation from the representative a to g=p a p⁻¹.
-    fn transported(&self, a: &DoubleAnyon, g: u32, h: u32) -> Cyclotomic {
-        let r = self.centralizers[a.class].representative;
-        let p = (0..self.group.order)
-            .find(|p| self.group.conjugate(r, *p) == g)
-            .unwrap();
-        let z = self.group.conjugate(h, self.group.inverse(p));
-        let phase = self.theta(g, h, p) - self.theta(g, p, z);
-        &Cyclotomic::root(self.n, phase * i64::from(self.n / self.omega.den))
-            * &self.character(a, z)
+        let (s, t) = crate::modular::trace_matrices(
+            n,
+            characters.group.order,
+            &characters.anyons,
+            &characters.character_rows(),
+        );
+        Ok(Self { characters, s, t })
     }
     pub fn multiplicities(
         &self,
@@ -190,18 +118,6 @@ impl TwistedQuantumDouble {
         )
     }
 
-    pub fn character_at(&self, i: usize, g: u32, h: u32) -> Cyclotomic {
-        let a = &self.anyons[i];
-        if self.classes[a.class].contains(&g) && self.group.commute(g, h) {
-            self.transported(a, g, h)
-        } else {
-            Cyclotomic::zero(self.n)
-        }
-    }
-
-    pub fn n_anyons(&self) -> usize {
-        self.anyons.len()
-    }
     /// A Lagrangian boundary with unbroken subgroup `K`. Without `ψ` this decides existence:
     /// ω|_K must be trivial in H³(K, U(1)). With `ψ` it checks that this explicit 2-cochain
     /// on `K` satisfies dψ = ω|_K exactly.
@@ -217,12 +133,7 @@ impl TwistedQuantumDouble {
                 });
         };
         let local = self.group.subgroup(subgroup);
-        if psi.degree != 2
-            || psi.order != local.order
-            || psi.den == 0
-            || psi.values.len() != (local.order as usize).pow(2)
-            || psi.values.iter().any(|v| *v >= psi.den)
-        {
+        if !psi.is_cochain_on(subgroup.len(), 2) {
             return Err("invalid boundary 2-cochain".into());
         }
         if psi
@@ -250,6 +161,74 @@ impl TwistedQuantumDouble {
         self.modular().fusion(i, j, k)
     }
 }
+impl TwistedCharacters {
+    fn character(&self, a: &DoubleAnyon, h: u32) -> &Cyclotomic {
+        let z = &self.centralizers[a.class];
+        let at = z.elements.binary_search(&h).expect("centralizer element") as u32;
+        self.local_character(a, at)
+    }
+
+    fn local_character(&self, a: &DoubleAnyon, at: u32) -> &Cyclotomic {
+        let z = &self.centralizers[a.class];
+        z.table.value(z.irreps[a.irrep], at * self.omega.den)
+    }
+    /// θ_g(x,y)=ω(g,x,y)ω(x,y,(xy)⁻¹gxy)/ω(x,x⁻¹gx,y).
+    /// Exponent of the projective transport factor in units of the cocycle denominator.
+    pub fn theta(&self, g: u32, x: u32, y: u32) -> i64 {
+        let group = &self.group;
+        let w = &self.omega;
+        i64::from(w.value(&[g, x, y]))
+            + i64::from(w.value(&[
+                x,
+                y,
+                group.conjugate(g, group.inverse(group.multiply(x, y))),
+            ]))
+            - i64::from(w.value(&[x, group.conjugate(g, group.inverse(x)), y]))
+    }
+    /// Induce the projective representation from the representative a to g=p a p⁻¹.
+    fn transport_phase(&self, p: u32, g: u32, h: u32, z: u32) -> Cyclotomic {
+        let phase = self.theta(g, h, p) - self.theta(g, p, z);
+        Cyclotomic::root(self.n, phase * i64::from(self.n / self.omega.den))
+    }
+
+    pub fn character_at(&self, i: usize, g: u32, h: u32) -> Cyclotomic {
+        let a = &self.anyons[i];
+        let r = self.centralizers[a.class].representative;
+        if let Some(p) = (0..self.group.order).find(|&p| self.group.conjugate(r, p) == g)
+            && self.group.commute(g, h)
+        {
+            let z = self.group.conjugate(h, self.group.inverse(p));
+            &self.transport_phase(p, g, h, z) * self.character(a, z)
+        } else {
+            Cyclotomic::zero(self.n)
+        }
+    }
+
+    /// Sparse projective characters with coordinates (holonomy, flux).
+    /// Only the coordinates are shared with the untwisted ribbon algebra.
+    pub fn character_rows(&self) -> Vec<RibbonElement> {
+        crate::modular::character_rows(
+            &self.group,
+            self.n,
+            &self.classes,
+            &self.anyons,
+            |c| &self.centralizers[c].elements,
+            |col, charges, rows| {
+                let phase =
+                    self.transport_phase(col.conjugator, col.flux, col.holonomy, col.element);
+                for (a, row) in charges.iter().zip(rows) {
+                    let chi = self.local_character(a, col.local);
+                    row.add_term(col.holonomy, col.flux, &(&phase * chi));
+                }
+            },
+        )
+    }
+
+    pub fn n_anyons(&self) -> usize {
+        self.anyons.len()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,6 +246,12 @@ mod tests {
             assert_eq!(trivial.s, d.s);
             assert_eq!(trivial.t, d.t);
             assert_eq!(trivial.anyons, d.anyons);
+            for a in d.lagrangian_algebras().unwrap() {
+                assert_eq!(
+                    trivial.multiplicities(&a.subgroup, &a.cocycle).unwrap(),
+                    a.multiplicities
+                );
+            }
             let w = GroupCohomology::compute(&g, 3)
                 .unwrap()
                 .generator(0)
@@ -311,6 +296,13 @@ mod tests {
         assert_eq!(h.class_of(&w), Ok(vec![1]));
         let twisted = TwistedQuantumDouble::new(g, w).unwrap();
         assert_eq!(twisted.n_anyons(), 8);
+        for (i, row) in twisted.character_rows().iter().enumerate() {
+            for a in 0..twisted.group.order {
+                for t in 0..twisted.group.order {
+                    assert_eq!(row.coefficient(t, a), twisted.character_at(i, a, t));
+                }
+            }
+        }
     }
 
     #[test]
@@ -332,7 +324,7 @@ mod tests {
 
     /// D^ω(S₃) for every ω ∈ H³(S₃, U(1)) ≅ ℤ₆ (Coste–Gannon–Ruelle): eight anyons of
     /// dimensions 1,1,2 | 3,3 | 2,2,2; transposition spins ±i^k; 3-cycle spins
-    /// e^{2πi(k+3q)/9}. Construction already proves S, T modular and Verlinde integral.
+    /// e^{2πi(k+3q)/9}. Lean checks the modular and Verlinde relations separately.
     #[test]
     fn twisted_s3_spectrum_for_every_class() {
         let g = FinGroup::symmetric(3);

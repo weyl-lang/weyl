@@ -3,7 +3,7 @@ use super::Cocycle;
 use num_bigint::BigInt;
 use num_integer::Integer;
 use num_traits::{One, Signed, ToPrimitive, Zero};
-use weyl_group::group::FinGroup;
+use weyl_group::group::{FinGroup, QuotientError};
 
 type Matrix = Vec<Vec<BigInt>>;
 
@@ -70,14 +70,14 @@ impl NCocycle {
         assert!(args.iter().all(|x| *x < self.order));
         self.values[index(args, self.order)]
     }
+    /// Check the expected arity, domain and residue table before evaluating it.
+    pub fn is_cochain_on(&self, order: usize, degree: usize) -> bool {
+        self.order as usize == order
+            && self.degree == degree
+            && super::valid_cochain(order, degree, self.den, &self.values)
+    }
     fn valid(&self, g: &FinGroup) -> bool {
-        self.order == g.order
-            && self.den > 0
-            && u32::try_from(self.degree)
-                .ok()
-                .and_then(|d| (self.order as usize).checked_pow(d))
-                == Some(self.values.len())
-            && self.values.iter().all(|v| *v < self.den)
+        self.is_cochain_on(g.order as usize, self.degree)
     }
     pub fn is_cocycle(&self, group: &FinGroup) -> bool {
         self.valid(group)
@@ -144,18 +144,25 @@ impl NCocycle {
                 src_group.name, self.degree
             ));
         }
-        let values = tuples(src_group.order, self.degree)
-            .map(|args| {
-                let mapped: Vec<u32> = args.iter().map(|&g| hom[g as usize]).collect();
-                self.value(&mapped)
-            })
-            .collect();
-        Ok(Self {
+        Ok(self.reindex(hom))
+    }
+
+    /// Pullback along a validated table, including the subgroup inclusion.
+    fn reindex(&self, images: &[u32]) -> Self {
+        let order = images.len() as u32;
+        Self {
             degree: self.degree,
-            order: src_group.order,
+            order,
             den: self.den,
-            values,
-        })
+            values: tuples(order, self.degree)
+                .map(|mut args| {
+                    for x in &mut args {
+                        *x = images[*x as usize];
+                    }
+                    self.value(&args)
+                })
+                .collect(),
+        }
     }
     pub fn coboundary(&self, group: &FinGroup) -> Self {
         assert!(self.valid(group), "invalid cochain");
@@ -180,14 +187,7 @@ impl NCocycle {
                 && subgroup.iter().all(|x| *x < self.order),
             "restriction needs a sorted element list starting with the identity"
         );
-        Self {
-            degree: self.degree,
-            order: subgroup.len() as u32,
-            den: self.den,
-            values: tuples(subgroup.len() as u32, self.degree)
-                .map(|a| self.value(&a.iter().map(|i| subgroup[*i as usize]).collect::<Vec<_>>()))
-                .collect(),
-        }
+        self.reindex(subgroup)
     }
     pub fn slant(&self, group: &FinGroup, g: u32, centralizer: &[u32]) -> Cocycle {
         assert_eq!(self.degree, 3);
@@ -606,6 +606,56 @@ impl GroupCohomology {
         }
         Ok(out)
     }
+    pub fn group(&self) -> &FinGroup {
+        &self.group
+    }
+
+    /// An integral normalized bar cycle pairing nontrivially with a nonzero class.
+    /// For cyclic groups use the periodic resolution's odd-degree cycle. In Smith
+    /// coordinates each torsion row of V⁻¹ is a cycle: a nonzero multiple is a
+    /// boundary (a row of U D_bar), and integral chains are torsion free.
+    pub fn separating_cycle(&self, w: &NCocycle) -> Result<Vec<(Vec<u32>, BigInt)>, String> {
+        let class = self.class_of(w)?;
+        let Some(i) = class.iter().position(|&x| x != 0) else {
+            return Ok(vec![]);
+        };
+        if let Some(coords) = &self.cyclic {
+            return Ok(self
+                .cyclic_cycle(coords)?
+                .map(|word| (word, BigInt::one()))
+                .collect());
+        }
+        if let Some(classifier) = self.classifier.get() {
+            // Explicit abelian generators were classified in this Smith basis.
+            return classifier
+                .as_ref()
+                .map_err(Clone::clone)?
+                .bar
+                .separating_cycle(w);
+        }
+        Ok(tuples(self.group.order - 1, self.degree)
+            .zip(&self.rows[i])
+            .filter(|(_, n)| !n.is_zero())
+            .map(|(word, n)| (word.into_iter().map(|x| x + 1).collect(), n.clone()))
+            .collect())
+    }
+
+    fn cyclic_cycle(&self, coords: &[u32]) -> Result<impl Iterator<Item = Vec<u32>>, String> {
+        let generator = coords
+            .iter()
+            .position(|&x| x == 1)
+            .ok_or("missing cyclic generator")? as u32;
+        Ok(tuples(self.group.order, (self.degree - 1) / 2)
+            .filter(|bs| !bs.contains(&0))
+            .map(move |bs| {
+                let mut args = vec![generator];
+                for b in bs {
+                    args.extend([b, generator]);
+                }
+                args
+            }))
+    }
+
     pub fn invariants(&self) -> &[u32] {
         &self.invariants
     }
@@ -684,15 +734,10 @@ impl GroupCohomology {
             if self.invariants.is_empty() {
                 return Ok(vec![]);
             }
-            let generator = coords.iter().position(|x| *x == 1).ok_or_else(inexact)? as u32;
-            let total =
-                tuples(self.group.order, (self.degree - 1) / 2).fold(BigInt::zero(), |sum, bs| {
-                    let mut args = vec![generator];
-                    for b in bs {
-                        args.extend([b, generator]);
-                    }
-                    sum + w.value(&args)
-                }) * self.group.order;
+            let total = self
+                .cyclic_cycle(coords)?
+                .fold(BigInt::zero(), |sum, args| sum + w.value(&args))
+                * self.group.order;
             let (q, r) = total.div_rem(&BigInt::from(w.den));
             return if r.is_zero() {
                 Ok(vec![
@@ -957,9 +1002,12 @@ pub fn descend_associator(
     omega: &NCocycle,
     tensorator: &NCocycle,
 ) -> Result<(FinGroup, NCocycle), String> {
-    if !h.is_subgroup(kernel) || h.normalizer(kernel).len() != h.order as usize {
-        return Err("the kernel of condensation must be a normal subgroup".into());
-    }
+    let quotient = h
+        .quotient(kernel, format!("{}/F", h.name))
+        .map_err(|e| match e {
+            QuotientError::NotNormal => "the kernel of condensation must be a normal subgroup",
+            QuotientError::InvalidTable => "invalid quotient group",
+        })?;
     if omega.degree != 3
         || !omega.is_cocycle(h)
         || tensorator.degree != 2
@@ -968,23 +1016,9 @@ pub fn descend_associator(
     {
         return Err("expected a normalized associator and a normalized tensorator on H".into());
     }
-    let reps = h.left_cosets(kernel);
-    let mut quotient_map = vec![0; h.order as usize];
-    for (i, &x) in reps.iter().enumerate() {
-        for &f in kernel {
-            quotient_map[h.multiply(x, f) as usize] = i as u32;
-        }
-    }
-    let table = reps
-        .iter()
-        .map(|&x| {
-            reps.iter()
-                .map(|&y| quotient_map[h.multiply(x, y) as usize])
-                .collect()
-        })
-        .collect::<Vec<Vec<_>>>();
-    let q =
-        FinGroup::from_table(format!("{}/F", h.name), &table).ok_or("invalid quotient group")?;
+    let q = quotient.group;
+    let reps = quotient.representatives;
+    let quotient_map = quotient.projection;
     let delta = tensorator.coboundary(h);
     let den = (omega.den / omega.den.gcd(&delta.den))
         .checked_mul(delta.den)
@@ -1025,6 +1059,39 @@ pub fn descend_associator(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inflated_associator_descends_with_the_same_coset_numbering() {
+        let g = FinGroup::symmetric(3);
+        let kernel = (0..g.order)
+            .filter(|&x| g.power(x, 3) == 0)
+            .collect::<Vec<_>>();
+        let q = g.quotient(&kernel, "Z₂").unwrap();
+        let twist = NCocycle {
+            degree: 3,
+            order: 2,
+            den: 2,
+            values: vec![0, 0, 0, 0, 0, 0, 0, 1],
+        };
+        let inflated = twist.pullback(&g, &q.group, &q.projection).unwrap();
+        assert_eq!(
+            inflated.restrict(&kernel),
+            inflated
+                .pullback(&g.subgroup(&kernel), &g, &kernel)
+                .unwrap()
+        );
+        let tensorator = NCocycle::trivial(g.order, 2);
+        let (quotient, descended) =
+            descend_associator(&g, &kernel, &inflated, &tensorator).unwrap();
+        assert_eq!(quotient.mul, q.group.mul);
+        assert_eq!(descended, twist);
+        let transposition = (1..g.order).find(|&x| g.element_order(x) == 2).unwrap();
+        assert_eq!(
+            descend_associator(&g, &[0, transposition], &inflated, &tensorator).unwrap_err(),
+            "the kernel of condensation must be a normal subgroup"
+        );
+    }
+
     #[test]
     fn trivialization_can_require_more_roots_of_unity() {
         let g = FinGroup::direct_product(&FinGroup::cyclic(2), &FinGroup::cyclic(2));

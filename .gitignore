@@ -5,9 +5,8 @@ target/
 DESIGN.md
 TODO.md
 
-# Lean build outputs, Mathlib checkout and generated proof obligations.
+# Lean build outputs, proof cache and Mathlib checkout.
 lean/.lake/
-lean/Generated/
 
 **/.DS_Store
 __pycache__/

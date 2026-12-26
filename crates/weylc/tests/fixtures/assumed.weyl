@@ -1,0 +1,15 @@
+model A citation and an independent derivation
+
+theorem assumed:
+  for all G : finite group
+  claim for all g, h ∈ G: S[S[S[S[F[g, h]]]]] = F[g, h]
+  by axiom cite("Kitaev 2003")
+
+theory T {
+    obj A
+    gen f : A → A
+    derive right_unit from f ; id(A) {
+        normalize(monoidal)
+        extract(min_size)
+    }
+}

@@ -1025,100 +1025,54 @@ pub fn compose_trunc_with_substitution(
     substitutions: &[ScaleLaw],
     joint_scaling: &[ScaleLaw],
 ) -> Result<Trunc, NegativePowerError> {
-    let mut law_map: BTreeMap<SmolStr, BTreeMap<SmolStr, i32>> = BTreeMap::new();
-    for law in substitutions {
-        law_map.insert(law.var.clone(), law.exponents.clone());
-    }
-    let mut joint_map: BTreeMap<SmolStr, BTreeMap<SmolStr, i32>> = BTreeMap::new();
-    for law in joint_scaling {
-        joint_map.insert(law.var.clone(), law.exponents.clone());
-    }
-
-    let small_vars: BTreeSet<SmolStr> = stage1
-        .vars
-        .vars
-        .iter()
-        .chain(stage2.vars.vars.iter())
-        .cloned()
-        .collect();
-    let mut resolved_stage1: BTreeMap<SmolStr, BTreeMap<SmolStr, i32>> = BTreeMap::new();
-    let mut resolved_stage2: BTreeMap<SmolStr, BTreeMap<SmolStr, i32>> = BTreeMap::new();
-    let mut resolved_meta1: Vec<(SmolStr, BTreeMap<SmolStr, i32>, Option<SmolStr>)> = Vec::new();
-    let mut resolved_meta2: Vec<(SmolStr, BTreeMap<SmolStr, i32>, Option<SmolStr>)> = Vec::new();
+    let laws = |rules: &[ScaleLaw]| {
+        rules
+            .iter()
+            .map(|law| (law.var.clone(), law.exponents.clone()))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let law_map = laws(substitutions);
+    let joint_map = laws(joint_scaling);
     let mut memo = BTreeMap::new();
-    for var in &stage1.vars.vars {
-        let mut visiting = BTreeSet::new();
+    let mut params = Vec::new();
+    let mut small_vars = BTreeSet::new();
+    let mut all_vars = BTreeSet::new();
+    // Both stages use the same scaling laws. Resolve shared parameters once,
+    // keeping the declaration order for diagnostics.
+    for var in stage1.vars.vars.iter().chain(&stage2.vars.vars) {
+        if !small_vars.insert(var.clone()) {
+            continue;
+        }
         let (exps, used_sub) =
-            resolve_scale_var(var, &law_map, &joint_map, &mut visiting, &mut memo)?;
-        resolved_meta1.push((var.clone(), exps, used_sub));
-    }
-    for var in &stage2.vars.vars {
-        let mut visiting = BTreeSet::new();
-        let (exps, used_sub) =
-            resolve_scale_var(var, &law_map, &joint_map, &mut visiting, &mut memo)?;
-        resolved_meta2.push((var.clone(), exps, used_sub));
-    }
-    // Any primitive parameter appearing with a positive exponent in a resolved stage-1 or
-    // stage-2 variable is a small parameter of the composed expansion.
-    let mut all_small_vars = small_vars;
-    for (_, exps, _) in resolved_meta1.iter().chain(resolved_meta2.iter()) {
-        for (k, &pow) in exps {
-            if pow > 0 {
-                all_small_vars.insert(k.clone());
-            }
-        }
-    }
-    for (var, exps, used_sub) in resolved_meta1 {
-        for (k, &pow) in &exps {
-            if pow < 0 && all_small_vars.contains(k) {
-                return Err(NegativePowerError {
-                    stage2_param: var.clone(),
-                    substituted_param: used_sub.clone().unwrap_or_else(|| var.clone()),
-                    singular_var: k.clone(),
-                    power: pow,
-                });
-            }
-        }
-        if !exps.values().any(|&p| p > 0) {
-            return Err(NegativePowerError {
-                stage2_param: var.clone(),
-                substituted_param: used_sub.unwrap_or_else(|| var.clone()),
-                singular_var: var.clone(),
-                power: 0,
-            });
-        }
-        resolved_stage1.insert(var, exps);
-    }
-    for (var, exps, used_sub) in resolved_meta2 {
-        for (k, &pow) in &exps {
-            if pow < 0 && all_small_vars.contains(k) {
-                return Err(NegativePowerError {
-                    stage2_param: var.clone(),
-                    substituted_param: used_sub.clone().unwrap_or_else(|| var.clone()),
-                    singular_var: k.clone(),
-                    power: pow,
-                });
-            }
-        }
-        // Reject an order-1 (non-small) expansion parameter after substitution (all powers cancelled).
-        if !exps.values().any(|&p| p > 0) {
-            return Err(NegativePowerError {
-                stage2_param: var.clone(),
-                substituted_param: used_sub.unwrap_or_else(|| var.clone()),
-                singular_var: var.clone(),
-                power: 0,
-            });
-        }
-        resolved_stage2.insert(var, exps);
+            resolve_scale_var(var, &law_map, &joint_map, &mut BTreeSet::new(), &mut memo)?;
+        all_vars.extend(
+            exps.iter()
+                .filter(|(_, pow)| **pow > 0)
+                .map(|(k, _)| k.clone()),
+        );
+        params.push((var, exps, used_sub));
     }
 
-    let mut all_vars: BTreeSet<SmolStr> = BTreeSet::new();
-    for exps in resolved_stage1.values().chain(resolved_stage2.values()) {
-        for (k, &pow) in exps {
-            if pow > 0 {
-                all_vars.insert(k.clone());
+    // Even a primitive introduced by a later stage is small in both stages.
+    small_vars.extend(all_vars.iter().cloned());
+    let mut resolved = BTreeMap::new();
+    for (var, exps, used_sub) in params {
+        let error = |key: &SmolStr, power| NegativePowerError {
+            stage2_param: var.clone(),
+            substituted_param: used_sub.clone().unwrap_or_else(|| var.clone()),
+            singular_var: key.clone(),
+            power,
+        };
+        for (k, &pow) in &exps {
+            if pow < 0 && small_vars.contains(k) {
+                return Err(error(k, pow));
             }
         }
+        // An order-one parameter is invalid after cancellation.
+        if !exps.values().any(|&p| p > 0) {
+            return Err(error(var, 0));
+        }
+        resolved.insert(var, exps);
     }
     let var_vec: Vec<SmolStr> = all_vars.into_iter().collect();
     let var_idx: BTreeMap<&str, usize> = var_vec
@@ -1132,7 +1086,7 @@ pub fn compose_trunc_with_substitution(
 
     let mut generators: Vec<ExponentVector> = Vec::new();
     // Expand compact `total_trunc` and apply joint/derived scaling laws to BOTH stages.
-    for (stage, resolved) in [(stage1, &resolved_stage1), (stage2, &resolved_stage2)] {
+    for stage in [stage1, stage2] {
         for g in stage.embed(&stage.vars) {
             let mut v = vec![0u32; var_vec.len()];
             for (sv, &exp) in stage.vars.vars.iter().zip(g.0.iter()) {

@@ -4,7 +4,9 @@ pub mod algebra;
 pub mod bdy;
 pub mod combinators;
 pub mod err;
+mod f2;
 pub mod fiber;
+pub mod fusion_cat;
 pub mod irrep;
 pub mod reps;
 pub mod rules;
@@ -38,6 +40,7 @@ pub use err::{
 pub use fiber::{
     Quantity, Reciprocity, ResponsePart, Slot, SpinGroup, SpinGroupElem, SpinGroupError, TensorTy,
 };
+pub use fusion_cat::{FusionCat, FusionCatRef};
 pub use irrep::{LatticeHarmonic, RepTy, check_irrep_claim};
 pub use reps::{AlgFactors, Exchange, ParitySet, Reps};
 pub use rules::{
@@ -132,6 +135,49 @@ mod tests {
             ..cone.clone()
         };
         assert!(!equilibrium.refines(&in_sector));
+    }
+
+    #[test]
+    fn cascade_resolves_shared_parameters_in_both_stages() {
+        let first = Trunc::box_trunc(&[("x", 2), ("w", 5)]);
+        let second = Trunc::box_trunc(&[("x", 3), ("y", 2)]);
+        let scale = |var: &str, base: &str, power| ScaleLaw {
+            var: var.into(),
+            exponents: [(base.into(), power)].into(),
+        };
+        let subs = [scale("x", "t", 2), scale("y", "w", 2)];
+        let joint = [scale("w", "u", 1)];
+        for (a, b) in [(&first, &second), (&second, &first)] {
+            assert_eq!(
+                compose_trunc_with_substitution(a, b, &subs, &joint).unwrap(),
+                Trunc::box_trunc(&[("t", 4), ("u", 4)])
+            );
+        }
+    }
+
+    #[test]
+    fn cascade_detects_first_stage_pole_in_second_stage_primitive() {
+        let first = Trunc::box_trunc(&[("x", 2)]);
+        let second = Trunc::box_trunc(&[("y", 2)]);
+        let subs = [
+            ScaleLaw {
+                var: "x".into(),
+                exponents: [("t".into(), 1), ("u".into(), -1)].into(),
+            },
+            ScaleLaw {
+                var: "y".into(),
+                exponents: [("u".into(), 2)].into(),
+            },
+        ];
+        assert_eq!(
+            compose_trunc_with_substitution(&first, &second, &subs, &[]).unwrap_err(),
+            NegativePowerError {
+                stage2_param: "x".into(),
+                substituted_param: "x".into(),
+                singular_var: "u".into(),
+                power: -1,
+            }
+        );
     }
 
     #[test]

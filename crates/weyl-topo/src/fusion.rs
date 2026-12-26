@@ -131,7 +131,7 @@ pub struct FusionData {
 }
 
 #[derive(Default)]
-struct CoherenceEquation<'a> {
+pub(crate) struct CoherenceEquation<'a> {
     pub pairs: Vec<[&'a Cyclotomic; 2]>,
     pub left: Vec<[&'a Cyclotomic; 3]>,
     pub right: Vec<[&'a Cyclotomic; 3]>,
@@ -139,13 +139,31 @@ struct CoherenceEquation<'a> {
 
 impl CoherenceEquation<'_> {
     fn holds(&self, n: u32) -> bool {
+        let (lhs, rhs) = self.values(n);
+        lhs == rhs
+    }
+
+    pub(crate) fn values(&self, n: u32) -> (Cyclotomic, Cyclotomic) {
         let add_triples = |sum: Cyclotomic, [a, b, c]: &[&Cyclotomic; 3]| &sum + &(&(*a * *b) * *c);
         let pairs = self
             .pairs
             .iter()
             .fold(Cyclotomic::zero(n), |sum, [a, b]| &sum + &(*a * *b));
-        self.left.iter().fold(pairs, add_triples)
-            == self.right.iter().fold(Cyclotomic::zero(n), add_triples)
+        (
+            self.left.iter().fold(pairs, add_triples),
+            self.right.iter().fold(Cyclotomic::zero(n), add_triples),
+        )
+    }
+}
+
+/// The ASCII spelling of a simple object's label.
+pub fn ascii_label(label: &str) -> &str {
+    match label {
+        "τ" => "tau",
+        "σ" => "sigma",
+        "ψ" => "psi",
+        "ε" => "eps",
+        other => other,
     }
 }
 
@@ -269,6 +287,18 @@ impl FusionData {
         self.names.len()
     }
 
+    /// Resolve a simple object label (exact or ASCII spelling such as `tau`/`sigma`/`psi`/`eps`).
+    pub fn resolve_simple(&self, label: &str) -> Option<Simple> {
+        self.names.iter().position(|n| n == label).or_else(|| {
+            let normalized = match label {
+                "epsilon" => "eps",
+                "I" => "1",
+                other => other,
+            };
+            self.names.iter().position(|n| ascii_label(n) == normalized)
+        })
+    }
+
     /// Replace one associator entry and reconstruct through the same exact coherence
     /// checks as user-supplied fusion data. Invalid data never produce a category.
     pub fn with_f_symbol(&self, key: FKey, value: Cyclotomic) -> Result<Self, FusionError> {
@@ -382,6 +412,20 @@ impl FusionData {
         right: Channel,
     ) -> Cyclotomic {
         self.entry(&self.f, [a, b, c, d], left, right)
+    }
+
+    /// Inverse change of basis. The input is a right channel and the output
+    /// a left channel, the opposite order from [`Self::f`].
+    pub fn f_inverse(
+        &self,
+        a: Simple,
+        b: Simple,
+        c: Simple,
+        d: Simple,
+        right: Channel,
+        left: Channel,
+    ) -> Cyclotomic {
+        self.entry(&self.g, [a, b, c, d], right, left)
     }
 
     /// `R^{ab}_c[α, α']`.
@@ -1361,6 +1405,176 @@ impl FusionData {
         };
         Self::new(n, &["1", "σ", "ψ"], fusion, f, Some(r))
             .expect("the Ising data satisfy the pentagon and the hexagons")
+    }
+
+    /// The symmetric fusion category `Rep(S₃)` over `ℚ`: simple objects `1` (trivial),
+    /// `ε` (sign), `σ` (2-dimensional standard irrep), with `σ ⊗ σ = 1 ⊕ ε ⊕ σ`.
+    pub fn rep_s3() -> Self {
+        let n = 2;
+        let half =
+            Cyclotomic::from_rational(n, weyl_num::Rational::new_i64(1, 2).expect("nonzero"));
+        let neg_half = -&half;
+        let one = Cyclotomic::one(n);
+        let minus = Cyclotomic::from_i64(n, -1);
+        let f = BTreeMap::from([
+            // F^{εσσ}_σ = -1
+            ([1, 2, 2, 2, 2, 2], minus.clone()),
+            // F^{σεσ}_1 = -1, F^{σεσ}_ε = -1
+            ([2, 1, 2, 0, 2, 2], minus.clone()),
+            ([2, 1, 2, 1, 2, 2], minus.clone()),
+            // F^{σσε}_1 = -1, F^{σσε}_ε = -1, F^{σσε}_σ = -1
+            ([2, 2, 1, 0, 1, 2], minus.clone()),
+            ([2, 2, 1, 1, 0, 2], minus.clone()),
+            ([2, 2, 1, 2, 2, 2], minus.clone()),
+            // F^{σσσ}_ε = -1
+            ([2, 2, 2, 1, 2, 2], minus.clone()),
+            // F^{σσσ}_σ = [[1/2, -1/2, 1], [1/2, -1/2, -1], [1/2, 1/2, 0]]
+            ([2, 2, 2, 2, 0, 0], half.clone()),
+            ([2, 2, 2, 2, 0, 1], neg_half.clone()),
+            ([2, 2, 2, 2, 0, 2], one.clone()),
+            ([2, 2, 2, 2, 1, 0], half.clone()),
+            ([2, 2, 2, 2, 1, 1], neg_half),
+            ([2, 2, 2, 2, 1, 2], minus.clone()),
+            ([2, 2, 2, 2, 2, 0], half.clone()),
+            ([2, 2, 2, 2, 2, 1], half),
+            ([2, 2, 2, 2, 2, 2], Cyclotomic::zero(n)),
+        ]);
+        // Symmetric braiding: R^{σσ}_ε = -1 (antisymmetric wedge), all other admissible R = +1.
+        let r = BTreeMap::from([
+            ([1, 1, 0], one.clone()),
+            ([1, 2, 2], one.clone()),
+            ([2, 1, 2], one.clone()),
+            ([2, 2, 0], one.clone()),
+            ([2, 2, 1], minus),
+            ([2, 2, 2], one),
+        ]);
+        let fusion = |a: Simple, b: Simple| match (a, b) {
+            (0, x) | (x, 0) => vec![x],
+            (1, 1) => vec![0],
+            (1, 2) | (2, 1) => vec![2],
+            _ => vec![0, 1, 2],
+        };
+        Self::new(n, &["1", "ε", "σ"], fusion, f, Some(r))
+            .expect("Rep(S₃) data satisfy the pentagon and the hexagons")
+    }
+
+    /// Exact spherical quantum dimensions `d_a ∈ ℚ(ζ_n)` verified against `d_a d_b = Σ_c N_ab^c d_c`.
+    pub fn quantum_dimensions(&self) -> Result<Vec<Cyclotomic>, String> {
+        if self.has_multiplicities() {
+            return Err("quantum_dimensions requires multiplicity-free fusion data".into());
+        }
+        let size = self.simples();
+        let unit = (0, 0, 0);
+        let mut dims = Vec::with_capacity(size);
+        for a in 0..size {
+            let dual = self.dual(a);
+            let zigzag = self.f(a, dual, a, a, unit, unit);
+            let dim = if self.product(a, dual) == [0] {
+                Cyclotomic::one(self.n)
+            } else {
+                let raw = zigzag
+                    .inv()
+                    .ok_or_else(|| format!("{} has zero rigidity zigzag", self.names[a]))?;
+                if raw.is_positive_real() { raw } else { -&raw }
+            };
+            dims.push(dim);
+        }
+        for a in 0..size {
+            for b in 0..size {
+                let rhs = self
+                    .product(a, b)
+                    .iter()
+                    .fold(Cyclotomic::zero(self.n), |acc, &c| &acc + &dims[c]);
+                if &dims[a] * &dims[b] != rhs {
+                    return Err(format!(
+                        "quantum dimensions fail d_{} * d_{} = Σ N d_c",
+                        self.names[a], self.names[b]
+                    ));
+                }
+            }
+        }
+        Ok(dims)
+    }
+
+    /// Exact ribbon twists `θ_a ∈ ℚ(ζ_n)` for a multiplicity-free braided spherical category,
+    /// verified directly against the balancing equation `R^{ab}_c R^{ba}_c = θ_c / (θ_a θ_b)`.
+    pub fn ribbon_twists(&self) -> Result<Vec<Cyclotomic>, String> {
+        self.twists_with_dims(&self.quantum_dimensions()?)
+    }
+
+    fn twists_with_dims(&self, dims: &[Cyclotomic]) -> Result<Vec<Cyclotomic>, String> {
+        if !self.is_braided() {
+            return Err("ribbon twists require a braided category".into());
+        }
+        let size = self.simples();
+        let unit = (0, 0, 0);
+        let mut twists = Vec::with_capacity(size);
+        for a in 0..size {
+            if a == 0 {
+                twists.push(Cyclotomic::one(self.n));
+                continue;
+            }
+            let ad = self.dual(a);
+            let r_vac = self.r(a, ad, 0, 0, 0).map_err(|e| e.to_string())?;
+            let inv_r = r_vac.inv().ok_or_else(|| {
+                format!(
+                    "R^{{{} {}}}_1 is not invertible",
+                    self.names[a], self.names[ad]
+                )
+            })?;
+            let fs = &dims[a] * &self.f(a, ad, a, a, unit, unit);
+            twists.push(&fs * &inv_r);
+        }
+        // Verify balancing R^{ab}_c R^{ba}_c = θ_c / (θ_a θ_b) on every admissible triple.
+        for a in 0..size {
+            for b in 0..size {
+                for &c in self.product(a, b) {
+                    let r_ab = self.r(a, b, c, 0, 0).map_err(|e| e.to_string())?;
+                    let r_ba = self.r(b, a, c, 0, 0).map_err(|e| e.to_string())?;
+                    let lhs = &r_ab * &r_ba;
+                    let denom = &twists[a] * &twists[b];
+                    let rhs = &twists[c]
+                        * &denom
+                            .inv()
+                            .ok_or_else(|| "non-invertible ribbon twist".to_string())?;
+                    if lhs != rhs {
+                        return Err(format!(
+                            "balancing equation fails at ({}, {}, {}): R^2 = {lhs}, θ_c/(θ_a θ_b) = {rhs}",
+                            self.names[a], self.names[b], self.names[c]
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(twists)
+    }
+
+    /// Exact unnormalized modular S-matrix `S̃_{ab} = Σ_c N_{ab}^c (θ_c / (θ_a θ_b)) d_c`.
+    pub fn modular_s_tilde(&self) -> Result<Vec<Vec<Cyclotomic>>, String> {
+        self.chiral_data().map(|(_, _, s)| s)
+    }
+
+    /// Compute dimensions, twists and unnormalized S together, sharing the
+    /// rigidity and balancing calculations across all three tables.
+    pub(crate) fn chiral_data(&self) -> Result<(Vec<Cyclotomic>, Vec<Cyclotomic>, Matrix), String> {
+        let dims = self.quantum_dimensions()?;
+        let twists = self.twists_with_dims(&dims)?;
+        let size = self.simples();
+        let mut s = vec![vec![Cyclotomic::zero(self.n); size]; size];
+        for a in 0..size {
+            for b in 0..size {
+                let inv_ab = (&twists[a] * &twists[b])
+                    .inv()
+                    .ok_or_else(|| "non-invertible twist".to_string())?;
+                let mut acc = Cyclotomic::zero(self.n);
+                for &c in self.product(a, b) {
+                    let term = &(&twists[c] * &inv_ab) * &dims[c];
+                    acc = &acc + &term;
+                }
+                s[a][b] = acc;
+            }
+        }
+        Ok((dims, twists, s))
     }
 }
 

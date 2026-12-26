@@ -3,8 +3,8 @@
 //! declarations, `for` clauses), so renaming `H`, `ρ`, `k` or a summation index
 //! cannot change what a program means.
 //!
-//! This is a static check over the non-test source of `weyl-hir`, `weyl-types` and
-//! `weylc`: a string literal that looks like an identifier must not be compared with a
+//! This is a static check over the non-test source of every crate between the syntax and
+//! the driver that meets user names: a string literal that looks like an identifier must not be compared with a
 //! name, matched against one, nor used to look a name up, unless it is part of the
 //! language's own vocabulary.
 
@@ -36,6 +36,13 @@ const HOST: &[&str] = &[
     "alt", "S", "T", "F", "H", "CNOT", "query", "grid", "ok", "pass", "fail", "done", "weyl",
     "ping", "limit", "file", "error", "rule", "node", "id", "name", "f64", "none",
 ];
+
+/// Words the rewrite engine writes and reads back itself: Pauli letters of a serialized proof
+/// factor, the periodic axis lowering assigns, and the label of a duality step.
+const ENGINE: &[&str] = &["X", "Y", "Z", "x", "dual"];
+
+/// The one group whose representation category has built-in symbols.
+const CATEGORIES: &[&str] = &["S3"];
 
 /// Functions whose string argument is a user-level name.
 const LOOKUPS: &[&str] = &[
@@ -132,6 +139,9 @@ fn elaborator_never_branches_on_identifier_spelling() {
         ("weyl-sir", &[VOCABULARY, LIBRARY][..]),
         ("weyl-models", &[VOCABULARY, LIBRARY][..]),
         ("weyl-types", &[VOCABULARY, LIBRARY][..]),
+        ("weyl-core", &[VOCABULARY][..]),
+        ("weyl-egraph", &[VOCABULARY, ENGINE][..]),
+        ("weyl-symtft", &[VOCABULARY, CATEGORIES][..]),
         ("weylc", &[VOCABULARY, LIBRARY, HOST][..]),
     ] {
         let mut files = Vec::new();

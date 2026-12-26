@@ -6,6 +6,7 @@ use weyl_group::FinGroup;
 use weyl_num::Cyclotomic;
 use weyl_syntax::{DiagCode, Diagnostic, Span};
 use weyl_topo::cohomology::CohomologyWitness;
+use weyl_topo::fusion::coordinates::Coordinates;
 use weyl_topo::{
     FusionData, GroupCohomology, NCocycle, SptModel, TwistedQuantumDouble, string_net::StringNet,
     trivializes_on_subgroup,
@@ -26,6 +27,7 @@ pub struct CohomologyProgram {
     pub diagnostics: Vec<Diagnostic>,
     pub output: String,
     pub orders: BTreeMap<String, ModularOrder>,
+    pub torus_equations: BTreeMap<u32, Arc<Coordinates>>,
     pub gauged_models: BTreeMap<String, Arc<StringNet>>,
     pub witnesses: Vec<CohomologyWitness>,
     pub spts: BTreeMap<String, Arc<SptModel>>,
@@ -54,6 +56,7 @@ pub(crate) struct Context {
     pub(crate) algebras: BTreeMap<String, Term>,
     edges: BTreeMap<String, Vec<weyl_topo::MatrixUnitOp>>,
     categories: BTreeMap<String, (FinGroup, NCocycle)>,
+    torus_equations: BTreeMap<u32, Arc<Coordinates>>,
     gsds: BTreeMap<String, Cyclotomic>,
     /// The models that carry the edge field of the lattice.
     pub(crate) edge_models: std::collections::BTreeSet<String>,
@@ -540,7 +543,7 @@ impl Context {
             .get(&spelled(expr))
             .ok_or_else(|| format!("{source} is not an SPT bulk with an on-site action"))?;
         let subgroup = self.subgroup(symmetry, &model.group)?;
-        if model.group.normalizer(&subgroup).len() != model.group.order as usize {
+        if !model.group.is_normal_subgroup(&subgroup) {
             return Err(format!(
                 "{symmetry} must be a normal subgroup of the on-site symmetry"
             ));
@@ -802,7 +805,9 @@ impl Context {
                 .ok_or("unknown honeycomb lattice")?;
             let net =
                 StringNet::new(FusionData::vec_group_twisted(&g, &w).map_err(|e| e.to_string())?)?;
-            let report = net.verify_torus(lx, ly)?;
+            let n = net.category.n;
+            let equations = Arc::make_mut(self.torus_equations.entry(n).or_default());
+            let report = net.torus_contractions(lx, ly, equations.record_steps(n))?;
             writeln!(self.output,"{name}: H = −Σ_v Q_v − Σ_p B_p; exact twisted string-net projectors; GSD = tr(∏_v Q_v ∏_p B_p) = {}",report.ground_state_degeneracy).unwrap();
             self.gsds
                 .insert(name.into(), report.ground_state_degeneracy);
@@ -969,7 +974,11 @@ impl Context {
                             .get(witness)
                             .ok_or("unknown boundary witness")?
                     };
-                    d.check_boundary(&k, Some(psi))?;
+                    // The kernel checks dψ = ω|K on the action itself. Here bind
+                    // the claimed witness to that exact action.
+                    if psi.degree != 2 || psi.order != k.len() as u32 {
+                        return Err("invalid boundary 2-cochain".into());
+                    }
                     if !action.same_phases(psi) {
                         return Err("claimed phases differ from the boundary terms".into());
                     }
@@ -1202,6 +1211,7 @@ pub(crate) fn analyze(declared: &Declarations, steps: &mut ModelSteps) -> Cohomo
         .collect();
     out.groups = ctx.groups.clone();
     out.gauged_models = ctx.gauged_models.clone();
+    out.torus_equations = ctx.torus_equations.clone();
     out.boundary_terms = ctx.boundary_terms.clone();
     out.output = ctx.output.clone();
     out

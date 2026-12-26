@@ -2,6 +2,7 @@
 //! finite abelian quantum double $D(G)$ with exhaustive Lagrangian subgroup enumeration.
 
 use std::fmt;
+use std::sync::OnceLock;
 
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -23,7 +24,7 @@ impl RootOfUnity {
     pub fn new(num: i64, den: u32) -> Self {
         assert!(den >= 1, "denominator must be positive");
         let d = den as i64;
-        let r = ((num % d) + d) % d;
+        let r = num.rem_euclid(d);
         let g = num_integer::gcd(r as u32, den);
         Self {
             num: (r as u32) / g,
@@ -50,14 +51,7 @@ impl RootOfUnity {
         let lcd = u128::from(d1) * u128::from(rhs.den);
         let num = u128::from(self.num) * u128::from(d2) + u128::from(rhs.num) * u128::from(d1);
         let r = num % lcd;
-        let mut a = r;
-        let mut b = lcd;
-        while b != 0 {
-            let t = a % b;
-            a = b;
-            b = t;
-        }
-        let red_g = a.max(1);
+        let red_g = num_integer::gcd(r, lcd);
         let red_num = u32::try_from(r / red_g).expect("RootOfUnity numerator overflow");
         let red_den = u32::try_from(lcd / red_g).expect("RootOfUnity denominator overflow");
         Self {
@@ -135,6 +129,36 @@ impl AnyonSubgroup {
         Self { elements }
     }
 
+    /// Close a set of charges under the fusion product of a finite abelian theory.
+    pub fn generated_by(theory: &impl AnyonTheory, unit: AnyonId, gens: &[AnyonId]) -> Self {
+        Self {
+            elements: crate::group::generated_subgroup(unit, gens, |a, b| {
+                theory.fuse(a, b).unique().expect("abelian fusion")
+            }),
+        }
+    }
+
+    /// Candidate labels for the Lean metric-group checker. Only bosonic generators
+    /// can occur, and a non-bosonic product rules out every larger subgroup.
+    pub fn lagrangians(theory: &impl AnyonTheory, unit: AnyonId) -> Vec<Self> {
+        let rank = theory.anyons().len();
+        let bosons = theory
+            .anyons()
+            .iter()
+            .copied()
+            .filter(|&a| theory.spin(a).is_one());
+        crate::group::enumerate_subgroups(
+            unit,
+            bosons,
+            |a, b| theory.fuse(a, b).unique().expect("abelian fusion"),
+            |sub| sub.len() * sub.len() <= rank && sub.iter().all(|&a| theory.spin(a).is_one()),
+        )
+        .into_iter()
+        .filter(|sub| sub.len() * sub.len() == rank)
+        .map(|elements| Self { elements })
+        .collect()
+    }
+
     pub fn contains(&self, a: AnyonId) -> bool {
         self.elements.binary_search(&a).is_ok()
     }
@@ -154,7 +178,14 @@ pub trait AnyonTheory {
     fn anyon_name(&self, a: AnyonId) -> &str;
     fn fuse(&self, a: AnyonId, b: AnyonId) -> FusionResult;
     fn spin(&self, a: AnyonId) -> RootOfUnity;
-    fn mutual(&self, a: AnyonId, b: AnyonId) -> RootOfUnity;
+    /// For abelian fusion use the same balancing formula as Lean's metric-group checker.
+    /// Theories with several fusion channels must supply their own implementation.
+    fn mutual(&self, a: AnyonId, b: AnyonId) -> RootOfUnity {
+        let ab = self.fuse(a, b).unique().expect("abelian fusion");
+        self.spin(ab)
+            .mul_phase(self.spin(a).conj())
+            .mul_phase(self.spin(b).conj())
+    }
     fn lagrangians(&self) -> Vec<AnyonSubgroup>;
 
     fn format_subgroup(&self, sub: &AnyonSubgroup) -> String {
@@ -217,8 +248,7 @@ pub struct AbelianDouble {
     names: Vec<String>,
     name_to_id: FxHashMap<String, AnyonId>,
     spins: Vec<RootOfUnity>,
-    mutual_table: Vec<RootOfUnity>,
-    cached_lagrangians: Vec<AnyonSubgroup>,
+    cached_lagrangians: OnceLock<Vec<AnyonSubgroup>>,
 }
 
 impl AbelianDouble {
@@ -279,16 +309,6 @@ impl AbelianDouble {
             }
         }
 
-        let mut mutual_table = Vec::with_capacity((n_anyons * n_anyons) as usize);
-        for a in 0..n_anyons {
-            let (g1, chi1) = (a / n, a % n);
-            for b in 0..n_anyons {
-                let (g2, chi2) = (b / n, b % n);
-                let angle = chars[chi1 as usize][g2 as usize] + chars[chi2 as usize][g1 as usize];
-                mutual_table.push(RootOfUnity::new(angle as i64, exp));
-            }
-        }
-
         // Canonical naming: for Z_2 use {1, e, m, f}; otherwise (g, chi)
         let mut names = Vec::with_capacity(n_anyons as usize);
         let mut name_to_id = FxHashMap::default();
@@ -322,23 +342,6 @@ impl AbelianDouble {
             }
         }
 
-        // Exhaustively enumerate Lagrangian subgroups: |L| = |G| and theta|_L == 1
-        let cached_lagrangians: Vec<AnyonSubgroup> = fusion_group
-            .subgroups()
-            .into_iter()
-            .filter(|sub| sub.len() == n as usize)
-            .filter(|sub| sub.iter().all(|&a| spins[a as usize].is_one()))
-            .filter(|sub| {
-                // Mutual braiding on a bosonic subgroup is automatically trivial via M(a,b)=theta(a+b)/(theta(a)theta(b));
-                // double-check explicitly as an invariant assertion.
-                sub.iter().all(|&a| {
-                    sub.iter()
-                        .all(|&b| mutual_table[(a * n_anyons + b) as usize].is_one())
-                })
-            })
-            .map(|sub| AnyonSubgroup::new(sub.into_iter().map(AnyonId).collect()))
-            .collect();
-
         Self {
             group,
             exponent: exp,
@@ -348,8 +351,7 @@ impl AbelianDouble {
             names,
             name_to_id,
             spins,
-            mutual_table,
-            cached_lagrangians,
+            cached_lagrangians: OnceLock::new(),
         }
     }
 
@@ -409,13 +411,10 @@ impl AnyonTheory for AbelianDouble {
         self.spins[a.0 as usize]
     }
 
-    fn mutual(&self, a: AnyonId, b: AnyonId) -> RootOfUnity {
-        let n = self.anyon_ids.len() as u32;
-        self.mutual_table[(a.0 * n + b.0) as usize]
-    }
-
     fn lagrangians(&self) -> Vec<AnyonSubgroup> {
-        self.cached_lagrangians.clone()
+        self.cached_lagrangians
+            .get_or_init(|| AnyonSubgroup::lagrangians(self, AnyonId(0)))
+            .clone()
     }
 }
 

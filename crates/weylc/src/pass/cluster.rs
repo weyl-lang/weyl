@@ -72,9 +72,13 @@ pub(super) fn total_order(trunc: &Trunc) -> Option<(Vec<SmolStr>, u32)> {
 }
 
 /// Directory for persisted pCUT coefficient tables: `$WEYL_CACHE_DIR`, else
-/// `$XDG_CACHE_HOME/weyl`, else `~/.cache/weyl`.
+/// `$XDG_CACHE_HOME/weyl`, else `~/.cache/weyl`. Set `WEYL_PCUT_NO_CACHE=1`
+/// to keep coefficient tables and the cluster merge in memory.
 pub fn coefficient_cache_dir() -> Option<std::path::PathBuf> {
     use std::path::PathBuf;
+    if std::env::var_os("WEYL_PCUT_NO_CACHE").is_some_and(|v| v == "1") {
+        return None;
+    }
     let nonempty = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
     nonempty("WEYL_CACHE_DIR")
         .map(PathBuf::from)

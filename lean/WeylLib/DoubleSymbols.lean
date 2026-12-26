@@ -109,12 +109,44 @@ theorem product (a b : Value) (hb : b.length = phi.length) :
       rw [ih.2]
       ring
 
+/-- Keep sparse matrix products sparse during kernel reduction. In particular
+the dot products for a fusion rule have coefficients [0] and [1], whereas
+matrix entries are padded to the full degree. -/
+def step (phi a b tail : Value) : Value :=
+  let blank := List.replicate phi.length (0 : ℚ)
+  if b = blank ∨ a = blank ∨ a = [] ∨ a = [0] then tail
+  else
+    let u := if a = [1] ∨ a = 1 :: List.replicate (phi.length - 1) 0 then b else mul phi a b
+    if tail = blank then u else RibbonCheck.add u tail
+
+include root pos in
+private theorem step_eval (a b t : Value) (hb : b.length = phi.length)
+    (ht : t.length = phi.length) :
+    (step phi a b t).length = phi.length ∧
+    eval z (step phi a b t) = eval z a * eval z b + eval z t := by
+  unfold step
+  dsimp only
+  split
+  · rename_i h
+    rcases h with h|h|h|h <;> simp [h,ht,zero,eval]
+  have u := product z root pos a b hb
+  have aux (x : Value) (h : x.length = phi.length ∧ eval z x = eval z a * eval z b) :
+      (if t = List.replicate phi.length 0 then x else RibbonCheck.add x t).length = phi.length ∧
+      eval z (if t = List.replicate phi.length 0 then x else RibbonCheck.add x t) =
+        eval z a * eval z b + eval z t := by
+    split
+    · rename_i e
+      simp [h.1,h.2,e,zero]
+    · exact ⟨by simp [RibbonCheck.add,h.1,ht],by rw [sum z (h.1.trans ht.symm),h.2]⟩
+  apply aux
+  split
+  · rename_i e
+    rcases e with e|e <;> simp [e,eval,zero,hb]
+  exact u
+
 def dot (phi : Value) : {n : ℕ} → (Fin n → Value) → (Fin n → Value) → Value
   | 0, _, _ => List.replicate phi.length 0
-  | n+1, a, b =>
-    let tail := dot phi (fun i : Fin n => a i.succ) (fun i => b i.succ)
-    if b 0 = List.replicate phi.length 0 then tail
-    else RibbonCheck.add (mul phi (a 0) (b 0)) tail
+  | n+1, a, b => step phi (a 0) (b 0) (dot phi (fun i : Fin n => a i.succ) (fun i => b i.succ))
 
 include root pos in
 theorem dot_eval {d : ℕ} (a b : Fin d → Value) (hb : ∀ i, (b i).length = phi.length) :
@@ -124,15 +156,9 @@ theorem dot_eval {d : ℕ} (a b : Fin d → Value) (hb : ∀ i, (b i).length = p
   | zero => simp [dot,zero]
   | succ n ih =>
     have hs := ih (fun i => a i.succ) (fun i => b i.succ) (fun i => hb _)
-    have hp := product z root pos (a 0) (b 0) (hb 0)
-    rw [dot,Fin.sum_univ_succ]
-    split
-    · rename_i e
-      rw [e,zero,mul_zero,zero_add]
-      exact hs
-    constructor
-    · simp only [RibbonCheck.add,List.length_zipWith,hp.1,hs.1,min_self]
-    · rw [sum z (hp.1.trans hs.1.symm),hp.2,hs.2]
+    have hp := step_eval z root pos (a 0) (b 0) _ (hb 0) hs.1
+    rw [dot,Fin.sum_univ_succ,hp.2,hs.2]
+    exact ⟨hp.1,rfl⟩
 
 end Scalar
 

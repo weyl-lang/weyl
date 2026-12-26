@@ -175,6 +175,11 @@ impl Rational {
         self.den.is_one()
     }
 
+    /// Exact when representable, with no rounding or saturation.
+    pub fn as_u32(&self) -> Option<u32> {
+        self.is_integer().then(|| self.num.to_u32()).flatten()
+    }
+
     pub fn inv(&self) -> Result<Self, NumError> {
         if self.is_zero() {
             return Err(NumError::DivisionByZero);
@@ -654,12 +659,124 @@ pub fn rational_reconstruct(a: &BigUint, m: &BigUint) -> Option<Rational> {
     Some(Rational { num, den: den_mag })
 }
 
+/// A vector `v` with `vᵀ A v < 0` for the symmetric part `A` of the `n × n` matrix `a`,
+/// or `None` when `A` is positive semidefinite; decided exactly.
+///
+/// Symmetric elimination keeps `S = Tᵀ A T` over the columns of `T` not yet used as a
+/// pivot: a negative diagonal entry of `S` is a direction, a positive one is
+/// eliminated, and once every remaining diagonal entry is zero a nonzero `S_ij` gives
+/// `(t_i − sign(S_ij) t_j)ᵀ A (t_i − sign(S_ij) t_j) = −2 |S_ij|`.
+///
+/// # Panics
+/// Panics when the slice does not contain exactly n² entries in row-major order.
+pub fn negative_direction(n: usize, a: &[Rational]) -> Option<Vec<Rational>> {
+    assert_eq!(n.checked_mul(n), Some(a.len()));
+    let half = &Rational::one() / &Rational::from_i64(2);
+    let mut s: Vec<Rational> = (0..n * n)
+        .map(|k| {
+            let (i, j) = (k / n, k % n);
+            &(&a[i * n + j] + &a[j * n + i]) * &half
+        })
+        .collect();
+    let mut t: Vec<Rational> = (0..n * n)
+        .map(|k| {
+            if k / n == k % n {
+                Rational::one()
+            } else {
+                Rational::zero()
+            }
+        })
+        .collect();
+    let column = |t: &[Rational], j: usize| (0..n).map(|r| t[r * n + j].clone()).collect();
+    let mut remaining: Vec<usize> = (0..n).collect();
+    loop {
+        if let Some(&j) = remaining.iter().find(|&&j| s[j * n + j] < Rational::zero()) {
+            return Some(column(&t, j));
+        }
+        let Some(position) = remaining
+            .iter()
+            .position(|&j| s[j * n + j] > Rational::zero())
+        else {
+            for (x, &i) in remaining.iter().enumerate() {
+                for &j in &remaining[x + 1..] {
+                    let sij = &s[i * n + j];
+                    if !sij.is_zero() {
+                        let negative = *sij < Rational::zero();
+                        return Some(
+                            (0..n)
+                                .map(|r| {
+                                    if negative {
+                                        &t[r * n + i] + &t[r * n + j]
+                                    } else {
+                                        &t[r * n + i] - &t[r * n + j]
+                                    }
+                                })
+                                .collect(),
+                        );
+                    }
+                }
+            }
+            return None;
+        };
+        let k = remaining.swap_remove(position);
+        let pivot = s[k * n + k].clone();
+        for &j in &remaining {
+            let factor = &s[k * n + j] / &pivot;
+            if factor.is_zero() {
+                continue;
+            }
+            for r in 0..n {
+                let tk = &t[r * n + k] * &factor;
+                t[r * n + j] = &t[r * n + j] - &tk;
+            }
+            for &l in &remaining {
+                let update = &factor * &s[k * n + l];
+                s[j * n + l] = &s[j * n + l] - &update;
+            }
+        }
+        // Row and column `k` of the reduced `S` vanish; only `remaining` is read.
+        for &j in &remaining {
+            s[j * n + k] = Rational::zero();
+            s[k * n + j] = Rational::zero();
+        }
+    }
+}
+
 #[cfg(test)]
 mod parse_tests {
     use super::*;
 
     fn q(n: i64, d: i64) -> Rational {
         Rational::new_i64(n, d).unwrap()
+    }
+
+    #[test]
+    fn rational_negative_direction_detects_off_diagonal_and_singular_cases() {
+        let matrix = |entries: [i64; 4]| entries.map(Rational::from_i64);
+        for a in [[0, 2, 0, 0], [0, -1, -1, 0], [2, 3, 3, 4]] {
+            let m = matrix(a);
+            let v = negative_direction(2, &m).unwrap();
+            let mut value = Rational::zero();
+            for i in 0..2 {
+                for j in 0..2 {
+                    value = &value + &(&(&v[i] * &m[2 * i + j]) * &v[j]);
+                }
+            }
+            assert!(value < Rational::zero());
+        }
+        for a in [[0; 4], [0, 1, -1, 0], [1, 2, 2, 4], [2, -1, -1, 2]] {
+            assert!(negative_direction(2, &matrix(a)).is_none());
+        }
+    }
+
+    #[test]
+    fn unsigned_multiplicities_must_be_exact_and_representable() {
+        let max = i64::from(u32::MAX);
+        assert_eq!(q(0, 3).as_u32(), Some(0));
+        assert_eq!(q(2 * max, 2).as_u32(), Some(u32::MAX));
+        for x in [q(-1, 1), q(1, 2), q(max + 1, 1), q(i64::MAX, i64::MAX - 1)] {
+            assert_eq!(x.as_u32(), None);
+        }
     }
 
     fn parse_rational(s: &str) -> Option<Rational> {

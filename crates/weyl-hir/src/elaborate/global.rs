@@ -80,9 +80,6 @@ impl Elaborator {
             if let Some(theory) =
                 <weyl_types::AbelianTopoTheory as weyl_types::TopoTheory>::from_declaration(&group)
             {
-                if let Err(d) = weyl_types::TopoTheory::verify_axioms(&theory) {
-                    self.diagnostics.push(d);
-                }
                 self.topo = theory;
             } else {
                 let span = self
@@ -883,9 +880,7 @@ impl Elaborator {
                     CoeffAt::NonZero
                 }
             }
-            Expr::ScalarRef(name) if name == "i" && self.module.symbols.get("i").is_none() => {
-                CoeffAt::NonZero
-            }
+            Expr::ScalarRef(_) if self.module.is_imaginary_unit(id) => CoeffAt::NonZero,
             Expr::ScalarRef(name) => self.eval_param(name, point),
             Expr::Neg(inner) => self.eval_scalar_expr(*inner, point, depth + 1),
             // `x⁰ = 1` even at `x = 0`, and a negative power of zero is a pole.
@@ -1131,7 +1126,23 @@ impl Elaborator {
             }
         }
         let declared = AnyonSubgroup::new(ids);
-        let condensation = match weyl_types::CondensationClaim::new(&self.topo, &declared, span) {
+        let condensation = match weyl_types::CondensationClaim::checked_by(
+            &self.topo,
+            &declared,
+            span,
+            |theory, labels, span| {
+                let Some(check) = self.host.verify_condensate else {
+                    return theory.verify_lagrangian(labels, span);
+                };
+                if let Err(e) = check(theory.inner(), labels) {
+                    // Preserve the source-level list of valid choices on bad input.
+                    // A failed kernel check can never be overridden by enumeration.
+                    theory.verify_lagrangian(labels, span)?;
+                    return Err(reject(DiagCode::E0360, e, "boundary condensate"));
+                }
+                Ok(())
+            },
+        ) {
             Ok(value) => value,
             Err(diag) => {
                 self.diagnostics.push(diag);
@@ -1414,15 +1425,6 @@ impl Elaborator {
 
         match verify_boundary_condensation(condensation, &patch) {
             Ok(derived) => {
-                if let Some(check) = self.host.verify_condensate
-                    && let Err(e) = check(self.topo.inner(), &derived)
-                {
-                    self.diagnostics.push(
-                        Diagnostic::error(DiagCode::E0360, e)
-                            .with_primary_label(span, "boundary condensate"),
-                    );
-                    return;
-                }
                 let names: Vec<SmolStr> = derived
                     .elements
                     .iter()

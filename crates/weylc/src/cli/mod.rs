@@ -106,6 +106,39 @@ pub fn dump_ir(emit: EmitIr, order: Option<u32>, file: PathBuf) -> anyhow::Resul
                     weyl_core::format_theory(theory, weyl_core::FormatStyle::Ascii)
                 );
             }
+            for rule in &out.hir.core.global_rules {
+                println!(
+                    "rule {} : {} ~> {}",
+                    rule.name,
+                    weyl_core::format_term(&rule.lhs, weyl_core::FormatStyle::Ascii),
+                    weyl_core::format_term(&rule.rhs, weyl_core::FormatStyle::Ascii)
+                );
+            }
+            for tr in &out.hir.core.global_transforms {
+                println!(
+                    "transform {} : {} -> {} = {:?}",
+                    tr.name, tr.input_theory, tr.output_theory, tr.kind
+                );
+            }
+            for real in &out.hir.core.global_realizations {
+                println!(
+                    "realize {} : {} -> {} ({} objs, {} gens)",
+                    real.name,
+                    real.source_theory,
+                    real.target_theory,
+                    real.obj_map.len(),
+                    real.gen_map.len()
+                );
+            }
+            for d in &out.hir.core.global_derives {
+                println!(
+                    "derive {} in {} from {} ({} step(s))",
+                    d.name,
+                    d.theory,
+                    weyl_core::format_term(&d.start, weyl_core::FormatStyle::Ascii),
+                    d.steps.len()
+                );
+            }
             Ok(ExitCode::SUCCESS)
         }
         EmitIr::Hir | EmitIr::Lean => {

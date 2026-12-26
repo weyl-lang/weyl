@@ -5,6 +5,7 @@
 
 pub mod boundary;
 pub mod cohomology;
+pub mod condensation;
 pub mod double;
 pub mod double_fusion;
 pub mod fusion;

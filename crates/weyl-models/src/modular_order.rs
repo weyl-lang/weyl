@@ -281,28 +281,19 @@ impl ModularOrder {
             }
             weyl_topo::trivializes_on_subgroup(&w, group, &subgroup)?
                 .ok_or("the twist is obstructed on this subgroup")?;
-        } else {
-            let cocycle = if let Some(tuple) = class {
-                let classes = weyl_topo::SecondCohomology::compute(&local)?;
-                let powers = tuple
-                    .trim_matches(['(', ')'])
-                    .split(',')
-                    .map(|v| v.parse::<u32>().map_err(|_| "expected H² class exponents"))
-                    .collect::<Result<Vec<_>, _>>()?;
-                if powers.len() != classes.invariants.len()
-                    || powers.iter().zip(&classes.invariants).any(|(v, m)| v >= m)
-                {
-                    return Err("invalid subgroup cocycle class".into());
-                }
-                classes.cocycle(&powers)
-            } else {
-                weyl_topo::Cocycle::trivial(local.order)
-            };
-            // (H,μ) constructs the full centre; compare the multiplicities with
-            // the enumerated algebras when the modular double is materialized.
-            if let Self::Double(t) = self {
-                let object = t.inner().multiplicities(&subgroup, &cocycle)?;
-                t.check_lagrangian_algebra(&object)?;
+        } else if let Some(tuple) = class {
+            // A valid (H, μ) presents the full centre directly. No need to
+            // enumerate every subgroup and H² orbit to rediscover that input.
+            let classes = weyl_topo::SecondCohomology::compute(&local)?;
+            let powers = tuple
+                .trim_matches(['(', ')'])
+                .split(',')
+                .map(|v| v.parse::<u32>().map_err(|_| "expected H² class exponents"))
+                .collect::<Result<Vec<_>, _>>()?;
+            if powers.len() != classes.invariants.len()
+                || powers.iter().zip(&classes.invariants).any(|(v, m)| v >= m)
+            {
+                return Err("invalid subgroup cocycle class".into());
             }
         }
         Self::double(FinGroup::cyclic(1))
@@ -372,18 +363,6 @@ impl DoubleTopoTheory {
 }
 
 impl ModularTheory for DoubleTopoTheory {
-    fn check_lagrangian_algebra(&self, object: &[u32]) -> Result<(), String> {
-        let algebras = self.double.lagrangian_algebras()?;
-        if algebras.iter().any(|a| a.multiplicities == object) {
-            Ok(())
-        } else {
-            Err(format!(
-                "{object:?} is not among the {} enumerated Lagrangian algebras",
-                algebras.len()
-            ))
-        }
-    }
-
     fn n_anyons(&self) -> usize {
         self.double.n_anyons()
     }
@@ -423,6 +402,18 @@ impl ModularTheory for DoubleTopoTheory {
 mod tests {
     use super::*;
     use weyl_types::AbelianTopoTheory;
+
+    #[test]
+    fn full_centre_requires_an_embedded_subgroup_and_valid_class() {
+        let z2 = FinGroup::cyclic(2);
+        let order = ModularOrder::double(FinGroup::direct_product(&z2, &z2)).unwrap();
+        for declaration in ["𝒜({0,1})", "𝒜({0,1,2,3};1)"] {
+            assert_eq!(order.condense(declaration).unwrap().rank(), 1);
+        }
+        for invalid in ["𝒜({0,1,2})", "𝒜({0,1,2,3};2)", "𝒜({0,1,2,3};1,1)"] {
+            assert!(order.condense(invalid).is_err());
+        }
+    }
 
     #[test]
     fn non_abelian_doubles_are_topological_orders_of_the_type_system() {

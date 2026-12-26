@@ -441,6 +441,15 @@ fn solve_diagnostics() {
         "{:?}",
         report.diagnostics
     );
+    assert!(report.ok());
+    assert_eq!(report.verification(), "inconclusive");
+    assert!(
+        report
+            .lean()
+            .open
+            .iter()
+            .any(|s| s.contains("exhaustiveness"))
+    );
     // The family is one irreducible component, a linear space with its parametrization.
     let outcome = &report.solved[0].1[0];
     assert!(
@@ -584,7 +593,11 @@ fn the_operator_theorem_is_proved_for_every_group() {
             .all(|a| weyl_lean::lean::STANDARD_AXIOMS.contains(&a.as_str())),
         "{axioms:?}"
     );
-    assert!(report.ok());
+    assert!(report.ok(), "{:?}", report.diagnostics);
+    let gauge_check = report.checked_gauge.as_ref().unwrap();
+    assert!(gauge_check.is_complete(), "{gauge_check:?}");
+    assert_eq!(gauge_check.proved.len(), 9);
+    assert_eq!(report.verification(), "pass", "{:?}", report.lean());
 
     // A wrong translation is caught: the two sides are compared on what the kernel found,
     // so a statement that is false on an instance must be refuted by Lean there too.

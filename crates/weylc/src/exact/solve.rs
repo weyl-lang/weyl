@@ -1,4 +1,4 @@
-use super::{ExactProgram, ExactReport, lower, lower::Scope};
+use super::{ExactProgram, ExactResults, lower, lower::Scope};
 use std::collections::BTreeMap;
 use weyl_group::FinGroup;
 use weyl_hir::hir::{ModuloDecl, ModuloGenerator};
@@ -261,8 +261,7 @@ fn field(stmt: &SolveStmt, group: &FinGroup) -> Result<u32, String> {
     }
     for generator in stmt.modulo.iter().flat_map(|m| &m.generators) {
         if let Generator::Linear { den, .. } = generator {
-            n = u32::try_from(u64::from(n / num_integer::gcd(n, *den)) * u64::from(*den))
-                .ok()
+            n = Cyclotomic::common_order(n, *den)
                 .filter(|&l| l <= MAX_FIELD)
                 .ok_or_else(too_large)?;
         }
@@ -815,7 +814,7 @@ pub fn solve_on(
     Ok(outcomes)
 }
 
-pub(super) fn run(program: &ExactProgram, report: &mut ExactReport) {
+pub(super) fn run(program: &ExactProgram, report: &mut ExactResults) {
     for (index, stmt) in program.solves.iter().enumerate() {
         if stmt.instances.is_empty() {
             report.diagnostics.push(

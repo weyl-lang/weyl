@@ -15,6 +15,17 @@ pub struct RunArgs {
     pub wall_minutes: Option<u64>,
 }
 
+/// Both layers contribute obligations to a mixed program. A successful
+/// derivation cannot discharge an independent assumption or incomplete solve.
+fn combined_verification(exact: &str, pipeline: &str) -> &'static str {
+    match (exact, pipeline) {
+        ("failed", _) | (_, "failed") => "failed",
+        ("not_requested", "not_requested") => "not_requested",
+        ("pass", "pass" | "not_requested") | ("not_requested", "pass") => "pass",
+        _ => "inconclusive",
+    }
+}
+
 pub fn execute(args: RunArgs) -> anyhow::Result<ExitCode> {
     let mut session = CompileSession::from_file(&args.file)?;
     if let Some(path) = args.rule_priority {
@@ -23,6 +34,7 @@ pub fn execute(args: RunArgs) -> anyhow::Result<ExitCode> {
     let checked = session.check();
     let mut exact = None;
     let mut exact_ok = true;
+    let mut exact_verification = "not_requested";
     let diagnostics = |ds: &[weyl_syntax::Diagnostic]| {
         ds.iter()
             .map(|d| d.to_json(&session.sources))
@@ -34,15 +46,24 @@ pub fn execute(args: RunArgs) -> anyhow::Result<ExitCode> {
     if !checked.has_errors() && !checked.exact.is_empty() {
         let report = weylc::exact::execute(&checked.exact, true);
         exact_ok = report.ok();
-        let output = weylc::exact::render(&checked.exact, &report);
+        exact_verification = report.verification();
+        let output = report.output();
         if args.json {
             exact = Some(serde_json::json!({
                 "ok": exact_ok,
+                "verification": exact_verification,
+                "lean": report.lean(),
                 "output": output,
                 "diagnostics": diagnostics(&report.diagnostics),
             }));
         } else {
             print!("{output}");
+            if !report.lean().open.is_empty() {
+                println!("  {}. Open obligations include", report.lean());
+                for obligation in &report.lean().open {
+                    println!("    {obligation}");
+                }
+            }
             if !report.diagnostics.is_empty() {
                 eprint!("{}", session.render_diagnostics(&report.diagnostics));
             }
@@ -54,7 +75,7 @@ pub fn execute(args: RunArgs) -> anyhow::Result<ExitCode> {
                     serde_json::json!({
                         "ok": exact_ok,
                         "status": if exact_ok { "completed" } else { "failed" },
-                        "verification": if exact_ok { "pass" } else { "failed" },
+                        "verification": exact_verification,
                         "pending": [],
                         "exact": exact,
                         "pipeline": null,
@@ -74,16 +95,15 @@ pub fn execute(args: RunArgs) -> anyhow::Result<ExitCode> {
     if let Some(m) = args.wall_minutes {
         budget.wall_minutes = m;
     }
-    match session.run_pipeline_with(&plan, budget) {
+    let frontend_diagnostics = checked.diagnostics.clone();
+    let frontend_ok = !checked.has_errors();
+    let run = session.run_checked_with(checked, &plan, budget);
+    match run.and_then(PipelineReport::checked_by_lean) {
         Ok(report) => {
             let status = if exact_ok { report.status() } else { "failed" };
             let ok = status == "completed";
             if args.json {
-                let verification = match (exact_ok, exact.is_some(), report.verification()) {
-                    (false, _, _) => "failed",
-                    (true, true, "not_requested") => "pass",
-                    (_, _, result) => result,
-                };
+                let verification = combined_verification(exact_verification, report.verification());
                 let pipeline = serde_json::to_value(&report)?;
                 println!(
                     "{}",
@@ -94,7 +114,7 @@ pub fn execute(args: RunArgs) -> anyhow::Result<ExitCode> {
                         "pending": report.pending().collect::<Vec<_>>(),
                         "exact": exact,
                         "pipeline": pipeline,
-                        "diagnostics": diagnostics(&checked.diagnostics),
+                        "diagnostics": diagnostics(&frontend_diagnostics),
                     })
                 );
             } else {
@@ -117,8 +137,8 @@ pub fn execute(args: RunArgs) -> anyhow::Result<ExitCode> {
         Err(diags) => {
             if args.json {
                 let mut all = diagnostics(&diags);
-                if !checked.has_errors() {
-                    all.extend(diagnostics(&checked.diagnostics));
+                if frontend_ok {
+                    all.extend(diagnostics(&frontend_diagnostics));
                 }
                 println!(
                     "{}",
@@ -314,6 +334,22 @@ fn print_report(
     for inference in &report.inferences {
         println!("estimate: {}", inference.summary());
     }
+    let print_check = |check: &weyl_core::LeanCheck| {
+        if !check.proved.is_empty() {
+            println!("  Lean checked: {}", check.proved.join("; "));
+        }
+        if !check.open.is_empty() {
+            println!("  open: {}", check.open.join("; "));
+        }
+    };
+    if let Some(check) = &report.realization_lean {
+        println!("realize relations and strict diagram maps: {check}");
+        print_check(check);
+    }
+    if let Some(check) = &report.fusion_laws_lean {
+        println!("fusion theory laws: {check}");
+        print_check(check);
+    }
     for trace in &report.core_derivations {
         let grade = if trace.final_grade.is_exact() {
             "exact".to_string()
@@ -321,29 +357,49 @@ fn print_report(
             trace.final_grade.to_string()
         };
         println!(
-            "derive {} [{}]: {} => {} ({} step(s), grade: {grade})",
+            "derive {} [{}]: {} => {} ({} step(s), grade: {grade}, {})",
             trace.name,
             trace.theory,
             weyl_core::format_term(&trace.start, weyl_core::FormatStyle::Ascii),
             weyl_core::format_term(&trace.result, weyl_core::FormatStyle::Ascii),
-            trace.steps.len()
+            trace.steps.len(),
+            trace.lean
         );
+        print_check(&trace.lean);
     }
     for analysis in &report.symtft_analyses {
+        let sym_kind = if analysis.non_invertible {
+            "non-invertible"
+        } else {
+            "invertible"
+        };
         println!(
-            "symtft {} ({} -> {}, {}): {} [{}] — {}",
+            "symtft {} ({} -> {}, {}): {} [{}, {sym_kind}, {}] — {}",
             analysis.transform,
             analysis.bulk_theory,
             analysis.target_theory,
             analysis.kind,
             if analysis.admissible {
                 "ADMISSIBLE"
+            } else if analysis.undetermined {
+                "UNDETERMINED"
             } else {
                 "OBSTRUCTED"
             },
             analysis.boundary_category,
+            analysis.lean,
             analysis.detail
         );
+        if !analysis.boundary_simples.is_empty() {
+            println!(
+                "  boundary simples: {}",
+                analysis.boundary_simples.join(", ")
+            );
+        }
+        if !analysis.branching_map.is_empty() {
+            println!("  branching: {}", analysis.branching_map.join("; "));
+        }
+        print_check(&analysis.lean);
     }
     print!("{}", weylc::budget::format_budget(&report.budget));
     for step in &report.next_steps {
@@ -356,5 +412,29 @@ fn print_report(
     }
     if !ok {
         println!("run status: {status}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::combined_verification;
+
+    #[test]
+    fn proof_status_requires_all_requested_layers() {
+        for a in ["not_requested", "pass", "inconclusive", "failed"] {
+            assert_eq!(combined_verification(a, "not_requested"), a);
+            assert_eq!(combined_verification("not_requested", a), a);
+            assert_eq!(combined_verification(a, "failed"), "failed");
+            assert_eq!(combined_verification("failed", a), "failed");
+        }
+        assert_eq!(
+            combined_verification("inconclusive", "pass"),
+            "inconclusive"
+        );
+        assert_eq!(
+            combined_verification("pass", "inconclusive"),
+            "inconclusive"
+        );
+        assert_eq!(combined_verification("pass", "pass"), "pass");
     }
 }

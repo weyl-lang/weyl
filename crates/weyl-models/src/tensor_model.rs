@@ -8,37 +8,15 @@ use std::collections::BTreeSet;
 
 use smol_str::SmolStr;
 use weyl_syntax::{DiagCode, Diagnostic, Span};
+use weyl_types::{FusionCat, FusionCatRef};
 
 use crate::cohomology_model::applied;
 use crate::hir::Extent;
 use crate::hir::{
-    ClaimKind, Declarations, DefineDecl, DefinitionForm, FusionCategoryExpr, GivenIdentity, Item,
-    Operator, Property, Script, Term,
+    ClaimKind, Declarations, DefineDecl, DefinitionForm, GivenIdentity, Item, Operator, Property,
+    Script, Term,
 };
 use crate::steps::ModelSteps;
-
-/// A fusion category as a tensor-network statement names it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Category {
-    Fibonacci,
-    /// `Vec(G)`.
-    Pointed(SmolStr),
-    /// `Vec_G^ω`: `Vec(G)` with the associator of the generator of `H³(G, U(1))`.
-    Twisted(SmolStr),
-    /// A category declared under this name.
-    Named(SmolStr),
-}
-
-impl std::fmt::Display for Category {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Fibonacci => f.write_str("Fibonacci"),
-            Self::Pointed(group) => write!(f, "Vec({group})"),
-            Self::Twisted(group) => write!(f, "Vec_{group}^ω"),
-            Self::Named(name) => f.write_str(name),
-        }
-    }
-}
 
 /// A matrix product operator.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,13 +122,13 @@ pub enum TensorClaim {
     MpoFusion(SmolStr),
     /// `PEPS(𝒞) is ground state of LevinWen(𝒟, Λ)`.
     GroundState {
-        state: Category,
-        hamiltonian: Category,
+        state: FusionCatRef,
+        hamiltonian: FusionCatRef,
         lattice: SmolStr,
     },
     /// `class of MPO(𝒞) in H³(G, U(1)) = [k]`.
     Class {
-        category: Category,
+        category: FusionCatRef,
         group: SmolStr,
         class: Vec<u32>,
     },
@@ -179,7 +157,7 @@ pub enum TensorClaim {
 pub enum TensorStatement {
     Category {
         name: SmolStr,
-        category: Category,
+        category: FusionCatRef,
     },
     /// A honeycomb lattice on a torus.
     Torus {
@@ -191,7 +169,7 @@ pub enum TensorStatement {
     Peps {
         tensor: SmolStr,
         mpos: SmolStr,
-        category: Category,
+        category: FusionCatRef,
     },
     GInjective {
         name: SmolStr,
@@ -322,38 +300,37 @@ impl Reader {
 type Read = (Vec<Result<TensorStatement, String>>, Reader);
 
 impl Reader {
-    fn category(&self, term: &Term) -> Option<Category> {
+    fn category(&self, term: &Term) -> Option<FusionCatRef> {
         match term {
-            Term::Name(name) => Some(match name.as_str() {
-                "Fibonacci" => Category::Fibonacci,
-                _ => Category::Named(name.clone()),
-            }),
+            Term::Name(name) => Some(FusionCatRef::from_spelling(name, None)),
             Term::Scripted { base, scripts } if base.is_name("Vec") => match scripts.as_slice() {
                 [Script::Sub(group), Script::Sup(twist)] if matches!(twist.as_slice(), [t] if t.is_name("ω")) =>
                 {
                     let [group] = group.as_slice() else {
                         return None;
                     };
-                    Some(Category::Twisted(match group {
+                    Some(FusionCatRef::Known(FusionCat::twisted_vec(&match group {
                         Term::Set(inner) | Term::Paren(inner) if inner.len() == 1 => {
                             spelled(&inner[0])
                         }
                         _ => spelled(group),
-                    }))
+                    })))
                 }
                 _ => None,
             },
-            _ => match applied(term, "Vec") {
-                Some([group]) => Some(Category::Pointed(spelled(group))),
-                _ => None,
-            },
+            _ => ["Vec", "Rep"].into_iter().find_map(|head| {
+                let [group] = applied(term, head)? else {
+                    return None;
+                };
+                FusionCat::from_spelling(head, Some(&spelled(group))).map(FusionCatRef::Known)
+            }),
         }
     }
 
     /// Whether `term` names a category rather than an operator.
     fn is_category(&self, term: &Term) -> bool {
         match self.category(term) {
-            Some(Category::Named(name)) => self.categories.contains(&name),
+            Some(FusionCatRef::Named(name)) => self.categories.contains(&name),
             Some(_) => true,
             None => false,
         }
@@ -451,13 +428,7 @@ impl Reader {
                 self.categories.insert(name.clone());
                 Ok(TensorStatement::Category {
                     name: name.clone(),
-                    category: match category {
-                        FusionCategoryExpr::Fibonacci => Category::Fibonacci,
-                        FusionCategoryExpr::Pointed(factors) => {
-                            Category::Pointed(GivenIdentity::topo_group_name(factors))
-                        }
-                        FusionCategoryExpr::Named(other) => Category::Named(other.clone()),
-                    },
+                    category: category.clone(),
                 })
             }
             GivenIdentity::Lattice(spec)

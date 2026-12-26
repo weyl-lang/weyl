@@ -2,6 +2,7 @@
 
 use crate::{FfiError, Kernels};
 use serde::Serialize;
+use weyl_num::rational::negative_direction;
 use weyl_tir::{TirKernel, sdp::ObjectiveSense};
 
 #[derive(Debug, Serialize)]
@@ -357,86 +358,6 @@ fn symmetrized(n: usize, a: &[f64]) -> Vec<f64> {
         }
     }
     s
-}
-
-/// A vector `v` with `vᵀ A v < 0` for the symmetric part `A` of the `n × n` matrix `a`,
-/// or `None` when `A` is positive semidefinite; decided exactly.
-///
-/// Symmetric elimination keeps `S = Tᵀ A T` over the columns of `T` not yet used as a
-/// pivot: a negative diagonal entry of `S` is a direction, a positive one is
-/// eliminated, and once every remaining diagonal entry is zero a nonzero `S_ij` gives
-/// `(t_i − sign(S_ij) t_j)ᵀ A (t_i − sign(S_ij) t_j) = −2 |S_ij|`.
-fn negative_direction(n: usize, a: &[weyl_num::Rational]) -> Option<Vec<weyl_num::Rational>> {
-    use weyl_num::Rational;
-    let half = &Rational::one() / &Rational::from_i64(2);
-    let mut s: Vec<Rational> = (0..n * n)
-        .map(|k| {
-            let (i, j) = (k / n, k % n);
-            &(&a[i * n + j] + &a[j * n + i]) * &half
-        })
-        .collect();
-    let mut t: Vec<Rational> = (0..n * n)
-        .map(|k| {
-            if k / n == k % n {
-                Rational::one()
-            } else {
-                Rational::zero()
-            }
-        })
-        .collect();
-    let column = |t: &[Rational], j: usize| (0..n).map(|r| t[r * n + j].clone()).collect();
-    let mut remaining: Vec<usize> = (0..n).collect();
-    loop {
-        if let Some(&j) = remaining.iter().find(|&&j| s[j * n + j] < Rational::zero()) {
-            return Some(column(&t, j));
-        }
-        let Some(position) = remaining
-            .iter()
-            .position(|&j| s[j * n + j] > Rational::zero())
-        else {
-            for (x, &i) in remaining.iter().enumerate() {
-                for &j in &remaining[x + 1..] {
-                    let sij = &s[i * n + j];
-                    if !sij.is_zero() {
-                        let negative = *sij < Rational::zero();
-                        return Some(
-                            (0..n)
-                                .map(|r| {
-                                    if negative {
-                                        &t[r * n + i] + &t[r * n + j]
-                                    } else {
-                                        &t[r * n + i] - &t[r * n + j]
-                                    }
-                                })
-                                .collect(),
-                        );
-                    }
-                }
-            }
-            return None;
-        };
-        let k = remaining.swap_remove(position);
-        let pivot = s[k * n + k].clone();
-        for &j in &remaining {
-            let factor = &s[k * n + j] / &pivot;
-            if factor.is_zero() {
-                continue;
-            }
-            for r in 0..n {
-                let tk = &t[r * n + k] * &factor;
-                t[r * n + j] = &t[r * n + j] - &tk;
-            }
-            for &l in &remaining {
-                let update = &factor * &s[k * n + l];
-                s[j * n + l] = &s[j * n + l] - &update;
-            }
-        }
-        // Row and column `k` of the reduced `S` vanish; only `remaining` is read.
-        for &j in &remaining {
-            s[j * n + k] = Rational::zero();
-            s[k * n + j] = Rational::zero();
-        }
-    }
 }
 
 use crate::dense::SymmetricEigen;

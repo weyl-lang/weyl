@@ -3,10 +3,11 @@
 use std::fmt::Write;
 
 use weyl_group::FinGroup;
-use weyl_hir::hir::{FSymbolEntry, FusionCategoryExpr, GivenIdentity, HirModule};
+use weyl_hir::hir::{FSymbolEntry, HirModule};
 use weyl_num::Cyclotomic;
 use weyl_syntax::{DiagCode, Diagnostic, Span};
 use weyl_topo::string_net::{StringNet, StringNetReport};
+use weyl_types::{FusionCat, FusionCatRef};
 
 #[derive(Debug, Clone, Default)]
 pub struct StringNetProgram {
@@ -24,32 +25,25 @@ fn error(code: DiagCode, span: Span, text: impl Into<String>) -> Diagnostic {
 }
 
 pub(crate) fn category(
-    category: &FusionCategoryExpr,
+    category: &FusionCatRef,
     f_symbols: &[FSymbolEntry],
 ) -> Result<StringNet, String> {
-    let mut net = match category {
-        FusionCategoryExpr::Fibonacci => StringNet::fibonacci(),
-        FusionCategoryExpr::Pointed(factors) => {
-            let group = GivenIdentity::topo_group_name(factors);
-            let group = FinGroup::named(&group).ok_or_else(|| format!("unknown group {group}"))?;
-            if group.order > 3 {
-                return Err("explicit string-net sectors currently have a budget of three simple labels; use a smaller group".into());
-            }
-            StringNet::pointed(&group)
-        }
-        FusionCategoryExpr::Named(_) => {
-            return Err("expected fusion category Fibonacci or Vec(G)".into());
-        }
+    let FusionCatRef::Known(category) = category else {
+        return Err("expected fusion category Fibonacci, Ising, Semion, Rep(S3), or Vec(G)".into());
     };
+    if let FusionCat::Vec(group) = category
+        && FinGroup::named(group).is_some_and(|g| g.order > 3)
+    {
+        return Err("explicit string-net sectors currently have a budget of three simple labels; use a smaller group".into());
+    }
+    let mut net = weyl_symtft::string_net(category)?;
     for entry in f_symbols {
         let labels: Vec<_> = entry
             .labels
             .iter()
             .map(|name| {
                 net.category
-                    .names
-                    .iter()
-                    .position(|n| n == name.as_str())
+                    .resolve_simple(name.as_str())
                     .ok_or_else(|| format!("unknown simple {name}"))
             })
             .collect::<Result<_, _>>()?;
@@ -95,12 +89,13 @@ pub fn analyze(declared: &HirModule) -> StringNetProgram {
     };
     let span = levin_wen.span;
     out.model_name = levin_wen.name.to_string();
-    match net.torus_contractions(
+    match net.torus_and_patch_contractions(
         levin_wen.circumference,
         levin_wen.height,
         out.contractions.record_steps(net.category.n),
     ) {
-        Ok(report) => {
+        Ok((report, adjacent)) => {
+            out.adjacent_configurations = adjacent;
             for (expected, claim_span) in &levin_wen.degeneracies {
                 if report.ground_state_degeneracy != Cyclotomic::from_i64(net.category.n, *expected)
                 {
@@ -117,14 +112,6 @@ pub fn analyze(declared: &HirModule) -> StringNetProgram {
             out.report = Some(report);
         }
         Err(e) => out.diagnostics.push(error(DiagCode::E0371, span, e)),
-    }
-    if out.diagnostics.is_empty() {
-        // The unwrapped patch proves local commutation independently of identifications
-        // on the finite torus. Its cost is bounded by fixed support, not torus size.
-        match net.verify_adjacent() {
-            Ok(count) => out.adjacent_configurations = count,
-            Err(e) => out.diagnostics.push(error(DiagCode::E0371, span, e)),
-        }
     }
     out.category = Some(net.category);
     out

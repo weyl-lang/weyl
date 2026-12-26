@@ -329,16 +329,43 @@ impl CharacterTable {
 
     /// The degree of irreducible character `i`.
     pub fn degree(&self, i: usize) -> u32 {
-        let d = self.chars[i][0]
+        self.chars[i][0]
             .as_rational()
-            .expect("verified to be an integer");
-        d.to_f64() as u32
+            .and_then(|d| d.as_u32())
+            .expect("character degree is a positive integer bounded by the group order")
     }
 
     /// The value of character `i` on the group element `g`.
     pub fn value(&self, i: usize, g: u32) -> &Cyclotomic {
         &self.chars[i][self.class_of[g as usize] as usize]
     }
+}
+
+/// Multiplicity of a (possibly projective) irreducible character in a
+/// character with the same multiplier. Both lists use group element order.
+pub fn multiplicity<'a>(
+    n: u32,
+    irrep: impl ExactSizeIterator<Item = &'a Cyclotomic>,
+    character: &[Cyclotomic],
+) -> Option<u32> {
+    if n == 0 || character.is_empty() || character.len() != irrep.len() {
+        return None;
+    }
+    let mut sum = Cyclotomic::zero(n);
+    for (x, y) in irrep.zip(character) {
+        if x.order() != n {
+            return None;
+        }
+        let embedded;
+        let value = if y.order() == n {
+            y
+        } else {
+            embedded = y.embed(n)?;
+            &embedded
+        };
+        sum = &sum + &(value * &x.conj());
+    }
+    (&sum.as_rational()? / &Rational::from_u64(character.len() as u64)).as_u32()
 }
 
 impl CharacterTable {
@@ -351,14 +378,7 @@ impl CharacterTable {
             return None;
         }
         (0..self.n_irreps())
-            .map(|i| {
-                let mut sum = Cyclotomic::zero(self.n);
-                for (g, value) in chi.iter().enumerate() {
-                    sum = &sum + &(&value.embed(self.n)? * &self.value(i, g as u32).conj());
-                }
-                let m = &sum.as_rational()? / &Rational::from_i64(order as i64);
-                (m.is_integer() && m >= Rational::zero()).then(|| m.to_f64() as u32)
-            })
+            .map(|i| multiplicity(self.n, (0..order).map(|g| self.value(i, g as u32)), chi))
             .collect()
     }
 
@@ -397,6 +417,31 @@ impl CharacterTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multiplicities_reject_truncation_and_saturation() {
+        let max = i64::from(u32::MAX);
+        let trivial = [Cyclotomic::one(4)];
+        for (n, expected) in [(max, Some(u32::MAX)), (max + 1, None), (-1, None)] {
+            let chi = [Cyclotomic::from_i64(2, n)];
+            assert_eq!(multiplicity(4, trivial.iter(), &chi), expected);
+        }
+        let chi = [Cyclotomic::one(4), Cyclotomic::zero(4)];
+        assert_eq!(
+            multiplicity(4, [&trivial[0], &trivial[0]].into_iter(), &chi),
+            None
+        );
+        assert_eq!(multiplicity(4, trivial.iter(), &chi), None);
+        assert_eq!(
+            multiplicity(4, trivial.iter(), &[Cyclotomic::root(3, 1)]),
+            None
+        );
+        assert_eq!(
+            multiplicity(4, trivial.iter(), &[Cyclotomic::root(4, 1)]),
+            None
+        );
+        assert_eq!(multiplicity(0, trivial.iter(), &chi[..1]), None);
+    }
 
     fn degrees(group: &FinGroup) -> Vec<u32> {
         let table = CharacterTable::compute(group, group.exponent()).unwrap();

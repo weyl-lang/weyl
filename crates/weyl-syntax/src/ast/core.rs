@@ -20,47 +20,53 @@ pub enum CoreItemAst {
     Realize(CoreRealizeAst),
 }
 
+/// A fusion category as written: `Fibonacci`, `Vec(G)`, `Rep(G)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CoreBulkCarrierAst {
-    DrinfeldCyclic(u32),
-    DrinfeldTwistedCyclic { order: u32, cocycle_class: u32 },
-    DrinfeldSymmetric(u32),
+pub struct CoreCategoryAst {
+    pub head: SmolStr,
+    pub group: Option<SmolStr>,
+}
+
+/// The carrier clause of a theory as written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoreCarrierAst {
+    /// `drinfeld(G)` (no cocycle) or `drinfeld_twisted(G, k₁, …)`.
+    Drinfeld { group: SmolStr, cocycle: Vec<u32> },
+    /// `double(C)`.
+    Double(CoreCategoryAst),
+    /// `fusion(C)`.
+    Fusion(CoreCategoryAst),
+}
+
+/// One summand `k * a` of a condensation algebra. A lone name may also be the name of an
+/// algebra; which it is depends on the bulk, not on the spelling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreSummandAst {
+    pub multiplicity: u32,
+    pub name: SmolStr,
+}
+
+/// The operator algebra a generator is declared to belong to: `pauli(σ, x)`,
+/// `majorana(γ)`, `fermion(c)`, `fermion(c, dag)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoreGenAlgebraAst {
+    Pauli { family: SmolStr, axis: CoreAxisAst },
+    Majorana { family: SmolStr },
+    Fermion { family: SmolStr, dagger: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CoreCondenseSectorAst {
-    ElectricDirichlet {
-        has_vacuum: bool,
-        distinct_anyons: usize,
-        named_algebra: bool,
-    },
-    MagneticNeumann {
-        has_vacuum: bool,
-        distinct_anyons: usize,
-        named_algebra: bool,
-    },
-    FermionicObstructed,
-    MutuallyNonLocal,
-    DoubleSemionBoson {
-        has_vacuum: bool,
-        distinct_anyons: usize,
-    },
-    DoubleSemionObstructed,
-    Unrecognized,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CoreDualityKindAst {
-    ElectromagneticSwap,
-    SymmetricGauging,
-    Custom,
+pub enum CoreAxisAst {
+    X,
+    Y,
+    Z,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoreTheoryAst {
     pub name: SmolStr,
     pub extends: Vec<SmolStr>,
-    pub bulk_carrier: Option<CoreBulkCarrierAst>,
+    pub carrier: Option<CoreCarrierAst>,
     pub objects: Vec<SmolStr>,
     pub generators: Vec<CoreGenDeclAst>,
     pub relations: Vec<CoreRelDeclAst>,
@@ -80,6 +86,7 @@ pub struct CoreGenDeclAst {
     pub cod: CoreObjAst,
     pub hermitian: bool,
     pub unitary: bool,
+    pub algebra: Option<CoreGenAlgebraAst>,
     pub span: Span,
 }
 
@@ -120,12 +127,12 @@ pub struct CoreRuleAst {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoreTransformKindAst {
     Condense {
-        algebra: Vec<SmolStr>,
-        sector: CoreCondenseSectorAst,
+        algebra: Vec<CoreSummandAst>,
     },
+    /// `dual F` along the declared functor `F`; a bare `dual` is the boundary-exchanging
+    /// autoequivalence of the bulk.
     Dual {
-        map_name: SmolStr,
-        kind: CoreDualityKindAst,
+        map_name: Option<SmolStr>,
     },
     Gauge {
         group_name: SmolStr,
@@ -519,7 +526,41 @@ impl<'a> Cursor<'a> {
         Ok(SmolStr::from(out))
     }
 
-    /// Parse a possibly numeric object label like `1`, `I`, `tau`, `e`, `m`.
+    /// One summand of a condensation algebra: `e`, `2C`, `2*C`, `(1, 1)`, `2*(tau, tau_bar)`.
+    fn parse_condense_item(&mut self) -> Result<CoreSummandAst, Diagnostic> {
+        if self.peek_kind() == Some(TokenKind::Number) {
+            let saved = self.pos;
+            let count = self.parse_i64()?;
+            let starred = self.eat(TokenKind::Star);
+            if starred || matches!(self.peek_kind(), Some(TokenKind::Ident | TokenKind::LParen)) {
+                let multiplicity = u32::try_from(count)
+                    .ok()
+                    .filter(|k| *k > 0)
+                    .ok_or_else(|| self.err("a multiplicity must be a positive integer"))?;
+                let name = self.parse_anyon_name()?;
+                return Ok(CoreSummandAst { multiplicity, name });
+            }
+            // A bare number is an anyon label (`1`), not a multiplicity.
+            self.pos = saved;
+        }
+        Ok(CoreSummandAst {
+            multiplicity: 1,
+            name: self.parse_anyon_name()?,
+        })
+    }
+
+    /// An anyon label: `e`, `1`, or a pair `(a, b)` of a doubled category.
+    fn parse_anyon_name(&mut self) -> Result<SmolStr, Diagnostic> {
+        if !self.eat(TokenKind::LParen) {
+            return self.parse_obj_name();
+        }
+        let a = self.parse_obj_name()?;
+        self.expect(TokenKind::Comma, "`,`")?;
+        let b = self.parse_obj_name()?;
+        self.expect(TokenKind::RParen, "`)`")?;
+        Ok(SmolStr::new(format!("({a},{b})")))
+    }
+
     fn parse_obj_name(&mut self) -> Result<SmolStr, Diagnostic> {
         self.skip_inline_trivia();
         if self.peek_kind() == Some(TokenKind::Number) {
@@ -565,7 +606,7 @@ impl<'a> Cursor<'a> {
         let mut theory = CoreTheoryAst {
             name,
             extends,
-            bulk_carrier: None,
+            carrier: None,
             objects: Vec::new(),
             generators: Vec::new(),
             relations: Vec::new(),
@@ -607,7 +648,7 @@ impl<'a> Cursor<'a> {
                 }
                 Some(_) => {
                     if self.eat_word("carrier") {
-                        theory.bulk_carrier = Some(self.parse_bulk_carrier()?);
+                        theory.carrier = Some(self.parse_carrier()?);
                     } else if self.eat_word("obj") {
                         theory.objects.push(self.parse_obj_name()?);
                         while self.eat(TokenKind::Comma) {
@@ -638,40 +679,103 @@ impl<'a> Cursor<'a> {
         Ok(theory)
     }
 
-    fn parse_bulk_carrier(&mut self) -> Result<CoreBulkCarrierAst, Diagnostic> {
+    fn parse_category(&mut self) -> Result<CoreCategoryAst, Diagnostic> {
+        let head = self.parse_name()?;
+        let group = if self.eat(TokenKind::LParen) {
+            let group = self.parse_name()?;
+            self.expect(TokenKind::RParen, "`)`")?;
+            Some(group)
+        } else {
+            None
+        };
+        // Short spellings of the two library categories that have one.
+        Ok(match (head.as_str(), group) {
+            ("Fib", None) => CoreCategoryAst {
+                head: SmolStr::new("Fibonacci"),
+                group: None,
+            },
+            ("RepS3" | "Rep_S3", None) => CoreCategoryAst {
+                head: SmolStr::new("Rep"),
+                group: Some(SmolStr::new("S3")),
+            },
+            (_, group) => CoreCategoryAst { head, group },
+        })
+    }
+
+    fn parse_carrier(&mut self) -> Result<CoreCarrierAst, Diagnostic> {
         let twisted = self.eat_builtin_head("drinfeld_twisted");
-        if twisted {
+        if twisted || self.eat_builtin_head("drinfeld") {
             self.expect(TokenKind::LParen, "`(`")?;
-            let grp = self.parse_name()?;
-            self.expect(TokenKind::Comma, "`,`")?;
-            let cls = self.parse_i64()?;
-            if cls < 0 {
-                return Err(self.err("cohomology class coordinate must be non-negative"));
+            let group = self.parse_name()?;
+            let mut cocycle = Vec::new();
+            if twisted {
+                self.expect(TokenKind::Comma, "`,`")?;
+                loop {
+                    let coordinate = self.parse_i64()?;
+                    cocycle.push(u32::try_from(coordinate).map_err(|_| {
+                        self.err(
+                            "cohomology class coordinate must fit in a non-negative 32-bit integer",
+                        )
+                    })?);
+                    if !self.eat(TokenKind::Comma) {
+                        break;
+                    }
+                }
             }
             self.expect(TokenKind::RParen, "`)`")?;
-            let order = parse_cyclic_group_order(&grp)
-                .ok_or_else(|| self.err(format!("unsupported twisted group `{grp}`")))?;
-            return Ok(CoreBulkCarrierAst::DrinfeldTwistedCyclic {
-                order,
-                cocycle_class: cls as u32,
-            });
+            return Ok(CoreCarrierAst::Drinfeld { group, cocycle });
         }
-        if self.eat_builtin_head("drinfeld") {
+        let double = self.eat_builtin_head("double");
+        if double || self.eat_builtin_head("fusion") {
             self.expect(TokenKind::LParen, "`(`")?;
-            let grp = self.parse_name()?;
+            let category = self.parse_category()?;
             self.expect(TokenKind::RParen, "`)`")?;
-            if let Some(n) = parse_cyclic_group_order(&grp) {
-                return Ok(CoreBulkCarrierAst::DrinfeldCyclic(n));
-            }
-            if let Some(n) = parse_symmetric_group_order(&grp) {
-                return Ok(CoreBulkCarrierAst::DrinfeldSymmetric(n));
-            }
-            return Err(self.err(format!("unsupported Drinfeld center group `{grp}`")));
+            return Ok(if double {
+                CoreCarrierAst::Double(category)
+            } else {
+                CoreCarrierAst::Fusion(category)
+            });
         }
         let found = self.peek_text().unwrap_or("<eof>");
         Err(self.err(format!(
-            "expected `drinfeld(Group)` or `drinfeld_twisted(Group, k)`, found `{found}`"
+            "expected `drinfeld(Group)`, `drinfeld_twisted(Group, k)`, `double(Category)`, or `fusion(Category)`, found `{found}`"
         )))
+    }
+
+    /// The algebra annotation of a generator, if one follows.
+    fn parse_gen_algebra(&mut self) -> Result<Option<CoreGenAlgebraAst>, Diagnostic> {
+        let algebra = if self.eat_builtin_head("pauli") {
+            self.expect(TokenKind::LParen, "`(`")?;
+            let family = self.parse_name()?;
+            self.expect(TokenKind::Comma, "`,`")?;
+            let axis = if self.eat_word("x") {
+                CoreAxisAst::X
+            } else if self.eat_word("y") {
+                CoreAxisAst::Y
+            } else if self.eat_word("z") {
+                CoreAxisAst::Z
+            } else {
+                return Err(self.err("expected the Pauli axis `x`, `y`, or `z`"));
+            };
+            CoreGenAlgebraAst::Pauli { family, axis }
+        } else if self.eat_builtin_head("majorana") {
+            self.expect(TokenKind::LParen, "`(`")?;
+            CoreGenAlgebraAst::Majorana {
+                family: self.parse_name()?,
+            }
+        } else if self.eat_builtin_head("fermion") {
+            self.expect(TokenKind::LParen, "`(`")?;
+            let family = self.parse_name()?;
+            let dagger = self.eat(TokenKind::Comma);
+            if dagger && !self.eat_word("dag") {
+                return Err(self.err("expected `dag` for a creation operator"));
+            }
+            CoreGenAlgebraAst::Fermion { family, dagger }
+        } else {
+            return Ok(None);
+        };
+        self.expect(TokenKind::RParen, "`)`")?;
+        Ok(Some(algebra))
     }
 
     fn parse_gen_decl(&mut self) -> Result<CoreGenDeclAst, Diagnostic> {
@@ -698,11 +802,17 @@ impl<'a> Cursor<'a> {
         let cod = self.parse_obj_no_arrow()?;
         let mut hermitian = false;
         let mut unitary = false;
+        let mut algebra = None;
         loop {
             if self.eat_word("Hermitian") || self.eat_word("hermitian") {
                 hermitian = true;
             } else if self.eat_word("unitary") || self.eat_word("Unitary") {
                 unitary = true;
+            } else if algebra.is_none() {
+                algebra = self.parse_gen_algebra()?;
+                if algebra.is_none() {
+                    break;
+                }
             } else {
                 break;
             }
@@ -714,6 +824,7 @@ impl<'a> Cursor<'a> {
             cod,
             hermitian,
             unitary,
+            algebra,
             span,
         })
     }
@@ -837,21 +948,24 @@ impl<'a> Cursor<'a> {
             let mut algebra = Vec::new();
             if self.eat(TokenKind::LBrace) {
                 if self.peek_kind() != Some(TokenKind::RBrace) {
-                    algebra.push(self.parse_obj_name()?);
-                    while self.eat(TokenKind::Comma) {
-                        algebra.push(self.parse_obj_name()?);
+                    algebra.push(self.parse_condense_item()?);
+                    while self.eat(TokenKind::Comma) || self.eat(TokenKind::Plus) {
+                        algebra.push(self.parse_condense_item()?);
                     }
                 }
                 self.expect(TokenKind::RBrace, "`}`")?;
             } else {
-                algebra.push(self.parse_obj_name()?);
+                algebra.push(self.parse_condense_item()?);
             }
-            let sector = classify_condense_algebra(&algebra);
-            CoreTransformKindAst::Condense { algebra, sector }
+            CoreTransformKindAst::Condense { algebra }
         } else if self.eat_word("dual") {
-            let map_name = self.parse_name()?;
-            let kind = classify_duality_name(&map_name);
-            CoreTransformKindAst::Dual { map_name, kind }
+            CoreTransformKindAst::Dual {
+                map_name: if self.at_line_end_or_rbrace() {
+                    None
+                } else {
+                    Some(self.parse_name()?)
+                },
+            }
         } else if self.eat_word("gauge") {
             CoreTransformKindAst::Gauge {
                 group_name: self.parse_name()?,
@@ -1452,154 +1566,6 @@ fn is_ident_like(kind: TokenKind) -> bool {
     kind == TokenKind::Ident || kind.is_aux_keyword()
 }
 
-fn parse_cyclic_group_order(name: &str) -> Option<u32> {
-    let rest = name
-        .strip_prefix("Z_")
-        .or_else(|| name.strip_prefix('Z'))
-        .or_else(|| name.strip_prefix("ℤ_"))
-        .or_else(|| name.strip_prefix('ℤ'))?;
-    rest.parse::<u32>().ok().filter(|&n| n >= 2)
-}
-
-fn parse_symmetric_group_order(name: &str) -> Option<u32> {
-    let rest = name.strip_prefix("S_").or_else(|| name.strip_prefix('S'))?;
-    rest.parse::<u32>().ok().filter(|&n| (2..=7).contains(&n))
-}
-
-fn classify_condense_algebra(algebra: &[SmolStr]) -> CoreCondenseSectorAst {
-    use std::collections::BTreeSet;
-    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-    enum CanonAnyon {
-        Vacuum,
-        Electric(u32),
-        Magnetic(u32),
-        Fermion,
-        Semion,
-        AntiSemion,
-        DoubleBoson,
-        NamedElectric,
-        NamedMagnetic,
-    }
-    let mut seen = BTreeSet::new();
-    let mut has_vacuum = false;
-    let mut has_e = false;
-    let mut has_m = false;
-    let mut has_f = false;
-    let mut has_s = false;
-    let mut has_b = false;
-    let mut named_algebra = false;
-
-    for raw in algebra {
-        let s = raw.to_ascii_lowercase();
-        let canon = match s.as_str() {
-            "1" | "i" => {
-                has_vacuum = true;
-                CanonAnyon::Vacuum
-            }
-            "e" | "e1" | "e_1" => {
-                has_e = true;
-                CanonAnyon::Electric(1)
-            }
-            "m" | "m1" | "m_1" => {
-                has_m = true;
-                CanonAnyon::Magnetic(1)
-            }
-            "f" => {
-                has_f = true;
-                CanonAnyon::Fermion
-            }
-            "s" => {
-                has_s = true;
-                CanonAnyon::Semion
-            }
-            "sbar" => {
-                has_s = true;
-                CanonAnyon::AntiSemion
-            }
-            "b" => {
-                has_b = true;
-                CanonAnyon::DoubleBoson
-            }
-            "a_vec" | "a_e" | "electric" => {
-                has_e = true;
-                named_algebra = true;
-                CanonAnyon::NamedElectric
-            }
-            "a_rep" | "a_m" | "magnetic" => {
-                has_m = true;
-                named_algebra = true;
-                CanonAnyon::NamedMagnetic
-            }
-            other => {
-                if let Some(k) = other
-                    .strip_prefix("e_")
-                    .or_else(|| other.strip_prefix('e'))
-                    .and_then(|d| d.parse::<u32>().ok())
-                    .filter(|&k| k >= 1)
-                {
-                    has_e = true;
-                    CanonAnyon::Electric(k)
-                } else if let Some(k) = other
-                    .strip_prefix("m_")
-                    .or_else(|| other.strip_prefix('m'))
-                    .and_then(|d| d.parse::<u32>().ok())
-                    .filter(|&k| k >= 1)
-                {
-                    has_m = true;
-                    CanonAnyon::Magnetic(k)
-                } else {
-                    return CoreCondenseSectorAst::Unrecognized;
-                }
-            }
-        };
-        // Reject duplicate canonical constituents (e.g. `{b, b}` or `{e, e1}`).
-        if !seen.insert(canon) {
-            return CoreCondenseSectorAst::Unrecognized;
-        }
-    }
-
-    if has_f {
-        CoreCondenseSectorAst::FermionicObstructed
-    } else if has_s {
-        CoreCondenseSectorAst::DoubleSemionObstructed
-    } else if has_e && has_m {
-        CoreCondenseSectorAst::MutuallyNonLocal
-    } else if has_b && !has_e && !has_m {
-        CoreCondenseSectorAst::DoubleSemionBoson {
-            has_vacuum,
-            distinct_anyons: seen.len(),
-        }
-    } else if has_e && !has_b {
-        if named_algebra && seen.len() > 1 {
-            return CoreCondenseSectorAst::Unrecognized;
-        }
-        CoreCondenseSectorAst::ElectricDirichlet {
-            has_vacuum,
-            distinct_anyons: seen.len(),
-            named_algebra,
-        }
-    } else if has_m && !has_b {
-        if named_algebra && seen.len() > 1 {
-            return CoreCondenseSectorAst::Unrecognized;
-        }
-        CoreCondenseSectorAst::MagneticNeumann {
-            has_vacuum,
-            distinct_anyons: seen.len(),
-            named_algebra,
-        }
-    } else {
-        CoreCondenseSectorAst::Unrecognized
-    }
-}
-
-fn classify_duality_name(name: &str) -> CoreDualityKindAst {
-    match name.to_ascii_lowercase().as_str() {
-        "em" | "em_swap" | "kw" | "kramers_wannier" => CoreDualityKindAst::ElectromagneticSwap,
-        "s3_gauge" | "gauging" | "rep_vec" => CoreDualityKindAst::SymmetricGauging,
-        _ => CoreDualityKindAst::Custom,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1671,7 +1637,7 @@ realize IsingBridge : Fibonacci -> Lattice {
 theory SpinChain {
     obj Q
     gen sigma.x[i] : Q -> Q Hermitian unitary
-    gen sigma.z[i] : Q -> Q Hermitian unitary
+    gen sigma.z[i] : Q -> Q pauli(σ, z)
     def H := sum(i in 0..4) (sigma.x[i] + sigma.z[i] ; sigma.z[i+1])
     def apply_twice := fn (f : End(Q)) => f ; f
 }
@@ -1685,6 +1651,14 @@ theory SpinChain {
         };
         assert_eq!(t.generators[0].name, "sigma_x");
         assert!(t.generators[0].hermitian && t.generators[0].unitary);
+        assert_eq!(t.generators[0].algebra, None);
+        assert_eq!(
+            t.generators[1].algebra,
+            Some(CoreGenAlgebraAst::Pauli {
+                family: SmolStr::new("σ"),
+                axis: CoreAxisAst::Z,
+            })
+        );
         assert_eq!(t.defs.len(), 2);
     }
 }

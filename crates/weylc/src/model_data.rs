@@ -155,16 +155,128 @@ pub fn lean(checked: &CheckOutput) -> Result<String, String> {
             );
         }
     }
-    if data.count == 0 {
-        return Err("the model has no finite instance data or gauge statement to export".into());
+    let mut proofs = String::new();
+    let mut proof_imports = std::collections::BTreeSet::new();
+    // Each standalone file owns its prelude and theorem names. Isolate
+    // them in separate namespaces and put the shared import at the top.
+    let mut append = |name: &str, source: &str| {
+        writeln!(proofs, "namespace {name}").unwrap();
+        for line in source.lines() {
+            if line.starts_with("import ") {
+                proof_imports.insert(line.to_owned());
+            } else {
+                writeln!(proofs, "{line}").unwrap();
+            }
+        }
+        writeln!(proofs, "end {name}").unwrap();
+    };
+    let (claims, names, _) = crate::exact::gauge::certificate(gauge);
+    if !names.is_empty() {
+        append("GaugeClaims", &claims);
     }
-    let imports = if gauge.active || hir.cohomology.is_some() || data.uses_groups {
+    let tensor = &checked.exact.tensor;
+    let coherence = tensor
+        .categories
+        .iter()
+        .map(|category| weyl_lean::fusion::contraction_source(category.coherence(), category.n));
+    for (i, proof) in coherence
+        .chain(tensor.contractions.files())
+        .chain(tensor.obligations.files())
+        .enumerate()
+    {
+        append(&format!("Tensor{i}"), &proof?.0);
+    }
+    if hir.core.has_declared_items() {
+        let findings = checked.checked_symtft()?;
+        let traces = crate::driver::execute_core(&hir.core, findings)?;
+        for (i, trace) in traces.iter().enumerate() {
+            append(
+                &format!("Trace{i}"),
+                &checked.routes.export(&hir.core, trace)?,
+            );
+        }
+        if weyl_lean::realize::has_obligations(&hir.core) {
+            append(
+                "Realizations",
+                &weyl_lean::realize::lean_source(&hir.core)?.0,
+            );
+        }
+        for (i, source) in weyl_lean::fusion_trace::export_laws(&hir.core).enumerate() {
+            append(&format!("FusionLaw{i}"), &source);
+        }
+        let mut covered = vec![false; findings.reports.len()];
+        for (i, instance) in findings.instances.iter().enumerate() {
+            let claims = instance.claims.iter().map(|(_, c)| c).collect::<Vec<_>>();
+            let files = match weyl_lean::modular::certificates(&instance.category, &claims) {
+                Ok(files) => files,
+                Err(weyl_lean::modular::Failure::NotRun(reason)) => {
+                    append(
+                        &format!("Bulk{i}"),
+                        &format!("-- Open: bulk {:?} {reason:?}", instance.category.name),
+                    );
+                    continue;
+                }
+                Err(e) => return Err(format!("cannot export {}: {e:?}", instance.category.name)),
+            };
+            for &(index, _) in &instance.claims {
+                *covered
+                    .get_mut(index)
+                    .ok_or("missing transform for exported claim")? = true;
+            }
+            for (j, file) in files.iter().enumerate() {
+                let name = if j == 0 {
+                    format!("Bulk{i}")
+                } else {
+                    format!("Bulk{i}Witness{j}")
+                };
+                append(&name, &file.source);
+            }
+        }
+        // A transform with no modular witness must remain visible even when
+        // other claims in the same model have standalone proofs.
+        for (i, report) in findings.reports.iter().enumerate() {
+            if !covered[i] {
+                append(
+                    &format!("Transform{i}"),
+                    &format!(
+                        "-- Open: transform {:?} {:?}",
+                        report.transform, report.detail
+                    ),
+                );
+            }
+        }
+    }
+    if data.count == 0 && proofs.is_empty() {
+        return Err(
+            "the model has no finite instance data, gauge statement or Core proof to export".into(),
+        );
+    }
+    let imports = if !gauge.theorems.is_empty() {
         header(&data.source)
     } else {
+        // Finite groups only need Fintype, Group and matrix notation. Inferring
+        // imports from arbitrary labels or tensor leg names loads unrelated modules.
+        if data.uses_groups
+            || hir
+                .cohomology
+                .as_ref()
+                .is_some_and(|m| !m.cocycles.is_empty())
+        {
+            proof_imports.insert("import WeylLib.Ribbon".into());
+        }
         String::new()
     };
+    if !proofs.is_empty() {
+        proof_imports.insert("import Std".to_string());
+    }
+    let mut prelude = String::new();
+    for line in proof_imports {
+        if !imports.lines().any(|existing| existing == line) {
+            writeln!(prelude, "{line}").unwrap();
+        }
+    }
     Ok(format!(
-        "{imports}namespace WeylModel\n{}end WeylModel\n",
+        "{prelude}{imports}namespace WeylModel\n{}{proofs}end WeylModel\n",
         data.source
     ))
 }

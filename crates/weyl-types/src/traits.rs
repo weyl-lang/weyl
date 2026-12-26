@@ -1,5 +1,6 @@
 //! Domain extension traits (`GradingGroup`, `AlgebraFamily`, `ChargeTheory`, `TopoTheory`)
 
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::hash::Hash;
 
 use smallvec::SmallVec;
@@ -7,7 +8,6 @@ use smol_str::SmolStr;
 use weyl_canonical::{OperatorAlgebra, PauliAxis, Phase};
 use weyl_group::FinGroup;
 use weyl_group::{AbelianDouble, AnyonId, AnyonSubgroup, AnyonTheory, FusionResult, RootOfUnity};
-use weyl_syntax::{DiagCode, Diagnostic, Span};
 
 use crate::ty::{CellOffset, Herm, PauliGrade, RegionClassId};
 
@@ -23,28 +23,69 @@ pub trait GradingGroup {
 #[derive(Debug, Copy, Clone, Default)]
 pub struct PauliGrading;
 
+impl PauliGrading {
+    /// Right-multiply by one Pauli axis, returning the phase lost by the grading.
+    pub(crate) fn multiply_axis<K: Ord>(
+        factors: &mut BTreeMap<K, PauliAxis>,
+        site: K,
+        axis: PauliAxis,
+    ) -> Phase {
+        match factors.entry(site) {
+            Entry::Vacant(entry) => {
+                entry.insert(axis);
+                Phase::One
+            }
+            Entry::Occupied(mut entry) => {
+                let (phase, product) = entry.get().mul(axis);
+                if let Some(axis) = product {
+                    entry.insert(axis);
+                } else {
+                    entry.remove();
+                }
+                phase
+            }
+        }
+    }
+
+    pub(crate) fn commutes<K: Ord>(a: &BTreeMap<K, PauliAxis>, b: &BTreeMap<K, PauliAxis>) -> bool {
+        a.iter()
+            .filter(|(k, ax)| b.get(*k).is_some_and(|bx| bx != *ax))
+            .count()
+            .is_multiple_of(2)
+    }
+
+    /// Translations of `b` with odd symplectic pairing against `a`, optionally at fixed dy.
+    pub(crate) fn anticommuting_shifts(
+        a: &PauliGrade,
+        b: &PauliGrade,
+        dy: Option<i64>,
+    ) -> BTreeSet<(i64, i64)> {
+        let mut odd = BTreeSet::new();
+        for ((u, label), axis) in &a.factors {
+            for ((v, other), rhs) in &b.factors {
+                if label != other || axis == rhs {
+                    continue;
+                }
+                let shift = (
+                    i64::from(u.0[0]) - i64::from(v.0[0]),
+                    i64::from(u.0[1]) - i64::from(v.0[1]),
+                );
+                if dy.is_none_or(|y| y == shift.1) && !odd.insert(shift) {
+                    odd.remove(&shift);
+                }
+            }
+        }
+        odd
+    }
+}
+
 impl GradingGroup for PauliGrading {
     type Elem = PauliGrade;
 
     fn add(a: &Self::Elem, b: &Self::Elem) -> Self::Elem {
         let mut factors = a.factors.clone();
         for (site, &ax_b) in &b.factors {
-            match factors.get(site).copied() {
-                None => {
-                    factors.insert(site.clone(), ax_b);
-                }
-                Some(ax_a) => {
-                    let (_, prod) = ax_a.mul(ax_b);
-                    match prod {
-                        Some(ax_c) => {
-                            factors.insert(site.clone(), ax_c);
-                        }
-                        None => {
-                            factors.remove(site);
-                        }
-                    }
-                }
-            }
+            Self::multiply_axis(&mut factors, site.clone(), ax_b);
         }
         PauliGrade { factors }
     }
@@ -52,15 +93,7 @@ impl GradingGroup for PauliGrading {
     /// Bicharacter $\varepsilon(g, h) = (-1)^{\omega(g, h)}$ counting overlapping sites
     /// with distinct Pauli axes.
     fn comm_factor(a: &Self::Elem, b: &Self::Elem) -> Phase {
-        let mut anticomm = 0u32;
-        for (site, &ax_a) in &a.factors {
-            if let Some(&ax_b) = b.factors.get(site)
-                && ax_a != ax_b
-            {
-                anticomm += 1;
-            }
-        }
-        if anticomm.is_multiple_of(2) {
+        if Self::commutes(&a.factors, &b.factors) {
             Phase::One
         } else {
             Phase::MinusOne
@@ -341,7 +374,6 @@ pub trait TopoTheory: AnyonTheory {
     fn from_declaration(group: &str) -> Option<Self>
     where
         Self: Sized;
-    fn verify_axioms(&self) -> Result<(), Diagnostic>;
 }
 
 /// Phase 1 `TopoTheory` backed by [`AbelianDouble`].
@@ -392,42 +424,21 @@ impl AnyonTheory for AbelianTopoTheory {
     }
 }
 
-fn subscript_digits(text: &str) -> Option<u32> {
-    let mut n = 0u32;
-    let mut any = false;
-    for c in text.chars() {
-        let d = match c {
-            '₀'..='₉' => c as u32 - '₀' as u32,
-            '0'..='9' => c as u32 - '0' as u32,
-            '_' | '{' | '}' => continue,
-            _ => return None,
-        };
-        n = n.checked_mul(10)?.checked_add(d)?;
-        any = true;
-    }
-    any.then_some(n)
+/// The finite abelian group `ℤ₂`, `ℤ₂ × ℤ₄`, … written inside `D(…)`.
+/// Keep the declaration grammar narrower than general finite-group names.
+pub fn parse_abelian_group(text: &str) -> Option<FinGroup> {
+    FinGroup::cyclic_product(text)
 }
 
-/// The finite abelian group `ℤ₂`, `ℤ₂ × ℤ₄`, … written inside `D(…)`.
-pub fn parse_abelian_group(text: &str) -> Option<FinGroup> {
-    let compact: String = text.split_whitespace().collect();
-    let mut group: Option<FinGroup> = None;
-    for factor in compact.split('×') {
-        let n = subscript_digits(
-            factor
-                .strip_prefix('ℤ')
-                .or_else(|| factor.strip_prefix('Z'))?,
-        )?;
-        if !(2..=64).contains(&n) {
-            return None;
-        }
-        let cyclic = FinGroup::cyclic(n);
-        group = Some(match group {
-            None => cyclic,
-            Some(g) => FinGroup::direct_product(&g, &cyclic),
-        });
+#[test]
+fn abelian_declarations_share_the_named_group_table() {
+    assert_eq!(
+        parse_abelian_group("ℤ₂ × Z_{3} × ℤ₄"),
+        FinGroup::named("Z2xZ3xZ4")
+    );
+    for bad in ["S₃", "V4", "Z₂xZ₂", "Z_1", "Z₂ × Z₀₁", "Z₆₅", "Z_"] {
+        assert!(parse_abelian_group(bad).is_none(), "{bad}");
     }
-    group
 }
 
 impl TopoTheory for AbelianTopoTheory {
@@ -435,26 +446,6 @@ impl TopoTheory for AbelianTopoTheory {
         Some(Self::new(AbelianDouble::from_group(parse_abelian_group(
             group,
         )?)))
-    }
-    fn verify_axioms(&self) -> Result<(), Diagnostic> {
-        // Verify modular ribbon identity M(a,b) = θ(a+b) / (θ(a)θ(b)) for all a, b
-        for &a in self.anyons() {
-            for &b in self.anyons() {
-                let ab = self.double.fuse_abelian(a, b);
-                let expected = self
-                    .spin(ab)
-                    .mul_phase(self.spin(a).conj())
-                    .mul_phase(self.spin(b).conj());
-                if self.mutual(a, b) != expected {
-                    return Err(Diagnostic::error(
-                        DiagCode::E0350,
-                        "ribbon identity M(a,b) = θ(a+b)/(θ(a)θ(b)) violated",
-                    )
-                    .with_primary_label(Span::dummy(), "topological axiom failure"));
-                }
-            }
-        }
-        Ok(())
     }
 }
 

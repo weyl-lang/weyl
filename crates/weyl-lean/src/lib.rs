@@ -17,18 +17,25 @@
 //! does. Finite instances and general statements stay apart: stage 1 never promotes
 //! "true on these groups" to "true".
 
+pub mod anomaly;
 pub mod completeness;
+pub mod derivation;
 pub mod diagram;
 pub mod eval;
 pub mod fusion;
+mod fusion_diagram;
+pub mod fusion_trace;
 pub mod ir;
 pub mod lean;
 pub mod library;
 pub mod modular;
+mod mpo;
 pub mod prove;
+pub mod realize;
 pub mod ribbon;
 pub mod stabilizer;
 pub mod string_diagram;
+pub mod tensor;
 pub mod translate;
 
 use ir::{ProofSource, Theorem};
@@ -249,11 +256,5 @@ def weylExpected (axes : List Nat) (phase : Nat) : List (Nat × Nat) × Nat :=
     if names.is_empty() {
         return Err("empty Pauli certificate".into());
     }
-    let output = lean::LeanProject::discover().verified(&source, &names, &[])?;
-    if !lean::audited(&output, &names, &[]) {
-        return Err(output
-            .first_error()
-            .unwrap_or_else(|| "Lean certificate rejected".into()));
-    }
-    Ok(())
+    lean::LeanProject::discover().certify(&source, &names)
 }

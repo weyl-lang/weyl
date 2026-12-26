@@ -14,10 +14,9 @@
 use std::collections::BTreeMap;
 
 use weyl_canonical::{CRational, FermiPoly, FermiWord, OperatorAlgebra};
-use weyl_num::Rational;
 
 use crate::action::Auto;
-use crate::fock::Occupation;
+use crate::fock::{Occupation, check_weights, multiplicity, sorted_basis, trace};
 use crate::group::SymmetryGroup;
 
 /// Modes paired into spin doublets `(up, down)`.
@@ -196,27 +195,6 @@ fn closed_under(op: &FermiPoly, states: &[Occupation]) -> bool {
     })
 }
 
-/// `tr_S g` over the occupation states `S`, which `g` must leave invariant.
-fn trace(
-    g: &Auto<FermiWord>,
-    sector: &[Occupation],
-    all: &[Occupation],
-) -> Result<CRational, String> {
-    let mut tr = CRational::zero();
-    for &s in sector {
-        let image = g.apply(&crate::fock::state_word(s));
-        for (o, c) in crate::fock::on_vacuum(&image) {
-            if all.binary_search(&o).is_err() {
-                return Err("the subspace is not invariant under the group".into());
-            }
-            if o == s {
-                tr = &tr + &c;
-            }
-        }
-    }
-    Ok(tr)
-}
-
 /// The SU(2) multiplicities on `P` and `dim End(P)` commuting with the spin rotations and
 /// with the elements of `group` that commute with them. Elements that do not (for example
 /// a spin rotation by π, already inside SU(2)) are left out, which can only enlarge the
@@ -249,19 +227,9 @@ fn spin_content_weighted(
     psi: Option<&[CRational]>,
 ) -> Result<SpinContent, String> {
     doublets.check()?;
-    let mut states = states.to_vec();
-    states.sort_unstable();
-    if states.windows(2).any(|w| w[0] == w[1]) {
-        return Err("duplicate occupation state in basis".into());
-    }
-    if let (Some(g), Some(p)) = (group, psi)
-        && p.len() != g.elements.len()
-    {
-        return Err(format!(
-            "character has {} entries for a group of order {}",
-            p.len(),
-            g.elements.len()
-        ));
+    let states = sorted_basis(states)?;
+    if let Some(g) = group {
+        check_weights(g.order(), psi)?;
     }
     if !closed_under(&doublets.s_plus(), &states) || !closed_under(&doublets.s_minus(), &states) {
         return Err("the subspace is not closed under spin rotations".into());
@@ -282,9 +250,8 @@ fn spin_content_weighted(
     for &s in &states {
         by_sz.entry(doublets.two_sz(s)).or_default().push(s);
     }
-    let order = Rational::from_i64(elements.len() as i64);
     let mut multiplicities = Vec::new();
-    let mut commutant = Rational::zero();
+    let mut commutant = 0u64;
     let empty = Vec::new();
     for (&two_j, sector) in by_sz.range(0..) {
         let above = by_sz.get(&(two_j + 2)).unwrap_or(&empty);
@@ -296,26 +263,11 @@ fn spin_content_weighted(
             continue;
         }
         multiplicities.push((two_j as u32, m as u64));
-        let mut sum = CRational::zero();
-        for (g, weight) in &elements {
+        commutant += multiplicity(elements.iter().map(|(g, weight)| {
             let chi = &trace(g, sector, &states)? - &trace(g, above, &states)?;
-            let norm = CRational::real(&(&chi.re * &chi.re) + &(&chi.im * &chi.im));
-            sum = &sum + &(&weight.conj() * &norm);
-        }
-        if !sum.im.is_zero() {
-            return Err(format!("a multiplicity {sum}/|H| is not real"));
-        }
-        commutant = &commutant + &(&sum.re / &order);
+            Ok((chi, *weight))
+        }))?;
     }
-    if !commutant.is_integer() || commutant < Rational::zero() {
-        return Err(format!(
-            "Σ ⟨χ_j, χ_j⟩ = {commutant} is not an integer: a character is wrong"
-        ));
-    }
-    let commutant = commutant
-        .to_string()
-        .parse()
-        .map_err(|_| format!("{commutant} is out of range"))?;
     Ok(SpinContent {
         multiplicities,
         commutant,

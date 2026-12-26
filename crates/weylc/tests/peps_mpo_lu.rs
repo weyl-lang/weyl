@@ -11,7 +11,23 @@ fn closed_tensor_networks_and_lu_witnesses_execute() {
         session.render_diagnostics(&checked.diagnostics)
     );
     let report = weylc::exact::execute(&checked.exact, false);
-    assert!(report.ok());
+    assert!(report.ok(), "{:?}", report.diagnostics);
+    assert_eq!(report.verification(), "pass");
+    let source = weylc::model_data::lean(&checked).unwrap();
+    for theorem in [
+        "contractions0",
+        "associatorValid",
+        "associatorClass",
+        "circuitLayout",
+        "boundaryRank0",
+        "cylinderDegeneracy0",
+        "noLU",
+    ] {
+        assert!(
+            source.contains(&format!("theorem {theorem}")),
+            "missing {theorem}"
+        );
+    }
     let output = weylc::exact::render(&checked.exact, &report);
     for expected in [
         "Q_v Ψ = Ψ and B_p Ψ = Ψ",

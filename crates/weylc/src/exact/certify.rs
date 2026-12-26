@@ -1,4 +1,4 @@
-use super::{ExactProgram, ExactReport};
+use super::{ExactProgram, ExactResults};
 use weyl_group::FinGroup;
 use weyl_syntax::{DiagCode, Diagnostic};
 
@@ -8,7 +8,7 @@ fn check_boundaries(name: &str) -> Result<(), String> {
     weyl_lean::modular::check_subgroups(theory.inner(), |k| theory.boundary_multiplicities(k))
 }
 
-pub(super) fn run(program: &ExactProgram, report: &mut ExactReport) {
+pub(super) fn run(program: &ExactProgram, report: &mut ExactResults) {
     for data in program
         .string_net
         .category
@@ -52,6 +52,14 @@ pub(super) fn run(program: &ExactProgram, report: &mut ExactReport) {
     } else {
         report.checked_symmetry = true;
     }
+    for (&n, equations) in &program.cohomology.torus_equations {
+        if let Err(e) = weyl_lean::fusion::verify(equations, n) {
+            report.diagnostics.push(Diagnostic::error(
+                DiagCode::E0371,
+                format!("twisted string-net contractions: {e}"),
+            ));
+        }
+    }
     if let Err(e) = program.string_net.contractions.verify() {
         report.diagnostics.push(Diagnostic::error(
             DiagCode::E0371,
@@ -64,13 +72,21 @@ pub(super) fn run(program: &ExactProgram, report: &mut ExactReport) {
             format!("tensor contractions: {e}"),
         ));
     }
+    if let Err(e) = program.tensor.obligations.verify() {
+        report.diagnostics.push(Diagnostic::error(
+            DiagCode::E0373,
+            format!("tensor invariants: {e}"),
+        ));
+    }
+    report.checked_tensor =
+        program.tensor.active && !report.diagnostics.iter().any(Diagnostic::is_error);
     fn check_order(
         order: &weyl_models::modular_order::ModularOrder,
         actions: &[&weyl_models::cohomology_model::BoundaryAction],
     ) -> Result<(), String> {
         use weyl_models::modular_order::ModularOrder;
         match order {
-            ModularOrder::Double(d) => weyl_lean::modular::check(d.inner().modular(), &[]),
+            ModularOrder::Double(d) => weyl_lean::modular::check_double(d.inner()),
             ModularOrder::Twisted(d) => {
                 let (vectors, actions): (Vec<_>, Vec<_>) = actions
                     .iter()
@@ -100,6 +116,15 @@ pub(super) fn run(program: &ExactProgram, report: &mut ExactReport) {
             Err(e) => report.diagnostics.push(Diagnostic::error(
                 DiagCode::E0372,
                 format!("modular and fusion data of {name}: {e}"),
+            )),
+        }
+    }
+    if !program.gauge.claims.is_empty() {
+        match super::gauge::check(&program.gauge) {
+            Ok(check) => report.checked_gauge = Some(check),
+            Err(e) => report.diagnostics.push(Diagnostic::error(
+                DiagCode::E0372,
+                format!("lattice gauge claims: {e}"),
             )),
         }
     }

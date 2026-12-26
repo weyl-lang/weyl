@@ -1,0 +1,23 @@
+model  Transverse-field Ising chain: high-field expansion by pCUT
+
+units  h = 1
+given  Λ : periodic chain of L sites
+given  σ : qubit on vertices(Λ)
+given  h : energy
+given  J : small parameter
+
+define H₀ ≔ − h Σ_i σᶻ_i
+define V  ≔ − J Σ_i σˣ_i σˣ_{i+1}
+define H  ≔ H₀ + V
+
+claim  H : Hermitian
+
+expand H_eff ≔ pCUT of H around H₀ to total order 8 in (J)
+
+define e₀   ≔ ⟨vac| H_eff |vac⟩ / L
+define ω(k) ≔ one-particle dispersion of H_eff
+define Δ    ≔ ω(0)
+estimate (x_c, zν) from Δ by dlog-Padé in J
+
+given D : data from "gap.dat" with columns J, Δ ± σ
+compare Δ with Δ of D

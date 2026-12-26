@@ -1,10 +1,11 @@
 use weyl_core::{FormatStyle, format_term};
 use weyl_egraph::core_rewrite::export_trace_to_lean;
 use weyl_syntax::{DiagCode, FormatMode};
-use weylc::CompileSession;
+use weylc::{CompileSession, PipelineReport};
 
 const FIBONACCI_SRC: &str = include_str!("../../../examples/core_fibonacci_derivation.weyl");
 const SYMTFT_SRC: &str = include_str!("../../../examples/core_symtft_derivation.weyl");
+const CLOSED_LOOP_SRC: &str = include_str!("../../../examples/symtft_closed_loop.weyl");
 
 #[test]
 fn benchmark1_fibonacci_string_diagram_egraph_derivation() {
@@ -27,6 +28,8 @@ fn benchmark1_fibonacci_string_diagram_egraph_derivation() {
 
     let report = session.run_pipeline().expect("Fibonacci pipeline runs");
     assert_eq!(report.core_derivations.len(), 4);
+    // No oracle verdict and no obstruction: only the missing Lean check is left.
+    assert_eq!(report.verification(), "inconclusive");
 
     let twisted = report
         .core_derivations
@@ -67,8 +70,18 @@ fn benchmark1_fibonacci_string_diagram_egraph_derivation() {
     assert!(snake.final_grade.is_exact());
     assert_eq!(format_term(&snake.result, FormatStyle::Ascii), "id(tau)");
 
-    let lean_sketch = export_trace_to_lean(twisted);
-    assert!(lean_sketch.contains("WeylCore.Audit.Fibonacci"));
+    let proof = export_trace_to_lean(twisted);
+    assert!(proof.contains("theorem WeylCore.Audit.") && proof.contains("#print axioms"));
+    if weyl_lean::lean::LeanProject::discover()
+        .unavailable()
+        .is_none()
+    {
+        let verified = report.checked_by_lean().expect("kernel replay");
+        for trace in &verified.core_derivations {
+            assert!(trace.lean.is_complete(), "{}: {:?}", trace.name, trace.lean);
+        }
+        assert_eq!(verified.verification(), "pass");
+    }
 }
 
 #[test]
@@ -85,9 +98,16 @@ fn benchmark2_symtft_condensation_duality_and_ising_realization() {
     assert!(checked.hir.core.theories.contains_key("IsingLattice"));
 
     let report = session.run_pipeline().expect("SymTFT pipeline runs");
-    assert_eq!(report.core_derivations.len(), 3);
+    assert_eq!(report.core_derivations.len(), 4);
+    // Exact conclusions are proved in Lean only, and a run hands none of them over.
+    assert_ne!(report.verification(), "pass");
+    assert!(!report.symtft_analyses.is_empty());
+    let checks = (report.core_derivations.iter().map(|d| &d.lean))
+        .chain(report.symtft_analyses.iter().map(|a| &a.lean));
+    for lean in checks {
+        assert!(lean.proved.is_empty() && !lean.is_complete(), "{lean:?}");
+    }
 
-    // 1. Electric line condensation collapses `line_e ; line_e` to trivial boundary vacuum `id(I)`.
     let condense = report
         .core_derivations
         .iter()
@@ -96,7 +116,6 @@ fn benchmark2_symtft_condensation_duality_and_ising_realization() {
     assert!(condense.final_grade.is_exact());
     assert_eq!(format_term(&condense.result, FormatStyle::Ascii), "id(I)");
 
-    // 2. Kramers-Wannier duality + realization transports H_bdy onto self-dual Ising `ZZ + X`.
     let kw = report
         .core_derivations
         .iter()
@@ -105,11 +124,23 @@ fn benchmark2_symtft_condensation_duality_and_ising_realization() {
     assert!(kw.final_grade.is_exact());
     let kw_str = format_term(&kw.result, FormatStyle::Ascii);
     assert!(
-        kw_str.contains("ZZ") && kw_str.contains("X"),
-        "expected Ising lattice self-dual Hamiltonian, got `{kw_str}`"
+        kw_str.contains("op_order")
+            && kw_str.contains("op_disorder")
+            && kw_str.contains("kw_duality"),
+        "expected KW duality commutation result, got `{kw_str}`"
     );
 
-    // 3. Canonical Pauli carrier preserves declared object `Q` (not hardcoded `Hilbert`).
+    let kw_comm = report
+        .core_derivations
+        .iter()
+        .find(|d| d.name == "kw_surface_commutator")
+        .expect("kw_surface_commutator");
+    assert!(kw_comm.final_grade.is_exact());
+    assert_eq!(
+        format_term(&kw_comm.result, FormatStyle::Ascii),
+        "zero(Hilbert, Hilbert)"
+    );
+
     let pauli = report
         .core_derivations
         .iter()
@@ -142,6 +173,122 @@ fn benchmark2_symtft_condensation_duality_and_ising_realization() {
     assert!(s3_e.admissible && s3_e.bulk_anyon_count == 8 && s3_e.lagrangian_algebra_count == 4);
     let s3_m = find_sym("S3_Magnetic");
     assert!(s3_m.admissible && s3_m.boundary_category == "Rep(S3)");
+}
+
+#[test]
+fn surface_bridge_rejects_broken_z2_and_broken_self_duality_on_ising_hamiltonian() {
+    let broken_both = SYMTFT_SRC.replace(
+        "define H_Ising ≔ − Σ_i σᶻ_i σᶻ_{i+1} − Σ_i σˣ_i",
+        "define H_Ising ≔ − Σ_i σᶻ_i σᶻ_{i+1} − 3 Σ_i σˣ_i − 5 Σ_i σᶻ_i",
+    );
+    assert_ne!(broken_both, SYMTFT_SRC);
+    let session_both = CompileSession::from_source("broken_both.weyl", &broken_both);
+    let checked_both = session_both.check();
+    assert!(checked_both.has_errors());
+    assert!(
+        checked_both
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("C0307") && d.message.contains("z2_comm_ham")),
+        "longitudinal field must fail z2_comm_ham: {:?}",
+        checked_both.diagnostics
+    );
+    assert!(
+        checked_both
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("C0307") && d.message.contains("kw_self_dual")),
+        "broken self-duality must fail kw_self_dual: {:?}",
+        checked_both.diagnostics
+    );
+    assert!(session_both.run_pipeline().is_err());
+
+    let broken_duality_only = SYMTFT_SRC.replace(
+        "define H_Ising ≔ − Σ_i σᶻ_i σᶻ_{i+1} − Σ_i σˣ_i",
+        "define H_Ising ≔ − Σ_i σᶻ_i σᶻ_{i+1} − 3 Σ_i σˣ_i",
+    );
+    let checked_dual =
+        CompileSession::from_source("broken_dual.weyl", &broken_duality_only).check();
+    assert!(checked_dual.has_errors());
+    assert!(
+        !checked_dual
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("z2_comm_ham")),
+        "Z2-symmetric off-critical Ising must still satisfy z2_comm_ham: {:?}",
+        checked_dual.diagnostics
+    );
+    assert!(
+        checked_dual
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("C0307") && d.message.contains("kw_self_dual")),
+        "off-critical Ising must fail kw_self_dual: {:?}",
+        checked_dual.diagnostics
+    );
+
+    let trivial_sym = SYMTFT_SRC.replace("define P_Z2    ≔ ∏_i σˣ_i", "define P_Z2    ≔ 1");
+    let checked_triv = CompileSession::from_source("trivial_sym.weyl", &trivial_sym).check();
+    assert!(
+        checked_triv
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("C0307") && d.message.contains("z2_odd_spin")),
+        "trivial identity symmetry must fail z2_odd_spin: {:?}",
+        checked_triv.diagnostics
+    );
+
+    let non_herm_surface = "\
+given Λ : open chain of 3 sites
+given σ : qubit on vertices(Λ)
+define H_bad ≔ i Σ_i σˣ_i
+
+theory T {
+    obj X
+    gen h : X -> X Hermitian
+}
+
+realize R : T -> SurfaceModel {
+    obj X => Hilbert
+    gen h => H_bad
+}
+";
+    let checked_nh = CompileSession::from_source("non_herm.weyl", non_herm_surface).check();
+    assert!(
+        checked_nh
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("C0303")),
+        "anti-Hermitian surface operator must fail C0303: {:?}",
+        checked_nh.diagnostics
+    );
+
+    let fermion_surface = "\
+given Λ : dimer
+given c : fermion on vertices(Λ)
+define C1  ≔ c_1
+define C1D ≔ c†_1
+
+theory CAR {
+    obj F
+    gen a    : F -> F
+    gen adag : F -> F
+    rel car_id   : a ; adag + adag ; a = id(F)
+    rel nilpot   : a ; a = zero(F, F)
+}
+
+realize CarBridge : CAR -> SurfaceModel {
+    obj F => Hilbert
+    gen a => C1
+    gen adag => C1D
+}
+";
+    let checked_car = CompileSession::from_source("car_bridge.weyl", fermion_surface).check();
+    assert!(
+        !checked_car.has_errors(),
+        "CAR surface bridge must pass: {:?}",
+        checked_car.diagnostics
+    );
 }
 
 #[test]
@@ -202,6 +349,219 @@ theory T {
     assert_eq!(format_term(&trace.result, FormatStyle::Ascii), "id(A)");
     assert!(!trace.final_grade.is_exact());
     assert!(trace.final_grade.to_string().contains("mean-field-closure"));
+}
+
+#[test]
+fn core_identity_realization_preserves_unmentioned_generators_and_indices() {
+    let session = CompileSession::from_source(
+        "endomorphism.weyl",
+        r#"
+theory T {
+    obj H
+    gen f : H -> H Hermitian
+    gen h : H -> H
+    rel involution : f ; f = id(H)
+}
+realize Endo : T -> T {
+    obj H => H
+    gen h => id(H)
+}
+derive kept in T from f ; h { realize(Endo) }
+theory P {
+    obj Q
+    gen X[i,j] : Q -> Q pauli(s, x)
+    gen Z[i,j] : Q -> Q pauli(s, z)
+}
+realize Keep : P -> P {
+    obj Q => Q
+}
+derive indexed in P from X[3,7] { realize(Keep) }
+"#,
+    );
+    let report = session
+        .run_pipeline()
+        .unwrap_or_else(|d| panic!("{}", session.render_diagnostics(&d)));
+    let core = &report.hir.core;
+    let (_, names) = weyl_lean::realize::lean_source(core).unwrap();
+    assert!(
+        names.iter().any(|n| n.ends_with("indexedRelations")),
+        "{names:?}"
+    );
+    assert_eq!(
+        names
+            .iter()
+            .filter(|n| n.ends_with(".functoriality"))
+            .count(),
+        2,
+        "{names:?}"
+    );
+    assert!(!names.iter().any(|n| n.contains("MappedSubpresentation")));
+    for trace in &report.core_derivations {
+        if trace.name == "kept" {
+            assert_eq!(format_term(&trace.result, FormatStyle::Ascii), "f");
+        } else {
+            assert_eq!(trace.result, trace.start);
+        }
+        let file = weyl_lean::derivation::export(core, trace).unwrap();
+        assert!(file.contains("theorem functoriality"));
+        assert!(!file.contains("MappedSubpresentation"));
+    }
+    if weyl_lean::lean::LeanProject::discover()
+        .unavailable()
+        .is_none()
+    {
+        let checked = report.checked_by_lean().unwrap();
+        assert_eq!(
+            checked.verification(),
+            "pass",
+            "{:?} {:?}",
+            checked.realization_lean,
+            checked.core_derivations
+        );
+    }
+}
+
+#[test]
+fn core_identity_realization_retains_closed_loop_fusion_rules() {
+    let session = CompileSession::from_source(
+        "loops.weyl",
+        r#"
+theory T {
+    obj H
+    gen e : H -> H
+    gen a : H -> H
+    rel fusion : a ; a = e + a
+}
+realize Keep : T -> T { obj H => H }
+"#,
+    );
+    let mut core = session.check().hir.core;
+    let theory = core.theories.get_mut("T").unwrap();
+    for (simple_index, name) in ["e", "a"].into_iter().enumerate() {
+        theory.generators.get_mut(name).unwrap().algebra = Some(weyl_core::GenAlgebra::MpoLoop {
+            category: weyl_types::FusionCat::Fibonacci,
+            simple_index,
+        });
+    }
+    let (_, names) = weyl_lean::realize::lean_source(&core).unwrap();
+    for suffix in [".fusionRules", ".fusionLaw0", ".functoriality"] {
+        assert!(names.iter().any(|n| n.ends_with(suffix)), "{names:?}");
+    }
+    let project = weyl_lean::lean::LeanProject::discover();
+    if project.unavailable().is_none() {
+        weyl_lean::realize::check_module(&project, &core).unwrap();
+    }
+    core.global_realizations[0]
+        .gen_map
+        .insert("a".into(), weyl_core::CoreTerm::generator("e", vec![]));
+    assert!(weyl_lean::realize::lean_source(&core).is_err());
+}
+
+#[test]
+fn core_identity_realization_requires_the_same_presentation_and_fixed_endpoints() {
+    let session = CompileSession::from_source(
+        "endpoints.weyl",
+        r#"
+theory A { obj Q, D gen f : Q -> Q }
+theory B { obj Q gen f : Q -> Q }
+realize Send : A -> B { obj Q => Q }
+derive dropped in A from f { realize(Send) }
+"#,
+    );
+    let errors = session.run_pipeline().unwrap_err();
+    let diagnostics = session.render_diagnostics(&errors);
+    assert!(
+        diagnostics.contains("no image for generator"),
+        "{diagnostics}"
+    );
+    let check = session.check();
+    let core = &check.hir.core;
+    let src = &core.theories["A"];
+    let mut endo = core.realizations().next().unwrap().clone();
+    endo.target_theory = src.name.clone();
+    let mut different = src.clone();
+    different.generators.get_mut("f").unwrap().hermitian = true;
+    assert!(weyl_egraph::trace::realization_functor(src, &different, &endo, 0, None).is_err());
+    endo.obj_map.insert("Q".into(), weyl_core::Obj::named("D"));
+    assert!(weyl_core::check::check_realization(core, &endo).is_err());
+    assert!(weyl_egraph::trace::realization_functor(src, src, &endo, 0, None).is_err());
+}
+
+#[test]
+fn core_trace_binding_rejects_reflexive_replacement_and_grade_edits() {
+    let session = CompileSession::from_source(
+        "assumed.weyl",
+        r#"
+theory T {
+    obj A
+    gen f : A -> A
+    rule hyp : f ; f ~> id(A) @ assumed "mean-field-closure"
+    derive d from f ; f { saturate(hyp, limit = 8) }
+}
+"#,
+    );
+    let run = || session.run_pipeline().unwrap();
+    let reject = |report: PipelineReport| {
+        assert_eq!(report.verification(), "inconclusive");
+        let errors = report.checked_by_lean().unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|d| d.code == DiagCode::E0372 && d.message.contains("Core derivations")),
+            "{errors:?}"
+        );
+    };
+    let unchanged = run().checked_by_lean().unwrap();
+    assert_eq!(unchanged.verification(), "inconclusive");
+    assert!(!unchanged.core_derivations[0].final_grade.is_exact());
+
+    let mut forged = unchanged;
+    let trace = &mut forged.core_derivations[0];
+    // Every new link is a genuine reflexive equality, but it is not the run
+    // of the declared rule. Replaying it must not erase the assumption.
+    assert_ne!(trace.result, trace.start);
+    trace.result = trace.start.clone();
+    trace.final_grade = weyl_types::Err::exact();
+    for step in &mut trace.steps {
+        step.before = format_term(&trace.start, FormatStyle::Ascii);
+        step.after = step.before.clone();
+        step.result = Some(trace.start.clone());
+        step.grade = weyl_types::Err::exact();
+    }
+    reject(forged);
+
+    let mut final_only = run();
+    final_only.core_derivations[0].final_grade = weyl_types::Err::exact();
+    reject(final_only);
+    let mut step_only = run();
+    step_only.core_derivations[0].steps[0].grade = weyl_types::Err::exact();
+    reject(step_only);
+    let mut relabelled = run();
+    relabelled.core_derivations[0].steps[0].detail.clear();
+    reject(relabelled);
+}
+
+#[test]
+fn core_trace_binding_allows_fresh_kernel_results_but_preserves_export_context() {
+    let session = CompileSession::from_source(
+        "unit.weyl",
+        "theory T { obj A derive d from id(A) { normalize(monoidal) } }",
+    );
+    if weyl_lean::lean::LeanProject::discover()
+        .unavailable()
+        .is_some()
+    {
+        return;
+    }
+    let mut checked = session.run_pipeline().unwrap().checked_by_lean().unwrap();
+    assert_eq!(checked.verification(), "pass");
+    checked.core_derivations[0].lean = weyl_core::LeanCheck::unchecked(["replay"]);
+    assert_eq!(checked.verification(), "inconclusive");
+    let mut checked = checked.checked_by_lean().unwrap();
+    assert_eq!(checked.verification(), "pass");
+    checked.core_derivations[0].presentation = None;
+    assert_eq!(checked.verification(), "inconclusive");
+    assert!(checked.checked_by_lean().is_err());
 }
 
 #[test]
@@ -619,14 +979,14 @@ fn double_semion_czx_anomaly_pullback_and_equivariant_anchors() {
 
     // 1. CZX / Double Semion nontrivial ω ∈ H³(Z₂, U(1)) with φ = id : Z₂ → Z₂ (Exact premise).
     let pb_exact =
-        weylc::symtft::evaluate_anomaly_pullback(&z2, &z2, &[0, 1], &[1], 3, false, Err::exact())
+        weylc::anomaly::evaluate_anomaly_pullback(&z2, &z2, &[0, 1], &[1], 3, false, Err::exact())
             .expect("exact Z2 pullback");
     assert_eq!(pb_exact.uv_pullback_class, vec![1]);
     assert!(pb_exact.obstructs_uv_gapped_unique_gs());
     assert!(pb_exact.conclusion_grade().is_exact());
 
     // 2. Same nontrivial pullback under a ScalingLimit premise: conclusion inherits ScalingLimit!
-    let pb_scaling = weylc::symtft::evaluate_anomaly_pullback(
+    let pb_scaling = weylc::anomaly::evaluate_anomaly_pullback(
         &z2,
         &z2,
         &[0, 1],
@@ -646,7 +1006,7 @@ fn double_semion_czx_anomaly_pullback_and_equivariant_anchors() {
     );
 
     // 3. Symmetry extension φ : Z₄ → Z₂ (x ↦ x mod 2) trivializes the CZX 3-cocycle: φ*ω = 0!
-    let pb_triv = weylc::symtft::evaluate_anomaly_pullback(
+    let pb_triv = weylc::anomaly::evaluate_anomaly_pullback(
         &z4,
         &z2,
         &[0, 1, 0, 1],
@@ -662,7 +1022,7 @@ fn double_semion_czx_anomaly_pullback_and_equivariant_anchors() {
     // 4. Emergent IR Z₂ anomaly (φ : Z₂ → Z₂ trivial map x ↦ 0, emergent_in_ir = true)
     //    cannot constrain the full UV spectrum.
     let pb_emergent =
-        weylc::symtft::evaluate_anomaly_pullback(&z2, &z2, &[0, 0], &[1], 3, true, Err::exact())
+        weylc::anomaly::evaluate_anomaly_pullback(&z2, &z2, &[0, 0], &[1], 3, true, Err::exact())
             .expect("emergent IR pullback");
     assert_eq!(pb_emergent.uv_pullback_class, vec![0]);
     assert!(!pb_emergent.obstructs_uv_gapped_unique_gs());
@@ -1119,4 +1479,1035 @@ define e0 ≔ sw_ground_energy(H_eff, 0)
             .is_err(),
         "P₀ sector strictly above Fock vacuum energy must not be reported as ground state"
     );
+}
+
+#[test]
+fn symtft_closed_loop_five_benchmark_categories_and_mpo_realizations() {
+    let closed_loop_src = CLOSED_LOOP_SRC;
+    let session = CompileSession::from_source("examples/symtft_closed_loop.weyl", closed_loop_src);
+    let checked = session.check();
+    assert!(
+        !checked.has_errors(),
+        "symtft_closed_loop.weyl check failed:\n{}",
+        session.render_diagnostics(&checked.diagnostics)
+    );
+    let report = session.run_pipeline().unwrap_or_else(|d| {
+        panic!(
+            "symtft_closed_loop.weyl pipeline failed:\n{}",
+            session.render_diagnostics(&d)
+        )
+    });
+
+    let find = |name: &str| {
+        report
+            .symtft_analyses
+            .iter()
+            .find(|a| a.transform == name)
+            .unwrap_or_else(|| panic!("missing SymTFT analysis `{name}`"))
+    };
+
+    // 1. D(Z2)
+    let z2_e = find("Z2_Electric");
+    assert!(z2_e.admissible && z2_e.boundary_category == "Vec(Z2)" && !z2_e.non_invertible);
+    let z2_m = find("Z2_Magnetic");
+    assert!(z2_m.admissible && z2_m.boundary_category == "Rep(Z2)" && !z2_m.non_invertible);
+    let z2_em = find("Z2_EM");
+    assert!(z2_em.admissible && z2_em.boundary_category.contains("Kramers-Wannier"));
+
+    // 2. D^omega(Z2) (Double Semion)
+    let ds_ok = find("DS_Dirichlet");
+    assert!(
+        ds_ok.admissible
+            && ds_ok.boundary_category == "Vec_omega(Z2)"
+            && ds_ok.lagrangian_algebra_count == 1
+    );
+    let ds_obs = find("DS_Obstructed");
+    assert!(!ds_obs.admissible && ds_obs.detail.contains("obstruction"));
+    let ds_no_em = find("DS_NoEM");
+    assert!(!ds_no_em.admissible && ds_no_em.detail.contains("obstruction"));
+
+    // 3. D(S3) (non-abelian condensation + non-invertible Rep(S3) + C <-> D autoequivalence)
+    let s3_e = find("S3_Electric");
+    assert!(
+        s3_e.admissible
+            && s3_e.boundary_category == "Vec(S3)"
+            && s3_e.bulk_anyon_count == 8
+            && s3_e.lagrangian_algebra_count == 4
+            && !s3_e.non_invertible
+    );
+    let s3_m = find("S3_Magnetic");
+    assert!(
+        s3_m.admissible
+            && s3_m.boundary_category == "Rep(S3)"
+            && s3_m.non_invertible
+            && s3_m.branching_map.iter().any(|b| b == "F -> 1 + σ")
+    );
+    let s3_f = find("S3_FermionObs");
+    assert!(!s3_f.admissible);
+    let s3_auto = find("S3_Auto");
+    assert!(
+        s3_auto.admissible && s3_auto.algebra.iter().any(|a| a == "C -> D"),
+        "expected verified C <-> D autoequivalence, got {s3_auto:?}"
+    );
+
+    // 4. Z(Fibonacci) = Fib ⊠ Fib̄
+    let fib_diag = find("Fib_Diag");
+    assert!(
+        fib_diag.admissible
+            && fib_diag.boundary_category == "Fibonacci"
+            && fib_diag.non_invertible
+            && fib_diag.bulk_anyon_count == 4
+            && fib_diag.lagrangian_algebra_count == 1
+    );
+    let fib_obs = find("Fib_ChiralObs");
+    assert!(!fib_obs.admissible);
+
+    // 5. Z(Ising) = Ising ⊠ Isinḡ
+    let ising_diag = find("Ising_Diag");
+    assert!(
+        ising_diag.admissible
+            && ising_diag.boundary_category == "Ising"
+            && ising_diag.non_invertible
+            && ising_diag.bulk_anyon_count == 9
+            && ising_diag.lagrangian_algebra_count == 1
+    );
+    let ising_obs = find("Ising_FermObs");
+    assert!(!ising_obs.admissible);
+
+    // Verify Rep(S3) MPO derivation executed cleanly.
+    let rep_deriv = report
+        .core_derivations
+        .iter()
+        .find(|d| d.name == "rep_s3_mpo_transport")
+        .expect("rep_s3_mpo_transport");
+    assert!(rep_deriv.final_grade.is_exact());
+    assert_eq!(
+        format_term(&rep_deriv.result, FormatStyle::Ascii),
+        "(O_sigma ; O_sigma)"
+    );
+
+    // End-to-end Fibonacci Levin-Wen string-net + MPO realization closed loop.
+    let fib_levin_wen = "\
+given  𝒞 : fusion category Fibonacci
+given  Λ : honeycomb lattice on a torus (circumference 2, height 2)
+given  q : StringNet<𝒞> on edges(Λ)
+define H ≔ LevinWen(𝒞, Λ)
+claim  H : Hermitian
+claim  all terms of H commute
+claim  dim ground space of H = 4
+
+theory Bdy_Fib {
+    obj 1, eta
+    gen L_tau : eta -> eta Hermitian
+    rel fib_fusion : L_tau ; L_tau = id(eta) + L_tau
+}
+
+realize Fib_MPO_Bridge : Bdy_Fib -> SurfaceModel {
+    obj eta => Hilbert
+    gen L_tau => O_tau
+}
+";
+    let fib_s = CompileSession::from_source("fib_closed.weyl", fib_levin_wen);
+    let fib_chk = fib_s.check();
+    assert!(
+        !fib_chk.has_errors(),
+        "Fibonacci Levin-Wen + MPO bridge failed:\n{}",
+        fib_s.render_diagnostics(&fib_chk.diagnostics)
+    );
+    let fib_rep = fib_s.run_pipeline().expect("Fibonacci Levin-Wen runs");
+    assert_eq!(fib_rep.status(), "completed");
+
+    // End-to-end Ising MPO realization closed loop.
+    let ising_mpo = "\
+given  𝒞 : fusion category Ising
+
+theory Bdy_Ising {
+    obj 1, eta
+    gen L_sigma : eta -> eta Hermitian
+    gen L_psi   : eta -> eta Hermitian unitary
+    rel psi_sq    : L_psi ; L_psi = id(eta)
+    rel sigma_psi : L_sigma ; L_psi = L_sigma
+    rel psi_sigma : L_psi ; L_sigma = L_sigma
+    rel sigma_sq  : L_sigma ; L_sigma = id(eta) + L_psi
+}
+
+realize Ising_MPO_Bridge : Bdy_Ising -> SurfaceModel {
+    obj eta => Hilbert
+    gen L_sigma => O_sigma
+    gen L_psi => O_psi
+}
+";
+    let ising_s = CompileSession::from_source("ising_closed.weyl", ising_mpo);
+    let ising_chk = ising_s.check();
+    assert!(
+        !ising_chk.has_errors(),
+        "Ising MPO bridge failed:\n{}",
+        ising_s.render_diagnostics(&ising_chk.diagnostics)
+    );
+    assert!(ising_s.run_pipeline().is_ok());
+
+    // Adversarial 1: False Fibonacci MPO fusion relation (L_tau^2 = 1) must fail C0307.
+    let bad_fib_mpo = fib_levin_wen.replace(
+        "rel fib_fusion : L_tau ; L_tau = id(eta) + L_tau",
+        "rel fib_fusion : L_tau ; L_tau = id(eta)",
+    );
+    let bad_fib_chk = CompileSession::from_source("bad_fib_mpo.weyl", &bad_fib_mpo).check();
+    assert!(
+        bad_fib_chk
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("C0307")),
+        "false Fibonacci MPO relation must be rejected with C0307: {:?}",
+        bad_fib_chk.diagnostics
+    );
+
+    // Adversarial 2: False Ising MPO fusion relation (L_sigma^2 = 1 + L_sigma) must fail C0307.
+    let bad_ising_mpo = ising_mpo.replace(
+        "rel sigma_sq  : L_sigma ; L_sigma = id(eta) + L_psi",
+        "rel sigma_sq  : L_sigma ; L_sigma = id(eta) + L_sigma",
+    );
+    let bad_ising_chk = CompileSession::from_source("bad_ising_mpo.weyl", &bad_ising_mpo).check();
+    assert!(
+        bad_ising_chk
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("C0307")),
+        "false Ising MPO relation must be rejected with C0307: {:?}",
+        bad_ising_chk.diagnostics
+    );
+
+    // Adversarial 3: False Rep(S3) MPO fusion relation (L_sigma^2 = 1 + L_eps) must fail C0307.
+    let bad_rep_s3 = closed_loop_src.replace(
+        "rel sigma_fusion   : L_sigma ; L_sigma = id(eta) + L_eps + L_sigma",
+        "rel sigma_fusion   : L_sigma ; L_sigma = id(eta) + L_eps",
+    );
+    let bad_rep_chk = CompileSession::from_source("bad_rep_s3.weyl", &bad_rep_s3).check();
+    assert!(
+        bad_rep_chk
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("C0307")),
+        "false Rep(S3) MPO relation must be rejected with C0307: {:?}",
+        bad_rep_chk.diagnostics
+    );
+
+    // Adversarial 4: False numeric `@ exact` braided R-move rule in a `carrier fusion(Fibonacci)`
+    // theory must be refuted directly by exact comb-basis morphism evaluation.
+    let bad_fib_r = "\
+theory BadFib {
+    carrier fusion(Fibonacci)
+    obj 1, tau
+    gen v : tau * tau -> tau
+    rule bogus_r : braid(tau, tau) ; v ~> scale(2, v) @ exact
+}
+";
+    let bad_r_res = CompileSession::from_source("bad_fib_r.weyl", bad_fib_r).run_pipeline();
+    assert!(
+        bad_r_res.is_err(),
+        "false numeric @ exact R-move rule in carrier fusion(Fibonacci) must be refuted"
+    );
+
+    // Adversarial 5: Condensation realization disagreeing with the Lagrangian algebra
+    // (declaring condense {1, e} while mapping m => I) must be rejected as REALIZATION_MISMATCH.
+    let bad_cond_realize = "\
+theory Bulk { carrier drinfeld(Z2) obj 1, e, m, f }
+theory Bdy  { obj 1, eta }
+realize WrongMap : Bulk -> Bdy {
+    obj e => eta
+    obj m => I
+}
+transform T : Bulk -> Bdy = condense {1, e}
+";
+    let bad_cr_rep = CompileSession::from_source("bad_cr.weyl", bad_cond_realize)
+        .run_pipeline()
+        .unwrap();
+    assert!(
+        !bad_cr_rep.symtft_analyses[0].admissible
+            && bad_cr_rep.symtft_analyses[0].boundary_category == "REALIZATION_MISMATCH",
+        "realization contradicting condensed algebra must fail: {:?}",
+        bad_cr_rep.symtft_analyses[0]
+    );
+
+    // Adversarial 6: Invalid D(S3) autoequivalence swapping B (boson, d=1) with E (fermion, d=3)
+    // must be rejected on spin/S invariance.
+    let bad_s3_swap = "\
+theory Bulk { carrier drinfeld(S3) obj A, B, C, D, E, F, G, H }
+realize BadSwap : Bulk -> Bulk {
+    obj B => E
+    obj E => B
+}
+transform T : Bulk -> Bulk = dual BadSwap
+";
+    let bad_swap_rep = CompileSession::from_source("bad_s3_swap.weyl", bad_s3_swap)
+        .run_pipeline()
+        .unwrap();
+    assert!(
+        !bad_swap_rep.symtft_analyses[0].admissible,
+        "invalid D(S3) permutation B <-> E must be obstructed: {:?}",
+        bad_swap_rep.symtft_analyses[0]
+    );
+
+    // Adversarial 7: Incomplete D(S3) electric algebra {A, B, C} (missing multiplicity 2*C)
+    // must be obstructed (d_A = 4 != 6).
+    let incomplete_s3 = "\
+theory Bulk { carrier drinfeld(S3) obj A, B, C, D, E, F, G, H }
+theory Bdy  { obj 1 }
+transform T : Bulk -> Bdy = condense {A, B, C}
+";
+    let inc_s3_rep = CompileSession::from_source("inc_s3.weyl", incomplete_s3)
+        .run_pipeline()
+        .unwrap();
+    assert!(
+        !inc_s3_rep.symtft_analyses[0].admissible,
+        "incomplete D(S3) algebra {{A, B, C}} (missing 2*C) must be obstructed: {:?}",
+        inc_s3_rep.symtft_analyses[0]
+    );
+    assert_eq!(inc_s3_rep.status(), "obstructed");
+
+    // Adversarial 8: Explicit duality mapping a non-trivial anyon to unit `I` or composite `e * m`
+    // must be rejected as obstructed rather than silently dropped.
+    for (label, rhs) in [("unit_collapse", "I"), ("composite_image", "e * m")] {
+        let bad_dual = format!(
+            "\
+theory Bulk {{ carrier drinfeld(Z2) obj 1, e, m, f }}
+realize BadDual : Bulk -> Bulk {{
+    obj e => {rhs}
+}}
+transform T : Bulk -> Bulk = dual BadDual
+"
+        );
+        let rep = CompileSession::from_source(format!("{label}.weyl"), &bad_dual)
+            .run_pipeline()
+            .unwrap();
+        assert!(
+            !rep.symtft_analyses[0].admissible,
+            "explicit duality `{label}` (`obj e => {rhs}`) must be obstructed: {:?}",
+            rep.symtft_analyses[0]
+        );
+        assert_eq!(rep.status(), "obstructed");
+    }
+
+    // Mixed exact + Core program must not mark `exact.pure == true` so CLI `run` executes Core.
+    assert!(
+        !fib_chk.exact.pure,
+        "mixed exact + Core program must not be marked exact.pure"
+    );
+
+    // Adversarial 9: Multiple fusion categories declared together (Fibonacci before Ising)
+    // must keep each MPO generator bound to its own fusion carrier (no cross-carrier
+    // mis-evaluation or out-of-bounds panic on `adj(O_psi)`).
+    let multi_cat_ok = "\
+given C1 : fusion category Fibonacci
+given C2 : fusion category Ising
+
+theory Bdy_Ising_Only {
+    obj eta
+    gen L_sigma : eta -> eta Hermitian
+    gen L_psi   : eta -> eta Hermitian unitary
+    rel psi_adj   : adj(L_psi) = L_psi
+    rel psi_sq    : L_psi ; L_psi = id(eta)
+    rel sigma_sq  : L_sigma ; L_sigma = id(eta) + L_psi
+}
+
+realize Ising_In_Multi : Bdy_Ising_Only -> SurfaceModel {
+    obj eta => Hilbert
+    gen L_sigma => O_sigma
+    gen L_psi => O_psi
+}
+";
+    let multi_chk = CompileSession::from_source("multi_cat.weyl", multi_cat_ok).check();
+    assert!(
+        !multi_chk.has_errors(),
+        "Ising MPO bridge with Fibonacci declared first must succeed:\n{}",
+        CompileSession::from_source("multi_cat.weyl", multi_cat_ok)
+            .render_diagnostics(&multi_chk.diagnostics)
+    );
+
+    // Adversarial 10: Non-self-dual pointed Z3 MPO loops `O_g1`, `O_g2` must NOT be Hermitian:
+    // `adj(O_g1) = O_g1` must be rejected with C0307, while `adj(O_g1) = O_g2` must succeed.
+    let z3_bad_herm = "\
+given C : fusion category Vec(Z3)
+
+theory Z3_Wrong {
+    obj eta
+    gen G1 : eta -> eta unitary
+    rel bad_herm : adj(G1) = G1
+}
+
+realize Z3_Bad : Z3_Wrong -> SurfaceModel {
+    obj eta => Hilbert
+    gen G1 => O_g1
+}
+";
+    let z3_bad_chk = CompileSession::from_source("z3_bad.weyl", z3_bad_herm).check();
+    assert!(
+        z3_bad_chk
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("C0307")),
+        "adj(O_g1) = O_g1 in Vec(Z3) must be rejected with C0307: {:?}",
+        z3_bad_chk.diagnostics
+    );
+
+    let z3_good = "\
+given C : fusion category Vec(Z3)
+
+theory Z3_Ok {
+    obj eta
+    gen G1 : eta -> eta unitary
+    gen G2 : eta -> eta unitary
+    rel adj_dual : adj(G1) = G2
+    rel cube     : G1 ; G1 ; G1 = id(eta)
+}
+
+realize Z3_Good : Z3_Ok -> SurfaceModel {
+    obj eta => Hilbert
+    gen G1 => O_g1
+    gen G2 => O_g2
+}
+";
+    let z3_good_chk = CompileSession::from_source("z3_good.weyl", z3_good).check();
+    assert!(
+        !z3_good_chk.has_errors(),
+        "valid Vec(Z3) adjoint relation adj(O_g1) = O_g2 must pass: {:?}",
+        z3_good_chk.diagnostics
+    );
+
+    // Adversarial 11: Condensation realization consistency must normalize monoidal objects
+    // (`I * I` = `I`), accepting `e => I * I` and rejecting confined `m => I * I`.
+    let norm_unit_ok = "\
+theory Bulk { carrier drinfeld(Z2) obj 1, e, m, f }
+theory Bdy  { obj 1, eta }
+realize OkMap : Bulk -> Bdy {
+    obj e => I * I
+    obj m => eta
+}
+transform T : Bulk -> Bdy = condense {1, e}
+";
+    let rep_ok = CompileSession::from_source("norm_ok.weyl", norm_unit_ok)
+        .run_pipeline()
+        .unwrap();
+    assert!(
+        rep_ok.symtft_analyses[0].admissible,
+        "monoidal `e => I * I` must be accepted as 1 unit summand: {:?}",
+        rep_ok.symtft_analyses[0]
+    );
+
+    let norm_unit_bad = "\
+theory Bulk { carrier drinfeld(Z2) obj 1, e, m, f }
+theory Bdy  { obj 1, eta }
+realize BadMap : Bulk -> Bdy {
+    obj e => I
+    obj m => I * I
+}
+transform T : Bulk -> Bdy = condense {1, e}
+";
+    let rep_bad = CompileSession::from_source("norm_bad.weyl", norm_unit_bad)
+        .run_pipeline()
+        .unwrap();
+    assert!(
+        !rep_bad.symtft_analyses[0].admissible
+            && rep_bad.symtft_analyses[0].boundary_category == "REALIZATION_MISMATCH",
+        "confined `m => I * I` must be rejected as REALIZATION_MISMATCH: {:?}",
+        rep_bad.symtft_analyses[0]
+    );
+
+    // Adversarial 12: Condensation on a fusion-category carrier (not a modular Drinfeld center)
+    // must be rejected during execution.
+    let fib_condense_exec = "\
+theory Fib {
+    carrier fusion(Fibonacci)
+    obj 1, tau
+}
+theory Bdy { obj 1 }
+transform BadC : Fib -> Bdy = condense {1, tau}
+derive d in Fib from id(1) {
+    transform(BadC)
+}
+";
+    let fib_c_err = CompileSession::from_source("fib_c.weyl", fib_condense_exec)
+        .run_pipeline()
+        .expect_err("condense on fusion category carrier must fail execution");
+    assert!(
+        fib_c_err
+            .iter()
+            .any(|d| d.message.contains("fusion category")),
+        "unexpected error: {fib_c_err:?}"
+    );
+
+    // Adversarial 13: Executing non-abelian condensation `condense {A, B, 2*C}` on D(S3)
+    // without an explicit `realize` must fail rather than silently mapping `id(C)` -> `id(I)`.
+    let s3_no_real = "\
+theory S3Bulk {
+    carrier drinfeld(S3)
+    obj A, B, C, D, E, F, G, H
+}
+theory Bdy { obj 1 }
+transform S3E : S3Bulk -> Bdy = condense {A, B, 2*C}
+derive d in S3Bulk from id(C) {
+    transform(S3E)
+}
+";
+    let s3_err = CompileSession::from_source("s3_no_real.weyl", s3_no_real)
+        .run_pipeline()
+        .expect_err(
+            "non-abelian condensation without realize must not silently drop multiplicities",
+        );
+    assert!(
+        s3_err
+            .iter()
+            .any(|d| d.message.contains("explicit `realize`")),
+        "unexpected error: {s3_err:?}"
+    );
+
+    // Adversarial 14: A named algebra is the algebra it names: `condense {A_Vec}` acts on
+    // `id(e)` exactly as `condense {1, e}` does, and never leaves it uncondensed.
+    for algebra in ["A_Vec", "1, e"] {
+        let source = format!(
+            "\
+theory Bulk {{
+    carrier drinfeld(Z2)
+    obj 1, e, m, f
+}}
+theory Bdy {{ obj 1, e }}
+transform T : Bulk -> Bdy = condense {{{algebra}}}
+derive d in Bulk from id(e) {{
+    transform(T)
+}}
+"
+        );
+        let report = CompileSession::from_source("alias_no_real.weyl", source)
+            .run_pipeline()
+            .unwrap_or_else(|e| panic!("condense {{{algebra}}} must execute: {e:?}"));
+        assert_eq!(
+            format_term(&report.core_derivations[0].result, FormatStyle::Ascii),
+            "id(I)"
+        );
+    }
+
+    // Adversarial 15: Identity `realize EM` on D(Z2) must be rejected by `analyze_core_module`
+    // (consistent with `apply_core_transform` requiring a nontrivial involutive boundary swap).
+    let id_em = "\
+theory Bulk {
+    carrier drinfeld(Z2)
+    obj 1, e, m, f
+}
+realize EM : Bulk -> Bulk {
+    obj e => e
+    obj m => m
+    obj f => f
+}
+transform Swap : Bulk -> Bulk = dual EM
+";
+    let id_em_rep = CompileSession::from_source("id_em.weyl", id_em)
+        .run_pipeline()
+        .unwrap();
+    assert!(
+        !id_em_rep.symtft_analyses[0].admissible,
+        "identity EM realization must NOT be reported admissible: {:?}",
+        id_em_rep.symtft_analyses[0]
+    );
+    assert_eq!(id_em_rep.status(), "obstructed");
+
+    // Adversarial 16: Declaring a large pointed fusion category `Vec(Z32)` without MPO equations
+    // must check quickly without allocating 32³ MPO sectors.
+    let large_pointed = "given C : fusion category Vec(Z32)\n";
+    let lp_chk = CompileSession::from_source("large_pointed.weyl", large_pointed).check();
+    assert!(
+        !lp_chk.has_errors(),
+        "Vec(Z32) declaration without MPO equations must check cleanly: {:?}",
+        lp_chk.diagnostics
+    );
+
+    // Adversarial 17: Separate electric and magnetic realizations sharing the same `(Bulk, Bdy)`
+    // endpoints must each match their corresponding condensation, AND `condense {Dirichlet}` must
+    // select the matching electric realization during execution.
+    let dual_realizations = "\
+theory Bulk {
+    carrier drinfeld(Z2)
+    obj 1, e, m, f
+}
+theory Bdy { obj 1, eta }
+realize R_Elec : Bulk -> Bdy {
+    obj e => I
+    obj m => eta
+}
+realize R_Mag : Bulk -> Bdy {
+    obj e => eta
+    obj m => I
+}
+transform T_Elec : Bulk -> Bdy = condense {Dirichlet}
+transform T_Mag  : Bulk -> Bdy = condense {Neumann}
+derive d_elec in Bulk from id(e) {
+    transform(T_Elec)
+}
+derive d_mag in Bulk from id(m) {
+    transform(T_Mag)
+}
+";
+    let dr_rep = CompileSession::from_source("dual_reals.weyl", dual_realizations)
+        .run_pipeline()
+        .unwrap();
+    assert!(
+        dr_rep.symtft_analyses.iter().all(|a| a.admissible),
+        "separate electric & magnetic realizations on same endpoints must both pass: {:?}",
+        dr_rep.symtft_analyses
+    );
+    assert_eq!(
+        format_term(&dr_rep.core_derivations[0].result, FormatStyle::Ascii),
+        "id(I)"
+    );
+    assert_eq!(
+        format_term(&dr_rep.core_derivations[1].result, FormatStyle::Ascii),
+        "id(I)"
+    );
+
+    // Adversarial 18: Mapping an indexed source generator `g[i]` to a 0-arity constant target
+    // generator `c` must preserve arity (not append `[0]` and fail with C0106).
+    let const_img_real = "\
+theory Src {
+    obj A
+    gen g[i] : A -> A
+}
+theory Dst {
+    obj B
+    gen c : B -> B
+}
+realize Collapse : Src -> Dst {
+    obj A => B
+    gen g => c
+}
+derive d in Src from g[0] {
+    realize(Collapse)
+}
+";
+    let ci_rep = CompileSession::from_source("const_img.weyl", const_img_real)
+        .run_pipeline()
+        .unwrap();
+    assert_eq!(
+        format_term(&ci_rep.core_derivations[0].result, FormatStyle::Ascii),
+        "c"
+    );
+
+    // Adversarial 19: When an earlier realization maps BOTH `e => I` and `m => I` (inconsistent
+    // with `{1, e}`) and a second realization maps `e => I, m => eta`, execution MUST use the
+    // verified second realization (so `id(m)` becomes `id(eta)`, NOT `id(I)`).
+    let two_reals_first_bad = "\
+theory Bulk {
+    carrier drinfeld(Z2)
+    obj 1, e, m, f
+}
+theory Bdy { obj 1, eta }
+realize BadBoth : Bulk -> Bdy {
+    obj e => I
+    obj m => I
+}
+realize GoodElec : Bulk -> Bdy {
+    obj e => I
+    obj m => eta
+}
+transform T_E : Bulk -> Bdy = condense {1, e}
+derive d_m in Bulk from id(m) {
+    transform(T_E)
+}
+";
+    let fb_rep = CompileSession::from_source("first_bad.weyl", two_reals_first_bad)
+        .run_pipeline()
+        .unwrap();
+    assert_eq!(
+        format_term(&fb_rep.core_derivations[0].result, FormatStyle::Ascii),
+        "id(eta)"
+    );
+
+    // Adversarial 20: `drinfeld(V4)` resolves to Klein four-group `Z2 × Z2` (16 anyons,
+    // non-cyclic so no misleading cyclic `e2` label), `drinfeld_twisted(Z2, 4294967296)` is
+    // rejected at parse time on u32 overflow, and `double(Vec(Z32xZ32))` is bounded before OOM.
+    let v4_src = "\
+theory V4Bulk { carrier drinfeld(V4) obj 1 }
+theory Bdy { obj 1 }
+transform T_V4 : V4Bulk -> Bdy = condense {A_Vec}
+";
+    let v4_rep = CompileSession::from_source("v4.weyl", v4_src)
+        .run_pipeline()
+        .unwrap();
+    assert!(
+        v4_rep.symtft_analyses[0].admissible && v4_rep.symtft_analyses[0].bulk_anyon_count == 16,
+        "drinfeld(V4) must verify cleanly with 16 anyons: {:?}",
+        v4_rep.symtft_analyses[0]
+    );
+    let overflow_src = "theory Bad { carrier drinfeld_twisted(Z2, 4294967296) obj 1 }\n";
+    assert!(
+        CompileSession::from_source("overflow.weyl", overflow_src)
+            .check()
+            .has_errors(),
+        "cohomology coordinate exceeding u32 must fail parsing"
+    );
+    let huge_double = "\
+theory Huge { carrier double(Vec(Z32xZ32)) obj 1 }
+theory Bdy { obj 1 }
+transform T : Huge -> Bdy = condense {A_Vec}
+";
+    let huge_rep = CompileSession::from_source("huge.weyl", huge_double)
+        .run_pipeline()
+        .unwrap();
+    assert!(
+        !huge_rep.symtft_analyses[0].admissible
+            && huge_rep.symtft_analyses[0].detail.contains("bounded"),
+        "double(Vec(Z32xZ32)) must be rejected cleanly by size bound: {:?}",
+        huge_rep.symtft_analyses[0]
+    );
+
+    // Adversarial 21: Realization omitting condensed object `e` (mapping only `m => eta`) on
+    // `D(Z2)` electric condensation `{1, e}` must be rejected as `REALIZATION_MISMATCH`.
+    let omitted_condensed = "\
+theory Bulk {
+    carrier drinfeld(Z2)
+    obj 1, e, m, f
+}
+theory Bdy { obj 1, e, eta }
+realize Incomplete : Bulk -> Bdy {
+    obj m => eta
+}
+transform T_E : Bulk -> Bdy = condense {1, e}
+";
+    let omit_rep = CompileSession::from_source("omit_e.weyl", omitted_condensed)
+        .run_pipeline()
+        .unwrap();
+    assert!(
+        !omit_rep.symtft_analyses[0].admissible
+            && omit_rep.symtft_analyses[0].boundary_category == "REALIZATION_MISMATCH"
+            && omit_rep.symtft_analyses[0]
+                .detail
+                .contains("omits condensed"),
+        "realization omitting condensed bulk object `e` must be rejected: {:?}",
+        omit_rep.symtft_analyses[0]
+    );
+
+    // Adversarial 22: Surface lowering substitutes bound index `i` (not imaginary unit `i`) in
+    // `Σ_i i σᶻ_i`, does not double bonds on a 2-site periodic chain, and checks huge chains fast.
+    let bound_i_src = "\
+given Λ : open chain of 3 sites
+given σ : qubit on vertices(Λ)
+define H ≔ Σ_i i σᶻ_i
+";
+    let bi_chk = CompileSession::from_source("bound_i.weyl", bound_i_src).check();
+    let h_def = &bi_chk.hir.core.theories["SurfaceModel"].defs["H"];
+    let h_str = format_term(h_def, FormatStyle::Ascii);
+    assert!(
+        h_str.contains("scale(2") && h_str.contains("scale(3") && !h_str.contains("scale(i"),
+        "bound site index `i` must substitute concrete integers 1, 2, 3, not imaginary unit: `{h_str}`"
+    );
+
+    let huge_chain = "\
+given Λ : periodic chain of 1000000 sites
+given σ : qubit on vertices(Λ)
+define H ≔ Σ_i σᶻ_i
+";
+    let hc_chk = CompileSession::from_source("huge_chain.weyl", huge_chain).check();
+    assert!(!hc_chk.has_errors(), "{:?}", hc_chk.diagnostics);
+}
+
+fn outcome(source: &str) -> Result<Vec<String>, usize> {
+    CompileSession::from_source("rename.weyl", source)
+        .run_pipeline()
+        .map(|report| {
+            let derived = report
+                .core_derivations
+                .iter()
+                .map(|d| format_term(&d.result, FormatStyle::Ascii));
+            let verdicts = report
+                .symtft_analyses
+                .iter()
+                .map(|a| format!("{} {}", a.admissible, a.boundary_category));
+            derived.chain(verdicts).collect()
+        })
+        .map_err(|errors| errors.len())
+}
+
+/// DESIGN A.8.1: a name a program chooses decides nothing.
+#[test]
+fn core_semantics_do_not_depend_on_chosen_names() {
+    // Without modular data nothing can be condensed, whatever the object is called.
+    for name in ["e", "m", "x", "f", "A"] {
+        let source = format!(
+            "theory Bulk {{ obj 1, {name} }}\ntheory Bdy {{ obj 1 }}\n\
+             transform C : Bulk -> Bdy = condense {{1, {name}}}\n\
+             derive d in Bulk from id({name}) {{ transform(C) }}\n"
+        );
+        let errors = CompileSession::from_source("no_bulk.weyl", source)
+            .run_pipeline()
+            .expect_err("nothing establishes this condensation");
+        assert!(
+            errors
+                .iter()
+                .any(|d| d.message.contains("declares no bulk")),
+            "{name}: {errors:?}"
+        );
+    }
+
+    // A functor is a duality for what it does, not for what it is called.
+    let dual = |name: &str, map: &str| {
+        outcome(&format!(
+            "theory Bulk {{ carrier drinfeld(Z2) obj 1, e, m, f }}\n\
+             realize {name} : Bulk -> Bulk {{\n{map}}}\n\
+             transform T : Bulk -> Bulk = dual {name}\n"
+        ))
+    };
+    let (identity, swap) = ("obj e => e\nobj m => m\n", "obj e => m\nobj m => e\n");
+    let (none, exchange) = (dual("phi", identity), dual("phi", swap));
+    assert!(none.as_ref().unwrap()[0].starts_with("false"), "{none:?}");
+    assert!(
+        exchange.as_ref().unwrap()[0].contains("Kramers-Wannier"),
+        "{exchange:?}"
+    );
+    for name in ["em", "EM", "kw", "gauging"] {
+        assert_eq!(dual(name, identity), none, "{name}");
+        assert_eq!(dual(name, swap), exchange, "{name}");
+    }
+
+    // A generator is a Pauli operator because it is declared to be one.
+    let square = |name: &str, algebra: &str| {
+        outcome(&format!(
+            "theory T {{\n    obj Q\n    gen {name} : Q -> Q {algebra}\n    \
+             derive d from {name} ; {name} {{ normalize(canonical) }}\n}}\n"
+        ))
+        .unwrap()
+    };
+    for name in ["sigma.x", "sigma_x", "P"] {
+        assert_eq!(square(name, "pauli(s, x)"), ["id(Q)"]);
+        assert_ne!(square(name, "Hermitian"), ["id(Q)"], "{name}");
+    }
+}
+
+/// The same bulk written in different ways is the same bulk, and whether it is abelian is
+/// read off its anyons.
+#[test]
+fn bulks_have_one_representation() {
+    let condense = |carrier: &str| {
+        outcome(&format!(
+            "theory Bulk {{ carrier {carrier} obj 1 }}\ntheory Bdy {{ obj 1 }}\n\
+             transform C : Bulk -> Bdy = condense {{A_Vec}}\n\
+             derive d in Bulk from id(1) {{ transform(C) }}\n"
+        ))
+    };
+    let klein = condense("drinfeld(Z2xZ2)");
+    assert_eq!(klein.as_ref().unwrap()[0], "id(I)");
+    for same in [
+        "drinfeld(V4)",
+        "double(Vec(V4))",
+        "drinfeld_twisted(Z2xZ2, 0, 0, 0)",
+    ] {
+        assert_eq!(condense(same), klein, "{same}");
+    }
+    assert_eq!(
+        condense("drinfeld(Z4)").unwrap()[0],
+        condense("double(Vec(Z4))").unwrap()[0]
+    );
+    // The generators of D(S3) do not determine the images of its two-dimensional anyons.
+    assert!(condense("drinfeld(S3)").is_err());
+    assert_eq!(condense("double(Rep(S3))"), condense("drinfeld(S3)"));
+}
+
+#[test]
+fn fusion_carrier_normalizes_loops_and_diagrams() {
+    let loops = "\
+given C : fusion category Vec(Z4)
+derive cube in SurfaceModel from O_g1 ; O_g1 ; O_g1 { normalize(fusion) }
+derive adjoint in SurfaceModel from adj(O_g1) ; O_g2 { normalize(fusion) }
+";
+    assert_eq!(outcome(loops).unwrap(), ["O_g3", "O_g1"]);
+    let ising = "\
+given C : fusion category Ising
+derive square in SurfaceModel from O_sigma ; O_sigma { normalize(fusion) }
+";
+    let square = outcome(ising).unwrap();
+    assert!(
+        square[0].contains("id(Hilbert)") && square[0].contains("O_psi"),
+        "{square:?}"
+    );
+    let diagram = "\
+theory Ising {
+    carrier fusion(Ising)
+    obj 1, sigma, psi
+    gen p : psi * psi -> I
+    derive bubble from adj(p) ; p { normalize(fusion) }
+}
+";
+    assert_eq!(outcome(diagram).unwrap(), ["id(I)"]);
+    let unknown = "theory T { obj X derive d from id(X) { normalize(nope) } }\n";
+    let checked = CompileSession::from_source("nope.weyl", unknown).check();
+    assert!(
+        checked
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("`monoidal`, `canonical`, `fusion`")),
+        "{:?}",
+        checked.diagnostics
+    );
+}
+
+#[test]
+fn lean_audits_the_five_bulks_and_distinguishes_proved_obstructions() {
+    if let Some(reason) = weyl_lean::lean::LeanProject::discover().unavailable() {
+        eprintln!("skipped: {reason}");
+        return;
+    }
+    let obstructions = [
+        "DS_Obstructed",
+        "DS_NoEM",
+        "S3_FermionObs",
+        "Fib_ChiralObs",
+        "Ising_FermObs",
+    ];
+    let positives = CLOSED_LOOP_SRC
+        .lines()
+        .filter(|line| {
+            let mut words = line.split_whitespace();
+            words.next() != Some("transform")
+                || !words
+                    .next()
+                    .is_some_and(|name| obstructions.contains(&name))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    for (source, count, verdict) in [
+        (CLOSED_LOOP_SRC, 14, "failed"),
+        (positives.as_str(), 9, "pass"),
+    ] {
+        let session = CompileSession::from_source("examples/symtft_closed_loop.weyl", source);
+        let report = session
+            .run_pipeline()
+            .and_then(PipelineReport::checked_by_lean)
+            .unwrap_or_else(|d| panic!("{}", session.render_diagnostics(&d)));
+        assert_eq!(report.symtft_analyses.len(), count);
+        for analysis in &report.symtft_analyses {
+            assert!(analysis.lean.is_complete(), "{analysis:?}");
+            assert_eq!(
+                !analysis.admissible,
+                obstructions.contains(&analysis.transform.as_str()),
+                "{analysis:?}"
+            );
+        }
+        assert_eq!(report.core_derivations.len(), 1);
+        let trace = &report.core_derivations[0];
+        assert!(trace.lean.is_complete(), "{:?}", trace.lean);
+        assert_eq!(
+            report.verification(),
+            verdict,
+            "{:?}",
+            report.realization_lean
+        );
+    }
+}
+
+#[test]
+fn lean_evaluates_the_modular_data_behind_symtft_analyses() {
+    if let Some(reason) = weyl_lean::lean::LeanProject::discover().unavailable() {
+        eprintln!("skipped: {reason}");
+        return;
+    }
+    let source = "
+theory Toric {
+    carrier drinfeld(Z2)
+    obj 1, e, m, f
+}
+theory Vec_Z2 {
+    obj 1, g
+}
+transform Good : Toric -> Vec_Z2 := condense { 1, e }
+transform Fermion : Toric -> Vec_Z2 := condense { 1, f }
+transform Swap : Toric -> Toric := dual
+theory Bare {
+    obj 1, e
+}
+transform Unfounded : Bare -> Vec_Z2 := condense { 1, e }
+";
+    let session = CompileSession::from_source("symtft-lean.weyl", source);
+    let report = session
+        .run_pipeline()
+        .and_then(PipelineReport::checked_by_lean)
+        .unwrap_or_else(|d| panic!("{}", session.render_diagnostics(&d)));
+    let lean = |name: &str| {
+        let found = report.symtft_analyses.iter().find(|a| a.transform == name);
+        &found.unwrap().lean
+    };
+    for (name, statement) in [
+        ("Good", "boundary fusion ring"),
+        ("Fermion", "violate a Lagrangian condition"),
+        ("Swap", "fixes S and T"),
+    ] {
+        let check = lean(name);
+        assert!(
+            check.proved.iter().any(|p| p.contains(statement)),
+            "{name}: {check:?}"
+        );
+        assert!(check.is_complete(), "{name}: {check:?}");
+        assert!(
+            check
+                .proved
+                .iter()
+                .any(|p| p.contains("categorical traces")),
+            "{check:?}"
+        );
+    }
+    for (name, statement) in [
+        ("Good", "connected separable"),
+        ("Good", "right modules over the subgroup algebra"),
+        ("Fermion", "no Lagrangian algebra"),
+        ("Swap", "a braided autoequivalence"),
+        ("Swap", "transports the listed boundary algebra"),
+    ] {
+        let check = lean(name);
+        assert!(
+            check.proved.iter().any(|p| p.contains(statement)),
+            "{name}: {check:?}"
+        );
+    }
+    assert!(
+        lean("Good")
+            .proved
+            .iter()
+            .any(|s| s.contains("translation orbits"))
+    );
+    assert!(
+        lean("Swap")
+            .proved
+            .iter()
+            .any(|s| s.contains("braided tensor symmetry"))
+    );
+    assert!(lean("Unfounded").proved.is_empty());
+    assert_ne!(report.verification(), "pass");
+
+    // Data Weyl got wrong are refuted, not recorded.
+    let mut forged = session.run_pipeline().unwrap();
+    for (_, claim) in &mut forged.symtft_instances[0].claims {
+        if let weyl_topo::condensation::ModularClaim::Lagrangian(algebra) = claim {
+            algebra.multiplicities.reverse();
+        }
+    }
+    let refused = forged.checked_by_lean().unwrap_err();
+    assert!(
+        refused[0].message.contains("Lean refutes"),
+        "{:?}",
+        refused[0]
+    );
+}
+
+#[test]
+fn a_duality_beyond_the_search_is_undetermined() {
+    // D(Z2³) has electric-magnetic dualities, and rank 64 is beyond the search for them.
+    let source = "\
+theory Bulk { carrier double(Vec(Z2xZ2xZ2)) obj 1 }
+transform T : Bulk -> Bulk = dual
+";
+    let report = CompileSession::from_source("skipped-search.weyl", source)
+        .run_pipeline()
+        .unwrap();
+    let analysis = &report.symtft_analyses[0];
+    assert!(
+        analysis.undetermined && !analysis.admissible,
+        "{analysis:?}"
+    );
+    assert!(analysis.detail.contains("bounded"), "{analysis:?}");
+    assert_eq!(report.verification(), "inconclusive");
 }

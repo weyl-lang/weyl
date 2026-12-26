@@ -10,6 +10,7 @@ use weyl_canonical::{PauliAxis, Phase};
 use weyl_group::{AnyonId, AnyonSubgroup, AnyonTheory};
 use weyl_syntax::{ClaimCause, ClaimDecision, ClaimFailure, DiagCode, Diagnostic, Span};
 
+use crate::f2::{BitVecRow, f2_nullspace};
 use crate::traits::{ChargeTheory, GradingGroup, PauliGrading, SiteRef, TopoTheory};
 use crate::ty::{
     AnyonCharge, ChargeSet, GradeSet, NonUniqueFusion, OpTy, PauliGrade, RegionClassId,
@@ -238,60 +239,16 @@ pub fn syndrome_hits(
         return Vec::new();
     }
 
-    // Shift `g` factors into patch coordinates centered at `(0, y_rep)`.
-    let g_abs: BTreeMap<(i64, i64, SmolStr), PauliAxis> = g
-        .factors
-        .iter()
-        .map(|((off, sub), &ax)| {
-            (
-                (
-                    i64::from(off.0[0]),
-                    i64::from(off.0[1]) + i64::from(y_rep),
-                    sub.clone(),
-                ),
-                ax,
-            )
-        })
-        .collect();
-
     let mut hits: Vec<(SmolStr, AnyonId)> = Vec::new();
     for fam in &catalog.families {
         for y_inst in fam.y_domain.y_rows(catalog.ref_height_w) {
             let Some(tmpl) = catalog.template_for_y(fam, y_inst) else {
                 continue;
             };
-            // Find candidate horizontal shifts `sx` where `tmpl` overlaps `g_abs`.
-            let mut candidate_sx = BTreeSet::new();
-            for (tx, ty, t_sub) in tmpl
-                .factors
-                .keys()
-                .map(|(o, s)| (i64::from(o.0[0]), i64::from(o.0[1]), s))
-            {
-                let target_y = i64::from(y_inst) + ty;
-                for (gx, gy, g_sub) in g_abs.keys() {
-                    if *gy == target_y && g_sub == t_sub {
-                        candidate_sx.insert(*gx - tx);
-                    }
-                }
-            }
-            for sx in candidate_sx {
-                let mut anticomm = 0u32;
-                for ((off, t_sub), &t_ax) in &tmpl.factors {
-                    let key = (
-                        sx + i64::from(off.0[0]),
-                        i64::from(y_inst) + i64::from(off.0[1]),
-                        t_sub.clone(),
-                    );
-                    if let Some(&g_ax) = g_abs.get(&key)
-                        && g_ax != t_ax
-                    {
-                        anticomm += 1;
-                    }
-                }
-                if anticomm % 2 == 1 {
-                    let pos = SmolStr::new(format!("{}@({sx},{y_inst})", fam.family));
-                    hits.push((pos, fam.excitation));
-                }
+            let dy = i64::from(y_inst) - i64::from(y_rep);
+            for (sx, _) in PauliGrading::anticommuting_shifts(g, tmpl, Some(dy)) {
+                let pos = SmolStr::new(format!("{}@({sx},{y_inst})", fam.family));
+                hits.push((pos, fam.excitation));
             }
         }
     }
@@ -713,7 +670,18 @@ pub struct CondensationClaim<'a, T> {
 
 impl<'a, T: TopoTheory> CondensationClaim<'a, T> {
     pub fn new(theory: &'a T, declared: &'a AnyonSubgroup, span: Span) -> Result<Self, Diagnostic> {
-        theory.verify_lagrangian(declared, span)?;
+        Self::checked_by(theory, declared, span, T::verify_lagrangian)
+    }
+
+    /// Bind a trusted host verifier to exactly the theory and subgroup used in T-Bdy.
+    /// Equality with the derived subgroup transfers this check to the output.
+    pub fn checked_by(
+        theory: &'a T,
+        declared: &'a AnyonSubgroup,
+        span: Span,
+        verify: impl FnOnce(&T, &AnyonSubgroup, Span) -> Result<(), Diagnostic>,
+    ) -> Result<Self, Diagnostic> {
+        verify(theory, declared, span)?;
         Ok(Self {
             theory,
             declared,
@@ -819,15 +787,7 @@ pub fn verify_boundary_condensation<T: TopoTheory>(
                     }
                     let qy = qy_i64 as i32;
                     let key = (qx, qy, sub.clone());
-                    if let Some(prev) = map.get(&key).copied() {
-                        if let Some(prod) = prev.mul(ax).1 {
-                            map.insert(key, prod);
-                        } else {
-                            map.remove(&key);
-                        }
-                    } else {
-                        map.insert(key, ax);
-                    }
+                    PauliGrading::multiply_axis(&mut map, key, ax);
                 }
                 if !map.is_empty() {
                     instantiated
@@ -853,7 +813,7 @@ pub fn verify_boundary_condensation<T: TopoTheory>(
     // 2. Check pairwise commutativity of all active stabilizers on the full patch.
     for i in 0..instantiated.len() {
         for j in (i + 1)..instantiated.len() {
-            if !patch_commutes(&instantiated[i].1, &instantiated[j].1) {
+            if !PauliGrading::commutes(&instantiated[i].1, &instantiated[j].1) {
                 return Err(vec![
                     Diagnostic::error(
                         DiagCode::E0311,
@@ -964,7 +924,7 @@ pub fn verify_boundary_condensation<T: TopoTheory>(
     }
 
     // 6. Solve ker(H_zero) over F_2.
-    let kernel_basis = f2_nullspace(&h_zero_rows, n_bits);
+    let kernel_basis = f2_nullspace(h_zero_rows, n_bits);
 
     // 7. Project kernel basis onto anchor syndrome space -> generate subgroup L_derived.
     let anchor_duals: Vec<(BitVecRow, AnyonId)> = anchors
@@ -999,22 +959,8 @@ pub fn verify_boundary_condensation<T: TopoTheory>(
     }
 
     // Close generators under fusion to obtain subgroup L_derived.
-    let mut subgroup = generators;
-    loop {
-        let snapshot: Vec<AnyonId> = subgroup.iter().copied().collect();
-        let before = subgroup.len();
-        for &a in &snapshot {
-            for &b in &snapshot {
-                if let Some(ab) = theory.fuse(a, b).unique() {
-                    subgroup.insert(ab);
-                }
-            }
-        }
-        if subgroup.len() == before {
-            break;
-        }
-    }
-    let l_derived = AnyonSubgroup::new(subgroup.into_iter().collect());
+    let generators: Vec<_> = generators.into_iter().collect();
+    let l_derived = AnyonSubgroup::generated_by(theory, AnyonId(0), &generators);
 
     // 8. Verify L_derived is Lagrangian (catches gapless / underconstrained boundaries with E0360).
     if l_derived != *declared
@@ -1203,64 +1149,6 @@ pub fn check_boundary_charge_absorption<T: AnyonTheory>(
     Ok(())
 }
 
-// =============================================================================
-// Self-contained F_2 symplectic bit-vector & RREF nullspace engine
-// =============================================================================
-
-fn patch_commutes(a: &PatchPauli, b: &PatchPauli) -> bool {
-    let mut anticomm = 0u32;
-    for (site, &ax_a) in a {
-        if let Some(&ax_b) = b.get(site)
-            && ax_a != ax_b
-        {
-            anticomm += 1;
-        }
-    }
-    anticomm.is_multiple_of(2)
-}
-
-#[derive(Debug, Clone)]
-struct BitVecRow {
-    words: Vec<u64>,
-}
-
-impl BitVecRow {
-    fn zeros(n_bits: usize) -> Self {
-        let n_words = n_bits.div_ceil(64).max(1);
-        Self {
-            words: vec![0u64; n_words],
-        }
-    }
-
-    #[inline]
-    fn get(&self, bit: usize) -> u8 {
-        ((self.words[bit >> 6] >> (bit & 63)) & 1) as u8
-    }
-
-    #[inline]
-    fn set(&mut self, bit: usize) {
-        self.words[bit >> 6] |= 1u64 << (bit & 63);
-    }
-
-    fn xor_assign(&mut self, other: &Self) {
-        for (a, &b) in self.words.iter_mut().zip(&other.words) {
-            *a ^= b;
-        }
-    }
-
-    fn is_zero(&self) -> bool {
-        self.words.iter().all(|&w| w == 0)
-    }
-
-    fn dot_mod2(&self, other: &Self) -> u8 {
-        let mut parity = 0u32;
-        for (&a, &b) in self.words.iter().zip(&other.words) {
-            parity ^= (a & b).count_ones() & 1;
-        }
-        parity as u8
-    }
-}
-
 /// Encode stabilizer `st` as its $2n$-bit symplectic dual row `[z_0..z_{n-1} | x_0..x_{n-1}]`
 /// so that `dot_mod2(v, dual(S)) = ω(v, S)`.
 fn encode_symplectic_dual(
@@ -1288,53 +1176,6 @@ fn encode_symplectic_dual(
         }
     }
     row
-}
-
-/// Compute an exact basis of $\ker(H) \subseteq \mathbb{F}_2^{n_{\text{bits}}}$ via $\mathbb{F}_2$ RREF.
-fn f2_nullspace(rows: &[BitVecRow], n_bits: usize) -> Vec<BitVecRow> {
-    let mut mat = rows.to_vec();
-    let mut pivots: Vec<(usize, usize)> = Vec::new(); // (row_idx, pivot_col)
-    let mut r = 0usize;
-
-    for col in 0..n_bits {
-        if r >= mat.len() {
-            break;
-        }
-        let Some(piv_rel) = (r..mat.len()).find(|&rr| mat[rr].get(col) == 1) else {
-            continue;
-        };
-        mat.swap(r, piv_rel);
-        let piv_row = mat[r].clone();
-        for (rr, row) in mat.iter_mut().enumerate() {
-            if rr != r && row.get(col) == 1 {
-                row.xor_assign(&piv_row);
-            }
-        }
-        pivots.push((r, col));
-        r += 1;
-    }
-
-    let mut is_pivot_col = vec![false; n_bits];
-    for &(_, c) in &pivots {
-        is_pivot_col[c] = true;
-    }
-
-    let mut basis = Vec::new();
-    // The index addresses the pivot table and the bit columns.
-    for (free_col, &is_pivot) in is_pivot_col.iter().enumerate() {
-        if is_pivot {
-            continue;
-        }
-        let mut v = BitVecRow::zeros(n_bits);
-        v.set(free_col);
-        for &(row_idx, piv_col) in &pivots {
-            if mat[row_idx].get(free_col) == 1 {
-                v.set(piv_col);
-            }
-        }
-        basis.push(v);
-    }
-    basis
 }
 
 #[cfg(test)]

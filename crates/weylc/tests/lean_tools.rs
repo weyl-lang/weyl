@@ -327,9 +327,62 @@ fn lean_elaborates_exact_model_data() {
         let checked = weylc::CompileSession::from_file(&path).unwrap().check();
         let source = weylc::model_data::lean(&checked)
             .unwrap_or_else(|e| panic!("{file}: {e} {:?}", checked.diagnostics));
+        let mut imports = std::collections::BTreeSet::new();
+        for line in source.lines().filter(|s| s.starts_with("import ")) {
+            assert!(imports.insert(line), "{file}: duplicate {line}");
+        }
+        match file {
+            "string_net_peps_mpo" => {
+                assert!(imports.contains("import WeylLib.RibbonCheck"));
+                assert!(imports.contains("import WeylLib.Ribbon"));
+                assert!(!imports.contains("import WeylLib.TwistedBoundaryTrace"));
+            }
+            "double_semion_czx" => {
+                assert!(source.contains("def exponents"));
+                assert!(imports.contains("import WeylLib.Ribbon"));
+            }
+            "quantum_double_boundary" => {
+                assert!(imports.contains("import WeylLib.GaugeCylinder"));
+                assert!(source.contains("namespace GaugeProof"));
+                assert!(source.contains("def statement"));
+                assert!(source.contains("open WeylLib"));
+            }
+            "fibonacci_string_net" => assert!(source.contains("def dimensions")),
+            _ => unreachable!(),
+        }
         if lean_available() {
             let out = project.run(&source).unwrap();
             assert!(out.success, "{file}: {:?}", out.first_error());
+        }
+    }
+}
+
+#[test]
+fn core_export_keeps_each_proof_in_its_own_namespace() {
+    let source = format!(
+        "{}\n{}",
+        include_str!("../../../examples/core_fibonacci_derivation.weyl"),
+        "theory Bulk { carrier drinfeld(Z2) obj 1, e, m, f }
+         theory Boundary { obj 1, g }
+         transform Electric : Bulk -> Boundary := condense { 1, e }
+         transform EM : Bulk -> Bulk := dual"
+    );
+    let checked = weylc::CompileSession::from_source("mixed.weyl", source).check();
+    let file = weylc::model_data::lean(&checked)
+        .unwrap_or_else(|e| panic!("{e}: {:?}", checked.diagnostics));
+    assert_eq!(file.matches("theorem WeylCore.Audit.derive").count(), 4);
+    assert!(file.contains("theorem cyclicDouble"));
+    assert!(file.contains("theorem transportAlgebras"));
+    assert!(file.contains("Plane.splits"));
+    if lean_available() {
+        let output = weyl_lean::lean::LeanProject::discover().run(&file).unwrap();
+        assert!(output.success, "{:?}", output.first_error());
+        for i in 0..4 {
+            assert!(
+                output
+                    .axioms_of(&format!("WeylModel.Trace{i}.WeylCore.Audit.derive0"))
+                    .is_some()
+            );
         }
     }
 }

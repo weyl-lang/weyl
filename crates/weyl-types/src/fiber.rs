@@ -533,6 +533,22 @@ impl SpinGroup {
         })
     }
 
+    /// On a time-reversal invariant carrier the antilinear element g acts by
+    /// g Θ⁻¹. Otherwise conjugation prevents these component tests from certifying it.
+    fn fixes_carrier(
+        &self,
+        time_reversal_fixed: bool,
+        fixed: impl Fn(SpinGroupElem) -> bool,
+    ) -> bool {
+        self.elements
+            .iter()
+            .all(|&g| match (g.antilinear, time_reversal_fixed) {
+                (false, _) => fixed(g),
+                (true, true) => fixed(g.compose(&SpinGroupElem::time_reversal())),
+                (true, false) => false,
+            })
+    }
+
     /// Whether every element fixes the Cartesian axis `axis` (0, 1, 2 for x, y, z) of a
     /// `slot` index: then the component along it is mapped to itself, a decision the
     /// group average over whole tensors cannot make. An antilinear element also
@@ -551,13 +567,7 @@ impl SpinGroup {
             (_, 1) => [0, 1, 0],
             _ => [0, 0, 1],
         };
-        self.elements.iter().all(|g| {
-            // On an operator time reversal fixes, `g` acts as its unitary part `g Θ⁻¹`.
-            let g = match (g.antilinear, time_reversal_fixed) {
-                (false, _) => *g,
-                (true, true) => g.compose(&SpinGroupElem::time_reversal()),
-                (true, false) => return false,
-            };
+        self.fixes_carrier(time_reversal_fixed, |g| {
             let m = slot.matrix(&g);
             (0..3).all(|r| (0..3).map(|c| i64::from(m[r][c]) * v[c]).sum::<i64>() == v[r])
         })
@@ -569,12 +579,7 @@ impl SpinGroup {
     /// holds wherever the components sit. Antilinear elements are judged as in
     /// [`Self::fixes_axis`].
     pub fn fixes_spin_monomial(&self, axes: &[u8], time_reversal_fixed: bool) -> bool {
-        self.elements.iter().all(|g| {
-            let g = match (g.antilinear, time_reversal_fixed) {
-                (false, _) => *g,
-                (true, true) => g.compose(&SpinGroupElem::time_reversal()),
-                (true, false) => return false,
-            };
+        self.fixes_carrier(time_reversal_fixed, |g| {
             if g.space != IDENTITY {
                 return false;
             }
@@ -637,14 +642,7 @@ impl SpinGroup {
     /// Whether every element fixes a spatial pseudoscalar (`det(space) = +1`); antilinear
     /// elements are judged as in [`Self::fixes_axis`].
     pub fn fixes_pseudoscalar(&self, time_reversal_fixed: bool) -> bool {
-        self.elements.iter().all(|g| {
-            let g = match (g.antilinear, time_reversal_fixed) {
-                (false, _) => *g,
-                (true, true) => g.compose(&SpinGroupElem::time_reversal()),
-                (true, false) => return false,
-            };
-            mat_det(&g.space) == 1
-        })
+        self.fixes_carrier(time_reversal_fixed, |g| mat_det(&g.space) == 1)
     }
 
     /// `T-Select`: whether symmetry forces the combination `Σ c_I T_I` of components of
@@ -1137,6 +1135,24 @@ mod tests {
             "[E ‖ mmm], [C₂⊥ ‖ C₄z], [𝒯_s C₂⊥ ‖ 𝒯_r], spin rotations about z",
         )
         .unwrap()
+    }
+
+    #[test]
+    fn antilinear_component_tests_use_the_same_carrier_action() {
+        let group = SpinGroup::from_generators(
+            "Θ C₂x",
+            Basis::Cartesian,
+            Basis::Cartesian,
+            &[SpinGroupElem::new(mat_neg(&C2X), IDENTITY, true)],
+        )
+        .unwrap();
+        for fixed in [false, true] {
+            assert_eq!(group.fixes_axis(Slot::Spin, 0, fixed), fixed);
+            assert_eq!(group.fixes_spin_monomial(&[1, 2], fixed), fixed);
+            assert_eq!(group.fixes_pseudoscalar(fixed), fixed);
+            assert!(!group.fixes_axis(Slot::Spin, 2, fixed));
+            assert!(!group.fixes_spin_monomial(&[1], fixed));
+        }
     }
 
     #[test]

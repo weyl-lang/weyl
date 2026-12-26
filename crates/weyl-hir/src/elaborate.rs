@@ -111,6 +111,10 @@ pub struct Host {
     /// Optional exact equational prover for verifying strict Core realizations preserve
     /// source relations in the target theory.
     pub prove_core_equiv: CoreEquivProver,
+    /// Normalizers `normalize(…)` may name besides those of `weyl-core`.
+    pub core_carriers: weyl_core::HostCarriers<'static>,
+    /// The closed MPO symmetry loops of a fusion category, or why it cannot be built.
+    pub mpo_loops: fn(&weyl_types::FusionCat) -> Result<Vec<weyl_core::MpoLoop>, String>,
 }
 
 impl Default for Host {
@@ -128,6 +132,8 @@ impl Default for Host {
                 ))
             },
             prove_core_equiv: |_, _, _, _| false,
+            core_carriers: &[],
+            mpo_loops: |_| Ok(Vec::new()),
         }
     }
 }
@@ -162,7 +168,7 @@ pub(crate) fn elaborate_incremental(
         file,
         &mut result.module,
         &mut result.diagnostics,
-        &host.prove_core_equiv,
+        &host,
     );
     if let Some(g) = graph {
         match &expansion {

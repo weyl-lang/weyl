@@ -9,7 +9,13 @@ use weyl_topo::{ExactTensor, GInjectivePeps, LuCircuit, MatrixUnitOp};
 
 type Column = BTreeMap<usize, (Sum, Sum)>;
 
-fn verify(cert: &Coordinates, n: u32) -> Result<(), String> {
+pub fn verify(cert: &Coordinates, n: u32) -> Result<(), String> {
+    let (source, names) = contraction_source(cert, n)?;
+    LeanProject::discover().certify(&source, &names)
+}
+
+/// Standalone source shared by kernel verification and model export.
+pub fn contraction_source(cert: &Coordinates, n: u32) -> Result<(String, Vec<String>), String> {
     let mut source = String::from(
         "import WeylLib.RibbonCheck\nopen RibbonCheck\nset_option maxHeartbeats 8000000\nset_option maxRecDepth 8192\n",
     );
@@ -85,7 +91,64 @@ fn verify(cert: &Coordinates, n: u32) -> Result<(), String> {
             &format!("contractions phi.length rows{i}"),
         );
     }
-    LeanProject::discover().certify(&source, &names)
+    Ok((source, names))
+}
+
+/// Complex realization shared by cyclic, character and chiral certificates.
+pub(crate) fn complex_field(source: &mut String, n: u32) {
+    let phi = weyl_num::cyclotomic_polynomial(n);
+    writeln!(
+        source,
+        r#"abbrev K := ℂ
+def z : K := Complex.exp (2 * Real.pi * Complex.I / {n})
+def phi : RibbonCheck.Value := {:?}
+theorem relation : Scalar.eval z phi + z ^ phi.length = 0 := by
+  have h : IsPrimitiveRoot z {n} := Complex.isPrimitiveRoot_exp {n} (by decide)"#,
+        &phi[..phi.len() - 1]
+    )
+    .unwrap();
+    cyclotomic_relation(source, n);
+}
+
+/// Prove the defining relation from primitivity in the emitter's field K.
+fn cyclotomic_relation(source: &mut String, n: u32) {
+    let mut nonzero = "(one_ne_zero : (1 : K) ≠ 0)".to_string();
+    let mut product = "(1 : K)".to_string();
+    let polynomial = |d| {
+        weyl_num::cyclotomic_polynomial(d)
+            .iter()
+            .rev()
+            .fold("0".to_owned(), |s, c| format!("({c} + z * {s})"))
+    };
+    for d in (1..n).filter(|d| n.is_multiple_of(*d)) {
+        let poly = polynomial(d);
+        writeln!(source,"  have nz{d} : ({poly} : K) ≠ 0 := by\n    intro bad\n    apply (show ¬ {n} ∣ {d} by decide)\n    rw [← h.pow_eq_one_iff_dvd]\n    linear_combination ({} : K) * bad", (1..d).filter(|e| d.is_multiple_of(*e)).map(polynomial).fold("1".to_string(),|x,y|format!("{x} * {y}"))).unwrap();
+        nonzero = format!("(mul_ne_zero {nonzero} nz{d})");
+        product = format!("({product} * {poly})");
+    }
+    writeln!(source,r#"  apply (mul_eq_zero.mp (show (Scalar.eval z phi + z ^ phi.length) * {product} = 0 from ?_)).resolve_right {nonzero}
+  simp only [phi, Scalar.eval, List.length_cons, List.length_nil, Rat.cast_neg, Rat.cast_zero, Rat.cast_one, Rat.cast_ofNat]
+  linear_combination h.pow_eq_one
+"#).unwrap();
+}
+
+pub(crate) fn action_cells(
+    module: &weyl_topo::double_fusion::Module,
+    n: u32,
+    encode: impl Fn(&Cyclotomic) -> String,
+) -> Vec<String> {
+    let d = module.dim;
+    let mut cells = Vec::new();
+    for g in &module.action {
+        for col in g {
+            let mut dense = vec![encode(&Cyclotomic::zero(n)); d];
+            for (row, x) in col {
+                dense[*row] = encode(x);
+            }
+            cells.extend(dense);
+        }
+    }
+    cells
 }
 
 fn representations(group: &weyl_group::FinGroup, w: &FusionWitness) -> Result<(), String> {
@@ -108,42 +171,22 @@ theorem relation : Scalar.eval z phi + z ^ phi.length = 0 := by
 "#,
         &phi[..phi.len() - 1]
     );
-    let mut nonzero = "(one_ne_zero : (1 : K) ≠ 0)".to_string();
-    let mut product = "(1 : K)".to_string();
-    let polynomial = |d| {
-        weyl_num::cyclotomic_polynomial(d)
-            .iter()
-            .rev()
-            .fold("0".to_owned(), |s, c| format!("({c} + z * {s})"))
-    };
-    for d in (1..n).filter(|d| n.is_multiple_of(*d)) {
-        let poly = polynomial(d);
-        writeln!(source,"  have nz{d} : ({poly} : K) ≠ 0 := by\n    intro bad\n    apply (show ¬ {n} ∣ {d} by decide)\n    rw [← h.pow_eq_one_iff_dvd]\n    linear_combination ({} : K) * bad", (1..d).filter(|e| d.is_multiple_of(*e)).map(polynomial).fold("1".to_string(),|x,y|format!("{x} * {y}"))).unwrap();
-        nonzero = format!("(mul_ne_zero {nonzero} nz{d})");
-        product = format!("({product} * {poly})");
-    }
-    writeln!(source,r#"  apply (mul_eq_zero.mp (show (Scalar.eval z phi + z ^ phi.length) * {product} = 0 from ?_)).resolve_right {nonzero}
-  simp only [phi, Scalar.eval, List.length_cons, List.length_nil, Rat.cast_neg, Rat.cast_zero, Rat.cast_one, Rat.cast_ofNat]
-  linear_combination h.pow_eq_one
-abbrev Label := Fin {size}
+    cyclotomic_relation(&mut source, n);
+    writeln!(
+        source,
+        r#"abbrev Label := Fin {size}
 def op : Label → Label → Label := fun x y => (#{:?} : Array Label)[x.val * {size} + y.val]!
 def rev : Label → Label := fun x => (#{:?} : Array Label)[x.val]!
 local instance : Group Label := @Group.ofLeftAxioms Label ⟨op⟩ ⟨rev⟩ ⟨0⟩
   (by decide +kernel) (by decide +kernel) (by decide +kernel)
-"#, group.mul,group.inv).unwrap();
+"#,
+        group.mul, group.inv
+    )
+    .unwrap();
     let mut names = Vec::new();
     for (i, module) in w.modules.iter().enumerate() {
         let d = module.dim;
-        let mut cells = Vec::new();
-        for g in &module.action {
-            for col in g {
-                let mut dense = vec![value(&Cyclotomic::zero(n)); d];
-                for (row, x) in col {
-                    dense[*row] = value(x);
-                }
-                cells.extend(dense);
-            }
-        }
+        let cells = action_cells(module, n, value);
         writeln!(
             source,
             r#"def entries{i} : Array Value := #[{}]
@@ -310,32 +353,27 @@ pub fn coherence(data: &weyl_topo::FusionData) -> Result<(), String> {
 pub struct Contractions(BTreeMap<u32, Coordinates>);
 
 impl Contractions {
+    pub fn files(&self) -> impl Iterator<Item = Result<(String, Vec<String>), String>> + '_ {
+        self.0
+            .iter()
+            .filter(|(_, cert)| !cert.equations().is_empty())
+            .map(|(&n, cert)| contraction_source(cert, n))
+    }
+
     pub fn verify(&self) -> Result<(), String> {
-        for (&n, cert) in &self.0 {
-            if !cert.equations().is_empty() {
-                verify(cert, n)?;
-            }
+        let project = LeanProject::discover();
+        for file in self.files() {
+            let (source, names) = file?;
+            project.certify(&source, &names)?;
         }
         Ok(())
     }
 
     pub fn multiplication(&mut self, a: &MatrixUnitOp, b: &MatrixUnitOp, rhs: &[&MatrixUnitOp]) {
-        let sites = [a, b]
-            .into_iter()
-            .chain(rhs.iter().copied())
-            .flat_map(MatrixUnitOp::sites)
-            .copied()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        let cert = self.0.entry(a.order()).or_default();
-        let left = cert.entries(a, &sites);
-        let right = cert.entries(b, &sites);
-        let sum = rhs
-            .iter()
-            .map(|op| cert.entries(op, &sites))
-            .collect::<Vec<_>>();
-        cert.product(&left, &right, &sum);
+        self.0
+            .entry(a.order())
+            .or_default()
+            .multiplication(a, b, rhs);
     }
 
     pub fn group_action(&mut self, group: &weyl_group::FinGroup, family: &[MatrixUnitOp]) {
@@ -382,47 +420,7 @@ impl Contractions {
         &mut self,
         n: u32,
     ) -> impl FnMut(weyl_topo::string_net::ContractionStep<'_>) + '_ {
-        use weyl_topo::string_net::ContractionStep;
-        let mut rows = BTreeMap::<Vec<u32>, (Sum, Sum)>::new();
-        let mut diagonal = BTreeMap::<usize, i64>::new();
-        move |step| match step {
-            ContractionStep::Projectors(blocks) => {
-                for p in blocks.sectors.values() {
-                    self.multiplication(p, p, &[p]);
-                }
-            }
-            ContractionStep::Product(key, a, b) => {
-                let cert = self.0.entry(n).or_default();
-                rows.entry(key.to_vec())
-                    .or_default()
-                    .0
-                    .push(vec![cert.symbol(a), cert.symbol(b)]);
-            }
-            ContractionStep::Column(values) => {
-                let cert = self.0.entry(n).or_default();
-                for (key, v) in values {
-                    rows.entry(key.clone())
-                        .or_default()
-                        .1
-                        .push(vec![cert.symbol(v)]);
-                }
-                cert.record(std::mem::take(&mut rows));
-            }
-            ContractionStep::Diagonal(c) => {
-                *diagonal
-                    .entry(self.0.entry(n).or_default().symbol(c))
-                    .or_default() += 1;
-            }
-            ContractionStep::Trace(c) => {
-                let cert = self.0.entry(n).or_default();
-                let lhs = diagonal
-                    .iter()
-                    .map(|(&v, &k)| vec![v, cert.symbol(&Cyclotomic::from_i64(n, k))])
-                    .collect();
-                let rhs = vec![vec![cert.symbol(c)]];
-                cert.record(BTreeMap::from([((), (lhs, rhs))]));
-            }
-        }
+        self.0.entry(n).or_default().record_steps(n)
     }
 
     pub fn unitaries(&mut self, circuit: &LuCircuit) {
@@ -461,41 +459,9 @@ impl Contractions {
         );
     }
 
-    pub fn pulling(&mut self, a: &ExactTensor, m: &ExactTensor) {
-        let cert = self.0.entry(a.n).or_default();
-        let mut rows = BTreeMap::<_, (Sum, Sum)>::new();
-        let mut left = BTreeMap::<_, Vec<_>>::new();
-        let mut right = BTreeMap::<_, Vec<_>>::new();
-        for (k, z) in &a.entries {
-            let v = cert.symbol(z);
-            left.entry((k[0], k[3], k[5])).or_default().push((k, v));
-            right
-                .entry((k[0], k[1], k[2], k[3], k[4]))
-                .or_default()
-                .push((k[5], v));
-        }
-        let mut second = BTreeMap::<_, Vec<_>>::new();
-        for (k, z) in &m.entries {
-            let v = cert.symbol(z);
-            second.entry((k[0], k[1], k[4])).or_default().push((k, v));
-            for &(l, w) in left.get(&(k[4], k[3], k[2])).into_iter().flatten() {
-                let key = [k[0], k[1], l[1], l[2], k[3], k[4], l[4], k[2], k[5]];
-                rows.entry(key).or_default().0.push(vec![v, w]);
-            }
-        }
-        for (k, z) in &m.entries {
-            let v = cert.symbol(z);
-            for &(l, w) in second.get(&(k[0], k[5], k[3])).into_iter().flatten() {
-                for &(s, u) in right
-                    .get(&(k[1], k[2], l[2], l[5], k[5]))
-                    .into_iter()
-                    .flatten()
-                {
-                    let key = [k[0], k[1], k[2], l[2], l[3], k[4], k[3], s, l[5]];
-                    rows.entry(key).or_default().1.push(vec![v, w, u]);
-                }
-            }
-        }
-        cert.record(rows);
+    /// The same sparse entries serve the kernel and diagnostics for external MPOs.
+    pub fn pulling(&mut self, p: &weyl_topo::StringNetPeps, m: &ExactTensor) -> Result<(), String> {
+        p.pulling_equations(m, self.0.entry(p.a.n).or_default())
+            .map_err(|e| e.to_string())
     }
 }

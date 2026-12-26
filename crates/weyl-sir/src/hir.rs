@@ -646,16 +646,6 @@ pub struct FSymbolEntry {
     pub value: Rational,
 }
 
-/// The category a `fusion category` declaration names.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum FusionCategoryExpr {
-    Fibonacci,
-    /// `Vec(G)`, by the factors of `G`.
-    Pointed(Vec<SmolStr>),
-    /// Another declared category.
-    Named(SmolStr),
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GivenIdentity {
     /// A carrier declared directly: a covariant object, a state, or a functional.
@@ -770,7 +760,7 @@ pub enum GivenIdentity {
     },
     /// `𝒞 : fusion category Fibonacci`, `Vec(G)`, with the declared F-symbols.
     FusionCategory {
-        category: FusionCategoryExpr,
+        category: weyl_types::FusionCatRef,
         f_symbols: Vec<FSymbolEntry>,
     },
     /// `|g⟩ : basis of ℂ[G] on edges(Λ) for g ∈ G`.

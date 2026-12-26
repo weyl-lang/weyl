@@ -11,7 +11,7 @@ pub mod stabilizer;
 
 pub use anyon::{AbelianDouble, AnyonId, AnyonSubgroup, AnyonTheory, FusionResult, RootOfUnity};
 pub use character::CharacterTable;
-pub use group::FinGroup;
+pub use group::{FinGroup, canonical_group_name};
 pub use point_group::{Mat3, PointGroup};
 pub use qudit::{GroupQuditOp, QuditOp};
 pub use stabilizer::{

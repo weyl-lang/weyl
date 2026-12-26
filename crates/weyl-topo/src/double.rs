@@ -28,6 +28,7 @@ use std::collections::BTreeSet;
 use weyl_num::{Cyclotomic, Rational};
 
 use crate::cohomology::{Cocycle, SecondCohomology};
+use crate::ribbon::RibbonElement;
 use weyl_group::character::CharacterTable;
 use weyl_group::group::FinGroup;
 
@@ -72,13 +73,80 @@ pub struct LagrangianAlgebra {
     pub class: Vec<u32>,
     /// A representative cocycle on `H` (elements numbered as in `subgroup`).
     pub cocycle: Cocycle,
-    /// The multiplicities `K_a`, indexed like [`QuantumDouble::anyons`].
+    /// The multiplicities `K_a`, indexed like [`DoubleCharacters::anyons`].
     pub multiplicities: Vec<u32>,
+}
+
+/// A representative of one conjugacy orbit, before computing its bulk
+/// multiplicities. Label checks need only this part of the classification.
+pub(crate) struct InducingPair {
+    pub subgroup: Vec<u32>,
+    pub class: Vec<u32>,
+    pub cocycle: Cocycle,
+}
+
+impl InducingPair {
+    pub fn enumerate(g: &FinGroup) -> Result<Vec<Self>, String> {
+        let mut out = Vec::new();
+        for subgroup in g.subgroup_classes() {
+            let h = g.subgroup(&subgroup);
+            let cohomology = SecondCohomology::compute(&h)?;
+            let action = g.normalizer_action(&subgroup);
+            let mut seen: BTreeSet<Vec<u32>> = BTreeSet::new();
+            for class in cohomology.classes() {
+                if seen.contains(&class) {
+                    continue;
+                }
+                let cocycle = cohomology.cocycle(&class);
+                // Inversion permutes the normalizer, so x⁻¹ax and xax⁻¹ give the
+                // same orbit. Only the orbit enters the choice of representative.
+                for (_, permutation) in &action {
+                    let moved = cocycle.pullback(|i| permutation[i as usize] as u32);
+                    seen.insert(
+                        cohomology
+                            .class_of(&moved)
+                            .ok_or("a conjugated cocycle is not a cocycle")?,
+                    );
+                }
+                out.push(Self {
+                    subgroup: subgroup.clone(),
+                    class,
+                    cocycle,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn algebra(self, qd: &QuantumDouble) -> Result<LagrangianAlgebra, String> {
+        Ok(LagrangianAlgebra {
+            multiplicities: qd.multiplicities(&self.subgroup, &self.cocycle)?,
+            subgroup: self.subgroup,
+            class: self.class,
+            cocycle: self.cocycle,
+        })
+    }
 }
 
 /// The modular tensor category `D(G)` as data.
 #[derive(Debug, Clone)]
 pub struct QuantumDouble {
+    pub characters: DoubleCharacters,
+    pub s: Vec<Vec<Cyclotomic>>,
+    pub t: Vec<Cyclotomic>,
+}
+
+impl std::ops::Deref for QuantumDouble {
+    type Target = DoubleCharacters;
+
+    fn deref(&self) -> &Self::Target {
+        &self.characters
+    }
+}
+
+/// Character data independent of the generated modular matrices.
+#[derive(Debug, Clone)]
+pub struct DoubleCharacters {
     pub group: FinGroup,
     /// Values live in `Q(ζ_n)`, `n = exp(G)`.
     pub n: u32,
@@ -86,12 +154,16 @@ pub struct QuantumDouble {
     pub class_of: Vec<u32>,
     pub centralizers: Vec<Centralizer>,
     pub anyons: Vec<DoubleAnyon>,
-    pub s: Vec<Vec<Cyclotomic>>,
-    pub t: Vec<Cyclotomic>,
 }
 
 impl QuantumDouble {
     pub fn new(group: FinGroup) -> Result<Self, String> {
+        Self::with_creating_rows(group).map(|(double, _)| double)
+    }
+
+    pub(crate) fn with_creating_rows(
+        group: FinGroup,
+    ) -> Result<(Self, Vec<RibbonElement>), String> {
         if !group.validate() {
             return Err(format!("{} is not a group", group.name));
         }
@@ -123,58 +195,18 @@ impl QuantumDouble {
             });
         }
 
-        let t: Vec<Cyclotomic> = anyons
-            .iter()
-            .map(|x| {
-                let z = &centralizers[x.class];
-                let degree = Rational::from_i64(i64::from(z.table.degree(x.irrep)));
-                z.value(x.irrep, z.representative)
-                    .scale(&degree.inv().expect("degrees are positive"))
-            })
-            .collect();
-
-        // For each pair of classes, the pairs (g b g⁻¹, g⁻¹ a g) that commute suitably.
-        let n_classes = classes.len();
-        let mut pairs: Vec<Vec<Vec<(u32, u32)>>> = vec![vec![Vec::new(); n_classes]; n_classes];
-        for (ca, za) in centralizers.iter().enumerate() {
-            for (cb, zb) in centralizers.iter().enumerate() {
-                let (a, b) = (za.representative, zb.representative);
-                for g in 0..group.order {
-                    let b_g = group.conjugate(b, g);
-                    if group.commute(a, b_g) {
-                        pairs[ca][cb].push((b_g, group.conjugate(a, group.inverse(g))));
-                    }
-                }
-            }
-        }
-        // Every entry is computed from the formula; symmetry is proved, not assumed.
-        let mut s = vec![vec![Cyclotomic::zero(n); anyons.len()]; anyons.len()];
-        for (i, x) in anyons.iter().enumerate() {
-            for (j, y) in anyons.iter().enumerate() {
-                let (zx, zy) = (&centralizers[x.class], &centralizers[y.class]);
-                let mut sum = Cyclotomic::zero(n);
-                for &(b_g, a_g) in &pairs[x.class][y.class] {
-                    sum = &sum + &(&zx.value(x.irrep, b_g).conj() * &zy.value(y.irrep, a_g).conj());
-                }
-                let norm = Rational::new_i64(1, (zx.elements.len() * zy.elements.len()) as i64)
-                    .expect("centralizers are not empty");
-                s[i][j] = sum.scale(&norm);
-            }
-        }
-        Ok(Self {
+        let characters = DoubleCharacters {
             group,
             n,
             classes,
             class_of,
             centralizers,
             anyons,
-            s,
-            t,
-        })
-    }
-
-    pub fn n_anyons(&self) -> usize {
-        self.anyons.len()
+        };
+        let rows = characters.creating_rows();
+        let (s, t) =
+            crate::modular::trace_matrices(n, characters.group.order, &characters.anyons, &rows);
+        Ok((Self { characters, s, t }, rows))
     }
 
     /// A readable label: flux class representative and charge index.
@@ -220,106 +252,16 @@ impl QuantumDouble {
                     &self.centralizers[i].elements,
                 )
             },
-            |a, z| self.centralizers[a.class].value(a.irrep, z).clone(),
+            |a, z| self.centralizers[a.class].value(a.irrep, z),
         )
     }
 
     /// Every Lagrangian algebra of `D(G)`, one per pair `(H, ω)` up to conjugation.
     pub fn lagrangian_algebras(&self) -> Result<Vec<LagrangianAlgebra>, String> {
-        let g = &self.group;
-        let mut out = Vec::new();
-        for subgroup in g.subgroup_classes() {
-            let h = g.subgroup(&subgroup);
-            let cohomology = SecondCohomology::compute(&h)?;
-            let normalizer = g.normalizer(&subgroup);
-            let mut seen: BTreeSet<Vec<u32>> = BTreeSet::new();
-            for class in cohomology.classes() {
-                if seen.contains(&class) {
-                    continue;
-                }
-                let cocycle = cohomology.cocycle(&class);
-                // The normalizer acts on the classes; one algebra per orbit.
-                for &x in &normalizer {
-                    let moved = cocycle.pullback(|i| {
-                        let image = g.conjugate(subgroup[i as usize], x);
-                        subgroup.binary_search(&image).expect("x normalizes H") as u32
-                    });
-                    seen.insert(
-                        cohomology
-                            .class_of(&moved)
-                            .ok_or("a conjugated cocycle is not a cocycle")?,
-                    );
-                }
-                let multiplicities = self.multiplicities(&subgroup, &cocycle)?;
-                out.push(LagrangianAlgebra {
-                    subgroup: subgroup.clone(),
-                    class,
-                    cocycle,
-                    multiplicities,
-                });
-            }
-        }
-        Ok(out)
-    }
-
-    /// For every element `c` of the class of `anyon`, a `p` with `p r p⁻¹ = c`, where
-    /// `r` is the class representative.
-    fn transversal(&self, anyon: &DoubleAnyon) -> Vec<u32> {
-        let g = &self.group;
-        let r = self.centralizers[anyon.class].representative;
-        self.classes[anyon.class]
-            .iter()
-            .map(|c| {
-                (0..g.order)
-                    .find(|p| g.conjugate(r, *p) == *c)
-                    .expect("conjugate to the representative")
-            })
+        InducingPair::enumerate(&self.group)?
+            .into_iter()
+            .map(|pair| pair.algebra(self))
             .collect()
-    }
-
-    /// Creating loop traced over internal anyon indices, Eq. (28) of
-    /// Li–Yang–Dong, Phys. Rev. B 113, 035150 (2026) (arXiv:2504.19512).
-    /// `M^{[C,R]} = Σ_p Σ_{z ∈ Z(r_C)} χ_R(z) F[p z p⁻¹, p r_C p⁻¹]`.
-    pub fn creating(&self, a: usize) -> crate::ribbon::RibbonElement {
-        let (g, anyon) = (&self.group, &self.anyons[a]);
-        let centralizer = &self.centralizers[anyon.class];
-        let mut out = crate::ribbon::RibbonElement::zero(self.n);
-        for p in self.transversal(anyon) {
-            for &z in &centralizer.elements {
-                let chi = centralizer.value(anyon.irrep, z);
-                out.add_term(
-                    g.conjugate(z, p),
-                    g.conjugate(centralizer.representative, p),
-                    chi,
-                );
-            }
-        }
-        out
-    }
-
-    /// Probing projector with the conjugate character trace, Eq. (23) of
-    /// Li–Yang–Dong, Phys. Rev. B 113, 035150 (2026) (arXiv:2504.19512).
-    /// `P^{[C,R]} = |C| d_R / |G| · Σ_p Σ_{z ∈ Z(r_C)} conj χ_R(z) F[p r_C p⁻¹, p z p⁻¹]`.
-    pub fn probing(&self, a: usize) -> crate::ribbon::RibbonElement {
-        let (g, anyon) = (&self.group, &self.anyons[a]);
-        let centralizer = &self.centralizers[anyon.class];
-        let norm = Cyclotomic::from_rational(
-            self.n,
-            Rational::new_i64(i64::from(anyon.dim), i64::from(g.order))
-                .expect("groups are not empty"),
-        );
-        let mut out = crate::ribbon::RibbonElement::zero(self.n);
-        for p in self.transversal(anyon) {
-            for &z in &centralizer.elements {
-                let chi = centralizer.value(anyon.irrep, z).conj();
-                out.add_term(
-                    g.conjugate(centralizer.representative, p),
-                    g.conjugate(z, p),
-                    &(&chi * &norm),
-                );
-            }
-        }
-        out
     }
 
     /// Ground-state degeneracy on a cylinder between two gapped boundaries: `Σ_a K_a K'_a`.
@@ -328,6 +270,109 @@ impl QuantumDouble {
             .zip(k_prime)
             .map(|(a, b)| u64::from(*a) * u64::from(*b))
             .sum()
+    }
+}
+
+impl DoubleCharacters {
+    /// A full subgroup witness supplies the normalized two-cocycle. The
+    /// centralizer character is multiplied by its commutator on commuting pairs.
+    pub fn cocycle_image(&self, h: &[u32], psi: &Cocycle) -> Option<(Cocycle, Vec<usize>)> {
+        if psi.order != self.group.order || !psi.is_cochain_on(h.len()) || psi.is_trivial() {
+            return None;
+        }
+        let mut twist = psi.clone();
+        let mut seen = vec![false; h.len()];
+        for (i, &a) in h.iter().enumerate() {
+            if std::mem::replace(seen.get_mut(a as usize)?, true) {
+                return None;
+            }
+            for (j, &b) in h.iter().enumerate() {
+                *twist.values.get_mut(a as usize * h.len() + b as usize)? =
+                    psi.values[i * h.len() + j];
+            }
+        }
+        // The commutator of a cocycle on commuting pairs is invariant
+        // under simultaneous conjugation. Work at each representative.
+        let mut image = Vec::with_capacity(self.n_anyons());
+        for a in &self.anyons {
+            let z = &self.centralizers[a.class];
+            let twisted = z
+                .elements
+                .iter()
+                .map(|&t| {
+                    let phase = twist.commutator_phase(z.representative, t);
+                    let root = Cyclotomic::root_of_unity(self.n, i64::from(phase), twist.den)?;
+                    Some(z.value(a.irrep, t) * &root)
+                })
+                .collect::<Option<Vec<_>>>()?;
+            image.push(self.anyons.iter().position(|b| {
+                a.class == b.class
+                    && z.elements
+                        .iter()
+                        .zip(&twisted)
+                        .all(|(&t, x)| z.value(b.irrep, t) == x)
+            })?);
+        }
+        Some((twist, image))
+    }
+
+    pub fn n_anyons(&self) -> usize {
+        self.anyons.len()
+    }
+
+    /// For every element `c` of the class of `anyon`, a `p` with `p r p⁻¹ = c`, where
+    /// `r` is the class representative.
+    pub(crate) fn transversal(&self, anyon: &DoubleAnyon) -> Vec<u32> {
+        crate::modular::transversal(&self.group, &self.classes[anyon.class])
+    }
+
+    fn characters_on(
+        &self,
+        charges: &[DoubleAnyon],
+        mut emit: impl FnMut(&mut RibbonElement, u32, u32, &Cyclotomic),
+    ) -> Vec<RibbonElement> {
+        crate::modular::character_rows(
+            &self.group,
+            self.n,
+            &self.classes,
+            charges,
+            |c| &self.centralizers[c].elements,
+            |col, charges, rows| {
+                let table = &self.centralizers[charges[0].class].table;
+                for (a, row) in charges.iter().zip(rows) {
+                    emit(row, col.holonomy, col.flux, table.value(a.irrep, col.local));
+                }
+            },
+        )
+    }
+
+    /// The sparse character table in anyon order, sharing a transversal
+    /// across the irreducible representations of each centralizer.
+    pub fn creating_rows(&self) -> Vec<RibbonElement> {
+        self.characters_on(&self.anyons, RibbonElement::add_term)
+    }
+
+    /// Creating loop traced over internal anyon indices, Eq. (28) of
+    /// Li–Yang–Dong, Phys. Rev. B 113, 035150 (2026) (arXiv:2504.19512).
+    /// `M^{[C,R]} = Σ_p Σ_{z ∈ Z(r_C)} χ_R(z) F[p z p⁻¹, p r_C p⁻¹]`.
+    pub fn creating(&self, a: usize) -> RibbonElement {
+        self.characters_on(&self.anyons[a..=a], RibbonElement::add_term)
+            .pop()
+            .expect("one character")
+    }
+
+    /// Probing projector with the conjugate character trace, Eq. (23) of
+    /// Li–Yang–Dong, Phys. Rev. B 113, 035150 (2026) (arXiv:2504.19512).
+    /// `P^{[C,R]} = |C| d_R / |G| · Σ_p Σ_{z ∈ Z(r_C)} conj χ_R(z) F[p r_C p⁻¹, p z p⁻¹]`.
+    pub fn probing(&self, a: usize) -> RibbonElement {
+        let anyon = &self.anyons[a];
+        let norm = Rational::new_i64(i64::from(anyon.dim), i64::from(self.group.order))
+            .expect("groups are not empty");
+        self.characters_on(&self.anyons[a..=a], |out, t, a, chi| {
+            out.add_term(a, t, &chi.conj().scale(&norm));
+        })
+        .pop()
+        .expect("one character")
     }
 }
 
@@ -582,6 +627,36 @@ mod tests {
         let d = double(FinGroup::cyclic(2));
         assert!(d.multiplicities(&[0, 1], &Cocycle::trivial(1)).is_err());
     }
+
+    #[test]
+    fn cocycle_images_at_representatives_match_all_commuting_pairs() {
+        for group in [z2z2(), FinGroup::dihedral(4), FinGroup::alternating(4)] {
+            let d = double(group);
+            let h: Vec<_> = (0..d.group.order).collect();
+            let h2 = SecondCohomology::compute(&d.group).unwrap();
+            let rows = d.creating_rows();
+            let mut count = 0;
+            for class in h2
+                .classes()
+                .into_iter()
+                .filter(|k| k.iter().any(|&x| x != 0))
+            {
+                let psi = h2.cocycle(&class);
+                let (_, image) = d.cocycle_image(&h, &psi).unwrap();
+                for (i, &j) in image.iter().enumerate() {
+                    let mut transformed = RibbonElement::zero(d.n);
+                    for (t, a, value) in rows[i].terms() {
+                        let phase = i64::from(psi.commutator_phase(a, t));
+                        let root = Cyclotomic::root_of_unity(d.n, phase, psi.den).unwrap();
+                        transformed.add_term(t, a, &(value * &root));
+                    }
+                    assert_eq!(rows[j], transformed);
+                }
+                count += 1;
+            }
+            assert!(count > 0, "{}", d.group.name);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -589,7 +664,6 @@ mod duality_tests {
     //! Exact character traces for creating and probing closed ribbons, Section IV.2 of
     //! Li–Yang–Dong, Phys. Rev. B 113, 035150 (2026) (arXiv:2504.19512).
     use super::*;
-    use crate::ribbon::RibbonElement;
 
     fn combination(
         double: &QuantumDouble,
@@ -614,9 +688,7 @@ mod duality_tests {
             let rational = |num: i64, den: i64| {
                 Cyclotomic::from_rational(double.n, Rational::new_i64(num, den).unwrap())
             };
-            let m: Vec<RibbonElement> = (0..double.anyons.len())
-                .map(|a| double.creating(a))
-                .collect();
+            let m = double.creating_rows();
             let p: Vec<RibbonElement> = (0..double.anyons.len())
                 .map(|a| double.probing(a))
                 .collect();

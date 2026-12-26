@@ -1,0 +1,16 @@
+[package]
+name = "weyl-symtft"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+smol_str.workspace = true
+weyl-canonical = { path = "../weyl-canonical" }
+weyl-core = { path = "../weyl-core" }
+weyl-group = { path = "../weyl-group" }
+weyl-num = { path = "../weyl-num" }
+weyl-sir = { path = "../weyl-sir" }
+weyl-topo = { path = "../weyl-topo" }
+weyl-types = { path = "../weyl-types" }

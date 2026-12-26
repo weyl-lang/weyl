@@ -9,7 +9,9 @@ use smol_str::SmolStr;
 use weyl_types::{Err, ErrLattice};
 
 use crate::canonical_carrier::CanonicalAlgebraCarrier;
-use crate::eval::{CarrierEval, MonoidalLinearCarrier, apply_realization};
+use crate::eval::{
+    CarrierEval, HostCarriers, MonoidalLinearCarrier, apply_realization_in_theory, find_carrier,
+};
 use crate::ir::*;
 
 /// Optional exact equational prover invoked to verify that a strict realization preserves
@@ -194,349 +196,136 @@ fn substitute_index_arg_with(arg: &IndexArg, var: &str, replacement: &IndexArg) 
     }
 }
 
-fn substitute_index_arg(arg: &IndexArg, var: &str, replacement: &str) -> IndexArg {
-    substitute_index_arg_with(arg, var, &IndexArg::Name(SmolStr::new(replacement)))
-}
-
-/// Capture-avoiding concrete index substitution `body[var := index_arg]`, evaluating
-/// integer shifts like `i+1` when `i := 0` directly to `IndexArg::Int(1)`.
+/// Substitute a concrete index, evaluating shifts such as `i+1` at `i := 0`.
 pub fn subst_index(body: &CoreTerm, var: &str, replacement: &IndexArg) -> CoreTerm {
-    let mut rep_fv = BTreeSet::new();
-    match replacement {
-        IndexArg::Name(n) => {
-            rep_fv.insert(n.clone());
-        }
-        IndexArg::Shift { base, .. } => {
-            rep_fv.insert(base.clone());
-        }
-        IndexArg::Int(_) => {}
+    let (value, free) = match replacement {
+        IndexArg::Name(n) => (n.clone(), BTreeSet::from([n.clone()])),
+        IndexArg::Int(k) => (SmolStr::new(k.to_string()), BTreeSet::new()),
+        IndexArg::Shift { base, delta } => (
+            SmolStr::new(format!("{base}{delta:+}")),
+            BTreeSet::from([base.clone()]),
+        ),
+    };
+    Substitution {
+        var,
+        value: &CoreTerm::Var(value),
+        index: Some(replacement.clone()),
+        free,
     }
-    subst_index_inner(body, var, replacement, &rep_fv)
-}
-
-fn subst_index_inner(
-    term: &CoreTerm,
-    var: &str,
-    replacement: &IndexArg,
-    rep_fv: &BTreeSet<SmolStr>,
-) -> CoreTerm {
-    match term {
-        CoreTerm::Var(v) if v == var => match replacement {
-            IndexArg::Name(n) => CoreTerm::Var(n.clone()),
-            IndexArg::Int(k) => CoreTerm::Var(SmolStr::new(k.to_string())),
-            IndexArg::Shift { base, delta } => {
-                CoreTerm::Var(SmolStr::new(format!("{base}{delta:+}")))
-            }
-        },
-        CoreTerm::Gen { name, indices } => CoreTerm::Gen {
-            name: name.clone(),
-            indices: indices
-                .iter()
-                .map(|idx| substitute_index_arg_with(idx, var, replacement))
-                .collect(),
-        },
-        CoreTerm::Comp(a, b) => CoreTerm::comp(
-            subst_index_inner(a, var, replacement, rep_fv),
-            subst_index_inner(b, var, replacement, rep_fv),
-        ),
-        CoreTerm::Tensor(a, b) => CoreTerm::tensor(
-            subst_index_inner(a, var, replacement, rep_fv),
-            subst_index_inner(b, var, replacement, rep_fv),
-        ),
-        CoreTerm::Add(a, b) => CoreTerm::plus(
-            subst_index_inner(a, var, replacement, rep_fv),
-            subst_index_inner(b, var, replacement, rep_fv),
-        ),
-        CoreTerm::Scale { coeff, body } => CoreTerm::scale(
-            coeff.clone(),
-            subst_index_inner(body, var, replacement, rep_fv),
-        ),
-        CoreTerm::Adj(body) => CoreTerm::adj(subst_index_inner(body, var, replacement, rep_fv)),
-        CoreTerm::Trace { traced, body } => CoreTerm::trace(
-            traced.clone(),
-            subst_index_inner(body, var, replacement, rep_fv),
-        ),
-        CoreTerm::App { func, arg } => CoreTerm::App {
-            func: Box::new(subst_index_inner(func, var, replacement, rep_fv)),
-            arg: Box::new(subst_index_inner(arg, var, replacement, rep_fv)),
-        },
-        CoreTerm::Lam {
-            param,
-            param_ty,
-            body,
-        } => {
-            if param == var {
-                return term.clone();
-            }
-            if rep_fv.contains(param) {
-                let mut avoid = rep_fv.clone();
-                free_vars(body, &mut avoid);
-                avoid.insert(SmolStr::new(var));
-                let fresh = fresh_name(param, &avoid);
-                let renamed = subst_index_inner(
-                    body,
-                    param,
-                    &IndexArg::Name(fresh.clone()),
-                    &BTreeSet::from([fresh.clone()]),
-                );
-                CoreTerm::Lam {
-                    param: fresh,
-                    param_ty: param_ty.clone(),
-                    body: Box::new(subst_index_inner(&renamed, var, replacement, rep_fv)),
-                }
-            } else {
-                CoreTerm::Lam {
-                    param: param.clone(),
-                    param_ty: param_ty.clone(),
-                    body: Box::new(subst_index_inner(body, var, replacement, rep_fv)),
-                }
-            }
-        }
-        CoreTerm::Sum {
-            binder,
-            domain,
-            body,
-        } => {
-            let new_domain = match domain {
-                IndexDomain::Elements(elems) => IndexDomain::Elements(
-                    elems
-                        .iter()
-                        .map(|idx| substitute_index_arg_with(idx, var, replacement))
-                        .collect(),
-                ),
-                other => other.clone(),
-            };
-            if binder == var {
-                return CoreTerm::Sum {
-                    binder: binder.clone(),
-                    domain: new_domain,
-                    body: body.clone(),
-                };
-            }
-            if rep_fv.contains(binder) {
-                let mut avoid = rep_fv.clone();
-                free_vars(body, &mut avoid);
-                avoid.insert(SmolStr::new(var));
-                let fresh = fresh_name(binder, &avoid);
-                let renamed = subst_index_inner(
-                    body,
-                    binder,
-                    &IndexArg::Name(fresh.clone()),
-                    &BTreeSet::from([fresh.clone()]),
-                );
-                CoreTerm::Sum {
-                    binder: fresh,
-                    domain: new_domain,
-                    body: Box::new(subst_index_inner(&renamed, var, replacement, rep_fv)),
-                }
-            } else {
-                CoreTerm::Sum {
-                    binder: binder.clone(),
-                    domain: new_domain,
-                    body: Box::new(subst_index_inner(body, var, replacement, rep_fv)),
-                }
-            }
-        }
-        CoreTerm::Prod {
-            binder,
-            domain,
-            body,
-        } => {
-            let new_domain = match domain {
-                IndexDomain::Elements(elems) => IndexDomain::Elements(
-                    elems
-                        .iter()
-                        .map(|idx| substitute_index_arg_with(idx, var, replacement))
-                        .collect(),
-                ),
-                other => other.clone(),
-            };
-            if binder == var {
-                return CoreTerm::Prod {
-                    binder: binder.clone(),
-                    domain: new_domain,
-                    body: body.clone(),
-                };
-            }
-            if rep_fv.contains(binder) {
-                let mut avoid = rep_fv.clone();
-                free_vars(body, &mut avoid);
-                avoid.insert(SmolStr::new(var));
-                let fresh = fresh_name(binder, &avoid);
-                let renamed = subst_index_inner(
-                    body,
-                    binder,
-                    &IndexArg::Name(fresh.clone()),
-                    &BTreeSet::from([fresh.clone()]),
-                );
-                CoreTerm::Prod {
-                    binder: fresh,
-                    domain: new_domain,
-                    body: Box::new(subst_index_inner(&renamed, var, replacement, rep_fv)),
-                }
-            } else {
-                CoreTerm::Prod {
-                    binder: binder.clone(),
-                    domain: new_domain,
-                    body: Box::new(subst_index_inner(body, var, replacement, rep_fv)),
-                }
-            }
-        }
-        other => other.clone(),
-    }
+    .apply(body)
 }
 
 /// Capture-avoiding substitution `body[param := arg]`.
 pub fn subst(body: &CoreTerm, param: &str, arg: &CoreTerm) -> CoreTerm {
-    let mut arg_fv = BTreeSet::new();
-    free_vars(arg, &mut arg_fv);
-    subst_inner(body, param, arg, &arg_fv)
+    let index = match arg {
+        CoreTerm::Var(name) => Some(IndexArg::Name(name.clone())),
+        _ => None,
+    };
+    Substitution {
+        var: param,
+        value: arg,
+        index,
+        free: term_free_vars(arg),
+    }
+    .apply(body)
 }
 
-fn subst_inner(
-    term: &CoreTerm,
-    param: &str,
-    arg: &CoreTerm,
-    arg_fv: &BTreeSet<SmolStr>,
-) -> CoreTerm {
-    match term {
-        CoreTerm::Var(v) if v == param => arg.clone(),
-        CoreTerm::Var(_)
-        | CoreTerm::Id(_)
-        | CoreTerm::Zero { .. }
-        | CoreTerm::Scalar(_)
-        | CoreTerm::Braid { .. }
-        | CoreTerm::Eval(_)
-        | CoreTerm::Coeval(_) => term.clone(),
-        CoreTerm::Gen { name, indices } => {
-            if let CoreTerm::Var(rep) = arg {
-                CoreTerm::Gen {
-                    name: name.clone(),
-                    indices: indices
-                        .iter()
-                        .map(|idx| substitute_index_arg(idx, param, rep))
-                        .collect(),
-                }
-            } else {
-                term.clone()
-            }
+struct Substitution<'a> {
+    var: &'a str,
+    value: &'a CoreTerm,
+    index: Option<IndexArg>,
+    free: BTreeSet<SmolStr>,
+}
+
+impl Substitution<'_> {
+    fn indices(&self, args: &[IndexArg]) -> Vec<IndexArg> {
+        match &self.index {
+            Some(idx) => args
+                .iter()
+                .map(|a| substitute_index_arg_with(a, self.var, idx))
+                .collect(),
+            None => args.to_vec(),
         }
-        CoreTerm::Lam {
-            param: p,
-            param_ty,
-            body,
-        } => {
-            if p == param {
-                term.clone()
-            } else if arg_fv.contains(p) {
-                let mut avoid = arg_fv.clone();
-                free_vars(body, &mut avoid);
-                avoid.insert(SmolStr::new(param));
-                let fresh = fresh_name("v", &avoid);
-                let renamed = subst_inner(
-                    body,
-                    p,
-                    &CoreTerm::Var(fresh.clone()),
-                    &BTreeSet::from([fresh.clone()]),
-                );
-                CoreTerm::Lam {
-                    param: fresh,
+    }
+
+    fn under(&self, binder: &SmolStr, body: &CoreTerm) -> (SmolStr, Box<CoreTerm>) {
+        if binder == self.var {
+            return (binder.clone(), Box::new(body.clone()));
+        }
+        if !self.free.contains(binder) {
+            return (binder.clone(), Box::new(self.apply(body)));
+        }
+        let mut avoid = self.free.clone();
+        free_vars(body, &mut avoid);
+        avoid.insert(SmolStr::new(self.var));
+        let fresh = fresh_name(binder, &avoid);
+        let renamed = subst(body, binder, &CoreTerm::Var(fresh.clone()));
+        (fresh, Box::new(self.apply(&renamed)))
+    }
+
+    fn apply(&self, term: &CoreTerm) -> CoreTerm {
+        use CoreTerm::*;
+        match term {
+            Var(name) if name == self.var => self.value.clone(),
+            Gen { name, indices } => Gen {
+                name: name.clone(),
+                indices: self.indices(indices),
+            },
+            Comp(a, b) => CoreTerm::comp(self.apply(a), self.apply(b)),
+            Tensor(a, b) => CoreTerm::tensor(self.apply(a), self.apply(b)),
+            Add(a, b) => CoreTerm::plus(self.apply(a), self.apply(b)),
+            Scale { coeff, body } => CoreTerm::scale(coeff.clone(), self.apply(body)),
+            Adj(x) => CoreTerm::adj(self.apply(x)),
+            Trace { traced, body } => CoreTerm::trace(traced.clone(), self.apply(body)),
+            App { func, arg } => App {
+                func: Box::new(self.apply(func)),
+                arg: Box::new(self.apply(arg)),
+            },
+            Lam {
+                param,
+                param_ty,
+                body,
+            } => {
+                let (param, body) = self.under(param, body);
+                Lam {
+                    param,
                     param_ty: param_ty.clone(),
-                    body: Box::new(subst_inner(&renamed, param, arg, arg_fv)),
-                }
-            } else {
-                CoreTerm::Lam {
-                    param: p.clone(),
-                    param_ty: param_ty.clone(),
-                    body: Box::new(subst_inner(body, param, arg, arg_fv)),
+                    body,
                 }
             }
-        }
-        CoreTerm::App { func, arg: a } => CoreTerm::App {
-            func: Box::new(subst_inner(func, param, arg, arg_fv)),
-            arg: Box::new(subst_inner(a, param, arg, arg_fv)),
-        },
-        CoreTerm::Comp(a, b) => CoreTerm::Comp(
-            Box::new(subst_inner(a, param, arg, arg_fv)),
-            Box::new(subst_inner(b, param, arg, arg_fv)),
-        ),
-        CoreTerm::Tensor(a, b) => CoreTerm::Tensor(
-            Box::new(subst_inner(a, param, arg, arg_fv)),
-            Box::new(subst_inner(b, param, arg, arg_fv)),
-        ),
-        CoreTerm::Add(a, b) => CoreTerm::Add(
-            Box::new(subst_inner(a, param, arg, arg_fv)),
-            Box::new(subst_inner(b, param, arg, arg_fv)),
-        ),
-        CoreTerm::Scale { coeff, body } => CoreTerm::Scale {
-            coeff: coeff.clone(),
-            body: Box::new(subst_inner(body, param, arg, arg_fv)),
-        },
-        CoreTerm::Adj(body) => CoreTerm::Adj(Box::new(subst_inner(body, param, arg, arg_fv))),
-        CoreTerm::Trace { traced, body } => CoreTerm::Trace {
-            traced: traced.clone(),
-            body: Box::new(subst_inner(body, param, arg, arg_fv)),
-        },
-        CoreTerm::Sum {
-            binder,
-            domain,
-            body,
-        } => {
-            if binder == param {
-                term.clone()
-            } else if arg_fv.contains(binder) {
-                let mut avoid = arg_fv.clone();
-                free_vars(body, &mut avoid);
-                avoid.insert(SmolStr::new(param));
-                let fresh = fresh_name("idx", &avoid);
-                let renamed = subst_inner(
-                    body,
-                    binder,
-                    &CoreTerm::Var(fresh.clone()),
-                    &BTreeSet::from([fresh.clone()]),
-                );
-                CoreTerm::Sum {
-                    binder: fresh,
-                    domain: domain.clone(),
-                    body: Box::new(subst_inner(&renamed, param, arg, arg_fv)),
-                }
-            } else {
-                CoreTerm::Sum {
-                    binder: binder.clone(),
-                    domain: domain.clone(),
-                    body: Box::new(subst_inner(body, param, arg, arg_fv)),
+            Sum {
+                binder,
+                domain,
+                body,
+            }
+            | Prod {
+                binder,
+                domain,
+                body,
+            } => {
+                // The binder scopes only over the body. Its domain can still
+                // refer to an enclosing index with the same spelling.
+                let domain = match domain {
+                    IndexDomain::Elements(elems) => IndexDomain::Elements(self.indices(elems)),
+                    _ => domain.clone(),
+                };
+                let (binder, body) = self.under(binder, body);
+                if matches!(term, Sum { .. }) {
+                    Sum {
+                        binder,
+                        domain,
+                        body,
+                    }
+                } else {
+                    Prod {
+                        binder,
+                        domain,
+                        body,
+                    }
                 }
             }
-        }
-        CoreTerm::Prod {
-            binder,
-            domain,
-            body,
-        } => {
-            if binder == param {
+            Var(_) | Id(_) | Zero { .. } | Scalar(_) | Braid { .. } | Eval(_) | Coeval(_) => {
                 term.clone()
-            } else if arg_fv.contains(binder) {
-                let mut avoid = arg_fv.clone();
-                free_vars(body, &mut avoid);
-                avoid.insert(SmolStr::new(param));
-                let fresh = fresh_name("idx", &avoid);
-                let renamed = subst_inner(
-                    body,
-                    binder,
-                    &CoreTerm::Var(fresh.clone()),
-                    &BTreeSet::from([fresh.clone()]),
-                );
-                CoreTerm::Prod {
-                    binder: fresh,
-                    domain: domain.clone(),
-                    body: Box::new(subst_inner(&renamed, param, arg, arg_fv)),
-                }
-            } else {
-                CoreTerm::Prod {
-                    binder: binder.clone(),
-                    domain: domain.clone(),
-                    body: Box::new(subst_inner(body, param, arg, arg_fv)),
-                }
             }
         }
     }
@@ -840,15 +629,8 @@ fn check_term_inner(
             binder,
             domain,
             body,
-        } => {
-            let dom_name = match domain {
-                IndexDomain::Named(n) => n.clone(),
-                _ => SmolStr::new("Index"),
-            };
-            let next = env.with_var(binder.clone(), Judgment::exact(Obj::Index(dom_name)));
-            check_term_inner(theory, &next, body, visiting)
         }
-        CoreTerm::Prod {
+        | CoreTerm::Prod {
             binder,
             domain,
             body,
@@ -859,6 +641,9 @@ fn check_term_inner(
             };
             let next = env.with_var(binder.clone(), Judgment::exact(Obj::Index(dom_name)));
             let j = check_term_inner(theory, &next, body, visiting)?;
+            if matches!(term, CoreTerm::Sum { .. }) {
+                return Ok(j);
+            }
             let (a, b) = expect_hom("prod", &j.ty)?;
             if a != b {
                 return Err(CheckError::new(
@@ -906,6 +691,17 @@ pub fn check_theory(theory: &CoreTheory) -> Result<BTreeMap<SmolStr, Judgment>, 
                 gname.clone(),
                 format!(
                     "Hermitian generator `{gname}` in `{}` must be an endomorphism, got `{:?} -> {:?}`",
+                    theory.name, decl.dom, decl.cod
+                ),
+            ));
+        }
+        if decl.algebra.is_some() && decl.dom.normalize_monoidal() != decl.cod.normalize_monoidal()
+        {
+            errors.push(CheckError::new(
+                "C0206",
+                gname.clone(),
+                format!(
+                    "generator `{gname}` of an operator algebra in `{}` must be an endomorphism, got `{:?} -> {:?}`",
                     theory.name, decl.dom, decl.cod
                 ),
             ));
@@ -976,6 +772,47 @@ pub fn check_theory(theory: &CoreTheory) -> Result<BTreeMap<SmolStr, Judgment>, 
     }
 }
 
+impl CoreRealize {
+    /// An omitted image is the generator itself only within one presentation.
+    /// A bare image forwards the full index tuple, just like an explicit map.
+    pub fn completed<'a>(
+        &'a self,
+        src: &CoreTheory,
+        dst: &CoreTheory,
+    ) -> Result<std::borrow::Cow<'a, Self>, String> {
+        if src.name != self.source_theory || dst.name != self.target_theory {
+            return Err("realization endpoints differ from its presentation".into());
+        }
+        let mut result = std::borrow::Cow::Borrowed(self);
+        if src.name != dst.name {
+            return Ok(result);
+        }
+        if !std::ptr::eq(src, dst) && src != dst {
+            return Err(format!("ambiguous presentation for {}", src.name));
+        }
+        for (name, g) in &src.generators {
+            if self.gen_map.contains_key(name) {
+                continue;
+            }
+            if &g.name != name
+                || [&g.dom, &g.cod]
+                    .into_iter()
+                    .any(|o| map_obj(self, o).normalize_monoidal() != o.normalize_monoidal())
+            {
+                return Err(format!(
+                    "realization {} cannot infer an identity image for {name}",
+                    self.name
+                ));
+            }
+            result
+                .to_mut()
+                .gen_map
+                .insert(name.clone(), CoreTerm::generator(name.clone(), vec![]));
+        }
+        Ok(result)
+    }
+}
+
 /// Map an object along a functorial realization `R : C_exact -> Model_phys`.
 pub fn map_obj(real: &CoreRealize, obj: &Obj) -> Obj {
     match obj {
@@ -991,6 +828,92 @@ pub fn map_obj(real: &CoreRealize, obj: &Obj) -> Obj {
         },
         other => other.clone(),
     }
+}
+
+/// Map every exact law with the same parameter scope and definition expansion
+/// for offline diagnostics and for kernel replay.
+pub fn mapped_laws<'a>(
+    src: &'a CoreTheory,
+    dst: &'a CoreTheory,
+    real: &'a CoreRealize,
+) -> impl Iterator<Item = Result<CoreRelation, CheckError>> + 'a {
+    // Resolve target-local defs inside generator images up front so target def names
+    // cannot be accidentally captured by quantified source law parameters.
+    let mut resolved_real = real.clone();
+    for img in resolved_real.gen_map.values_mut() {
+        *img = expand_defs_in_term(dst, img, &BTreeSet::new(), 0);
+    }
+    src.exact_laws().map(move |(law_name, params, lhs, rhs)| {
+        let law_bound: BTreeSet<SmolStr> = params.iter().map(|(p, _)| p.clone()).collect();
+        let lhs_src = expand_defs_in_term(src, lhs, &law_bound, 0);
+        let rhs_src = expand_defs_in_term(src, rhs, &law_bound, 0);
+        if src.name != dst.name {
+            let used: BTreeSet<_> = lhs_src.generator_names().chain(rhs_src.generator_names()).collect();
+            let unmapped: Vec<String> = used
+                .into_iter()
+                .filter(|g| src.generators.contains_key(*g) && !real.gen_map.contains_key(*g))
+                .map(|g| g.to_string())
+                .collect();
+            if !unmapped.is_empty() {
+                return Err(CheckError::new(
+                    "C0307",
+                    real.name.clone(),
+                    format!(
+                        "realization `{}` cannot verify source relation `{law_name}`: unmapped source generator(s) {}",
+                        real.name,
+                        unmapped.join(", ")
+                    ),
+                ));
+            }
+        }
+        let lhs_img = apply_realization_in_theory(Some(dst), &resolved_real, &lhs_src);
+        let rhs_img = apply_realization_in_theory(Some(dst), &resolved_real, &rhs_src);
+        let mapped_params: Vec<(SmolStr, Obj)> = params
+            .iter()
+            .map(|(p, o)| (p.clone(), map_obj(real, o)))
+            .collect();
+        Ok(CoreRelation {
+            name: law_name.clone(),
+            params: mapped_params,
+            lhs: lhs_img,
+            rhs: rhs_img,
+        })
+    })
+}
+
+/// Preserve object annotations even in a realization whose concrete algebra
+/// encodes every identity by the same polynomial or fusion coefficient.
+pub fn typed_generator_image(
+    dst: &CoreTheory,
+    real: &CoreRealize,
+    decl: &GenDecl,
+) -> Result<CoreTerm, CheckError> {
+    let expected = Obj::hom(map_obj(real, &decl.dom), map_obj(real, &decl.cod));
+    let image = apply_realization_in_theory(Some(dst), real, &decl.prototype());
+    check_obj_declared(dst, &expected)
+        .and_then(|_| term_objects_declared_in(dst, &image))
+        .map_err(|msg| {
+            CheckError::new(
+                "C0308",
+                real.name.clone(),
+                format!(
+                    "realization `{}` image of `{}`: {msg}",
+                    real.name, decl.name
+                ),
+            )
+        })?;
+    let j = check_term(dst, &TypeEnv::default(), &image)?;
+    if j.ty != expected {
+        return Err(CheckError::new(
+            "C0302",
+            real.name.clone(),
+            format!(
+                "realization `{}` breaks functoriality on `{}`: expected `{expected:?}`, got `{:?}`",
+                real.name, decl.name, j.ty
+            ),
+        ));
+    }
+    Ok(image)
 }
 
 /// Type-check an exact-to-physical realization `realize R : C_exact -> Model_phys`,
@@ -1023,7 +946,21 @@ pub fn check_realization_with_prover(
             format!("unknown target theory `{}`", real.target_theory),
         )]);
     };
+    let completed = real
+        .completed(src, dst)
+        .map_err(|message| vec![CheckError::new("C0300", real.name.clone(), message)])?;
+    let real = completed.as_ref();
     for (src_obj, dst_obj) in &real.obj_map {
+        if !src.objects.contains(src_obj) {
+            errors.push(CheckError::new(
+                "C0308",
+                real.name.clone(),
+                format!(
+                    "realization `{}` maps unknown object `{src_obj}` of `{}`",
+                    real.name, src.name
+                ),
+            ));
+        }
         if let Err(msg) = check_obj_declared(dst, dst_obj) {
             errors.push(CheckError::new(
                 "C0308",
@@ -1035,8 +972,7 @@ pub fn check_realization_with_prover(
             ));
         }
     }
-    let dst_env = TypeEnv::default();
-    for (gen_name, image) in &real.gen_map {
+    for gen_name in real.gen_map.keys() {
         let Some(decl) = src.generators.get(gen_name) else {
             errors.push(CheckError::new(
                 "C0301",
@@ -1048,18 +984,19 @@ pub fn check_realization_with_prover(
             ));
             continue;
         };
-        let expected = Obj::hom(map_obj(real, &decl.dom), map_obj(real, &decl.cod));
-        match check_term(dst, &dst_env, image) {
-            Ok(j) if j.ty != expected => errors.push(CheckError::new(
-                "C0302",
-                real.name.clone(),
-                format!(
-                    "realization `{}` breaks functoriality on `{gen_name}`: expected `{expected:?}`, got `{:?}`",
-                    real.name, j.ty
-                ),
-            )),
-            Ok(_) => {
-                if decl.hermitian && !term_is_hermitian(dst, image) {
+        match typed_generator_image(dst, real, decl) {
+            Ok(checked_image) => {
+                let expanded_img = expand_defs_in_term(dst, &checked_image, &BTreeSet::new(), 0);
+                if decl.hermitian
+                    && !term_is_hermitian(dst, &expanded_img)
+                    && !verify_target_relation_equiv(
+                        dst,
+                        &[],
+                        &CoreTerm::adj(expanded_img.clone()),
+                        &expanded_img,
+                        prover,
+                    )
+                {
                     errors.push(CheckError::new(
                         "C0303",
                         real.name.clone(),
@@ -1069,15 +1006,29 @@ pub fn check_realization_with_prover(
                         ),
                     ));
                 }
-                if decl.unitary && !term_is_unitary(dst, image) {
-                    errors.push(CheckError::new(
-                        "C0304",
-                        real.name.clone(),
-                        format!(
-                            "realization `{}` maps unitary generator `{gen_name}` to non-unitary target term",
-                            real.name
-                        ),
-                    ));
+                if decl.unitary {
+                    let unitary_ok = term_is_unitary(dst, &expanded_img)
+                        || decl
+                            .attribute_equations(
+                                expanded_img,
+                                CoreTerm::adj,
+                                CoreTerm::comp,
+                                |obj| CoreTerm::Id(map_obj(real, obj).normalize_monoidal()),
+                            )
+                            .skip(usize::from(decl.hermitian))
+                            .all(|(_, lhs, rhs)| {
+                                verify_target_relation_equiv(dst, &[], &lhs, &rhs, prover)
+                            });
+                    if !unitary_ok {
+                        errors.push(CheckError::new(
+                            "C0304",
+                            real.name.clone(),
+                            format!(
+                                "realization `{}` maps unitary generator `{gen_name}` to non-unitary target term",
+                                real.name
+                            ),
+                        ));
+                    }
                 }
             }
             Err(e) => errors.push(e),
@@ -1086,63 +1037,35 @@ pub fn check_realization_with_prover(
 
     // Strict functoriality requires preserving every source equational relation and exact rule.
     if errors.is_empty() {
-        // Resolve target-local defs inside generator images up front so target def names
-        // cannot be accidentally captured by quantified source law parameters.
-        let mut resolved_real = real.clone();
-        for img in resolved_real.gen_map.values_mut() {
-            *img = expand_defs_in_term(dst, img, &BTreeSet::new(), 0);
-        }
-        type LawRef<'a> = (
-            &'a SmolStr,
-            &'a [(SmolStr, Obj)],
-            &'a CoreTerm,
-            &'a CoreTerm,
-        );
-        let laws: Vec<LawRef<'_>> = src
-            .relations
-            .iter()
-            .map(|r| (&r.name, r.params.as_slice(), &r.lhs, &r.rhs))
-            .chain(
-                src.rules
-                    .iter()
-                    .filter(|r| matches!(r.soundness, RuleSoundness::Exact))
-                    .map(|r| (&r.name, r.params.as_slice(), &r.lhs, &r.rhs)),
-            )
-            .collect();
-
-        for (law_name, params, lhs, rhs) in laws {
-            let law_bound: BTreeSet<SmolStr> = params.iter().map(|(p, _)| p.clone()).collect();
-            let lhs_src = expand_defs_in_term(src, lhs, &law_bound, 0);
-            let rhs_src = expand_defs_in_term(src, rhs, &law_bound, 0);
-            if src.name != dst.name {
-                let mut used = BTreeSet::new();
-                collect_generators(&lhs_src, &mut used);
-                collect_generators(&rhs_src, &mut used);
-                let unmapped: Vec<String> = used
-                    .into_iter()
-                    .filter(|g| src.generators.contains_key(g) && !real.gen_map.contains_key(g))
-                    .map(|g| g.to_string())
-                    .collect();
-                if !unmapped.is_empty() {
-                    errors.push(CheckError::new(
-                        "C0307",
-                        real.name.clone(),
-                        format!(
-                            "realization `{}` cannot verify source relation `{law_name}`: unmapped source generator(s) {}",
-                            real.name,
-                            unmapped.join(", ")
-                        ),
-                    ));
+        for mapped in mapped_laws(src, dst, real) {
+            let CoreRelation {
+                name: law_name,
+                params: mapped_params,
+                lhs: lhs_img,
+                rhs: rhs_img,
+            } = match mapped {
+                Ok(law) => law,
+                Err(e) => {
+                    errors.push(e);
                     continue;
                 }
-            }
-
-            let lhs_img = apply_realization(&resolved_real, &lhs_src);
-            let rhs_img = apply_realization(&resolved_real, &rhs_src);
-            let mapped_params: Vec<(SmolStr, Obj)> = params
+            };
+            if let Err(msg) = mapped_params
                 .iter()
-                .map(|(p, o)| (p.clone(), map_obj(real, o)))
-                .collect();
+                .try_for_each(|(_, ty)| check_obj_declared(dst, ty))
+                .and_then(|_| term_objects_declared_in(dst, &lhs_img))
+                .and_then(|_| term_objects_declared_in(dst, &rhs_img))
+            {
+                errors.push(CheckError::new(
+                    "C0308",
+                    real.name.clone(),
+                    format!(
+                        "realization `{}` image of law `{law_name}`: {msg}",
+                        real.name
+                    ),
+                ));
+                continue;
+            }
             let mut env = TypeEnv::default();
             for (p, ty) in &mapped_params {
                 env.vars.insert(p.clone(), Judgment::exact(ty.clone()));
@@ -1189,7 +1112,32 @@ pub fn check_realization_with_prover(
     }
 }
 
-fn check_obj_declared(theory: &CoreTheory, obj: &Obj) -> Result<(), String> {
+/// Validate object annotations even when the annotated subterm is internal
+/// and therefore absent from the type of the entire diagram.
+pub fn term_objects_declared_in(theory: &CoreTheory, term: &CoreTerm) -> Result<(), String> {
+    let check = |o| check_obj_declared(theory, o);
+    for node in term.subterms() {
+        match node {
+            CoreTerm::Id(o)
+            | CoreTerm::Eval(o)
+            | CoreTerm::Coeval(o)
+            | CoreTerm::Trace { traced: o, .. }
+            | CoreTerm::Lam { param_ty: o, .. } => check(o)?,
+            CoreTerm::Zero { dom: a, cod: b }
+            | CoreTerm::Braid {
+                left: a, right: b, ..
+            } => {
+                check(a)?;
+                check(b)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Check every named factor, including ones inside duals and direct sums.
+pub fn check_obj_declared(theory: &CoreTheory, obj: &Obj) -> Result<(), String> {
     match obj {
         Obj::Unit | Obj::Scalar(_) | Obj::Index(_) | Obj::Theory(_) => Ok(()),
         Obj::Named(n) => {
@@ -1210,29 +1158,56 @@ fn check_obj_declared(theory: &CoreTheory, obj: &Obj) -> Result<(), String> {
     }
 }
 
-fn collect_generators(term: &CoreTerm, out: &mut BTreeSet<SmolStr>) {
-    match term {
-        CoreTerm::Gen { name, .. } => {
-            out.insert(name.clone());
-        }
-        CoreTerm::Comp(a, b)
-        | CoreTerm::Tensor(a, b)
-        | CoreTerm::Add(a, b)
-        | CoreTerm::App { func: a, arg: b } => {
-            collect_generators(a, out);
-            collect_generators(b, out);
-        }
-        CoreTerm::Scale { body, .. }
-        | CoreTerm::Adj(body)
-        | CoreTerm::Trace { body, .. }
-        | CoreTerm::Lam { body, .. }
-        | CoreTerm::Sum { body, .. }
-        | CoreTerm::Prod { body, .. } => collect_generators(body, out),
-        _ => {}
+/// Route a realization by the generators its images actually use. A surface
+/// theory may contain both local fields and MPOs. A mixed expression must
+/// never be discharged by checking just its MPO factors.
+pub fn is_mpo_realization(module: &CoreModule, real: &CoreRealize) -> bool {
+    let Some(dst) = module.theories.get(&real.target_theory) else {
+        return false;
+    };
+    if !dst
+        .generators
+        .values()
+        .any(|g| matches!(g.algebra, Some(GenAlgebra::MpoLoop { .. })))
+    {
+        return false;
     }
+    let Some(src) = module.theories.get(&real.source_theory) else {
+        return false;
+    };
+    let Ok(completed) = real.completed(src, dst) else {
+        return false;
+    };
+    realization_targets(dst, &completed).is_some_and(|used| {
+        !used.is_empty()
+            && used.iter().all(|g| {
+                matches!(
+                    dst.generators.get(g).and_then(|d| d.algebra.as_ref()),
+                    Some(GenAlgebra::MpoLoop { .. })
+                )
+            })
+    })
 }
 
-fn expand_defs_in_term(
+/// Target generators actually used by the realization. A recursive or
+/// unresolved definition cannot be treated as an empty set of operators.
+pub fn realization_targets(dst: &CoreTheory, real: &CoreRealize) -> Option<BTreeSet<SmolStr>> {
+    let mut used = BTreeSet::new();
+    for image in real.gen_map.values() {
+        let image = expand_defs_in_term(dst, image, &BTreeSet::new(), 0);
+        used.extend(image.generator_names().cloned());
+        let mut vars = BTreeSet::new();
+        free_vars(&image, &mut vars);
+        if vars.iter().any(|v| dst.defs.contains_key(v)) {
+            return None;
+        }
+        used.extend(vars.into_iter().filter(|v| dst.generators.contains_key(v)));
+    }
+    Some(used)
+}
+
+/// Expand theory-local definitions without substituting shadowed variables.
+pub fn expand_defs_in_term(
     theory: &CoreTheory,
     term: &CoreTerm,
     bound: &BTreeSet<SmolStr>,
@@ -1243,13 +1218,21 @@ fn expand_defs_in_term(
     }
     match term {
         CoreTerm::Var(v) => {
-            if !bound.contains(v)
-                && let Some(def) = theory.defs.get(v)
-            {
-                expand_defs_in_term(theory, def, bound, depth + 1)
-            } else {
-                term.clone()
+            if !bound.contains(v) {
+                if let Some(def) = theory.defs.get(v) {
+                    return expand_defs_in_term(theory, def, &BTreeSet::new(), depth + 1);
+                }
+                // check_term also accepts a bare, nullary generator as a Var.
+                // Canonicalize before mapping so target names cannot capture it.
+                if theory
+                    .generators
+                    .get(v)
+                    .is_some_and(|g| g.index_params.is_empty())
+                {
+                    return CoreTerm::generator(v.clone(), vec![]);
+                }
             }
+            term.clone()
         }
         CoreTerm::Comp(a, b) => CoreTerm::comp(
             expand_defs_in_term(theory, a, bound, depth + 1),
@@ -1329,6 +1312,13 @@ fn verify_target_relation_equiv(
     let bound: BTreeSet<SmolStr> = params.iter().map(|(p, _)| p.clone()).collect();
     let lhs_exp = expand_defs_in_term(dst, lhs, &bound, 0);
     let rhs_exp = expand_defs_in_term(dst, rhs, &bound, 0);
+
+    if params.is_empty()
+        && let Some(verdict) = CanonicalAlgebraCarrier::try_decide_equal(dst, &lhs_exp, &rhs_exp)
+    {
+        return verdict;
+    }
+
     let lhs_norm = MonoidalLinearCarrier
         .normalize(dst, &lhs_exp)
         .unwrap_or_else(|_| lhs_exp.clone());
@@ -1350,42 +1340,15 @@ fn verify_target_relation_equiv(
     }
 
     // Direct match against a declared exact relation or exact rule in the target theory.
-    for rel in &dst.relations {
-        if rel.params.is_empty() {
-            let rl = MonoidalLinearCarrier
-                .normalize(
-                    dst,
-                    &expand_defs_in_term(dst, &rel.lhs, &BTreeSet::new(), 0),
-                )
-                .unwrap_or_else(|_| rel.lhs.clone());
-            let rr = MonoidalLinearCarrier
-                .normalize(
-                    dst,
-                    &expand_defs_in_term(dst, &rel.rhs, &BTreeSet::new(), 0),
-                )
-                .unwrap_or_else(|_| rel.rhs.clone());
-            if (lhs_norm == rl && rhs_norm == rr) || (lhs_norm == rr && rhs_norm == rl) {
-                return true;
-            }
-        }
-    }
-    for rule in &dst.rules {
-        if matches!(rule.soundness, RuleSoundness::Exact) && rule.params.is_empty() {
-            let rl = MonoidalLinearCarrier
-                .normalize(
-                    dst,
-                    &expand_defs_in_term(dst, &rule.lhs, &BTreeSet::new(), 0),
-                )
-                .unwrap_or_else(|_| rule.lhs.clone());
-            let rr = MonoidalLinearCarrier
-                .normalize(
-                    dst,
-                    &expand_defs_in_term(dst, &rule.rhs, &BTreeSet::new(), 0),
-                )
-                .unwrap_or_else(|_| rule.rhs.clone());
-            if (lhs_norm == rl && rhs_norm == rr) || (lhs_norm == rr && rhs_norm == rl) {
-                return true;
-            }
+    let normalize = |term: &CoreTerm| {
+        MonoidalLinearCarrier
+            .normalize(dst, &expand_defs_in_term(dst, term, &BTreeSet::new(), 0))
+            .unwrap_or_else(|_| term.clone())
+    };
+    for (_, _, left, right) in dst.closed_laws() {
+        let (rl, rr) = (normalize(left), normalize(right));
+        if (lhs_norm == rl && rhs_norm == rr) || (lhs_norm == rr && rhs_norm == rl) {
+            return true;
         }
     }
 
@@ -1432,14 +1395,15 @@ fn term_is_unitary(theory: &CoreTheory, term: &CoreTerm) -> bool {
 
 /// Authoritative module-wide check across all theories, global rules, derives, and realizations.
 pub fn check_module(module: &CoreModule) -> Result<(), Vec<CheckError>> {
-    check_module_with_prover(module, None)
+    check_module_with_host(module, None, &[])
 }
 
-/// Same as [`check_module`], with an optional exact equational prover for strict realization
-/// relation verification.
-pub fn check_module_with_prover(
+/// Same as [`check_module`], with the host's normalizers and an optional exact equational
+/// prover for strict realization relation verification.
+pub fn check_module_with_host(
     module: &CoreModule,
     prover: Option<&ExactEquivProver<'_>>,
+    carriers: HostCarriers<'_>,
 ) -> Result<(), Vec<CheckError>> {
     let mut errors = Vec::new();
     for theory in module.theories.values() {
@@ -1472,16 +1436,50 @@ pub fn check_module_with_prover(
                 format!("duplicate transform name `{}` in module", tr.name),
             ));
         }
+        if !module.theories.contains_key(&tr.input_theory) {
+            errors.push(CheckError::new(
+                "C0305",
+                tr.name.clone(),
+                format!(
+                    "transform `{}` references unknown input theory `{}`",
+                    tr.name, tr.input_theory
+                ),
+            ));
+        }
+        if !module.theories.contains_key(&tr.output_theory) {
+            errors.push(CheckError::new(
+                "C0305",
+                tr.name.clone(),
+                format!(
+                    "transform `{}` references unknown output theory `{}`",
+                    tr.name, tr.output_theory
+                ),
+            ));
+        }
     }
-    for real in &module.global_realizations {
+    let mut checked_reals = BTreeSet::new();
+    for real in module.realizations() {
+        if !checked_reals.insert(&real.name) {
+            errors.push(CheckError::new(
+                "C0306",
+                real.name.clone(),
+                format!("conflicting realization declarations named `{}`", real.name),
+            ));
+        }
         if let Err(es) = check_realization_with_prover(module, real, prover) {
             errors.extend(es);
         }
     }
-    for theory in module.theories.values() {
-        for real in &theory.realizations {
-            if let Err(es) = check_realization_with_prover(module, real, prover) {
-                errors.extend(es);
+    for derive in &module.global_derives {
+        for step in &derive.steps {
+            if let DeriveStep::Normalize { carrier } = step
+                && let Err(unknown) = find_carrier(carriers, carrier)
+            {
+                errors.push(CheckError::new(
+                    "C0305",
+                    derive.name.clone(),
+                    format!("derive `{}`: {unknown}", derive.name),
+                ));
             }
         }
     }

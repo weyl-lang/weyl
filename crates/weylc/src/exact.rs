@@ -14,6 +14,7 @@
 //! theorems through the Lean pipeline.
 
 mod certify;
+pub(crate) mod gauge;
 pub mod lower;
 mod proof;
 mod report;
@@ -21,10 +22,10 @@ mod solve;
 
 use lower::{LowerError, Scope};
 pub use proof::OperatorStatus;
-pub use report::render;
 use smol_str::SmolStr;
 pub use solve::{FamilySummary, Generator, Modulo, SolveOutcome, SolveStmt, solve_on};
 use solve::{check_invariance, modulo};
+use weyl_core::LeanCheck;
 use weyl_hir::hir::{GivenIdentity, HirModule, Item};
 use weyl_lean::ir::{Kind, Prop, Theorem};
 use weyl_lean::library;
@@ -70,6 +71,7 @@ pub fn analyze(module: &HirModule) -> ExactProgram {
 /// The exact-layer statements of `declared`, with the model families `module`, the
 /// elaborated program, found in it.
 pub(crate) fn analyze_module(declared: &HirModule, module: &HirModule) -> ExactProgram {
+    let has_core_work = module.core.has_declared_items();
     let gauge = crate::gauge_model::GaugeProgram(module.gauge.clone().unwrap_or_default());
     let cohomology = module.cohomology.clone().unwrap_or_default();
     let tensor = crate::tensor_model::analyze(module);
@@ -77,14 +79,14 @@ pub(crate) fn analyze_module(declared: &HirModule, module: &HirModule) -> ExactP
         return ExactProgram {
             diagnostics: tensor.diagnostics.clone(),
             tensor,
-            pure: true,
+            pure: !has_core_work,
             ..Default::default()
         };
     }
     if cohomology.active {
         return ExactProgram {
             cohomology,
-            pure: true,
+            pure: !has_core_work,
             ..Default::default()
         };
     }
@@ -93,12 +95,12 @@ pub(crate) fn analyze_module(declared: &HirModule, module: &HirModule) -> ExactP
         return ExactProgram {
             diagnostics: string_net.diagnostics.clone(),
             string_net,
-            pure: true,
+            pure: !has_core_work,
             ..Default::default()
         };
     }
     let mut out = ExactProgram {
-        pure: true,
+        pure: !has_core_work,
         ..ExactProgram::default()
     };
     let error = |code: DiagCode, span: Span, message: String| {
@@ -357,10 +359,12 @@ pub(crate) fn analyze_module(declared: &HirModule, module: &HirModule) -> ExactP
     out
 }
 
-/// What `run` did with the exact-layer statements.
+/// Details of a completed execution. Accessed read-only through [`ExactReport`].
 #[derive(Debug, Clone, Default)]
-pub struct ExactReport {
+pub struct ExactResults {
     checked_symmetry: bool,
+    checked_tensor: bool,
+    pub checked_gauge: Option<LeanCheck>,
     pub checked_boundaries: Vec<String>,
     pub checked_modular: Vec<String>,
     pub solved: Vec<(usize, Vec<SolveOutcome>)>,
@@ -371,7 +375,51 @@ pub struct ExactReport {
     pub diagnostics: Vec<Diagnostic>,
 }
 
+/// A report is bound to its original program and kernel results. Rendering a
+/// report must never substitute an edited program or a different set of claims.
+#[derive(Debug, Clone)]
+pub struct ExactReport {
+    results: ExactResults,
+    output: String,
+    lean: LeanCheck,
+}
+
+impl std::ops::Deref for ExactReport {
+    type Target = ExactResults;
+
+    fn deref(&self) -> &Self::Target {
+        &self.results
+    }
+}
+
+/// Compatibility entry point. [`ExactReport::output`] retains the original program's text.
+pub fn render(_program: &ExactProgram, report: &ExactReport) -> String {
+    report.output.clone()
+}
+
 impl ExactReport {
+    pub fn output(&self) -> &str {
+        &self.output
+    }
+
+    pub fn lean(&self) -> &LeanCheck {
+        &self.lean
+    }
+
+    /// The exit status tracks execution. Assumptions and partial solution
+    /// sets can execute successfully without being proofs.
+    pub fn verification(&self) -> &'static str {
+        if !self.ok() {
+            "failed"
+        } else if self.lean.is_complete() {
+            "pass"
+        } else if self.lean.open.is_empty() {
+            "not_requested"
+        } else {
+            "inconclusive"
+        }
+    }
+
     /// Whether nothing failed: every solve ran and every theorem is proved or assumed.
     pub fn ok(&self) -> bool {
         !self.diagnostics.iter().any(Diagnostic::is_error)
@@ -396,9 +444,15 @@ impl ExactReport {
 
 /// Run the exact-layer statements. With `lean` false, theorems go through `falsify` only.
 pub fn execute(program: &ExactProgram, lean: bool) -> ExactReport {
-    let mut report = ExactReport::default();
-    certify::run(program, &mut report);
-    solve::run(program, &mut report);
-    proof::run(program, lean, &mut report);
-    report
+    let mut results = ExactResults::default();
+    certify::run(program, &mut results);
+    solve::run(program, &mut results);
+    proof::run(program, lean, &mut results);
+    let output = report::render(program, &results);
+    let lean = report::evidence(program, &results);
+    ExactReport {
+        results,
+        output,
+        lean,
+    }
 }

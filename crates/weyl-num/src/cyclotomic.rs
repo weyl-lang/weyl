@@ -289,10 +289,21 @@ impl Cyclotomic {
         out
     }
 
+    /// Least positive root order divisible by both orders, if representable.
+    pub fn common_order(n: u32, m: u32) -> Option<u32> {
+        if n == 0 || m == 0 {
+            return None;
+        }
+        u32::try_from(num_integer::lcm(u64::from(n), u64::from(m))).ok()
+    }
+
     /// The same number as an element of `Q(ζ_m)`, for `n | m`.
     pub fn embed(&self, m: u32) -> Option<Self> {
         if m == 0 || !m.is_multiple_of(self.n) {
             return None;
+        }
+        if m == self.n {
+            return Some(self.clone());
         }
         let step = (m / self.n) as usize;
         let mut poly = vec![Rational::zero(); (self.coeffs.len() - 1) * step + 1];
@@ -314,7 +325,10 @@ impl Cyclotomic {
         if let Some(q) = self.as_rational() {
             return Some(Self::from_rational(m, q));
         }
-        let l = u32::try_from(num_integer::lcm(u64::from(self.n), u64::from(m))).ok()?;
+        let l = Self::common_order(self.n, m)?;
+        if l == m {
+            return self.embed(m);
+        }
         let target = self.embed(l)?;
         let deg = totient(m);
         let basis: Vec<Self> = (0..deg)
@@ -504,6 +518,17 @@ mod tests {
 
     fn q(n: i64, d: i64) -> Rational {
         Rational::new_i64(n, d).unwrap()
+    }
+
+    #[test]
+    fn common_orders_are_positive_and_do_not_wrap() {
+        assert_eq!(Cyclotomic::common_order(6, 8), Some(24));
+        assert_eq!(Cyclotomic::common_order(0, 8), None);
+        assert_eq!(Cyclotomic::common_order(2, u32::MAX), None);
+        assert_eq!(Cyclotomic::common_order(3, u32::MAX), Some(u32::MAX));
+        let z = Cyclotomic::root(12, 7);
+        assert_eq!(z.embed(12), Some(z.clone()));
+        assert_eq!(z.restrict(12), Some(z));
     }
 
     #[test]

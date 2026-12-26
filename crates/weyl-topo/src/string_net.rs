@@ -61,8 +61,13 @@ pub struct PlaquetteBlocks {
     columns: BTreeMap<Configuration, Columns>,
 }
 
+type Sink<'a> = Option<&'a mut dyn FnMut(ContractionStep<'_>)>;
+
 pub enum ContractionStep<'a> {
     Projectors(&'a PlaquetteBlocks),
+    /// A term of the reverse composition in a commutator column.
+    ReverseProduct(&'a [u32], &'a Cyclotomic, &'a Cyclotomic),
+    EndCommutator,
     Product(&'a [u32], &'a Cyclotomic, &'a Cyclotomic),
     Column(&'a State),
     Diagonal(&'a Cyclotomic),
@@ -180,16 +185,28 @@ impl StringNet {
         blocks: &PlaquetteBlocks,
         face: &Face,
         column: &State,
-        emit: &mut impl FnMut(ContractionStep<'_>),
+        emit: &mut dyn FnMut(ContractionStep<'_>),
     ) -> State {
         let mut next = State::new();
+        self.column_products(blocks, face, column, |output, c, d| {
+            emit(ContractionStep::Product(&output, c, d));
+            add(&mut next, output, c * d);
+        });
+        next
+    }
+
+    pub(crate) fn column_products(
+        &self,
+        blocks: &PlaquetteBlocks,
+        face: &Face,
+        column: &State,
+        mut product: impl FnMut(Configuration, &Cyclotomic, &Cyclotomic),
+    ) {
         for (input, c) in column {
             for (output, d) in self.apply(blocks, face, input) {
-                emit(ContractionStep::Product(&output, c, &d));
-                add(&mut next, output, c * &d);
+                product(output, c, &d);
             }
         }
-        next
     }
 
     pub fn new(category: FusionData) -> Result<Self, String> {
@@ -259,6 +276,24 @@ impl StringNet {
             .with_metric(VertexMetric {
                 base: phi,
                 exponents: BTreeMap::from([([1, 1, 1], 1)]),
+            })
+    }
+
+    /// Ising over `Q(ζ₁₆)` in the unitary gauge of [`FusionData::ising`].
+    pub fn ising() -> Self {
+        Self::new(FusionData::ising()).expect("Ising is a spherical fusion category")
+    }
+
+    /// `Rep(S₃)` over `ℚ` in the rational gauge of [`FusionData::rep_s3`], whose σσσ
+    /// vertices carry norm factor `1/√2` relative to the `1`/`ε` channels.
+    pub fn rep_s3() -> Self {
+        let half =
+            Cyclotomic::from_rational(2, weyl_num::Rational::new_i64(1, 2).expect("nonzero"));
+        Self::new(FusionData::rep_s3())
+            .expect("Rep(S₃) is a spherical fusion category")
+            .with_metric(VertexMetric {
+                base: half,
+                exponents: BTreeMap::from([([2, 2, 2], 1)]),
             })
     }
 
@@ -466,6 +501,14 @@ impl StringNet {
     /// B_p = Σ_s d_s B^s / Σ_s d_s d_s̄ for a face of length `len`, sector by sector, with
     /// exact checks of idempotency and of Hermiticity in the configuration metric.
     pub fn plaquette_blocks(&self, len: usize) -> Result<PlaquetteBlocks, String> {
+        self.build_blocks(len, true)
+    }
+
+    pub(crate) fn build_blocks(
+        &self,
+        len: usize,
+        check_square: bool,
+    ) -> Result<PlaquetteBlocks, String> {
         if self.metric.base.order() != self.category.n || !self.metric.base.is_positive_real() {
             return Err(
                 "vertex metric requires a positive real base in the coefficient field".into(),
@@ -499,7 +542,7 @@ impl StringNet {
             if b.is_zero() {
                 continue;
             }
-            if b.mul(&b) != b {
+            if check_square && b.mul(&b) != b {
                 return Err(format!("idempotency fails in outer sector {legs:?}"));
             }
             // Identity slots are restored so that every key spells whole configurations.
@@ -593,33 +636,41 @@ impl StringNet {
         MatrixUnitOp::from_terms(self.category.n, self.simples(), sites, terms)
     }
 
-    fn compose_on(
-        &self,
-        blocks: &PlaquetteBlocks,
-        first: &Face,
-        after: &Face,
-        config: &[u32],
-    ) -> BTreeMap<Configuration, Cyclotomic> {
-        let mut result = BTreeMap::new();
-        for (middle, a) in self.apply(blocks, first, config) {
-            for (end, b) in self.apply(blocks, after, &middle) {
-                add(&mut result, end, &a * &b);
-            }
-        }
-        result
-    }
-
-    /// The first state on which the two faces' operators fail to commute.
+    /// Emit both orders of each column as sparse products. Standalone numerical
+    /// callers without a certificate sink evaluate the same products locally.
     fn commutator_defect<'a>(
         &self,
         blocks: &PlaquetteBlocks,
         p: &Face,
         q: &Face,
         states: &'a [Configuration],
+        emit: &mut Sink<'_>,
     ) -> Option<&'a Configuration> {
-        states.iter().find(|state| {
-            self.compose_on(blocks, p, q, state) != self.compose_on(blocks, q, p, state)
-        })
+        for state in states {
+            let mut difference = State::new();
+            for (first, after, reverse) in [(p, q, false), (q, p, true)] {
+                for (middle, a) in self.apply(blocks, first, state) {
+                    for (end, b) in self.apply(blocks, after, &middle) {
+                        if let Some(record) = emit {
+                            record(if reverse {
+                                ContractionStep::ReverseProduct(&end, &a, &b)
+                            } else {
+                                ContractionStep::Product(&end, &a, &b)
+                            });
+                        } else {
+                            let term = &a * &b;
+                            add(&mut difference, end, if reverse { -term } else { term });
+                        }
+                    }
+                }
+            }
+            if let Some(record) = emit {
+                record(ContractionStep::EndCommutator);
+            } else if !difference.is_empty() {
+                return Some(state);
+            }
+        }
+        None
     }
 
     /// Enumerate the Q_v = 1 subspace, pruning a vertex as soon as its last edge is fixed.
@@ -670,8 +721,11 @@ impl StringNet {
     /// sector. Jointly inadmissible states are annihilated by both compositions:
     /// each loop preserves every vertex constraint, including its neighbor's.
     pub fn verify_adjacent(&self) -> Result<usize, String> {
+        self.adjacent(&self.plaquette_blocks(6)?, &mut None)
+    }
+
+    fn adjacent(&self, blocks: &PlaquetteBlocks, emit: &mut Sink<'_>) -> Result<usize, String> {
         let lattice = GaugeLattice::honeycomb_torus(4, 4);
-        let blocks = self.plaquette_blocks(6)?;
         let p = Face::of(&lattice, 0);
         let q = (1..lattice.plaquettes.len())
             .map(|q| Face::of(&lattice, q))
@@ -696,7 +750,7 @@ impl StringNet {
         let faces = [p.relabel(local), q.relabel(local)];
         let edges: Vec<_> = support.iter().map(|&e| lattice.edges[e as usize]).collect();
         let states = self.admissible(&edges, &faces);
-        if let Some(state) = self.commutator_defect(&blocks, &faces[0], &faces[1], &states) {
+        if let Some(state) = self.commutator_defect(blocks, &faces[0], &faces[1], &states, emit) {
             return Err(format!(
                 "adjacent plaquette commutator is nonzero in configuration {state:?}"
             ));
@@ -708,15 +762,38 @@ impl StringNet {
     /// pair whose loops touch, and the ordinary trace of the product of all commuting
     /// idempotents on Q_v = 1, which is the ground-space dimension in any order.
     pub fn verify_torus(&self, lx: u32, ly: u32) -> Result<StringNetReport, String> {
-        self.torus_contractions(lx, ly, |_| {})
+        self.torus(lx, ly, None, false).map(|(report, _)| report)
     }
 
+    /// Emit sparse equations for a finite torus. The caller certifies them.
     pub fn torus_contractions(
         &self,
         lx: u32,
         ly: u32,
         mut emit: impl FnMut(ContractionStep<'_>),
     ) -> Result<StringNetReport, String> {
+        self.torus(lx, ly, Some(&mut emit), false)
+            .map(|(report, _)| report)
+    }
+
+    /// Generate a torus trace and the 19-edge patch from one set of blocks.
+    /// The consumer must certify the projector and commutator equations.
+    pub fn torus_and_patch_contractions(
+        &self,
+        lx: u32,
+        ly: u32,
+        mut emit: impl FnMut(ContractionStep<'_>),
+    ) -> Result<(StringNetReport, usize), String> {
+        self.torus(lx, ly, Some(&mut emit), true)
+    }
+
+    fn torus(
+        &self,
+        lx: u32,
+        ly: u32,
+        mut certificate: Sink<'_>,
+        include_patch: bool,
+    ) -> Result<(StringNetReport, usize), String> {
         if lx < 2 || ly < 2 {
             return Err("string-net torus periods must be at least two".into());
         }
@@ -735,7 +812,7 @@ impl StringNet {
             return Err("finite torus exceeds the two-million-configuration budget".into());
         }
         let lattice = GaugeLattice::honeycomb_torus(lx, ly);
-        let blocks = self.plaquette_blocks(6)?;
+        let blocks = self.build_blocks(6, certificate.is_none())?;
         let faces: Vec<_> = (0..lattice.plaquettes.len())
             .map(|p| Face::of(&lattice, p))
             .collect();
@@ -745,13 +822,29 @@ impl StringNet {
             .filter(|&(p, q)| faces[p].touches(&faces[q]))
             .collect();
         for &(p, q) in &pairs {
-            if let Some(state) = self.commutator_defect(&blocks, &faces[p], &faces[q], &states) {
+            if let Some(state) =
+                self.commutator_defect(&blocks, &faces[p], &faces[q], &states, &mut certificate)
+            {
                 return Err(format!(
                     "plaquettes {p} and {q} do not commute on {state:?}"
                 ));
             }
         }
-        emit(ContractionStep::Projectors(&blocks));
+        let adjacent = if let Some(record) = &mut certificate {
+            record(ContractionStep::Projectors(&blocks));
+            if include_patch {
+                self.adjacent(&blocks, &mut certificate)?
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let mut emit = |step: ContractionStep<'_>| {
+            if let Some(record) = &mut certificate {
+                record(step);
+            }
+        };
         let mut trace = Cyclotomic::zero(self.category.n);
         for state in &states {
             let mut column = BTreeMap::from([(state.clone(), self.one())]);
@@ -765,14 +858,17 @@ impl StringNet {
             }
         }
         emit(ContractionStep::Trace(&trace));
-        Ok(StringNetReport {
-            vertices: lattice.n_vertices,
-            edges: lattice.edges.len(),
-            plaquettes: faces.len(),
-            allowed_states: states.len(),
-            adjacent_pairs: pairs.len(),
-            ground_state_degeneracy: trace,
-        })
+        Ok((
+            StringNetReport {
+                vertices: lattice.n_vertices,
+                edges: lattice.edges.len(),
+                plaquettes: faces.len(),
+                allowed_states: states.len(),
+                adjacent_pairs: pairs.len(),
+                ground_state_degeneracy: trace,
+            },
+            adjacent,
+        ))
     }
 }
 

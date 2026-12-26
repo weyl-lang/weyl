@@ -2532,13 +2532,15 @@ dependencies = [
  "num-integer",
  "serde",
  "serde_json",
- "tempfile",
  "weyl-canonical",
+ "weyl-core",
  "weyl-egraph",
  "weyl-group",
  "weyl-num",
+ "weyl-symtft",
  "weyl-syntax",
  "weyl-topo",
+ "weyl-types",
 ]
 
 [[package]]
@@ -2648,6 +2650,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "weyl-symtft"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "smol_str",
+ "weyl-canonical",
+ "weyl-core",
+ "weyl-group",
+ "weyl-num",
+ "weyl-sir",
+ "weyl-topo",
+ "weyl-types",
+]
+
+[[package]]
 name = "weyl-syntax"
 version = "0.1.0"
 dependencies = [
@@ -2730,6 +2747,7 @@ dependencies = [
  "weyl-oracle",
  "weyl-rep",
  "weyl-series",
+ "weyl-symtft",
  "weyl-syntax",
  "weyl-tir",
  "weyl-topo",

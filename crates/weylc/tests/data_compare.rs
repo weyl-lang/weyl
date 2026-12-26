@@ -13,16 +13,23 @@ fn exact(j: f64, k: f64) -> f64 {
     2.0 * (1.0 + j * j - 2.0 * j * k.cos()).sqrt()
 }
 
+fn data_session(
+    name: &str,
+    source: impl Into<String>,
+    files: &[(&str, impl AsRef<str>)],
+) -> CompileSession {
+    let mut session = CompileSession::from_source(name, source);
+    session.data_files = files
+        .iter()
+        .map(|(name, text)| ((*name).to_owned(), text.as_ref().as_bytes().to_vec()))
+        .collect();
+    session
+}
+
 fn run(case: &str, files: &[(&str, String)], statements: &str) -> weylc::PipelineReport {
-    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("data-{case}"));
-    std::fs::create_dir_all(&dir).unwrap();
-    for (name, text) in files {
-        std::fs::write(dir.join(name), text).unwrap();
-    }
-    let mut session = CompileSession::from_source("ising.weyl", format!("{ISING}\n{statements}\n"));
-    session.data_root = Some(dir);
+    let session = data_session("ising.weyl", format!("{ISING}\n{statements}\n"), files);
     session.run_pipeline().unwrap_or_else(|diagnostics| {
-        panic!("{}", session.render_diagnostics(&diagnostics));
+        panic!("{case}: {}", session.render_diagnostics(&diagnostics));
     })
 }
 
@@ -194,15 +201,13 @@ fn a_dispersion_is_compared_at_the_momenta_of_the_column_k() {
     let model = ISING
         .replace("units  h = 1", "units h = meV = 1")
         .replace("J : small parameter", "J : small parameter ± δ");
-    let mut session = CompileSession::from_source(
+    let session = data_session(
         "ising.weyl",
         format!(
             "{model}\ngiven K : data from \"converted.dat\" with columns k in deg, E ± s in μeV\ncompare ω with E of K at J = 1/5, δ = 1/100\n"
         ),
+        &[("converted.dat", "0 1600 1\n180 2400 1\n")],
     );
-    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("data-dispersion");
-    std::fs::write(dir.join("converted.dat"), "0 1600 1\n180 2400 1\n").unwrap();
-    session.data_root = Some(dir);
     let converted = session
         .run_pipeline()
         .unwrap_or_else(|d| panic!("{}", session.render_diagnostics(&d)));
@@ -258,7 +263,11 @@ fn what_cannot_be_compared_is_undecided_with_its_cause() {
         Verdict::Inconclusive { cause, reason } => (*cause, reason.clone()),
         other => panic!("{other:?}"),
     };
-    let (missing, reason) = cause(&run("absent", &[], source));
+    // Distinguish a missing file under an existing root from a session with no root.
+    let mut session = CompileSession::from_source("ising.weyl", format!("{ISING}\n{source}\n"));
+    session.data_root =
+        Some(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures"));
+    let (missing, reason) = cause(&session.run_pipeline().unwrap());
     assert_eq!(missing, InconclusiveCause::MissingInput);
     assert!(reason.contains("gap.csv"), "{reason}");
 
@@ -279,7 +288,6 @@ fn what_cannot_be_compared_is_undecided_with_its_cause() {
     );
     assert!(cause(&free).1.contains("neither a column"));
 
-    let mut session = CompileSession::from_source("ising.weyl", format!("{ISING}\n{source}\n"));
     session.data_root = None;
     let report = session.run_pipeline().unwrap();
     assert!(cause(&report).1.contains("not read from a file"));
@@ -637,15 +645,13 @@ fn a_dispersion_on_a_plane_is_compared_at_both_components_of_the_momentum() {
         .iter()
         .map(|(x, y)| format!("{x} {y} {} 0.001\n", second(0.1, *x, *y)))
         .collect();
-    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("data-plane");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("surface.dat"), &rows).unwrap();
-    std::fs::write(dir.join("line.dat"), "0.0 1.6 0.001\n").unwrap();
+    let files = [
+        ("surface.dat", rows.as_str()),
+        ("line.dat", "0.0 1.6 0.001\n"),
+    ];
     let run = |statements: &str| {
         let program = SQUARE.replace("to total order 6", "to total order 2");
-        let mut session =
-            CompileSession::from_source("square.weyl", format!("{program}\n{statements}\n"));
-        session.data_root = Some(dir.clone());
+        let session = data_session("square.weyl", format!("{program}\n{statements}\n"), &files);
         session.run_pipeline().unwrap_or_else(|diagnostics| {
             panic!("{}", session.render_diagnostics(&diagnostics));
         })
@@ -811,8 +817,6 @@ compare Δ with Δ of G using J estimated with E of K, g estimated with E of K
 ";
     // Compute exact 3rd-order series values at (J0, g0) = (0.05, 0.02) on clustered momenta
     // so that cos(k) and cos(2k) are strongly correlated and cov(J, g) != 0.
-    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("data-multi-cov");
-    std::fs::create_dir_all(&dir).unwrap();
     // First derive the series to evaluate synthetic noiseless data from the same model.
     let base_session =
         CompileSession::from_source("nnn-base.weyl", model.split("given K :").next().unwrap());
@@ -858,15 +862,14 @@ compare Δ with Δ of G using J estimated with E of K, g estimated with E of K
         .map(|(&k, s)| format!("{k} {} {sigma_k}\n", omega_at(k, j0, g0) + s * sigma_k))
         .collect();
     let gap0 = eval_multi("Δ", j0, g0);
-    std::fs::write(dir.join("omega_nnn.dat"), &omega_rows).unwrap();
-    std::fs::write(
-        dir.join("gap_nnn.dat"),
-        format!("{} 0.0005\n", gap0 + 0.002),
-    )
-    .unwrap();
-
-    let mut session = CompileSession::from_source("nnn.weyl", model);
-    session.data_root = Some(dir);
+    let session = data_session(
+        "nnn.weyl",
+        model,
+        &[
+            ("omega_nnn.dat", omega_rows),
+            ("gap_nnn.dat", format!("{} 0.0005\n", gap0 + 0.002)),
+        ],
+    );
     let report = session
         .run_pipeline()
         .unwrap_or_else(|d| panic!("{}", session.render_diagnostics(&d)));
@@ -941,8 +944,6 @@ given M : data from \"omega_g.dat\" with columns k, E ± s
 estimate J from ω with E of K at g = 0 by least squares
 estimate g from ω with E of M using J estimated with E of K by least squares
 ";
-    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("data-seq-infer");
-    std::fs::create_dir_all(&dir).unwrap();
     let base =
         CompileSession::from_source("seq-base.weyl", model.split("given K :").next().unwrap())
             .run_pipeline()
@@ -982,11 +983,8 @@ estimate g from ω with E of M using J estimated with E of K by least squares
         .iter()
         .map(|&k| format!("{k} {} 0.002\n", omega_at(k, 0.05, 0.03)))
         .collect();
-    std::fs::write(dir.join("omega_j.dat"), rows_j).unwrap();
-    std::fs::write(dir.join("omega_g.dat"), rows_g).unwrap();
-
-    let mut session = CompileSession::from_source("seq.weyl", model);
-    session.data_root = Some(dir);
+    let mut files = vec![("omega_j.dat", &rows_j), ("omega_g.dat", &rows_g)];
+    let session = data_session("seq.weyl", model, &files);
     let report = session
         .run_pipeline()
         .unwrap_or_else(|d| panic!("{}", session.render_diagnostics(&d)));
@@ -1081,14 +1079,9 @@ compare ω with E of G using J estimated with E of K, g estimated with E of M\n"
         "{model}given N : data from \"omega_n.dat\" with columns k, E ± s\n\
 compare ω with E of N at J = 1/20 using g estimated with E of M\n"
     );
-    let dir2 = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("data-seq-infer");
-    let rows_n: String = MOMENTA
-        .iter()
-        .map(|&k| format!("{k} {} 0.002\n", omega_at(k, 0.05, 0.03)))
-        .collect();
-    std::fs::write(dir2.join("omega_n.dat"), rows_n).unwrap();
-    let mut session2 = CompileSession::from_source("seq-chain.weyl", chain_cmp);
-    session2.data_root = Some(dir2);
+    // N is an independent input with precisely the same samples as M.
+    files.push(("omega_n.dat", &rows_g));
+    let session2 = data_session("seq-chain.weyl", chain_cmp, &files);
     let report2 = session2
         .run_pipeline()
         .unwrap_or_else(|d| panic!("{}", session2.render_diagnostics(&d)));
@@ -1154,30 +1147,32 @@ estimate (x_c, zν) from Δ by dlog-Padé in J
 #[test]
 fn composite_units_dimension_mismatch_certified_exclusion_and_free_param_model_compare() {
     let ising = include_str!("../../../examples/ising_chain_pcut.weyl");
-    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("wave3-data-compare");
-    std::fs::create_dir_all(&dir).unwrap();
 
     // 1. Composite unit `meV/atom` (with `units h = 1 meV` -> `e₀` in meV/atom, 1:1 scale).
     // e₀(J=0.2) = -1 - 0.01 - ... ≈ -1.0101.
-    std::fs::write(dir.join("e0_mev.dat"), "0.2 -1.0101 0.005\n").unwrap();
     let comp_src = format!(
         "{}\ngiven D : data from \"e0_mev.dat\" with columns J, E ± s in meV/atom\ncompare e₀ with E of D\n",
         ising.replace("units  h = 1", "units  h = meV = 1")
     );
-    let mut s1 = CompileSession::from_source("comp-unit.weyl", comp_src);
-    s1.data_root = Some(dir.clone());
+    let s1 = data_session(
+        "comp-unit.weyl",
+        comp_src,
+        &[("e0_mev.dat", "0.2 -1.0101 0.005\n")],
+    );
     let r1 = s1
         .run_pipeline()
         .unwrap_or_else(|d| panic!("{}", s1.render_diagnostics(&d)));
     assert_eq!(r1.data_comparisons[0].verdict, "consistent");
 
     // 2. Column-dimension mismatch: comparing energy gap Δ against an angular column `in deg`.
-    std::fs::write(dir.join("bad_dim.dat"), "0.2 1.6 0.01\n").unwrap();
     let bad_dim = format!(
         "{ising}\ngiven D : data from \"bad_dim.dat\" with columns J, E ± s in deg\ncompare Δ with E of D\n"
     );
-    let mut s2 = CompileSession::from_source("bad-dim.weyl", bad_dim);
-    s2.data_root = Some(dir.clone());
+    let s2 = data_session(
+        "bad-dim.weyl",
+        bad_dim,
+        &[("bad_dim.dat", "0.2 1.6 0.01\n")],
+    );
     let r2 = s2.run_pipeline().unwrap();
     assert!(
         r2.verdicts.iter().any(|(_, v)| matches!(
@@ -1190,12 +1185,14 @@ fn composite_units_dimension_mismatch_certified_exclusion_and_free_param_model_c
     );
 
     // 3. Certified bound-backed exclusion: Ising chain x_c = 1 has a free-fermion certified bound (0.0).
-    std::fs::write(dir.join("xc_wrong.dat"), "0.5 0.01\n").unwrap();
     let cert_src = format!(
         "{ising}\ngiven D : data from \"xc_wrong.dat\" with columns x ± s\ncompare x_c with x of D\n"
     );
-    let mut s3 = CompileSession::from_source("cert-excl.weyl", cert_src);
-    s3.data_root = Some(dir.clone());
+    let s3 = data_session(
+        "cert-excl.weyl",
+        cert_src,
+        &[("xc_wrong.dat", "0.5 0.01\n")],
+    );
     let r3 = s3.run_pipeline().unwrap();
     assert_eq!(r3.data_comparisons[0].verdict, "excluded");
     assert!(
@@ -1217,14 +1214,13 @@ fn composite_units_dimension_mismatch_certified_exclusion_and_free_param_model_c
         .iter()
         .map(|&k| format!("{k} {} 0.005\n", 2.0 - 2.0 * 0.2 * k.cos()))
         .collect();
-    std::fs::write(dir.join("free_mc.dat"), omega_rows).unwrap();
+    let free_data = [("free_mc.dat", omega_rows)];
     let mc_src = format!(
         "{ising}\n\
 given D : data from \"free_mc.dat\" with columns k, E ± s\n\
 compare ω against Δ with E of D\n"
     );
-    let mut s4 = CompileSession::from_source("free-mc.weyl", mc_src);
-    s4.data_root = Some(dir);
+    let s4 = data_session("free-mc.weyl", mc_src, &free_data);
     let r4 = s4
         .run_pipeline()
         .unwrap_or_else(|d| panic!("{}", s4.render_diagnostics(&d)));
@@ -1241,9 +1237,7 @@ compare ω against Δ with E of D\n"
 given D : data from \"free_mc.dat\" with columns k, E ± s\n\
 compare ω against e₀ through order 1 with E of D\n"
     );
-    let mut s5 = CompileSession::from_source("unident-mc.weyl", unident_src);
-    s5.data_root =
-        Some(std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("wave3-data-compare"));
+    let s5 = data_session("unident-mc.weyl", unident_src, &free_data);
     let r5 = s5.run_pipeline().unwrap();
     assert!(
         r5.verdicts.iter().any(|(_, v)| matches!(

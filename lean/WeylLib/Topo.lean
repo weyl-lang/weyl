@@ -80,7 +80,9 @@ namespace ModularCategory
 open Functor.LaxMonoidal Functor.OplaxMonoidal Functor.Monoidal BraidedCategory
 noncomputable section
 variable {A B : Type u} [Category.{v} A] [MonoidalCategory A] [BraidedCategory A]
-  [M : ModularCategory.{v} B]
+
+section
+variable [Category.{v} B] [MonoidalCategory B] [BraidedCategory B]
 
 @[instance_reducible] def braidedInverse (e : B ≌ A) [e.functor.Braided] :
     letI := e.inverseMonoidal
@@ -98,7 +100,9 @@ variable {A B : Type u} [Category.{v} A] [MonoidalCategory A] [BraidedCategory A
     Functor.map_braiding,Category.assoc,Category.assoc,Category.assoc,μ_δ_assoc]
   exact congrArg (_ ≫ ·) (braiding_naturality (e.counitIso.hom.app X) (e.counitIso.hom.app Y))
 
-variable (F : A ⥤ B) [F.IsEquivalence]
+end
+
+variable [M : ModularCategory.{v} B] (F : A ⥤ B) [F.IsEquivalence]
 
 def pullTwist : 𝟭 A ≅ 𝟭 A :=
   NatIso.ofComponents (fun X => F.preimageIso (M.twist.app (F.obj X))) (by
@@ -673,7 +677,7 @@ namespace FusionCategory
 
 variable {C : Type u} [F : FusionCategory.{v} C]
 
-private theorem dim_le (d e : C → ℝ)
+theorem dim_le (d e : C → ℝ)
     (pd : ∀ i, 0 < d (F.representative i)) (pe : ∀ i, 0 < e (F.representative i))
     (td : ∀ X Y, d (X ⊗ Y) = d X * d Y) (te : ∀ X Y, e (X ⊗ Y) = e X * e Y)
     (sd : ∀ X {n : Nat} (f : Fin n → Fin F.rank),

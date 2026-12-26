@@ -3,6 +3,7 @@
 //! Exposes [`CompileSession`], [`Pass`], [`PassCx`], and [`HeuristicScheduler`]
 //! for both the thin CLI entrypoint and integration tests.
 
+pub mod anomaly;
 pub mod budget;
 pub mod control;
 pub mod data_compare;
@@ -18,7 +19,6 @@ pub mod sched_eval;
 pub mod string_net_model;
 pub mod sw_observables;
 pub mod sw_pass;
-pub mod symtft;
 pub mod tensor_model;
 
 pub use driver::{CheckOutput, CompileSession, PipelineReport, PlanOverrides};

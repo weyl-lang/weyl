@@ -1,7 +1,7 @@
 //! Running Lean.
 //!
 //! The Lean kernel is the only judge of a proof. Uncached checks start a fresh `lean`
-//! process on a whole file inside the pinned project (`lean/` in the repository: fixed
+//! process on a complete module over stdin in the pinned project (`lean/` in the repository: fixed
 //! Lean toolchain, fixed Mathlib commit), and a proof is accepted only if the file
 //! elaborates without errors **and** `#print axioms` reports nothing beyond Lean's three
 //! standard axioms and the citations the theorem declared. `sorry` and `native_decide`
@@ -11,15 +11,15 @@
 //! Audited successes and goal reads have separate content-addressed caches. Set
 //! `WEYL_LEAN_CACHE` to choose the directory (default `.lake/weyl-proof-cache`), or
 //! `WEYL_LEAN_NO_CACHE=1` to disable it. Keys cover the checked file, the toolchain,
-//! lakefile and manifest, every `WeylLib` source and the built `.olean` hashes; every
+//! lakefile and manifest, imported `WeylLib` sources and built `.olean` hashes. Every
 //! entry read is re-audited. Whoever can write the cache directory can still forge an
 //! entry, so it belongs to the trusted base like the `.lake` build it sits in.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use weyl_syntax::sha256_hex;
 
@@ -199,7 +199,11 @@ impl LeanProject {
                 self.dir.display()
             ));
         }
-        match Command::new("lake").arg("--version").output() {
+        match Command::new("lake")
+            .current_dir(&self.dir)
+            .arg("--version")
+            .output()
+        {
             Ok(out) if out.status.success() => None,
             _ => Some("`lake` is not on the PATH".to_string()),
         }
@@ -253,20 +257,7 @@ impl LeanProject {
                 .chain([build.join("WeylLib.olean.hash")])
                 .filter(|p| p.is_file()),
         );
-        files.sort();
-        let mut inputs = vec![(
-            "lean-toolchain".to_string(),
-            std::fs::read(self.dir.join("lean-toolchain")).ok()?,
-        )];
-        for path in files {
-            let name = path
-                .strip_prefix(&self.dir)
-                .ok()?
-                .to_string_lossy()
-                .into_owned();
-            inputs.push((name, std::fs::read(&path).ok()?));
-        }
-        Some(inputs)
+        self.fingerprint_files(files)
     }
 
     /// Fingerprint scoped to the transitive `WeylLib.*` import closure of `source`.
@@ -275,31 +266,39 @@ impl LeanProject {
     /// umbrella `WeylLib`), only those modules and their transitive `WeylLib` dependencies
     /// are hashed alongside the toolchain and Lake manifests, so editing unrelated modules
     /// (e.g. `WeylLib/Scaling.lean` or `WeylLib/Metatheory.lean`) does not invalidate the
-    /// cache. When `source` imports the umbrella `WeylLib` or has no `WeylLib.*` imports,
-    /// falls back to the full [`Self::library_fingerprint`].
+    /// cache. A self-contained Std certificate depends only on its source, the toolchain
+    /// and the Lake configuration. Use the full [`Self::library_fingerprint`] for the
+    /// umbrella import and unrecognized headers.
     fn library_fingerprint_for(&self, source: &str) -> Option<Vec<(String, Vec<u8>)>> {
-        let roots = direct_weyl_imports(source);
-        if roots.is_empty() || roots.iter().any(|m| m == "WeylLib") {
+        let Some(roots) = direct_weyl_imports(source) else {
+            return self.library_fingerprint();
+        };
+        // Keep this intentionally narrow. A second import (including a
+        // multiline or public import) must not take the Std-only shortcut.
+        let std_only = source
+            .strip_prefix("import Std\n")
+            .is_some_and(|body| !body.contains("import"));
+        if roots.is_empty() && !std_only || roots.iter().any(|m| m == "WeylLib") {
             return self.library_fingerprint();
         }
-        let mut closure = std::collections::BTreeSet::new();
-        let mut queue: std::collections::VecDeque<String> = roots.into_iter().collect();
-        while let Some(module) = queue.pop_front() {
+        let mut sources = BTreeMap::new();
+        let mut queue = roots;
+        while let Some(module) = queue.pop() {
             if module == "WeylLib" {
                 return self.library_fingerprint();
             }
-            if !closure.insert(module.clone()) {
+            let rel = module.replace('.', "/");
+            if sources.contains_key(&rel) {
                 continue;
             }
-            let rel_lean = module.replace('.', "/") + ".lean";
-            let lean_path = self.dir.join(&rel_lean);
-            if let Ok(text) = std::fs::read_to_string(&lean_path) {
-                for dep in direct_weyl_imports(&text) {
-                    if !closure.contains(&dep) {
-                        queue.push_back(dep);
-                    }
-                }
-            }
+            let text = std::fs::read_to_string(self.dir.join(format!("{rel}.lean"))).ok()?;
+            let Some(deps) = direct_weyl_imports(&text) else {
+                return self.library_fingerprint();
+            };
+            queue.extend(deps);
+            // Hash the bytes from which the imports were read. Reopening a
+            // changed source could record a key for the wrong import closure.
+            sources.insert(rel, text.into_bytes());
         }
         let build = self.dir.join(".lake/build/lib/lean");
         let mut files: Vec<PathBuf> = ["lakefile.toml", "lake-manifest.json"]
@@ -307,17 +306,23 @@ impl LeanProject {
             .into_iter()
             .filter(|p| p.is_file())
             .collect();
-        for module in &closure {
-            let rel = module.replace('.', "/");
-            let lean_file = self.dir.join(format!("{rel}.lean"));
-            if lean_file.is_file() {
-                files.push(lean_file);
-            }
+        for rel in sources.keys() {
             let hash_file = build.join(format!("{rel}.olean.hash"));
             if hash_file.is_file() {
                 files.push(hash_file);
             }
         }
+        let mut inputs = self.fingerprint_files(files)?;
+        inputs.extend(
+            sources
+                .into_iter()
+                .map(|(rel, bytes)| (format!("{rel}.lean"), bytes)),
+        );
+        inputs[1..].sort_by(|a, b| Path::new(&a.0).cmp(Path::new(&b.0)));
+        Some(inputs)
+    }
+
+    fn fingerprint_files(&self, mut files: Vec<PathBuf>) -> Option<Vec<(String, Vec<u8>)>> {
         files.sort();
         files.dedup();
         let mut inputs = vec![(
@@ -344,8 +349,11 @@ impl LeanProject {
     }
 
     fn cache_key(&self, source: &str, mode: &str) -> Option<String> {
-        let inputs = (self.library_fingerprint_for(source)?, source, mode);
-        Some(sha256_hex(&serde_json::to_vec(&inputs).ok()?))
+        Some(cache_digest(
+            &self.library_fingerprint_for(source)?,
+            source,
+            mode,
+        ))
     }
 
     fn cache_path(&self, key: &str) -> Option<PathBuf> {
@@ -365,14 +373,18 @@ impl LeanProject {
         let remembered = self.batch_results.lock().ok()?.remove(key);
         remembered
             .or_else(|| {
-                let bytes = std::fs::read(self.cache_path(key)?).ok()?;
+                let mut file = std::fs::File::open(self.cache_path(key)?).ok()?;
+                file.lock_shared().ok()?;
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes).ok()?;
                 serde_json::from_slice(&bytes).ok()
             })
             .filter(|out| clean(out) && accept(out))
     }
 
-    /// Write through a process-unique temporary file and an atomic rename, so that
-    /// concurrent checks never observe a partial entry.
+    /// Serialize writes to the content-addressed entry itself. Readers take a
+    /// shared lock, then decode and re-audit the entire entry. An incomplete
+    /// entry left by an interrupted writer is a miss and can be repaired.
     fn store(&self, key: &str, output: &LeanOutput) {
         let Some(path) = self.cache_path(key) else {
             return;
@@ -382,10 +394,17 @@ impl LeanProject {
         };
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent)
-                .and_then(|_| tempfile::NamedTempFile::new_in(parent))
+                .and_then(|_| {
+                    std::fs::File::options()
+                        .create(true)
+                        .write(true)
+                        .truncate(false)
+                        .open(&path)
+                })
                 .and_then(|mut file| {
-                    file.write_all(&bytes)?;
-                    file.persist(&path).map_err(|e| e.error)
+                    file.lock()?;
+                    file.set_len(0)?;
+                    file.write_all(&bytes)
                 });
         }
     }
@@ -454,11 +473,22 @@ impl LeanProject {
         )
     }
 
-    pub(crate) fn certify(&self, source: &str, names: &[String]) -> Result<(), String> {
+    /// Check a generated file and reject missing axiom reports or any
+    /// dependencies outside the standard Lean axioms.
+    pub fn certify(&self, source: &str, names: &[String]) -> Result<(), String> {
+        self.certified_output(source, names).map(drop)
+    }
+
+    /// Return the audited messages for callers that also report the dependencies.
+    pub(crate) fn certified_output(
+        &self,
+        source: &str,
+        names: &[String],
+    ) -> Result<LeanOutput, String> {
         let output = self.verified(source, names, &[])?;
         match audit_error(&output, names, &[]) {
             Some(error) => Err(error),
-            None => Ok(()),
+            None => Ok(output),
         }
     }
 
@@ -506,63 +536,88 @@ impl LeanProject {
         resolved
     }
 
-    /// Elaborate `source` as a file of its own in a fresh Lean process, invoking `lean`
-    /// directly with the cached `LEAN_PATH` when available (falling back to `lake env lean`).
+    /// Elaborate one module via stdin, including in a read-only project.
+    /// Feed the source while draining both output pipes so declarations and
+    /// diagnostics larger than the OS pipe buffer cannot deadlock each other.
     pub fn run(&self, source: &str) -> Result<LeanOutput, String> {
-        let generated = self.dir.join("Generated");
-        std::fs::create_dir_all(&generated).map_err(|e| e.to_string())?;
-        let mut file = tempfile::Builder::new()
-            .prefix("Check_")
-            .suffix(".lean")
-            .tempfile_in(&generated)
-            .map_err(|e| e.to_string())?;
-        file.write_all(source.as_bytes())
-            .map_err(|e| e.to_string())?;
-        let name = file
-            .path()
-            .file_name()
-            .expect("generated Lean file")
-            .to_string_lossy();
-        let relative = format!("Generated/{name}");
-        let output = if let Some(env) = self.resolve_lean_env() {
+        let mut cmd = if let Some(env) = self.resolve_lean_env() {
             let mut cmd = Command::new(&env.lean_bin);
-            cmd.arg(&relative)
-                .env("LEAN_PATH", &env.lean_path)
-                .current_dir(&self.dir);
+            cmd.env("LEAN_PATH", &env.lean_path);
             if let Some(src_path) = &env.lean_src_path {
                 cmd.env("LEAN_SRC_PATH", src_path);
             }
-            cmd.output()
+            cmd
         } else {
-            Command::new("lake")
-                .args(["env", "lean", &relative])
-                .current_dir(&self.dir)
-                .output()
+            let mut cmd = Command::new("lake");
+            cmd.args(["env", "lean"]);
+            cmd
         };
-        let output = output.map_err(|e| format!("could not start `lean`/`lake`: {e}"))?;
+        let mut child = cmd
+            .arg("--stdin")
+            .current_dir(&self.dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("could not start `lean`/`lake`: {e}"))?;
+        let mut input = child.stdin.take().expect("piped stdin");
+        let (sent, output) = std::thread::scope(|scope| {
+            let writer = scope.spawn(move || input.write_all(source.as_bytes()));
+            let result = child.wait_with_output();
+            (writer.join().expect("Lean stdin writer panicked"), result)
+        });
+        let output = output.map_err(|e| format!("could not wait for Lean: {e}"))?;
+        if output.status.success() {
+            sent.map_err(|e| format!("could not send complete source to Lean: {e}"))?;
+        }
         let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
         text.push_str(&String::from_utf8_lossy(&output.stderr));
         Ok(LeanOutput {
             success: output.status.success(),
-            messages: parse_messages(&text, &relative),
+            messages: parse_messages(&text, "<stdin>"),
         })
     }
 }
 
-/// Extract direct `WeylLib` / `WeylLib.<Sub>` module names from `import` lines in `source`.
-fn direct_weyl_imports(source: &str) -> Vec<String> {
+fn cache_digest(inputs: &[(String, Vec<u8>)], source: &str, mode: &str) -> String {
+    sha256_hex(&serde_json::to_vec(&(inputs, source, mode)).expect("plain data"))
+}
+
+/// Accept the single-module imports emitted by Weyl, including quoted names
+/// in scaling citations. A more complex header needs the full fingerprint.
+fn direct_weyl_imports(source: &str) -> Option<Vec<String>> {
     let mut out = Vec::new();
     for line in source.lines() {
-        let trimmed = line.trim();
-        let Some(rest) = trimmed.strip_prefix("import ") else {
+        let line = line.split_once("--").map_or(line, |(s, _)| s);
+        let mut words = line
+            .split_whitespace()
+            .skip_while(|w| matches!(*w, "public" | "meta"));
+        if words.next() != Some("import") {
+            if line.split_whitespace().any(|w| w == "import") {
+                return None;
+            }
             continue;
-        };
-        let module = rest.split_whitespace().next().unwrap_or("");
-        if module == "WeylLib" || module.starts_with("WeylLib.") {
-            out.push(module.to_string());
+        }
+        let module = words.find(|w| !matches!(*w, "all" | "meta"))?;
+        if words.next().is_some() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        for part in module.split('.') {
+            let part = part
+                .strip_prefix('«')
+                .and_then(|p| p.strip_suffix('»'))
+                .unwrap_or(part);
+            if part.is_empty() || !part.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                return None;
+            }
+            parts.push(part);
+        }
+        if parts.first() == Some(&"WeylLib") {
+            out.push(parts.join("."));
         }
     }
-    out
+    Some(out)
 }
 
 /// Split Lean's output into messages. Errors and warnings start with
@@ -637,15 +692,7 @@ pub fn foreign_axioms(axioms: &[String], cited: &[String]) -> Vec<String> {
         .collect()
 }
 
-pub(crate) fn decide(source: &mut String, names: &mut Vec<String>, name: String, goal: &str) {
-    use std::fmt::Write;
-    writeln!(
-        source,
-        "theorem {name} : {goal} = true := by decide +kernel\n#print axioms {name}"
-    )
-    .unwrap();
-    names.push(name);
-}
+pub(crate) use weyl_egraph::trace::decide;
 
 /// Lean finished without errors.
 fn clean(output: &LeanOutput) -> bool {
@@ -685,11 +732,7 @@ mod tests {
 
     #[test]
     fn unsuccessful_and_unaudited_outputs_are_never_saved() {
-        let scratch = tempfile::tempdir().unwrap();
-        let dir = scratch.path();
-        std::fs::create_dir_all(dir.join("WeylLib")).unwrap();
-        std::fs::write(dir.join("lean-toolchain"), "test").unwrap();
-        let project = LeanProject::at(dir);
+        let project = repository();
         for (success, report) in [
             (false, "'x' does not depend on any axioms"),
             (true, ""),
@@ -724,92 +767,139 @@ mod tests {
     }
 
     #[test]
-    fn cache_fingerprint_ignores_unimported_modules() {
-        let scratch = tempfile::tempdir().unwrap();
-        let dir = scratch.path();
-        std::fs::create_dir_all(dir.join("WeylLib")).unwrap();
-        std::fs::write(dir.join("lean-toolchain"), "test-toolchain").unwrap();
-        std::fs::write(dir.join("WeylLib/Dep.lean"), "-- dep").unwrap();
-        std::fs::write(dir.join("WeylLib/Target.lean"), "import WeylLib.Dep\n").unwrap();
-        std::fs::write(dir.join("WeylLib/Unrelated.lean"), "-- v1").unwrap();
+    fn cache_fingerprint_covers_exactly_the_imported_library() {
+        let project = repository();
+        let src = "import WeylLib.DoubleAlgebraCertificate\ntheorem t : True := .intro\n";
+        let inputs = project.library_fingerprint_for(src).unwrap();
+        let has = |path| inputs.iter().any(|(name, _)| name == path);
+        assert!(has("WeylLib/DoubleAlgebraCertificate.lean"));
+        assert!(has("WeylLib/DoubleAlgebra.lean"));
+        assert!(has("WeylLib/DoubleBoundary.lean"));
+        assert!(!has("WeylLib/Scaling.lean"));
+        let hash = ".lake/build/lib/lean/WeylLib/DoubleBoundary.olean.hash";
+        assert_eq!(has(hash), project.dir().join(hash).is_file());
+        assert_changes_key(&inputs, src, "WeylLib/DoubleBoundary.lean");
+        if has(hash) {
+            assert_changes_key(&inputs, src, hash);
+        }
 
-        let project = LeanProject::at(dir);
-        let src = "import WeylLib.Target\ntheorem t : True := .intro\n";
-        let key_before = project.cache_key(src, "goals").unwrap();
+        let all = project.library_fingerprint().unwrap();
+        for src in [
+            "import WeylLib\n",
+            "import Std\nimport\n  WeylLib.DoubleBoundary\n",
+            "import WeylLib.DoubleAlgebra\nimport\n  WeylLib.Scaling\n",
+            "import WeylLib.DoubleAlgebra WeylLib.Scaling\n",
+        ] {
+            assert_eq!(project.library_fingerprint_for(src).unwrap(), all);
+        }
+        assert_eq!(
+            project.library_fingerprint_for("import WeylLib.«Scaling»\n"),
+            project.library_fingerprint_for("import WeylLib.Scaling\n")
+        );
+        assert!(
+            project
+                .library_fingerprint_for("import WeylLib.MissingForTest\n")
+                .is_none()
+        );
+        let public = "import Std\npublic import WeylLib.DoubleBoundary\n";
+        assert!(
+            project
+                .library_fingerprint_for(public)
+                .unwrap()
+                .iter()
+                .any(|(name, _)| name == "WeylLib/DoubleBoundary.lean")
+        );
+    }
 
-        // Editing an unrelated module must NOT invalidate the cache key.
-        std::fs::write(dir.join("WeylLib/Unrelated.lean"), "-- v2 changed").unwrap();
-        let key_after_unrelated = project.cache_key(src, "goals").unwrap();
-        assert_eq!(key_before, key_after_unrelated);
+    fn repository() -> LeanProject {
+        LeanProject::at(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lean"))
+    }
 
-        // Editing a transitive dependency MUST invalidate the cache key.
-        std::fs::write(dir.join("WeylLib/Dep.lean"), "-- dep changed").unwrap();
-        let key_after_dep = project.cache_key(src, "goals").unwrap();
-        assert_ne!(key_before, key_after_dep);
+    // Inspect the real dependency list, changing only our in-memory copy.
+    fn assert_changes_key(inputs: &[(String, Vec<u8>)], src: &str, dependency: &str) {
+        let mut changed = inputs.to_vec();
+        let (_, data) = changed
+            .iter_mut()
+            .find(|(name, _)| name == dependency)
+            .unwrap();
+        data.push(b'!');
+        assert_ne!(
+            cache_digest(inputs, src, "proof"),
+            cache_digest(&changed, src, "proof")
+        );
     }
 
     #[test]
-    fn cached_output_skips_runner_and_invalidates_on_source_and_library_changes() {
-        let scratch = tempfile::tempdir().unwrap();
-        let dir = scratch.path();
-        std::fs::create_dir_all(dir.join("WeylLib")).unwrap();
-        std::fs::write(dir.join("lean-toolchain"), "test-toolchain").unwrap();
-        std::fs::write(dir.join("WeylLib/Test.lean"), "-- original").unwrap();
-        let project = LeanProject::at(dir);
-        let calls = std::cell::Cell::new(0);
-        let expected = LeanOutput {
-            success: true,
-            messages: vec![LeanMessage {
-                severity: Severity::Info,
-                line: 0,
-                text: "'test' does not depend on any axioms".into(),
-            }],
-        };
-        let run = |source: &str| {
-            project
-                .cached_run_with(
-                    source,
-                    "unit-proof",
-                    |o| {
-                        o.axioms_of("test")
-                            .is_some_and(|a| foreign_axioms(&a, &[]).is_empty())
-                    },
-                    || {
-                        calls.set(calls.get() + 1);
-                        Ok(expected.clone())
-                    },
-                )
-                .unwrap()
-        };
-        assert_eq!(run("theorem test : True := .intro"), expected);
-        assert_eq!(run("theorem test : True := .intro"), expected);
-        assert_eq!(calls.get(), 1);
-        run("theorem test : True := by trivial");
-        assert_eq!(calls.get(), 2);
-        std::fs::write(dir.join("WeylLib/Test.lean"), "-- changed").unwrap();
-        run("theorem test : True := by trivial");
-        assert_eq!(calls.get(), 3);
-        std::fs::write(dir.join("lean-toolchain"), "changed-toolchain").unwrap();
-        run("theorem test : True := by trivial");
-        assert_eq!(calls.get(), 4);
-        // Pins and built artifacts count, including nested library modules.
-        let olean = dir.join(".lake/build/lib/lean/WeylLib/Sub");
-        std::fs::create_dir_all(&olean).unwrap();
-        std::fs::create_dir_all(dir.join("WeylLib/Sub")).unwrap();
-        for (i, (path, text)) in [
-            (dir.join("lakefile.toml"), "rev = \"a\""),
-            (dir.join("lake-manifest.json"), "{}"),
-            (dir.join("WeylLib.lean"), "import WeylLib.Test"),
-            (dir.join("WeylLib/Sub/Deep.lean"), "-- deep"),
-            (olean.join("Deep.olean.hash"), "1234"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            std::fs::write(path, text).unwrap();
-            run("theorem test : True := by trivial");
-            assert_eq!(calls.get(), 5 + i);
+    fn standalone_certificates_track_std_and_their_own_source() {
+        let project = repository();
+        let src = "import Std\ntheorem t : True := .intro\n";
+        let inputs = project.library_fingerprint_for(src).unwrap();
+        assert!(inputs.iter().all(|(name, _)| !name.contains("WeylLib")));
+        for name in ["lean-toolchain", "lakefile.toml", "lake-manifest.json"] {
+            assert_changes_key(&inputs, src, name);
         }
+        let key = project.cache_key(src, "proof");
+        assert_ne!(key, project.cache_key(src, "goals"));
+        assert_ne!(
+            key,
+            project.cache_key(&format!("{src}#print axioms t\n"), "proof")
+        );
+    }
+
+    #[test]
+    fn cached_output_skips_runner_and_rechecks_the_audit() {
+        let project = LeanProject::discover();
+        if let Some(reason) = project.unavailable() {
+            eprintln!("skipped: {reason}");
+            return;
+        }
+        let source = "import Std\ntheorem t : True := .intro\n#print axioms t\n";
+        let names = ["t".to_string()];
+        project.certify(source, &names).unwrap();
+        let mode = LeanProject::proof_mode(&names, &[]);
+        let key = project.cache_key(source, &mode).unwrap();
+        let Some(path) = project.cache_path(&key) else {
+            assert!(project.recall_verified(source, &names).is_none());
+            return;
+        };
+        assert!(path.is_file());
+        let out = project
+            .cached_run_with(
+                source,
+                &mode,
+                |out| audited(out, &names, &[]),
+                || panic!("a verified proof should be reusable"),
+            )
+            .unwrap();
+        assert_eq!(out.axioms_of("t"), Some(Vec::new()));
+        assert!(project.recall(&key, &|_| false).is_none());
+        assert!(
+            project
+                .recall_verified(source, &["unknown".into()])
+                .is_none()
+        );
+        assert!(
+            project
+                .recall_verified(&format!("{source}#check t\n"), &names)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn stdin_reports_positions_and_reaches_the_final_declaration() {
+        let project = LeanProject::discover();
+        if let Some(reason) = project.unavailable() {
+            eprintln!("skipped: {reason}");
+            return;
+        }
+        let source = format!(
+            "import Std\n-- {}\ntheorem t : True := .intro\n#print axioms t\ntheorem bad : False := .intro\n",
+            "x".repeat(256 * 1024)
+        );
+        let output = project.run(&source).unwrap();
+        assert!(!output.success);
+        assert_eq!(output.errors().next().unwrap().line, 5);
+        assert_eq!(output.axioms_of("t"), Some(Vec::new()));
     }
 
     #[test]
@@ -826,8 +916,8 @@ mod tests {
 
     #[test]
     fn output_is_split_into_messages() {
-        let text = "Generated/X.lean:4:27: error(lean.synthInstanceFailed): failed to synthesize\n  DecidablePred fun x => x ∈ ⊤\n\nHint: something\nGenerated/X.lean:9:0: warning: declaration uses 'sorry'\n'foo' depends on axioms: [propext,\n Classical.choice]\n'bar' does not depend on any axioms\nGenerated/X.lean:12:2: error: unsolved goals\n⊢ 1 = 2\n";
-        let messages = parse_messages(text, "Generated/X.lean");
+        let text = "<stdin>:4:27: error(lean.synthInstanceFailed): failed to synthesize\n  DecidablePred fun x => x ∈ ⊤\n\nHint: something\n<stdin>:9:0: warning: declaration uses 'sorry'\n'foo' depends on axioms: [propext,\n Classical.choice]\n'bar' does not depend on any axioms\n<stdin>:12:2: error: unsolved goals\n⊢ 1 = 2\n";
+        let messages = parse_messages(text, "<stdin>");
         let out = LeanOutput {
             success: false,
             messages,

@@ -19,10 +19,49 @@ pub struct TraceStep {
     pub detail: String,
     pub before: String,
     pub after: String,
+    /// Lossless intermediate judgment. The preceding result is this step's input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<CoreTerm>,
     pub grade: Err,
 }
 
+/// How much of an exact conclusion the Lean kernel has checked. Exact statements are proved
+/// in Lean only; what Weyl computes for them is untrusted input until then.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeanCheck {
+    /// The statements the kernel has accepted.
+    pub proved: Vec<String>,
+    /// What the conclusion needs beyond them.
+    pub open: Vec<String>,
+}
+
+impl LeanCheck {
+    pub fn unchecked(open: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self {
+            proved: Vec::new(),
+            open: open.into_iter().map(Into::into).collect(),
+        }
+    }
+
+    /// Whether the kernel accepted something and nothing is left open.
+    pub fn is_complete(&self) -> bool {
+        self.open.is_empty() && !self.proved.is_empty()
+    }
+}
+
+impl std::fmt::Display for LeanCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match (self.is_complete(), self.proved.is_empty()) {
+            (true, _) => "checked by Lean",
+            (false, true) => "not checked by Lean",
+            (false, false) => "partly checked by Lean",
+        })
+    }
+}
+
 /// Auditable, replayable output of executing a `CoreDerive` pipeline.
+///
+/// `final_grade` says which approximations the steps used, not that they are proved.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DerivationTrace {
     pub name: SmolStr,
@@ -30,7 +69,12 @@ pub struct DerivationTrace {
     pub start: CoreTerm,
     pub result: CoreTerm,
     pub final_grade: Err,
+    pub lean: LeanCheck,
     pub steps: Vec<TraceStep>,
+    /// Local presentation for standalone Lean export. The checker always reads the
+    /// original module instead, never hypotheses supplied by a serialized trace.
+    #[serde(skip)]
+    pub presentation: Option<Box<CoreTheory>>,
 }
 
 impl DerivationTrace {
@@ -50,6 +94,7 @@ impl DerivationTrace {
             detail: detail.into(),
             before: format_term(before, style),
             after: format_term(after, style),
+            result: Some(after.clone()),
             grade: self.final_grade.clone(),
         });
     }
@@ -70,6 +115,31 @@ pub trait CarrierEval {
     ) -> Result<bool, String> {
         Ok(self.normalize(theory, lhs)? == self.normalize(theory, rhs)?)
     }
+}
+
+/// Normalizers a host adds to the ones of this crate.
+pub type HostCarriers<'a> = &'a [&'a (dyn CarrierEval + Sync)];
+
+/// The carrier `normalize(name)` asks for: one of this crate's, or one `host` registers.
+pub fn find_carrier<'a>(
+    host: HostCarriers<'a>,
+    name: &str,
+) -> Result<&'a (dyn CarrierEval + Sync), String> {
+    let known = || {
+        [
+            &MonoidalLinearCarrier as &(dyn CarrierEval + Sync),
+            &crate::CanonicalAlgebraCarrier,
+        ]
+        .into_iter()
+        .chain(host.iter().copied())
+    };
+    known().find(|c| c.carrier_name() == name).ok_or_else(|| {
+        let names: Vec<String> = known().map(|c| format!("`{}`", c.carrier_name())).collect();
+        format!(
+            "unknown normalizer carrier `{name}` (expected {})",
+            names.join(", ")
+        )
+    })
 }
 
 /// Exact structural normalizer for dagger-monoidal linear categories:
@@ -380,65 +450,56 @@ fn normalize_inner(theory: &CoreTheory, term: &CoreTerm) -> CoreTerm {
             binder,
             domain,
             body,
-        } => {
-            let empty_zero = || {
-                let env = TypeEnv::default().with_var(
-                    binder.clone(),
-                    crate::check::Judgment::exact(Obj::Index(SmolStr::new("Index"))),
-                );
-                if let Ok(j) = check_term(theory, &env, body)
-                    && let Obj::Hom(dom, cod) = j.ty.normalize_monoidal()
-                {
-                    return CoreTerm::Zero {
-                        dom: *dom,
-                        cod: *cod,
-                    };
-                }
-                CoreTerm::Zero {
-                    dom: Obj::Unit,
-                    cod: Obj::Unit,
-                }
-            };
-            // Expand small explicit/range domains deterministically with concrete IndexArgs.
-            match domain {
-                IndexDomain::Range { start, end } if end - start >= 0 && end - start <= 32 => {
-                    let mut acc: Option<CoreTerm> = None;
-                    for k in *start..=*end {
-                        let inst = subst_index(body, binder, &IndexArg::Int(k));
-                        acc = Some(match acc {
-                            None => inst,
-                            Some(prev) => CoreTerm::plus(prev, inst),
-                        });
-                    }
-                    acc.map_or_else(empty_zero, |t| normalize_inner(theory, &t))
-                }
-                IndexDomain::Elements(elems) if elems.len() <= 32 => {
-                    let mut acc: Option<CoreTerm> = None;
-                    for el in elems {
-                        let inst = subst_index(body, binder, el);
-                        acc = Some(match acc {
-                            None => inst,
-                            Some(prev) => CoreTerm::plus(prev, inst),
-                        });
-                    }
-                    acc.map_or_else(empty_zero, |t| normalize_inner(theory, &t))
-                }
-                _ => CoreTerm::Sum {
-                    binder: binder.clone(),
-                    domain: domain.clone(),
-                    body: Box::new(normalize_inner(theory, body)),
-                },
-            }
         }
-        CoreTerm::Prod {
+        | CoreTerm::Prod {
             binder,
             domain,
             body,
-        } => CoreTerm::Prod {
-            binder: binder.clone(),
-            domain: domain.clone(),
-            body: Box::new(normalize_inner(theory, body)),
-        },
+        } => {
+            let sum = matches!(term, CoreTerm::Sum { .. });
+            let Some(elements) = domain.small_elements() else {
+                let (binder, domain, body) = (
+                    binder.clone(),
+                    domain.clone(),
+                    Box::new(normalize_inner(theory, body)),
+                );
+                return if sum {
+                    CoreTerm::Sum {
+                        binder,
+                        domain,
+                        body,
+                    }
+                } else {
+                    CoreTerm::Prod {
+                        binder,
+                        domain,
+                        body,
+                    }
+                };
+            };
+            let combine = if sum { CoreTerm::plus } else { CoreTerm::comp };
+            if let Some(expanded) = elements
+                .iter()
+                .map(|el| subst_index(body, binder, el))
+                .reduce(combine)
+            {
+                return normalize_inner(theory, &expanded);
+            }
+            let env = TypeEnv::default().with_var(
+                binder.clone(),
+                crate::check::Judgment::exact(Obj::Index(SmolStr::new("Index"))),
+            );
+            let (dom, cod) = match check_term(theory, &env, body).map(|j| j.ty.normalize_monoidal())
+            {
+                Ok(Obj::Hom(dom, cod)) => (*dom, *cod),
+                _ => (Obj::Unit, Obj::Unit),
+            };
+            if sum {
+                CoreTerm::Zero { dom, cod }
+            } else {
+                CoreTerm::Id(dom)
+            }
+        }
         other => other.clone(),
     }
 }
@@ -455,18 +516,29 @@ impl CarrierEval for MonoidalLinearCarrier {
 }
 
 /// Transport a term `t` of `real.source_theory` along the exact functorial realization
-/// `real : C_exact -> Model_phys`.
+/// `real : C_exact -> Model_phys`, preserving generator arity against `target_theory` when given.
 pub fn apply_realization(real: &CoreRealize, term: &CoreTerm) -> CoreTerm {
+    apply_realization_in_theory(None, real, term)
+}
+
+/// Transport a term `t` of `real.source_theory` into `target_theory`, forwarding source
+/// generator indices only when the bare target generator declares the matching index arity.
+pub fn apply_realization_in_theory(
+    target_theory: Option<&CoreTheory>,
+    real: &CoreRealize,
+    term: &CoreTerm,
+) -> CoreTerm {
     match term {
         CoreTerm::Gen { name, indices } => {
-            if let Some(image) = real.gen_map.get(name) {
-                image.clone()
-            } else {
-                CoreTerm::Gen {
-                    name: name.clone(),
-                    indices: indices.clone(),
-                }
+            let Some(image) = real.gen_map.get(name) else {
+                return term.clone();
+            };
+            if !indices.is_empty()
+                && let Some(g) = target_theory.and_then(|t| t.bare_image(image, indices.len()))
+            {
+                return CoreTerm::generator(g.name.clone(), indices.clone());
             }
+            image.clone()
         }
         CoreTerm::Id(o) => CoreTerm::Id(map_obj(real, o)),
         CoreTerm::Zero { dom, cod } => CoreTerm::Zero {
@@ -477,29 +549,44 @@ pub fn apply_realization(real: &CoreRealize, term: &CoreTerm) -> CoreTerm {
             left,
             right,
             inverse,
-        } => CoreTerm::Braid {
-            left: map_obj(real, left),
-            right: map_obj(real, right),
-            inverse: *inverse,
-        },
+        } => {
+            let left = map_obj(real, left);
+            let right = map_obj(real, right);
+            if left == Obj::Unit || right == Obj::Unit {
+                CoreTerm::Id(Obj::tensor(left, right))
+            } else {
+                CoreTerm::Braid {
+                    left,
+                    right,
+                    inverse: *inverse,
+                }
+            }
+        }
         CoreTerm::Eval(o) => CoreTerm::Eval(map_obj(real, o)),
         CoreTerm::Coeval(o) => CoreTerm::Coeval(map_obj(real, o)),
-        CoreTerm::Comp(a, b) => {
-            CoreTerm::comp(apply_realization(real, a), apply_realization(real, b))
+        CoreTerm::Comp(a, b) => CoreTerm::comp(
+            apply_realization_in_theory(target_theory, real, a),
+            apply_realization_in_theory(target_theory, real, b),
+        ),
+        CoreTerm::Tensor(a, b) => CoreTerm::tensor(
+            apply_realization_in_theory(target_theory, real, a),
+            apply_realization_in_theory(target_theory, real, b),
+        ),
+        CoreTerm::Add(a, b) => CoreTerm::plus(
+            apply_realization_in_theory(target_theory, real, a),
+            apply_realization_in_theory(target_theory, real, b),
+        ),
+        CoreTerm::Scale { coeff, body } => CoreTerm::scale(
+            coeff.clone(),
+            apply_realization_in_theory(target_theory, real, body),
+        ),
+        CoreTerm::Adj(body) => {
+            CoreTerm::adj(apply_realization_in_theory(target_theory, real, body))
         }
-        CoreTerm::Tensor(a, b) => {
-            CoreTerm::tensor(apply_realization(real, a), apply_realization(real, b))
-        }
-        CoreTerm::Add(a, b) => {
-            CoreTerm::plus(apply_realization(real, a), apply_realization(real, b))
-        }
-        CoreTerm::Scale { coeff, body } => {
-            CoreTerm::scale(coeff.clone(), apply_realization(real, body))
-        }
-        CoreTerm::Adj(body) => CoreTerm::adj(apply_realization(real, body)),
-        CoreTerm::Trace { traced, body } => {
-            CoreTerm::trace(map_obj(real, traced), apply_realization(real, body))
-        }
+        CoreTerm::Trace { traced, body } => CoreTerm::trace(
+            map_obj(real, traced),
+            apply_realization_in_theory(target_theory, real, body),
+        ),
         CoreTerm::Lam {
             param,
             param_ty,
@@ -507,11 +594,11 @@ pub fn apply_realization(real: &CoreRealize, term: &CoreTerm) -> CoreTerm {
         } => CoreTerm::Lam {
             param: param.clone(),
             param_ty: map_obj(real, param_ty),
-            body: Box::new(apply_realization(real, body)),
+            body: Box::new(apply_realization_in_theory(target_theory, real, body)),
         },
         CoreTerm::App { func, arg } => CoreTerm::App {
-            func: Box::new(apply_realization(real, func)),
-            arg: Box::new(apply_realization(real, arg)),
+            func: Box::new(apply_realization_in_theory(target_theory, real, func)),
+            arg: Box::new(apply_realization_in_theory(target_theory, real, arg)),
         },
         CoreTerm::Sum {
             binder,
@@ -520,7 +607,7 @@ pub fn apply_realization(real: &CoreRealize, term: &CoreTerm) -> CoreTerm {
         } => CoreTerm::Sum {
             binder: binder.clone(),
             domain: domain.clone(),
-            body: Box::new(apply_realization(real, body)),
+            body: Box::new(apply_realization_in_theory(target_theory, real, body)),
         },
         CoreTerm::Prod {
             binder,
@@ -529,7 +616,7 @@ pub fn apply_realization(real: &CoreRealize, term: &CoreTerm) -> CoreTerm {
         } => CoreTerm::Prod {
             binder: binder.clone(),
             domain: domain.clone(),
-            body: Box::new(apply_realization(real, body)),
+            body: Box::new(apply_realization_in_theory(target_theory, real, body)),
         },
         other => other.clone(),
     }
@@ -542,6 +629,15 @@ mod tests {
         TypeEnv, check_module, check_realization, check_rule, check_term, check_theory, subst,
     };
     use crate::format::{FormatStyle, format_obj, format_rule, format_term, format_theory};
+
+    #[test]
+    fn a_check_without_accepted_statements_is_not_complete() {
+        let mut check = LeanCheck::unchecked(Vec::<String>::new());
+        assert!(!check.is_complete());
+        assert!(check.to_string().starts_with("not checked by Lean"));
+        check.proved.push("p".into());
+        assert!(check.is_complete());
+    }
 
     fn fibonacci_theory() -> CoreTheory {
         let mut t = CoreTheory {
@@ -559,6 +655,7 @@ mod tests {
                 cod: tau.clone(),
                 hermitian: false,
                 unitary: false,
+                algebra: None,
             },
         );
         t.generators.insert(
@@ -570,6 +667,7 @@ mod tests {
                 cod: Obj::Unit,
                 hermitian: false,
                 unitary: false,
+                algebra: None,
             },
         );
         t
@@ -721,6 +819,40 @@ mod tests {
     }
 
     #[test]
+    fn index_domains_stay_outside_the_scope_of_their_binders() {
+        let term = CoreTerm::Prod {
+            binder: "i".into(),
+            domain: IndexDomain::Elements(vec![IndexArg::Shift {
+                base: "i".into(),
+                delta: 1,
+            }]),
+            body: Box::new(CoreTerm::generator("x", vec![IndexArg::Name("i".into())])),
+        };
+        let renamed = subst(&term, "i", &CoreTerm::var("k"));
+        assert_eq!(
+            renamed,
+            subst_index(&term, "i", &IndexArg::Name("k".into()))
+        );
+        let CoreTerm::Prod { domain, body, .. } = subst_index(&renamed, "k", &IndexArg::Int(4))
+        else {
+            panic!()
+        };
+        assert_eq!(domain, IndexDomain::Elements(vec![IndexArg::Int(5)]));
+        assert_eq!(
+            *body,
+            CoreTerm::generator("x", vec![IndexArg::Name("i".into())])
+        );
+        assert!(
+            IndexDomain::Range {
+                start: i64::MIN,
+                end: i64::MAX
+            }
+            .small_elements()
+            .is_none()
+        );
+    }
+
+    #[test]
     fn realization_functor_verifies_functoriality_and_transports_terms() {
         let mut src = fibonacci_theory();
         src.name = SmolStr::new("Cat");
@@ -739,6 +871,7 @@ mod tests {
                 cod: q.clone(),
                 hermitian: false,
                 unitary: false,
+                algebra: None,
             },
         );
         let real = CoreRealize {
@@ -774,6 +907,48 @@ mod tests {
             gen_map: BTreeMap::from([(SmolStr::new("v"), CoreTerm::Id(q))]),
         };
         assert!(check_realization(&module, &bad_real).is_err());
+
+        // Lowering also registers local maps globally. An unequal local
+        // declaration must not inherit the checks of the global map.
+        let mut conflicting = bad_real;
+        conflicting.name = real.name.clone();
+        module.theories.get_mut("Cat").unwrap().realizations = vec![real.clone(), conflicting];
+        assert_eq!(module.realizations().count(), 2);
+        let errors = check_module(&module).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.message.contains("conflicting realization"))
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.message.contains("breaks functoriality"))
+        );
+
+        // Type inference on an identity cannot establish that its object
+        // exists in the target. Test an undeclared internal wire too.
+        let mut unknown = real.clone();
+        let ghost = Obj::named("Ghost");
+        unknown.gen_map.insert(
+            "v".into(),
+            CoreTerm::comp(
+                CoreTerm::Zero {
+                    dom: Obj::tensor(Obj::named("Q"), Obj::named("Q")),
+                    cod: ghost.clone(),
+                },
+                CoreTerm::Zero {
+                    dom: ghost,
+                    cod: Obj::named("Q"),
+                },
+            ),
+        );
+        assert!(
+            check_realization(&module, &unknown)
+                .unwrap_err()
+                .iter()
+                .any(|e| e.message.contains("Ghost"))
+        );
 
         // Formatter renders rules and theories cleanly in both ASCII and Unicode modes.
         let rule = CoreRule {

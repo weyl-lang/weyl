@@ -151,6 +151,58 @@ Version 0.1.0 is a preview. These workflows run end to end and are covered by te
   selection rules for expectation values and response tensors are then checked from the
   derived quantities; little-group labels are supported at time-reversal-invariant momenta
   (`claim Δ : B₁g at M of 4/mmm`) (`examples/altermagnet_selection.weyl`).
+- **Core derivations.** Run `weylc run examples/core_fibonacci_derivation.weyl --json`.
+  Each trace records the intermediate terms. Lean checks the diagram equalities
+  from the normalized starting term under the declared equations and diagram laws.
+  For operator realizations it checks Pauli, Majorana and CAR relations on the
+  computational basis. For closed MPO loops it checks the fusion rules and the
+  physical three-site contractions. The offline Rust pipeline records outstanding obligations so
+  replay works without invoking Lean. Call `PipelineReport::checked_by_lean` to
+  request the same checks as the CLI.
+  Replay an export directly with
+  `weylc dump-ir --emit lean examples/core_fibonacci_derivation.weyl | (cd lean && lake env lean --stdin)`.
+  The checker also submits modules on stdin. It locks each persistent proof
+  cache entry during updates and audits the axiom reports again on each read.
+  For a realization between diagram theories, the checker verifies substitution,
+  preservation of equations and exact rules with morphism parameters, and target equality.
+  The [transport proof](lean/CoreTransport.lean) constructs the induced functor
+  on the quotient by the declared equations.
+  For large operator products, the checker tries to commute local gates
+  and cancel inverse pairs before expanding the full expression.
+  `WEYL_LEAN_OPERATOR_TERMS` bounds direct expansion and local polynomials
+  after factorization (default 2048 terms).
+- **SymTFT.** Run `weylc run examples/symtft_closed_loop.weyl --json` to see
+  both accepted and obstructed transforms. The example deliberately requests
+  impossible condensations and a duality that would have to exchange two
+  distinct boundaries of the double semion theory. Inspect `lean.proved` and
+  `lean.open` on each analysis.
+  Lean checks modular and fusion relations and audits separate proofs of
+  simple objects and traces, condensable algebras, module categories,
+  branching, braided lifts and transport of algebras. For finite group doubles,
+  [graded action matrices](lean/WeylLib/DoubleTraceCertificate.lean) realize
+  the characters. [Subgroup and cocycle data](lean/WeylLib/DoubleAlgebraCertificate.lean)
+  determine the algebra. The [branching proof](lean/WeylLib/DoubleModulesBranching.lean)
+  identifies the columns with actual simple modules up to a simultaneous
+  relabelling. [Declared realizations](lean/BranchingCheck.lean) must use a
+  single injective label map for all specified rows, with the full multiplicities
+  in each row. For cyclic doubles the checker uses flux and charge coordinates.
+  For a [finite abelian double](lean/WeylLib/DoubleLiftAbelian.lean), the lift
+  includes a tensorator and the algebra maps on the listed boundaries.
+  For [twisted pointed doubles](lean/WeylLib/TwistedLiftCertificate.lean),
+  the tensorator is checked against the associator and braiding. The
+  [electric boundary](lean/WeylLib/TwistedLiftElectric.lean) is identified
+  with the function algebra by a Fourier transform.
+  For a [chiral double](lean/WeylLib/ChiralCertificate.lean), Lean checks the
+  product with the reverse braiding and the diagonal algebra.
+  `weyl_lean::modular::check_claims` returns the individual results.
+  `check_category` requires a complete proof for every requested claim.
+  A permutation preserving S and T still needs a braided lift. A failed
+  search stays inconclusive unless a [necessary condition](lean/WeylLib/ModularObstructions.lean)
+  or an exhaustive argument rules out the requested structure.
+  The kernel work estimate is `(r³ + r² k²) φ(n)` for rank `r`, number of
+  noninvertible simples `k` and cyclotomic order `n`. Set
+  `WEYL_LEAN_CATEGORY_WORK` to override the default limit of 500000.
+  An unproved obligation keeps verification from reporting `pass`.
 - **Ribbon experiments.** Run `weylc run examples/ribbon_composition.weyl` to compare
   fixed-flux and endpoint composition on S₃. For a two-element subgroup, compare
   the coefficients of `p` and `q` before projecting onto the torus ground space.
@@ -185,6 +237,8 @@ Version 0.1.0 is a preview. These workflows run end to end and are covered by te
   of S₃. Lean enumerates commuting pairs and checks the character expansion of each
   boundary against the number of cosets fixed by both elements. This distinguishes
   boundaries whose absorption vectors individually satisfy the modular constraints.
+  The [cylinder theorem](lean/WeylLib/GaugeCylinder.lean) equates the dimension
+  of the common ground space with the inner product of boundary multiplicities.
 
 Known limits of this version: symbolic Hamiltonian lattices are square and honeycomb
 lattices and finite chains; Schrieffer–Wolff clusters hold at most 64 fermion and 64
@@ -227,6 +281,7 @@ Set `WEYL_LAPACK_LIB_DIR` for libraries outside the default search path.
 | --- | --- |
 | `weylc theorem`, `weylc diagram` | Lean 4 via `elan`; run `lake exe cache get && lake build` in `~/.weyl/lean` (or `lean/` of a checkout; override with `WEYL_LEAN_DIR`) |
 | Stabilizer boundary refinement in `weylc check` and `weylc run` | Lean 4 for the metric group and Lagrangian subgroup |
+| Core derivations, operator realizations and SymTFT in `weylc run` | Lean 4 for kernel replay and finite certificates |
 | Exact topological orders and string nets in `weylc run` | Lean 4 for modular and fusion relations, subgroup boundary invariants and associator coherence |
 | Group categories in `weylc diagram` | Lean 4 checks splitting maps, F and R coordinates, the pentagon and both hexagons. The first run for a nonabelian group can take several minutes. |
 | Ribbon `solve for` | Lean 4 for point checks and `msolve` on `PATH` (or set `WEYL_MSOLVE`) for Gröbner bases beyond the small exact solver’s limits |
@@ -244,7 +299,7 @@ Set `WEYL_LAPACK_LIB_DIR` for libraries outside the default search path.
 | `weylc run FILE` | Run the expansions, estimates and oracle comparisons of the program |
 | `weylc fmt FILE` | Print the program in canonical form |
 | `weylc export-ed FILE --out DIR` | Export a finite SW cluster or a stabilizer-reduced cylinder |
-| `weylc dump-ir --emit hir\|sir\|tir-json FILE` | Print an intermediate representation |
+| `weylc dump-ir --emit hir\|sir\|tir-json\|lean FILE` | Print an intermediate representation |
 | `weylc theorem`, `weylc diagram` | Prove statements with the Lean backend |
 | `weylc mcp`, `weylc replay` | Serve the scheduling sandbox to an LLM; replay a recorded session |
 
@@ -332,15 +387,23 @@ its observables. Use `--hide-effective` or `--hide-observables` to shorten it.
 |---|---|---|
 | 0 | `completed` | Execution finished and all requested comparisons passed |
 | 1 | `failed` | Compilation, execution or a comparison failed |
-| 2 | `pending` or `inconclusive` | Work remains or a requested comparison was undecided |
+| 2 | `pending`, `inconclusive` or `obstructed` | Work remains, a comparison was undecided or a transform was obstructed |
 
 Use `--json` to read `ok`, `status`, `verification`, `pending`, `exact`, `pipeline`
-and `diagnostics`. Only `completed` sets `ok` to true. A run without comparisons can
-complete with `verification` set to `not_requested`. The pipeline retains partial
+and `diagnostics`. Only `completed` sets `ok` to true. `verification` tracks the
+requested checks across the exact layer and the pipeline. A cited assumption
+or a solution set without a Lean proof of exhaustiveness can leave
+`verification` at `inconclusive` even when execution completes. Read
+`exact.lean.open` for these obligations. A run without checks has
+`verification` set to `not_requested`. The pipeline retains partial
 series, effective operators, observables, spectral errors, verdicts and telemetry.
 
 For pCUT, each declared vacuum density uses its own energy offset. With no density
 declaration the reported series is `(E₀(x) − E₀(0)) / L`, with zero constant term.
+Set `WEYL_PCUT_NO_CACHE=1` to keep coefficient tables in memory and disable
+on-disk spill during cluster evaluation. This requires enough memory for the
+merge. For a fresh proof check, `WEYL_LEAN_NO_CACHE=1` disables the persistent
+Lean proof cache.
 The free-fermion comparison uses the same energy reference. Each dispersion has
 its own hopping coefficients and its own reconstruction of ω(π).
 
@@ -492,7 +555,8 @@ become exact values.
 | `crates/weyl-sir` | Typed declarations, unit cells, lattices, symbolic models and parameter polynomials |
 | `crates/weyl-models` | Exact model readers and modular orders |
 | `crates/weyl-hir` | Elaboration from syntax to typed IR, and lowering to the symbolic IR |
-| `crates/weyl-canonical` | Exact normal forms: Pauli, Majorana, fermion and boson algebras |
+| `crates/weyl-core`, `crates/weyl-symtft` | The core calculus, and the fusion-category data and checks it reads; their exact conclusions list what Lean has checked and what is open |
+| `crates/weyl-canonical` | Exact normal forms: Pauli, Majorana, fermion and boson algebras, and their coefficient fields |
 | `crates/weyl-group` | Finite groups, characters, point groups, abelian anyon data, the stabilizer formalism |
 | `crates/weyl-topo` | Quantum doubles, fusion categories, group cohomology, ribbon equations and boundaries, tensor networks |
 | `crates/weyl-rep` | Group actions on modes, irreducible decompositions, little groups |
@@ -520,15 +584,19 @@ $ cargo run -p xtask -- bench-gate
 `check-layers` enforces the dependency order between crates, including that
 `weyl-oracle` never depends on the code it referees. The runtime dependencies
 of `weyl-series`, `weyl-oracle` and `weyl-egraph` exclude `weyl-topo`. `bench-gate` compares kernel
-benchmarks with `benches/baseline.json` (`--update` rewrites the baseline,
-`--against REF` measures a git ref instead).
+benchmarks with `benches/baseline.json`. Use `--update` to rewrite the baseline
+or `--against REF` to measure both revisions in both orders. Each round uses
+the workspace’s configured Cargo target and waits for its build lock.
+Criterion keeps separate reports for each round under
+`<target_directory>/criterion/bench-gate/<run>/`. The gate prints the run path.
 
 ## Contributing
 
 Open pull requests against `main`. Before submitting, run the commands under
 [Development](#development) for the packages you changed. A change to `lean/` also
-needs `lake build` in `lean/`, and a new `WeylLib` module must be imported by
-`lean/WeylLib.lean` and listed in `LIBRARY_MODULES` in `crates/weyl-lean/src/translate.rs`.
+needs `lake build` in `lean/`. Import each new library module in
+`lean/WeylLib.lean`. The [Rust build script](crates/weyl-lean/build.rs)
+derives `LIBRARY_MODULES` from those imports.
 
 The **Build** workflow runs on every pull request and every push to `main`. It
 tests only the packages that the change affects, with all features, and rebuilds

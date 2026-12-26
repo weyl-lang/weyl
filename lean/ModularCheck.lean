@@ -6,71 +6,168 @@ abbrev Val := List Int
 def scalar (p : Val) (n : Int) : Val := n :: List.replicate (p.length - 1) 0
 def scale (n : Nat) (x : Val) := x.map (fun a => (n : Int) * a)
 def add (a b : Val) := a.zipWith (· + ·) b
+/-- Multiplication by `ζ`, reduced by the monic polynomial with lower coefficients `p`. -/
 def shift (p a : Val) : Val :=
   let h := a.getLast?.getD 0
-  (0 :: a.dropLast).zipWith (fun x y => x - h * y) p
-def mul (p a b : Val) : Val :=
-  a.foldr (fun c v => add (b.map (c * ·)) (shift p v)) (scalar p 0)
+  if h == 0 then 0 :: a.dropLast else (0 :: a.dropLast).zipWith (fun x y => x - h * y) p
+/-- Horner's scheme from the highest nonzero coefficient on. The kernel evaluates this, so
+zero coefficients, which are most of them, cost nothing but a shift. -/
+def mulFrom (p b : Val) : Val → Option Val
+  | [] => none
+  | c :: a => match mulFrom p b a with
+    | none => if c == 0 then none else some (b.map (c * ·))
+    | some v => some (if c == 0 then shift p v else add (b.map (c * ·)) (shift p v))
+def mul (p a b : Val) : Val := (mulFrom p b a).getD (scalar p 0)
 def power (p x : Val) (n : Nat) : Val :=
   Nat.repeat (mul p x) n (scalar p 1)
 def star (p : Val) (n : Nat) (x : Val) : Val :=
   let z := power p (shift p (scalar p 1)) (n-1)
   x.foldr (fun c v => add (scalar p c) (mul p z v)) (scalar p 0)
 
+/-- Modular data over `ℚ(ζₙ)`, with `s` scaled by the total dimension `order`. The quantum
+dimensions `d` are integers for a group double and irrational in general. -/
 structure Data where
   p : Val
   n : Nat
-  order : Nat
-  d : Array Nat
+  order : Val
+  d : Array Val
   s : Array (Array Val)
   t : Array Val
   dual : Array Nat
-  fusion : Array (Array (Array Nat))
+  /-- Only nonzero multiplicities, as (simple object, multiplicity). -/
+  fusion : Array (Array (List (Nat × Nat)))
 
 def sum (p : Val) (indices : List Nat) (f : Nat → Val) : Val :=
   indices.foldl (fun a i => add a (f i)) (scalar p 0)
+
+/-- A nonzero value which is positive if it is an integer. -/
+def positive (p a : Val) : Bool :=
+  a != scalar p 0 && (a != scalar p (a.headD 0) || a.headD 0 > 0)
 
 def Data.valid (a : Data) : Bool :=
   let m := a.d.size
   let p := a.p
   let ids := List.range m
-  m > 0 && p.length > 0 && a.n > 0 && a.order > 0 &&
+  m > 0 && p.length > 0 && a.n > 0 && a.order.length == p.length && positive p a.order &&
   a.s.size == m && a.t.size == m && a.dual.size == m && a.fusion.size == m &&
-  a.t[0]! == scalar p 1 && a.dual[0]! == 0 && a.d[0]! == 1 &&
-  (a.d.toList.map (fun x => x*x)).sum == a.order * a.order &&
+  a.t[0]! == scalar p 1 && a.dual[0]! == 0 && a.d[0]! == scalar p 1 &&
+  sum p ids (fun i => mul p a.d[i]! a.d[i]!) == mul p a.order a.order &&
   ids.all fun i =>
-    a.d[i]! > 0 && a.dual[i]! < m && a.s[i]!.size == m && a.t[i]!.length == p.length &&
+    a.d[i]!.length == p.length && positive p a.d[i]! && a.dual[i]! < m && a.s[i]!.size == m && a.t[i]!.length == p.length &&
     a.fusion[i]!.size == m && ids.all fun j =>
-      a.fusion[i]![j]!.size == m && a.s[i]![j]!.length == p.length
+      let ns := (a.fusion[i]!)[j]!
+      (ns.map Prod.fst).eraseDups.length == ns.length &&
+      (ns.all fun (k, c) => k < m && c > 0) && (a.s[i]!)[j]!.length == p.length
+
+def weighted (p : Val) (ns : List (Nat × Nat)) (f : Nat → Val) : Val :=
+  ns.foldl (fun acc (k, c) => add acc (scale c (f k))) (scalar p 0)
 
 def Data.row (a : Data) (i : Nat) : Bool :=
   let p := a.p
   let ids := List.range a.d.size
-  let s := fun j k : Nat => a.s[j]![k]!
+  let s := fun j k : Nat => (a.s[j]!)[k]!
   let t := fun j : Nat => a.t[j]!
   let r := a.dual[i]!
   a.dual[r]! == i && t r == t i && a.d[r]! == a.d[i]! &&
-  s 0 i == scalar p a.d[i]! && power p (t i) a.n == scalar p 1 &&
+  s 0 i == a.d[i]! && power p (t i) a.n == scalar p 1 &&
   ids.all fun j =>
-    let n := a.fusion[i]![j]!
-    let support := ids.filter fun k => n[k]! != 0
+    let n := (a.fusion[i]!)[j]!
     s i j == s j i && s r j == star p a.n (s i j) &&
     sum p ids (fun k => mul p (s i k) (s k j)) ==
-      scalar p (if j == r then a.order * a.order else 0) &&
+      (if j == r then mul p a.order a.order else scalar p 0) &&
     mul p (mul p (t i) (t j)) (sum p ids (fun k => mul p (mul p (s i k) (t k)) (s k j))) ==
-      scale a.order (s i j) &&
-    (i != 0 || support == [j] && n[j]! == 1) &&
-    (support.map fun k => n[k]! * a.d[k]!).sum == a.d[i]! * a.d[j]! &&
+      mul p a.order (s i j) &&
+    (i != 0 || n == [(j, 1)]) &&
+    weighted p n (fun k => a.d[k]!) == mul p a.d[i]! a.d[j]! &&
     ids.all fun l =>
-      scale a.d[l]! (sum p support (fun k => scale n[k]! (s k l))) == mul p (s i l) (s j l)
+      mul p a.d[l]! (weighted p n (fun k => s k l)) == mul p (s i l) (s j l)
+
+/-- `v` has one entry for each anyon. Only then does `!a.boundary v` say that `v` violates a
+Lagrangian condition. -/
+def Data.candidate (a : Data) (v : Array Nat) : Bool := v.size == a.d.size
+
+/-- `π` sends every anyon to an anyon. -/
+def Data.selfMap (a : Data) (π : Array Nat) : Bool :=
+  π.size == a.d.size && π.toList.all (· < a.d.size)
+
+/-- Two nonzero channels in a connected separable algebra must have a
+nonzero product. A fusion output must therefore occur in the support. -/
+def Data.supportsProducts (a : Data) (v : Array Nat) : Bool :=
+  let support := (List.range a.d.size).filter fun i => v[i]! != 0
+  support.all fun i => support.all fun j =>
+    ((a.fusion[i]!)[j]!).any fun (k, n) => n != 0 && v[k]! != 0
 
 def Data.boundary (a : Data) (v : Array Nat) : Bool :=
   let ids := List.range a.d.size
   v.size == a.d.size && v[0]! == 1 &&
-  (ids.map fun i => v[i]! * a.d[i]!).sum == a.order &&
-  ids.all fun i =>
+  sum a.p ids (fun i => scale v[i]! a.d[i]!) == a.order &&
+  (ids.all fun i =>
     (v[i]! == 0 || a.t[i]! == scalar a.p 1) &&
-    sum a.p ids (fun j => scale v[j]! a.s[i]![j]!) == scalar a.p (a.order * v[i]!)
+    sum a.p ids (fun j => scale v[j]! (a.s[i]!)[j]!) == scale v[i]! a.order) &&
+  a.supportsProducts v
+
+/-- The permutation `π` of the anyons fixes the vacuum, `s` and `t`. -/
+def Data.symmetry (a : Data) (π : Array Nat) : Bool :=
+  let m := a.d.size
+  let ids := List.range m
+  π.size == m && π[0]! == 0 && π.toList.eraseDups.length == m && ids.all fun i =>
+    π[i]! < m && a.t[π[i]!]! == a.t[i]! && ids.all fun j => (a.s[π[i]!]!)[π[j]!]! == (a.s[i]!)[j]!
+
+/-- The fusion ring of a boundary with quantum dimensions `d`, and the multiplicities
+`branch[i][x]` of the boundary object `x` in the image of the anyon `i`. -/
+structure Boundary where
+  d : Array Val
+  fusion : Array (Array (Array Nat))
+  branch : Array (Array Nat)
+
+/-- The boundary is a unital ring with a dimension function of total dimension `order`. -/
+def Boundary.ring (b : Boundary) (a : Data) : Bool :=
+  let p := a.p
+  let r := b.d.size
+  let xs := List.range r
+  let N := fun x y z : Nat => ((b.fusion[x]!)[y]!)[z]!
+  r > 0 && b.fusion.size == r && b.d[0]! == scalar p 1 &&
+  sum p xs (fun x => mul p b.d[x]! b.d[x]!) == a.order &&
+  xs.all fun x =>
+    b.d[x]!.length == p.length && positive p b.d[x]! && b.fusion[x]!.size == r &&
+    xs.all fun y =>
+      (b.fusion[x]!)[y]!.size == r &&
+      N 0 x y == (if x == y then 1 else 0) && N x 0 y == (if x == y then 1 else 0) &&
+      sum p xs (fun z => scale (N x y z) b.d[z]!) == mul p b.d[x]! b.d[y]!
+
+def Boundary.associative (b : Boundary) (x : Nat) : Bool :=
+  let xs := List.range b.d.size
+  let N := fun x y z : Nat => ((b.fusion[x]!)[y]!)[z]!
+  xs.all fun y =>
+    let xy := (xs.map fun u => (u, N x y u)).filter (·.2 != 0)
+    xs.all fun z =>
+      let yz := (xs.map fun u => (u, N y z u)).filter (·.2 != 0)
+      xs.all fun w =>
+        (xy.map fun (u, k) => k * N u z w).sum == (yz.map fun (u, k) => k * N x u w).sum
+
+/-- The branching preserves dimensions, reaches every boundary object, and contains the
+vacuum with the multiplicities `v`. -/
+def Boundary.branches (b : Boundary) (a : Data) (v : Array Nat) : Bool :=
+  let ids := List.range a.d.size
+  let xs := List.range b.d.size
+  v.size == a.d.size && b.branch.size == a.d.size &&
+  (xs.all fun x => ids.any fun i => (b.branch[i]!)[x]! != 0) &&
+  (xs.all fun x => (b.branch[0]!)[x]! == if x == 0 then 1 else 0) &&
+  ids.all fun i =>
+    b.branch[i]!.size == b.d.size && (b.branch[i]!)[0]! == v[i]! &&
+    sum a.p xs (fun x => scale (b.branch[i]!)[x]! b.d[x]!) == a.d[i]!
+
+/-- The image of a product with the anyon `i` is the product of the images. -/
+def Boundary.multiplicative (b : Boundary) (a : Data) (i : Nat) : Bool :=
+  let ids := List.range a.d.size
+  let xs := List.range b.d.size
+  let image := fun i => (xs.map fun x => (x, (b.branch[i]!)[x]!)).filter (·.2 != 0)
+  ids.all fun j =>
+    let n := (a.fusion[i]!)[j]!
+    xs.all fun z =>
+      (n.map fun (k, c) => c * (b.branch[k]!)[z]!).sum ==
+        ((image i).flatMap fun (x, k) => (image j).map fun (y, l) =>
+          k * l * ((b.fusion[x]!)[y]!)[z]!).sum
 
 structure DoubleTable where
   prod : Array Nat
@@ -87,36 +184,30 @@ def pairs (g : DoubleTable) :=
   let ids := List.range g.inv.size
   ids.flatMap fun a => (ids.filter fun t => g.op a t == g.op t a).map (a, ·)
 
-def χ (g : DoubleTable) (i a t : Nat) := g.chars[i]![a*g.inv.size+t]!
+def χ (g : DoubleTable) (i a t : Nat) := (g.chars[i]!)[a*g.inv.size+t]!
 
 def valid (g : DoubleTable) (d : Data) : Bool :=
-  let n := d.order
+  let n := g.inv.size
   let ids := List.range n
-  g.inv.size == n && g.prod.size == n*n && g.chars.size == d.d.size &&
+  d.order == scalar d.p n && g.prod.size == n*n && g.chars.size == d.d.size &&
   (ids.all fun x =>
     g.inv[x]! < n && g.op x g.inv[x]! == 0 && g.op x 0 == x && g.op 0 x == x &&
     ids.all fun y => g.op x y < n && ids.all fun z =>
       g.op (g.op x y) z == g.op x (g.op y z)) &&
   (List.range d.d.size).all fun i =>
     g.chars[i]!.size == n*n &&
-    sum d.p ids (fun a => g.χ i a 0) == scalar d.p d.d[i]! &&
+    sum d.p ids (fun a => g.χ i a 0) == d.d[i]! &&
     (ids.all fun a => g.χ i a a == mul d.p d.t[i]! (g.χ i a 0)) &&
     g.pairs.all fun (a,t) => (g.χ i a t).length == d.p.length
-
-def orthogonal (g : DoubleTable) (d : Data) (i : Nat) : Bool :=
-  (List.range (i+1)).all fun j =>
-    (g.pairs.foldl (fun s (a,t) =>
-      add s (mul d.p (g.χ i a g.inv[t]!) (g.χ j a t))) (scalar d.p 0)) ==
-      scalar d.p (if i == j then d.order else 0)
 
 def absorbs (g : DoubleTable) (d : Data) (k v : Array Nat) (den : Nat) (psi : Array Nat) : Bool :=
   den > 0 && (den == 1 || psi.size == k.size ^ 2) &&
   k.size > 0 && k[0]! == 0 && k.toList.eraseDups.length == k.size &&
-  (k.all fun x => x < d.order && k.all fun y => k.contains (g.op x y)) &&
+  (k.toList.all fun x => x < g.inv.size && k.toList.all fun y => k.toList.contains (g.op x y)) &&
   d.boundary v && g.pairs.all fun (a,t) =>
-    let fixed := (List.range d.order).foldl (fun acc x =>
-      let h := k.idxOf (g.conjugate x a)
-      let l := k.idxOf (g.conjugate x t)
+    let fixed := (List.range g.inv.size).foldl (fun acc x =>
+      let h := k.toList.idxOf (g.conjugate x a)
+      let l := k.toList.idxOf (g.conjugate x t)
       if h == k.size || l == k.size then acc else
       let phase := if den == 1 then 0 else (psi[h*k.size+l]! + den - psi[l*k.size+h]!) % den
       let exponent := phase * d.n

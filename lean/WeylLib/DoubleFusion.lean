@@ -452,7 +452,7 @@ abbrev toCenter (G : Type) [Group G] [Fintype G] [DecidableEq G] :
     DoubleRep G ⥤ C G := (realize G).inv
 
 instance : (toCenter G).Braided :=
-  @ModularCategory.braidedInverse (DoubleRep G) (C G) _ _ _ _
+  @ModularCategory.braidedInverse (DoubleRep G) (C G) _ _ _ _ _ _
     (realize G).asEquivalence (inferInstanceAs (realize G).Braided)
 
 instance : (equivalence G).functor.Braided :=

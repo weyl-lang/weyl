@@ -13,7 +13,7 @@ use std::fmt::Write;
 use weyl_canonical::{PauliWord, Phase, SymplecticVec};
 use weyl_group::stabilizer::HamiltonianTerm;
 
-use crate::lean::{LeanProject, audited};
+use crate::lean::LeanProject;
 
 /// The bits of one signed Pauli word $(-1)^{\sigma} \bigotimes_q \sigma_q^{(x_q, z_q)}$.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -353,12 +353,5 @@ pub fn check_all(
     instances: &[(String, SelectionRuleInstance)],
 ) -> Result<(), String> {
     let names: Vec<String> = instances.iter().map(|(name, _)| name.clone()).collect();
-    let output = project.verified(&lean_file(instances), &names, &[])?;
-    if audited(&output, &names, &[]) {
-        Ok(())
-    } else {
-        Err(output
-            .first_error()
-            .unwrap_or_else(|| "Lean did not report the axioms of every instance".to_string()))
-    }
+    project.certify(&lean_file(instances), &names)
 }

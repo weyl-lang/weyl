@@ -569,9 +569,6 @@ compare E₂ with exact spectrum
     assert_eq!(nested.effective.len(), 2);
 
     // Lattice SW -> one-particle dispersion -> band edge -> data comparison.
-    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("compose-sw-data");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("gap.dat"), "0.1 1.8 0.01\n").unwrap();
     let sw_to_data = "
 given Λ : periodic chain of L sites
 given σ : qubit on vertices(Λ)
@@ -585,7 +582,9 @@ given D : data from \"gap.dat\" with columns J, Δ ± σ
 compare Δ with Δ of D
 ";
     let mut session = CompileSession::from_source("sw-data.weyl", sw_to_data);
-    session.data_root = Some(dir);
+    session
+        .data_files
+        .insert("gap.dat".into(), b"0.1 1.8 0.01\n".to_vec());
     let report = session
         .run_pipeline()
         .unwrap_or_else(|d| panic!("{}", session.render_diagnostics(&d)));

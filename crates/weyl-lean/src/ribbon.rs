@@ -9,7 +9,7 @@ pub(crate) fn value(c: &Cyclotomic) -> String {
     let terms = c
         .coeffs()
         .iter()
-        .map(|q| format!("({})/{}", q.numer(), q.denom()))
+        .map(ToString::to_string)
         .collect::<Vec<_>>();
     format!("[{}]", terms.join(","))
 }

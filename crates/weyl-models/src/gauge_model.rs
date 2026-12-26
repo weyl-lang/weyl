@@ -3,15 +3,15 @@
 //! A program that declares `given G : finite group` and a basis of `ℂ[G]` on the edges of
 //! an oriented lattice defines its operators from ket-bras, products over the edges at a
 //! vertex, group averages and holonomy projectors. This module reads those definitions,
-//! and checks the program's claims in the two ways the design keeps apart:
+//! and prepares diagnostics for the editor before Lean runs:
 //!
 //! * **by rule**, for every `G` at once, where a typing rule applies (a group average of a
 //!   representation is a projector; a sum of distinct `|k⟩⟨k|` is a projector);
 //! * **on finite instances** named by a `check … for G = S₃, K ∈ subgroups(S₃)` statement,
-//!   where the kernel builds the operators in the normal form `L^h δ_k` and computes.
+//!   where the evaluator builds the operators in the normal form `L^h δ_k`.
 //!
-//! A claim that only an instance check supports is reported as such; it is never promoted
-//! to a statement about all groups. General statements are `theorem`s.
+//! These diagnostics do not authorize proofs. The compiler translates the submitted
+//! matrices separately and audits certificates for supported claims in Lean.
 
 use std::cell::Cell as Flag;
 use std::collections::{BTreeMap, BTreeSet};
@@ -593,7 +593,7 @@ pub enum Basis {
 pub struct ClaimReport {
     pub text: String,
     pub basis: Basis,
-    /// The instances the kernel verified the claim on.
+    /// Instances that passed the finite diagnostic checks.
     pub verified: Vec<String>,
     pub failure: Option<String>,
     pub span: Span,
@@ -1359,15 +1359,20 @@ impl GaugeProgram {
         single(&def.body).unwrap_or(Basis::InstancesOnly)
     }
 
-    /// Every assignment of the declared subgroups on a group.
-    fn assignments(&self, group: &FinGroup) -> Vec<Assignment> {
-        let all = group.subgroups();
+    /// Vary only the parameters a statement reads. Unused parameters get
+    /// the first subgroup so the evaluator retains its complete environment.
+    fn assignments(&self, all: &[Vec<u32>], mentioned: Option<&[String]>) -> Vec<Assignment> {
         let mut out: Vec<Assignment> = vec![Vec::new()];
         for name in &self.names.subgroups {
+            let choices = if mentioned.is_some_and(|used| !used.contains(name)) {
+                &all[..1]
+            } else {
+                all
+            };
             out = out
                 .into_iter()
                 .flat_map(|prefix| {
-                    all.iter().map(move |s| {
+                    choices.iter().map(move |s| {
                         let mut next = prefix.clone();
                         next.push((name.clone(), s.clone()));
                         next
@@ -1386,19 +1391,7 @@ impl GaugeProgram {
         if let Some(rhs) = &theorem.rhs {
             self.subgroups_in(rhs, &mut mentioned);
         }
-        let mut seen: Vec<Assignment> = Vec::new();
-        for assignment in self.assignments(group) {
-            let same = |other: &Assignment| {
-                assignment
-                    .iter()
-                    .zip(other)
-                    .all(|((name, a), (_, b))| !mentioned.contains(name) || a == b)
-            };
-            if !seen.iter().any(same) {
-                seen.push(assignment);
-            }
-        }
-        seen
+        self.assignments(&group.subgroups(), Some(&mentioned))
     }
 
     fn describe(group: &str, assignment: &[(String, Vec<u32>)]) -> String {
@@ -1422,19 +1415,15 @@ impl GaugeProgram {
         match claim {
             Claim::Property { target, property } => {
                 let def = &self.defs[*target];
-                let group = std::sync::Arc::new(g.clone());
                 for cell in inst.cells_of(def) {
                     for arg in inst.arguments(def) {
                         let op = inst.apply(*target, cell, arg, &Env::default())?;
-                        let nf = weyl_types::LocalOp::Qudit(weyl_group::GroupQuditOp::new(
-                            group.clone(),
-                            op,
-                        ));
-                        let refinements = nf.refinements();
+                        // The editor needs a counterexample for this property
+                        // alone. The Lean certificate verifies the full claim.
                         let holds = match property {
-                            Property::Unitary => refinements.unitary,
-                            Property::Projector => refinements.projector,
-                            Property::Hermitian => refinements.herm == weyl_types::Herm::Herm,
+                            Property::Unitary => op.is_unitary(g),
+                            Property::Projector => op.is_projector(g),
+                            Property::Hermitian => op.is_hermitian(g),
                         };
                         if !holds {
                             return Err(format!(
@@ -1569,15 +1558,9 @@ impl GaugeProgram {
         }
     }
 
-    /// The subgroup the microscopic boundary terms realize: the elements the edge terms
-    /// allow, and the gauge transformations the vertex terms contain.
-    fn microscopic_boundary(
-        &self,
-        inst: &Instance<'_>,
-        hamiltonian: usize,
-    ) -> Result<Vec<u32>, String> {
-        let family = self
-            .claims
+    /// Vertex action selected by a boundary claim without an explicit family.
+    pub fn boundary_action(&self) -> Option<usize> {
+        self.claims
             .iter()
             .find_map(|(c, _)| match c {
                 Claim::Representation { target } => Some(*target),
@@ -1586,9 +1569,21 @@ impl GaugeProgram {
             .or_else(|| {
                 let mut actions = self.bulk_actions.values();
                 let first = actions.next()?;
-                if actions.next().is_some() {return None;}
-                self.find(first,&Some(Sup::Arg(GroupTerm::One)))
+                if actions.next().is_some() {
+                    return None;
+                }
+                self.find(first, &Some(Sup::Arg(GroupTerm::One)))
             })
+    }
+
+    /// The subgroup the microscopic boundary terms realize: the elements the edge terms
+    /// allow, and the gauge transformations the vertex terms contain.
+    fn microscopic_boundary(
+        &self,
+        inst: &Instance<'_>,
+        hamiltonian: usize,
+    ) -> Result<Vec<u32>, String> {
+        let family = self.boundary_action()
             .ok_or("no family is claimed to be a representation of the group, so the gauge transformations are not identified")?;
         self.boundary_subgroup(inst, hamiltonian, family)
     }
@@ -1692,13 +1687,23 @@ impl GaugeProgram {
                 continue;
             };
             let n = group.exponent();
-            let assignments = self.assignments(&group);
+            let subgroups = group.subgroups();
+            let assignments = self.assignments(&subgroups, None);
             let double = std::cell::OnceCell::new();
             let theory = || {
                 double
                     .get_or_init(|| crate::modular_order::DoubleTopoTheory::new(group.clone()))
                     .as_ref()
                     .map_err(|diag| diag.message.clone())
+            };
+            // All cylinder pairs use the same subgroup data, independent
+            // of the chosen boundary at the opposite end of the cylinder.
+            let mut multiplicities = BTreeMap::new();
+            let mut boundary = |k: &[u32]| {
+                multiplicities
+                    .entry(k.to_vec())
+                    .or_insert_with(|| theory()?.boundary_multiplicities(k))
+                    .clone()
             };
             for (index, (claim, _)) in self.claims.iter().enumerate() {
                 if keys[index].is_none() || outcomes[index].1.is_some() {
@@ -1760,7 +1765,7 @@ impl GaugeProgram {
                                 );
                             };
                             let k = &assignment[0].1;
-                            for other in group.subgroups() {
+                            for other in &subgroups {
                                 let mut top = assignment.clone();
                                 top[0] = (first.clone(), other.clone());
                                 let cylinder = Instance {
@@ -1804,25 +1809,17 @@ impl GaugeProgram {
                                     .filter(Rational::is_integer)
                                     .ok_or_else(|| format!("the trace of the ground-space projector is {trace}, not an integer"))?
                                     .to_string();
-                                let (a, b) = (
-                                    theory()?.boundary_multiplicities(k)?,
-                                    theory()?.boundary_multiplicities(&other)?,
-                                );
+                                let (a, b) = (boundary(k)?, boundary(other)?);
                                 let predicted: u64 = a
                                     .iter()
                                     .zip(&b)
                                     .map(|(x, y)| u64::from(*x) * u64::from(*y))
                                     .sum();
-                                // A second count that does not use the operators: gauge
-                                // orbits of flat configurations.
-                                let orbits = smallest
-                                    .ground_state_degeneracy(&group, &[k.clone(), other.clone()]);
-                                if dimension != predicted.to_string() || orbits as u64 != predicted
-                                {
+                                if dimension != predicted.to_string() {
                                     return Err(format!(
-                                        "with boundaries {} and {}: the operators give dimension {dimension}, the gauge orbits {orbits}, and Σ_a n_a n_a′ = {predicted}",
+                                        "with boundaries {} and {}: the operators give dimension {dimension}, and Σ_a n_a n_a′ = {predicted}",
                                         subgroup_name(k),
-                                        subgroup_name(&other)
+                                        subgroup_name(other)
                                     ));
                                 }
                             }

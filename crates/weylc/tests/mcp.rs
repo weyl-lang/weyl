@@ -562,21 +562,23 @@ fn workspace_keeps_logs_and_runs_per_input_and_replays_statelessly() {
     assert_eq!(s.runs()[0].result, stateless["results"][0]);
 }
 
+const ISING_GAP: &str = include_str!("fixtures/ising/original/added.weyl");
+const GAP_ROWS: &str = include_str!("fixtures/ising/original/gap.dat");
+
 #[test]
 fn a_session_reads_declared_data_and_a_replay_checks_the_same_bytes() {
-    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("mcp-data");
-    std::fs::create_dir_all(&dir).unwrap();
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ising");
+    let dir = fixtures.join("original");
+    let changed_dir = fixtures.join("changed");
     let rows = |shift: f64| -> String {
         [0.1f64, 0.2, 0.3]
             .iter()
             .map(|j| format!("{j} {} 0.002\n", 2.0 * (1.0 - j) + shift))
             .collect()
     };
-    std::fs::write(dir.join("gap.dat"), rows(0.0)).unwrap();
-    let source = format!(
-        "{}\ngiven D : data from \"gap.dat\" with columns J, Δ ± σ\ncompare Δ with Δ of D\n",
-        include_str!("../../../examples/ising_chain_pcut.weyl")
-    );
+    assert_eq!(GAP_ROWS, rows(0.0));
+    assert_eq!(include_str!("fixtures/ising/changed/gap.dat"), rows(1e-9));
+    let source = ISING_GAP;
     let action = |graph: &str| {
         json!({
             "schema": "weyl.action/v1", "kind": "schedule.submit", "graph": graph,
@@ -585,7 +587,7 @@ fn a_session_reads_declared_data_and_a_replay_checks_the_same_bytes() {
         })
     };
 
-    let mut without = McpSession::new("ising.weyl", &source, SessionBudget::default()).unwrap();
+    let mut without = McpSession::new("ising.weyl", source, SessionBudget::default()).unwrap();
     let graph = without.graph_id().to_string();
     let undecided = call(&mut without, 1, "weyl.schedule.submit", action(&graph));
     assert_eq!(undecided["isError"], false, "{undecided}");
@@ -595,7 +597,7 @@ fn a_session_reads_declared_data_and_a_replay_checks_the_same_bytes() {
     );
 
     let log = Shared::default();
-    let mut session = McpSession::new("ising.weyl", &source, SessionBudget::default()).unwrap();
+    let mut session = McpSession::new("ising.weyl", source, SessionBudget::default()).unwrap();
     session.read_data_from(dir.clone());
     session.log_to(Box::new(log.clone())).unwrap();
     let compared = call(&mut session, 1, "weyl.schedule.submit", action(&graph));
@@ -603,9 +605,14 @@ fn a_session_reads_declared_data_and_a_replay_checks_the_same_bytes() {
     let comparison = &compared["structuredContent"]["result"]["data_comparisons"][0];
     assert_eq!(comparison["verdict"], "consistent", "{compared}");
     assert_eq!(comparison["sha256"].as_str().unwrap().len(), 64);
+    assert_eq!(
+        comparison["sha256"],
+        weyl_syntax::sha256_hex(GAP_ROWS.as_bytes())
+    );
 
     let bytes = log.0.lock().unwrap().clone();
     let same = weylc::mcp::replay_with_data(&bytes[..], &dir).unwrap();
+    assert!(!same.is_empty());
     assert!(same.iter().all(|r| r.matches));
     assert!(replay(&bytes[..]).unwrap().iter().all(|r| !r.matches));
     let (_, evidence) = weylc::mcp::replay_evidence_with_data(&bytes, &dir).unwrap();
@@ -614,17 +621,15 @@ fn a_session_reads_declared_data_and_a_replay_checks_the_same_bytes() {
         "{evidence}"
     );
     assert!(weylc::mcp::replay_evidence(&bytes, None).is_err());
-    std::fs::write(dir.join("gap.dat"), rows(1e-9)).unwrap();
-    let changed = weylc::mcp::replay_with_data(&bytes[..], &dir).unwrap();
+    let changed = weylc::mcp::replay_with_data(&bytes[..], &changed_dir).unwrap();
+    assert!(!changed.is_empty());
     assert!(changed.iter().all(|r| !r.matches));
 
     // A program the client loads reads no files, whatever the session itself may read; a
     // file the host adds reads its data from its own directory.
-    std::fs::write(dir.join("gap.dat"), rows(0.0)).unwrap();
-    std::fs::write(dir.join("added.weyl"), &source).unwrap();
     let mut workspace =
         McpSession::new("empty.weyl", "model Empty\n", SessionBudget::default()).unwrap();
-    workspace.read_data_from(dir.clone());
+    workspace.read_data_from(changed_dir);
     workspace
         .call_tool(
             "weyl.workspace",
@@ -651,18 +656,16 @@ fn a_session_reads_declared_data_and_a_replay_checks_the_same_bytes() {
         read["structuredContent"]["result"]["data_comparisons"][0]["verdict"], "consistent",
         "{read}"
     );
+    assert_eq!(
+        read["structuredContent"]["result"]["data_comparisons"][0]["sha256"],
+        comparison["sha256"]
+    );
 }
 
 #[test]
 fn workspace_bundled_data_files_run_and_replay_without_filesystem() {
-    let rows: String = [0.1f64, 0.2, 0.3]
-        .iter()
-        .map(|j| format!("{j} {} 0.002\n", 2.0 * (1.0 - j)))
-        .collect();
-    let source = format!(
-        "{}\ngiven D : data from \"sub/gap.dat\" with columns J, Δ ± σ\ncompare Δ with Δ of D\n",
-        include_str!("../../../examples/ising_chain_pcut.weyl")
-    );
+    let rows = GAP_ROWS;
+    let source = ISING_GAP.replace("\"gap.dat\"", "\"sub/gap.dat\"");
 
     // Standalone weyl.run with in-memory data_files (no filesystem directory).
     let mut s = McpSession::new("empty.weyl", "model Empty\n", SessionBudget::default()).unwrap();

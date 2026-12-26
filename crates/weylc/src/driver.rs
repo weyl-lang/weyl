@@ -16,6 +16,25 @@ use weyl_tir::TirKernel;
 
 use crate::pass::{CriticalSlice, Estimate, HeuristicScheduler, NamedSeries, PassCx};
 
+/// Both the pipeline and Lean export must use the host's exact same carriers and transforms.
+pub(crate) fn execute_core(
+    core: &weyl_core::CoreModule,
+    findings: &weyl_symtft::SymTftFindings,
+) -> Result<Vec<weyl_core::DerivationTrace>, String> {
+    let host = weyl_egraph::core_rewrite::DeriveHost {
+        verdicts: &findings.verdicts,
+        prover: &prove_core_equiv,
+        carriers: weyl_symtft::CARRIERS,
+    };
+    core.global_derives
+        .iter()
+        .map(|derive| {
+            weyl_egraph::core_rewrite::execute_derive_with_host(core, derive, &host)
+                .map_err(|msg| format!("core derivation `{}` failed: {msg}", derive.name))
+        })
+        .collect()
+}
+
 pub(crate) fn rejection_obligations(
     run_id: &str,
     diagnostics: &[Diagnostic],
@@ -100,8 +119,25 @@ fn verify_scaling(model: &str, theorem: &str) -> bool {
     };
     let names = [SCALING_CHECK.to_string()];
     weyl_lean::lean::LeanProject::discover()
-        .verified(&source, &names, &[])
-        .is_ok_and(|output| weyl_lean::lean::audited(&output, &names, &[]))
+        .certify(&source, &names)
+        .is_ok()
+}
+
+/// Decide a Core equation in the theory's fusion category if it has one, and by equality
+/// saturation otherwise.
+fn prove_core_equiv(
+    theory: &weyl_core::CoreTheory,
+    params: &[(smol_str::SmolStr, weyl_core::Obj)],
+    lhs: &weyl_core::CoreTerm,
+    rhs: &weyl_core::CoreTerm,
+) -> bool {
+    weyl_symtft::prove_exact_equiv(
+        theory,
+        params,
+        lhs,
+        rhs,
+        weyl_egraph::core_rewrite::prove_exact_equiv_in_theory,
+    )
 }
 
 /// What the compiler answers for the elaborator.
@@ -109,7 +145,9 @@ const HOST: weyl_hir::Host = weyl_hir::Host {
     verify_condensate: Some(weyl_lean::modular::lagrangian),
     verify_scaling,
     expand: crate::sw_pass::effective_hamiltonian,
-    prove_core_equiv: weyl_egraph::core_rewrite::prove_exact_equiv_in_theory,
+    prove_core_equiv,
+    core_carriers: weyl_symtft::CARRIERS,
+    mpo_loops: weyl_symtft::mpo_loops,
 };
 
 /// Revision of everything [`verify_scaling`] depends on besides the Weyl source.
@@ -147,11 +185,39 @@ pub struct CheckOutput {
     pub diagnostics: Vec<Diagnostic>,
     /// The exact-layer statements (`solve`, `theorem`) after static checking.
     pub exact: crate::exact::ExactProgram,
+    /// Share the same candidates between diagnostics, derivations and kernel replay.
+    symtft: weyl_symtft::SymTftFindings,
+    symtft_subjects: Option<String>,
+    pub(crate) routes: weyl_lean::derivation::Routes,
+}
+
+fn has_symtft(core: &weyl_core::CoreModule) -> bool {
+    use weyl_core::TransformKind;
+    core.global_transforms.iter().any(|t| {
+        matches!(
+            t.kind,
+            TransformKind::Condense { .. } | TransformKind::Dual { .. }
+        )
+    })
 }
 
 impl CheckOutput {
     pub fn has_errors(&self) -> bool {
         self.diagnostics.iter().any(Diagnostic::is_error)
+    }
+
+    /// The frontend result is editable. Never export or execute cached
+    /// transform candidates against a changed Core presentation.
+    pub(crate) fn checked_symtft(&self) -> Result<&weyl_symtft::SymTftFindings, String> {
+        if self.symtft.reports.is_empty() && !has_symtft(&self.hir.core) {
+            return Ok(&self.symtft);
+        }
+        if !self.symtft_subjects.as_ref().is_some_and(|s| {
+            fingerprint(&(&self.hir.core, &self.symtft.reports)).as_ref() == Some(s)
+        }) {
+            return Err("Core transforms changed after analysis; recheck the edited model".into());
+        }
+        Ok(&self.symtft)
     }
 }
 
@@ -191,16 +257,121 @@ pub struct PipelineReport {
     /// Executed Core Weyl programmable derivation traces.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub core_derivations: Vec<weyl_core::DerivationTrace>,
-    /// Exact SymTFT condensation & duality analyses.
+    /// Kernel checks of declared realization laws and diagram functoriality.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub realization_lean: Option<weyl_core::LeanCheck>,
+    /// Closed relations and exact rewrite rules of declared fusion theories.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fusion_laws_lean: Option<weyl_core::LeanCheck>,
+    /// SymTFT condensation and duality analyses.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub symtft_analyses: Vec<crate::symtft::SymTftAnalysis>,
+    pub symtft_analyses: Vec<weyl_symtft::SymTftAnalysis>,
+    /// The modular data the analyses rest on, for [`PipelineReport::checked_by_lean`].
+    #[serde(skip)]
+    pub symtft_instances: Vec<weyl_symtft::ModularInstance>,
+    /// The exact realization chosen for each transform while executing the trace.
+    #[serde(skip)]
+    routes: weyl_lean::derivation::Routes,
+    /// Bind editable display fields to the actual candidates and the latest
+    /// kernel judgments. Offline serialization does not contain proof authority.
+    #[serde(skip)]
+    core_evidence: Option<Box<CoreEvidence>>,
     /// What the built-in scheduler would do about each verdict the data left undecided.
     pub next_steps: Vec<crate::budget::NextStep>,
     /// The sources of error of every result that is not exact.
     pub budget: Vec<crate::budget::ErrorBudget>,
 }
 
+/// Bind each claim to the original transform and the shared immutable
+/// modular table. Retain fingerprints of large Core terms, not a second
+/// module or a copy of each derivation. No candidate search occurs here.
+#[derive(Debug)]
+struct CoreEvidence {
+    subjects: Option<String>,
+    trace_inputs: Option<String>,
+    instances: Vec<weyl_symtft::ModularInstance>,
+    accepted: Option<String>,
+}
+
+fn fingerprint(value: &impl serde::Serialize) -> Option<String> {
+    serde_json::to_vec(value)
+        .ok()
+        .map(|bytes| weyl_syntax::sha256_hex(&bytes))
+}
+
+impl CoreEvidence {
+    fn matches(&self, report: &PipelineReport) -> bool {
+        self.accepted
+            .as_ref()
+            .is_some_and(|accepted| report.judgment_fingerprint().as_ref() == Some(accepted))
+            && self.instances.len() == report.symtft_instances.len()
+            && self
+                .instances
+                .iter()
+                .zip(&report.symtft_instances)
+                .all(|(a, b)| {
+                    std::sync::Arc::ptr_eq(&a.category, &b.category) && a.claims == b.claims
+                })
+    }
+}
+
 impl PipelineReport {
+    fn has_core_claims(&self) -> bool {
+        !self.core_derivations.is_empty()
+            || !self.symtft_analyses.is_empty()
+            || !self.symtft_instances.is_empty()
+            || self.realization_lean.is_some()
+            || self.fusion_laws_lean.is_some()
+    }
+
+    fn subjects_fingerprint(&self) -> Option<String> {
+        fingerprint(&(&self.hir.core, &self.symtft_analyses))
+    }
+
+    /// Bind the exact run, including the presentation used by standalone
+    /// export (skipped by DerivationTrace's ordinary JSON representation).
+    /// Only the Lean result may be replaced on an independent replay.
+    fn trace_inputs(&self) -> impl serde::Serialize + '_ {
+        self.core_derivations
+            .iter()
+            .map(|trace| {
+                let weyl_core::DerivationTrace {
+                    name,
+                    theory,
+                    start,
+                    result,
+                    final_grade,
+                    steps,
+                    presentation,
+                    lean: _,
+                } = trace;
+                (
+                    name,
+                    theory,
+                    start,
+                    result,
+                    final_grade,
+                    steps,
+                    presentation,
+                )
+            })
+            .collect::<Vec<_>>()
+    }
+
+    fn judgment_fingerprint(&self) -> Option<String> {
+        fingerprint(&(
+            &self.hir.core,
+            self.trace_inputs(),
+            self.core_derivations
+                .iter()
+                .map(|d| &d.lean)
+                .collect::<Vec<_>>(),
+            &self.symtft_analyses,
+            &self.realization_lean,
+            &self.fusion_laws_lean,
+        ))
+    }
+
     pub fn pending(&self) -> impl Iterator<Item = &TelemetryRecord> {
         self.telemetry.iter().filter(|r| r.status == "needs_more")
     }
@@ -208,20 +379,176 @@ impl PipelineReport {
     pub fn status(&self) -> &'static str {
         if self.pending().next().is_some() {
             "pending"
-        } else if self.verdicts.iter().any(|(_, v)| !v.is_pass()) {
+        } else if self.obstructed() {
+            "obstructed"
+        } else if self.symtft_analyses.iter().any(|a| a.undetermined)
+            || self.verdicts.iter().any(|(_, v)| !v.is_pass())
+        {
             "inconclusive"
         } else {
             "completed"
         }
     }
 
+    fn obstructed(&self) -> bool {
+        let mut analyses = self.symtft_analyses.iter();
+        analyses.any(|a| !a.admissible && !a.undetermined)
+    }
+
+    /// Hand the Core proofs and the instance data behind the SymTFT analyses to the Lean kernel and record what it
+    /// accepted. A run does not do this by itself: its record has to replay without Lean.
+    pub fn checked_by_lean(mut self) -> Result<Self, Vec<Diagnostic>> {
+        use weyl_lean::modular::{Failure, check_claims};
+        let project = weyl_lean::lean::LeanProject::discover();
+        let core = &self.hir.core;
+        let error =
+            |message: String| vec![Diagnostic::error(weyl_syntax::DiagCode::E0372, message)];
+        // A repeat audit must never inherit a success, even when a
+        // transform has no certificate or Lean is unavailable.
+        for report in &mut self.symtft_analyses {
+            report.lean = weyl_symtft::SymTftAnalysis::pending_check();
+        }
+        let original = self.core_evidence.as_deref();
+        let instances = original.map_or(&[][..], |e| e.instances.as_slice());
+        let same_subjects = original
+            .and_then(|e| e.subjects.as_ref())
+            .is_some_and(|s| self.subjects_fingerprint().as_ref() == Some(s));
+        if instances.len() != self.symtft_instances.len()
+            || (!same_subjects
+                && (!self.routes.is_empty()
+                    || !self.symtft_analyses.is_empty()
+                    || has_symtft(core)))
+        {
+            return Err(error(
+                "SymTFT analysis no longer matches the declared transforms".into(),
+            ));
+        }
+        let same_traces = original.map_or_else(
+            || self.core_derivations.is_empty(),
+            |e| {
+                e.trace_inputs.as_ref().is_some_and(|expected| {
+                    fingerprint(&self.trace_inputs()).as_ref() == Some(expected)
+                })
+            },
+        );
+        if !same_traces
+            || self
+                .core_derivations
+                .iter()
+                .map(|d| (&d.theory, &d.name))
+                .ne(core.global_derives.iter().map(|d| (&d.theory, &d.name)))
+        {
+            return Err(error(
+                "Core derivations no longer match the declared proofs".into(),
+            ));
+        }
+        if !self.core_derivations.is_empty() {
+            let checks = self
+                .routes
+                .check_all(&project, core, &self.core_derivations)
+                .map_err(error)?;
+            if checks.len() != self.core_derivations.len() {
+                return Err(error("missing Lean derivation result".into()));
+            }
+            for (trace, check) in self.core_derivations.iter_mut().zip(checks) {
+                trace.lean = check;
+            }
+        }
+        self.realization_lean = weyl_lean::realize::audit_module(&project, core).map_err(error)?;
+        self.fusion_laws_lean = weyl_lean::fusion_trace::check_laws(&project, core);
+        for (instance, expected) in self.symtft_instances.iter().zip(instances) {
+            if !std::sync::Arc::ptr_eq(&instance.category, &expected.category)
+                || instance
+                    .claims
+                    .iter()
+                    .map(|(i, _)| i)
+                    .ne(expected.claims.iter().map(|(i, _)| i))
+            {
+                return Err(error(
+                    "SymTFT certificate refers to a different bulk or transform".into(),
+                ));
+            }
+            let claims = instance.claims.iter().map(|(_, c)| c).collect::<Vec<_>>();
+            let checks = match check_claims(&project, &instance.category, &claims) {
+                Ok(checks) => checks,
+                Err(Failure::NotRun(reason)) => vec![
+                    weyl_core::LeanCheck::unchecked([format!(
+                        "the kernel evaluation did not run: {reason}"
+                    )]);
+                    claims.len()
+                ],
+                Err(Failure::Refuted(reason)) => {
+                    return Err(error(format!(
+                        "Lean refutes the SymTFT data of {}: {reason}",
+                        instance.category.name
+                    )));
+                }
+            };
+            // Let the kernel refute malformed multiplicities first. A true
+            // theorem about a different algebra or permutation still cannot
+            // certify this transform.
+            if instance.claims != expected.claims {
+                return Err(error(
+                    "SymTFT certificate does not match the declared transform".into(),
+                ));
+            }
+            if checks.len() != claims.len() {
+                return Err(error("missing SymTFT certificate result".into()));
+            }
+            for ((index, _), check) in instance.claims.iter().zip(checks) {
+                let Some(report) = self.symtft_analyses.get_mut(*index) else {
+                    return Err(error(
+                        "SymTFT certificate has no corresponding transform".into(),
+                    ));
+                };
+                report.lean = check;
+            }
+        }
+        // Replaying an edited Core module can still yield useful failures.
+        // It cannot establish the original compilation's verdict.
+        let accepted = same_subjects.then(|| self.judgment_fingerprint()).flatten();
+        if let Some(evidence) = self.core_evidence.as_mut() {
+            evidence.accepted = accepted;
+        }
+        Ok(self)
+    }
+
+    /// How far independent checks support the results. Exact conclusions of the core calculus
+    /// and of SymTFT stay inconclusive until Lean has checked them.
     pub fn verification(&self) -> &'static str {
-        if self.verdicts.is_empty() {
-            "not_requested"
-        } else if self.verdicts.iter().all(|(_, v)| v.is_pass()) {
-            "pass"
-        } else {
+        if self.core_evidence.as_ref().map_or_else(
+            || {
+                let core = &self.hir.core;
+                self.has_core_claims()
+                    || !core.global_derives.is_empty()
+                    || has_symtft(core)
+                    || weyl_lean::realize::has_obligations(core)
+                    || weyl_lean::fusion_trace::pending_laws(core).is_some()
+            },
+            |e| !e.matches(self),
+        ) || self.symtft_analyses.iter().any(|r| r.undetermined)
+        {
+            return "inconclusive";
+        }
+        let derived = self.core_derivations.iter().map(|d| &d.lean);
+        let analysed = self.symtft_analyses.iter().map(|a| &a.lean);
+        let mut checks = derived
+            .chain(analysed)
+            .chain(&self.realization_lean)
+            .chain(&self.fusion_laws_lean)
+            .peekable();
+        let requested = checks.peek().is_some() || !self.verdicts.is_empty();
+        let unproved = checks.any(|lean| !lean.is_complete());
+        if unproved {
             "inconclusive"
+        } else if self.obstructed() {
+            "failed"
+        } else if self.verdicts.iter().any(|(_, v)| !v.is_pass()) {
+            "inconclusive"
+        } else if !requested {
+            "not_requested"
+        } else {
+            "pass"
         }
     }
 }
@@ -320,8 +647,40 @@ impl CompileSession {
             .diagnostics
             .extend(exact.gauge.diagnostics.iter().cloned());
         diagnostics.extend(crate::sw_observables::check(&module));
+        let mut symtft = weyl_symtft::SymTftFindings::default();
+        let mut routes = weyl_lean::derivation::Routes::default();
+        if !diagnostics.iter().any(|d| d.is_error()) {
+            for msg in weyl_symtft::verify_fusion_theories(&module.core) {
+                diagnostics.push(Diagnostic::error(weyl_syntax::DiagCode::E0201, msg));
+            }
+            (symtft, routes) = weyl_lean::derivation::Routes::analyze(&module.core);
+            for analysis in &symtft.reports {
+                if !analysis.admissible {
+                    diagnostics.push(Diagnostic::warning(
+                        weyl_syntax::DiagCode::E0520,
+                        format!(
+                            "SymTFT transform `{}` ({} -> {}) is {}: {}",
+                            analysis.transform,
+                            analysis.bulk_theory,
+                            analysis.target_theory,
+                            if analysis.undetermined {
+                                "undetermined"
+                            } else {
+                                "obstructed"
+                            },
+                            analysis.detail
+                        ),
+                    ));
+                }
+            }
+        }
         CheckOutput {
+            symtft_subjects: (!symtft.reports.is_empty())
+                .then(|| fingerprint(&(&module.core, &symtft.reports)))
+                .flatten(),
             hir: module,
+            routes,
+            symtft,
             diagnostics,
             exact,
         }
@@ -379,6 +738,49 @@ impl CompileSession {
                             c.source, c.expansion
                         );
                     }
+                }
+            }
+            if checked.hir.core.theories.is_empty()
+                && checked.hir.core.global_transforms.is_empty()
+                && checked.hir.core.global_derives.is_empty()
+                && checked.hir.core.global_realizations.is_empty()
+            {
+                return Ok(out);
+            }
+            if !checked.hir.core.theories.is_empty() {
+                let _ = writeln!(out, "\n-- core theories");
+                for (tname, theory) in &checked.hir.core.theories {
+                    let carrier = theory
+                        .carrier
+                        .as_ref()
+                        .map(|c| format!(", carrier {c}"))
+                        .unwrap_or_default();
+                    let _ = writeln!(
+                        out,
+                        "theory {tname}: {} object(s), {} generator(s), {} rule(s), {} derive(s){carrier}",
+                        theory.objects.len(),
+                        theory.generators.len(),
+                        theory.rules.len(),
+                        theory.derives.len()
+                    );
+                }
+                for tr in &checked.hir.core.global_transforms {
+                    let _ = writeln!(
+                        out,
+                        "transform {} : {} -> {} ({:?})",
+                        tr.name, tr.input_theory, tr.output_theory, tr.kind
+                    );
+                }
+                for real in &checked.hir.core.global_realizations {
+                    let _ = writeln!(
+                        out,
+                        "realize {} : {} -> {} ({} object map(s), {} generator map(s))",
+                        real.name,
+                        real.source_theory,
+                        real.target_theory,
+                        real.obj_map.len(),
+                        real.gen_map.len()
+                    );
                 }
             }
             return Ok(out);
@@ -521,10 +923,41 @@ impl CompileSession {
         targets: &[String],
         previous: Option<&PipelineReport>,
     ) -> Result<PipelineReport, Vec<Diagnostic>> {
-        let checked = self.check();
+        self.run_checked_targets(
+            self.check(),
+            run_id,
+            overrides,
+            budget,
+            sir,
+            (targets, previous),
+        )
+    }
+
+    /// Continue from this session's frontend result without elaborating a second time.
+    pub fn run_checked_with(
+        &self,
+        checked: CheckOutput,
+        overrides: &PlanOverrides,
+        budget: SessionBudget,
+    ) -> Result<PipelineReport, Vec<Diagnostic>> {
+        self.run_checked_targets(checked, "r-000001", overrides, budget, None, (&[], None))
+    }
+
+    fn run_checked_targets(
+        &self,
+        checked: CheckOutput,
+        run_id: &str,
+        overrides: &PlanOverrides,
+        budget: SessionBudget,
+        sir: Option<&SirModel>,
+        (targets, previous): (&[String], Option<&PipelineReport>),
+    ) -> Result<PipelineReport, Vec<Diagnostic>> {
         if checked.has_errors() {
             return Err(checked.diagnostics);
         }
+        checked
+            .checked_symtft()
+            .map_err(|message| vec![Diagnostic::error(weyl_syntax::DiagCode::E0372, message)])?;
         let (lowered, mut graph) = lower_to_sir(&checked.hir);
         let sir = sir.cloned().unwrap_or(lowered);
         let ids: Vec<_> = graph.nodes.iter().map(|(id, _)| id).collect();
@@ -614,37 +1047,19 @@ impl CompileSession {
                 series.mark_coverage(None);
             }
         }
-        let symtft_analyses = crate::symtft::analyze_core_module(&cx.hir.core);
-        let transform_gate: BTreeMap<smol_str::SmolStr, Result<(), String>> = symtft_analyses
-            .iter()
-            .map(|a| {
-                let verdict = if a.admissible {
-                    Ok(())
-                } else {
-                    Err(a.detail.clone())
-                };
-                (smol_str::SmolStr::from(a.transform.as_str()), verdict)
-            })
-            .collect();
-        let mut core_derivations = Vec::with_capacity(cx.hir.core.global_derives.len());
-        for derive in &cx.hir.core.global_derives {
-            match weyl_egraph::core_rewrite::execute_derive_with_gate(
-                &cx.hir.core,
-                derive,
-                &transform_gate,
-            ) {
-                Ok(trace) => core_derivations.push(trace),
-                Err(msg) => {
-                    return Err(vec![Diagnostic::error(
-                        weyl_syntax::DiagCode::E0201,
-                        format!("core derivation `{}` failed: {msg}", derive.name),
-                    )]);
-                }
-            }
-        }
-        Ok(PipelineReport {
+        let symtft = checked.symtft;
+        let core_derivations = execute_core(&cx.hir.core, &symtft)
+            .map_err(|message| vec![Diagnostic::error(weyl_syntax::DiagCode::E0201, message)])?;
+        let mut report = PipelineReport {
+            core_evidence: None,
             budget,
             next_steps,
+            realization_lean: weyl_lean::realize::has_obligations(&cx.hir.core).then(|| {
+                weyl_core::LeanCheck::unchecked([
+                    "preservation of relations and generator attributes, and descent of diagram maps",
+                ])
+            }),
+            fusion_laws_lean: weyl_lean::fusion_trace::pending_laws(&cx.hir.core),
             hir: cx.hir,
             sir: cx.sir,
             rewrites: cx.rewrites,
@@ -663,8 +1078,22 @@ impl CompileSession {
             inferences: cx.inferences,
             model_comparisons: cx.model_comparisons,
             core_derivations,
-            symtft_analyses,
-        })
+            symtft_analyses: symtft.reports,
+            symtft_instances: symtft.instances,
+            routes: checked.routes,
+        };
+        if report.has_core_claims() {
+            let trace_inputs = fingerprint(&report.trace_inputs());
+            report.core_evidence = Some(Box::new(CoreEvidence {
+                subjects: checked
+                    .symtft_subjects
+                    .or_else(|| report.subjects_fingerprint()),
+                trace_inputs,
+                instances: report.symtft_instances.clone(),
+                accepted: None,
+            }));
+        }
+        Ok(report)
     }
 
     /// Render a list of diagnostics to human-readable terminal text.

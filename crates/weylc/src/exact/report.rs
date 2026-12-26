@@ -1,8 +1,8 @@
-use super::{ExactProgram, ExactReport, OperatorStatus};
+use super::{ExactProgram, ExactResults, OperatorStatus};
 use weyl_syntax::Diagnostic;
 
 /// A readable account of a report.
-pub fn render(program: &ExactProgram, report: &ExactReport) -> String {
+pub(super) fn render(program: &ExactProgram, report: &ExactResults) -> String {
     use std::fmt::Write as _;
     use weyl_lean::prove::Outcome;
     use weyl_lean::{ClaimStatus, TheoremStatus};
@@ -10,6 +10,11 @@ pub fn render(program: &ExactProgram, report: &ExactReport) -> String {
         return String::new();
     }
     let mut out = crate::gauge_model::render(&program.gauge);
+    if let Some(checked) = &report.checked_gauge {
+        for claim in &checked.proved {
+            let _ = writeln!(out, "  Lean checked {claim}");
+        }
+    }
     for name in &report.checked_modular {
         let _ = writeln!(
             out,
@@ -256,4 +261,111 @@ pub fn render(program: &ExactProgram, report: &ExactReport) -> String {
         }
     }
     out
+}
+
+/// Collect only checks performed on this execution. Finite counterexample
+/// search, a solver's own completeness flag and citations cannot close goals.
+pub(super) fn evidence(program: &ExactProgram, results: &ExactResults) -> weyl_core::LeanCheck {
+    use weyl_lean::{ClaimStatus, TheoremStatus, prove::Outcome};
+    let mut lean = weyl_core::LeanCheck::unchecked(std::iter::empty::<String>());
+    for (name, status) in &results.theorems {
+        match status {
+            Ok(TheoremStatus::Checked(claims)) if !claims.is_empty() => {
+                for (claim, found) in claims {
+                    let id = format!("{name}.{claim}");
+                    match found {
+                        ClaimStatus::Proved(_) => lean.proved.push(id),
+                        ClaimStatus::Assumed { cite } => {
+                            lean.open.push(format!("{id} assumed by citation {cite:?}"))
+                        }
+                        ClaimStatus::Unproved(_) => lean.open.push(id),
+                    }
+                }
+            }
+            _ => lean.open.push(name.clone()),
+        }
+    }
+    for (name, status) in &results.operator_theorems {
+        if matches!(status, OperatorStatus::Checked { proof, .. } if matches!(proof.outcome, Outcome::Proved { .. }))
+        {
+            lean.proved.push(name.clone());
+        } else {
+            lean.open.push(name.clone());
+        }
+    }
+    for (index, outcomes) in &results.solved {
+        let stmt = &program.solves[*index];
+        if outcomes.is_empty() {
+            lean.open
+                .push(format!("instances of solve for {}", stmt.unknown));
+        }
+        for outcome in outcomes {
+            let target = format!(
+                "{} on {} {:?}",
+                stmt.unknown, outcome.instance, outcome.subgroups
+            );
+            if !outcome.solutions.is_empty() {
+                lean.proved
+                    .push(format!("substitution of each listed point for {target}"));
+            }
+            let completeness = format!("exhaustiveness of solve for {target}");
+            if outcome.lean_exhaustive {
+                lean.proved.push(completeness);
+            } else {
+                lean.open.push(completeness);
+            }
+        }
+    }
+    for name in &results.checked_modular {
+        lean.proved
+            .push(format!("modular and fusion relations of {name}"));
+    }
+    for name in &results.checked_boundaries {
+        lean.proved.push(format!(
+            "subgroup character and Lagrangian identities of {name}"
+        ));
+    }
+    if let Some(gauge) = &results.checked_gauge {
+        lean.proved.extend_from_slice(&gauge.proved);
+        lean.open.extend_from_slice(&gauge.open);
+    } else {
+        lean.open
+            .extend(program.gauge.claims.iter().map(|(_, c)| c.text.clone()));
+    }
+    if !results.diagnostics.iter().any(Diagnostic::is_error) {
+        let c = &program.cohomology;
+        if !c.cocycles.is_empty() || !c.witnesses.is_empty() {
+            lean.proved
+                .push("cocycle equations and supplied cohomology witnesses".into());
+        }
+        if !c.torus_equations.is_empty() {
+            lean.proved.push("twisted string-net contractions".into());
+        }
+        if results.checked_symmetry {
+            for name in c.spts.keys() {
+                lean.proved.push(format!(
+                    "projectors, ground-state dimension and unitary symmetry of {name}"
+                ));
+            }
+            for name in c.edge_actions.keys() {
+                lean.proved
+                    .push(format!("unitary edge representation {name}"));
+            }
+        }
+        if program.string_net.report.is_some() {
+            lean.proved.push(format!(
+                "string-net contractions of {}",
+                program.string_net.model_name
+            ));
+        }
+        if program.tensor.active {
+            let target = "tensor model contractions and declared identities".to_owned();
+            if results.checked_tensor {
+                lean.proved.push(target);
+            } else {
+                lean.open.push(target);
+            }
+        }
+    }
+    lean
 }

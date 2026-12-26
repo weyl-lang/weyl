@@ -59,6 +59,81 @@ fn electric_and_magnetic_boundaries_are_bound_to_their_subgroups() {
 }
 
 #[test]
+fn condensations_and_dualities_are_evaluated_by_the_kernel() {
+    let Some(_) = lean() else { return };
+    use weyl_group::FinGroup;
+    use weyl_lean::modular::{Failure, check_category};
+    use weyl_topo::FusionData;
+    use weyl_topo::condensation::{ModularCategory, ModularClaim};
+    let categories = [
+        ModularCategory::from_quantum_double(FinGroup::cyclic(2)).unwrap(),
+        ModularCategory::from_twisted_double(FinGroup::cyclic(2), &[1]).unwrap(),
+        ModularCategory::from_quantum_double(FinGroup::named("S3").unwrap()).unwrap(),
+        ModularCategory::from_chiral_double("Fibonacci", FusionData::fibonacci()).unwrap(),
+        ModularCategory::from_chiral_double("Ising", FusionData::ising()).unwrap(),
+    ];
+    for category in &categories {
+        let algebras = category.lagrangians.iter().cloned();
+        let claims: Vec<_> = algebras
+            .map(|a| ModularClaim::Lagrangian(Box::new(a)))
+            .collect();
+        let started = std::time::Instant::now();
+        check_category(category, &claims.iter().collect::<Vec<_>>())
+            .unwrap_or_else(|e| panic!("{}: {e:?}", category.name));
+        eprintln!("{}: {:?}", category.name, started.elapsed());
+    }
+
+    // The kernel evaluates the conditions itself: every false claim is refuted.
+    let toric = &categories[0];
+    let refuted = |claim: ModularClaim| {
+        let result = check_category(toric, &[&claim]);
+        assert!(
+            matches!(result, Err(Failure::Refuted(_))),
+            "{claim:?}: {result:?}"
+        );
+    };
+    let mut wrong_ring = toric.lagrangians[0].clone();
+    wrong_ring.boundary.fusion_rules[1][1] = vec![0, 1];
+    refuted(ModularClaim::Lagrangian(Box::new(wrong_ring)));
+    let mut wrong_image = toric.lagrangians[0].clone();
+    let other = wrong_image
+        .multiplicities
+        .iter()
+        .rposition(|&k| k == 0)
+        .unwrap();
+    wrong_image.boundary.branching[other] = vec![1, 0];
+    refuted(ModularClaim::Lagrangian(Box::new(wrong_image)));
+    refuted(ModularClaim::NotLagrangian(
+        toric.lagrangians[0].multiplicities.clone(),
+    ));
+    refuted(ModularClaim::NotSymmetry((0..4).collect()));
+    let fermion = toric.t.iter().position(|t| !t.is_one()).unwrap();
+    let mut swap: Vec<_> = (0..4).collect();
+    swap.swap(1, fermion);
+    refuted(ModularClaim::Symmetry(swap.clone()));
+    let mut condensed = vec![1, 0, 0, 0];
+    condensed[fermion] = 1;
+    let true_refusals = [
+        ModularClaim::NotLagrangian(condensed),
+        ModularClaim::NotSymmetry(swap),
+    ];
+    check_category(toric, &true_refusals.iter().collect::<Vec<_>>()).unwrap();
+
+    // What is not a candidate at all is no evidence against one.
+    refuted(ModularClaim::NotLagrangian(vec![]));
+    refuted(ModularClaim::NotSymmetry(vec![]));
+    refuted(ModularClaim::NotSymmetry(vec![0, 1, 2, 4]));
+
+    // ζ₂₀² − ζ₂₀⁶ has the coefficients of √2 = ζ₁₆² − ζ₁₆⁶, in another field.
+    let ising = &categories[4];
+    let mut foreign = ising.lagrangians[0].clone();
+    let root = |k| weyl_num::Cyclotomic::root(20, k);
+    foreign.boundary.simple_dims[1] = &root(2) - &root(6);
+    let result = check_category(ising, &[&ModularClaim::Lagrangian(Box::new(foreign))]);
+    assert!(matches!(result, Err(Failure::NotRun(_))), "{result:?}");
+}
+
+#[test]
 fn ribbon_completeness_with_cyclotomic_multiple_roots() {
     let Some(_) = lean() else { return };
     use weyl_num::Cyclotomic;

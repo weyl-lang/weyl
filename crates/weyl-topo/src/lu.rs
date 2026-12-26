@@ -1,6 +1,7 @@
 //! Exact finite-depth local-unitary witnesses and phase-separating invariants.
 use crate::MatrixUnitOp;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use weyl_canonical::OperatorAlgebra;
 use weyl_num::Cyclotomic;
 
@@ -21,6 +22,35 @@ pub struct LuCircuit {
 pub struct LuCircuitSummary {
     pub depth: usize,
     pub max_support: usize,
+}
+
+/// A static unitary check tied to an immutable circuit. A different circuit
+/// or a choice of metric requires its own check.
+pub struct CheckedLuCircuit {
+    circuit: Arc<LuCircuit>,
+    summary: LuCircuitSummary,
+}
+
+impl CheckedLuCircuit {
+    pub fn new(circuit: &Arc<LuCircuit>) -> Result<Self, String> {
+        Ok(Self {
+            summary: circuit.verify(None)?,
+            circuit: circuit.clone(),
+        })
+    }
+
+    pub fn summary(&self) -> &LuCircuitSummary {
+        &self.summary
+    }
+
+    pub fn verify_hamiltonian_equivalence(
+        &self,
+        h_from: &[MatrixUnitOp],
+        h_to: &[MatrixUnitOp],
+        emit: impl FnMut(&MatrixUnitOp, &MatrixUnitOp, &MatrixUnitOp),
+    ) -> Result<(), String> {
+        self.circuit.compare_hamiltonians(h_from, h_to, None, emit)
+    }
 }
 
 impl LuCircuit {
@@ -90,9 +120,19 @@ impl LuCircuit {
         h_from: &[MatrixUnitOp],
         h_to: &[MatrixUnitOp],
         metric: Option<&[Cyclotomic]>,
-        mut emit: impl FnMut(&MatrixUnitOp, &MatrixUnitOp, &MatrixUnitOp),
+        emit: impl FnMut(&MatrixUnitOp, &MatrixUnitOp, &MatrixUnitOp),
     ) -> Result<(), String> {
         self.verify(metric)?;
+        self.compare_hamiltonians(h_from, h_to, metric, emit)
+    }
+
+    fn compare_hamiltonians(
+        &self,
+        h_from: &[MatrixUnitOp],
+        h_to: &[MatrixUnitOp],
+        metric: Option<&[Cyclotomic]>,
+        mut emit: impl FnMut(&MatrixUnitOp, &MatrixUnitOp, &MatrixUnitOp),
+    ) -> Result<(), String> {
         let Some(first) = h_from.first().or(h_to.first()) else {
             return Ok(());
         };
@@ -182,12 +222,9 @@ pub fn check_lu_inequivalent(
                                 }
                                 continue;
                             }
-                            let mut a = v.order();
-                            let mut b = w.order();
-                            while b != 0 {
-                                (a, b) = (b, a % b);
-                            }
-                            let Some(n) = (v.order() / a).checked_mul(w.order()) else {
+                            let order =
+                                num_integer::lcm(u64::from(v.order()), u64::from(w.order()));
+                            let Ok(n) = u32::try_from(order) else {
                                 overflowed = true;
                                 continue;
                             };
@@ -310,6 +347,31 @@ mod tests {
         };
         assert!(bad.verify(None).unwrap_err().contains("not unitary"));
     }
+    #[test]
+    fn shared_unitary_diagnostics_are_bound_to_the_circuit() {
+        let mut raw = Arc::new(LuCircuit {
+            layers: vec![LuLayer {
+                gates: vec![LuGate {
+                    sites: vec![0],
+                    op: x(0),
+                }],
+            }],
+        });
+        let checked = CheckedLuCircuit::new(&raw).unwrap();
+        Arc::make_mut(&mut raw).layers[0].gates[0].op = x(0).scale(&Cyclotomic::from_i64(4, 2));
+        assert!(CheckedLuCircuit::new(&raw).is_err());
+        assert_eq!(checked.summary().depth, 1);
+        let negative = z(0).scale(&Cyclotomic::from_i64(4, -1));
+        checked
+            .verify_hamiltonian_equivalence(&[z(0)], &[negative], |_, _, _| {})
+            .unwrap();
+        assert!(
+            checked
+                .verify_hamiltonian_equivalence(&[z(0)], &[z(0)], |_, _, _| {})
+                .is_err()
+        );
+    }
+
     #[test]
     fn metric_unitarity_uses_metric_adjoint_in_equivalence() {
         let two = Cyclotomic::from_i64(4, 2);

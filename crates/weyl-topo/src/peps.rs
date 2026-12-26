@@ -3,6 +3,7 @@
 //! A local recoupling cell has coordinates [a,b,c,d,e,f] and amplitude
 //! F^{abc}_d[e,f]. Fixing a gives the virtual loop MPO. Pulling through is
 //! the pentagon, with the intermediate fusion channel explicitly summed.
+use crate::fusion::{CoherenceEquation, coordinates::Coordinates};
 use crate::string_net::{ContractionStep, Face, PlaquetteBlocks, State, StringNet, add};
 use crate::{
     ExactTensor, FusionData, GaugeLattice, GroupCohomology, Leg, LegRole, MatrixUnitOp, NCocycle,
@@ -14,6 +15,8 @@ use weyl_group::FinGroup;
 use weyl_num::Cyclotomic;
 
 pub type PullingThroughDefect = TensorMismatch;
+/// Fixed physical outer legs and one closed operator per simple label.
+pub type MpoSector = (Vec<u32>, Vec<MatrixUnitOp>);
 
 fn legs(names: &[&str], dim: usize) -> Vec<Leg> {
     names
@@ -97,7 +100,18 @@ pub fn check_mpo_pulls_through(
     peps: &ExactTensor,
     mpo: &ExactTensor,
 ) -> Result<(), PullingThroughDefect> {
-    if peps.n != mpo.n || peps.legs.len() != 6 || mpo.legs != peps.legs {
+    pulling(peps, mpo, None, true)
+}
+
+/// Open pentagon coordinates. Index the two paths on the shared legs once.
+/// A family generated from the same F data already passed the input checks.
+fn pulling(
+    a: &ExactTensor,
+    m: &ExactTensor,
+    mut cert: Option<&mut Coordinates>,
+    diagnose: bool,
+) -> Result<(), PullingThroughDefect> {
+    if a.n != m.n || a.legs.len() != 6 || m.legs != a.legs {
         return Err(TensorMismatch::Shape(
             "MPO and PEPS must share one field and the six recoupling legs".into(),
         ));
@@ -113,27 +127,52 @@ pub fn check_mpo_pulls_through(
         "outgoing_s",
         "outgoing_t",
     ];
-    let lhs = network(
-        &[
-            (peps, &["p", "c", "d", "u", "q", "s"]),
-            (mpo, &["a", "b", "s", "u", "p", "t"]),
-        ],
-        &["a", "b", "c", "d", "u", "p", "q", "s", "t"],
-    );
-    let rhs = network(
-        &[
-            (mpo, &["a", "b", "c", "q", "p", "x"]),
-            (mpo, &["a", "x", "d", "u", "q", "t"]),
-            (peps, &["b", "c", "d", "t", "x", "s"]),
-        ],
-        &["a", "b", "c", "d", "u", "p", "q", "s", "t"],
-    );
-    let (mut lhs, mut rhs) = (lhs, rhs);
-    for (i, name) in open.iter().enumerate() {
-        lhs.legs[i].name = name.to_string();
-        rhs.legs[i].name = name.to_string();
+    let mut rows = BTreeMap::<_, CoherenceEquation>::new();
+    let mut left = BTreeMap::<_, Vec<_>>::new();
+    let mut right = BTreeMap::<_, Vec<_>>::new();
+    for (k, v) in &a.entries {
+        left.entry((k[0], k[3], k[5])).or_default().push((k, v));
+        right
+            .entry((k[0], k[1], k[2], k[3], k[4]))
+            .or_default()
+            .push((k[5], v));
     }
-    lhs.equals_with_witness(&rhs)
+    let mut second = BTreeMap::<_, Vec<_>>::new();
+    for (k, v) in &m.entries {
+        second.entry((k[0], k[1], k[4])).or_default().push((k, v));
+        for &(l, w) in left.get(&(k[4], k[3], k[2])).into_iter().flatten() {
+            let key = [k[0], k[1], l[1], l[2], k[3], k[4], l[4], k[2], k[5]];
+            rows.entry(key).or_default().pairs.push([v, w]);
+        }
+    }
+    for (k, v) in &m.entries {
+        for &(l, w) in second.get(&(k[0], k[5], k[3])).into_iter().flatten() {
+            for &(s, u) in right
+                .get(&(k[1], k[2], l[2], l[5], k[5]))
+                .into_iter()
+                .flatten()
+            {
+                let key = [k[0], k[1], k[2], l[2], l[3], k[4], k[3], s, l[5]];
+                rows.entry(key).or_default().right.push([v, w, u]);
+            }
+        }
+    }
+    for (key, equation) in rows {
+        if diagnose {
+            let (lhs, rhs) = equation.values(a.n);
+            if lhs != rhs {
+                return Err(TensorMismatch::Entry {
+                    coords: open.into_iter().map(str::to_owned).zip(key).collect(),
+                    lhs,
+                    rhs,
+                });
+            }
+        }
+        if let Some(c) = cert.as_deref_mut() {
+            c.record_equation(&equation);
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -195,6 +234,16 @@ impl StringNetPeps {
             .collect();
         Ok(Self { data, a, mpos })
     }
+    /// Emit all open-index equations. Provide a coordinate diagnostic at
+    /// elaboration time for a modified MPO or a different PEPS family.
+    pub fn pulling_equations(
+        &self,
+        mpo: &ExactTensor,
+        cert: &mut Coordinates,
+    ) -> Result<(), PullingThroughDefect> {
+        pulling(&self.a, mpo, Some(cert), !self.mpos.contains(mpo))
+    }
+
     pub fn check_pulling_through(&self, a: usize) -> Result<(), PullingThroughDefect> {
         let Some(mpo) = self.mpos.get(a) else {
             return Err(TensorMismatch::Shape(format!("no MPO with label {a}")));
@@ -205,12 +254,6 @@ impl StringNetPeps {
     /// through A (the pentagon), and closed loops multiply as O_a O_b = Σ N_ab^c O_c
     /// in every three-site physical sector.
     pub fn check_mpo_fusion(&self) -> Result<(), String> {
-        self.mpo_products(|_, _, _| {})
-    }
-    pub fn mpo_products(
-        &self,
-        mut emit: impl FnMut(&MatrixUnitOp, &MatrixUnitOp, &[&MatrixUnitOp]),
-    ) -> Result<(), String> {
         let s = self.data.simples();
         for a in 0..s {
             for b in 0..s {
@@ -239,10 +282,41 @@ impl StringNetPeps {
         for a in 0..s {
             self.check_pulling_through(a).map_err(|e| e.to_string())?;
         }
-        for outer in crate::string_net::configurations(s as u32, 3) {
-            let operators: Vec<_> = (0..s)
-                .map(|a| self.loop_operator(&outer, a))
-                .collect::<Result<_, _>>()?;
+        self.mpo_products(|a, b, terms| {
+            let rhs = terms
+                .iter()
+                .fold(MatrixUnitOp::zero(self.data.n, s as u32), |sum, c| {
+                    sum.add(c)
+                });
+            if a.mul(b) != rhs {
+                return Err("MPO fusion fails".into());
+            }
+            Ok(())
+        })
+    }
+
+    /// Enumerate all three-site sectors in lexicographic order, including
+    /// the empty sectors. The tensor and Core checkers use the same ordering.
+    pub fn three_site_sectors(&self) -> impl Iterator<Item = Result<MpoSector, String>> + '_ {
+        let s = self.data.simples();
+        crate::string_net::configurations(s as u32, 3)
+            .into_iter()
+            .map(move |outer| {
+                let operators = (0..s)
+                    .map(|a| self.loop_operator(&outer, a))
+                    .collect::<Result<_, _>>()?;
+                Ok((outer, operators))
+            })
+    }
+
+    /// Generate the closed-loop multiplication table for a checker.
+    pub fn mpo_products(
+        &self,
+        mut emit: impl FnMut(&MatrixUnitOp, &MatrixUnitOp, &[&MatrixUnitOp]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let s = self.data.simples();
+        for sector in self.three_site_sectors() {
+            let (outer, operators) = sector?;
             for a in 0..s {
                 for b in 0..s {
                     let terms = self
@@ -251,17 +325,8 @@ impl StringNetPeps {
                         .iter()
                         .map(|&c| &operators[c])
                         .collect::<Vec<_>>();
-                    emit(&operators[a], &operators[b], &terms);
-                    let rhs = terms
-                        .into_iter()
-                        .fold(MatrixUnitOp::zero(self.data.n, s as u32), |sum, c| {
-                            sum.add(c)
-                        });
-                    if operators[a].mul(&operators[b]) != rhs {
-                        return Err(format!(
-                            "MPO fusion fails for ({a},{b}) in physical sector {outer:?}"
-                        ));
-                    }
+                    emit(&operators[a], &operators[b], &terms)
+                        .map_err(|e| format!("{e} for ({a},{b}) in physical sector {outer:?}"))?;
                 }
             }
         }
@@ -550,6 +615,18 @@ impl StringNetPeps {
         &self,
         net: &StringNet,
         lattice: &GaugeLattice,
+        emit: impl FnMut(ContractionStep<'_>),
+    ) -> Result<ExactTensor, String> {
+        self.ground_state_equations(net, lattice, true, emit)
+    }
+
+    /// Generate the nonzero vector and equations QᵥΨ = BₚΨ = Ψ. Only evaluate
+    /// those final equations locally when diagnosing a user-specified mismatch.
+    pub fn ground_state_equations(
+        &self,
+        net: &StringNet,
+        lattice: &GaugeLattice,
+        diagnose: bool,
         mut emit: impl FnMut(ContractionStep<'_>),
     ) -> Result<ExactTensor, String> {
         if (net.category.n, net.category.simples()) != (self.data.n, self.data.simples()) {
@@ -564,7 +641,11 @@ impl StringNetPeps {
         let mut hamiltonian_blocks = BTreeMap::new();
         for &len in &lengths {
             peps_blocks.insert(len, self.loop_blocks(net, len)?);
-            hamiltonian_blocks.insert(len, net.plaquette_blocks(len)?);
+            let blocks = net.build_blocks(len, diagnose)?;
+            if !diagnose {
+                emit(ContractionStep::Projectors(&blocks));
+            }
+            hamiltonian_blocks.insert(len, blocks);
         }
         let mut state = State::from([(vec![0; lattice.edges.len()], Cyclotomic::one(n))]);
         for face in &faces {
@@ -574,20 +655,30 @@ impl StringNetPeps {
         if state.is_empty() {
             return Err("contracted PEPS is zero".into());
         }
-        for v in 0..lattice.n_vertices {
-            if apply_op(&net.vertex_projector(lattice, v as u32)?, &state, &mut emit) != state {
-                return Err(format!("Q_{v} does not fix the contracted PEPS"));
-            }
-        }
-        for (p, face) in faces.iter().enumerate() {
-            if net.apply_column(
-                &hamiltonian_blocks[&face.boundary.len()],
-                face,
-                &state,
-                &mut emit,
-            ) != state
-            {
-                return Err(format!("B_{p} does not fix the contracted PEPS"));
+        for i in 0..lattice.n_vertices + faces.len() {
+            let mut result = State::new();
+            let product = |output: Vec<u32>, c: &Cyclotomic, d: &Cyclotomic| {
+                emit(ContractionStep::Product(&output, c, d));
+                if diagnose {
+                    add(&mut result, output, c * d);
+                }
+            };
+            let (kind, index) = if i < lattice.n_vertices {
+                vertex_products(&net.vertex_projector(lattice, i as u32)?, &state, product);
+                ("Q", i)
+            } else {
+                let p = i - lattice.n_vertices;
+                let face = &faces[p];
+                net.column_products(
+                    &hamiltonian_blocks[&face.boundary.len()],
+                    face,
+                    &state,
+                    product,
+                );
+                ("B", p)
+            };
+            if diagnose && result != state {
+                return Err(format!("{kind}_{index} does not fix the contracted PEPS"));
             }
             emit(ContractionStep::Column(&state));
         }
@@ -603,7 +694,11 @@ impl StringNetPeps {
     }
 }
 
-fn apply_op(op: &MatrixUnitOp, state: &State, emit: &mut impl FnMut(ContractionStep<'_>)) -> State {
+fn vertex_products(
+    op: &MatrixUnitOp,
+    state: &State,
+    mut product: impl FnMut(Vec<u32>, &Cyclotomic, &Cyclotomic),
+) {
     let mut columns: BTreeMap<Vec<u32>, Vec<_>> = BTreeMap::new();
     for (key, c) in op.terms() {
         columns
@@ -611,7 +706,6 @@ fn apply_op(op: &MatrixUnitOp, state: &State, emit: &mut impl FnMut(ContractionS
             .or_default()
             .push((key, c));
     }
-    let mut result = State::new();
     for (input, c) in state {
         let key: Vec<_> = op.sites().iter().map(|&s| input[s as usize]).collect();
         for (term, d) in columns.get(&key).into_iter().flatten() {
@@ -619,12 +713,9 @@ fn apply_op(op: &MatrixUnitOp, state: &State, emit: &mut impl FnMut(ContractionS
             for (&s, &(i, _)) in op.sites().iter().zip(term.iter()) {
                 output[s as usize] = i;
             }
-            emit(ContractionStep::Product(&output, c, d));
-            add(&mut result, output, c * *d);
+            product(output, c, d);
         }
     }
-    emit(ContractionStep::Column(state));
-    result
 }
 
 #[derive(Debug, Clone)]
@@ -700,7 +791,12 @@ impl GInjectivePeps {
     /// k·(x,h) = (kx, khk⁻¹), and K′ by (x,h)·k′ = (xk′⁻¹, h); flatness at the
     /// boundaries requires h ∈ K and x⁻¹hx ∈ K′. The averaging maps commute, so
     /// rank(L·R) counts K×K′ orbits. Without holonomy only h = e remains.
-    fn boundary_rank(&self, left: &[u32], right: &[u32], holonomy: bool) -> Result<usize, String> {
+    pub fn boundary_rank(
+        &self,
+        left: &[u32],
+        right: &[u32],
+        holonomy: bool,
+    ) -> Result<usize, String> {
         let g = &self.group;
         if !g.is_subgroup(left) || !g.is_subgroup(right) {
             return Err("boundaries must be sorted subgroups containing identity 0".into());
@@ -736,7 +832,6 @@ impl GInjectivePeps {
     /// boundaries K, K′, cross-checked against the quantum double D(G):
     /// Σ over double cosets KxK′ of the class number of K ∩ xK′x⁻¹.
     pub fn cylinder_degeneracy(&self, left: &[u32], right: &[u32]) -> Result<usize, String> {
-        self.check_g_injective()?;
         let rank = self.boundary_rank(left, right, true)?;
         let g = &self.group;
         let double = crate::QuantumDouble::new(g.clone())?;

@@ -271,6 +271,18 @@ fn result_document(run_id: &str, outcome: &Result<PipelineReport, Vec<Diagnostic
             if !report.inferences.is_empty() {
                 doc["inferences"] = json!(report.inferences);
             }
+            if !report.core_derivations.is_empty() {
+                doc["core_derivations"] = json!(report.core_derivations);
+            }
+            if let Some(relations) = &report.realization_lean {
+                doc["realization_lean"] = json!(relations);
+            }
+            if let Some(laws) = &report.fusion_laws_lean {
+                doc["fusion_laws_lean"] = json!(laws);
+            }
+            if !report.symtft_analyses.is_empty() {
+                doc["symtft_analyses"] = json!(report.symtft_analyses);
+            }
             if !report.critical.is_empty() {
                 doc["critical_slices"] = json!(report.critical.iter().map(|c| {
                 let mut doc = json!({

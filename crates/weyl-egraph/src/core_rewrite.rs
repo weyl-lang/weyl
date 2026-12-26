@@ -11,10 +11,10 @@
 //!   nesting depth and propagates its [`RuleSoundness`] grade into `DerivationTrace.final_grade`.
 //! - `Extract` reuses the preceding `Saturate` e-graph (never widening the rule set).
 //! - Realizations check active source theory, generator image completeness, and target typing.
-//! - Obstructed SymTFT condensations/dualities are blocked from executing as exact transforms.
+//! - Condensations and dualities are carried out exactly as the host's verdict says; this engine
+//!   never inspects an algebra, an anyon or a carrier to decide whether one is admissible.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 
 use egg::{
     Analysis, Applier, CostFunction, DidMerge, EGraph, ENodeOrVar, Extractor, FlatTerm, Id,
@@ -22,11 +22,13 @@ use egg::{
     define_language,
 };
 use smol_str::SmolStr;
+use weyl_core::check::{expand_defs_in_term, term_objects_declared_in};
 use weyl_core::{
-    CanonicalAlgebraCarrier, CarrierEval, Coeff, CondensationSector, CoreDerive, CoreModule,
-    CoreRealize, CoreRule, CoreTerm, CoreTheory, CoreTransform, CostMetric, DerivationTrace,
-    DeriveStep, DualityKind, FormatStyle, IndexArg, MonoidalLinearCarrier, Obj, RuleSoundness,
-    TransformKind, TypeEnv, apply_realization, check_term, format_term,
+    CarrierEval, Coeff, CoreDerive, CoreModule, CoreRealize, CoreRule, CoreTerm, CoreTheory,
+    CoreTransform, CostMetric, DerivationTrace, DeriveStep, ExactEquivProver, FormatStyle,
+    HostCarriers, IndexArg, MonoidalLinearCarrier, Obj, RuleSoundness, TransformKind,
+    TransformVerdict, TransformVerdicts, TypeEnv, VerifiedTransform, apply_realization_in_theory,
+    check_term, find_carrier, format_algebra,
 };
 use weyl_types::{Err, ErrLattice};
 
@@ -669,41 +671,14 @@ impl Applier<CoreLang, CoreTypeAnalysis> for TensorIdApplier {
     }
 }
 
-struct BraidCancelApplier {
-    a: Var,
-    b: Var,
-}
-
-impl Applier<CoreLang, CoreTypeAnalysis> for BraidCancelApplier {
-    fn apply_one(
-        &self,
-        egraph: &mut TypedEGraph,
-        eclass: Id,
-        subst: &Subst,
-        searcher_ast: Option<&PatternAst<CoreLang>>,
-        rule_name: Symbol,
-    ) -> Vec<Id> {
-        let Some(oa) = find_obj_in_class(egraph, subst[self.a]) else {
-            return vec![];
-        };
-        let Some(ob) = find_obj_in_class(egraph, subst[self.b]) else {
-            return vec![];
-        };
-        let combined = Obj::tensor(oa, ob).normalize_monoidal();
-        let mut target_ast = PatternAst::default();
-        let atom = target_ast.add(ENodeOrVar::ENode(CoreLang::Atom(encode_obj(&combined))));
-        target_ast.add(ENodeOrVar::ENode(CoreLang::Id(atom)));
-        union_with_explanation(egraph, eclass, searcher_ast, &target_ast, subst, rule_name)
-    }
-}
-
-struct ScaleMulApplier {
+struct CombineScales {
+    product: bool,
     c1: Var,
     c2: Var,
     f: Var,
 }
 
-impl Applier<CoreLang, CoreTypeAnalysis> for ScaleMulApplier {
+impl Applier<CoreLang, CoreTypeAnalysis> for CombineScales {
     fn apply_one(
         &self,
         egraph: &mut TypedEGraph,
@@ -718,11 +693,25 @@ impl Applier<CoreLang, CoreTypeAnalysis> for ScaleMulApplier {
         let Some(c2) = find_coeff_in_class(egraph, subst[self.c2]) else {
             return vec![];
         };
-        let prod = c1.mul(&c2);
+        let coeff = if self.product {
+            // A relation c • f = f makes scale nesting cyclic. Multiplying
+            // around that cycle only re-encodes an equality already present.
+            let f = egraph.find(subst[self.f]);
+            if f == egraph.find(eclass)
+                || egraph.lookup(CoreLang::Scale([subst[self.c2], f])) == Some(f)
+            {
+                return vec![];
+            }
+            c1.mul(&c2)
+        } else if let Some(sum) = c1.try_add(&c2) {
+            sum
+        } else {
+            return vec![];
+        };
         let mut target_ast = PatternAst::default();
-        if prod.is_one() {
+        if coeff.is_one() {
             target_ast.add(ENodeOrVar::Var(self.f));
-        } else if prod.is_zero() {
+        } else if coeff.is_zero() {
             let (dom, cod) = egraph[subst[self.f]]
                 .data
                 .clone()
@@ -731,51 +720,7 @@ impl Applier<CoreLang, CoreTypeAnalysis> for ScaleMulApplier {
             let c = target_ast.add(ENodeOrVar::ENode(CoreLang::Atom(encode_obj(&cod))));
             target_ast.add(ENodeOrVar::ENode(CoreLang::Zero([d, c])));
         } else {
-            let c_id = target_ast.add(ENodeOrVar::ENode(CoreLang::Atom(encode_coeff(&prod))));
-            let f_id = target_ast.add(ENodeOrVar::Var(self.f));
-            target_ast.add(ENodeOrVar::ENode(CoreLang::Scale([c_id, f_id])));
-        }
-        union_with_explanation(egraph, eclass, searcher_ast, &target_ast, subst, rule_name)
-    }
-}
-
-struct ScaleAddApplier {
-    c1: Var,
-    c2: Var,
-    f: Var,
-}
-
-impl Applier<CoreLang, CoreTypeAnalysis> for ScaleAddApplier {
-    fn apply_one(
-        &self,
-        egraph: &mut TypedEGraph,
-        eclass: Id,
-        subst: &Subst,
-        searcher_ast: Option<&PatternAst<CoreLang>>,
-        rule_name: Symbol,
-    ) -> Vec<Id> {
-        let Some(c1) = find_coeff_in_class(egraph, subst[self.c1]) else {
-            return vec![];
-        };
-        let Some(c2) = find_coeff_in_class(egraph, subst[self.c2]) else {
-            return vec![];
-        };
-        let Some(sum) = c1.try_add(&c2) else {
-            return vec![];
-        };
-        let mut target_ast = PatternAst::default();
-        if sum.is_one() {
-            target_ast.add(ENodeOrVar::Var(self.f));
-        } else if sum.is_zero() {
-            let (dom, cod) = egraph[subst[self.f]]
-                .data
-                .clone()
-                .unwrap_or((Obj::Unit, Obj::Unit));
-            let d = target_ast.add(ENodeOrVar::ENode(CoreLang::Atom(encode_obj(&dom))));
-            let c = target_ast.add(ENodeOrVar::ENode(CoreLang::Atom(encode_obj(&cod))));
-            target_ast.add(ENodeOrVar::ENode(CoreLang::Zero([d, c])));
-        } else {
-            let c_id = target_ast.add(ENodeOrVar::ENode(CoreLang::Atom(encode_coeff(&sum))));
+            let c_id = target_ast.add(ENodeOrVar::ENode(CoreLang::Atom(encode_coeff(&coeff))));
             let f_id = target_ast.add(ENodeOrVar::Var(self.f));
             target_ast.add(ENodeOrVar::ENode(CoreLang::Scale([c_id, f_id])));
         }
@@ -844,7 +789,10 @@ fn rw(name: &str, lhs: &str, rhs: &str) -> TypedRewrite {
 }
 
 /// Built-in exact dagger-monoidal, braided, rigid, and linear structural rewrites.
-fn builtin_structural_rewrites(theory: &CoreTheory) -> Vec<TypedRewrite> {
+fn builtin_structural_rewrites<'a>(
+    theory: &CoreTheory,
+    inputs: impl IntoIterator<Item = &'a CoreTerm>,
+) -> Vec<TypedRewrite> {
     let mut rules = vec![
         // Category & monoidal structure
         rw("core:comp-id-l", "(comp (id ?a) ?f)", "?f"),
@@ -1018,44 +966,35 @@ fn builtin_structural_rewrites(theory: &CoreTheory) -> Vec<TypedRewrite> {
     );
 
     // Custom appliers for computed object/scalar folding.
-    rules.push(
-        Rewrite::new(
-            "core:tensor-id-merge",
-            pat("(tensor (id ?a) (id ?b))"),
-            TensorIdApplier {
-                a: "?a".parse().unwrap(),
-                b: "?b".parse().unwrap(),
-            },
-        )
-        .unwrap(),
-    );
-    rules.push(
-        Rewrite::new(
+    for (name, lhs) in [
+        ("core:tensor-id-merge", "(tensor (id ?a) (id ?b))"),
+        (
             "core:braid-cancel-r",
-            pat("(comp (braid ?a ?b) (braid_inv ?b ?a))"),
-            BraidCancelApplier {
-                a: "?a".parse().unwrap(),
-                b: "?b".parse().unwrap(),
-            },
-        )
-        .unwrap(),
-    );
-    rules.push(
-        Rewrite::new(
+            "(comp (braid ?a ?b) (braid_inv ?b ?a))",
+        ),
+        (
             "core:braid-cancel-l",
-            pat("(comp (braid_inv ?a ?b) (braid ?b ?a))"),
-            BraidCancelApplier {
-                a: "?a".parse().unwrap(),
-                b: "?b".parse().unwrap(),
-            },
-        )
-        .unwrap(),
-    );
+            "(comp (braid_inv ?a ?b) (braid ?b ?a))",
+        ),
+    ] {
+        rules.push(
+            Rewrite::new(
+                name,
+                pat(lhs),
+                TensorIdApplier {
+                    a: "?a".parse().unwrap(),
+                    b: "?b".parse().unwrap(),
+                },
+            )
+            .unwrap(),
+        );
+    }
     rules.push(
         Rewrite::new(
             "core:scale-mul",
             pat("(scale ?c1 (scale ?c2 ?f))"),
-            ScaleMulApplier {
+            CombineScales {
+                product: true,
                 c1: "?c1".parse().unwrap(),
                 c2: "?c2".parse().unwrap(),
                 f: "?f".parse().unwrap(),
@@ -1067,7 +1006,8 @@ fn builtin_structural_rewrites(theory: &CoreTheory) -> Vec<TypedRewrite> {
         Rewrite::new(
             "core:scale-add",
             pat("(add (scale ?c1 ?f) (scale ?c2 ?f))"),
-            ScaleAddApplier {
+            CombineScales {
+                product: false,
                 c1: "?c1".parse().unwrap(),
                 c2: "?c2".parse().unwrap(),
                 f: "?f".parse().unwrap(),
@@ -1098,39 +1038,44 @@ fn builtin_structural_rewrites(theory: &CoreTheory) -> Vec<TypedRewrite> {
         .unwrap(),
     );
 
-    // Declared Hermitian and unitary generators in the theory.
-    // Diagrammatic order for `g : A -> B` (`adj(g) : B -> A`):
-    //   `adj(g) ; g : B -> B = id(B)` and `g ; adj(g) : A -> A = id(A)`.
+    // Instantiate exactly the declared attribute equations. Indexed
+    // occurrences share the same family laws as the Lean presentation.
+    let mut sites = BTreeMap::<_, BTreeSet<_>>::new();
+    for node in inputs.into_iter().flat_map(CoreTerm::subterms) {
+        if let CoreTerm::Gen { name, indices } = node
+            && !indices.is_empty()
+        {
+            sites.entry(name).or_default().insert(indices);
+        }
+    }
     for (gname, decl) in &theory.generators {
-        if decl.index_params.is_empty() {
-            let g_term = CoreTerm::generator(gname.clone(), vec![]);
-            if decl.hermitian && decl.dom.normalize_monoidal() == decl.cod.normalize_monoidal() {
-                let lhs =
-                    term_to_pattern(&CoreTerm::adj(g_term.clone()), &BTreeSet::new()).unwrap();
-                let rhs = term_to_pattern(&g_term, &BTreeSet::new()).unwrap();
-                if let Ok(r) = Rewrite::new(format!("core:herm-{gname}"), lhs, rhs) {
-                    rules.push(r);
-                }
-            }
-            if decl.unitary {
-                let l1 = term_to_pattern(
-                    &CoreTerm::comp(CoreTerm::adj(g_term.clone()), g_term.clone()),
-                    &BTreeSet::new(),
-                )
-                .unwrap();
-                let r1 =
-                    term_to_pattern(&CoreTerm::Id(decl.cod.clone()), &BTreeSet::new()).unwrap();
-                if let Ok(r) = Rewrite::new(format!("core:unitary-l-{gname}"), l1, r1) {
-                    rules.push(r);
-                }
-                let l2 = term_to_pattern(
-                    &CoreTerm::comp(g_term.clone(), CoreTerm::adj(g_term)),
-                    &BTreeSet::new(),
-                )
-                .unwrap();
-                let r2 =
-                    term_to_pattern(&CoreTerm::Id(decl.dom.clone()), &BTreeSet::new()).unwrap();
-                if let Ok(r) = Rewrite::new(format!("core:unitary-r-{gname}"), l2, r2) {
+        if !(decl.hermitian || decl.unitary) {
+            continue;
+        }
+        let ground = decl.index_params.is_empty().then(Vec::new);
+        let indexed = sites
+            .get(gname)
+            .into_iter()
+            .flatten()
+            .map(|idx| (*idx).clone());
+        for (site, indices) in ground.into_iter().chain(indexed).enumerate() {
+            for (tag, lhs, rhs) in decl.attribute_laws(indices) {
+                // A Hermitian adjoint disappears in the input normal form.
+                // Canonicalize the search patterns of both unitarity laws
+                // accordingly, leaving the adjoint rewrite itself intact.
+                let lhs = if decl.hermitian && matches!(lhs, CoreTerm::Comp(..)) {
+                    MonoidalLinearCarrier.normalize(theory, &lhs).unwrap_or(lhs)
+                } else {
+                    lhs
+                };
+                let left = term_to_pattern(&lhs, &BTreeSet::new()).unwrap();
+                let right = term_to_pattern(&rhs, &BTreeSet::new()).unwrap();
+                let suffix = if decl.index_params.is_empty() {
+                    String::new()
+                } else {
+                    format!("[{site}]")
+                };
+                if let Ok(r) = Rewrite::new(format!("core:{tag}-{gname}{suffix}"), left, right) {
                     rules.push(r);
                 }
             }
@@ -1320,92 +1265,10 @@ fn collect_fired_rules(
     fired.into_iter().collect()
 }
 
-/// Expand free theory-local `def` references inside `term` while respecting lexical shadowing.
-fn expand_theory_defs(
-    theory: &CoreTheory,
-    term: &CoreTerm,
-    bound: &BTreeSet<SmolStr>,
-    depth: usize,
-) -> CoreTerm {
-    if depth > 32 {
-        return term.clone();
-    }
-    match term {
-        CoreTerm::Var(v) => {
-            if !bound.contains(v)
-                && let Some(def) = theory.defs.get(v)
-            {
-                expand_theory_defs(theory, def, bound, depth + 1)
-            } else {
-                term.clone()
-            }
-        }
-        CoreTerm::Comp(a, b) => CoreTerm::comp(
-            expand_theory_defs(theory, a, bound, depth + 1),
-            expand_theory_defs(theory, b, bound, depth + 1),
-        ),
-        CoreTerm::Tensor(a, b) => CoreTerm::tensor(
-            expand_theory_defs(theory, a, bound, depth + 1),
-            expand_theory_defs(theory, b, bound, depth + 1),
-        ),
-        CoreTerm::Add(a, b) => CoreTerm::plus(
-            expand_theory_defs(theory, a, bound, depth + 1),
-            expand_theory_defs(theory, b, bound, depth + 1),
-        ),
-        CoreTerm::Scale { coeff, body } => CoreTerm::scale(
-            coeff.clone(),
-            expand_theory_defs(theory, body, bound, depth + 1),
-        ),
-        CoreTerm::Adj(body) => CoreTerm::adj(expand_theory_defs(theory, body, bound, depth + 1)),
-        CoreTerm::Trace { traced, body } => CoreTerm::trace(
-            traced.clone(),
-            expand_theory_defs(theory, body, bound, depth + 1),
-        ),
-        CoreTerm::Lam {
-            param,
-            param_ty,
-            body,
-        } => {
-            let mut next_bound = bound.clone();
-            next_bound.insert(param.clone());
-            CoreTerm::Lam {
-                param: param.clone(),
-                param_ty: param_ty.clone(),
-                body: Box::new(expand_theory_defs(theory, body, &next_bound, depth + 1)),
-            }
-        }
-        CoreTerm::App { func, arg } => CoreTerm::App {
-            func: Box::new(expand_theory_defs(theory, func, bound, depth + 1)),
-            arg: Box::new(expand_theory_defs(theory, arg, bound, depth + 1)),
-        },
-        CoreTerm::Sum {
-            binder,
-            domain,
-            body,
-        } => {
-            let mut next_bound = bound.clone();
-            next_bound.insert(binder.clone());
-            CoreTerm::Sum {
-                binder: binder.clone(),
-                domain: domain.clone(),
-                body: Box::new(expand_theory_defs(theory, body, &next_bound, depth + 1)),
-            }
-        }
-        CoreTerm::Prod {
-            binder,
-            domain,
-            body,
-        } => {
-            let mut next_bound = bound.clone();
-            next_bound.insert(binder.clone());
-            CoreTerm::Prod {
-                binder: binder.clone(),
-                domain: domain.clone(),
-                body: Box::new(expand_theory_defs(theory, body, &next_bound, depth + 1)),
-            }
-        }
-        _ => term.clone(),
-    }
+/// Compute the initial judgment identically during execution and independent trace replay.
+pub fn derivation_start(theory: &CoreTheory, derive: &CoreDerive) -> Result<CoreTerm, String> {
+    let expanded = expand_defs_in_term(theory, &derive.start, &BTreeSet::new(), 0);
+    MonoidalLinearCarrier.normalize(theory, &expanded)
 }
 
 struct SaturationState {
@@ -1451,7 +1314,7 @@ fn run_egraph_pass(
 ) -> Result<(CoreTerm, Vec<String>, Err, String, SaturationState), String> {
     let start_expr = term_to_recexpr(term)?;
     let mut rewrites = if include_structural {
-        builtin_structural_rewrites(theory)
+        builtin_structural_rewrites(theory, [term])
     } else {
         Vec::new()
     };
@@ -1492,7 +1355,7 @@ fn run_egraph_pass(
     Ok((out_term, fired, step_grade, stats, state))
 }
 
-fn find_realization<'a>(
+pub fn find_realization<'a>(
     module: &'a CoreModule,
     theory: &'a CoreTheory,
     name: &str,
@@ -1504,7 +1367,7 @@ fn find_realization<'a>(
         .or_else(|| module.global_realizations.iter().find(|r| r.name == name))
 }
 
-fn find_transform<'a>(
+pub fn find_transform<'a>(
     module: &'a CoreModule,
     theory: &'a CoreTheory,
     name: &str,
@@ -1516,33 +1379,12 @@ fn find_transform<'a>(
         .or_else(|| module.global_transforms.iter().find(|t| t.name == name))
 }
 
-fn collect_term_generators(term: &CoreTerm, out: &mut BTreeSet<SmolStr>) {
-    match term {
-        CoreTerm::Gen { name, .. } => {
-            out.insert(name.clone());
-        }
-        CoreTerm::Comp(a, b)
-        | CoreTerm::Tensor(a, b)
-        | CoreTerm::Add(a, b)
-        | CoreTerm::App { func: a, arg: b } => {
-            collect_term_generators(a, out);
-            collect_term_generators(b, out);
-        }
-        CoreTerm::Scale { body, .. }
-        | CoreTerm::Adj(body)
-        | CoreTerm::Trace { body, .. }
-        | CoreTerm::Lam { body, .. }
-        | CoreTerm::Sum { body, .. }
-        | CoreTerm::Prod { body, .. } => collect_term_generators(body, out),
-        _ => {}
-    }
-}
-
 fn apply_checked_realization(
     module: &CoreModule,
     active_theory_name: &str,
     real: &CoreRealize,
     term: &CoreTerm,
+    prover: &weyl_core::ExactEquivProver<'_>,
 ) -> Result<(CoreTerm, SmolStr), String> {
     if real.source_theory != active_theory_name {
         return Err(format!(
@@ -1556,29 +1398,32 @@ fn apply_checked_realization(
             real.name, real.target_theory
         )
     })?;
-    let mut used_gens = BTreeSet::new();
-    collect_term_generators(term, &mut used_gens);
-    for g in used_gens {
-        if !real.gen_map.contains_key(&g) {
+    let src = module
+        .theories
+        .get(active_theory_name)
+        .ok_or("unknown source theory")?;
+    let completed = real.completed(src, next_theory)?;
+    let real = completed.as_ref();
+    for g in term.generator_names() {
+        if !real.gen_map.contains_key(g) {
             return Err(format!(
                 "realization `{}` has no image for generator `{g}` of `{}`",
                 real.name, real.source_theory
             ));
         }
     }
-    if let Err(errs) =
-        weyl_core::check_realization_with_prover(module, real, Some(&prove_exact_equiv_in_theory))
-    {
+    if let Err(errs) = weyl_core::check_realization_with_prover(module, real, Some(prover)) {
         let msgs: Vec<String> = errs.into_iter().map(|e| e.message).collect();
         return Err(msgs.join("; "));
     }
-    let transported = apply_realization(real, term);
+    let transported = apply_realization_in_theory(Some(next_theory), real, term);
     check_term(next_theory, &TypeEnv::default(), &transported).map_err(|e| {
         format!(
             "transported term under realization `{}` failed target typing in `{}`: {}",
             real.name, real.target_theory, e.message
         )
     })?;
+    term_objects_declared_in(next_theory, &transported)?;
     let normalized = MonoidalLinearCarrier.normalize(next_theory, &transported)?;
     Ok((normalized, real.target_theory.clone()))
 }
@@ -1618,96 +1463,21 @@ pub fn prove_exact_equiv_in_theory(
                 cod,
                 hermitian: false,
                 unitary: false,
+                algebra: None,
             },
         );
     }
-    fn skolemize(
-        term: &CoreTerm,
-        map: &BTreeMap<SmolStr, SmolStr>,
-        bound: &BTreeSet<SmolStr>,
-    ) -> CoreTerm {
-        match term {
-            CoreTerm::Var(v) if !bound.contains(v) => {
-                if let Some(fresh) = map.get(v) {
-                    CoreTerm::generator(fresh.clone(), vec![])
-                } else {
-                    term.clone()
-                }
-            }
-            CoreTerm::Comp(a, b) => {
-                CoreTerm::comp(skolemize(a, map, bound), skolemize(b, map, bound))
-            }
-            CoreTerm::Tensor(a, b) => {
-                CoreTerm::tensor(skolemize(a, map, bound), skolemize(b, map, bound))
-            }
-            CoreTerm::Add(a, b) => {
-                CoreTerm::plus(skolemize(a, map, bound), skolemize(b, map, bound))
-            }
-            CoreTerm::Scale { coeff, body } => {
-                CoreTerm::scale(coeff.clone(), skolemize(body, map, bound))
-            }
-            CoreTerm::Adj(body) => CoreTerm::adj(skolemize(body, map, bound)),
-            CoreTerm::Trace { traced, body } => {
-                CoreTerm::trace(traced.clone(), skolemize(body, map, bound))
-            }
-            CoreTerm::Lam {
-                param,
-                param_ty,
-                body,
-            } => {
-                let mut next = bound.clone();
-                next.insert(param.clone());
-                CoreTerm::Lam {
-                    param: param.clone(),
-                    param_ty: param_ty.clone(),
-                    body: Box::new(skolemize(body, map, &next)),
-                }
-            }
-            CoreTerm::App { func, arg } => CoreTerm::App {
-                func: Box::new(skolemize(func, map, bound)),
-                arg: Box::new(skolemize(arg, map, bound)),
-            },
-            CoreTerm::Sum {
-                binder,
-                domain,
-                body,
-            } => {
-                let mut next = bound.clone();
-                next.insert(binder.clone());
-                CoreTerm::Sum {
-                    binder: binder.clone(),
-                    domain: domain.clone(),
-                    body: Box::new(skolemize(body, map, &next)),
-                }
-            }
-            CoreTerm::Prod {
-                binder,
-                domain,
-                body,
-            } => {
-                let mut next = bound.clone();
-                next.insert(binder.clone());
-                CoreTerm::Prod {
-                    binder: binder.clone(),
-                    domain: domain.clone(),
-                    body: Box::new(skolemize(body, map, &next)),
-                }
-            }
-            other => other.clone(),
-        }
-    }
-
-    let param_bound: BTreeSet<SmolStr> = params.iter().map(|(p, _)| p.clone()).collect();
-    let lhs_sk = skolemize(
-        &expand_theory_defs(&skolem, lhs, &param_bound, 0),
-        &skolem_map,
-        &BTreeSet::new(),
-    );
-    let rhs_sk = skolemize(
-        &expand_theory_defs(&skolem, rhs, &param_bound, 0),
-        &skolem_map,
-        &BTreeSet::new(),
-    );
+    // The skolems are closed, fresh generators. Sequential substitution
+    // therefore coincides with simultaneous substitution.
+    let param_bound: BTreeSet<_> = skolem_map.keys().cloned().collect();
+    let skolemize = |term| {
+        let expanded = expand_defs_in_term(&skolem, term, &param_bound, 0);
+        skolem_map.iter().fold(expanded, |t, (p, fresh)| {
+            weyl_core::check::subst(&t, p, &CoreTerm::generator(fresh.clone(), vec![]))
+        })
+    };
+    let lhs_sk = skolemize(lhs);
+    let rhs_sk = skolemize(rhs);
     let lhs_norm = MonoidalLinearCarrier
         .normalize(&skolem, &lhs_sk)
         .unwrap_or(lhs_sk);
@@ -1723,7 +1493,7 @@ pub fn prove_exact_equiv_in_theory(
         return false;
     };
 
-    let mut rewrites = builtin_structural_rewrites(&skolem);
+    let mut rewrites = builtin_structural_rewrites(&skolem, [&lhs_norm, &rhs_norm]);
     let mut soundness_map = BTreeMap::new();
     let mut compile_usable_directions =
         |base_name: String, params: &[(SmolStr, Obj)], lhs: CoreTerm, rhs: CoreTerm| {
@@ -1763,25 +1533,13 @@ pub fn prove_exact_equiv_in_theory(
             }
         };
 
-    for rel in &skolem.relations {
-        let rel_bound: BTreeSet<SmolStr> = rel.params.iter().map(|(p, _)| p.clone()).collect();
+    for (i, (name, params, lhs, rhs)) in skolem.exact_laws().enumerate() {
+        let bound = params.iter().map(|(p, _)| p.clone()).collect();
         compile_usable_directions(
-            format!("rel_{}", rel.name),
-            &rel.params,
-            expand_theory_defs(&skolem, &rel.lhs, &rel_bound, 0),
-            expand_theory_defs(&skolem, &rel.rhs, &rel_bound, 0),
-        );
-    }
-    for rule in &skolem.rules {
-        if !matches!(rule.soundness, RuleSoundness::Exact) {
-            continue;
-        }
-        let rule_bound: BTreeSet<SmolStr> = rule.params.iter().map(|(p, _)| p.clone()).collect();
-        compile_usable_directions(
-            format!("rule_{}", rule.name),
-            &rule.params,
-            expand_theory_defs(&skolem, &rule.lhs, &rule_bound, 0),
-            expand_theory_defs(&skolem, &rule.rhs, &rule_bound, 0),
+            format!("law_{i}_{name}"),
+            params,
+            expand_defs_in_term(&skolem, lhs, &bound, 0),
+            expand_defs_in_term(&skolem, rhs, &bound, 0),
         );
     }
 
@@ -1798,17 +1556,34 @@ pub fn prove_exact_equiv_in_theory(
     runner.egraph.find(lhs_id) == runner.egraph.find(rhs_id)
 }
 
-/// Execute a programmable [`CoreDerive`] pipeline deterministically.
-pub fn execute_derive(module: &CoreModule, derive: &CoreDerive) -> Result<DerivationTrace, String> {
-    execute_derive_with_gate(module, derive, &BTreeMap::new())
+/// What executing a derivation asks of the program that runs it.
+pub struct DeriveHost<'a> {
+    /// The authority's findings about condensations and dualities.
+    pub verdicts: &'a TransformVerdicts,
+    pub prover: &'a ExactEquivProver<'a>,
+    /// Normalizers besides those of `weyl-core`.
+    pub carriers: HostCarriers<'a>,
 }
 
-/// Execute a programmable [`CoreDerive`] pipeline with an external admissibility map for
-/// SymTFT condensation/duality transforms (blocking any obstructed transform from executing).
-pub fn execute_derive_with_gate(
+/// Execute a programmable [`CoreDerive`] pipeline deterministically, with no authority on
+/// modular data: condensations and dualities have no verdict and do not execute.
+pub fn execute_derive(module: &CoreModule, derive: &CoreDerive) -> Result<DerivationTrace, String> {
+    execute_derive_with_host(
+        module,
+        derive,
+        &DeriveHost {
+            verdicts: &BTreeMap::new(),
+            prover: &prove_exact_equiv_in_theory,
+            carriers: &[],
+        },
+    )
+}
+
+/// Execute a programmable [`CoreDerive`] pipeline with the services of `host`.
+pub fn execute_derive_with_host(
     module: &CoreModule,
     derive: &CoreDerive,
-    transform_gate: &BTreeMap<SmolStr, Result<(), String>>,
+    host: &DeriveHost<'_>,
 ) -> Result<DerivationTrace, String> {
     let mut active_theory_name = derive.theory.clone();
     let initial_theory = module.theories.get(&active_theory_name).ok_or_else(|| {
@@ -1825,14 +1600,21 @@ pub fn execute_derive_with_gate(
         )
     })?;
 
-    let expanded_start = expand_theory_defs(initial_theory, &derive.start, &BTreeSet::new(), 0);
-    let mut current = MonoidalLinearCarrier.normalize(initial_theory, &expanded_start)?;
+    let mut current = derivation_start(initial_theory, derive)?;
     let mut trace = DerivationTrace {
         name: derive.name.clone(),
         theory: active_theory_name.clone(),
         start: current.clone(),
         result: current.clone(),
         final_grade: Err::exact(),
+        lean: weyl_core::LeanCheck::unchecked(["every step of the derivation"]),
+        presentation: Some(Box::new(CoreTheory {
+            name: initial_theory.name.clone(),
+            generators: initial_theory.generators.clone(),
+            rules: initial_theory.rules.clone(),
+            relations: initial_theory.relations.clone(),
+            ..CoreTheory::default()
+        })),
         steps: Vec::new(),
     };
     let mut active_metric = CostMetric::AstSize;
@@ -1887,11 +1669,9 @@ pub fn execute_derive_with_gate(
                 retained = Some(state);
             }
             DeriveStep::Normalize { carrier } => {
-                let next = if carrier == "canonical" {
-                    CanonicalAlgebraCarrier.normalize(active_theory, &current)?
-                } else {
-                    MonoidalLinearCarrier.normalize(active_theory, &current)?
-                };
+                let next = find_carrier(host.carriers, carrier)
+                    .map_err(|e| format!("derive `{}`: {e}", derive.name))?
+                    .normalize(active_theory, &current)?;
                 trace.push_step(
                     "normalize",
                     format!("carrier={carrier}"),
@@ -1905,8 +1685,13 @@ pub fn execute_derive_with_gate(
             }
             DeriveStep::Transform { name, .. } => {
                 if let Some(real) = find_realization(module, active_theory, name) {
-                    let (next, target_name) =
-                        apply_checked_realization(module, &active_theory_name, real, &current)?;
+                    let (next, target_name) = apply_checked_realization(
+                        module,
+                        &active_theory_name,
+                        real,
+                        &current,
+                        host.prover,
+                    )?;
                     active_theory_name = target_name;
                     trace.push_step(
                         "realize",
@@ -1922,32 +1707,13 @@ pub fn execute_derive_with_gate(
                     current = next;
                     retained = None;
                 } else if let Some(tr) = find_transform(module, active_theory, name) {
-                    let requires_symtft_verdict = active_theory.bulk_carrier.is_some()
-                        && matches!(
-                            tr.kind,
-                            TransformKind::Condense { .. } | TransformKind::Dual { .. }
-                        );
-                    match transform_gate.get(&tr.name) {
-                        Some(Err(reason)) => {
-                            return Err(format!(
-                                "transform `{}` is obstructed and cannot execute: {reason}",
-                                tr.name
-                            ));
-                        }
-                        None if requires_symtft_verdict => {
-                            return Err(format!(
-                                "transform `{}` requires an affirmative SymTFT verification verdict before execution",
-                                tr.name
-                            ));
-                        }
-                        _ => {}
-                    }
                     let (next, detail, step_grade) = apply_core_transform(
                         module,
                         active_theory,
                         &active_theory_name,
                         tr,
                         &current,
+                        host,
                     )?;
                     if !module.theories.contains_key(&tr.output_theory) {
                         return Err(format!(
@@ -2007,98 +1773,13 @@ pub fn execute_derive_with_gate(
     Ok(trace)
 }
 
-fn obj_declared_in(theory: &CoreTheory, obj: &Obj) -> Result<(), String> {
-    match obj {
-        Obj::Unit | Obj::Scalar(_) | Obj::Index(_) | Obj::Theory(_) => Ok(()),
-        Obj::Named(n) => {
-            if theory.objects.contains(n) {
-                Ok(())
-            } else {
-                Err(format!(
-                    "object `{n}` is not declared in target theory `{}`",
-                    theory.name
-                ))
-            }
-        }
-        Obj::Tensor(a, b) | Obj::DirectSum(a, b) | Obj::Hom(a, b) => {
-            obj_declared_in(theory, a)?;
-            obj_declared_in(theory, b)
-        }
-        Obj::Dual(a) | Obj::Forall { body: a, .. } => obj_declared_in(theory, a),
-    }
-}
-
-fn term_objects_declared_in(theory: &CoreTheory, term: &CoreTerm) -> Result<(), String> {
-    match term {
-        CoreTerm::Id(o) | CoreTerm::Eval(o) | CoreTerm::Coeval(o) => obj_declared_in(theory, o),
-        CoreTerm::Zero { dom, cod } => {
-            obj_declared_in(theory, dom)?;
-            obj_declared_in(theory, cod)
-        }
-        CoreTerm::Braid { left, right, .. } => {
-            obj_declared_in(theory, left)?;
-            obj_declared_in(theory, right)
-        }
-        CoreTerm::Trace { traced, body } => {
-            obj_declared_in(theory, traced)?;
-            term_objects_declared_in(theory, body)
-        }
-        CoreTerm::Comp(a, b)
-        | CoreTerm::Tensor(a, b)
-        | CoreTerm::Add(a, b)
-        | CoreTerm::App { func: a, arg: b } => {
-            term_objects_declared_in(theory, a)?;
-            term_objects_declared_in(theory, b)
-        }
-        CoreTerm::Scale { body, .. }
-        | CoreTerm::Adj(body)
-        | CoreTerm::Sum { body, .. }
-        | CoreTerm::Prod { body, .. } => term_objects_declared_in(theory, body),
-        CoreTerm::Lam { param_ty, body, .. } => {
-            obj_declared_in(theory, param_ty)?;
-            term_objects_declared_in(theory, body)
-        }
-        CoreTerm::Var(_) | CoreTerm::Scalar(_) | CoreTerm::Gen { .. } => Ok(()),
-    }
-}
-
-fn realization_condenses_algebra(real: &CoreRealize, algebra: &str) -> bool {
-    let mut non_vac = 0usize;
-    for raw in algebra.split('+').map(str::trim).filter(|s| !s.is_empty()) {
-        if raw == "1" || raw == "I" {
-            continue;
-        }
-        non_vac += 1;
-        match real.obj_map.get(raw) {
-            Some(Obj::Unit) => {}
-            _ => return false,
-        }
-    }
-    non_vac > 0
-}
-
-fn realization_is_nontrivial_involution(real: &CoreRealize) -> bool {
-    let mut swapped = false;
-    for (src, dst) in &real.obj_map {
-        let Obj::Named(dst_name) = dst else {
-            return false;
-        };
-        if dst_name != src {
-            swapped = true;
-            if real.obj_map.get(dst_name) != Some(&Obj::Named(src.clone())) {
-                return false;
-            }
-        }
-    }
-    swapped
-}
-
 fn apply_core_transform(
     module: &CoreModule,
     active_theory: &CoreTheory,
     active_theory_name: &str,
     tr: &CoreTransform,
     term: &CoreTerm,
+    host: &DeriveHost<'_>,
 ) -> Result<(CoreTerm, String, Err), String> {
     if tr.input_theory != active_theory_name {
         return Err(format!(
@@ -2126,7 +1807,8 @@ fn apply_core_transform(
                     tr.name, tr.output_theory, real.target_theory
                 ));
             }
-            let (next, _) = apply_checked_realization(module, active_theory_name, real, term)?;
+            let (next, _) =
+                apply_checked_realization(module, active_theory_name, real, term, host.prover)?;
             Ok((
                 next,
                 format!(
@@ -2136,78 +1818,70 @@ fn apply_core_transform(
                 Err::exact(),
             ))
         }
-        TransformKind::Dual { duality, kind } => {
-            let Some(real) = find_realization(module, active_theory, duality) else {
-                return Err(format!(
-                    "duality `{duality}` in transform `{}` requires an explicit checked realization `{}` -> `{}`",
-                    tr.name, tr.input_theory, tr.output_theory
-                ));
+        TransformKind::Condense { .. } | TransformKind::Dual { .. } => {
+            let what = match &tr.kind {
+                TransformKind::Condense { algebra } => {
+                    format!("condense {}", format_algebra(algebra))
+                }
+                TransformKind::Dual { realization } => realization
+                    .as_ref()
+                    .map_or_else(|| "dual".to_string(), |name| format!("dual `{name}`")),
+                _ => unreachable!("matched above"),
             };
-            if real.target_theory != tr.output_theory {
-                return Err(format!(
-                    "duality realization `{duality}` targets `{}`, expected `{}`",
-                    real.target_theory, tr.output_theory
-                ));
-            }
-            if matches!(kind, DualityKind::ElectromagneticSwap)
-                && !realization_is_nontrivial_involution(real)
-            {
-                return Err(format!(
-                    "EM duality realization `{duality}` must perform a nontrivial involutive object swap"
-                ));
-            }
-            let (next, _) = apply_checked_realization(module, active_theory_name, real, term)?;
-            Ok((
-                next,
-                format!("dual `{duality}` via verified involutive functor"),
-                Err::exact(),
-            ))
-        }
-        TransformKind::Condense { algebra, sector } => {
-            if matches!(
-                sector,
-                CondensationSector::FermionicObstructed
-                    | CondensationSector::MutuallyNonLocal
-                    | CondensationSector::DoubleSemionObstructed
-                    | CondensationSector::Unrecognized
-            ) {
-                return Err(format!(
-                    "condensation `{}` ({algebra}) is obstructed or unrecognized and cannot execute",
-                    tr.name
-                ));
-            }
-            if let Some(real) = module.global_realizations.iter().find(|r| {
-                r.source_theory == tr.input_theory
-                    && r.target_theory == tr.output_theory
-                    && realization_condenses_algebra(r, algebra)
-            }) {
-                let (next, _) = apply_checked_realization(module, active_theory_name, real, term)?;
-                Ok((
-                    next,
-                    format!(
-                        "condense {{{algebra}}} via `{}`: {} -> {}",
-                        real.name, tr.input_theory, tr.output_theory
-                    ),
-                    Err::exact(),
-                ))
-            } else {
-                let condensed: BTreeSet<&str> = algebra.split('+').map(str::trim).collect();
-                let next = quotient_condensed_objects(term, &condensed);
-                check_term(target_theory, &TypeEnv::default(), &next).map_err(|e| {
-                    format!(
-                        "condensation `{}` produced term ill-typed in target `{}` (provide a `realize` functor condensing {{{algebra}}}): {}",
-                        tr.name, tr.output_theory, e.message
-                    )
-                })?;
-                term_objects_declared_in(target_theory, &next)?;
-                Ok((
-                    next,
-                    format!(
-                        "condense {{{algebra}}}: {} -> {}",
-                        tr.input_theory, tr.output_theory
-                    ),
-                    Err::exact(),
-                ))
+            let route = match host.verdicts.get(&tr.name) {
+                Some(TransformVerdict::Verified(route)) => route,
+                Some(TransformVerdict::Undetermined(reason)) => {
+                    return Err(format!("transform `{}` cannot execute: {reason}", tr.name));
+                }
+                Some(TransformVerdict::Obstructed(reason)) => {
+                    return Err(format!(
+                        "transform `{}` is obstructed and cannot execute: {reason}",
+                        tr.name
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "transform `{}` ({what}) has no verdict and cannot execute",
+                        tr.name
+                    ));
+                }
+            };
+            let endpoints = format!("{} -> {}", tr.input_theory, tr.output_theory);
+            match route {
+                VerifiedTransform::Functor { realization } => {
+                    let real = find_realization(module, active_theory, realization)
+                        .filter(|real| real.target_theory == tr.output_theory)
+                        .ok_or_else(|| {
+                            format!(
+                                "transform `{}` was verified along `{realization}`, which is not declared {endpoints}",
+                                tr.name
+                            )
+                        })?;
+                    let (next, _) = apply_checked_realization(
+                        module,
+                        active_theory_name,
+                        real,
+                        term,
+                        host.prover,
+                    )?;
+                    Ok((
+                        next,
+                        format!("{what} via `{realization}`: {endpoints}"),
+                        Err::exact(),
+                    ))
+                }
+                VerifiedTransform::Quotient { condensed } => {
+                    let quotient = CoreRealize::quotient(tr, condensed);
+                    let next = apply_realization_in_theory(Some(target_theory), &quotient, term);
+                    check_term(target_theory, &TypeEnv::default(), &next).map_err(|e| {
+                        format!(
+                            "transform `{}` ({what}) produced a term ill-typed in target `{}` (declare a `realize` functor {endpoints}): {}",
+                            tr.name, tr.output_theory, e.message
+                        )
+                    })?;
+                    term_objects_declared_in(target_theory, &next)?;
+                    Ok((next, format!("{what}: {endpoints}"), Err::exact()))
+                }
             }
         }
         TransformKind::Gauge { group } => {
@@ -2219,7 +1893,8 @@ fn apply_core_transform(
                     tr.name, tr.input_theory, tr.output_theory
                 ));
             };
-            let (next, _) = apply_checked_realization(module, active_theory_name, real, term)?;
+            let (next, _) =
+                apply_checked_realization(module, active_theory_name, real, term, host.prover)?;
             Ok((
                 next,
                 format!(
@@ -2269,114 +1944,12 @@ fn apply_core_transform(
     }
 }
 
-fn quotient_condensed_objects(term: &CoreTerm, condensed: &BTreeSet<&str>) -> CoreTerm {
-    fn q_obj(obj: &Obj, condensed: &BTreeSet<&str>) -> Obj {
-        match obj {
-            Obj::Named(n) if condensed.contains(n.as_str()) => Obj::Unit,
-            Obj::Tensor(a, b) => Obj::tensor(q_obj(a, condensed), q_obj(b, condensed)),
-            Obj::DirectSum(a, b) => {
-                Obj::DirectSum(Box::new(q_obj(a, condensed)), Box::new(q_obj(b, condensed)))
-            }
-            Obj::Dual(a) => Obj::Dual(Box::new(q_obj(a, condensed))),
-            Obj::Hom(a, b) => Obj::hom(q_obj(a, condensed), q_obj(b, condensed)),
-            other => other.clone(),
-        }
-    }
-    match term {
-        CoreTerm::Id(o) => CoreTerm::Id(q_obj(o, condensed)),
-        CoreTerm::Zero { dom, cod } => CoreTerm::Zero {
-            dom: q_obj(dom, condensed),
-            cod: q_obj(cod, condensed),
-        },
-        CoreTerm::Comp(a, b) => CoreTerm::comp(
-            quotient_condensed_objects(a, condensed),
-            quotient_condensed_objects(b, condensed),
-        ),
-        CoreTerm::Tensor(a, b) => CoreTerm::tensor(
-            quotient_condensed_objects(a, condensed),
-            quotient_condensed_objects(b, condensed),
-        ),
-        CoreTerm::Add(a, b) => CoreTerm::plus(
-            quotient_condensed_objects(a, condensed),
-            quotient_condensed_objects(b, condensed),
-        ),
-        CoreTerm::Scale { coeff, body } => {
-            CoreTerm::scale(coeff.clone(), quotient_condensed_objects(body, condensed))
-        }
-        CoreTerm::Adj(b) => CoreTerm::adj(quotient_condensed_objects(b, condensed)),
-        CoreTerm::Braid {
-            left,
-            right,
-            inverse,
-        } => {
-            let l = q_obj(left, condensed);
-            let r = q_obj(right, condensed);
-            if l == Obj::Unit || r == Obj::Unit {
-                CoreTerm::Id(Obj::tensor(l, r))
-            } else {
-                CoreTerm::Braid {
-                    left: l,
-                    right: r,
-                    inverse: *inverse,
-                }
-            }
-        }
-        CoreTerm::Eval(o) => CoreTerm::Eval(q_obj(o, condensed)),
-        CoreTerm::Coeval(o) => CoreTerm::Coeval(q_obj(o, condensed)),
-        CoreTerm::Trace { traced, body } => CoreTerm::trace(
-            q_obj(traced, condensed),
-            quotient_condensed_objects(body, condensed),
-        ),
-        other => other.clone(),
-    }
-}
-
-/// Optional Lean 4 proof-sketch export from a completed [`DerivationTrace`].
-pub fn export_trace_to_lean(trace: &DerivationTrace) -> String {
-    let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "-- Auto-exported audit sketch from Core Weyl DerivationTrace"
-    );
-    let _ = writeln!(
-        out,
-        "-- derive `{}` in theory `{}`",
-        trace.name, trace.theory
-    );
-    let _ = writeln!(
-        out,
-        "-- final grade: {}",
-        if trace.final_grade.is_exact() {
-            "exact".to_string()
-        } else {
-            format!("{}", trace.final_grade)
-        }
-    );
-    let _ = writeln!(out, "namespace WeylCore.Audit.{}", trace.theory);
-    let _ = writeln!(
-        out,
-        "-- start : {}",
-        format_term(&trace.start, FormatStyle::Ascii)
-    );
-    let _ = writeln!(
-        out,
-        "-- result: {}",
-        format_term(&trace.result, FormatStyle::Ascii)
-    );
-    for step in &trace.steps {
-        let _ = writeln!(
-            out,
-            "-- step {}: [{}] {} => {} ({})",
-            step.step_index, step.op, step.before, step.after, step.detail
-        );
-    }
-    let _ = writeln!(out, "end WeylCore.Audit.{}", trace.theory);
-    out
-}
+pub use crate::trace::export_trace_to_lean;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use weyl_core::format_term;
     use weyl_core::{GenDecl, check_module};
 
     fn fibonacci_module() -> CoreModule {
@@ -2395,6 +1968,7 @@ mod tests {
                 cod: tau.clone(),
                 hermitian: false,
                 unitary: false,
+                algebra: None,
             },
         );
         t.generators.insert(
@@ -2406,6 +1980,7 @@ mod tests {
                 cod: Obj::Unit,
                 hermitian: false,
                 unitary: false,
+                algebra: None,
             },
         );
         let v = CoreTerm::generator("v", vec![]);
@@ -2591,6 +2166,35 @@ mod tests {
     }
 
     #[test]
+    fn tensor_id_and_both_braid_cancellations_preserve_object_order() {
+        let theory = CoreTheory {
+            objects: vec!["A".into(), "B".into()],
+            ..Default::default()
+        };
+        let a = Obj::named("A");
+        let b = Obj::named("B");
+        let braid = |left: &Obj, right: &Obj, inverse| CoreTerm::Braid {
+            left: left.clone(),
+            right: right.clone(),
+            inverse,
+        };
+        let cancel = |inv: bool| CoreTerm::comp(braid(&a, &b, inv), braid(&b, &a, !inv));
+        let tensor = CoreTerm::tensor(CoreTerm::Id(a.clone()), CoreTerm::Id(b.clone()));
+        let expected = CoreTerm::Id(Obj::tensor(a.clone(), b.clone()));
+        for (rule, term) in [
+            ("core:tensor-id-merge", tensor),
+            ("core:braid-cancel-r", cancel(false)),
+            ("core:braid-cancel-l", cancel(true)),
+        ] {
+            let (result, fired, grade, _, _) =
+                run_egraph_pass(&theory, &term, None, true, 1000, 8, CostMetric::AstSize).unwrap();
+            assert_eq!(result, expected, "{rule}");
+            assert_eq!(fired, [rule]);
+            assert_eq!(grade, Err::exact());
+        }
+    }
+
+    #[test]
     fn typed_rule_params_and_guarded_interchange_prevent_ill_typed_unions() {
         let mut t = CoreTheory {
             name: SmolStr::new("Typed"),
@@ -2608,6 +2212,7 @@ mod tests {
                 cod: b.clone(),
                 hermitian: false,
                 unitary: false,
+                algebra: None,
             },
         );
         // Rule parameterized ONLY on `End(A)` must NOT match `g : End(B)`.

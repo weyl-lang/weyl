@@ -39,6 +39,37 @@ struct LeanEnv {
 }
 
 impl GaugeProgram {
+    /// Matrix of a claim under the standard binders of the gauge certificate.
+    /// The caller checks that the entire claim refers to at most one subgroup.
+    pub(crate) fn claim_matrix(
+        &self,
+        expr: &Expr,
+        cell: &str,
+        param: Option<&str>,
+    ) -> Result<String, String> {
+        let mut env = LeanEnv {
+            cells: vec![(cell.to_owned(), "c".into())],
+            ..Default::default()
+        };
+        if let Some(x) = param {
+            env.elems.push((x.to_owned(), "g".into()));
+        }
+        self.lean_expr(
+            expr,
+            &mut env,
+            &LeanNames {
+                group: "G",
+                field: "ℂ",
+                lattice: "Λ",
+                edges: "E",
+                vertices: "V",
+                plaquettes: "P",
+                subgroup: &|_| "K".into(),
+            },
+            &mut 0,
+        )
+    }
+
     fn lean_group(
         &self,
         t: &GroupTerm,

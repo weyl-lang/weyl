@@ -1,4 +1,4 @@
-use super::{ExactProgram, ExactReport};
+use super::{ExactProgram, ExactResults};
 use weyl_lean::{eval, library};
 use weyl_syntax::{DiagCode, Diagnostic};
 
@@ -105,7 +105,7 @@ fn check_operator_theorem(
     }
 }
 
-pub(super) fn run(program: &ExactProgram, lean: bool, report: &mut ExactReport) {
+pub(super) fn run(program: &ExactProgram, lean: bool, report: &mut ExactResults) {
     let project = weyl_lean::lean::LeanProject::discover();
     for theorem in &program.gauge.theorems {
         let found = check_operator_theorem(&program.gauge, theorem, lean, &project);

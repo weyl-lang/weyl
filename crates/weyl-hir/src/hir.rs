@@ -421,6 +421,17 @@ pub struct ConservedSummary {
 }
 
 impl HirModule {
+    /// Whether `id` is the imaginary unit: an undeclared `i` typed complex, and not an index
+    /// named `i`.
+    pub fn is_imaginary_unit(&self, id: ExprId) -> bool {
+        matches!(&self.exprs[id], Expr::ScalarRef(name) if name == "i")
+            && self.symbols.get("i").is_none()
+            && self
+                .types
+                .get_expr(id)
+                .is_some_and(|t| t.ty == weyl_types::Ty::Scalar(weyl_types::ScalarTy::Complex))
+    }
+
     /// The body of the definition `name`.
     pub fn define_body(&self, name: &str) -> Option<ExprId> {
         self.items.iter().find_map(|(_, item)| match item {

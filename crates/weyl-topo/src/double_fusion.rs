@@ -95,10 +95,11 @@ impl FusionWitness {
     }
 }
 
-impl QuantumDouble {
-    fn module(&self, anyon: usize) -> Result<Module, String> {
+impl crate::double::DoubleCharacters {
+    /// Graded action of one simple, without constructing fusion vertices.
+    pub fn module(&self, anyon: usize) -> Result<Module, String> {
         let g = &self.group;
-        let anyon = &self.anyons[anyon];
+        let anyon = self.anyons.get(anyon).ok_or("unknown simple label")?;
         let (class, centralizer) = (&self.classes[anyon.class], &self.centralizers[anyon.class]);
         let representation = MatrixIrrep::construct(
             &g.subgroup(&centralizer.elements),
@@ -106,14 +107,7 @@ impl QuantumDouble {
             anyon.irrep,
         )?;
         let degree = representation.degree;
-        let transversal: Vec<u32> = class
-            .iter()
-            .map(|c| {
-                (0..g.order)
-                    .find(|p| g.conjugate(centralizer.representative, *p) == *c)
-                    .expect("conjugate to the representative")
-            })
-            .collect();
+        let transversal = self.transversal(anyon);
         let mut action = Vec::with_capacity(g.order as usize);
         for x in 0..g.order {
             let mut columns = Vec::with_capacity(class.len() * degree);
@@ -149,7 +143,9 @@ impl QuantumDouble {
             action,
         })
     }
+}
 
+impl QuantumDouble {
     /// `g` on a vector of `V_a ⊗ V_b`.
     fn act(&self, a: &Module, b: &Module, g: u32, vector: &Sparse) -> Sparse {
         let mut terms = Vec::new();

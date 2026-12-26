@@ -233,20 +233,10 @@ fn abelianization(h: &FinGroup) -> Result<(FinGroup, Vec<u32>), String> {
     }
     let generators: Vec<_> = commutators.into_iter().collect();
     let derived = h.subgroup_generated_by(&generators);
-    let reps = h.left_cosets(&derived);
-    let mut q = vec![0; h.order as usize];
-    for (i, &a) in reps.iter().enumerate() {
-        for &d in &derived {
-            q[h.multiply(a, d) as usize] = i as u32;
-        }
-    }
-    let table: Vec<Vec<u32>> = reps
-        .iter()
-        .map(|&a| reps.iter().map(|&b| q[h.multiply(a, b) as usize]).collect())
-        .collect();
-    let quotient = FinGroup::from_table(format!("{}_ab", h.name), &table)
-        .ok_or("invalid abelianization table")?;
-    Ok((quotient, q))
+    let q = h
+        .quotient(&derived, format!("{}_ab", h.name))
+        .map_err(|_| "invalid abelianization table")?;
+    Ok((q.group, q.projection))
 }
 
 fn phase_exponent(mu: &Cocycle, n: u32, i: usize, j: usize) -> Result<u32, String> {
@@ -257,25 +247,6 @@ fn phase_exponent(mu: &Cocycle, n: u32, i: usize, j: usize) -> Result<u32, Strin
     }
     // commutator_phase is reduced modulo den, so the quotient is less than n.
     Ok((scaled / den) as u32)
-}
-
-// Each x in ambient order, paired with the permutation a ↦ x⁻¹ax in local indices.
-fn normalizer_action(group: &FinGroup, subgroup: &[u32]) -> Vec<(u32, Vec<usize>)> {
-    group
-        .normalizer(subgroup)
-        .into_iter()
-        .map(|x| {
-            let inverse = group.inverse(x);
-            let perm = subgroup
-                .iter()
-                .map(|&a| {
-                    let image = group.conjugate(a, inverse);
-                    subgroup.binary_search(&image).expect("x normalizes H")
-                })
-                .collect();
-            (x, perm)
-        })
-        .collect()
 }
 
 fn moved_table(beta: &[u32], perm: &[usize], pairs: &[(usize, usize)]) -> Vec<u32> {
@@ -297,18 +268,13 @@ fn subgroup_orbits(
     let h = group.subgroup(subgroup);
     let (h_ab, q) = abelianization(&h)?;
     let cohomology = SecondCohomology::compute(&h_ab)?;
-    let action = normalizer_action(group, subgroup);
+    let action = group.normalizer_action(subgroup);
     let index = group.order as usize / action.len();
     let pairs: Vec<_> = local_pairs(subgroup.len()).collect();
     let mut out = Vec::new();
     for class in cohomology.classes() {
         let mu = cohomology.cocycle(&class);
-        // Cocycle::pullback preserves the order. Inflation uses the order of H.
-        let inflated = Cocycle {
-            order: h.order,
-            den: mu.den,
-            values: pairs.iter().map(|&(i, j)| mu.value(q[i], q[j])).collect(),
-        };
+        let inflated = mu.pullback_on(h.order, |i| q[i as usize]);
         let beta: Vec<u32> = pairs
             .iter()
             .map(|&(i, j)| phase_exponent(&inflated, n, i, j))
@@ -385,7 +351,7 @@ pub fn boundary_correspondence(double: &QuantumDouble) -> Result<BoundaryCorresp
     let mut start = 0;
     for block in ribbons.chunk_by(|a, b| a.subgroup == b.subgroup) {
         let subgroup = &block[0].subgroup;
-        let action = normalizer_action(group, subgroup);
+        let action = group.normalizer_action(subgroup);
         let commuting: Vec<_> = local_pairs(subgroup.len())
             .filter(|&(i, j)| group.commute(subgroup[i], subgroup[j]))
             .collect();
@@ -670,7 +636,7 @@ mod tests {
             .collect();
         assert_eq!(h.len(), 9);
         let n = group.exponent();
-        let action = normalizer_action(&group, &h);
+        let action = group.normalizer_action(&h);
         assert_eq!(action.len(), 18);
         let forms = SecondCohomology::compute(&group.subgroup(&h)).unwrap();
         assert_eq!(forms.size(), 3);

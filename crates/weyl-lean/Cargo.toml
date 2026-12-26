@@ -7,11 +7,13 @@ license.workspace = true
 [dependencies]
 weyl-syntax = { path = "../weyl-syntax" }
 num-integer.workspace = true
-tempfile.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+weyl-core = { path = "../weyl-core" }
 weyl-egraph = { path = "../weyl-egraph" }
 weyl-num = { path = "../weyl-num" }
 weyl-canonical = { path = "../weyl-canonical" }
 weyl-group = { path = "../weyl-group" }
 weyl-topo = { path = "../weyl-topo" }
+weyl-symtft = { path = "../weyl-symtft" }
+weyl-types = { path = "../weyl-types" }

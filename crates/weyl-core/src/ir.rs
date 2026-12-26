@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 use weyl_canonical::CRational;
 use weyl_num::Rational;
-use weyl_types::Err;
+use weyl_types::{Err, FusionCat};
 
 /// Exact coefficient ring element carried by linear combinations in `CoreTerm`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -112,17 +112,29 @@ impl Coeff {
         }
     }
 
+    fn scaled(factor: CRational, sym: SmolStr) -> Self {
+        if factor.is_zero() {
+            Self::zero()
+        } else if factor == CRational::one() {
+            Self::Sym(sym)
+        } else {
+            Self::ScaledSym { factor, sym }
+        }
+    }
+
+    fn parts<'a>(&'a self, one: &'a CRational) -> (&'a CRational, Option<&'a SmolStr>) {
+        match self {
+            Self::CRat(c) => (c, None),
+            Self::Sym(s) => (one, Some(s)),
+            Self::ScaledSym { factor, sym } => (factor, Some(sym)),
+        }
+    }
+
     pub fn neg(&self) -> Self {
         match self {
-            Self::CRat(c) => Self::CRat(-c.clone()),
-            Self::Sym(s) => Self::ScaledSym {
-                factor: CRational::from_i64(-1),
-                sym: s.clone(),
-            },
-            Self::ScaledSym { factor, sym } => Self::ScaledSym {
-                factor: -factor.clone(),
-                sym: sym.clone(),
-            },
+            Self::CRat(c) => Self::CRat(-c),
+            Self::Sym(s) => Self::scaled(CRational::from_i64(-1), s.clone()),
+            Self::ScaledSym { factor, sym } => Self::scaled(-factor, sym.clone()),
         }
     }
 
@@ -136,37 +148,24 @@ impl Coeff {
         if rhs.is_one() {
             return self.clone();
         }
-        match (self, rhs) {
-            (Self::CRat(a), Self::CRat(b)) => Self::CRat(a * b),
-            (Self::CRat(a), Self::Sym(s)) | (Self::Sym(s), Self::CRat(a)) => Self::ScaledSym {
-                factor: a.clone(),
-                sym: s.clone(),
-            },
-            (Self::CRat(a), Self::ScaledSym { factor, sym })
-            | (Self::ScaledSym { factor, sym }, Self::CRat(a)) => Self::ScaledSym {
-                factor: a * factor,
-                sym: sym.clone(),
-            },
-            (Self::Sym(a), Self::Sym(b)) => {
-                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-                Self::Sym(SmolStr::new(format!("{lo}*{hi}")))
-            }
-            (Self::Sym(a), Self::ScaledSym { factor, sym: b })
-            | (Self::ScaledSym { factor, sym: b }, Self::Sym(a)) => {
-                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-                Self::ScaledSym {
-                    factor: factor.clone(),
-                    sym: SmolStr::new(format!("{lo}*{hi}")),
-                }
-            }
-            (Self::ScaledSym { factor: fa, sym: a }, Self::ScaledSym { factor: fb, sym: b }) => {
-                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-                Self::ScaledSym {
-                    factor: fa * fb,
-                    sym: SmolStr::new(format!("{lo}*{hi}")),
-                }
-            }
+        if let (Self::CRat(a), Self::CRat(b)) = (self, rhs) {
+            return Self::CRat(a * b);
         }
+        let one = CRational::one();
+        let (a, x) = self.parts(&one);
+        let (b, y) = rhs.parts(&one);
+        let sym = match (x, y) {
+            // Nested products must have the same normal form regardless
+            // of grouping. Sorting only the two operands is insufficient.
+            (Some(x), Some(y)) => {
+                let mut factors = x.split('*').chain(y.split('*')).collect::<Vec<_>>();
+                factors.sort_unstable();
+                SmolStr::new(factors.join("*"))
+            }
+            (Some(s), None) | (None, Some(s)) => s.clone(),
+            _ => return Self::CRat(a * b),
+        };
+        Self::scaled(a * b, sym)
     }
 
     pub fn try_add(&self, rhs: &Self) -> Option<Self> {
@@ -176,45 +175,14 @@ impl Coeff {
         if rhs.is_zero() {
             return Some(self.clone());
         }
-        match (self, rhs) {
-            (Self::CRat(a), Self::CRat(b)) => Some(Self::CRat(a + b)),
-            (Self::Sym(a), Self::Sym(b)) if a == b => Some(Self::ScaledSym {
-                factor: CRational::from_i64(2),
-                sym: a.clone(),
-            }),
-            (Self::Sym(a), Self::ScaledSym { factor, sym: b })
-            | (Self::ScaledSym { factor, sym: b }, Self::Sym(a))
-                if a == b =>
-            {
-                let sum = factor + &CRational::one();
-                if sum.is_zero() {
-                    Some(Self::zero())
-                } else if sum == CRational::one() {
-                    Some(Self::Sym(a.clone()))
-                } else {
-                    Some(Self::ScaledSym {
-                        factor: sum,
-                        sym: a.clone(),
-                    })
-                }
-            }
-            (Self::ScaledSym { factor: fa, sym: a }, Self::ScaledSym { factor: fb, sym: b })
-                if a == b =>
-            {
-                let sum = fa + fb;
-                if sum.is_zero() {
-                    Some(Self::zero())
-                } else if sum == CRational::one() {
-                    Some(Self::Sym(a.clone()))
-                } else {
-                    Some(Self::ScaledSym {
-                        factor: sum,
-                        sym: a.clone(),
-                    })
-                }
-            }
-            _ => None,
+        if let (Self::CRat(a), Self::CRat(b)) = (self, rhs) {
+            return Some(Self::CRat(a + b));
         }
+        let one = CRational::one();
+        let (a, x) = self.parts(&one);
+        let (b, y) = rhs.parts(&one);
+        let sym = x?;
+        (Some(sym) == y).then(|| Self::scaled(a + b, sym.clone()))
     }
 }
 
@@ -384,6 +352,24 @@ pub enum IndexDomain {
     Elements(Vec<IndexArg>),
 }
 
+impl IndexDomain {
+    /// Shared expansion policy for symbolic diagrams and both concrete
+    /// normalizers. Preserve inclusive ranges and guard the span against overflow.
+    pub(crate) fn small_elements(&self) -> Option<Vec<IndexArg>> {
+        match self {
+            Self::Range { start, end }
+                if end
+                    .checked_sub(*start)
+                    .is_some_and(|span| (0..=32).contains(&span)) =>
+            {
+                Some((*start..=*end).map(IndexArg::Int).collect())
+            }
+            Self::Elements(els) if els.len() <= 32 => Some(els.clone()),
+            _ => None,
+        }
+    }
+}
+
 /// Core morphism / expression AST (orthogonal 10-construct kernel).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum CoreTerm {
@@ -448,6 +434,54 @@ pub enum CoreTerm {
 }
 
 impl CoreTerm {
+    /// Visit every node once in prefix order, including terms beneath binders.
+    /// Names are syntactic here. Expand local definitions before inspecting
+    /// which generators a diagram uses.
+    pub fn subterms(&self) -> impl Iterator<Item = &Self> {
+        let mut stack = vec![self];
+        std::iter::from_fn(move || {
+            let next = stack.pop()?;
+            match next {
+                Self::Comp(a, b)
+                | Self::Tensor(a, b)
+                | Self::Add(a, b)
+                | Self::App { func: a, arg: b } => {
+                    stack.push(b);
+                    stack.push(a);
+                }
+                Self::Adj(body)
+                | Self::Scale { body, .. }
+                | Self::Trace { body, .. }
+                | Self::Lam { body, .. }
+                | Self::Sum { body, .. }
+                | Self::Prod { body, .. } => stack.push(body),
+                Self::Gen { .. }
+                | Self::Var(_)
+                | Self::Id(_)
+                | Self::Zero { .. }
+                | Self::Scalar(_)
+                | Self::Braid { .. }
+                | Self::Eval(_)
+                | Self::Coeval(_) => {}
+            }
+            Some(next)
+        })
+    }
+
+    pub fn generator_names(&self) -> impl Iterator<Item = &SmolStr> {
+        self.subterms().filter_map(|t| match t {
+            Self::Gen { name, .. } => Some(name),
+            _ => None,
+        })
+    }
+
+    pub fn coefficients(&self) -> impl Iterator<Item = &Coeff> {
+        self.subterms().filter_map(|t| match t {
+            Self::Scalar(k) | Self::Scale { coeff: k, .. } => Some(k),
+            _ => None,
+        })
+    }
+
     pub fn var(name: impl Into<SmolStr>) -> Self {
         Self::Var(name.into())
     }
@@ -500,6 +534,64 @@ pub struct GenDecl {
     /// Optional explicit Hermitian/unitary/involutive tags.
     pub hermitian: bool,
     pub unitary: bool,
+    /// The operator algebra this generator is declared to belong to. Nothing infers it from
+    /// the generator's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub algebra: Option<GenAlgebra>,
+}
+
+impl GenDecl {
+    /// Use formal names to check the image before choosing any concrete site.
+    pub fn prototype(&self) -> CoreTerm {
+        CoreTerm::generator(
+            self.name.clone(),
+            self.index_params
+                .iter()
+                .map(|(p, _)| IndexArg::Name(p.clone()))
+                .collect(),
+        )
+    }
+
+    /// Equations of one member of a generator family, in declaration order.
+    /// Composition is diagrammatic, so adj(f) ; f acts on the codomain.
+    pub fn attribute_laws(
+        &self,
+        indices: Vec<IndexArg>,
+    ) -> impl Iterator<Item = (&'static str, CoreTerm, CoreTerm)> {
+        self.attribute_equations(
+            CoreTerm::generator(self.name.clone(), indices),
+            CoreTerm::adj,
+            CoreTerm::comp,
+            |obj| CoreTerm::Id(obj.clone()),
+        )
+    }
+
+    /// Interpret the same ordered equations directly on a named Lean image.
+    /// This avoids expanding a potentially large physical circuit for each law.
+    pub fn attribute_equations<T: Clone>(
+        &self,
+        f: T,
+        adjoint: impl FnOnce(T) -> T,
+        compose: impl Fn(T, T) -> T,
+        identity: impl Fn(&Obj) -> T,
+    ) -> impl Iterator<Item = (&'static str, T, T)> {
+        let adj = adjoint(f.clone());
+        [
+            self.hermitian
+                .then(|| ("hermitian", adj.clone(), f.clone())),
+            self.unitary.then(|| {
+                (
+                    "unitary_left",
+                    compose(adj.clone(), f.clone()),
+                    identity(&self.cod),
+                )
+            }),
+            self.unitary
+                .then(|| ("unitary_right", compose(f, adj), identity(&self.dom))),
+        ]
+        .into_iter()
+        .flatten()
+    }
 }
 
 /// Equational relation `lhs = rhs` inside a [`CoreTheory`].
@@ -549,46 +641,126 @@ pub struct CoreRule {
     pub bidirectional: bool,
 }
 
-/// Exact bulk SymTFT / Drinfeld center algebraic carrier attached to a `CoreTheory`.
+/// The exact algebraic data a theory is attached to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum BulkCarrier {
-    /// Untwisted quantum double `D(Z_n) = Z(Vec_{Z_n})`.
-    DrinfeldCyclic(u32),
-    /// Twisted Dijkgraaf–Witten quantum double `D^omega(Z_n)` with 3-cocycle class coordinate in `H^3(Z_n, U(1)) ≅ Z_n`.
-    DrinfeldTwistedCyclic { order: u32, cocycle_class: u32 },
-    /// Non-abelian untwisted quantum double `D(S_n) = Z(Vec_{S_n})`.
-    DrinfeldSymmetric(u32),
+pub enum Carrier {
+    /// A modular bulk: its objects are anyons and it can be condensed.
+    Bulk(Bulk),
+    /// A fusion category: boundary symmetry, string net or MPO algebra. It has no bulk
+    /// modular data and nothing condenses in it.
+    Fusion(FusionCat),
 }
 
-/// Structured sector classification of a condensation algebra inside `TransformKind::Condense`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum CondensationSector {
-    ElectricDirichlet {
-        has_vacuum: bool,
-        distinct_anyons: usize,
-        named_algebra: bool,
-    },
-    MagneticNeumann {
-        has_vacuum: bool,
-        distinct_anyons: usize,
-        named_algebra: bool,
-    },
-    FermionicObstructed,
-    MutuallyNonLocal,
-    DoubleSemionBoson {
-        has_vacuum: bool,
-        distinct_anyons: usize,
-    },
-    DoubleSemionObstructed,
-    Unrecognized,
+/// A bulk SymTFT. Every bulk has exactly one representation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Bulk {
+    /// `D^ω(G) = Z(Vec_G^ω)`. `group` is a canonical group name and `cocycle` holds the
+    /// coordinates of `[ω]` in `H³(G, U(1))`, empty for the untwisted double.
+    Double { group: SmolStr, cocycle: Vec<u32> },
+    /// `Z(C)` of a category that is not a group's.
+    Center(FusionCat),
 }
 
-/// Structured duality classification inside `TransformKind::Dual`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DualityKind {
-    ElectromagneticSwap,
-    SymmetricGauging,
-    Custom,
+impl Bulk {
+    /// `D^ω(G)`; a vanishing cocycle class is the untwisted double.
+    pub fn double(group: impl Into<SmolStr>, cocycle: Vec<u32>) -> Self {
+        let trivial = cocycle.iter().all(|k| *k == 0);
+        Self::Double {
+            group: group.into(),
+            cocycle: if trivial { Vec::new() } else { cocycle },
+        }
+    }
+
+    /// `Z(C)`, where `Z(Vec_G) ≅ Z(Rep G) ≅ D(G)`.
+    pub fn center(category: FusionCat) -> Self {
+        match category {
+            FusionCat::Vec(group) | FusionCat::Rep(group) => Self::double(group, Vec::new()),
+            other => Self::Center(other),
+        }
+    }
+}
+
+/// The spelling the carrier clause of a theory takes.
+impl std::fmt::Display for Carrier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Bulk(bulk) => bulk.fmt(f),
+            Self::Fusion(category) => write!(f, "fusion({category})"),
+        }
+    }
+}
+
+impl std::fmt::Display for Bulk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Double { group, cocycle } if cocycle.is_empty() => write!(f, "drinfeld({group})"),
+            Self::Double { group, cocycle } => {
+                write!(f, "drinfeld_twisted({group}")?;
+                for coordinate in cocycle {
+                    write!(f, ", {coordinate}")?;
+                }
+                f.write_str(")")
+            }
+            Self::Center(category) => write!(f, "double({category})"),
+        }
+    }
+}
+
+/// One summand `multiplicity · name` of a condensation algebra as declared. A lone name may
+/// also refer to one of the bulk's Lagrangian algebras.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlgebraSummand {
+    pub name: SmolStr,
+    pub multiplicity: u32,
+}
+
+impl std::fmt::Display for AlgebraSummand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.multiplicity != 1 {
+            write!(f, "{}*", self.multiplicity)?;
+        }
+        f.write_str(&self.name)
+    }
+}
+
+/// `{1, e}`, `{A, B, 2*C}`.
+pub fn format_algebra(algebra: &[AlgebraSummand]) -> String {
+    let items: Vec<String> = algebra.iter().map(ToString::to_string).collect();
+    format!("{{{}}}", items.join(", "))
+}
+
+/// How a condensation or duality acts on terms, as established by the authority on the
+/// bulk's modular data. The rewrite engine carries it out and judges nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VerifiedTransform {
+    /// Transport along this declared realization.
+    Functor { realization: SmolStr },
+    /// Send every listed object to that many copies of the unit and leave the others alone.
+    Quotient { condensed: BTreeMap<SmolStr, u32> },
+}
+
+/// What the authority found out about one transform.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TransformVerdict {
+    Verified(VerifiedTransform),
+    /// Admissible, but its action on terms is not determined by what was declared.
+    Undetermined(String),
+    /// Refuted, or nothing declared can establish it.
+    Obstructed(String),
+}
+
+/// Verdicts by transform name.
+pub type TransformVerdicts = BTreeMap<SmolStr, TransformVerdict>;
+
+/// One closed MPO symmetry loop `O_a` of a fusion category.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MpoLoop {
+    pub name: SmolStr,
+    pub simple_index: usize,
+    /// `a* = a`.
+    pub hermitian: bool,
+    /// `d_a = 1`.
+    pub unitary: bool,
 }
 
 /// Built-in or user-defined transformation operator kind.
@@ -597,15 +769,14 @@ pub enum TransformKind {
     Gauge {
         group: SmolStr,
     },
+    /// Condense the declared algebra; what it is is decided by the carrier's modular data.
     Condense {
-        algebra: SmolStr,
-        #[serde(default = "default_condense_sector")]
-        sector: CondensationSector,
+        algebra: Vec<AlgebraSummand>,
     },
+    /// Act by the braided autoequivalence the named realization declares, or by the
+    /// boundary-exchanging one of the bulk if none is named.
     Dual {
-        duality: SmolStr,
-        #[serde(default = "default_duality_kind")]
-        kind: DualityKind,
+        realization: Option<SmolStr>,
     },
     Project {
         constraint: SmolStr,
@@ -623,14 +794,6 @@ pub enum TransformKind {
     UserFunctor {
         rules: Vec<SmolStr>,
     },
-}
-
-fn default_condense_sector() -> CondensationSector {
-    CondensationSector::Unrecognized
-}
-
-fn default_duality_kind() -> DualityKind {
-    DualityKind::Custom
 }
 
 /// First-class graded transformation operator `transform T : Theory_in -> Theory_out @ err`.
@@ -664,7 +827,7 @@ pub enum DeriveStep {
         node_limit: usize,
         iter_limit: usize,
     },
-    /// Normalize with a named carrier (e.g. `"monoidal"`, `"canonical"`, `"diagram"`).
+    /// Normalize with a named carrier (`"monoidal"`, `"canonical"`, or one the host registers).
     Normalize { carrier: SmolStr },
     /// Apply a named graded transformation operator.
     Transform {
@@ -685,7 +848,7 @@ pub struct CoreDerive {
 }
 
 /// Exact functorial realization `realize R : C_exact -> Model_phys`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct CoreRealize {
     pub name: SmolStr,
     pub source_theory: SmolStr,
@@ -694,13 +857,81 @@ pub struct CoreRealize {
     pub gen_map: BTreeMap<SmolStr, CoreTerm>,
 }
 
+impl CoreRealize {
+    /// Object map for a verified quotient. Multiplicity m gives m copies
+    /// of the unit. The quotient witness supplies no generator images.
+    pub fn quotient(tr: &CoreTransform, condensed: &BTreeMap<SmolStr, u32>) -> Self {
+        let obj_map = condensed
+            .iter()
+            .filter(|(_, m)| **m > 0)
+            .map(|(name, &m)| {
+                let image = (1..m).fold(Obj::Unit, |a, _| Obj::direct_sum(a, Obj::Unit));
+                (name.clone(), image)
+            })
+            .collect();
+        Self {
+            name: tr.name.clone(),
+            source_theory: tr.input_theory.clone(),
+            target_theory: tr.output_theory.clone(),
+            obj_map,
+            gen_map: BTreeMap::new(),
+        }
+    }
+}
+
+/// Algebraic carrier role attached to a generator declaration.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GenAlgebra {
+    Pauli {
+        family: SmolStr,
+        axis: weyl_canonical::PauliAxis,
+    },
+    Majorana {
+        family: SmolStr,
+    },
+    Fermion {
+        family: SmolStr,
+        dagger: bool,
+    },
+    /// Closed MPO symmetry loop operator `O_a` of a fusion category string-net realization.
+    MpoLoop {
+        category: FusionCat,
+        simple_index: usize,
+    },
+}
+
+impl GenDecl {
+    /// A generator of an operator algebra acting on `on`, with the adjoint and unitarity
+    /// properties that algebra gives it.
+    pub fn in_algebra(
+        name: impl Into<SmolStr>,
+        index_params: Vec<(SmolStr, SmolStr)>,
+        on: Obj,
+        algebra: GenAlgebra,
+    ) -> Self {
+        let self_adjoint_unitary = matches!(
+            algebra,
+            GenAlgebra::Pauli { .. } | GenAlgebra::Majorana { .. }
+        );
+        Self {
+            name: name.into(),
+            index_params,
+            dom: on.clone(),
+            cod: on,
+            hermitian: self_adjoint_unitary,
+            unitary: self_adjoint_unitary,
+            algebra: Some(algebra),
+        }
+    }
+}
+
 /// Unified first-class presentation (`Theory`) covering categories, groups, algebras,
 /// SymTFT condensation data, string nets, tensor networks, and lattice Hamiltonians.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoreTheory {
     pub name: SmolStr,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bulk_carrier: Option<BulkCarrier>,
+    pub carrier: Option<Carrier>,
     pub params: Vec<(SmolStr, Obj)>,
     pub objects: Vec<SmolStr>,
     pub domains: BTreeMap<SmolStr, IndexDomain>,
@@ -713,6 +944,45 @@ pub struct CoreTheory {
     pub realizations: Vec<CoreRealize>,
 }
 
+/// Name, quantified parameters and sides of a presentation equation.
+pub type LawRef<'a> = (
+    &'a SmolStr,
+    &'a [(SmolStr, Obj)],
+    &'a CoreTerm,
+    &'a CoreTerm,
+);
+
+impl CoreTheory {
+    /// Only a bare image of the same arity forwards the input indices.
+    pub fn bare_image(&self, image: &CoreTerm, arity: usize) -> Option<&GenDecl> {
+        let CoreTerm::Gen { name, indices } = image else {
+            return None;
+        };
+        self.generators
+            .get(name)
+            .filter(|g| indices.is_empty() && g.name == *name && g.index_params.len() == arity)
+    }
+
+    /// The exact equations with no local binders. Their coefficients may
+    /// still be symbolic and therefore outside a numerical evaluator.
+    pub fn closed_laws(&self) -> impl Iterator<Item = LawRef<'_>> {
+        self.exact_laws()
+            .filter(|(_, params, _, _)| params.is_empty())
+    }
+
+    pub fn exact_laws(&self) -> impl Iterator<Item = LawRef<'_>> {
+        self.relations
+            .iter()
+            .map(|r| (&r.name, r.params.as_slice(), &r.lhs, &r.rhs))
+            .chain(
+                self.rules
+                    .iter()
+                    .filter(|r| matches!(r.soundness, RuleSoundness::Exact))
+                    .map(|r| (&r.name, r.params.as_slice(), &r.lhs, &r.rhs)),
+            )
+    }
+}
+
 /// Complete checked Core Weyl module.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoreModule {
@@ -721,4 +991,28 @@ pub struct CoreModule {
     pub global_transforms: Vec<CoreTransform>,
     pub global_derives: Vec<CoreDerive>,
     pub global_realizations: Vec<CoreRealize>,
+}
+
+/// The theory the declared fields and models of a program are lowered to. A program refers
+/// to it by this name and cannot declare another one.
+pub const SURFACE_THEORY: &str = "SurfaceModel";
+
+impl CoreModule {
+    /// Lowering registers a theory-local map globally too. Deduplicate only
+    /// identical declarations so a conflicting generator image remains visible.
+    pub fn realizations(&self) -> impl Iterator<Item = &CoreRealize> {
+        let mut seen = std::collections::BTreeSet::new();
+        self.global_realizations
+            .iter()
+            .chain(self.theories.values().flat_map(|t| &t.realizations))
+            .filter(move |r| seen.insert(*r))
+    }
+
+    /// Whether the program declares core items of its own, beyond [`SURFACE_THEORY`].
+    pub fn has_declared_items(&self) -> bool {
+        !self.global_transforms.is_empty()
+            || !self.global_derives.is_empty()
+            || !self.global_realizations.is_empty()
+            || self.theories.keys().any(|name| name != SURFACE_THEORY)
+    }
 }

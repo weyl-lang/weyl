@@ -16,7 +16,8 @@
 //! modulo `d_i`. Every representative returned is re-checked against the cocycle
 //! condition before it leaves this module.
 
-use weyl_group::group::FinGroup;
+use weyl_group::{CharacterTable, FinGroup};
+use weyl_num::{Cyclotomic, Rational};
 
 /// A normalized 2-cocycle with values in the `den`-th roots of unity:
 /// `ω(a, b) = e^{2πi · values[a·|H| + b] / den}`.
@@ -27,7 +28,34 @@ pub struct Cocycle {
     pub values: Vec<u32>,
 }
 
+/// Check the domain and residue representation before indexing a dense cochain.
+/// Closure and normalization are separate mathematical obligations.
+fn valid_cochain(order: usize, degree: usize, den: u32, values: &[u32]) -> bool {
+    order > 0
+        && den > 0
+        && u32::try_from(degree)
+            .ok()
+            .and_then(|d| order.checked_pow(d))
+            == Some(values.len())
+        && values.iter().all(|&v| v < den)
+}
+
+/// Select the summands where the central generator acts by the prescribed root.
+pub(crate) fn projective_irreps(table: &CharacterTable, den: u32) -> Vec<usize> {
+    let root = Cyclotomic::root(table.n, i64::from(table.n / den));
+    (0..table.n_irreps())
+        .filter(|&i| {
+            *table.value(i, 1 % den) == root.scale(&Rational::from_i64(i64::from(table.degree(i))))
+        })
+        .collect()
+}
+
 impl Cocycle {
+    /// A well-formed table on a subgroup of this size, independently of closure.
+    pub fn is_cochain_on(&self, order: usize) -> bool {
+        self.order as usize == order && valid_cochain(order, 2, self.den, &self.values)
+    }
+
     /// The trivial cocycle on a group of the given order.
     pub fn trivial(order: u32) -> Self {
         let len = (order as usize)
@@ -63,16 +91,42 @@ impl Cocycle {
         ((ab + den - ba) % den) as u32
     }
 
+    /// The central extension with multiplication (a,x)(b,y) =
+    /// (ab, x+y+ω(a,b)). The second component is numbered fastest.
+    pub(crate) fn central_extension(&self, local: &FinGroup) -> Result<FinGroup, String> {
+        let den = self.den;
+        if !self.is_cochain_on(local.order as usize) {
+            return Err("cocycle does not belong to the extension base".into());
+        }
+        let size = local
+            .order
+            .checked_mul(den)
+            .ok_or("central extension is too large")?;
+        if size > 512 {
+            return Err("central extension exceeds 512 elements".into());
+        }
+        let table: Vec<Vec<_>> = (0..size)
+            .map(|a| {
+                (0..size)
+                    .map(|b| {
+                        local.multiply(a / den, b / den) * den
+                            + ((u64::from(a % den)
+                                + u64::from(b % den)
+                                + u64::from(self.value(a / den, b / den)))
+                                % u64::from(den)) as u32
+                    })
+                    .collect()
+            })
+            .collect();
+        let extension = FinGroup::from_table("projective central extension", &table)
+            .ok_or("invalid central extension")?;
+        Ok(extension)
+    }
+
     /// Whether the cocycle condition and the normalization hold on `group`.
     pub fn is_cocycle(&self, group: &FinGroup) -> bool {
         let n = group.order;
-        let Some(len) = (n as usize).checked_mul(n as usize) else {
-            return false;
-        };
-        if self.order != n || self.den == 0 || self.values.len() != len {
-            return false;
-        }
-        if self.values.iter().any(|&v| v >= self.den) {
+        if !self.is_cochain_on(n as usize) {
             return false;
         }
         let den = u64::from(self.den);
@@ -93,10 +147,15 @@ impl Cocycle {
     /// The pullback along a map of elements, `ω'(a, b) = ω(f(a), f(b))` (for an
     /// automorphism `f`, another cocycle on the same group).
     pub fn pullback(&self, f: impl Fn(u32) -> u32) -> Self {
-        let n = self.order as usize;
+        self.pullback_on(self.order, f)
+    }
+
+    /// The domain of an inflation may be larger than the original group.
+    pub(crate) fn pullback_on(&self, order: u32, f: impl Fn(u32) -> u32) -> Self {
+        let n = order as usize;
         let len = n.checked_mul(n).expect("cocycle table size overflow");
         Self {
-            order: self.order,
+            order,
             den: self.den,
             values: (0..len)
                 .map(|i| self.value(f((i / n) as u32), f((i % n) as u32)))

@@ -505,22 +505,7 @@ pub fn check_operator_properties(
 }
 
 fn translated_commute(a: &PauliGrade, b: &PauliGrade, dy: Option<i64>) -> bool {
-    let mut odd = std::collections::BTreeSet::new();
-    for ((u, label), axis) in &a.factors {
-        for ((v, other), rhs) in &b.factors {
-            if label != other || axis == rhs {
-                continue;
-            }
-            let shift = (
-                i64::from(u.0[0]) - i64::from(v.0[0]),
-                i64::from(u.0[1]) - i64::from(v.0[1]),
-            );
-            if dy.is_none_or(|y| y == shift.1) && !odd.insert(shift) {
-                odd.remove(&shift);
-            }
-        }
-    }
-    odd.is_empty()
+    crate::traits::PauliGrading::anticommuting_shifts(a, b, dy).is_empty()
 }
 
 /// Summary of one unperturbed Hamiltonian term for `T-Pcut` validation.

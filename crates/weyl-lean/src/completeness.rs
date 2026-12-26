@@ -1,4 +1,4 @@
-use crate::lean::{LeanProject, audited};
+use crate::lean::LeanProject;
 use std::{collections::BTreeMap, fmt::Write};
 use weyl_num::Cyclotomic;
 use weyl_topo::solve::{Monomial, Poly, Solutions};
@@ -236,14 +236,7 @@ fn basis_source(
         polynomials(gens),
         polynomials(basis)
     );
-    let mut prove = |name: String, goal: String| {
-        writeln!(
-            s,
-            "theorem {name} : {goal} = true := by decide +kernel\n#print axioms {name}"
-        )
-        .unwrap();
-        names.push(name);
-    };
+    let mut prove = |name, goal: String| crate::lean::decide(&mut s, names, name, &goal);
     prove(
         "ribbonBasis".into(),
         format!("wellFormed modulus {vars} equations basis"),
@@ -438,11 +431,6 @@ pub fn check(
     if exhaustive {
         names.push("ribbonExhaustive".into());
     }
-    let output = LeanProject::discover().verified(&source, &names, &[])?;
-    if !audited(&output, &names, &[]) {
-        return Err(output
-            .first_error()
-            .unwrap_or_else(|| "Lean rejected Ribbon completeness".into()));
-    }
+    LeanProject::discover().certify(&source, &names)?;
     Ok(exhaustive)
 }

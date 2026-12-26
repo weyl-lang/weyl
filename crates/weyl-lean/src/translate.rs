@@ -15,217 +15,7 @@ use crate::ir::{Claim, GroupTerm, Kind, Prop, Sort, SumTerm, Term, Theorem};
 /// The `WeylLib` modules, in the order `WeylLib.lean` imports them. Their sources are
 /// compiled in, so the declaration index below always matches the library this crate
 /// was built with.
-pub const LIBRARY_MODULES: &[(&str, &str)] = &[
-    (
-        "RibbonDefs",
-        include_str!("../../../lean/WeylLib/RibbonDefs.lean"),
-    ),
-    ("Ribbon", include_str!("../../../lean/WeylLib/Ribbon.lean")),
-    (
-        "Modular",
-        include_str!("../../../lean/WeylLib/Modular.lean"),
-    ),
-    (
-        "Boundary",
-        include_str!("../../../lean/WeylLib/Boundary.lean"),
-    ),
-    ("Gauge", include_str!("../../../lean/WeylLib/Gauge.lean")),
-    (
-        "Twisted",
-        include_str!("../../../lean/WeylLib/Twisted.lean"),
-    ),
-    (
-        "TwistedCenter",
-        include_str!("../../../lean/WeylLib/TwistedCenter.lean"),
-    ),
-    (
-        "TwistedFusion",
-        include_str!("../../../lean/WeylLib/TwistedFusion.lean"),
-    ),
-    (
-        "TwistedAction",
-        include_str!("../../../lean/WeylLib/TwistedAction.lean"),
-    ),
-    (
-        "TwistedMaschke",
-        include_str!("../../../lean/WeylLib/TwistedMaschke.lean"),
-    ),
-    (
-        "TwistedSimple",
-        include_str!("../../../lean/WeylLib/TwistedSimple.lean"),
-    ),
-    (
-        "TwistedDual",
-        include_str!("../../../lean/WeylLib/TwistedDual.lean"),
-    ),
-    (
-        "TwistedModular",
-        include_str!("../../../lean/WeylLib/TwistedModular.lean"),
-    ),
-    (
-        "StringNet",
-        include_str!("../../../lean/WeylLib/StringNet.lean"),
-    ),
-    (
-        "BoundaryLattice",
-        include_str!("../../../lean/WeylLib/BoundaryLattice.lean"),
-    ),
-    (
-        "Condensation",
-        include_str!("../../../lean/WeylLib/Condensation.lean"),
-    ),
-    (
-        "BoundaryRibbon",
-        include_str!("../../../lean/WeylLib/BoundaryRibbon.lean"),
-    ),
-    (
-        "BoundaryDisk",
-        include_str!("../../../lean/WeylLib/BoundaryDisk.lean"),
-    ),
-    (
-        "DoubleCoset",
-        include_str!("../../../lean/WeylLib/DoubleCoset.lean"),
-    ),
-    (
-        "Duality",
-        include_str!("../../../lean/WeylLib/Duality.lean"),
-    ),
-    (
-        "Metatheory",
-        include_str!("../../../lean/WeylLib/Metatheory.lean"),
-    ),
-    ("Topo", include_str!("../../../lean/WeylLib/Topo.lean")),
-    (
-        "LocalSpectrum",
-        include_str!("../../../lean/WeylLib/LocalSpectrum.lean"),
-    ),
-    ("Split", include_str!("../../../lean/WeylLib/Split.lean")),
-    (
-        "ModuleStructure",
-        include_str!("../../../lean/WeylLib/ModuleStructure.lean"),
-    ),
-    (
-        "LocalTensor",
-        include_str!("../../../lean/WeylLib/LocalTensor.lean"),
-    ),
-    ("Vacuum", include_str!("../../../lean/WeylLib/Vacuum.lean")),
-    (
-        "ModelRules",
-        include_str!("../../../lean/WeylLib/ModelRules.lean"),
-    ),
-    (
-        "BoundaryAlgebra",
-        include_str!("../../../lean/WeylLib/BoundaryAlgebra.lean"),
-    ),
-    (
-        "DoubleRealization",
-        include_str!("../../../lean/WeylLib/DoubleRealization.lean"),
-    ),
-    (
-        "DoubleRegular",
-        include_str!("../../../lean/WeylLib/DoubleRegular.lean"),
-    ),
-    (
-        "DoubleBraiding",
-        include_str!("../../../lean/WeylLib/DoubleBraiding.lean"),
-    ),
-    (
-        "DoubleCategory",
-        include_str!("../../../lean/WeylLib/DoubleCategory.lean"),
-    ),
-    (
-        "DoubleAbelian",
-        include_str!("../../../lean/WeylLib/DoubleAbelian.lean"),
-    ),
-    (
-        "DoubleFusion",
-        include_str!("../../../lean/WeylLib/DoubleFusion.lean"),
-    ),
-    (
-        "RibbonCheck",
-        include_str!("../../../lean/WeylLib/RibbonCheck.lean"),
-    ),
-    (
-        "FusionBasis",
-        include_str!("../../../lean/WeylLib/FusionBasis.lean"),
-    ),
-    (
-        "DoubleSymbols",
-        include_str!("../../../lean/WeylLib/DoubleSymbols.lean"),
-    ),
-    (
-        "DoubleFiber",
-        include_str!("../../../lean/WeylLib/DoubleFiber.lean"),
-    ),
-    (
-        "DoubleBoundary",
-        include_str!("../../../lean/WeylLib/DoubleBoundary.lean"),
-    ),
-    (
-        "DoubleScalar",
-        include_str!("../../../lean/WeylLib/DoubleScalar.lean"),
-    ),
-    (
-        "DoubleLoop",
-        include_str!("../../../lean/WeylLib/DoubleLoop.lean"),
-    ),
-    (
-        "SchriefferWolff.Homological",
-        include_str!("../../../lean/WeylLib/SchriefferWolff/Homological.lean"),
-    ),
-    (
-        "SchriefferWolff.BlockDiagonalization",
-        include_str!("../../../lean/WeylLib/SchriefferWolff/BlockDiagonalization.lean"),
-    ),
-    (
-        "SchriefferWolff.Generators",
-        include_str!("../../../lean/WeylLib/SchriefferWolff/Generators.lean"),
-    ),
-    (
-        "SchriefferWolff.EffectiveHamiltonian",
-        include_str!("../../../lean/WeylLib/SchriefferWolff/EffectiveHamiltonian.lean"),
-    ),
-    (
-        "SchriefferWolff.Spectrum",
-        include_str!("../../../lean/WeylLib/SchriefferWolff/Spectrum.lean"),
-    ),
-    (
-        "SchriefferWolff.Unitary",
-        include_str!("../../../lean/WeylLib/SchriefferWolff/Unitary.lean"),
-    ),
-    (
-        "SchriefferWolff.Exponential",
-        include_str!("../../../lean/WeylLib/SchriefferWolff/Exponential.lean"),
-    ),
-    (
-        "SchriefferWolff.Conservation",
-        include_str!("../../../lean/WeylLib/SchriefferWolff/Conservation.lean"),
-    ),
-    (
-        "SchriefferWolff.PauliString",
-        include_str!("../../../lean/WeylLib/SchriefferWolff/PauliString.lean"),
-    ),
-    (
-        "SchriefferWolff.Stabilizer",
-        include_str!("../../../lean/WeylLib/SchriefferWolff/Stabilizer.lean"),
-    ),
-    (
-        "SchriefferWolff.Words",
-        include_str!("../../../lean/WeylLib/SchriefferWolff/Words.lean"),
-    ),
-    (
-        "SchriefferWolff.Connected",
-        include_str!("../../../lean/WeylLib/SchriefferWolff/Connected.lean"),
-    ),
-    (
-        "SchriefferWolff.Trajectory",
-        include_str!("../../../lean/WeylLib/SchriefferWolff/Trajectory.lean"),
-    ),
-    (
-        "LinkedCluster.Weight",
-        include_str!("../../../lean/WeylLib/LinkedCluster/Weight.lean"),
-    ),
-];
+pub const LIBRARY_MODULES: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/modules.rs"));
 
 /// The fully qualified names a module declares (private ones excluded: they cannot be
 /// named from outside). Only the commands the library uses are recognized.
@@ -333,13 +123,27 @@ fn library_index() -> &'static std::collections::HashMap<String, Vec<&'static st
 }
 
 /// The import header for a generated statement or proof: every library module that
-/// declares a name the text refers to, so the file elaborates on its own. A suffix
-/// shared by several modules imports all of them, which can only widen the environment
-/// towards the whole library; with no reference at all, the base module `Ribbon`.
+/// declares a name the text refers to, so the file elaborates on its own.
+/// Prefer the longest matching suffix. A reference to `Gauge.Lattice` should
+/// not import every other namespace with a type called `Lattice`.
 pub fn header(text: &str) -> String {
     let index = library_index();
     let mut modules = std::collections::BTreeSet::new();
     let is_ident = |c: char| c.is_alphanumeric() || "_'!?.".contains(c);
+    let text = strip_comments(text);
+    let has_open = text.split_whitespace().any(|tok| tok == "open");
+    let lookup = |parts: &[&str]| {
+        (0..parts.len()).find_map(|i| {
+            let suffix = &parts[i..];
+            // Single letters in the generated statements are usually binders.
+            // Only WeylLib itself is opened by the generated header.
+            if !has_open && suffix.len() == 1 && suffix[0].chars().count() == 1 {
+                index.get(&format!("WeylLib.{}", suffix[0]))
+            } else {
+                index.get(&suffix.join("."))
+            }
+        })
+    };
     for token in text.split(|c: char| !is_ident(c)) {
         let parts: Vec<&str> = token.split('.').filter(|p| !p.is_empty()).collect();
         match parts.last().copied() {
@@ -351,23 +155,11 @@ pub fn header(text: &str) -> String {
             }
             _ => {}
         }
-        let mut matched = false;
-        for start in 0..parts.len() {
-            if let Some(found) = index.get(&parts[start..].join(".")) {
-                modules.extend(found.iter().copied());
-                matched = true;
-            }
-        }
         // A fully or partially qualified constructor or projection (e.g.
         // `WeylLib.Metatheory.Parity.even`) ends with a member name not indexed as a
         // top-level declaration; look up its parent type/namespace suffix as well.
-        if !matched && parts.len() >= 2 {
-            let parent = &parts[..parts.len() - 1];
-            for start in 0..parent.len() {
-                if let Some(found) = index.get(&parent[start..].join(".")) {
-                    modules.extend(found.iter().copied());
-                }
-            }
+        if let Some(found) = lookup(&parts).or_else(|| lookup(parts.split_last()?.1)) {
+            modules.extend(found.iter().copied());
         }
     }
     // Pull in the full `Ribbon` tactic/group bundle only when the text actually uses those
@@ -1041,10 +833,7 @@ mod tests {
 
     #[test]
     fn library_modules_are_the_modules_the_library_imports() {
-        let root = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lean/WeylLib.lean"),
-        )
-        .unwrap();
+        let root = include_str!("../../../lean/WeylLib.lean");
         let imported: Vec<&str> = root
             .lines()
             .filter_map(|l| l.strip_prefix("import WeylLib."))
@@ -1064,9 +853,17 @@ mod tests {
                 .collect()
         };
         assert_eq!(imports("(x : Nat) = x"), ["RibbonDefs"]);
+        assert_eq!(imports("(G H X : Type) -- by ring"), ["RibbonDefs"]);
+        assert_eq!(imports("Pointed.Orbit.H"), ["PointedOrbit"]);
+        assert_eq!(imports("Pointed.Lattice"), ["PointedCore"]);
+        assert_eq!(imports("open Pointed.Orbit in H"), ["PointedOrbit"]);
         assert_eq!(imports("exact WeylLib.Ribbon.boundary_S H"), ["Boundary"]);
         assert_eq!(imports("exact Ribbon.ST_cubed h"), ["Modular"]);
         assert_eq!(imports("rw [conjCount]"), ["Duality"]);
+        assert_eq!(
+            imports("exact Topo.ModularCategory.preserves_linkTrace"),
+            ["ModularObstructions"]
+        );
         assert_eq!(imports("Cohomology.IsThreeCocycle ω"), ["Twisted"]);
         for (ty, module) in [
             ("Cohomology.TwistedDouble ω", "TwistedModular"),

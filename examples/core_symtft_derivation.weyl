@@ -2,7 +2,12 @@ model  SymTFT Drinfeld center condensation, Kramers-Wannier duality, and Ising l
 
 given  Λ : ring of 6 sites
 given  σ : qubit on vertices(Λ)
+define H_ZZ    ≔ − Σ_i σᶻ_i σᶻ_{i+1}
+define H_X     ≔ − Σ_i σˣ_i
 define H_Ising ≔ − Σ_i σᶻ_i σᶻ_{i+1} − Σ_i σˣ_i
+define S_1     ≔ σᶻ_1
+define P_Z2    ≔ ∏_i σˣ_i
+define D_KW    ≔ (1 + P_Z2) (1 − i σˣ_1) (1 − i σᶻ_1 σᶻ_2) (1 − i σˣ_2) (1 − i σᶻ_2 σᶻ_3) (1 − i σˣ_3) (1 − i σᶻ_3 σᶻ_4) (1 − i σˣ_4) (1 − i σᶻ_4 σᶻ_5) (1 − i σˣ_5) (1 − i σᶻ_5 σᶻ_6) (1 − i σˣ_6) / 64
 claim  H_Ising : Hermitian
 
 theory Z_Vec_Z2 {
@@ -12,20 +17,56 @@ theory Z_Vec_Z2 {
     gen fuse_m : m * m → I unitary
     gen line_e : e → e Hermitian unitary
     gen line_m : m → m Hermitian unitary
+    rel line_e_inv : line_e ; line_e = id(e)
+    rel line_m_inv : line_m ; line_m = id(m)
 }
 
 theory Bdy_Dirichlet {
     obj 1, eta
-    gen op_order : eta → eta Hermitian unitary
-    gen op_disorder : eta → eta Hermitian unitary
-    gen op_ham : eta → eta Hermitian
+    gen sym_z2      : eta → eta Hermitian unitary
+    gen kw_duality  : eta → eta
+    gen op_spin     : eta → eta Hermitian unitary
+    gen op_order    : eta → eta Hermitian
+    gen op_disorder : eta → eta Hermitian
+    gen op_ham      : eta → eta Hermitian
     def H_bdy ≔ op_order + op_disorder
+
+    rel z2_involution    : sym_z2 ; sym_z2 = id(eta)
+    rel z2_odd_spin      : sym_z2 ; op_spin = scale(-1, op_spin ; sym_z2)
+    rel z2_comm_order    : sym_z2 ; op_order = op_order ; sym_z2
+    rel z2_comm_disorder : sym_z2 ; op_disorder = op_disorder ; sym_z2
+    rel z2_comm_ham      : sym_z2 ; op_ham = op_ham ; sym_z2
+    rel kw_absorb_l      : sym_z2 ; kw_duality = kw_duality
+    rel kw_absorb_r      : kw_duality ; sym_z2 = kw_duality
+    rel kw_fusion        : adj(kw_duality) ; kw_duality = id(eta) + sym_z2
+    rel ham_decomp       : op_ham = op_order + op_disorder
+    rule kw_swap_order    : kw_duality ; op_order ⇝ op_disorder ; kw_duality @ exact
+    rule kw_swap_disorder : kw_duality ; op_disorder ⇝ op_order ; kw_duality @ exact
+    rel kw_self_dual     : kw_duality ; op_ham = op_ham ; kw_duality
 }
 
 theory Bdy_Neumann {
     obj 1, eta_hat
-    gen dual_order : eta_hat → eta_hat Hermitian unitary
-    gen dual_disorder : eta_hat → eta_hat Hermitian unitary
+    gen dual_z2       : eta_hat → eta_hat Hermitian unitary
+    gen dual_kw       : eta_hat → eta_hat
+    gen dual_spin     : eta_hat → eta_hat Hermitian unitary
+    gen dual_order    : eta_hat → eta_hat Hermitian
+    gen dual_disorder : eta_hat → eta_hat Hermitian
+    gen dual_ham      : eta_hat → eta_hat Hermitian
+    def H_dual ≔ dual_disorder + dual_order
+
+    rel dual_z2_inv       : dual_z2 ; dual_z2 = id(eta_hat)
+    rel dual_z2_odd_spin  : dual_z2 ; dual_spin = scale(-1, dual_spin ; dual_z2)
+    rel dual_z2_order     : dual_z2 ; dual_order = dual_order ; dual_z2
+    rel dual_z2_disorder  : dual_z2 ; dual_disorder = dual_disorder ; dual_z2
+    rel dual_z2_ham       : dual_z2 ; dual_ham = dual_ham ; dual_z2
+    rel dual_kw_absorb_l  : dual_z2 ; dual_kw = dual_kw
+    rel dual_kw_absorb_r  : dual_kw ; dual_z2 = dual_kw
+    rel dual_kw_fusion    : adj(dual_kw) ; dual_kw = id(eta_hat) + dual_z2
+    rel dual_ham_decomp   : dual_ham = dual_disorder + dual_order
+    rule dual_kw_swap_ord : dual_kw ; dual_order ⇝ dual_disorder ; dual_kw @ exact
+    rule dual_kw_swap_dis : dual_kw ; dual_disorder ⇝ dual_order ; dual_kw @ exact
+    rel dual_kw_self_dual : dual_kw ; dual_ham = dual_ham ; dual_kw
 }
 
 theory D_omega_Z2 {
@@ -53,46 +94,50 @@ theory Bdy_Rep_S3 {
 
 theory IsingLattice {
     obj Q
-    gen sigma.x[i] : Q → Q Hermitian unitary
-    gen sigma.z[i] : Q → Q Hermitian unitary
-    gen ZZ : Q → Q Hermitian unitary
-    gen X : Q → Q Hermitian unitary
-    rule kw_self_dual : X + ZZ ⇝ ZZ + X @ exact
+    gen sigma.x[i] : Q → Q pauli(σ, x)
+    gen sigma.z[i] : Q → Q pauli(σ, z)
 }
 
 realize Condense_e_Map : Z_Vec_Z2 → Bdy_Dirichlet {
     obj e ⇒ I
     obj m ⇒ eta
     gen line_e ⇒ id(I)
-    gen line_m ⇒ op_disorder
+    gen line_m ⇒ sym_z2
 }
 
 realize KW_Map : Bdy_Dirichlet → Bdy_Neumann {
     obj eta ⇒ eta_hat
+    gen sym_z2 ⇒ dual_z2
+    gen kw_duality ⇒ dual_kw
+    gen op_spin ⇒ dual_spin
     gen op_order ⇒ dual_disorder
     gen op_disorder ⇒ dual_order
-}
-
-realize IsingRealization : Bdy_Dirichlet → IsingLattice {
-    obj eta ⇒ Q
-    gen op_order ⇒ ZZ
-    gen op_disorder ⇒ X
-}
-
-realize IsingDualRealization : Bdy_Neumann → IsingLattice {
-    obj eta_hat ⇒ Q
-    gen dual_order ⇒ ZZ
-    gen dual_disorder ⇒ X
+    gen op_ham ⇒ dual_ham
 }
 
 realize IsingSurfaceBridge : Bdy_Dirichlet → SurfaceModel {
     obj eta ⇒ Hilbert
+    gen sym_z2 ⇒ P_Z2
+    gen kw_duality ⇒ D_KW
+    gen op_spin ⇒ S_1
+    gen op_order ⇒ H_ZZ
+    gen op_disorder ⇒ H_X
     gen op_ham ⇒ H_Ising
+}
+
+realize IsingDualBridge : Bdy_Neumann → SurfaceModel {
+    obj eta_hat ⇒ Hilbert
+    gen dual_z2 ⇒ P_Z2
+    gen dual_kw ⇒ D_KW
+    gen dual_spin ⇒ S_1
+    gen dual_order ⇒ H_ZZ
+    gen dual_disorder ⇒ H_X
+    gen dual_ham ⇒ H_Ising
 }
 
 transform Condense_e : Z_Vec_Z2 → Bdy_Dirichlet = condense {1, e}
 transform Condense_m : Z_Vec_Z2 → Bdy_Neumann = condense {1, m}
-transform EM_Auto : Z_Vec_Z2 → Z_Vec_Z2 = dual EM
+transform EM_Auto : Z_Vec_Z2 → Z_Vec_Z2 = dual
 transform DS_Dirichlet : D_omega_Z2 → Bdy_DS = condense {1, b}
 transform DS_Anomalous_Neumann : D_omega_Z2 → Bdy_DS = condense {1, s}
 transform S3_Electric : D_S3 → Bdy_Vec_S3 = condense {A_Vec}
@@ -104,11 +149,15 @@ derive condense_electric_line in Z_Vec_Z2 from line_e ; line_e {
     extract(min_size)
 }
 
-derive kw_ising_duality in Bdy_Dirichlet from H_bdy {
-    realize(KW_Map)
-    realize(IsingDualRealization)
-    saturate(kw_self_dual, limit = 10, nodes = 1000)
+derive kw_ising_duality in Bdy_Dirichlet from kw_duality ; H_bdy {
+    saturate(kw_swap_order, kw_swap_disorder, limit = 10, nodes = 1000)
     extract(min_size)
+}
+
+derive kw_surface_commutator in Bdy_Dirichlet from kw_duality ; op_ham - op_ham ; kw_duality {
+    realize(KW_Map)
+    realize(IsingDualBridge)
+    normalize(canonical)
 }
 
 derive pauli_canonical_check in IsingLattice from sigma.x[0] ; sigma.x[0] {

@@ -1,8 +1,8 @@
 //! `weylc diagram` on the example theory, end to end.
 
-use weyl_lean::lean::LeanProject;
+use weyl_lean::lean::{LeanProject, STANDARD_AXIOMS};
 use weyl_lean::string_diagram::SearchLimits;
-use weylc::diagrams::{DiagramOptions, Verdict, render, run};
+use weylc::diagrams::{DiagramOptions, Verdict, render, run, run_with_exports};
 
 const EXAMPLE: &str = include_str!("../../../examples/lagrangian_algebra.wdiag");
 
@@ -131,14 +131,11 @@ fn lean_checks_every_derivation() {
         eprintln!("skipped: {why}");
         return;
     }
-    let dir = std::env::temp_dir().join(format!("weyl-diagram-{}", std::process::id()));
-    let report = run(
-        EXAMPLE,
-        &DiagramOptions {
-            emit: Some(dir.clone()),
-            ..options()
-        },
-    )
+    let mut modules = std::collections::BTreeMap::new();
+    let report = run_with_exports(EXAMPLE, options().limits, |file, source| {
+        assert!(modules.insert(file.to_owned(), source.to_owned()).is_none());
+        Ok(())
+    })
     .unwrap();
     let mut proved = 0;
     for (name, verdict, _, _) in &report.statements {
@@ -146,9 +143,7 @@ fn lean_checks_every_derivation() {
             Verdict::Proved { axioms, .. } => {
                 proved += 1;
                 assert!(
-                    axioms.iter().all(
-                        |a| ["propext", "Classical.choice", "Quot.sound"].contains(&a.as_str())
-                    ),
+                    axioms.iter().all(|a| STANDARD_AXIOMS.contains(&a.as_str())),
                     "{name}: {axioms:?}"
                 );
             }
@@ -157,6 +152,8 @@ fn lean_checks_every_derivation() {
         }
     }
     assert_eq!(proved, 5);
-    assert!(dir.join("diagram_inner_swap.lean").is_file());
-    let _ = std::fs::remove_dir_all(dir);
+    assert_eq!(modules.len(), proved);
+    let source = &modules["diagram_inner_swap.lean"];
+    assert!(source.contains("theorem diagram_inner_swap"));
+    assert!(source.contains("#print axioms diagram_inner_swap"));
 }

@@ -381,7 +381,10 @@ pub fn evaluate_claim(
             // The field has to hold the values of the cocycles.
             let n = cocycles
                 .iter()
-                .fold(group.exponent(), |n, (_, _, c)| num_integer::lcm(n, c.den));
+                .try_fold(group.exponent(), |n, (_, _, c)| {
+                    Cyclotomic::common_order(n, c.den)
+                })
+                .ok_or("invalid cocycle field order")?;
             // Every assignment of the quantified elements.
             let mut values = vec![0u32; claim.elements.len()];
             let mut witness = None;

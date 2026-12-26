@@ -1,4 +1,5 @@
 import WeylLib.DoubleFiber
+import WeylLib.ModularObstructions
 import Mathlib.Analysis.Complex.Polynomial.Basic
 import WeylLib.BoundaryDisk
 
@@ -44,6 +45,44 @@ def boundary : LagrangianAlgebra (DoubleRep G) := by
   exact DoubleRealization.fromRegular H ω c norm Quotient.out (transversal H)
     (regMaps (reg G)) (channels H ω c) inferInstance
 
+/-- On a subgroup channel the flux acts by conjugating its own label.
+The two cocycle factors coincide, including for nontrivial cocycles. -/
+theorem boundary_twist :
+    modular.twist.hom.app (boundary H ω c norm).X = 𝟙 _ := by
+  have fixed (X : LocalOp H) (hx : X ∈ channelSpace H ω) :
+      (DoubleModule.channels H ω c).twist X = X := by
+    induction hx using Submodule.span_induction with
+    | zero => exact map_zero _
+    | add _ _ _ _ ha hb => rw [map_add,ha,hb]
+    | smul _ _ _ ha => rw [map_smul,ha]
+    | mem _ hx =>
+      obtain ⟨⟨x,g⟩,rfl⟩ := hx
+      dsimp only
+      have hg : flux H (source x.val g) (channel H ω x g) = channel H ω x g := by
+        rw [flux_channel H ω c,ite_eq_left rfl]
+      have hx : channel H ω x g ∈ channelSpace H ω := Submodule.subset_span ⟨(x,g),rfl⟩
+      rw [DoubleModule.twist_grade (DoubleModule.channels H ω c) _ hx hg]
+      change rightAction H (source x.val g) (channel H ω x g) = _
+      rw [right_channel H ω c,show g * source x.val g = x.val*g by simp [source,mul_assoc],
+        channel_shift H ω c]
+      simp [phase,source]
+  change modular.twist.hom.app (ofSpace (DoubleModule.channels H ω c)) = 𝟙 _
+  apply hom_ext
+  intro x
+  rw [twist_formula, lin_id]
+  apply Subtype.ext
+  have eq := fixed x.val x.property
+  simp only [DoubleModule.twist, LinearMap.sum_apply] at eq ⊢
+  erw [Submodule.coe_sum]
+  exact eq
+
+/-- Only bosons can occur in a subgroup boundary of the untwisted double. -/
+theorem boundary_spin (t : Fin (modular (G := G)).rank → ℂ)
+    (spins : ∀ i, modular.twist.hom.app ((modular (G := G)).representative i) = t i • 𝟙 _)
+    (i : Fin (modular (G := G)).rank) (nonzero : (boundary H ω c norm).multiplicity i ≠ 0) :
+    t i = 1 :=
+  (boundary H ω c norm).spin_of_multiplicity (boundary_twist H ω c norm) t spins i nonzero
+
 def character (X : DoubleRep G) (a t : G) :=
   LinearMap.trace ℂ X.carrier ((X.data.act t).comp (X.data.grade a))
 
@@ -77,6 +116,115 @@ theorem character_formula [DecidablePred (· ∈ H)] (a t : G) :
   ext w z
   rw [LinearMap.toMatrix_apply,col]
   exact congrFun (B.repr_sum_self (fun w => channelMatrix H ω rep a t w z)) w
+
+section CharacterTest
+open CategoryTheory.Limits
+
+local notation "M" => (modular (G := G))
+
+/-- Expand a Lagrangian algebra in the actual simple characters using the
+trace of the channel projectors and Schur's lemma. -/
+theorem character_expansion (A : LagrangianAlgebra (DoubleRep G)) (a t : G) :
+    character A.X a t = ∑ i, (A.multiplicity i : ℂ) * character ((M).representative i) a t := by
+  classical
+  let b := A.resolution
+  let R j := (M).representative (b.label j)
+  have count (i : Fin (M).rank) :
+      (A.multiplicity i : ℂ) = ∑ j, if i = b.label j then (1 : ℂ) else 0 := by
+    unfold LagrangianAlgebra.multiplicity
+    rw [(Linear.homCongr ℂ (Iso.refl _) b.basis).finrank_eq,
+      (FusionCategory.toSum _ _).finrank_eq, Module.finrank_pi_fintype, Nat.cast_sum]
+    apply Finset.sum_congr rfl
+    intro j _
+    have := (M).simple i
+    have := (M).simple (b.label j)
+    by_cases h : i = b.label j
+    · rw [ite_eq_left h,h,finrank_endomorphism_simple_eq_one ℂ _,Nat.cast_one]
+    · rw [ite_eq_right h,finrank_hom_simple_simple_eq_zero_of_not_iso ℂ
+        (fun e => h ((M).distinct _ _ ⟨e⟩)),Nat.cast_zero]
+  simp only [count, Finset.sum_mul,ite_mul,one_mul,zero_mul]
+  rw [Finset.sum_comm]
+  simp only [Finset.sum_ite_eq',Finset.mem_univ,ite_true]
+  let op (X : DoubleRep G) := (X.data.act t).comp (X.data.grade a)
+  have total := congrArg (fun f => (linMap f).comp (op A.X)) (LagrangianAlgebra.channel_sum b)
+  rw [map_sum] at total
+  have dist : (∑ x, linMap (LagrangianAlgebra.channel b x)).comp (op A.X) =
+      ∑ x, (linMap (LagrangianAlgebra.channel b x)).comp (op A.X) := by
+    ext y
+    simp [LinearMap.sum_apply]
+  change LinearMap.trace ℂ A.X.carrier ((linMap (𝟙 A.X)).comp (op A.X)) = _
+  rw [← total, dist, map_sum]
+  apply Finset.sum_congr rfl
+  intro j _
+  let p : A.X ⟶ R j := b.basis.hom ≫ biproduct.π R j
+  let q : R j ⟶ A.X := biproduct.ι R j ≫ b.basis.inv
+  have pq : q ≫ p = 𝟙 _ := by
+    unfold p q
+    rw [Category.assoc,b.basis.inv_hom_id_assoc,biproduct.ι_π_self]
+  have sq : (lin p).comp (op A.X) = (op (R j)).comp (lin p) := by
+    ext x
+    simp [op,p.property.1,p.property.2]
+  have ch : LagrangianAlgebra.channel b j = p ≫ q := (Category.assoc _ _ _).symm
+  rw [ch]
+  change LinearMap.trace ℂ _ ((lin q).comp ((lin p).comp (op A.X))) = _
+  rw [sq,LinearMap.trace_comp_comm',LinearMap.comp_assoc]
+  change LinearMap.trace ℂ _ ((op (R j)).comp (lin (q ≫ p))) = _
+  rw [pq]
+  rfl
+
+include c norm cosets in
+/-- Summing the formula over translated transversals gives the denominator-free
+fixed-point sum used by `ModularCheck.DoubleTable.absorbs`. -/
+theorem fixed_point_sum [DecidablePred (· ∈ H)] (a t : G) :
+    (Fintype.card H : ℂ) * character (boundary H ω c norm).X a t =
+    ∑ x : G, inducedValue H ω (source a x) (source t x) := by
+  let e := Equiv.ofBijective (fun p : R × H => rep p.1 * p.2.val) cosets
+  rw [← Equiv.sum_comp e, Fintype.sum_prod_type, Finset.sum_comm]
+  have shift (h : H) : Function.Bijective (fun p : R × H => rep p.1 * h.val * p.2.val) := by
+    let f := (Equiv.refl R).prodCongr (Equiv.mulLeft h)
+    simpa [f,Function.comp_def,mul_assoc] using cosets.comp f.bijective
+  have eq (h : H) : ∑ r, inducedValue H ω (source a (e (r,h))) (source t (e (r,h))) =
+      character (boundary H ω c norm).X a t :=
+    (character_formula H ω c (fun r => rep r * h.val) (shift h) a t).symm
+  simp only [eq,Finset.sum_const,Finset.card_univ,nsmul_eq_mul]
+
+include c norm cosets in
+/-- Given orthogonality on commuting pairs and the fixed-point test, the
+constructed algebra has exactly the candidate multiplicities. This uses
+the simple characters of `DoubleRep G`; identification of an input character
+table with those characters is a separate hypothesis at the point of use. -/
+theorem boundary_multiplicity [DecidablePred (· ∈ H)]
+    (v : Fin (M).rank → ℕ)
+    (pairs : Finset (G × G)) (comm : ∀ p ∈ pairs, Commute p.1 p.2)
+    (orthogonal : ∀ i j : Fin (M).rank, ∑ p ∈ pairs,
+      character ((M).representative i) p.1 p.2⁻¹ * character ((M).representative j) p.1 p.2 =
+        if i = j then (Fintype.card G : ℂ) else 0)
+    (absorbs : ∀ a t : G, Commute a t →
+      (Fintype.card H : ℂ) * ∑ i, (v i : ℂ) * character ((M).representative i) a t =
+        ∑ x : G, inducedValue H ω (source a x) (source t x)) :
+    (boundary H ω c norm).multiplicity = v := by
+  let A := boundary H ω c norm
+  funext i
+  let χ (j : Fin (M).rank) (p : G × G) := character ((M).representative j) p.1 p.2
+  let w (p : G × G) := character ((M).representative i) p.1 p.2⁻¹
+  have extract (u : Fin (M).rank → ℕ) :
+      ∑ p ∈ pairs, w p * ∑ j, (u j : ℂ) * χ j p = u i * (Fintype.card G : ℂ) := by
+    simp only [Finset.mul_sum,mul_left_comm (w _)]
+    rw [Finset.sum_comm]
+    simp only [← Finset.mul_sum, w, χ, orthogonal, mul_ite, mul_zero, Finset.sum_ite_eq,
+      Finset.mem_univ, ite_true]
+  apply Nat.cast_injective (R := ℂ)
+  apply mul_right_cancel₀ (show (Fintype.card G : ℂ) ≠ 0 by exact_mod_cast Fintype.card_ne_zero)
+  rw [← extract A.multiplicity, ← extract v]
+  apply Finset.sum_congr rfl
+  intro p hp
+  unfold χ
+  rw [← character_expansion]
+  apply congrArg (w p * ·)
+  apply mul_left_cancel₀ (show (Fintype.card H : ℂ) ≠ 0 by exact_mod_cast Fintype.card_ne_zero)
+  exact (fixed_point_sum H ω c norm rep cosets p.1 p.2).trans (absorbs _ _ (comm p hp)).symm
+
+end CharacterTest
 
 open BoundaryLattice WeylLib WeylLib.Ribbon
 
