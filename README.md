@@ -408,7 +408,7 @@ check must confirm equivalence, and the candidate must fit within the input's
 template and factor cost. Otherwise the input is retained. The JSON report
 records the verification result and rewrite steps under `pipeline.rewrites`,
 keyed by expansion name or `model` for a model without an expansion.
-`dump-ir --emit sir` and the independent ED oracle use the direct HIR lowering.
+`dump-ir --emit sir` and the Pauli ED oracle (`oracle.ed`) use the direct HIR lowering; `oracle.double` reads the shared `sir.cylinder` and finite-ring submissions.
 
 `weylc run FILE --order N` limits both cluster and SW expansions. If a comparison
 requests a higher order than the expansion reached, agreement on the computed prefix
@@ -632,9 +632,11 @@ name, with the unperturbed energy separate from the corrections.
 
 ### Lattice SW
 
-For lattice SW, the expansion checks the connected supports and compares
-subcluster subtraction with a direct sum using embedding multiplicities.
-The session budget covers cluster planning, expansion and these checks.
+For lattice SW, the expansion runs a derivation self-check (`series.self_check`)
+on connected supports and subcluster subtraction, and `oracle.sw_spectrum` runs an
+independent finite-patch lattice assembly check in `weyl-oracle` (reporting
+`Unsupported` rather than a synthetic pass on unsupported shapes). The session
+budget covers cluster planning, expansion and these checks.
 If time or memory runs out before verification finishes, the run reports a
 resource error. A completed finite cluster alone cannot certify a lattice order.
 Both sums use the same finite cluster operators. The spectrum oracle records
@@ -836,19 +838,19 @@ one certificate, excluding the Rust search. Cache hits will be faster.
 | Path | Contents |
 | --- | --- |
 | `crates/weyl-syntax` | Lexer, lossless parser, formatter, diagnostics |
-| `crates/weyl-types` | The type system: operator types, error tags, typing rules, symmetry |
-| `crates/weyl-sir` | Typed declarations, unit cells, lattices, symbolic models and parameter polynomials |
+| `crates/weyl-types` | The type system: operator types, error tags, typing rules, symmetry, anomaly pullback |
+| `crates/weyl-sir` | Typed declarations, unit cells, lattices, symbolic models (including `CylinderModel`), derivation plans and parameter polynomials |
 | `crates/weyl-models` | Exact model readers and modular orders |
 | `crates/weyl-hir` | Elaboration from syntax to typed IR, and lowering to the symbolic IR |
 | `crates/weyl-core`, `crates/weyl-symtft` | The core calculus, and the fusion-category data and checks it reads; their exact conclusions list what Lean has checked and what is open |
 | `crates/weyl-canonical` | Exact normal forms: Pauli, Majorana, fermion and boson algebras, and their coefficient fields |
 | `crates/weyl-group` | Finite groups, characters, point groups, abelian anyon data, the stabilizer formalism |
-| `crates/weyl-topo` | Quantum doubles, fusion categories, group cohomology, ribbon equations and boundaries, tensor networks |
+| `crates/weyl-topo` | Quantum doubles, fusion categories, group cohomology, ribbon equations and boundaries, tensor networks, Lean-free lift witness search |
 | `crates/weyl-rep` | Group actions on modes, irreducible decompositions, little groups |
-| `crates/weyl-num` | Rationals, finite fields, cyclotomic numbers, univariate roots |
+| `crates/weyl-num` | Rationals, finite fields, cyclotomic numbers, univariate roots, shared Jacobi eigensolver |
 | `crates/weyl-cas`, `crates/weyl-series`, `crates/weyl-egraph` | Term streams, perturbative expansions, verified rewriting |
 | `crates/weyl-tir` | Numerical kernel representations and evaluation |
-| `crates/weyl-oracle` | Independent references: free fermions, exact diagonalization, spectra |
+| `crates/weyl-oracle` | Independent references: free fermions, exact diagonalization, spectra, lattice SW assembly and quantum-double checks |
 | `crates/weyl-lean`, `lean/` | Translation to Lean 4 and the supporting Lean library |
 | `crates/weyl-mcp`, `crates/weyl-ffi` | Scheduling sandbox and foreign interfaces |
 | `crates/weylc` | The `weylc` command-line driver |
@@ -866,8 +868,11 @@ $ cargo run -p xtask -- check-layers
 $ cargo run -p xtask -- bench-gate
 ```
 
-`check-layers` enforces the dependency order between crates, including that
-`weyl-oracle` never depends on the code it referees. The runtime dependencies
+`check-layers` enforces the seven-layer dependency order between crates, including
+that `weyl-oracle` (normal and dev dependencies) never depends on `weyl-cas`,
+`weyl-series`, `weyl-egraph`, or `weyl-symtft`; `weyl-mcp` is independent of
+`weyl-hir`; `weyl-symtft` is independent of `weyl-sir`; `weyl_sir::hir` is
+confined to `weyl-sir`, `weyl-hir`, and `weyl-models`; and the runtime dependencies
 of `weyl-series`, `weyl-oracle` and `weyl-egraph` exclude `weyl-topo`. `bench-gate` compares kernel
 benchmarks with `benches/baseline.json`. Use `--update` to rewrite the baseline
 or `--against REF` to measure both revisions in both orders. Each round uses
