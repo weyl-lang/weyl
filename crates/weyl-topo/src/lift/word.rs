@@ -25,10 +25,18 @@ const MAX_AUTOMORPHISMS: usize = 1024;
 const MAX_WORD_IMAGES: usize = 4096;
 
 /// One automorphism for every nontrivial permutation of the simple objects that group
-/// automorphisms induce, among the first [`MAX_AUTOMORPHISMS`].
+/// automorphisms induce. Exceeding [`MAX_AUTOMORPHISMS`] skips the whole list.
 pub fn relabellings(d: &DoubleCharacters, rows: &[RibbonElement]) -> Search<Vec<Step>> {
+    relabellings_with_limit(d, rows, MAX_AUTOMORPHISMS)
+}
+
+fn relabellings_with_limit(
+    d: &DoubleCharacters,
+    rows: &[RibbonElement],
+    limit: usize,
+) -> Search<Vec<Step>> {
     let mut steps: Vec<Step> = Vec::new();
-    let maps = match automorphisms(&d.group, MAX_AUTOMORPHISMS, |_, _, _, _| true) {
+    let maps = match automorphisms(&d.group, limit, |_, _, _, _| true) {
         Search::Skipped(r) => return Search::Skipped(r),
         Search::Found(m) => m,
         Search::Exhausted => return Search::Exhausted,
@@ -75,13 +83,23 @@ pub struct Lift {
     pub word: Vec<usize>,
 }
 
-/// A shortest word in group automorphisms, partial Fourier transforms and cocycle twists
-/// that induces `p`. `Exhausted` says only that the bounded search found no such word.
+/// A shortest word inducing `p` among available generators. If relabellings exceed
+/// the limit, try Fourier transforms and twists alone and report an incomplete miss.
 pub fn discover(
     c: &ModularCategory,
     d: &DoubleCharacters,
     chars: &[RibbonElement],
     p: &[usize],
+) -> Search<Lift> {
+    discover_with_limit(c, d, chars, p, MAX_AUTOMORPHISMS)
+}
+
+fn discover_with_limit(
+    c: &ModularCategory,
+    d: &DoubleCharacters,
+    chars: &[RibbonElement],
+    p: &[usize],
+    limit: usize,
 ) -> Search<Lift> {
     if chars.len() != d.n_anyons() || !super::is_permutation(p, chars.len()) {
         return Search::Exhausted;
@@ -116,15 +134,18 @@ pub fn discover(
     if generators.is_empty() {
         return Search::Exhausted;
     }
-    match relabellings(d, chars) {
-        Search::Found(m) => generators.extend(m),
-        Search::Skipped(r) => return Search::Skipped(r),
-        Search::Exhausted => {}
-    }
+    let skipped = match relabellings_with_limit(d, chars, limit) {
+        Search::Found(m) => {
+            generators.extend(m);
+            None
+        }
+        Search::Skipped(r) => Some(r),
+        Search::Exhausted => None,
+    };
     let word = match shortest_word(&generators, p) {
         Search::Found(w) => w,
         Search::Skipped(r) => return Search::Skipped(r),
-        Search::Exhausted => return Search::Exhausted,
+        Search::Exhausted => return Search::missing(skipped),
     };
     let mut used = word.clone();
     used.sort_unstable();
@@ -169,4 +190,31 @@ fn shortest_word(generators: &[Step], p: &[usize]) -> Search<Vec<usize>> {
         }
     }
     Search::missing(limit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::condensation::ModularOrigin;
+
+    #[test]
+    fn skipped_relabellings_still_allow_fourier_words() {
+        let c = ModularCategory::from_quantum_double(FinGroup::symmetric(3)).unwrap();
+        let ModularOrigin::Double(d) = &c.origin else {
+            unreachable!()
+        };
+        let chars = d.creating_rows();
+        let mut p = partial::splittings(&d.group, d.n)[0]
+            .image(d, &chars)
+            .unwrap();
+        let Search::Found(lift) = discover_with_limit(&c, d, &chars, &p, 1) else {
+            panic!("missing Fourier lift")
+        };
+        assert!(matches!(lift.steps[0].change, Change::Fourier(_)));
+        p.swap(0, 1);
+        assert!(matches!(
+            discover_with_limit(&c, d, &chars, &p, 1),
+            Search::Skipped(SkipReason::AutomorphismLimit(1))
+        ));
+    }
 }

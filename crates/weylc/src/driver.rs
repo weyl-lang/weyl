@@ -115,7 +115,7 @@ const SCALING_CHECK: &str = "weyl_checked_scaling_limit";
 fn verify_scaling(model: &str, theorem: &str) -> weyl_hir::KernelOutcome {
     use weyl_hir::KernelOutcome;
     let Some(source) = scaling_check_source(model, theorem) else {
-        return KernelOutcome::Refuted("invalid scaling citation".into());
+        return KernelOutcome::NotRun("invalid scaling citation".into());
     };
     let project = weyl_lean::lean::LeanProject::discover();
     if let Some(reason) = project.unavailable() {
@@ -126,17 +126,52 @@ fn verify_scaling(model: &str, theorem: &str) -> weyl_hir::KernelOutcome {
         Ok(output) => output,
         Err(reason) => return KernelOutcome::NotRun(reason),
     };
-    let Some(reason) = weyl_lean::lean::audit_error(&output, &names, &[]) else {
+    scaling_outcome(&source, &output, &names)
+}
+
+fn scaling_outcome(
+    source: &str,
+    output: &weyl_lean::lean::LeanOutput,
+    names: &[String],
+) -> weyl_hir::KernelOutcome {
+    use weyl_hir::KernelOutcome;
+    let Some(reason) = weyl_lean::lean::audit_error(output, names, &[]) else {
         return KernelOutcome::Proved;
     };
     // A failed import, missing report or resource limit says nothing about the citation.
+    if output.errors().any(|error| {
+        let text = error.text.to_ascii_lowercase();
+        [
+            "timeout",
+            "heartbeats",
+            "recursion",
+            "memory",
+            "stack",
+            "interrupt",
+            "killed",
+        ]
+        .iter()
+        .any(|term| text.contains(term))
+    }) {
+        return KernelOutcome::NotRun(reason);
+    }
     let rejected = if let Some(error) = output.errors().next() {
-        source
-            .lines()
-            .nth(error.line.saturating_sub(1) as usize)
+        let text = error.text.to_ascii_lowercase();
+        error
+            .line
+            .checked_sub(1)
+            .and_then(|index| source.lines().nth(index as usize))
             .is_some_and(|line| line.starts_with("theorem "))
-            && !error.text.contains("timeout")
-            && !error.text.contains("heartbeats")
+            && [
+                "type mismatch",
+                "unknown identifier",
+                "unknown constant",
+                "unsolved goals",
+                "failed to synthesize",
+                "proof mismatch",
+            ]
+            .iter()
+            .any(|term| text.contains(term))
     } else {
         output.success
             && output
@@ -702,6 +737,12 @@ impl CompileSession {
         let declared = weyl_hir::elaborate::declarations(&parsed.syntax(), self.file_id).module;
         let mut exact = crate::exact::analyze_module(&declared, &module);
         diagnostics.extend(elab_diagnostics);
+        for (target, reason) in &artifacts.refuted_scaling {
+            diagnostics.push(Diagnostic::error(
+                weyl_syntax::DiagCode::E0520,
+                format!("Lean rejected scaling theorem `{target}`: {reason}"),
+            ));
+        }
         for (target, reason) in &artifacts.open_lean_obligations {
             diagnostics.push(Diagnostic::warning(
                 weyl_syntax::DiagCode::E0520,
@@ -728,7 +769,14 @@ impl CompileSession {
                         None => Ok(()),
                     });
             if let Err(reason) = supported {
-                diagnostics.push(Diagnostic::error(weyl_syntax::DiagCode::E0412, reason));
+                let mut diagnostic = Diagnostic::error(weyl_syntax::DiagCode::E0412, reason);
+                if let Some(span) = module.items.iter().find_map(|(id, item)| match item {
+                    weyl_hir::Item::Expand(_) => module.spans.items.get(&id),
+                    _ => None,
+                }) {
+                    diagnostic = diagnostic.with_primary_label(*span, "double cylinder expansion");
+                }
+                diagnostics.push(diagnostic);
             }
         }
         let mut symtft = weyl_symtft::SymTftFindings::default();
@@ -995,7 +1043,7 @@ impl CompileSession {
 
     /// The pipeline as one run of a session: `run_id` labels its telemetry, and
     /// `sir` replaces the lowered templates by a rewrite the trusted checker has accepted
-    /// as the same operator. (The ED oracle lowers its own copy from the HIR regardless.)
+    /// as the same operator. `oracle.double` reads the shared `sir.cylinder`.
     pub fn run_pipeline_as(
         &self,
         run_id: &str,
@@ -1202,6 +1250,66 @@ mod incremental_tests {
                 .any(|d| d.code == weyl_syntax::DiagCode::E0520
                     && d.message == "Lean verification did not run for `IsingLimit`: no lake")
         );
+    }
+
+    #[test]
+    fn refuted_scaling_rejects_the_program() {
+        let session = CompileSession::from_source(
+            "refuted.weyl",
+            "given M : lattice model from Critical.Ising\ndefine C ≔ scaling_limit of M by theorem IsingLimit\n",
+        );
+        let parsed = session.parse();
+        let host = weyl_hir::Host {
+            verify_scaling: Some(|_, _| weyl_hir::KernelOutcome::Refuted("type mismatch".into())),
+            ..HOST
+        };
+        let elab = elaborate_with_host(&parsed.syntax(), session.file_id, host);
+        let checked = session.finish_check(&parsed, elab);
+        assert!(checked.diagnostics.iter().any(|d| d.is_error()
+            && d.code == weyl_syntax::DiagCode::E0520
+            && d.message == "Lean rejected scaling theorem `IsingLimit`: type mismatch"));
+    }
+
+    #[test]
+    fn scaling_only_refutes_proof_errors_on_the_theorem_line() {
+        use weyl_hir::KernelOutcome;
+        use weyl_lean::lean::{LeanMessage, LeanOutput, Severity};
+        let classify = |line, text: &str| {
+            scaling_outcome(
+                "import M\ntheorem t : T := p",
+                &LeanOutput {
+                    success: false,
+                    messages: vec![LeanMessage {
+                        line,
+                        text: text.into(),
+                        severity: Severity::Error,
+                    }],
+                },
+                &[SCALING_CHECK.into()],
+            )
+        };
+        for resource in [
+            "Timeout",
+            "HEARTBEATS",
+            "Recursion",
+            "Memory",
+            "Stack",
+            "Interrupt",
+            "Killed",
+        ] {
+            assert!(matches!(
+                classify(2, &format!("type mismatch: {resource}")),
+                KernelOutcome::NotRun(_)
+            ));
+        }
+        assert!(matches!(
+            classify(1, "type mismatch"),
+            KernelOutcome::NotRun(_)
+        ));
+        assert!(matches!(
+            classify(2, "type mismatch"),
+            KernelOutcome::Refuted(_)
+        ));
     }
 
     /// `check_incremental` agrees with `check` on every revision, and a comment-only edit

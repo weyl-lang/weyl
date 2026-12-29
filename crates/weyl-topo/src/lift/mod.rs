@@ -25,6 +25,20 @@ pub enum SkipReason {
     StabilizerLimit(usize),
     Other(String),
 }
+
+impl std::fmt::Display for SkipReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AutomorphismLimit(n) => write!(f, "automorphism limit of {n} exceeded"),
+            Self::CocycleLimit(n) => write!(f, "cocycle class limit of {n} exceeded"),
+            Self::RootExtensionUnsupported { step } => {
+                write!(f, "unsupported root extension of step {step}")
+            }
+            Self::StabilizerLimit(n) => write!(f, "stabilizer search limit of {n} exceeded"),
+            Self::Other(reason) => f.write_str(reason),
+        }
+    }
+}
 /// Only Found carries evidence. In particular Exhausted is local to a family.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Search<W> {

@@ -107,6 +107,10 @@ fn read(elab: &mut Elaborator) -> Result<DoubleBoundary, String> {
         return Err("doubleCylinder takes a group and an integer gap".into());
     };
     let group = FinGroup::named(&g.spelled()).ok_or("unknown finite group")?;
+    // Bound subgroup enumeration before resolving the boundary.
+    if group.order > 32 {
+        return Err("cylinder basis supports groups of order at most 32".into());
+    }
     let j = j
         .integer()
         .and_then(|n| u32::try_from(n).ok())

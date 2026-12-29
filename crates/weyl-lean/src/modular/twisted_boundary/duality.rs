@@ -126,7 +126,9 @@ pub(super) fn append<P: Emit>(
         source.insert_str(0, P::DUALITY);
     }
     for ((i, p), result) in open.into_iter().zip(results) {
-        let Search::Found(w) = result else { continue };
+        let Some(w) = facts.witness_from_search(i, result) else {
+            continue;
+        };
         write(w, d, p, i, source);
         names.push(format!("Duality{i}.braidedLift"));
         names.push(format!("Duality{i}.onSimples"));

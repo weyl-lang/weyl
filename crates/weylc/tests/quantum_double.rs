@@ -227,6 +227,23 @@ fn nonnormal_raw_three_cell_control() {
 }
 
 #[test]
+fn cylinder_rejects_large_groups_before_enumerating_subgroups() {
+    let source = include_str!("../../../examples/ds3_boundary_pcut.weyl")
+        .replace("S₃, 2", "Z2×Z2×Z2×Z2×Z2×Z2×Z2×Z2, 2");
+    let checked = weylc::CompileSession::from_source("large.weyl", source).check();
+    assert!(
+        checked.diagnostics.iter().any(|d| d.is_error()
+            && d.code == weyl_syntax::DiagCode::E0412
+            && d.message.contains("order at most 32")
+            && d.labels
+                .iter()
+                .any(|l| l.primary && l.span.start < l.span.end)),
+        "{:?}",
+        checked.diagnostics
+    );
+}
+
+#[test]
 fn cylinder_backend_limits_are_checked_before_execution() {
     let src = include_str!("../../../examples/ds3_boundary_pcut.weyl");
     for (from, to) in [
@@ -246,10 +263,11 @@ fn cylinder_backend_limits_are_checked_before_execution() {
         );
         let checked = weylc::CompileSession::from_source("limits.weyl", source).check();
         assert!(
-            checked
-                .diagnostics
-                .iter()
-                .any(|d| d.is_error() && d.code == weyl_syntax::DiagCode::E0412),
+            checked.diagnostics.iter().any(|d| d.is_error()
+                && d.code == weyl_syntax::DiagCode::E0412
+                && d.labels
+                    .iter()
+                    .any(|l| l.primary && l.span.start < l.span.end)),
             "{to}"
         );
     }

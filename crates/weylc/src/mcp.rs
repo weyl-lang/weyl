@@ -60,6 +60,7 @@ pub struct McpSession {
     files: std::collections::BTreeMap<String, McpSession>,
     entries: Vec<ReplayEntry>,
     compile: CompileSession,
+    check_warnings: Vec<Diagnostic>,
     previous: Option<PipelineReport>,
     query_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     source: String,
@@ -407,6 +408,11 @@ impl McpSession {
             files: Default::default(),
             entries: Vec::new(),
             graph_id: format!("{stem}@{}", &source_sha256[..6]),
+            check_warnings: checked
+                .diagnostics
+                .into_iter()
+                .filter(|d| d.severity == weyl_syntax::Severity::Warning)
+                .collect(),
             compile,
             previous: None,
             query_busy: Default::default(),
@@ -652,7 +658,10 @@ impl McpSession {
             &action.targets,
             self.previous.as_ref(),
         );
-        let result = result_document(&run_id, &outcome, format);
+        let mut result = result_document(&run_id, &outcome, format);
+        if !self.check_warnings.is_empty() {
+            result["warnings"] = json!(self.check_warnings);
+        }
         let (telemetry, graph) = match outcome {
             Ok(mut report) => {
                 let data = (
@@ -895,6 +904,9 @@ impl McpSession {
                     "verdicts": self.find_run(&Value::Null)?.map(|r| r.result["verdicts"].clone()),
                     "rewrites_accepted": self.rewrites_accepted,"rule_library":self.rules,
                 });
+                if !self.check_warnings.is_empty() {
+                    doc["warnings"] = json!(self.check_warnings);
+                }
                 if args.get("templates").and_then(Value::as_bool) == Some(true) {
                     doc["sir"] = serde_json::to_value(&self.sir).map_err(|e| e.to_string())?;
                 }

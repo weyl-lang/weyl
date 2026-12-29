@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use weyl_num::{Cyclotomic, Rational, cyclotomic_polynomial};
 use weyl_topo::condensation::{CyclicCoordinates, ModularCategory, ModularClaim};
+use weyl_topo::lift::{Search, SkipReason};
 use weyl_topo::modular::{ModularData, verlinde_projection};
 
 /// Extra conclusions established by a categorical construction. Base modular
@@ -44,7 +45,10 @@ struct Obligation {
 }
 
 #[derive(Debug, Default)]
-pub struct Obligations(Vec<Obligation>);
+pub struct Obligations {
+    declarations: Vec<Obligation>,
+    skipped: Vec<(usize, SkipReason)>,
+}
 
 /// The presentation and indices determine the expected type independently of
 /// the declaration being audited. No emitter supplies a proposition string.
@@ -192,6 +196,17 @@ fn required_proposition(fact: Fact, context: Context, i: usize) -> String {
 }
 
 impl Obligations {
+    fn witness_from_search<T>(&mut self, claim: usize, search: Search<T>) -> Option<T> {
+        match search {
+            Search::Found(witness) => Some(witness),
+            Search::Exhausted => None,
+            Search::Skipped(reason) => {
+                self.skipped.push((claim, reason));
+                None
+            }
+        }
+    }
+
     fn certify(
         &mut self,
         source: &mut String,
@@ -226,7 +241,7 @@ impl Obligations {
                 };
                 writeln!(source, "{scope}example : {expected} := {theorem}").unwrap();
             }
-            self.0.push(Obligation {
+            self.declarations.push(Obligation {
                 claim: (i, fact),
                 theorem: theorem.to_owned(),
             });
@@ -267,7 +282,7 @@ impl Obligations {
         }
     }
     pub fn iter(&self) -> impl Iterator<Item = &(usize, Fact)> {
-        self.0.iter().map(|o| &o.claim)
+        self.declarations.iter().map(|o| &o.claim)
     }
 
     pub fn contains(&self, claim: &(usize, Fact)) -> bool {
@@ -275,7 +290,7 @@ impl Obligations {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.declarations.is_empty()
     }
 }
 
@@ -288,7 +303,7 @@ pub struct Certificate {
 
 impl Certificate {
     fn witness(source: String, names: Vec<String>, facts: Obligations) -> Result<Self, String> {
-        for obligation in &facts.0 {
+        for obligation in &facts.declarations {
             if !names.contains(&obligation.theorem) {
                 return Err(format!(
                     "unaudited theorem {} for {:?}",
@@ -942,15 +957,17 @@ fn process_constructions(
     offset: usize,
 ) -> Result<Vec<weyl_core::LeanCheck>, Failure> {
     let mut facts = vec![BTreeSet::new(); claims.len()];
+    let mut skipped = Vec::new();
     let files = constructions(category, claims, witnesses).map_err(Failure::NotRun);
     let result = files.and_then(|files| {
         for mut file in files {
+            skipped.append(&mut file.facts.skipped);
             if let Destination::Kernel(project) = destination {
                 verify_file(project, &file)?;
             }
             file.record(&mut facts)?;
             if let Destination::Export(out) = destination {
-                for obligation in &mut file.facts.0 {
+                for obligation in &mut file.facts.declarations {
                     obligation.claim.0 += offset;
                 }
                 out.push(file);
@@ -964,6 +981,7 @@ fn process_constructions(
             partial
                 .open
                 .push(format!("categorical proof incomplete: {reason}"));
+            report_skips(std::slice::from_mut(&mut partial), skipped);
             return Ok(vec![partial]);
         }
         Err(Failure::NotRun(_)) if claims.len() > 1 => {
@@ -980,11 +998,23 @@ fn process_constructions(
         }
         _ => result?,
     }
-    Ok(claims
+    let mut checks: Vec<_> = claims
         .iter()
         .zip(facts)
         .map(|(claim, verified)| report::checked(category, claim, &verified))
-        .collect())
+        .collect();
+    report_skips(&mut checks, skipped);
+    Ok(checks)
+}
+
+fn report_skips(checks: &mut [weyl_core::LeanCheck], skipped: Vec<(usize, SkipReason)>) {
+    for (i, reason) in skipped {
+        if !checks[i].open.is_empty() {
+            checks[i]
+                .open
+                .push(format!("symmetry search skipped: {reason}"));
+        }
+    }
 }
 
 /// The finite data file. See [`certificates`] for the additional categorical witnesses.
@@ -1240,6 +1270,37 @@ mod tests {
     use super::{Failure, ModularCategory, Table, work_limit};
     use weyl_group::FinGroup;
     use weyl_topo::{FusionData, modular};
+
+    #[test]
+    fn skipped_search_only_explains_open_claims() {
+        use super::{Fact, ModularClaim, Obligations, Search, SkipReason, report, report_skips};
+        let category = ModularCategory::from_twisted_double(FinGroup::cyclic(2), &[1]).unwrap();
+        let claim = ModularClaim::Symmetry(vec![0, 1, 2, 3]);
+        let mut facts = Obligations::default();
+        for i in 0..2 {
+            facts.witness_from_search::<()>(
+                i,
+                Search::Skipped(SkipReason::AutomorphismLimit(10 + i)),
+            );
+        }
+        let mut checks = [
+            report::checked(&category, &claim, &[Fact::Traces].into()),
+            report::checked(
+                &category,
+                &claim,
+                &[Fact::Traces, Fact::Lift, Fact::Transport].into(),
+            ),
+        ];
+        report_skips(&mut checks, facts.skipped);
+        assert!(
+            checks[0]
+                .open
+                .iter()
+                .any(|s| s.contains("automorphism limit of 10"))
+        );
+        assert!(!checks[0].open.iter().any(|s| s.contains("11")));
+        assert!(checks[1].is_complete());
+    }
 
     #[test]
     fn modular_emitters_only_register_typed_obligations() {

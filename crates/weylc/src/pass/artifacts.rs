@@ -245,68 +245,95 @@ impl Artifacts {
 
     /// A fallback changes the plan, invalidating the snapshot for future reuse.
     pub fn invalidate(&mut self, stale: &BTreeSet<NodeId>) {
-        self.expansion_inputs.clear();
-        self.tir_kernels.invalidate(stale);
-        self.series.invalidate(stale);
-        self.double_rings.invalidate(stale);
-        self.estimates.invalidate(stale);
-        self.critical.invalidate(stale);
-        self.verdicts.invalidate(stale);
-        self.effective.invalidate(stale);
-        self.spin_manifolds.invalidate(stale);
-        self.spin_exchange.invalidate(stale);
-        self.sw_clusters.invalidate(stale);
-        self.symbolic_observables.invalidate(stale);
-        self.spin_waves.invalidate(stale);
-        self.mapping_errors.invalidate(stale);
-        self.observables.invalidate(stale);
-        self.spectral_errors.invalidate(stale);
-        self.data_comparisons.invalidate(stale);
-        self.inferences.invalidate(stale);
-        self.model_comparisons.invalidate(stale);
+        let Self {
+            tir_kernels,
+            series,
+            double_rings,
+            estimates,
+            critical,
+            verdicts,
+            effective,
+            spin_manifolds,
+            spin_exchange,
+            sw_clusters,
+            symbolic_observables,
+            spin_waves,
+            mapping_errors,
+            observables,
+            spectral_errors,
+            data_comparisons,
+            inferences,
+            model_comparisons,
+            expansion_inputs,
+            active_owner: _,
+        } = self;
+        expansion_inputs.clear();
+        tir_kernels.invalidate(stale);
+        series.invalidate(stale);
+        double_rings.invalidate(stale);
+        estimates.invalidate(stale);
+        critical.invalidate(stale);
+        verdicts.invalidate(stale);
+        effective.invalidate(stale);
+        spin_manifolds.invalidate(stale);
+        spin_exchange.invalidate(stale);
+        sw_clusters.invalidate(stale);
+        symbolic_observables.invalidate(stale);
+        spin_waves.invalidate(stale);
+        mapping_errors.invalidate(stale);
+        observables.invalidate(stale);
+        spectral_errors.invalidate(stale);
+        data_comparisons.invalidate(stale);
+        inferences.invalidate(stale);
+        model_comparisons.invalidate(stale);
     }
 
     /// Copy only rows produced by the validated expansion nodes. Downstream
     /// passes will recompute their outputs and coefficient coverage.
     pub fn reuse_expansions_from(&mut self, previous: &Self) {
+        let Self {
+            tir_kernels,
+            series,
+            double_rings,
+            estimates,
+            critical,
+            verdicts,
+            effective,
+            spin_manifolds,
+            spin_exchange,
+            sw_clusters,
+            symbolic_observables,
+            spin_waves,
+            mapping_errors,
+            observables,
+            spectral_errors,
+            data_comparisons,
+            inferences,
+            model_comparisons,
+            expansion_inputs: _,
+            active_owner: _,
+        } = self;
         let expansion = |id| previous.expansion_inputs.contains_key(&id);
-        self.tir_kernels
-            .clone_owned_from(&previous.tir_kernels, expansion);
-        self.series.clone_owned_from(&previous.series, expansion);
-        self.double_rings
-            .clone_owned_from(&previous.double_rings, expansion);
-        self.estimates
-            .clone_owned_from(&previous.estimates, expansion);
-        self.critical
-            .clone_owned_from(&previous.critical, expansion);
-        self.verdicts
-            .clone_owned_from(&previous.verdicts, expansion);
-        self.effective
-            .clone_owned_from(&previous.effective, expansion);
-        self.spin_manifolds
-            .clone_owned_from(&previous.spin_manifolds, expansion);
-        self.spin_exchange
-            .clone_owned_from(&previous.spin_exchange, expansion);
-        self.sw_clusters
-            .clone_owned_from(&previous.sw_clusters, expansion);
-        self.symbolic_observables
-            .clone_owned_from(&previous.symbolic_observables, expansion);
-        self.spin_waves
-            .clone_owned_from(&previous.spin_waves, expansion);
-        self.mapping_errors
-            .clone_owned_from(&previous.mapping_errors, expansion);
-        self.observables
-            .clone_owned_from(&previous.observables, expansion);
-        self.spectral_errors
-            .clone_owned_from(&previous.spectral_errors, expansion);
-        self.data_comparisons
-            .clone_owned_from(&previous.data_comparisons, expansion);
-        self.inferences
-            .clone_owned_from(&previous.inferences, expansion);
-        self.model_comparisons
-            .clone_owned_from(&previous.model_comparisons, expansion);
-        for series in &mut self.series {
-            series.coefficient_coverage.clear();
+        tir_kernels.clone_owned_from(&previous.tir_kernels, expansion);
+        series.clone_owned_from(&previous.series, expansion);
+        double_rings.clone_owned_from(&previous.double_rings, expansion);
+        estimates.clone_owned_from(&previous.estimates, expansion);
+        critical.clone_owned_from(&previous.critical, expansion);
+        verdicts.clone_owned_from(&previous.verdicts, expansion);
+        effective.clone_owned_from(&previous.effective, expansion);
+        spin_manifolds.clone_owned_from(&previous.spin_manifolds, expansion);
+        spin_exchange.clone_owned_from(&previous.spin_exchange, expansion);
+        sw_clusters.clone_owned_from(&previous.sw_clusters, expansion);
+        symbolic_observables.clone_owned_from(&previous.symbolic_observables, expansion);
+        spin_waves.clone_owned_from(&previous.spin_waves, expansion);
+        mapping_errors.clone_owned_from(&previous.mapping_errors, expansion);
+        observables.clone_owned_from(&previous.observables, expansion);
+        spectral_errors.clone_owned_from(&previous.spectral_errors, expansion);
+        data_comparisons.clone_owned_from(&previous.data_comparisons, expansion);
+        inferences.clone_owned_from(&previous.inferences, expansion);
+        model_comparisons.clone_owned_from(&previous.model_comparisons, expansion);
+        for row in series {
+            row.coefficient_coverage.clear();
         }
     }
 
@@ -418,7 +445,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn invalidation_tracks_rows_and_all_seven_maps() {
+    fn reuse_and_invalidation_track_owned_rows_and_maps() {
         let report = crate::CompileSession::from_source(
             "spin.weyl",
             include_str!("../../../../examples/spin_symbolic_sw.weyl"),
@@ -434,6 +461,7 @@ mod tests {
         for (id, key) in [(stale, "old"), (live, "live")] {
             outputs.set_owner(Some(id));
             outputs.push_verdict((key.into(), Verdict::Pass));
+            outputs.insert_double_rings(key.into(), vec![]);
             outputs.extend_spin_manifolds([(key.into(), report.spin_manifolds["M"].clone())]);
             outputs.insert_spin_exchange(
                 key.into(),
@@ -467,7 +495,10 @@ mod tests {
         assert_eq!(reused.verdicts[0].0, "old");
         assert_eq!(reused.sw_clusters.len(), 1);
         assert!(reused.sw_clusters.contains_key("old"));
+        assert_eq!(reused.double_rings.len(), 1);
+        assert!(reused.double_rings.contains_key("old"));
         reused.invalidate(&BTreeSet::from([stale]));
+        assert!(reused.double_rings.is_empty());
         assert!(reused.sw_clusters.is_empty());
         assert!(reused.verdicts.is_empty());
 
@@ -489,6 +520,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             outputs.spin_exchange.keys().map(SmolStr::as_str).collect(),
             outputs.sw_clusters.keys().map(SmolStr::as_str).collect(),
+            outputs.double_rings.keys().map(SmolStr::as_str).collect(),
             outputs
                 .symbolic_observables
                 .keys()

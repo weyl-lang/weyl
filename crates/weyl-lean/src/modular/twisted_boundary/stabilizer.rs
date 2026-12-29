@@ -1,7 +1,7 @@
 use super::Emit;
 use super::{Fact, ModularClaim, packed};
 use std::fmt::Write;
-use weyl_topo::lift::{Conflict, Search, refusal};
+use weyl_topo::lift::{Conflict, refusal};
 use weyl_topo::twisted_double::TwistedCharacters;
 /// Called after the lift search. A permutation without a complete set of refusals
 /// stays open, and so does one that moves a pure charge to an object with flux.
@@ -23,7 +23,7 @@ pub(super) fn append<P: Emit>(
         if facts.contains(&(claim_idx, Fact::Lift)) {
             continue;
         }
-        let Search::Found(w) = refusal(d, table, p) else {
+        let Some(w) = facts.witness_from_search(claim_idx, refusal(d, table, p)) else {
             continue;
         };
         let (gens, word, refusals) = (w.generators, w.words, w.conflicts);

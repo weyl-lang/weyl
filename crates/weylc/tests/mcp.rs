@@ -28,6 +28,28 @@ fn session() -> McpSession {
     McpSession::new("toric_boundary.weyl", TORIC, SessionBudget::default()).unwrap()
 }
 
+#[test]
+fn graph_inspection_reports_check_warnings() {
+    let source = "theory DS {
+    carrier drinfeld_twisted(Z2, 1)
+    obj 1, s, b
+}
+theory Bdy {
+    obj 1
+}
+transform BadCond : DS -> Bdy = condense {1, s}
+";
+    let mut session = McpSession::new("bad.weyl", source, SessionBudget::default()).unwrap();
+    let graph = session.call_tool("weyl.graph.inspect", &json!({})).unwrap();
+    assert_eq!(graph["warnings"][0]["code"], "E0520");
+    assert!(
+        graph["warnings"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("BadCond")
+    );
+}
+
 fn quick_plan(graph: &str) -> Value {
     json!({
         "schema": "weyl.action/v1",

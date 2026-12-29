@@ -9,7 +9,7 @@ use weyl_group::FinGroup;
 #[cfg(test)]
 use weyl_topo::lift::word::relabellings;
 use weyl_topo::lift::{
-    Search, partial,
+    partial,
     word::{Change, Lift, Step, discover, then},
 };
 use weyl_topo::{Cocycle, condensation::ModularOrigin, double::DoubleCharacters};
@@ -247,8 +247,8 @@ pub(super) fn append(
         {
             continue;
         }
-        let Search::Found(lift) = discover(category, d, &witnesses.double_characters()?.ribbons, p)
-        else {
+        let search = discover(category, d, &witnesses.double_characters()?.ribbons, p);
+        let Some(lift) = trace_facts.witness_from_search(i, search) else {
             continue;
         };
         pending.push((i, p.as_slice(), lift));

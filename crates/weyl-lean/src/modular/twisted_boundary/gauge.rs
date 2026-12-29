@@ -1,10 +1,7 @@
 use super::Emit;
 use super::{Fact, ModularCategory, ModularClaim, packed};
 use std::fmt::Write;
-use weyl_topo::{
-    lift::{GaugeSearch, Search},
-    twisted_double::TwistedCharacters,
-};
+use weyl_topo::{lift::GaugeSearch, twisted_double::TwistedCharacters};
 fn is_electric_lagrangian(d: &TwistedCharacters, mults: &[u32]) -> bool {
     mults.len() == d.anyons.len()
         && mults
@@ -70,7 +67,7 @@ pub(super) fn append<P: Emit>(
     let mut imported = false;
 
     for (claim_idx, p) in requests {
-        let Search::Found(w) = search.find(table, p)? else {
+        let Some(w) = facts.witness_from_search(claim_idx, search.find(table, p)?) else {
             continue;
         };
         if !imported {
