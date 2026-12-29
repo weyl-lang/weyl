@@ -172,10 +172,15 @@ def dimensionRealized := WeylLib.Pointed.dimensions chart phi dims total
         .map(String::from)
         .to_vec();
     let mut facts = super::Obligations::default();
-    for i in 0..claims.len() {
-        for name in &names {
-            facts.bind(i, Fact::Traces, name);
-        }
+    for (name, context) in [
+        ("realized", crate::modular::Context::CyclicTrace),
+        ("fusionRealized", crate::modular::Context::CyclicFusion),
+        (
+            "dimensionRealized",
+            crate::modular::Context::CyclicDimension,
+        ),
+    ] {
+        facts.certify_many(&mut source, 0..claims.len(), Fact::Traces, name, context);
     }
     let mut supports = BTreeMap::new();
     let registered = super::provenance::registered(category, claims)?;
@@ -183,7 +188,13 @@ def dimensionRealized := WeylLib.Pointed.dimensions chart phi dims total
         match claim {
             ModularClaim::Lagrangian(a) => {
                 let h = support(&mut source, &mut names, &mut supports, &a.multiplicities);
-                facts.typed(&mut source, [i], Fact::Algebra, format!("condensation{h}"), &format!("∀ j, Module.finrank ℂ ((charge (chart.c j)).obj ⟶ support{h}.algebra.X) = mult{h} j"));
+                facts.certify(
+                    &mut source,
+                    i,
+                    Fact::Algebra,
+                    format!("condensation{h}"),
+                    crate::modular::Context::Support(h),
+                );
                 if a.boundary.branching_complete {
                     modules(&mut source, &mut names, i, h, rank, &a.boundary)?;
                     // A cyclic group has one subgroup of each possible order. Bind
@@ -203,9 +214,21 @@ def dimensionRealized := WeylLib.Pointed.dimensions chart phi dims total
                         )
                         .unwrap();
                         names.push(format!("identified{i}"));
-                        facts.bind(i, Fact::Modules, format!("modules{i}"));
+                        facts.certify(
+                            &mut source,
+                            i,
+                            Fact::Modules,
+                            format!("modules{i}"),
+                            crate::modular::Context::Cyclic,
+                        );
                     }
-                    facts.bind(i, Fact::Branching, format!("branching{i}"));
+                    facts.certify(
+                        &mut source,
+                        i,
+                        Fact::Branching,
+                        format!("branching{i}"),
+                        crate::modular::Context::Cyclic,
+                    );
                 }
             }
             ModularClaim::Symmetry(perm) => {
@@ -229,12 +252,17 @@ def lift{i} := WeylLib.Pointed.braidedPresentation sym{i}
                 )
                 .unwrap();
                 names.push(format!("lift{i}"));
-                facts.typed(&mut source, [i], Fact::Lift, format!("lift{i}"), &format!("Nonempty sym{i}.central.Braided ∧ sym{i}.central.IsEquivalence ∧ sym{i}.central.Linear ℂ ∧ ∀ j, Nonempty (sym{i}.central.obj (charge (chart.c j)).obj ≅ (charge (chart.c (perm{i} j))).obj)"));
+                facts.certify(
+                    &mut source,
+                    i,
+                    Fact::Lift,
+                    format!("lift{i}"),
+                    crate::modular::Context::Cyclic,
+                );
                 let action = category.boundary_action(perm);
-                let mut all = true;
+                let mut transports = vec![];
                 for (j, &target) in action.iter().enumerate() {
                     let Some(dst) = category.lagrangians.get(target) else {
-                        all = false;
                         continue;
                     };
                     let a = support(
@@ -247,10 +275,17 @@ def lift{i} := WeylLib.Pointed.braidedPresentation sym{i}
                     writeln!(source,r#"def transport{i}_{j} := WeylLib.Pointed.transport sym{i} support{a} support{b}
   (by decide +kernel) (by decide +kernel)"#).unwrap();
                     names.push(format!("transport{i}_{j}"));
+                    transports.push((a, b));
                 }
-                if all {
-                    for j in 0..action.len() {
-                        facts.bind(i, Fact::Transport, format!("transport{i}_{j}"));
+                if transports.len() == action.len() {
+                    for (j, (a, b)) in transports.into_iter().enumerate() {
+                        facts.certify(
+                            &mut source,
+                            i,
+                            Fact::Transport,
+                            format!("transport{i}_{j}"),
+                            crate::modular::Context::CyclicTransport(a, b),
+                        );
                     }
                 }
             }

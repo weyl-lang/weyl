@@ -142,7 +142,7 @@ def labelModel := Input.flatten (r := side) W z presentation.data"#,
     }
     let mut exchange = false;
     for (i, claim) in claims.iter().enumerate() {
-        let (name, statement) = match claim {
+        let (name, context) = match claim {
             ModularClaim::NotSymmetry(map)
                 if !facts.contains(&(i, Fact::Restriction))
                     && map.len() == rank
@@ -189,12 +189,18 @@ theorem notInduced{i} : {model}.Excluded proposed{i} :="#
                 }
                 (
                     format!("notInduced{i}"),
-                    format!("{model}.Excluded proposed{i}"),
+                    crate::modular::Context::Excluded(double),
                 )
             }
             ModularClaim::NoExchange => {
                 if exchange {
-                    facts.bind(i, Fact::Restriction, "fixesListed");
+                    facts.certify(
+                        source,
+                        i,
+                        Fact::Restriction,
+                        "fixesListed",
+                        crate::modular::Context::Fixed(double),
+                    );
                     continue;
                 }
                 exchange = true;
@@ -208,18 +214,12 @@ theorem fixesListed : {model}.Fixed boundaryVectors :=
                 .unwrap();
                 (
                     "fixesListed".to_owned(),
-                    format!("{model}.Fixed boundaryVectors"),
+                    crate::modular::Context::Fixed(double),
                 )
             }
             _ => continue,
         };
-        let proof = if double {
-            format!("{name} R")
-        } else {
-            name.clone()
-        };
-        writeln!(source, "example : {statement} := {proof}").unwrap();
-        facts.bind(i, Fact::Restriction, &name);
+        facts.certify(source, i, Fact::Restriction, &name, context);
         writeln!(source, "#print axioms {name}").unwrap();
         names.push(name);
     }

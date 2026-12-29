@@ -191,7 +191,7 @@ theorem onSimples (i : I) : Nonempty (lift.central.obj (X i) ≅ X (image i)) :=
 end Exchange{i}"#).unwrap();
             names.push(format!("Exchange{i}.braidedLift"));
             names.push(format!("Exchange{i}.onSimples"));
-            facts.lift(i, &format!("Exchange{i}"));
+            facts.lift(source, i, crate::modular::Action::Pointed);
             if complete {
                 let mut proved = 0;
                 for (k, j) in self.category.boundary_action(p).into_iter().enumerate() {
@@ -208,7 +208,16 @@ end Exchange{i}"#).unwrap();
                     proved += 1;
                 }
                 if proved == boundaries.len() {
-                    facts.exchange(i, boundaries.len());
+                    facts.exchange(
+                        source,
+                        i,
+                        crate::modular::Action::Pointed,
+                        self.category
+                            .boundary_action(p)
+                            .into_iter()
+                            .enumerate()
+                            .map(|(k, j)| (boundaries[k].0, boundaries[j].0)),
+                    );
                 }
             }
         }

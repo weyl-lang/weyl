@@ -253,7 +253,7 @@ theorem onSimples (R : traceTable.Realization) (i : I) :
 end Exchange{i}"#).unwrap();
         names.push(format!("Exchange{i}.braidedLift"));
         names.push(format!("Exchange{i}.onSimples"));
-        facts.lift(i, &format!("Exchange{i}"));
+        facts.lift(source, i, crate::modular::Action::Abelian);
         let mut extra = String::new();
         let mut audited = Vec::new();
         for (k, target) in category.boundary_action(p).into_iter().enumerate() {
@@ -287,7 +287,16 @@ end Exchange{i}"#).unwrap();
             }
             names.extend(audited);
             source.push_str(&extra);
-            facts.exchange(i, category.lagrangians.len());
+            facts.exchange(
+                source,
+                i,
+                crate::modular::Action::Abelian,
+                category
+                    .boundary_action(p)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(k, j)| (boundary(k).id, boundary(j).id)),
+            );
         }
     }
     Ok(())

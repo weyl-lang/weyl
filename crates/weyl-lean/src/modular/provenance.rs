@@ -112,9 +112,9 @@ pub(super) fn append(
                 return Err("chiral data in a different cyclotomic field".into());
             }
             source.push_str(&super::chiral::table(category, data)?);
-            checks.add("chiralValid".into(), "chiral.valid table");
+            checks.submitted("chiralValid".into(), "chiral.valid table");
             for i in 0..rank {
-                checks.add(
+                checks.submitted(
                     format!("productRow{i}"),
                     &format!("chiral.productRow table {i}"),
                 );
@@ -163,18 +163,18 @@ pub(super) fn group(
     )
     .unwrap();
     if twist.is_some() {
-        checks.add(
+        checks.submitted(
             "twistValid".into(),
             "(twist.valid && twist.prod == groupData.prod && twist.n == groupData.inv.size && table.n % twist.den == 0)",
         );
     }
-    checks.add("doubleValid".into(), "groupData.valid table");
+    checks.submitted("doubleValid".into(), "groupData.valid table");
     for i in 0..rank {
-        checks.add(
+        checks.witness(
             format!("character{i}"),
             &format!("groupData.character table twist {i}"),
         );
-        checks.add(
+        checks.submitted(
             format!("doubleTrace{i}"),
             &format!("groupData.doubleTrace table {i}"),
         );

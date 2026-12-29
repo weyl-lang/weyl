@@ -8,7 +8,6 @@ mod phase;
 mod pointed;
 mod provenance;
 mod report;
-mod residue;
 mod restriction;
 mod twisted_boundary;
 
@@ -47,47 +46,226 @@ struct Obligation {
 #[derive(Debug, Default)]
 pub struct Obligations(Vec<Obligation>);
 
-impl Obligations {
-    fn bind(&mut self, index: usize, fact: Fact, theorem: impl Into<String>) {
-        self.0.push(Obligation {
-            claim: (index, fact),
-            theorem: theorem.into(),
-        });
+/// The presentation and indices determine the expected type independently of
+/// the declaration being audited. No emitter supplies a proposition string.
+#[derive(Clone, Copy)]
+enum Context {
+    Twisted(twisted_boundary::Bulk),
+    Electric,
+    Subgroup,
+    Identity,
+    Double,
+    Induced(usize),
+    DoubleModules(usize, weyl_topo::condensation::GroupBoundaryKind),
+    Braiding(Action),
+    OnSimples(Action),
+    Boundary(Action, usize, usize),
+    Orbit(usize),
+    Stabilizer,
+    Fixed(bool),
+    Excluded(bool),
+    CyclicTrace,
+    CyclicFusion,
+    CyclicDimension,
+    Support(usize),
+    Cyclic,
+    CyclicTransport(usize, usize),
+    Chiral,
+    ChiralAction { factor: bool },
+    ChiralExclusion { pointed: bool },
+}
+#[derive(Clone, Copy)]
+enum Action {
+    Word,
+    Abelian,
+    Pointed,
+    Gauge,
+    Duality,
+}
+impl Action {
+    fn scope(self, i: usize) -> String {
+        if matches!(self, Self::Duality) {
+            format!("Duality{i}")
+        } else {
+            format!("Exchange{i}")
+        }
     }
+    fn functor(self, i: usize) -> String {
+        let f = match self {
+            Self::Word => "step.functor",
+            Self::Abelian | Self::Duality => "lift.functor",
+            Self::Gauge => "auto.centerFunctor",
+            Self::Pointed => "lift.central",
+        };
+        format!("{}.{f}", self.scope(i))
+    }
+}
 
-    // Elaborate a separate type ascription in the same Lean scope, once
-    // even when the bulk theorem covers an entire batch of claims.
-    fn typed(
+fn required_proposition(fact: Fact, context: Context, i: usize) -> String {
+    use Context::*;
+    use Fact::*;
+    use twisted_boundary::Bulk;
+    use weyl_topo::condensation::GroupBoundaryKind;
+    // For dependent library results (including isomorphisms in Type), project
+    // the type of the canonical application, never the type of the audited name.
+    let schema = |term: String| format!("(fun {{α : Sort _}} (_ : α) => α) ({term})");
+    match (fact, context) {
+        (Spectrum, Twisted(Bulk::Spectrum)) => "data.Spectrum z X".into(),
+        (Traces, Twisted(Bulk::Full)) => "data.Realization z X fusion".into(),
+        (Traces, Twisted(Bulk::Pointed)) => "data.Realization z X".into(),
+        (Traces, Twisted(Bulk::Intrinsic(n))) => format!("data.Realization z X (fun i j k => data.rank {n} i j k)"),
+        (Algebra, Electric) => format!("∀ j, Module.finrank ℂ (X j ⟶ (Electric.algebra w).X) = mult{i} j"),
+        (Modules | Branching, Electric) => format!("Electric.Concrete X branch{i} fusion{i}"),
+        (Algebra, Subgroup) => format!("∀ j, Module.finrank ℂ (X j ⟶ Subgroup{i}.algebra.X) = Subgroup{i}.mult j"),
+        (Modules | Branching, Subgroup) => format!("PointedData.SubgroupData.Boundary Subgroup{i}.algebra.toCondensableAlgebra X Subgroup{i}.rep Subgroup{i}.branch Subgroup{i}.rules"),
+        (Lift | Transport, Identity) => "WeylLib.Topo.IdentityLift X fixedImage".into(),
+        (Traces, Double) => "Nonempty traceTable.Realization".into(),
+        (Algebra, Induced(k)) => format!("∃ R : traceTable.Realization, ∀ j, Induced{k}.data.A.multiplicity (R.labels j) = Induced{k}.v j"),
+        (Branching, Induced(k)) => format!("∃ R : traceTable.Realization, (∀ j, Induced{k}.data.A.multiplicity (R.labels j) = Induced{k}.v j) ∧ Nonempty (Induced{k}.data.Branching R Induced{k}.branch)"),
+        (Modules, DoubleModules(k, kind)) => {
+            let target = match kind {
+                GroupBoundaryKind::Electric => "VecG Label".into(),
+                GroupBoundaryKind::Magnetic => "RepG Label".into(),
+                GroupBoundaryKind::Hecke => format!("Hecke Induced{k}.data"),
+            };
+            format!("Nonempty (MonoidalEquivalence Induced{k}.data ({target}))")
+        }
+        (Lift, Braiding(a)) => {
+            let f = a.functor(i);
+            if matches!(a, Action::Word) { format!("{f}.IsEquivalence ∧ Nonempty {f}.Braided") } else { format!("Nonempty {f}.Braided ∧ {f}.IsEquivalence ∧ {f}.Linear ℂ") }
+        }
+        (Lift, OnSimples(a)) => {
+            let f = a.functor(i);
+            let scope = a.scope(i);
+            match a {
+                Action::Word | Action::Abelian => format!("∀ (R : traceTable.Realization) (j : I), Nonempty ({f}.obj (TraceTable.simpleObject (R.labels j)) ≅ TraceTable.simpleObject (R.labels ({scope}.image j)))"),
+                _ => format!("∀ j : I, Nonempty ({f}.obj (X j) ≅ X ({scope}.image j))"),
+            }
+        }
+        (Transport, Boundary(a, x, y)) => {
+            let f = a.functor(i);
+            match a {
+                Action::Word => format!("Nonempty (Mon.mk Induced{y}.data.A.X ≅ {f}.mapMon.obj (Mon.mk Induced{x}.data.A.X))"),
+                Action::Abelian => format!("{f}.mapMon.obj (Mon.mk Induced{x}.data.A.X) ≅ Mon.mk Induced{y}.data.A.X"),
+                Action::Pointed => format!("letI := Exchange{i}.lift.centralBraided; Nonempty ({f}.mapMon.obj presented{x} ≅ presented{y})"),
+                Action::Gauge => format!("Nonempty ({f}.mapMon.obj (Mon.mk (Electric.algebra w).X) ≅ Mon.mk (Electric.algebra w).X)"),
+                Action::Duality => unreachable!("duality uses the entire orbit"),
+            }
+        }
+        (Transport, Orbit(count)) => format!("∃ A : Fin {count} → WeylLib.Topo.LagrangianAlgebra (TwistedDouble w), (∀ b j, Module.finrank ℂ (X j ⟶ (A b).X) = Duality{i}.boundaryMult b j) ∧ ∀ b, Nonempty (Duality{i}.lift.functor.mapMon.obj (Mon.mk (A b).X) ≅ Mon.mk (A (Duality{i}.target b)).X)"),
+        (Restriction, Stabilizer) => format!("∀ (F : TwistedDouble w ⥤ TwistedDouble w) [F.IsEquivalence] [F.Braided] [F.Additive] [Functor.Linear ℂ F], ¬ WeylLib.Topo.Symmetry.Acts X F Refused{i}.image"),
+        (Restriction, Fixed(double) | Excluded(double)) => {
+            let model = if double { "∀ R : traceTable.Realization, (labelModel R)" } else { "labelModel" };
+            if matches!(context, Fixed(_)) { format!("{model}.Fixed boundaryVectors") } else { format!("{model}.Excluded proposed{i}") }
+        }
+        (Obstruction, Double) => format!("∀ R : traceTable.Realization, ¬ ∃ A, WeylLib.Topo.BoundaryObstruction.Occurs (fun j => TraceTable.simpleObject (R.labels j)) candidate{i} A"),
+        (Obstruction, Cyclic | Electric) => {
+            let family = if matches!(context, Cyclic) { "P" } else { "X" };
+            format!("¬ ∃ A, WeylLib.Topo.BoundaryObstruction.Occurs {family} candidate{i} A")
+        }
+        (Traces, CyclicTrace) => schema("WeylLib.Pointed.traces relation (by decide +kernel) measured".into()),
+        (Traces, CyclicFusion) => schema("WeylLib.Pointed.fusionPresentation chart".into()),
+        (Traces, CyclicDimension) => schema("WeylLib.Pointed.dimensions chart phi dims total (by decide +kernel) (by decide +kernel)".into()),
+        (Algebra, Support(h)) => format!("∀ j, Module.finrank ℂ ((charge (chart.c j)).obj ⟶ support{h}.algebra.X) = mult{h} j"),
+        (Modules | Branching, Cyclic) => {
+            let method = if fact == Modules { "boundary" } else { "Chart.Support.branching" };
+            schema(format!("WeylLib.Pointed.{method} section{i} branches{i} fusion{i} branchEntries{i} fusionEntries{i}"))
+        }
+        (Lift, Cyclic) => format!("Nonempty sym{i}.central.Braided ∧ sym{i}.central.IsEquivalence ∧ sym{i}.central.Linear ℂ ∧ ∀ j, Nonempty (sym{i}.central.obj (charge (chart.c j)).obj ≅ (charge (chart.c (perm{i} j))).obj)"),
+        (Transport, CyclicTransport(a, b)) => schema(format!("WeylLib.Pointed.transport sym{i} support{a} support{b} (by decide +kernel) (by decide +kernel)")),
+        (Traces, Chiral) => "raw.Realizes W z".into(),
+        (Algebra | Branching | Modules, Chiral) => format!("Symbols.Diag.Verified coherence over pairedBraid positive bimodule (Input.multiplicity K{i}) (Input.coefficient B{i}) (Input.coefficient M{i})"),
+        (Lift | Transport, ChiralAction { factor }) => {
+            let coherence = if factor { format!("assocLeft{i} assocRight{i}") } else { format!("paths{i}") };
+            let args = format!("raw W root primitive pairedBraid liftCheck{i} {coherence}");
+            if fact == Lift {
+                let image = if factor { format!(" image{i} (by decide +kernel)") } else { String::new() };
+                schema(format!("chart{i}.action {args}{image}"))
+            } else {
+                schema(format!("(chart{i}.preserves {args} keeps{i}).transport over pairedBraid coherence positive bimodule"))
+            }
+        }
+        (Obstruction, ChiralExclusion { pointed: true }) => schema(format!("raw.excludePointed W K{i} root primitive traces pairedBraid positive pointedCheck bad{i}")),
+        (Obstruction, ChiralExclusion { pointed: false }) => schema(format!("raw.exclude W K{i} traces pairedBraid positive rigidDiagonal bad{i}")),
+        _ => panic!("unsupported context for {fact:?}"),
+    }
+}
+
+impl Obligations {
+    fn certify(
+        &mut self,
+        source: &mut String,
+        i: usize,
+        fact: Fact,
+        theorem: impl AsRef<str>,
+        context: Context,
+    ) {
+        self.certify_many(source, [i], fact, theorem, context)
+    }
+    fn certify_many(
         &mut self,
         source: &mut String,
         indices: impl IntoIterator<Item = usize>,
         fact: Fact,
         theorem: impl AsRef<str>,
-        expected_statement: &str,
+        context: Context,
     ) {
         let theorem = theorem.as_ref();
-        writeln!(source, "example : {expected_statement} := {theorem}").unwrap();
+        let mut seen = BTreeSet::new();
         for i in indices {
-            self.bind(i, fact, theorem);
+            let expected = required_proposition(fact, context, i);
+            if seen.insert(expected.clone()) {
+                let scope = match context {
+                    Context::DoubleModules(..) => {
+                        "open CategoryTheory WeylLib.Topo.DoubleRep.BoundaryData in\n"
+                    }
+                    Context::Braiding(_) | Context::OnSimples(_) | Context::Boundary(..) => {
+                        "open CategoryTheory in\n"
+                    }
+                    _ => "",
+                };
+                writeln!(source, "{scope}example : {expected} := {theorem}").unwrap();
+            }
+            self.0.push(Obligation {
+                claim: (i, fact),
+                theorem: theorem.to_owned(),
+            });
         }
     }
-
-    fn lift(&mut self, index: usize, scope: &str) {
-        for name in ["braidedLift", "onSimples"] {
-            self.bind(index, Fact::Lift, format!("{scope}.{name}"));
-        }
+    fn lift(&mut self, source: &mut String, i: usize, a: Action) {
+        let scope = a.scope(i);
+        self.certify(
+            source,
+            i,
+            Fact::Lift,
+            format!("{scope}.braidedLift"),
+            Context::Braiding(a),
+        );
+        self.certify(
+            source,
+            i,
+            Fact::Lift,
+            format!("{scope}.onSimples"),
+            Context::OnSimples(a),
+        );
     }
-
-    fn exchange(&mut self, i: usize, count: usize) {
-        for j in 0..count {
-            self.bind(
+    fn exchange(
+        &mut self,
+        source: &mut String,
+        i: usize,
+        a: Action,
+        targets: impl Iterator<Item = (usize, usize)>,
+    ) {
+        for (j, (x, y)) in targets.enumerate() {
+            self.certify(
+                source,
                 i,
                 Fact::Transport,
                 format!("Exchange{i}.Transport{j}.transport"),
+                Context::Boundary(a, x, y),
             );
         }
     }
-
     pub fn iter(&self) -> impl Iterator<Item = &(usize, Fact)> {
         self.0.iter().map(|o| &o.claim)
     }
@@ -517,9 +695,9 @@ impl<'a> Table<'a> {
         )
         .unwrap();
         let mut checks = Checks::default();
-        checks.add("modularShape".into(), "table.valid");
+        checks.witness("modularShape".into(), "table.valid");
         for i in 0..self.dims.len() {
-            checks.add(format!("modularRow{i}"), &format!("table.row {i}"));
+            checks.witness(format!("modularRow{i}"), &format!("table.row {i}"));
         }
         Ok((source, checks))
     }
@@ -626,6 +804,7 @@ fn identities(
     source: &mut String,
     names: &mut Vec<String>,
     facts: &mut Obligations,
+    theorem: &str,
 ) {
     let mut emitted = false;
     for (i, claim) in claims.iter().enumerate() {
@@ -642,16 +821,15 @@ fn identities(
                 r#"def fixedImage (j : I) := (#{p:?} : Array I)[j.val]!
 theorem fixedLift : WeylLib.Topo.IdentityLift X fixedImage :=
   WeylLib.Topo.identityLift X fixedImage (by decide +kernel)
-example : WeylLib.Topo.IdentityLift X fixedImage := fixedLift
 #print axioms fixedLift"#
             )
             .unwrap();
-            names.push("fixedLift".into());
+            names.push(theorem.into());
             emitted = true;
         }
-        facts.bind(i, Fact::Lift, "fixedLift");
+        facts.certify(source, i, Fact::Lift, theorem, Context::Identity);
         if !category.lagrangians.is_empty() {
-            facts.bind(i, Fact::Transport, "fixedLift");
+            facts.certify(source, i, Fact::Transport, theorem, Context::Identity);
         }
     }
 }
@@ -662,32 +840,52 @@ fn verify_file(project: &LeanProject, file: &Certificate) -> Result<(), Failure>
         .map_err(Failure::NotRun)
 }
 
-/// Boolean propositions about submitted data. Keep the inputs separate so a
-/// failed positive file can be discarded entirely before proving a negation.
+/// Derived dual and fusion tables must pass the checker in *both* files.
+/// In particular a bad product cannot make a boundary check refutable.
+/// Construction certificates never enter either list.
 #[derive(Default)]
-struct Checks(Vec<(String, String)>);
-
+struct Checks {
+    witnesses: Vec<(String, String)>,
+    submitted: Vec<(String, String)>,
+}
 impl Checks {
-    fn add(&mut self, name: String, goal: &str) {
-        self.0.push((name, goal.into()));
+    fn witness(&mut self, name: String, goal: &str) {
+        self.witnesses.push((name, goal.into()));
+    }
+    fn submitted(&mut self, name: String, goal: &str) {
+        self.submitted.push((name, goal.into()));
     }
 
+    fn emit_witnesses(&self, source: &mut String, names: &mut Vec<String>) {
+        for (name, goal) in &self.witnesses {
+            decide(source, names, name.clone(), goal);
+        }
+    }
     fn emit(&self, source: &mut String, names: &mut Vec<String>) {
-        for (name, goal) in &self.0 {
+        self.emit_witnesses(source, names);
+        for (name, goal) in &self.submitted {
             decide(source, names, name.clone(), goal);
         }
     }
 
     fn refutation(&self, mut data: String) -> Certificate {
+        let mut names = Vec::new();
+        self.emit_witnesses(&mut data, &mut names);
         let goals = self
-            .0
+            .submitted
             .iter()
             .map(|(_, goal)| format!("({goal})"))
             .collect::<Vec<_>>();
-        writeln!(data, "theorem submittedDataRefuted : ({}) = false := by decide +kernel\n#print axioms submittedDataRefuted", goals.join(" && ")).unwrap();
+        let conjunction = if goals.is_empty() {
+            "true".to_owned()
+        } else {
+            goals.join(" && ")
+        };
+        writeln!(data,"theorem submittedDataRefuted : ({conjunction}) = false := by decide +kernel\n#print axioms submittedDataRefuted").unwrap();
+        names.push("submittedDataRefuted".into());
         Certificate {
             source: data,
-            names: vec!["submittedDataRefuted".into()],
+            names,
             facts: Default::default(),
         }
     }
@@ -830,8 +1028,8 @@ fn prepare(
         source.push_str(include_str!("../../../lean/ExchangeCheck.lean"));
         let vectors = restriction::listed(category);
         writeln!(source, "def listed : List (Array Nat) := [{vectors}]").unwrap();
-        checks.add("listedValid".into(), "listed.all table.boundary");
-        checks.add("noExchange".into(), "table.noExchange listed");
+        checks.submitted("listedValid".into(), "listed.all table.boundary");
+        checks.submitted("noExchange".into(), "table.noExchange listed");
     }
     let mut branching_checks = false;
     for (i, claim) in claims.iter().enumerate() {
@@ -888,7 +1086,7 @@ fn prepare(
             ModularClaim::NoExchange => {} // all such claims concern the same list
         }
         for (k, goal) in goals.iter().enumerate() {
-            checks.add(format!("claim{i}_{k}"), goal);
+            checks.submitted(format!("claim{i}_{k}"), goal);
         }
     }
     let negative = checks.refutation(source.clone());
@@ -1011,14 +1209,14 @@ fn certify_metric(
         "import WeylLib.MetricGroup\nset_option maxHeartbeats 8000000\ndef phases : Array (Nat × Nat) := {phases}\ndef product : Array (Array Nat) := {product}\n"
     );
     let mut checks = Checks::default();
-    checks.add(
+    checks.submitted(
         "metricGroup".into(),
         "WeylLib.MetricGroup.metric phases product",
     );
     if let Some(group) = subgroup {
         let labels = group.elements.iter().map(|a| a.0).collect::<Vec<_>>();
         writeln!(source, "def labels : List Nat := {labels:?}").unwrap();
-        checks.add(
+        checks.submitted(
             "condensed".into(),
             "WeylLib.MetricGroup.lagrangian phases product labels",
         );
@@ -1044,6 +1242,31 @@ mod tests {
     use weyl_topo::{FusionData, modular};
 
     #[test]
+    fn modular_emitters_only_register_typed_obligations() {
+        fn check(path: &std::path::Path) {
+            if path.is_dir() {
+                for entry in std::fs::read_dir(path).unwrap() {
+                    check(&entry.unwrap().path());
+                }
+            } else if path.extension().is_some_and(|x| x == "rs") {
+                let text = std::fs::read_to_string(path).unwrap();
+                for pattern in [
+                    concat!("use_", "matrix"),
+                    concat!(".bi", "nd("),
+                    concat!("facts.", "0"),
+                ] {
+                    assert!(
+                        !text.contains(pattern),
+                        "{} contains {pattern}",
+                        path.display()
+                    );
+                }
+            }
+        }
+        check(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/modular"));
+    }
+
+    #[test]
     fn unavailable_metric_verifier_is_not_a_refutation() {
         let project = super::LeanProject::at("/missing/weyl/lean");
         let theory = weyl_group::AbelianDouble::from_group(FinGroup::cyclic(2));
@@ -1057,29 +1280,64 @@ mod tests {
     fn obligations_require_audited_names_and_witness_failure_stays_open() {
         use super::{Certificate, Fact, LeanProject, Obligations, verify_file};
         let mut source = String::from(
-            "import Std\ntheorem broken : false = true := by decide +kernel\n#print axioms broken\n",
+            "import Std\nnamespace traceTable\ndef Realization := Nat\nend traceTable\ntheorem broken : True := by trivial\n#print axioms broken\n",
         );
         let mut facts = Obligations::default();
-        facts.typed(&mut source, [0], Fact::Traces, "broken", "false = true");
+        facts.certify(
+            &mut source,
+            0,
+            Fact::Traces,
+            "broken",
+            super::Context::Double,
+        );
+        assert!(source.contains("example : Nonempty traceTable.Realization := broken"));
         assert!(Certificate::witness(source.clone(), vec!["other".into()], facts).is_err());
         let project = LeanProject::discover();
         if project.unavailable().is_some() {
             return;
         }
-        for text in [
-            source.clone(),
-            source.replace("false = true := by decide +kernel", "True := by trivial"),
-        ] {
-            let mut facts = Obligations::default();
-            facts.bind(0, Fact::Traces, "broken");
-            let file = Certificate::witness(text, vec!["broken".into()], facts).unwrap();
+        let mut facts = Obligations::default();
+        let mut text = source.split("example :").next().unwrap().to_owned();
+        project.certify(&text, &["broken".into()]).unwrap();
+        facts.certify(&mut text, 0, Fact::Traces, "broken", super::Context::Double);
+        let file = Certificate::witness(text, vec!["broken".into()], facts).unwrap();
+        assert!(matches!(
+            verify_file(&project, &file),
+            Err(Failure::NotRun(_))
+        ));
+    }
+
+    #[test]
+    fn bad_fusion_witness_cannot_refute_a_submitted_claim() {
+        let cat = ModularCategory::from_quantum_double(FinGroup::cyclic(2)).unwrap();
+        let table = Table::of_category(&cat);
+        let mut rows = table.rows().unwrap();
+        rows[0].products[0].clear();
+        let (mut source, mut checks) = table.source(&rows).unwrap();
+        // A product-dependent goal also fails for this corrupted row.
+        checks.submitted("support".into(), "table.supportsProducts #[1,0,0,0]");
+        let negative = checks.refutation(source.clone());
+        let goal = negative
+            .source
+            .split_once("theorem submittedDataRefuted :")
+            .unwrap()
+            .1;
+        assert!(!goal.contains("table.row") && !goal.contains("table.valid"));
+        let mut names = vec![];
+        checks.emit(&mut source, &mut names);
+        let positive = super::Certificate {
+            source,
+            names,
+            facts: Default::default(),
+        };
+        let project = super::LeanProject::discover();
+        if project.unavailable().is_none() {
             assert!(matches!(
-                verify_file(&project, &file),
+                super::verify_data(&project, &positive, &negative),
                 Err(Failure::NotRun(_))
             ));
         }
     }
-
     #[test]
     fn sparse_channels_match_individual_verlinde_coefficients() {
         for category in [

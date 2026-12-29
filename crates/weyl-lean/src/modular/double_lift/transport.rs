@@ -7,23 +7,7 @@ use crate::ribbon::value;
 use std::fmt::Write;
 use weyl_topo::condensation::VerifiedLagrangian;
 
-/// Channel coordinates x ∈ H, g ∈ G in the convention of BoundaryData.basis.
-pub(super) type Basis = Vec<(u32, u32)>;
-
-pub(super) fn basis(group: &FinGroup, h: &[u32]) -> Basis {
-    let mut result = Vec::new();
-    let mut seen = vec![false; group.order as usize];
-    for t in 0..group.order {
-        if !seen[t as usize] {
-            for &a in h {
-                seen[group.multiply(a, t) as usize] = true;
-                result.push((a, t));
-            }
-        }
-    }
-    result
-}
-
+use partial::{Basis, basis, gauges};
 fn emit_basis(
     source: &mut String,
     name: &str,
@@ -180,75 +164,6 @@ theorem transport : Nonempty (Mon.mk Induced{b}.data.A.X ≅
     )
     .unwrap();
     Some(())
-}
-
-/// Find a diagonal gauge by adjoining a generator of H and propagating
-/// ρ(xy) = ρ(x) ρ(y) ψ(x,y) ω(x,y) / θ(x,y) on the subgroup it generates.
-/// The period includes the exponent of G, to allow roots of the original
-/// scalar group. The actual intertwining equations are checked in Lean. `visit` sees every
-/// solution until it returns `true`, which is also what the search then returns.
-pub(super) fn gauges(
-    group: &FinGroup,
-    h: &[u32],
-    period: u64,
-    delta: &[u64],
-    visit: &mut impl FnMut(&[u64]) -> bool,
-) -> bool {
-    let mut rho = vec![period; group.order as usize];
-    rho[0] = 0;
-    extend(group, h, period, delta, rho, visit)
-}
-
-fn extend(
-    group: &FinGroup,
-    h: &[u32],
-    period: u64,
-    delta: &[u64],
-    rho: Vec<u64>,
-    visit: &mut impl FnMut(&[u64]) -> bool,
-) -> bool {
-    let Some(&x) = h.iter().find(|&&x| rho[x as usize] == period) else {
-        return visit(&rho);
-    };
-    // ρ(x)^ord(x) is fixed by δ on the cyclic subgroup. Enumerate at
-    // most ord(x) roots even when the supplied denominator is large.
-    let order = u64::from(group.element_order(x));
-    let mut y = 0;
-    let mut rhs = 0;
-    for _ in 0..order {
-        let phase = delta[y as usize * group.order as usize + x as usize];
-        rhs = (rhs + period - phase) % period;
-        y = group.multiply(y, x);
-    }
-    if !period.is_multiple_of(order) || !rhs.is_multiple_of(order) {
-        return false;
-    }
-    'candidate: for j in 0..order {
-        let e = rhs / order + j * (period / order);
-        let mut next = rho.clone();
-        let mut queue = vec![(x, e)];
-        while let Some((a, v)) = queue.pop() {
-            let old = next[a as usize];
-            if old == v {
-                continue;
-            }
-            if old != period {
-                continue 'candidate;
-            }
-            next[a as usize] = v;
-            for &b in h.iter().filter(|&&b| next[b as usize] != period) {
-                let sum = v + next[b as usize];
-                for (s, t) in [(a, b), (b, a)] {
-                    let k = s as usize * group.order as usize + t as usize;
-                    queue.push((group.multiply(s, t), (sum + delta[k]) % period));
-                }
-            }
-        }
-        if extend(group, h, period, delta, next, visit) {
-            return true;
-        }
-    }
-    false
 }
 
 fn twist(

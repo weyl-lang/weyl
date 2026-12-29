@@ -1,11 +1,11 @@
 //! F/R coordinates for the chiral input of a doubled category.
 use super::phase::{Coordinates, Phases, Product};
-use super::residue::System;
 use super::{Certificate, Fact, ModularCategory, ModularClaim, array, entries, entry, fraction};
 use crate::fusion::complex_field;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use weyl_num::{Cyclotomic, cyclotomic_polynomial};
+use weyl_topo::lift::residue::System;
 use weyl_topo::{FusionData, condensation::ModularOrigin};
 
 pub(super) fn table(category: &ModularCategory, data: &FusionData) -> Result<String, String> {
@@ -702,7 +702,13 @@ def lifted{index} := chart{index}.action raw W root primitive pairedBraid
         )
         .unwrap();
         names.push(format!("lifted{index}"));
-        facts.bind(index, Fact::Lift, format!("lifted{index}"));
+        facts.certify(
+            source,
+            index,
+            Fact::Lift,
+            format!("lifted{index}"),
+            crate::modular::Context::ChiralAction { factor: true },
+        );
         if lift.diagonal && listed_diagonals(category, r) {
             let listed = super::restriction::listed(category);
             writeln!(
@@ -720,7 +726,13 @@ def transported{index} :=
             .unwrap();
             names.push(format!("listed{index}"));
             names.push(format!("transported{index}"));
-            facts.bind(index, Fact::Transport, format!("transported{index}"));
+            facts.certify(
+                source,
+                index,
+                Fact::Transport,
+                format!("transported{index}"),
+                crate::modular::Context::ChiralAction { factor: true },
+            );
         }
         return;
     }
@@ -757,7 +769,13 @@ theorem liftCheck{index} : chart{index}.Checks raw W := by decide +kernel"#
     let args = format!("raw W root primitive pairedBraid liftCheck{index} paths{index}");
     writeln!(source, "def lifted{index} := chart{index}.action {args}").unwrap();
     names.push(format!("lifted{index}"));
-    facts.bind(index, Fact::Lift, format!("lifted{index}"));
+    facts.certify(
+        source,
+        index,
+        Fact::Lift,
+        format!("lifted{index}"),
+        crate::modular::Context::ChiralAction { factor: false },
+    );
     if diagonal && listed_diagonals(category, r) {
         let listed = super::restriction::listed(category);
         writeln!(source, r#"theorem listed{index} :
@@ -769,7 +787,13 @@ def transported{index} :=
   (chart{index}.preserves {args} keeps{index}).transport over pairedBraid coherence positive bimodule"#).unwrap();
         names.push(format!("listed{index}"));
         names.push(format!("transported{index}"));
-        facts.bind(index, Fact::Transport, format!("transported{index}"));
+        facts.certify(
+            source,
+            index,
+            Fact::Transport,
+            format!("transported{index}"),
+            crate::modular::Context::ChiralAction { factor: false },
+        );
     }
 }
 
@@ -818,7 +842,13 @@ theorem liftCheck{index} : chart{index}.Checks raw W := by decide +kernel"#
     let args = format!("raw W root primitive pairedBraid liftCheck{index} paths{index}");
     writeln!(source, "def lifted{index} := chart{index}.action {args}").unwrap();
     names.push(format!("lifted{index}"));
-    facts.bind(index, Fact::Lift, format!("lifted{index}"));
+    facts.certify(
+        source,
+        index,
+        Fact::Lift,
+        format!("lifted{index}"),
+        crate::modular::Context::ChiralAction { factor: false },
+    );
     if listed_diagonals(category, r) && (0..r).all(|i| image[i * (r + 1)].is_multiple_of(r + 1)) {
         let listed = super::restriction::listed(category);
         writeln!(source, r#"theorem listed{index} :
@@ -830,7 +860,13 @@ def transported{index} :=
   (chart{index}.preserves {args} keeps{index}).transport over pairedBraid coherence positive bimodule"#).unwrap();
         names.push(format!("listed{index}"));
         names.push(format!("transported{index}"));
-        facts.bind(index, Fact::Transport, format!("transported{index}"));
+        facts.certify(
+            source,
+            index,
+            Fact::Transport,
+            format!("transported{index}"),
+            crate::modular::Context::ChiralAction { factor: false },
+        );
     }
 }
 
@@ -861,7 +897,6 @@ pub(super) fn proofs(
         "boundary".into(),
     ];
     let mut facts = super::Obligations::default();
-    source.push_str("example : raw.Realizes W z := traces\n");
     // Select the form of the obstruction witness. Lean checks this
     // square condition and dimension one before applying the bound.
     let pointed = category.is_pointed();
@@ -877,7 +912,13 @@ pub(super) fn proofs(
         }
     }
     for (index, claim) in claims.iter().enumerate() {
-        facts.bind(index, Fact::Traces, "traces");
+        facts.certify(
+            &mut source,
+            index,
+            Fact::Traces,
+            "traces",
+            crate::modular::Context::Chiral,
+        );
         match claim {
             ModularClaim::Lagrangian(algebra) if algebra.boundary.branching_complete => {
                 let k = &algebra.multiplicities;
@@ -902,7 +943,13 @@ theorem certified{index} : Symbols.Diag.Verified coherence over pairedBraid posi
                 .unwrap();
                 names.push(format!("certified{index}"));
                 for fact in [Fact::Algebra, Fact::Modules, Fact::Branching] {
-                    facts.bind(index, fact, format!("certified{index}"));
+                    facts.certify(
+                        &mut source,
+                        index,
+                        fact,
+                        format!("certified{index}"),
+                        crate::modular::Context::Chiral,
+                    );
                 }
             }
             ModularClaim::NotLagrangian(k) => {
@@ -921,7 +968,13 @@ def obstruction{index} := raw.exclude W K{index} traces pairedBraid positive rig
                     ).unwrap();
                 }
                 names.push(format!("obstruction{index}"));
-                facts.bind(index, Fact::Obstruction, format!("obstruction{index}"));
+                facts.certify(
+                    &mut source,
+                    index,
+                    Fact::Obstruction,
+                    format!("obstruction{index}"),
+                    crate::modular::Context::ChiralExclusion { pointed },
+                );
             }
             ModularClaim::Symmetry(image) if pointed => {
                 append_lift(
@@ -966,15 +1019,14 @@ local instance : WeylLib.Topo.ModularCategory (Symbols.Family (Fin {r} × Fin {r
 abbrev X (i : I) := Symbols.point (finProdFinEquiv.symm i : Fin {r} × Fin {r})"#
         )
         .unwrap();
-        let prior = names.len();
-        let first = facts.0.len();
-        super::identities(category, claims, &mut source, &mut names, &mut facts);
-        for o in &mut facts.0[first..] {
-            o.theorem.insert_str(0, "ChiralAction.");
-        }
-        for name in &mut names[prior..] {
-            name.insert_str(0, "ChiralAction.");
-        }
+        super::identities(
+            category,
+            claims,
+            &mut source,
+            &mut names,
+            &mut facts,
+            "ChiralAction.fixedLift",
+        );
         source.push_str("end ChiralAction\n");
     }
     super::restriction::append(category, claims, &mut source, &mut names, &mut facts)?;

@@ -1,11 +1,8 @@
 //! Partial Fourier duality of an untwisted double along a split abelian normal subgroup
-//! `A` with an invariant nondegenerate symmetric pairing (`WeylLib.DoubleLiftPartial`).
-//! Everything found here is a witness: Lean checks the pairing, the character transform and
-//! the algebra isomorphisms.
-use super::transport::{Basis, basis, gauges};
+//! with an invariant nondegenerate symmetric pairing.
+use crate::{Cocycle, RibbonElement, double::DoubleCharacters};
 use weyl_group::FinGroup;
 use weyl_num::{Cyclotomic, Rational};
-use weyl_topo::{Cocycle, RibbonElement, double::DoubleCharacters};
 
 /// The most symmetric matrices tried for the pairing of one subgroup.
 const MAX_PAIRINGS: u64 = 1 << 16;
@@ -13,7 +10,7 @@ const MAX_PAIRINGS: u64 = 1 << 16;
 /// The projection of `G = A ⋊ L` onto `L`, and the exponents of the pairing of `A` over the
 /// `n`-th roots of unity (zero outside `A × A`).
 #[derive(Clone)]
-pub(super) struct Splitting {
+pub struct Splitting {
     pub proj: Vec<u32>,
     pub exponents: Vec<u32>,
     pub n: u32,
@@ -39,11 +36,7 @@ impl Splitting {
 
     /// The permutation of the simple objects. The character transform has `|A|²` terms for
     /// each occupied cell. `None` if an image is not a listed row.
-    pub(super) fn image(
-        &self,
-        d: &DoubleCharacters,
-        chars: &[RibbonElement],
-    ) -> Option<Vec<usize>> {
+    pub fn image(&self, d: &DoubleCharacters, chars: &[RibbonElement]) -> Option<Vec<usize>> {
         let g = &d.group;
         let weight = Rational::new_i64(1, self.kernel.len() as i64).ok()?;
         let roots = powers(self.n, &weight);
@@ -84,7 +77,7 @@ fn powers(n: u32, scale: &Rational) -> Vec<Cyclotomic> {
 /// One pairing for every proper abelian normal subgroup that has a complement. Another
 /// complement, or another pairing of the same subgroup and complement, differs by an
 /// automorphism of the group, which the word search supplies.
-pub(super) fn splittings(g: &FinGroup, n: u32) -> Vec<Splitting> {
+pub fn splittings(g: &FinGroup, n: u32) -> Vec<Splitting> {
     let subgroups = g.subgroups();
     subgroups
         .iter()
@@ -379,7 +372,7 @@ const MAX_LEVEL: u32 = 4;
 /// An isomorphism from the boundary algebra of the target to the transform of the source, in
 /// channel bases and over the roots of unity of order `n · level`: `forward[a][i]` and
 /// `backward[i][a]`.
-pub(super) struct Intertwiner {
+pub struct Intertwiner {
     pub level: u32,
     pub forward: Vec<Vector>,
     pub backward: Vec<Vector>,
@@ -387,7 +380,7 @@ pub(super) struct Intertwiner {
 
 /// The isomorphism over the fewest roots of unity, for boundaries given by a subgroup with a
 /// cocycle.
-pub(super) fn intertwiner(
+pub fn intertwiner(
     group: &FinGroup,
     split: &Splitting,
     (h, psi): (&[u32], &Cocycle),
@@ -555,6 +548,92 @@ fn group_algebra(dual: &Dual, dst: &Channels, k: &[u32], e: &Vector) -> Option<V
         units[x as usize] = units[x as usize].iter().map(|c| c * root).collect();
     }
     Some(units)
+}
+
+/// Channel coordinates x ∈ H, g ∈ G.
+pub type Basis = Vec<(u32, u32)>;
+
+pub fn basis(group: &FinGroup, h: &[u32]) -> Basis {
+    let mut result = Vec::new();
+    let mut seen = vec![false; group.order as usize];
+    for t in 0..group.order {
+        if !seen[t as usize] {
+            for &a in h {
+                seen[group.multiply(a, t) as usize] = true;
+                result.push((a, t));
+            }
+        }
+    }
+    result
+}
+
+/// Find a diagonal gauge by adjoining a generator of H and propagating
+/// ρ(xy) = ρ(x) ρ(y) ψ(x,y) ω(x,y) / θ(x,y) on the subgroup it generates.
+/// The period includes the exponent of G, to allow roots of the original
+/// scalar group. `visit` sees every
+/// solution until it returns `true`, which is also what the search then returns.
+pub fn gauges(
+    group: &FinGroup,
+    h: &[u32],
+    period: u64,
+    delta: &[u64],
+    visit: &mut impl FnMut(&[u64]) -> bool,
+) -> bool {
+    let mut rho = vec![period; group.order as usize];
+    rho[0] = 0;
+    extend(group, h, period, delta, rho, visit)
+}
+
+fn extend(
+    group: &FinGroup,
+    h: &[u32],
+    period: u64,
+    delta: &[u64],
+    rho: Vec<u64>,
+    visit: &mut impl FnMut(&[u64]) -> bool,
+) -> bool {
+    let Some(&x) = h.iter().find(|&&x| rho[x as usize] == period) else {
+        return visit(&rho);
+    };
+    // ρ(x)^ord(x) is fixed by δ on the cyclic subgroup. Enumerate at
+    // most ord(x) roots even when the supplied denominator is large.
+    let order = u64::from(group.element_order(x));
+    let mut y = 0;
+    let mut rhs = 0;
+    for _ in 0..order {
+        let phase = delta[y as usize * group.order as usize + x as usize];
+        rhs = (rhs + period - phase) % period;
+        y = group.multiply(y, x);
+    }
+    if !period.is_multiple_of(order) || !rhs.is_multiple_of(order) {
+        return false;
+    }
+    'candidate: for j in 0..order {
+        let e = rhs / order + j * (period / order);
+        let mut next = rho.clone();
+        let mut queue = vec![(x, e)];
+        while let Some((a, v)) = queue.pop() {
+            let old = next[a as usize];
+            if old == v {
+                continue;
+            }
+            if old != period {
+                continue 'candidate;
+            }
+            next[a as usize] = v;
+            for &b in h.iter().filter(|&&b| next[b as usize] != period) {
+                let sum = v + next[b as usize];
+                for (s, t) in [(a, b), (b, a)] {
+                    let k = s as usize * group.order as usize + t as usize;
+                    queue.push((group.multiply(s, t), (sum + delta[k]) % period));
+                }
+            }
+        }
+        if extend(group, h, period, delta, next, visit) {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]

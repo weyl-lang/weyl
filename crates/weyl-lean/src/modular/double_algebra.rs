@@ -22,7 +22,11 @@ pub(super) fn append(
         let ModularClaim::Lagrangian(a) = claim else {
             continue;
         };
-        let module_proof = registered.iter().find(|entry| entry.matches(a)).map(|entry| match entry.kind {
+        let kind = registered
+            .iter()
+            .find(|entry| entry.matches(a))
+            .map(|entry| entry.kind);
+        let module_proof = kind.map(|kind| match kind {
             GroupBoundaryKind::Electric => (
                 "VecG Label",
                 "Electric.tensorEquivalence (B := data) (by intro h; exact Subtype.ext ((by decide +kernel : ∀ x : Label, member x = true → x = 1) h.val h.property))",
@@ -59,12 +63,30 @@ end Induced{i}
                 seen.push((a.as_ref(), i, checked));
                 (i, checked)
             };
-        facts.typed(source, [i], Fact::Algebra, format!("Induced{id}.multiplicities"), &format!("∃ R : traceTable.Realization, ∀ j, Induced{id}.data.A.multiplicity (R.labels j) = Induced{id}.v j"));
+        facts.certify(
+            source,
+            i,
+            Fact::Algebra,
+            format!("Induced{id}.multiplicities"),
+            crate::modular::Context::Induced(id),
+        );
         if branching {
-            facts.bind(i, Fact::Branching, format!("Induced{id}.branching"));
+            facts.certify(
+                source,
+                i,
+                Fact::Branching,
+                format!("Induced{id}.branching"),
+                crate::modular::Context::Induced(id),
+            );
         }
-        if module_proof.is_some() {
-            facts.bind(i, Fact::Modules, format!("Induced{id}.modules"));
+        if let Some(kind) = kind {
+            facts.certify(
+                source,
+                i,
+                Fact::Modules,
+                format!("Induced{id}.modules"),
+                crate::modular::Context::DoubleModules(id, kind),
+            );
         }
     }
     if hecke {

@@ -1,14 +1,15 @@
-//! Twisted doubles with monomial charges. Lean builds the simple objects in the actual
+//! Twisted doubles with pointed, monomial or matrix charges. Lean builds the simple objects in the actual
 //! center of Vec_G^ω, checks S and T, and identifies the electric modules
 //! via induction, the relative tensor product and all branching ranks.
 //! For other pointed boundaries it checks braided subgroup multiplication
 //! and computes the same data in the category of modules over that algebra.
 mod duality;
+mod emit;
+mod gauge;
 mod intertwiner;
 mod lift;
 mod matrix;
 mod monomial;
-mod monomial_lift;
 mod stabilizer;
 mod subgroup;
 use super::{Certificate, Fact, ModularCategory, ModularClaim, Witnesses, entries};
@@ -36,50 +37,65 @@ fn packed(values: &[impl std::fmt::LowerHex]) -> String {
     format!("fun i : Nat => Nat.shiftRight 0x{digits} (i * {bits}) % (2 ^ {bits})")
 }
 
+use emit::DualEncoding;
+pub(super) use emit::Emit;
+use weyl_topo::{
+    lift::{self as search, is_permutation},
+    twisted_double::TwistedCharacters,
+};
 #[derive(Clone, Copy)]
-enum Presentation<'a> {
-    Monomial(&'a monomial::MonomialTable),
-    Matrix(&'a [matrix::InducedObject]),
+pub(super) enum Bulk {
+    Pointed,
+    Intrinsic(u32),
+    Spectrum,
+    Full,
 }
-
-impl<'a> From<&'a monomial::MonomialTable> for Presentation<'a> {
-    fn from(table: &'a monomial::MonomialTable) -> Self {
-        Self::Monomial(table)
-    }
+fn valid(source: &mut String, n: u32, checks: &str) {
+    writeln!(
+        source,
+        r#"theorem valid : data.Valid {n} phi := by
+  {checks}
+def zeta := Units.mk0 z (Complex.exp_ne_zero _)
+theorem primitive : IsPrimitiveRoot (zeta:ℂ) {n} := Complex.isPrimitiveRoot_exp {n} (by decide)
+theorem pos : 0 < phi.length := by decide +kernel
+abbrev w := valid.twist primitive
+abbrev X : I → TwistedDouble w := valid.X primitive"#
+    )
+    .unwrap();
 }
-
-impl Presentation<'_> {
-    fn fluxes(&self, i: usize) -> &[u32] {
-        match self {
-            Self::Monomial(t) => &t.fluxes[t.offsets[i]..][..t.dims[i] as usize],
-            Self::Matrix(t) => &t[i].fluxes,
-        }
-    }
-}
-
-fn is_permutation(p: &[usize], rank: usize) -> bool {
-    let mut seen = vec![false; rank];
-    p.len() == rank
-        && p.iter()
-            .all(|&j| j < rank && !std::mem::replace(&mut seen[j], true))
-}
-
 pub(super) fn with_rows(
     category: &ModularCategory,
     claims: &[&ModularClaim],
     witnesses: &Witnesses,
 ) -> Result<Vec<Certificate>, String> {
-    certificate(category, claims, witnesses, false)
+    certificate(category, claims, witnesses, BasisChoice::Auto)
 }
 
-/// Monomial charges are used whenever every simple object has an inducing line.
-/// `matrices` skips that search, so the matrix presentation can also be checked
-/// on a double small enough for the kernel.
+fn channels(rows: &[super::ModularRow]) -> String {
+    let rank = rows.len();
+    let mut channels = vec![0; rank.pow(3)];
+    for (i, row) in rows.iter().enumerate() {
+        for (j, product) in row.products.iter().enumerate() {
+            for &(k, m) in product {
+                channels[(i * rank + j) * rank + k] = m;
+            }
+        }
+    }
+    packed(&channels)
+}
+
+enum BasisChoice {
+    Auto,
+    /// Exercise the general basis on small examples even when inducing lines exist.
+    #[cfg(test)]
+    Matrix,
+}
+
 fn certificate(
     category: &ModularCategory,
     claims: &[&ModularClaim],
     witnesses: &Witnesses,
-    matrices: bool,
+    choice: BasisChoice,
 ) -> Result<Vec<Certificate>, String> {
     let ModularOrigin::Twisted(d) = &category.origin else {
         return Ok(vec![]);
@@ -127,9 +143,6 @@ def spins : Array Value := {}"#,
     let mut fluxes = Vec::new();
     let mut characters = Vec::new();
     let mut products = Vec::new();
-    let mut monomial_table = None;
-    let mut use_matrix = false;
-    let mut objects = Vec::new();
     if pointed {
         let ribbons = &witnesses.double_characters()?.ribbons;
         for (i, a) in d.anyons.iter().enumerate() {
@@ -163,85 +176,100 @@ def data : PointedData Label I where
             n / d.omega.den
         )
         .unwrap();
-    } else if !matrices && let Some(table) = monomial::append(d, rows, &roots, &mut source)? {
-        monomial_table = Some(table);
+        valid(&mut source, n, "constructor <;> decide +kernel");
+        let chart = lift::Chart {
+            d,
+            category,
+            flux: &fluxes,
+            characters: &characters,
+            products: &products,
+        };
+        let (mut names, mut facts) = boundaries(
+            &mut source,
+            d,
+            category,
+            claims,
+            Bulk::Pointed,
+            "",
+            Some(&chart),
+        )?;
+        chart.append(claims, &mut source, &mut names, &mut facts)?;
+        super::obstruction::twisted(category, claims, &mut source, &mut names, &mut facts)?;
+        finish(category, claims, source, names, facts)
+    } else if matches!(choice, BasisChoice::Auto)
+        && let Some(table) = search::monomial::induce(d, &roots)?
+    {
+        monomial::append(d, rows, &table, &mut source);
+        non_pointed(d, category, claims, rows, &table, source)
     } else {
-        objects = matrix::append(d, rows, &mut source)?;
-        source.insert_str(0, "import WeylLib.TwistedMatrix\n");
-        use_matrix = true;
+        let table = search::Matrix::induce(d)?;
+        matrix::append(d, rows, &mut source, &table);
+        non_pointed(d, category, claims, rows, &table, source)
     }
-    let symmetry_only = !pointed
-        && !claims.is_empty()
+}
+fn non_pointed<P: Emit>(
+    d: &TwistedCharacters,
+    category: &ModularCategory,
+    claims: &[&ModularClaim],
+    rows: &[super::ModularRow],
+    table: &P,
+    mut source: String,
+) -> Result<Vec<Certificate>, String> {
+    let symmetry_only = !claims.is_empty()
         && claims
             .iter()
             .all(|c| matches!(c, ModularClaim::Symmetry(_) | ModularClaim::NotSymmetry(_)));
-    let checks = if pointed {
-        "constructor <;> decide +kernel"
-    } else if use_matrix {
-        source.push_str("set_option Elab.async false\n");
-        matrix::check_rows(&mut source, rank, size, n, !symmetry_only);
-        "⟨by decide, by decide +kernel, cocycleAll, objRows, distinctRows, linkRows⟩"
-    } else {
-        source.push_str("set_option Elab.async false\n");
-        monomial::check_rows(&mut source, rank, n, !symmetry_only);
-        "constructor <;> first | exact linkRows | decide +kernel"
+    source.push_str("set_option Elab.async false\n");
+    let bulk = P::realize(&mut source, d, symmetry_only);
+    let (mut names, mut facts) =
+        boundaries(&mut source, d, category, claims, bulk, P::EXTRA, None)?;
+    gauge::append(
+        d,
+        category,
+        table,
+        claims,
+        &mut source,
+        &mut names,
+        &mut facts,
+    )?;
+    stabilizer::append(d, table, claims, &mut source, &mut names, &mut facts);
+    duality::append(
+        d,
+        category,
+        table,
+        claims,
+        &mut source,
+        &mut names,
+        &mut facts,
+    )?;
+    super::obstruction::non_pointed::<P>(
+        category,
+        claims,
+        rows,
+        &mut source,
+        &mut names,
+        &mut facts,
+    )?;
+    finish(category, claims, source, names, facts)
+}
+fn boundaries(
+    source: &mut String,
+    d: &TwistedCharacters,
+    category: &ModularCategory,
+    claims: &[&ModularClaim],
+    bulk: Bulk,
+    extra: &str,
+    chart: Option<&lift::Chart>,
+) -> Result<(Vec<String>, super::Obligations), String> {
+    let (size, n, rank) = (d.group.order, d.n, d.n_anyons());
+    let (fact, proof, channels) = match bulk {
+        Bulk::Spectrum => (Fact::Spectrum, "spectrum", ""),
+        Bulk::Pointed => (Fact::Traces, "realized", ""),
+        Bulk::Intrinsic(_) => (Fact::Traces, "intrinsic", ""),
+        Bulk::Full => (Fact::Traces, "realized", " fusion rankRows"),
     };
-    if use_matrix {
-        writeln!(
-            source,
-            r#"theorem valid : data.Valid labelEquiv {n} phi := {checks}
-def zeta := Units.mk0 z (Complex.exp_ne_zero _)
-theorem primitive : IsPrimitiveRoot (zeta:ℂ) {n} := Complex.isPrimitiveRoot_exp {n} (by decide)
-theorem pos : 0 < phi.length := by decide +kernel
-abbrev w := valid.twist primitive
-abbrev X : I → TwistedDouble w := valid.X primitive relation pos
-"#
-        )
-        .unwrap();
-    } else {
-        writeln!(
-            source,
-            r#"theorem valid : data.Valid {n} phi := by
-  {checks}
-def zeta := Units.mk0 z (Complex.exp_ne_zero _)
-theorem primitive : IsPrimitiveRoot (zeta:ℂ) {n} := Complex.isPrimitiveRoot_exp {n} (by decide)
-theorem pos : 0 < phi.length := by decide +kernel
-abbrev w := valid.twist primitive
-abbrev X : I → TwistedDouble w := valid.X primitive"#
-        )
-        .unwrap();
-    }
-    let (fact, statement, proof, channels) = if use_matrix && symmetry_only {
-        source.insert_str(0, "import WeylLib.TwistedMatrixLift\n");
-        (
-            Fact::Spectrum,
-            "data.Spectrum z X".to_owned(),
-            "spectrum",
-            "",
-        )
-    } else if pointed {
-        (
-            Fact::Traces,
-            "data.Realization z X".to_owned(),
-            "realized",
-            "",
-        )
-    } else if symmetry_only {
-        source.insert_str(0, "import WeylLib.TwistedMonomialSpectrum\n");
-        (
-            Fact::Traces,
-            format!("data.Realization z X (fun i j k => data.rank {n} i j k)"),
-            "intrinsic",
-            "",
-        )
-    } else {
-        (
-            Fact::Traces,
-            "data.Realization z X fusion".to_owned(),
-            "realized",
-            " fusion rankRows",
-        )
-    };
+    let context = crate::modular::Context::Twisted(bulk);
+    let statement = super::required_proposition(fact, context, 0);
     writeln!(
         source,
         r#"theorem realized : {statement} :=
@@ -252,7 +280,7 @@ abbrev X : I → TwistedDouble w := valid.X primitive"#
     .unwrap();
     let mut names = vec!["realized".into()];
     let mut facts = super::Obligations::default();
-    facts.typed(&mut source, 0..claims.len(), fact, "realized", &statement);
+    facts.certify_many(source, 0..claims.len(), fact, "realized", context);
     for (i, claim) in claims.iter().enumerate() {
         let ModularClaim::Lagrangian(a) = claim else {
             continue;
@@ -265,27 +293,41 @@ abbrev X : I → TwistedDouble w := valid.X primitive"#
             .zip(&d.anyons)
             .any(|(&v, a)| v != if a.class == 0 { a.dim } else { 0 })
         {
-            if pointed
+            if let Some(chart) = chart
                 && let Some(witness) =
-                    subgroup::Witness::find(d, a, &products, &fluxes, &characters)?
+                    subgroup::Witness::find(d, a, chart.products, chart.flux, chart.characters)?
             {
                 if !source.starts_with("import WeylLib.TwistedSubgroupModules") {
                     source.insert_str(0, "import WeylLib.TwistedSubgroupModules\n");
                 }
-                witness.write(&mut source, i, n, a)?;
+                witness.write(source, i, n, a)?;
                 names.push(format!("Subgroup{i}.multiplicity"));
                 names.push(format!("Subgroup{i}.modules"));
-                facts.bind(i, Fact::Algebra, format!("Subgroup{i}.multiplicity"));
-                facts.bind(i, Fact::Modules, format!("Subgroup{i}.modules"));
-                facts.bind(i, Fact::Branching, format!("Subgroup{i}.modules"));
+                facts.certify(
+                    source,
+                    i,
+                    Fact::Algebra,
+                    format!("Subgroup{i}.multiplicity"),
+                    crate::modular::Context::Subgroup,
+                );
+                facts.certify(
+                    source,
+                    i,
+                    Fact::Modules,
+                    format!("Subgroup{i}.modules"),
+                    crate::modular::Context::Subgroup,
+                );
+                facts.certify(
+                    source,
+                    i,
+                    Fact::Branching,
+                    format!("Subgroup{i}.modules"),
+                    crate::modular::Context::Subgroup,
+                );
             }
             continue;
         }
-        let electric_proof = if use_matrix {
-            format!("valid.electric primitive relation pos mult{i} (by decide +kernel)")
-        } else {
-            format!("valid.electric primitive mult{i} (by decide +kernel)")
-        };
+        let electric_proof = format!("valid.electric primitive{extra} mult{i} (by decide +kernel)");
         writeln!(
             source,
             r#"def mult{i} (j : I) := (#{:?} : Array Nat)[j.val]!
@@ -296,12 +338,12 @@ theorem electric{i} : ∀ j, Module.finrank ℂ (X j ⟶ (Electric.algebra w).X)
         )
         .unwrap();
         names.push(format!("electric{i}"));
-        facts.typed(
-            &mut source,
-            [i],
+        facts.certify(
+            source,
+            i,
             Fact::Algebra,
             format!("electric{i}"),
-            &format!("∀ j, Module.finrank ℂ (X j ⟶ (Electric.algebra w).X) = mult{i} j"),
+            crate::modular::Context::Electric,
         );
 
         let boundary = &a.boundary;
@@ -313,15 +355,9 @@ theorem electric{i} : ∀ j, Module.finrank ℂ (X j ⟶ (Electric.algebra w).X)
             source.insert_str(0, "import WeylLib.TwistedBoundaryMonoidal\n");
         }
         let (branches, rules) = boundary_tables(a, size as usize)?;
-        let boundary_proof = if use_matrix {
-            format!(
-                "(valid.boundary primitive relation pos branch{i} fusion{i} (by decide +kernel) (by decide +kernel)).concrete"
-            )
-        } else {
-            format!(
-                "(valid.boundary primitive branch{i} fusion{i} (by decide +kernel) (by decide +kernel)).concrete"
-            )
-        };
+        let boundary_proof = format!(
+            "(valid.boundary primitive{extra} branch{i} fusion{i} (by decide +kernel) (by decide +kernel)).concrete"
+        );
         writeln!(
             source,
             r#"def branch{i} (j : I) (g : Label) : Nat :=
@@ -334,60 +370,38 @@ theorem modules{i} : Electric.Concrete X branch{i} fusion{i} :=
         )
         .unwrap();
         names.push(format!("modules{i}"));
-        facts.typed(
-            &mut source,
-            [i],
+        facts.certify(
+            source,
+            i,
             Fact::Modules,
             format!("modules{i}"),
-            &format!("Electric.Concrete X branch{i} fusion{i}"),
+            crate::modular::Context::Electric,
         );
-        facts.bind(i, Fact::Branching, format!("modules{i}"));
+        facts.certify(
+            source,
+            i,
+            Fact::Branching,
+            format!("modules{i}"),
+            crate::modular::Context::Electric,
+        );
     }
-    super::identities(category, claims, &mut source, &mut names, &mut facts);
-    if pointed {
-        lift::Chart {
-            d,
-            category,
-            flux: &fluxes,
-            characters: &characters,
-            products: &products,
-        }
-        .append(claims, &mut source, &mut names, &mut facts)?;
-        super::obstruction::twisted(category, claims, &mut source, &mut names, &mut facts)?;
-    } else {
-        let table = monomial_table
-            .as_ref()
-            .map(Presentation::Monomial)
-            .unwrap_or(Presentation::Matrix(&objects));
-        monomial_lift::append(
-            d,
-            category,
-            table,
-            claims,
-            &mut source,
-            &mut names,
-            &mut facts,
-        )?;
-        stabilizer::append(d, table, claims, &mut source, &mut names, &mut facts);
-        duality::append(
-            d,
-            category,
-            table,
-            claims,
-            &mut source,
-            &mut names,
-            &mut facts,
-        )?;
-        super::obstruction::monomial(
-            category,
-            claims,
-            rows,
-            use_matrix,
-            &mut source,
-            &mut names,
-            &mut facts,
-        )?;
-    }
+    super::identities(
+        category,
+        claims,
+        source,
+        &mut names,
+        &mut facts,
+        "fixedLift",
+    );
+    Ok((names, facts))
+}
+fn finish(
+    category: &ModularCategory,
+    claims: &[&ModularClaim],
+    mut source: String,
+    mut names: Vec<String>,
+    mut facts: super::Obligations,
+) -> Result<Vec<Certificate>, String> {
     super::restriction::append(category, claims, &mut source, &mut names, &mut facts)?;
     source.push_str("end\n");
     Ok(vec![Certificate::witness(source, names, facts)?])
@@ -445,38 +459,27 @@ mod tests {
 
     #[test]
     fn stabilizer_emits_only_complete_refusals() {
-        use super::super::Table;
         let cat = ModularCategory::from_twisted_double(FinGroup::symmetric(3), &[1]).unwrap();
         let ModularOrigin::Twisted(d) = &cat.origin else {
             unreachable!()
         };
-        let rows = Table::of_category(&cat).rows().unwrap();
         let roots = (0..d.n)
             .map(|k| Cyclotomic::root(d.n, i64::from(k)))
             .collect::<Vec<_>>();
-        let table = monomial::append(d, &rows, &roots, &mut String::new())
-            .unwrap()
-            .unwrap();
+        let table = search::monomial::induce(d, &roots).unwrap().unwrap();
         let rank = d.n_anyons();
         let mut p = (0..rank).collect::<Vec<_>>();
         let id = ModularClaim::NotSymmetry(p.clone());
         let mut source = String::new();
         let mut names = vec![];
         let mut facts = crate::modular::Obligations::default();
-        stabilizer::append(
-            d,
-            (&table).into(),
-            &[&id],
-            &mut source,
-            &mut names,
-            &mut facts,
-        );
+        stabilizer::append(d, &table, &[&id], &mut source, &mut names, &mut facts);
         assert!(source.is_empty() && names.is_empty() && facts.is_empty());
         let invalid = ModularClaim::Symmetry(vec![0; rank]);
-        monomial_lift::append(
+        gauge::append(
             d,
             &cat,
-            (&table).into(),
+            &table,
             &[&invalid],
             &mut source,
             &mut names,
@@ -490,7 +493,7 @@ mod tests {
         let negative = ModularClaim::NotSymmetry(p);
         stabilizer::append(
             d,
-            (&table).into(),
+            &table,
             &[&id, &negative],
             &mut source,
             &mut names,
@@ -725,9 +728,14 @@ mod tests {
             .map(ModularClaim::Symmetry)
             .collect();
         let rows = Witnesses::new(&cat, &super::super::Table::of_category(&cat)).unwrap();
-        let cert = certificate(&cat, &claims.iter().collect::<Vec<_>>(), &rows, true)
-            .unwrap()
-            .remove(0);
+        let cert = certificate(
+            &cat,
+            &claims.iter().collect::<Vec<_>>(),
+            &rows,
+            BasisChoice::Matrix,
+        )
+        .unwrap()
+        .remove(0);
         assert!(cert.source.contains("def data : MatrixData"));
         let mut counts = [0; 3];
         for i in 0..claims.len() {
@@ -757,6 +765,31 @@ mod tests {
         let start = std::time::Instant::now();
         lean.certify(&cert.source, &cert.names).unwrap();
         eprintln!("certified matrix {class:?} {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn incomplete_search_never_marks_a_refusal() {
+        use super::super::{Table, report};
+        let cat = ModularCategory::from_twisted_double(FinGroup::symmetric(3), &[3]).unwrap();
+        let rows = Witnesses::new(&cat, &Table::of_category(&cat)).unwrap();
+        // Moves the vacuum to nonzero flux. Gauge search exhausts, the
+        // stabilizer does not apply and the matrix extension is unsupported.
+        let ModularOrigin::Twisted(d) = &cat.origin else {
+            unreachable!()
+        };
+        let mut p: Vec<_> = (0..d.n_anyons()).collect();
+        p.swap(0, d.anyons.iter().position(|a| a.class != 0).unwrap());
+        let claim = ModularClaim::Symmetry(p);
+        for choice in [BasisChoice::Auto, BasisChoice::Matrix] {
+            let cert = certificate(&cat, &[&claim], &rows, choice)
+                .unwrap()
+                .remove(0);
+            let facts = cert.facts.iter().map(|&(_, f)| f).collect();
+            let result = report::checked(&cat, &claim, &facts);
+            assert!(!result.is_complete());
+            assert!(!facts.contains(&Fact::Restriction));
+            assert!(result.open.iter().all(|s| !s.contains("refuted")));
+        }
     }
 
     #[test]

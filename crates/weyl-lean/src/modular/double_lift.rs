@@ -1,14 +1,18 @@
 //! Discover actual changes of presentation of an untwisted double. An S,T
 //! permutation alone supplies neither a tensorator nor an algebra isomorphism.
 mod abelian;
-mod partial;
 mod transport;
 use super::{ModularCategory, ModularClaim, Witnesses};
 use partial::Splitting;
-use std::collections::{BTreeSet, VecDeque};
 use std::fmt::Write;
 use weyl_group::FinGroup;
-use weyl_topo::{Cocycle, RibbonElement, condensation::ModularOrigin, double::DoubleCharacters};
+#[cfg(test)]
+use weyl_topo::lift::word::relabellings;
+use weyl_topo::lift::{
+    Search, partial,
+    word::{Change, Lift, Step, discover, then},
+};
+use weyl_topo::{Cocycle, condensation::ModularOrigin, double::DoubleCharacters};
 
 /// Refer to the existing subgroup proof if the boundary is also a claim.
 pub(super) fn boundary_index(c: &ModularCategory, claims: &[&ModularClaim], i: usize) -> usize {
@@ -18,111 +22,6 @@ pub(super) fn boundary_index(c: &ModularCategory, claims: &[&ModularClaim], i: u
             |x| matches!(x, ModularClaim::Lagrangian(a) if a.same_boundary(&c.lagrangians[i])),
         )
         .unwrap_or(claims.len() + i)
-}
-
-/// Visit the automorphisms of the input group whose every pair of assigned elements
-/// satisfies `matches`, until `visit` returns `true`. Each partial map forces all products
-/// in its domain, which prevents factorial enumeration.
-fn automorphisms(
-    g: &FinGroup,
-    matches: &impl Fn(u32, u32, u32, u32) -> bool,
-    f: Vec<u32>,
-    visit: &mut impl FnMut(Vec<u32>) -> bool,
-) -> bool {
-    let Some(a) = (0..g.order).find(|&x| f[x as usize] == g.order) else {
-        return visit(f);
-    };
-    'image: for b in 1..g.order {
-        if f.contains(&b) || g.element_order(a) != g.element_order(b) {
-            continue;
-        }
-        let mut next = f.clone();
-        let mut todo = vec![(a, b)];
-        while let Some((x, y)) = todo.pop() {
-            if next[x as usize] == y {
-                continue;
-            }
-            if next[x as usize] != g.order || next.contains(&y) {
-                continue 'image;
-            }
-            next[x as usize] = y;
-            for (t, &u) in next.iter().enumerate().filter(|(_, u)| **u != g.order) {
-                let t = t as u32;
-                if !matches(x, y, t, u) || !matches(t, u, x, y) {
-                    continue 'image;
-                }
-                todo.push((g.multiply(x, t), g.multiply(y, u)));
-                todo.push((g.multiply(t, x), g.multiply(u, y)));
-            }
-        }
-        if automorphisms(g, matches, next, visit) {
-            return true;
-        }
-    }
-    false
-}
-
-/// The partial map that fixes the identity only.
-fn unassigned(g: &FinGroup) -> Vec<u32> {
-    let mut image = vec![g.order; g.order as usize];
-    image[0] = 0;
-    image
-}
-
-/// An automorphism of the input group that induces the permutation `p`.
-fn relabel(g: &FinGroup, rows: &[RibbonElement], p: &[usize]) -> Option<Vec<u32>> {
-    let matches = |a: u32, b: u32, x: u32, y: u32| {
-        p.iter()
-            .enumerate()
-            .all(|(i, &j)| rows[i].coefficient(x, a) == rows[j].coefficient(y, b))
-    };
-    let mut found = None;
-    automorphisms(g, &matches, unassigned(g), &mut |f| {
-        found = Some(f);
-        true
-    });
-    found
-}
-
-/// The most group automorphisms read off as generators of the word search.
-const MAX_AUTOMORPHISMS: usize = 1024;
-/// The most permutations of simple objects the word search reaches.
-const MAX_WORD_IMAGES: usize = 4096;
-
-/// One automorphism for every nontrivial permutation of the simple objects that group
-/// automorphisms induce, among the first [`MAX_AUTOMORPHISMS`].
-fn relabellings(d: &DoubleCharacters, rows: &[RibbonElement]) -> Vec<Step> {
-    let mut steps: Vec<Step> = Vec::new();
-    let mut visited = 0;
-    automorphisms(
-        &d.group,
-        &|_, _, _, _| true,
-        unassigned(&d.group),
-        &mut |f| {
-            visited += 1;
-            let image = rows
-                .iter()
-                .map(|row| {
-                    let mut out = RibbonElement::zero(d.n);
-                    for (x, a, value) in row.terms() {
-                        out.add_term(f[x as usize], f[a as usize], value);
-                    }
-                    rows.iter().position(|r| *r == out)
-                })
-                .collect::<Option<Vec<_>>>();
-            if let Some(image) = image
-                && image.iter().enumerate().any(|(i, &j)| i != j)
-                && steps.iter().all(|s| s.image != image)
-            {
-                steps.push(Step {
-                    change: Change::Relabel(f),
-                    image,
-                });
-            }
-            visited >= MAX_AUTOMORPHISMS
-        },
-    );
-    steps
 }
 
 fn cocycle(
@@ -307,108 +206,6 @@ end Transport{j}"#
     writeln!(trace, "end Exchange{i}").unwrap();
 }
 
-enum Change {
-    Relabel(Vec<u32>),
-    Fourier(Splitting),
-    Twist(Cocycle),
-}
-
-/// A braided autoequivalence with its permutation of the simple objects.
-struct Step {
-    change: Change,
-    image: Vec<usize>,
-}
-
-/// Braided autoequivalences whose composite induces a permutation: the distinct factors,
-/// and the word in them, first applied first.
-struct Lift {
-    steps: Vec<Step>,
-    word: Vec<usize>,
-}
-
-/// A shortest word in group automorphisms, partial Fourier transforms and cocycle twists
-/// that induces `p`. `None` says only that the bounded search found no such word.
-fn discover(
-    c: &ModularCategory,
-    d: &DoubleCharacters,
-    chars: &[RibbonElement],
-    p: &[usize],
-) -> Option<Lift> {
-    if let Some(f) = relabel(&d.group, chars, p) {
-        return Some(Lift {
-            steps: vec![Step {
-                change: Change::Relabel(f),
-                image: p.to_vec(),
-            }],
-            word: vec![0],
-        });
-    }
-    let fourier = partial::splittings(&d.group, d.n)
-        .into_iter()
-        .filter_map(|split| {
-            let image = split.image(d, chars)?;
-            Some(Step {
-                change: Change::Fourier(split),
-                image,
-            })
-        });
-    let twists = c.lagrangians.iter().filter_map(|a| {
-        let (h, psi) = a.subgroup_witness.as_ref()?;
-        let (twist, image) = d.cocycle_image(h, psi)?;
-        Some(Step {
-            change: Change::Twist(twist),
-            image,
-        })
-    });
-    let mut generators: Vec<Step> = fourier.chain(twists).collect();
-    if generators.is_empty() {
-        return None;
-    }
-    generators.extend(relabellings(d, chars));
-
-    let word = shortest_word(&generators, p)?;
-    let mut used = word.clone();
-    used.sort_unstable();
-    used.dedup();
-    let word = word
-        .iter()
-        .map(|g| used.binary_search(g).expect("a letter of the word"))
-        .collect();
-    let steps = generators
-        .into_iter()
-        .enumerate()
-        .filter(|(g, _)| used.binary_search(g).is_ok())
-        .map(|(_, step)| step)
-        .collect();
-    Some(Lift { steps, word })
-}
-
-/// `second ∘ first` as permutations.
-fn then(first: &[usize], second: &[usize]) -> Vec<usize> {
-    first.iter().map(|&a| second[a]).collect()
-}
-
-/// Breadth-first search for a nonempty word in `generators` whose composite is `p`.
-fn shortest_word(generators: &[Step], p: &[usize]) -> Option<Vec<usize>> {
-    let identity: Vec<usize> = (0..p.len()).collect();
-    let mut seen = BTreeSet::from([identity.clone()]);
-    let mut queue = VecDeque::from([(identity, Vec::new())]);
-    while let Some((image, word)) = queue.pop_front() {
-        for (g, step) in generators.iter().enumerate() {
-            let next = then(&image, &step.image);
-            let mut longer: Vec<usize> = word.clone();
-            longer.push(g);
-            if next == p {
-                return Some(longer);
-            }
-            if seen.len() < MAX_WORD_IMAGES && seen.insert(next.clone()) {
-                queue.push_back((next, longer));
-            }
-        }
-    }
-    None
-}
-
 pub(super) fn append(
     category: &ModularCategory,
     witnesses: &Witnesses,
@@ -450,7 +247,8 @@ pub(super) fn append(
         {
             continue;
         }
-        let Some(lift) = discover(category, d, &witnesses.double_characters()?.ribbons, p) else {
+        let Search::Found(lift) = discover(category, d, &witnesses.double_characters()?.ribbons, p)
+        else {
             continue;
         };
         pending.push((i, p.as_slice(), lift));
@@ -490,16 +288,41 @@ pub(super) fn append(
                 lift.append(&i.to_string(), category, d, claims, trace, trace_names)?;
             (i, p, transported)
         };
-        trace_facts.lift(i, &format!("Exchange{i}"));
+        trace_facts.lift(trace, i, crate::modular::Action::Word);
         if transported {
             known.insert(p, i);
-            trace_facts.exchange(i, category.lagrangians.len());
+            trace_facts.exchange(
+                trace,
+                i,
+                crate::modular::Action::Word,
+                category
+                    .boundary_action(p)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(k, j)| {
+                        (
+                            boundary_index(category, claims, k),
+                            boundary_index(category, claims, j),
+                        )
+                    }),
+            );
         }
     }
     Ok(())
 }
 
-impl Lift {
+trait EmitWord {
+    fn append(
+        &self,
+        claim: &str,
+        category: &ModularCategory,
+        d: &DoubleCharacters,
+        claims: &[&ModularClaim],
+        trace: &mut String,
+        names: &mut Vec<String>,
+    ) -> Result<bool, String>;
+}
+impl EmitWord for Lift {
     /// Emit every factor once, then the composites of the prefixes of the word, the whole
     /// word being `Exchange{claim}`. Returns whether every boundary algebra is transported.
     fn append(
@@ -634,7 +457,13 @@ mod tests {
                     .expect("a permutation of the simple objects")
             })
             .chain(twists)
-            .chain(relabellings(d, chars).into_iter().map(|s| s.image))
+            .chain(
+                relabellings(d, chars)
+                    .found()
+                    .unwrap()
+                    .into_iter()
+                    .map(|s| s.image),
+            )
             .collect();
         let mut group = vec![(0..c.t.len()).collect::<Vec<_>>()];
         let mut at = 0;
@@ -655,7 +484,9 @@ mod tests {
                 .map(|(i, &j)| (c.anyon_names[i].clone(), c.anyon_names[j].clone()))
                 .collect();
             assert!(c.verify_duality("generated", Some(&pairs)).is_ok());
-            let lift = discover(&c, d, chars, p).expect("a word in the generators");
+            let lift = discover(&c, d, chars, p)
+                .found()
+                .expect("a word in the generators");
             let image = lift
                 .word
                 .iter()
@@ -716,6 +547,7 @@ mod tests {
             &witnesses(&c).double_characters().unwrap().ribbons,
             &p,
         )
+        .found()
         .unwrap();
         lift.word = vec![0, 0, 0];
         let at = file.source.strip_suffix("end\n").unwrap().len();
@@ -983,7 +815,9 @@ theorem rejectWrongInverse : ¬ (∀ i j, Scalar.dot phi (backward j) (fun a => 
             dfs(&c, 1, &mut perm, &mut used, &mut syms);
             let discovered = syms
                 .iter()
-                .filter(|p| p.iter().copied().eq(0..rank) || discover(&c, d, chars, p).is_some())
+                .filter(|p| {
+                    p.iter().copied().eq(0..rank) || discover(&c, d, chars, p).found().is_some()
+                })
                 .count();
             assert_eq!(
                 (syms.len(), discovered),
@@ -1000,7 +834,12 @@ theorem rejectWrongInverse : ¬ (∀ i j, Scalar.dot phi (backward j) (fun a => 
         };
         let w = witnesses(&q8);
         let chars = &w.double_characters().unwrap().ribbons;
-        let step = relabellings(d, chars).into_iter().next().unwrap();
+        let step = relabellings(d, chars)
+            .found()
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
         let claim = ModularClaim::Symmetry(step.image);
         let mut facts = crate::modular::Obligations::default();
         let mut names = vec![];

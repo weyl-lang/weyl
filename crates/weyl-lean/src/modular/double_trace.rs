@@ -150,12 +150,12 @@ theorem vacuum_object : ∀ R : traceTable.Realization,
     .unwrap();
     let mut names = vec!["realized".to_string(), "vacuum_object".to_string()];
     let mut facts = super::Obligations::default();
-    facts.typed(
+    facts.certify_many(
         &mut source,
         0..claims.len(),
         Fact::Traces,
         "realized",
-        "Nonempty traceTable.Realization",
+        crate::modular::Context::Double,
     );
     super::double_algebra::append(category, claims, &mut source, &mut names, &mut facts)?;
     super::obstruction::untwisted(category, claims, &mut source, &mut names, &mut facts)?;

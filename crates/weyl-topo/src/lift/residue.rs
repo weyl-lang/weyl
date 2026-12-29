@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 /// A sparse row; the key `vars` holds the right-hand side.
 type Row = BTreeMap<usize, u64>;
 
-pub(super) struct System {
+pub struct System {
     n: u64,
     vars: usize,
     pivots: BTreeMap<usize, Row>,
@@ -36,7 +36,7 @@ fn bezout(a: i128, b: i128) -> (i128, i128, i128) {
 impl System {
     /// The modulus fits `u32`, so that products of residues and of Bézout
     /// coefficients stay within `i128`.
-    pub(super) fn new(n: u32, vars: usize) -> Self {
+    pub fn new(n: u32, vars: usize) -> Self {
         assert!(n > 0);
         Self {
             n: u64::from(n),
@@ -73,7 +73,7 @@ impl System {
     }
 
     /// Add `Σ coefficient · x_var ≡ rhs`.
-    pub(super) fn add(&mut self, terms: &[(usize, i64)], rhs: u64) {
+    pub fn add(&mut self, terms: &[(usize, i64)], rhs: u64) {
         let n = i128::from(self.n);
         let mut row = Row::new();
         for &(var, c) in terms {
@@ -118,7 +118,7 @@ impl System {
     }
 
     /// One solution, with every free unknown zero.
-    pub(super) fn solve(&self) -> Option<Vec<u64>> {
+    pub fn solve(&self) -> Option<Vec<u64>> {
         if !self.consistent {
             return None;
         }
@@ -140,7 +140,7 @@ impl System {
     }
 
     /// Generators of the solutions of the homogeneous system.
-    pub(super) fn kernel(&self) -> Vec<Vec<u64>> {
+    pub fn kernel(&self) -> Vec<Vec<u64>> {
         let n = i128::from(self.n);
         (0..self.vars)
             .filter_map(|top| {
@@ -162,7 +162,7 @@ impl System {
     }
 
     /// The least representative of a vector modulo the span of the rows.
-    pub(super) fn reduce(&self, x: &mut [u64]) {
+    pub fn reduce(&self, x: &mut [u64]) {
         for (&col, row) in &self.pivots {
             let times = x[col] / row[&col];
             for (&k, &v) in row.range(..self.vars) {

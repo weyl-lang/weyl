@@ -76,12 +76,15 @@ theorem exclude{i} : ¬ ∃ A, WeylLib.Topo.BoundaryObstruction.Occurs {family} 
         }
         writeln!(source, "#print axioms exclude{i}").unwrap();
         names.push(format!("exclude{i}"));
-        facts.typed(
+        facts.certify(
             source,
-            [i],
+            i,
             Fact::Obstruction,
             format!("exclude{i}"),
-            &format!("¬ ∃ A, WeylLib.Topo.BoundaryObstruction.Occurs {family} candidate{i} A"),
+            match kind {
+                Realization::Twisted => crate::modular::Context::Electric,
+                Realization::Pointed => crate::modular::Context::Cyclic,
+            },
         );
     }
     Ok(())
@@ -141,12 +144,10 @@ fn gram_defect(rows: &[super::ModularRow], v: &[u32]) -> Option<GramDefect> {
 }
 
 /// Exclusions from the realized simple objects of a non-pointed twisted double,
-/// presented by monomial charges or (`matrices`) by matrices.
-pub(super) fn monomial(
+pub(super) fn non_pointed<P: super::twisted_boundary::Emit>(
     category: &ModularCategory,
     claims: &[&ModularClaim],
     rows: &[super::ModularRow],
-    matrices: bool,
     source: &mut String,
     names: &mut Vec<String>,
     facts: &mut crate::modular::Obligations,
@@ -162,18 +163,7 @@ pub(super) fn monomial(
         let proof = if v.first() != Some(&1) {
             format!("realized.not_occurs_of_vacuum unitChannels candidate{i} (by decide +kernel)")
         } else if let Some(j) = category.nonboson(v) {
-            if matrices {
-                let k = (1..category.n)
-                    .find(|&k| weyl_num::Cyclotomic::root(category.n, k.into()) == category.t[j])
-                    .ok_or("spin is not a root of unity in the specified field")?;
-                format!(
-                    "realized.not_occurs_of_phase candidate{i} {j} (by decide +kernel) primitive relation pos {k} (by decide +kernel) (by decide +kernel) (by decide +kernel)"
-                )
-            } else {
-                format!(
-                    "realized.not_occurs_of_phase candidate{i} {j} (by decide +kernel) valid primitive relation pos (by decide +kernel)"
-                )
-            }
+            P::phase(category, i, j)?
         } else if d != category.total_dim {
             format!(
                 "realized.not_occurs_of_dimension unitChannels candidate{i} (by decide +kernel)"
@@ -185,14 +175,7 @@ pub(super) fn monomial(
             continue;
         };
         if first {
-            source.insert_str(
-                0,
-                if matrices {
-                    "import WeylLib.TwistedMatrixObstruction\n"
-                } else {
-                    "import WeylLib.TwistedMonomialObstruction\n"
-                },
-            );
+            source.insert_str(0, P::OBSTRUCTION);
             source.push_str(
                 "theorem unitChannels : ∀ j : I, fusion 0 j j = 1 := by decide +kernel\n",
             );
@@ -207,12 +190,12 @@ theorem exclude{i} : ¬ ∃ A, WeylLib.Topo.BoundaryObstruction.Occurs X candida
         )
         .unwrap();
         names.push(format!("exclude{i}"));
-        facts.typed(
+        facts.certify(
             source,
-            [i],
+            i,
             Fact::Obstruction,
             format!("exclude{i}"),
-            &format!("¬ ∃ A, WeylLib.Topo.BoundaryObstruction.Occurs X candidate{i} A"),
+            crate::modular::Context::Electric,
         );
     }
     Ok(())
@@ -304,7 +287,13 @@ theorem exclude{i} (R : traceTable.Realization) : ¬ ∃ A,
         }
         writeln!(source, "#print axioms exclude{i}").unwrap();
         names.push(format!("exclude{i}"));
-        facts.typed(source, [i], Fact::Obstruction, format!("exclude{i}"), &format!("∀ R : traceTable.Realization, ¬ ∃ A, WeylLib.Topo.BoundaryObstruction.Occurs (fun j => TraceTable.simpleObject (R.labels j)) candidate{i} A"));
+        facts.certify(
+            source,
+            i,
+            Fact::Obstruction,
+            format!("exclude{i}"),
+            crate::modular::Context::Double,
+        );
     }
     Ok(())
 }

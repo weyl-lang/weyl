@@ -11,6 +11,7 @@ pub mod double_fusion;
 pub mod fusion;
 pub mod gauge;
 pub mod irrep;
+pub mod lift;
 mod linalg;
 pub mod modular;
 pub mod twisted_double;

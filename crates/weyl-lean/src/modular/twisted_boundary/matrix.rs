@@ -1,8 +1,6 @@
 //! General matrix projective representations for twisted doubles (`WeylLib.TwistedMatrix`).
 //!
-//! When a centralizer projective irrep has no inducing one-dimensional character (as occurs
-//! starting at order 24, e.g. `C₂ × A₄`), this module builds exact cyclotomic action matrices
-//! via Dixon's method (`weyl_topo::irrep::MatrixIrrep::construct`) and induces them to `G`.
+//! The induced actions are constructed in `weyl_topo::lift::matrix`.
 #[cfg(test)]
 use super::super::Certificate;
 use super::super::ModularRow;
@@ -10,74 +8,11 @@ use super::super::ModularRow;
 use super::super::entries;
 use super::packed;
 use std::fmt::Write;
+#[cfg(test)]
 use weyl_num::Cyclotomic;
-use weyl_topo::{irrep::MatrixIrrep, twisted_double::TwistedCharacters};
-
-pub(super) struct InducedObject {
-    pub dim: usize,
-    pub fluxes: Vec<u32>,
-    /// `act[x][row][col]` for `x ∈ 0..|G|`, `row, col ∈ 0..dim`.
-    pub act: Vec<Vec<Vec<Cyclotomic>>>,
-}
-
-/// Induce a centralizer projective irrep (monomial or non-monomial) to an exact
-/// cyclotomic matrix representation of the twisted double `D^ω(G)`.
-pub(super) fn induce_object(d: &TwistedCharacters, i: usize) -> Result<InducedObject, String> {
-    let a = &d.anyons[i];
-    let z = &d.centralizers[a.class];
-    let irrep = z.irreps[a.irrep];
-    let rep = MatrixIrrep::construct(&z.extension, &z.table, irrep)?;
-    let group = &d.group;
-    let size = group.order as usize;
-    let n = d.n;
-    let den = d.omega.den;
-    let scale = n / den;
-    let g = z.representative;
-    let reps: Vec<u32> = group
-        .left_cosets(&z.elements)
-        .into_iter()
-        .map(|x| group.inverse(x))
-        .collect();
-    let deg = rep.degree;
-    let dim = reps.len() * deg;
-    if dim != a.dim as usize {
-        return Err("incorrect induced projective dimension".into());
-    }
-
-    let mut factor = vec![(0usize, 0usize); size];
-    for (s, &u) in reps.iter().enumerate() {
-        for (k, &h) in z.elements.iter().enumerate() {
-            factor[group.multiply(h, u) as usize] = (s, k);
-        }
-    }
-
-    let mut fluxes = Vec::with_capacity(dim);
-    for &t in &reps {
-        let f = group.conjugate(g, group.inverse(t));
-        for _ in 0..deg {
-            fluxes.push(f);
-        }
-    }
-
-    let zero = Cyclotomic::zero(n);
-    let mut act = vec![vec![vec![zero.clone(); dim]; dim]; size];
-    for x in 0..group.order {
-        for (r, &t) in reps.iter().enumerate() {
-            let (s, k) = factor[group.multiply(t, x) as usize];
-            let correction = d.theta(g, t, x) - d.theta(g, z.elements[k], reps[s]);
-            let phase = Cyclotomic::root(n, i64::from(scale) * correction);
-            let mat = &rep.matrices[(k as u32 * den) as usize];
-            for alpha in 0..deg {
-                for beta in 0..deg {
-                    act[x as usize][r * deg + alpha][s * deg + beta] = &phase * &mat[alpha][beta];
-                }
-            }
-        }
-    }
-
-    Ok(InducedObject { dim, fluxes, act })
-}
-
+#[cfg(test)]
+use weyl_topo::lift::matrix::induce_object;
+use weyl_topo::{lift::Matrix, twisted_double::TwistedCharacters};
 #[cfg(test)]
 fn packed_slices(size: usize, values: &[u32]) -> String {
     let slice_len = size * size;
@@ -247,8 +182,8 @@ pub(super) fn append(
     d: &TwistedCharacters,
     rows: &[ModularRow],
     source: &mut String,
-) -> Result<Vec<InducedObject>, String> {
-    let mut objects = Vec::new();
+    table: &Matrix,
+) {
     let rank = d.n_anyons();
     let size = d.group.order as usize;
     let n = d.n;
@@ -259,9 +194,7 @@ pub(super) fn append(
     let mut fluxes = Vec::new();
     let mut mats = Vec::new();
 
-    for i in 0..rank {
-        let obj = induce_object(d, i)
-            .map_err(|e| format!("no exact matrices for simple object {i}: {e}"))?;
+    for obj in &table.0 {
         dims.push(obj.dim);
         flux_offsets.push(fluxes.len());
         mat_offsets.push(mats.len());
@@ -271,7 +204,6 @@ pub(super) fn append(
                 mats.extend_from_slice(row);
             }
         }
-        objects.push(obj);
     }
 
     // A dense table contains many repeated zeroes and roots of unity. Keep
@@ -287,15 +219,6 @@ pub(super) fn append(
         });
         indices.push(*index);
     }
-    let mut channels = vec![0u32; rank.pow(3)];
-    for (i, row) in rows.iter().enumerate() {
-        for (j, product) in row.products.iter().enumerate() {
-            for &(k, m) in product {
-                channels[(i * rank + j) * rank + k] = m;
-            }
-        }
-    }
-
     writeln!(
         source,
         r#"def dims := {}
@@ -319,10 +242,9 @@ def data : MatrixData Label I where
         packed(&fluxes),
         unique.join(","),
         packed(&indices),
-        packed(&channels)
+        super::channels(rows)
     )
     .unwrap();
-    Ok(objects)
 }
 
 pub(super) fn check_rows(source: &mut String, rank: usize, size: u32, n: u32, fusion: bool) {
@@ -512,7 +434,7 @@ mod tests {
         let mut claims = vec![&lagrangian, &identity, &exchange];
         claims.extend(&excluded);
         let w = Witnesses::new(&cat, &Table::of_category(&cat)).unwrap();
-        let cert = super::super::certificate(&cat, &claims, &w, true)
+        let cert = super::super::certificate(&cat, &claims, &w, super::super::BasisChoice::Matrix)
             .unwrap()
             .remove(0);
         assert!(cert.source.contains("data : MatrixData Label I"));
