@@ -4,6 +4,7 @@ target/
 # Internal design notes; not part of the published sources.
 DESIGN.md
 TODO.md
+research_notes/
 
 # Lean build outputs, proof cache and Mathlib checkout.
 lean/.lake/

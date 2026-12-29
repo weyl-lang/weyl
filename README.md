@@ -62,6 +62,34 @@ Documentation: <https://www.weyl-lang.org>
 
 Version 0.1.0 is a preview. These workflows run end to end and are covered by tests:
 
+- **[La₂CuO₄ spin waves](examples/la2cuo4_spin_wave.weyl).** Fourth-order square Hubbard
+  exchange and linear spin waves give (t, U) = (0.306, 2.294) eV at 10 K and
+  (0.334, 2.984) eV at 295 K from five constant-Q scans per temperature.
+  [Coldea et al. (2001)](https://arxiv.org/abs/cond-mat/0006384) reported
+  (0.30, 2.2) and (0.33, 2.9) eV. At fixed U = 2.2 eV the 10 K data favor
+  fourth order over nearest neighbors by ΔAIC = 31.84 (12.44 with theory
+  diagnostics). Dropping to second order or halving the 10 K error bars
+  changes the fixed-point verdict from consistent to undecided. A local debug
+  run took 15.0 s and 558 MiB peak RSS.
+- **D(S₃) boundary transitions.** The [ℤ₃](examples/ds3_z3_boundary_pcut.weyl),
+  [ℤ₂](examples/ds3_boundary_pcut.weyl) and [trivial](examples/ds3_rough_boundary_pcut.weyl)
+  subgroups give q = 2, 3, 6. Exact rational density, hopping and gap tables
+  reach pure orders 10, 10, 8 and total order 6 in (x, κ) at J = 2 and 3.
+  For q = 3, e₀ starts at −1 − x/3 − x²/9 and Δ at 1 − 2x/3 − x²/3.
+  The xκ² gap coefficient changes from 1/36 to 1/81 as J goes from 2 to 3.
+  At J = 2 the x²κ² density coefficient is 1/216. Pure dlog-Padé gives
+  (1.00047, 0.83943) against (1, 5/6), with large approximant spreads.
+  The q = 2 free-fermion benchmark holds to all orders, Δ = 1 − x.
+  The q = 6 self-dual transition is first order. We found no published
+  order-by-order finite-J table for these fields.
+  Periodic Potts ED checks the pure densities and gaps, including pinned
+  defects. Raw ℂ[S₃] edge ED checks both momenta on L = 2, 3 through order
+  6 on the same cylinder. Thermodynamic `coefficient_coverage` for the
+  finite-J density and gaps stops at order 2 before wrap-around. Individual
+  mobile hopping coefficients are resolved through order 1 at finite J.
+  Free fermions check all pure q = 2 hoppings through order 10.
+  With J = 2, debug CLI runs including ED took 0.40, 2.20 and 5.84 seconds
+  for q = 2, 3 and 6, with peak RSS of 56,964, 62,748 and 114,380 KiB.
 - **Toric-code boundaries.** Static checks of commutation, Hermiticity, locality and
   anyon condensation; pCUT series to 14th order by linked-cluster expansion; comparison
   with the exact free-fermion solution and with exact diagonalization; dlog-Padé
@@ -69,14 +97,32 @@ Version 0.1.0 is a preview. These workflows run end to end and are covered by te
   bound, so `require uncertainty of … < ε` is not satisfied by approximant agreement
   (`examples/toric_boundary.weyl`).
 - **pCUT on chains and lattices.** High-field series of qubit models on a periodic chain
-  and on square or triangular lattices in the thermodynamic limit: ground-state energy
-  per site, one-particle hopping amplitudes by displacement, gap, and dlog-Padé critical
-  point. The transverse-field Ising chain reproduces the free-fermion solution to every
-  computed order. For the infinite chain with unit transverse field and nearest-neighbor
-  coupling J, the [exact zero-momentum gap](https://arxiv.org/pdf/2111.15107)
+  and on square, triangular or honeycomb lattices in the thermodynamic limit give
+  the ground-state energy per cell, one-particle hopping amplitudes by displacement,
+  the gap and dlog-Padé estimates of the critical point. The transverse-field Ising
+  chain reproduces the free-fermion solution to every computed order. For the
+  infinite chain with unit transverse field and nearest-neighbor coupling J, the [exact zero-momentum gap](https://arxiv.org/pdf/2111.15107)
   `2|1−J|` independently certifies `x_c = zν = 1` on the positive branch.
   The square lattice gives `(J/h)_c ≈ 0.329` at order 8
   (`examples/ising_chain_pcut.weyl`, `examples/ising_square_pcut.weyl`).
+  The [honeycomb example](examples/ising_honeycomb_pcut.weyl) has two vertices per
+  cell. The Bloch matrix has a common diagonal `d(k)` from `ω.t` and a directed
+  hopping `b(k)` from `ω.t01`. Its eigenvalues are `d(k) ± |b(k)|`. At zero
+  momentum and at (π,π), `Δ` and `Eπ` label the lower branch near small positive
+  J, and `Δ.upper` and `Eπ.upper` give the other branch. For a data set with
+  columns `kx` and `ky`, `compare ω` evaluates the lower eigenvalue at each row.
+  The exact dispersion currently requires one vertex per cell or two vertices
+  with equal diagonal amplitudes.
+  A uniform qubit field `H₀ = −Σ(x X + z Z)` also works when `r = √(x² + z²)`
+  is a positive integer in the chosen units. Weyl rotates the perturbation into
+  the same basis as the field and uses the level spacing `2r`.
+- **Operator pCUT.** An explicit `pCUT of` can use independent fermion occupation
+  projectors, boson numbers or spin ladders in H₀. Weyl checks that the combined
+  spectrum has no missing levels. For example, `3 c†_2 c_2` has spacing 3, while
+  `c†_1 c_1 + 3 c†_2 c_2` skips level 2. The operator solver accepts polynomial
+  perturbations from an earlier SW expansion through total degree eight. It
+  requires numeric transfers and an unrestricted expansion. When microscopic
+  transition templates are unavailable, `integrate out` still selects SW.
 - **Gauge models and quantum doubles.** `stack`, `couple`, `gauge` and `dual`
   combinators and microscopic boundary Hamiltonians. Use `under H` to select the
   Hamiltonian for a condensation or cylinder claim
@@ -152,6 +198,9 @@ Version 0.1.0 is a preview. These workflows run end to end and are covered by te
   derived quantities; little-group labels are supported at time-reversal-invariant momenta
   (`claim Δ : B₁g at M of 4/mmm`) (`examples/altermagnet_selection.weyl`).
 - **Core derivations.** Run `weylc run examples/core_fibonacci_derivation.weyl --json`.
+  Write a rewrite rule inside its theory or name the theory explicitly, as in
+  `rule unit in T : g ; id(A) ~> g @ exact`. Only generators take indices.
+  A bound variable such as `f` in `fn (f : End(Q)) => f` cannot be indexed.
   Each trace records the intermediate terms. Lean checks the diagram equalities
   from the normalized starting term under the declared equations and diagram laws.
   For operator realizations it checks Pauli, Majorana and CAR relations on the
@@ -188,10 +237,24 @@ Version 0.1.0 is a preview. These workflows run end to end and are covered by te
   in each row. For cyclic doubles the checker uses flux and charge coordinates.
   For a [finite abelian double](lean/WeylLib/DoubleLiftAbelian.lean), the lift
   includes a tensorator and the algebra maps on the listed boundaries.
+  For a nonabelian double, the lift is a word in group automorphisms, cocycle
+  twists and [partial dualities](lean/WeylLib/DoubleLiftPartial.lean) along
+  split abelian normal subgroups with an invariant pairing.
   For [twisted pointed doubles](lean/WeylLib/TwistedLiftCertificate.lean),
   the tensorator is checked against the associator and braiding. The
   [electric boundary](lean/WeylLib/TwistedLiftElectric.lean) is identified
   with the function algebra by a Fourier transform.
+  For non-pointed twisted doubles, the kernel checks [gauge lifts](lean/WeylLib/TwistedMatrixLift.lean)
+  and [bimodule dualities](lean/WeylLib/TwistedMatrixDuality.lean) using exact
+  cyclotomic intertwiners. The [stabilizer check](lean/WeylLib/TwistedDoubleStabilizerCheck.lean)
+  compares traces on entire flux blocks. It can rule out permutations that
+  preserve the electric charges even when some blocks have dimension greater than one.
+  The [electric orbit theorem](lean/WeylLib/TwistedElectricOrbit.lean)
+  characterizes the Lagrangian algebras reached by a complex-linear braided
+  autoequivalence. Their relative module categories are precisely those
+  monoidally equivalent over ℂ to the original twisted graded category.
+  The [M7 census](#twisted-double-census) certifies all 146 nonidentity
+  S,T symmetries across the 16 classes of D₄ and eight classes of Q₈. Full C₂ × A₄ exceeds the default `WEYL_LEAN_CATEGORY_WORK` budget.
   For a [chiral double](lean/WeylLib/ChiralCertificate.lean), Lean checks the
   product with the reverse braiding and the diagonal algebra.
   `weyl_lean::modular::check_claims` returns the individual results.
@@ -202,6 +265,8 @@ Version 0.1.0 is a preview. These workflows run end to end and are covered by te
   The kernel work estimate is `(r³ + r² k²) φ(n)` for rank `r`, number of
   noninvertible simples `k` and cyclotomic order `n`. Set
   `WEYL_LEAN_CATEGORY_WORK` to override the default limit of 500000.
+  One Lean run is stopped after `WEYL_LEAN_TIMEOUT` seconds (default 1800,
+  `0` for no limit) and reported as a failed check.
   An unproved obligation keeps verification from reporting `pass`.
 - **Ribbon experiments.** Run `weylc run examples/ribbon_composition.weyl` to compare
   fixed-flux and endpoint composition on S₃. For a two-element subgroup, compare
@@ -240,10 +305,11 @@ Version 0.1.0 is a preview. These workflows run end to end and are covered by te
   The [cylinder theorem](lean/WeylLib/GaugeCylinder.lean) equates the dimension
   of the common ground space with the inner product of boundary multiplicities.
 
-Known limits of this version: symbolic Hamiltonian lattices are square and honeycomb
-lattices and finite chains; Schrieffer–Wolff clusters hold at most 64 fermion and 64
-boson modes, and the dense spectrum reference stops at 20 fermion modes;
-momentum-space band derivation covers quadratic fermion Hamiltonians. The documentation
+The pCUT cluster expansion supports at most two independent translations.
+Schrieffer–Wolff clusters hold at most 64 fermion and 64 boson modes, and the
+dense spectrum reference stops at 20 fermion modes. Beyond one-particle
+expansion series, Weyl derives momentum-space bands for quadratic fermion
+Hamiltonians. The documentation
 marks every feature that is designed but not implemented with a *Draft* badge.
 
 ## Install
@@ -305,6 +371,12 @@ Set `WEYL_LAPACK_LIB_DIR` for libraries outside the default search path.
 
 Run `weylc help` for the full list.
 
+`weylc replay --evidence` reports the result format used by the log. Format
+`v2` includes projected spin models, exchange coefficients, numerical and
+symbolic observables, and spectral errors in the result hash. Older logs
+replay with their original `legacy` coverage. A passing comparison resolves
+only the obligations of that comparison node.
+
 To compare the half-filled Hubbard dimer with its SW expansion, run
 
 ```console
@@ -348,6 +420,51 @@ the JSON graph records the declared, required and computed remainders.
 For a multivariate total-degree remainder, the JSON field `total` gives the
 first unknown degree across the variables in `vars`. For example, a series
 through total order 10 has `total: 11` and an empty `generators` array.
+
+### Composing derivations
+
+Run `weylc run examples/chained_operator.weyl` to follow the operators and
+`weylc dump-ir --emit sir examples/chained_operator.weyl` to see the dependencies.
+
+```weyl
+expand First ≔ SW of H around H₀ to O(J³)
+expand Second ≔ pCUT of First around H₀ to O(J³)
+claim Second : Hermitian
+define Band ≔ fourier of Second
+define ω(k) ≔ one-particle dispersion of Band
+define Δ ≔ ω(0)
+```
+
+On this periodic Ising chain the two methods give the same effective operator
+through second order. The gap is `2 − 2J + O(J³)`. The Fourier image refers to
+the expansion that computes the one-particle hoppings. Use `inverse_fourier of Band`
+to return to the real-space operator before a further expansion. The operator
+pCUT path uses the flow equations on each homogeneous part of its input.
+Only SW supplies a generator for `dress`.
+
+For two real, single-variable series `A` and `B` with the same physical dimension
+and parameter settings, `define Mean ≔ (A + B) / 2` keeps their common known
+orders. Both expansions become prerequisites of a comparison or estimate
+using `Mean`. A plan that stops a prerequisite below the order used to build
+a downstream operator leaves that operator pending.
+
+Run `weylc run examples/combined_series.weyl` to compare a combination of
+two momenta with a [synthetic data point](examples/combined_series.dat).
+SW supplies the zero-momentum gap through order four and pCUT supplies the
+zone-edge energy through order five. The common series is `2 − 4J + O(J⁵)`.
+Its zero at `J = 1/2` belongs to this combination. It does not locate the
+transition of the Ising chain.
+
+[The three-orbital example](examples/multiscale_sw.weyl) uses the first
+effective Hamiltonian as the reference for a second SW expansion. The first
+step induces a splitting `t²`. Dressing the probe puts it in the same frame.
+The second step expands in `h` at fixed nonzero `t`, with denominators involving
+`t²`. Its error budget retains the first step's truncation as an input
+uncertainty. This expansion gives no uniform error bound as `t` approaches zero.
+Symbolic denominators on finite clusters require commuting components of H₀
+and supported factorizations of the energy transfers.
+
+### Fixed couplings and sectors
 
 You can evaluate a pCUT series at fixed rational couplings directly in the
 expansion. For example, in the toric boundary model you can write
@@ -404,6 +521,9 @@ Set `WEYL_PCUT_NO_CACHE=1` to keep coefficient tables in memory and disable
 on-disk spill during cluster evaluation. This requires enough memory for the
 merge. For a fresh proof check, `WEYL_LEAN_NO_CACHE=1` disables the persistent
 Lean proof cache.
+For MCP proof tools, passing `source` or `file` replaces the current theorem source.
+Unchanged theorems retain their tactics. Editing or deleting a theorem invalidates
+its proof sessions. After a failed load, supply a valid source before continuing.
 The free-fermion comparison uses the same energy reference. Each dispersion has
 its own hopping coefficients and its own reconstruction of ω(π).
 
@@ -417,15 +537,106 @@ giving n(n+1)/2 rays for n parameters. These directions separate homogeneous qua
 polynomials in exact arithmetic. A numerical `Pass` reports agreement on the sampled
 rays. Higher-degree errors can vanish on all of them. For additional directions,
 set `oracle.ed` parameter `rays` to the full list of rational vectors to use.
+If the three smallest usable samples show a stable power below the expected
+order, a fit over a wider window cannot override that discrepancy. The
+oracle can still recognize cancellation between consecutive orders if
+extrapolation supports it and the smallest pair no longer shows the low
+order. If the pair still conflicts with the extrapolation, the result is
+`Inconclusive` and smaller parameter values are needed.
 
 `spin_exchange`, `spin_chirality` and `ring_exchange` project the effective
 Hamiltonian onto the states with one fermion per site and write it in Pauli strings.
-They read the coefficients of the two-, three-, four- and six-spin rotation invariants off
-representative strings, rebuild the operator from those coefficients, and require the
-remainder to vanish exactly.
+They read the coefficients of two-, three-, four- and six-spin invariants from
+representative strings. The complete projected operator, including any higher-rank
+terms, must commute exactly with both total spin X and total spin Y.
+
+### Resolve a low-energy SU(2) model
+
+For a finite fermion cluster, declare the pairs of fields transformed by a
+common spin rotation. After SW, select a particle number with
+`spin_manifold(H_eff, N)`. For a symbolic unperturbed Hamiltonian, also give
+a rational reference point as pairs of parameter names and values. The point
+selects the ground eigenspace. Coefficients and subsequent calculations keep
+their dependence on the parameters.
+
+```weyl
+define M ≔ spin_manifold(H_eff, 2, U, 3)
+define J2 ≔ spin_dot(M, 1, 2)
+define T4 ≔ spin_moment(M, 2, 4)
+claim  J2 = 4/U
+claim  T4 = J2²
+```
+
+Run the [symbolic Hubbard dimer](examples/spin_symbolic_sw.weyl) with
+`weylc run --hide-effective examples/spin_symbolic_sw.weyl`. Here U = 3 selects
+U > 0. The singlet and triplet determine an affine polynomial in S₁·S₂.
+Changing the reference to U = 0 hits a crossing. A different sign can change
+the low-energy representation and invalidate the polynomial description.
+
+| Operation | Result |
+|---|---|
+| `spin_dimension(M)` | Number of low-energy states |
+| `spin_invariant_dimension(M)` | Number of independent SU(2)-invariant operators |
+| `spin_multiplicity(M, j)` | Number of copies of spin j/2 |
+| `spin_entry(M, j, a, b, …)`, `spin_entry_im(M, j, a, b, …)` | Real and imaginary parts of row a, column b in the spin j/2 block, indexed from zero |
+| `spin_dot(M, k, …)` | Coefficient of (S₁·S₂)ᵏ when the space is a product of two fixed spins |
+| `spin_moment(M, p, …)` | Coefficient of Tr(Mᵖ), including magnetic degeneracies, for 0 ≤ p ≤ 32 |
+
+Each ellipsis stands for one nonnegative exponent per perturbation parameter,
+in expansion order. The trace uses ordered matrix products and all partitions
+of the requested powers. The reported matrix units map one copy of a spin to
+another at equal magnetic weight. The highest weights are orthogonal, with
+their squared norms reported as a diagonal metric G. The exact check is
+H†G = GH. Every order is reconstructed on every ladder vector in Fock space,
+so leakage into the orthogonal complement fails the calculation.
+
+- The [three-site Hubbard chain](examples/spin_manifold_sw.weyl) gives two
+  doublets and one quartet. The commutant has dimension 2² + 1² = 5.
+- The [orbital dimer](examples/spin_orbital_manifold.weyl) keeps four copies
+  of spin ½ and measures an off-diagonal orbital transition.
+- The [symbolic Kanamori dimer](examples/kanamori_symbolic_sw.weyl) keeps U
+  and Hund exchange J independent and checks the coefficient 1/(U + J).
+
+`pipeline.spin_manifolds` contains the occupations, spin ladders, metric,
+parameter domain, operator blocks, actual expansion order and error grade.
+`pipeline.symbolic_observables` carries rational functions and parameter names.
+The domain requires positive gaps to the other joint eigenspaces and nonzero
+SW denominators. These conditions concern the formal expansion. They do not
+certify convergence at finite hopping.
+
+The exact solver requires conserved particle number, declared SU(2) symmetry
+and commuting H₀ components with rational spectra. It reports a diagnostic for
+unsupported inputs or resource limits (4,096 states in the fixed-charge sector,
+128 states per connected dense H₀ block, two million matrix entries across
+orders). It treats finite clusters. Linked-cluster subtraction, infinite-volume
+limits and nonfermionic local spaces require separate calculations.
+
+### Spin-one dimer coefficients
+
+For the [Kanamori dimer](examples/kanamori_dimer_sw.weyl), run
+`weylc run --hide-effective examples/kanamori_dimer_sw.weyl` to see the spin-1
+exchange without the full Fock operator. The declaration
+`spin rotations of (a↑, a↓, b↑, b↓)` rotates both orbital doublets together.
+For numeric finite two-site SW with two doublets per site, Weyl checks that the
+nine product-triplet states exhaust the ground space of H₀ at N = 4.
+It reconstructs each coefficient on all nine states as C + J X + B X²,
+where X = S₁·S₂, including a check for leakage out of the subspace.
+The full expansion still covers all particle numbers.
+
+`triplet_constant`, `triplet_bilinear` and `triplet_biquadratic` take the SW
+result followed by one exponent per parameter in expansion order. For example,
+`triplet_biquadratic(H_eff, 2, 2)` gives −64/375 for the coefficient of
+t_a² t_b² in B. Orders above the computed truncation are rejected. The JSON
+report lists nonzero rows under `pipeline.spin_exchange`, keyed by expansion
+name, with the unperturbed energy separate from the corrections.
+
+### Lattice SW
 
 For lattice SW, the expansion checks the connected supports and compares
 subcluster subtraction with a direct sum using embedding multiplicities.
+The session budget covers cluster planning, expansion and these checks.
+If time or memory runs out before verification finishes, the run reports a
+resource error. A completed finite cluster alone cannot certify a lattice order.
 Both sums use the same finite cluster operators. The spectrum oracle records
 the checked orders, powers and truncation in `sectors.coefficient_coverage`.
 In `pipeline.series`, `coefficient_coverage` marks orders without a direct
@@ -449,9 +660,31 @@ coefficient of `S₁·S₂` on the states with one fermion per site.
 `ring_exchange(H_eff, a, b, c, d, n)` that of `(S_a·S_b)(S_c·S_d)`. With six sites, `ring_exchange(H_eff, a, b, c, d, e, f, n)`
 reads the coefficient of `(S_a·S_b)(S_c·S_d)(S_e·S_f)`. On a lattice each
 site is a cell coordinate (`x` on a chain, `x, y` in the plane) and the coefficient
-belongs to every translate of the sites. A model of spins 1/2 is read as it stands,
-without a projection. The operation checks that the operator is a sum of these
-rotation invariants.
+belongs to every translate of the sites. When a cell contains multiple sites, append
+a one-based sublattice index to each coordinate. For example,
+`spin_exchange(H_eff, 0, 0, 1, 0, 0, 2, 2)` reads the second-order A–B
+exchange within one honeycomb cell. For several parameters, replace the final
+order by one exponent per parameter in expansion order. All-zero exponents
+read H₀. Spin-1/2 fields enter
+directly, without a fermionic projection.
+
+For a local tensor coefficient, use `spin_orbital(H_eff, site, orbital, spin, …, n)`.
+Repeat the group of site coordinates and two labels once per nonidentity factor.
+Omitting every group selects the constant. The same one-fermion-per-site projection
+applies to any number of spin doublets listed in field order. The declaration
+`given 𝒮 : spin rotations of (a↑, a↓, b↑, b↓)` fixes the local basis even when
+a spin-orbit coupling breaks the symmetry. For two orbitals,
+both labels use 0, 1, 2, 3 for I, X, Y, Z. Thus `spin_orbital(H_eff, 1, 1, 0, 1)`
+reads the first-order orbital X coefficient at site 1. With one doublet or a
+spin-1/2 field use orbital label 0. The spin label multiplies a Pauli matrix,
+so the XX coefficient of a pure exchange is one quarter of its coupling.
+
+For d orbitals label 0 is identity. With zero-based orbital indices i < j,
+labels i·d+j and j·d+i select X and Y on that pair. Label i·d+i for i > 0
+selects the diagonal matrix with i ones followed by −i and then zeros.
+These strings allow direct readout even when high-order products of pair
+exchanges are linearly dependent. A single projected monomial may generate
+up to 2²⁰ strings.
 These scalar coefficients support arithmetic and executable equality claims, so
 cluster subtraction and reference formulas can be written directly in Weyl.
 `compare H_eff with exact diagonalization at t = 1/20` also diagonalizes the
@@ -545,6 +778,58 @@ improving ray), `iteration_limit` or `stalled`. The exit status is 0 only for an
 optimal solution. In Python, `Kernels.solve_sdp(index)` returns the same record.
 The numbers are floating-point estimates that carry the source error tag; they never
 become exact values.
+
+### Twisted double census
+
+In [WeylLib.TwistedElectricOrbit](lean/WeylLib/TwistedElectricOrbit.lean),
+`electric_orbit_iff` combines
+`moduleEquivalence_of_image` with `image_of_moduleEquivalence`.
+[Gauge uniqueness](lean/WeylLib/TwistedDoubleLagrangianEquiv.lean) is
+`gauge_difference`. These declarations are in
+`WeylLib.Cohomology.TwistedDouble`.
+
+The forced matrix tests certify the boundary exchange on S₃ [3] and three
+gauge lifts with algebra transport on A₄ [1]. They also refute the four
+remaining S,T symmetries of A₄ [1].
+
+<details>
+<summary>Kernel results by cohomology class</summary>
+
+Run `cargo test --locked -p weyl-lean order_eight_twisted_census -- --nocapture`.
+Coordinates follow `GroupCohomology::invariants`. Counts exclude the identity.
+At zero twist, the ordinary double uses words in the generators. The gauge
+column counts words preserving the electric sector, and the duality column
+counts the others. Each time measures the kernel check and axiom audit for
+one certificate, excluding the Rust search. Cache hits will be faster.
+
+| Group | Class | S,T | Gauge | Duality | Refuted | Open | Kernel |
+|---|---|---:|---:|---:|---:|---:|---|
+| D₄ | [0,0,0] | 23 | 3 | 20 | 0 | 0 | pass 675.87 s |
+| D₄ | [1,0,0] | 3 | 1 | 2 | 0 | 0 | pass 23.39 s |
+| D₄ | [0,1,0] | 3 | 1 | 2 | 0 | 0 | pass 23.78 s |
+| D₄ | [1,1,0] | 7 | 1 | 6 | 0 | 0 | pass 31.15 s |
+| D₄ | [0,0,1] | 3 | 1 | 2 | 0 | 0 | pass 44.27 s |
+| D₄ | [1,0,1] | 1 | 1 | 0 | 0 | 0 | pass 32.12 s |
+| D₄ | [0,1,1] | 1 | 1 | 0 | 0 | 0 | pass 32.17 s |
+| D₄ | [1,1,1] | 3 | 1 | 2 | 0 | 0 | pass 44.22 s |
+| D₄ | [0,0,2] | 7 | 1 | 6 | 0 | 0 | pass 36.91 s |
+| D₄ | [1,0,2] | 5 | 1 | 4 | 0 | 0 | pass 18.87 s |
+| D₄ | [0,1,2] | 5 | 1 | 4 | 0 | 0 | pass 18.42 s |
+| D₄ | [1,1,2] | 7 | 1 | 6 | 0 | 0 | pass 38.42 s |
+| D₄ | [0,0,3] | 3 | 1 | 2 | 0 | 0 | pass 45.93 s |
+| D₄ | [1,0,3] | 1 | 1 | 0 | 0 | 0 | pass 31.52 s |
+| D₄ | [0,1,3] | 1 | 1 | 0 | 0 | 0 | pass 32.57 s |
+| D₄ | [1,1,3] | 3 | 1 | 2 | 0 | 0 | pass 44.52 s |
+| Q₈ | [0] | 5 | 5 | 0 | 0 | 0 | pass 80.71 s |
+| Q₈ | [1] | 5 | 1 | 4 | 0 | 0 | pass 57.70 s |
+| Q₈ | [2] | 11 | 1 | 10 | 0 | 0 | pass 57.10 s |
+| Q₈ | [3] | 5 | 1 | 4 | 0 | 0 | pass 56.50 s |
+| Q₈ | [4] | 23 | 1 | 22 | 0 | 0 | pass 70.08 s |
+| Q₈ | [5] | 5 | 1 | 4 | 0 | 0 | pass 56.80 s |
+| Q₈ | [6] | 11 | 1 | 10 | 0 | 0 | pass 57.20 s |
+| Q₈ | [7] | 5 | 1 | 4 | 0 | 0 | pass 56.01 s |
+
+</details>
 
 ## Repository layout
 
