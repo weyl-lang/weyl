@@ -13,8 +13,8 @@ pub mod query;
 
 pub use arena::{Arena, Idx};
 pub use elaborate::{
-    CondensateVerifier, ElaborateResult, ExpandOutcome, Host, KernelOutcome, ScalingVerifier,
-    elaborate, elaborate_with_host,
+    CondensateVerifier, ElaborateResult, ElaboratedExpansion, ElaborationArtifacts, ExpandOutcome,
+    Host, KernelOutcome, ScalingVerifier, elaborate, elaborate_with_host,
 };
 pub use hir::{
     AnomalyPullback, Arithmetic, BoundaryTermination, CheckDecl, ClaimDecl, ClaimKind, CompIdx,
@@ -31,12 +31,13 @@ pub use lattice::{Extent, IndexError, Lattice, RegionClass, RegionKind, Topology
 pub use lower::{lower_sir_for_expand, lower_to_sir};
 pub use query::{DeltaQTable, HamTerm, IncrementalDb, QueryStats, Revision, TypeDb};
 pub use sir::{
-    BosePower, BoundarySpec, CellModes, ClusterGeometry, ClusterSymmetry, CovariantCouplings,
-    DeriveGraph, EffectiveHamiltonian, FermiSwModel, FermiTerm, Geometry, GroundSpaceCouplings,
-    LocalFactor, LocalOp, MixedPoly, MixedWord, NodeId, NodeState, OrbitSpec, ParamPoly, PassNode,
-    ReducedForm, SirModel, SpinPower, SpinRotations, SpinSite, SwLattice, SymmetryGenerator,
-    TermTags, TermTemplate, TopoData, ValueKind, dump_sir, fermi_poly, fermi_terms,
-    format_fermi_terms, mixed_poly, mixed_poly_with_bose_caps, mixed_terms,
+    BosePower, BoundarySpec, CellModes, ClusterGeometry, ClusterSymmetry,
+    CompletedLatticeExpansion, CovariantCouplings, DeriveGraph, EffectiveHamiltonian, FermiSwModel,
+    FermiTerm, Geometry, GroundSpaceCouplings, LocalFactor, LocalOp, MixedPoly, MixedWord, NodeId,
+    NodeState, OrbitSpec, ParamPoly, PassNode, ReducedForm, SirModel, SpinPower, SpinRotations,
+    SpinSite, SwLattice, SymmetryGenerator, TermTags, TermTemplate, TopoData, ValueKind, dump_sir,
+    fermi_poly, fermi_terms, format_fermi_terms, mixed_poly, mixed_poly_with_bose_caps,
+    mixed_terms,
 };
 
 #[cfg(test)]
@@ -1525,7 +1526,7 @@ define C ≔ scaling_limit of M by theorem IsingLimit
             let result = db.elaborate_file(f);
             assert!(!result.module.types.named_types["C"].err.is_exact());
             assert_eq!(
-                result.module.open_lean_obligations,
+                result.artifacts.open_lean_obligations,
                 vec![("IsingLimit".into(), "no lake".into())]
             );
             assert!(result.has_transient_host_result);
@@ -1554,8 +1555,11 @@ expand Again ≔ SW of E around H₀ to O(t³)
             Host {
                 expand: |_| {
                     ExpandOutcome::Deferred(
-                        Diagnostic::error(DiagCode::E0330, "term cap")
-                            .with_reasoning("T-SW", None, "term cap"),
+                        Diagnostic::error(DiagCode::E0330, "deadline reached").with_reasoning(
+                            "T-SW",
+                            None,
+                            "deadline reached",
+                        ),
                     )
                 },
                 ..Host::default()
@@ -1602,11 +1606,17 @@ expand Again ≔ SW of E around H₀ to O(t³)
                 .any(|d| d.code == DiagCode::E0412)
         );
         let runs = db.stats().elaborate_runs;
-        db.set_host(Host::default(), "failed");
+        db.set_host(
+            Host {
+                expand: |_| ExpandOutcome::Failed(Diagnostic::error(DiagCode::E0330, "term cap")),
+                ..Host::default()
+            },
+            "failed",
+        );
         for _ in 0..2 {
             let result = db.elaborate_file(f);
             assert!(!result.has_transient_host_result);
-            assert!(result.diagnostics.iter().any(|d| d.code == DiagCode::E0412));
+            assert!(result.diagnostics.iter().any(|d| d.code == DiagCode::E0330));
         }
         assert_eq!(db.stats().elaborate_runs, runs + 1);
         db.set_host(
@@ -1615,20 +1625,22 @@ expand Again ≔ SW of E around H₀ to O(t³)
                     let SwModel::Numeric(m) = m else {
                         unreachable!()
                     };
-                    ExpandOutcome::Ready(SwEffective::Numeric(EffectiveHamiltonian {
-                        name: m.name.clone(),
-                        vars: vec!["t".into()],
-                        order: m.order,
-                        modes: m.modes.clone(),
-                        bose_modes: vec![],
-                        spins: vec![],
-                        terms: vec![],
-                        dressed: Default::default(),
-                        generator_poles: vec![],
-                        transfers: vec![],
-                        reduced: None,
-                        cell: None,
-                    }))
+                    ExpandOutcome::Ready(ElaboratedExpansion::Finite(SwEffective::Numeric(
+                        EffectiveHamiltonian {
+                            name: m.name.clone(),
+                            vars: vec!["t".into()],
+                            order: m.order,
+                            modes: m.modes.clone(),
+                            bose_modes: vec![],
+                            spins: vec![],
+                            terms: vec![],
+                            dressed: Default::default(),
+                            generator_poles: vec![],
+                            transfers: vec![],
+                            reduced: None,
+                            cell: None,
+                        },
+                    )))
                 },
                 ..Host::default()
             },
@@ -1636,7 +1648,7 @@ expand Again ≔ SW of E around H₀ to O(t³)
         );
         for _ in 0..2 {
             let result = db.elaborate_file(f);
-            assert!(result.module.expanded_sw.contains_key("E"));
+            assert!(result.artifacts.expansions.contains_key("E"));
             assert!(!result.has_transient_host_result);
         }
         assert_eq!(db.stats().elaborate_runs, runs + 2);

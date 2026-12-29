@@ -217,6 +217,7 @@ fn declared_parameter_spreads(hir: &HirModule) -> BTreeMap<smol_str::SmolStr, sm
 /// Output of the frontend type-checking stage (`CompileSession::check`).
 #[derive(Debug, Clone)]
 pub struct CheckOutput {
+    pub artifacts: weyl_hir::ElaborationArtifacts,
     pub hir: HirModule,
     pub diagnostics: Vec<Diagnostic>,
     /// The exact-layer statements (`solve`, `theorem`) after static checking.
@@ -260,6 +261,8 @@ impl CheckOutput {
 /// Output of executing the full M0 compilation & scheduling pipeline.
 #[derive(Debug, serde::Serialize)]
 pub struct PipelineReport {
+    #[serde(skip)]
+    pub elaboration: weyl_hir::ElaborationArtifacts,
     #[serde(skip)]
     pub hir: HirModule,
     #[serde(skip)]
@@ -695,7 +698,7 @@ impl CompileSession {
     pub fn check(&self) -> CheckOutput {
         let parsed = self.parse();
         let elab = elaborate_with_host(&parsed.syntax(), self.file_id, HOST);
-        self.finish_check(&parsed, elab.module, elab.diagnostics)
+        self.finish_check(&parsed, elab)
     }
 
     /// [`Self::check`] through a cross-edit [`IncrementalDb`]: the source is fed to `db`,
@@ -708,19 +711,26 @@ impl CompileSession {
         // Scaling citations are checked against the Lean library, an input of its own.
         db.set_host(HOST, scaling_proof_revision());
         let elab = db.elaborate_file(self.file_id);
-        self.finish_check(&parsed, elab.module.clone(), elab.diagnostics.clone())
+        self.finish_check(&parsed, (*elab).clone())
     }
 
-    fn finish_check(
-        &self,
-        parsed: &Parse,
-        module: HirModule,
-        elab_diagnostics: Vec<Diagnostic>,
-    ) -> CheckOutput {
+    fn finish_check(&self, parsed: &Parse, elab: weyl_hir::ElaborateResult) -> CheckOutput {
+        let weyl_hir::ElaborateResult {
+            module,
+            artifacts,
+            diagnostics: elab_diagnostics,
+            ..
+        } = elab;
         let mut diagnostics = parsed.diagnostics.clone();
         let declared = weyl_hir::elaborate::declarations(&parsed.syntax(), self.file_id).module;
         let mut exact = crate::exact::analyze_module(&declared, &module);
         diagnostics.extend(elab_diagnostics);
+        for (target, reason) in &artifacts.open_lean_obligations {
+            diagnostics.push(Diagnostic::warning(
+                weyl_syntax::DiagCode::E0520,
+                format!("Lean verification did not run for `{target}`: {reason}"),
+            ));
+        }
         diagnostics.extend(exact.diagnostics.iter().cloned());
         exact
             .diagnostics
@@ -758,6 +768,7 @@ impl CompileSession {
                 .then(|| fingerprint(&(&module.core, &symtft.reports)))
                 .flatten(),
             hir: module,
+            artifacts,
             routes,
             symtft,
             diagnostics,
@@ -1059,6 +1070,7 @@ impl CompileSession {
             }
         }
         let mut cx = PassCx::with_priority(checked.hir, sir, budget, &self.rule_priority);
+        cx.elaboration = checked.artifacts;
         cx.run_id = run_id.to_string();
         cx.data_root = self.data_root.clone();
         cx.data_files = self.data_files.clone();
@@ -1118,6 +1130,7 @@ impl CompileSession {
             }),
             fusion_laws_lean: weyl_lean::fusion_trace::pending_laws(&cx.hir.core),
             hir: cx.hir,
+            elaboration: cx.elaboration,
             sir: cx.sir,
             rewrites: cx.rewrites,
             graph,
@@ -1176,6 +1189,30 @@ mod incremental_tests {
     use super::*;
 
     const SRC: &str = include_str!("../../../examples/toric_boundary.weyl");
+
+    #[test]
+    fn open_lean_obligation_warns_without_rejecting_the_program() {
+        let session = CompileSession::from_source(
+            "open.weyl",
+            "given M : lattice model from Critical.Ising\ndefine C ≔ scaling_limit of M by theorem IsingLimit\n",
+        );
+        let parsed = session.parse();
+        let host = weyl_hir::Host {
+            verify_scaling: Some(|_, _| weyl_hir::KernelOutcome::NotRun("no lake".into())),
+            ..HOST
+        };
+        let elab = elaborate_with_host(&parsed.syntax(), session.file_id, host);
+        let checked = session.finish_check(&parsed, elab);
+        assert!(!checked.has_errors());
+        assert_eq!(checked.artifacts.open_lean_obligations.len(), 1);
+        assert!(
+            checked
+                .diagnostics
+                .iter()
+                .any(|d| d.code == weyl_syntax::DiagCode::E0520
+                    && d.message == "Lean verification did not run for `IsingLimit`: no lake")
+        );
+    }
 
     /// `check_incremental` agrees with `check` on every revision, and a comment-only edit
     /// is answered by early cutoff.

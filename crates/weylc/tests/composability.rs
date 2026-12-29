@@ -524,7 +524,7 @@ fn referenced_sw_expansion_is_shared_and_composes_end_to_end() {
     let baseline = CompileSession::from_source("hubbard-base.weyl", hubbard)
         .run_pipeline()
         .unwrap();
-    assert!(!baseline.hir.expanded_sw.contains_key("H_eff"));
+    assert!(!baseline.elaboration.expansions.contains_key("H_eff"));
 
     let referenced_src = format!(
         "{hubbard}\n\
@@ -541,7 +541,7 @@ compare H_eff with exact diagonalization at t = 1/20
     let referenced = CompileSession::from_source("hubbard-ref.weyl", &referenced_src)
         .run_pipeline()
         .unwrap();
-    assert!(referenced.hir.expanded_sw.contains_key("H_eff"));
+    assert!(referenced.elaboration.expansions.contains_key("H_eff"));
     assert!(
         referenced.telemetry.iter().any(|t| {
             t.node == "sw.expand"
@@ -585,7 +585,7 @@ compare E₂ with exact spectrum
         .unwrap();
     assert_eq!(nested.status(), "completed");
     assert_eq!(nested.verification(), "pass");
-    assert!(nested.hir.expanded_sw.contains_key("E₁"));
+    assert!(nested.elaboration.expansions.contains_key("E₁"));
     assert_eq!(nested.effective.len(), 2);
 
     // Lattice SW -> one-particle dispersion -> band edge -> data comparison.
@@ -1340,14 +1340,48 @@ expand H_eff ≔ SW of H around H₀ to O(J³)
     let baseline = CompileSession::from_source("lat-base.weyl", source)
         .run_pipeline()
         .unwrap();
-    assert!(!baseline.hir.expanded_sw.contains_key("H_eff"));
-    let referenced = CompileSession::from_source(
-        "lat-ref.weyl",
-        format!("{source}claim H_eff : Hermitian\nexpand Again ≔ SW of H_eff around H₀ to O(J³)\n"),
-    )
-    .run_pipeline()
-    .unwrap();
-    assert!(referenced.hir.expanded_sw.contains_key("H_eff"));
+    assert!(!baseline.elaboration.expansions.contains_key("H_eff"));
+    let referenced_src =
+        format!("{source}claim H_eff : Hermitian\nexpand Again ≔ SW of H_eff around H₀ to O(J³)\n");
+    let session = CompileSession::from_source("lat-ref.weyl", &referenced_src);
+    let referenced = session.run_pipeline().unwrap();
+    let other = CompileSession::from_source("lat-other.weyl", &referenced_src).check();
+    let weyl_hir::ElaboratedExpansion::Lattice(first) =
+        &referenced.elaboration.expansions["H_eff"].1
+    else {
+        panic!("missing lattice artifact")
+    };
+    let weyl_hir::ElaboratedExpansion::Lattice(second) = &other.artifacts.expansions["H_eff"].1
+    else {
+        panic!("missing independent lattice artifact")
+    };
+    assert!(!std::sync::Arc::ptr_eq(first, second));
+    assert_eq!(first.clusters, referenced.sw_clusters["H_eff"]);
+    assert_eq!(first.plan, second.plan);
+    let mut overrides = weylc::PlanOverrides::new();
+    overrides.insert(
+        "sw.expand".into(),
+        serde_json::json!({"max_terms": weyl_series::sw::SwOptions::default().max_terms}),
+    );
+    let limited = session
+        .run_pipeline_with(&overrides, Default::default())
+        .unwrap();
+    assert!(
+        !limited
+            .telemetry
+            .iter()
+            .flat_map(|t| &t.hints)
+            .any(|h| h.contains("reused lattice SW"))
+    );
+    overrides.insert("sw.expand".into(), serde_json::json!({"clusters": []}));
+    let errors = session
+        .run_pipeline_with(&overrides, Default::default())
+        .unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|d| d.message.contains("recorded clusters"))
+    );
     assert!(
         referenced.telemetry.iter().any(|t| t.node == "sw.expand"
             && t.hints

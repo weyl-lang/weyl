@@ -308,9 +308,12 @@ impl Elaborator {
             .zip(self.host.verify_scaling)
             .is_some_and(|((proof, data), check)| match check(data, proof) {
                 crate::KernelOutcome::Proved => true,
-                crate::KernelOutcome::Refuted(_) => false,
+                crate::KernelOutcome::Refuted(reason) => {
+                    self.artifacts.refuted_scaling.push((proof.into(), reason));
+                    false
+                }
                 crate::KernelOutcome::NotRun(reason) => {
-                    self.module
+                    self.artifacts
                         .open_lean_obligations
                         .push((proof.into(), reason));
                     false
@@ -750,6 +753,13 @@ define K ≔ integrate out H₀ in H_eff to O(λ³)
             matches!(morphism_of(&result, "C"), TheoryMorphism::ScalingLimit { model, theorem: Some(t) } if model == "M" && t == "IsingLimit")
         );
         assert!(types["C"].err.is_exact());
+        assert_eq!(
+            result.artifacts.refuted_scaling,
+            vec![
+                ("IsingLimit".into(), "wrong citation".into()),
+                ("Unknown".into(), "wrong citation".into())
+            ]
+        );
         for name in ["U", "V", "W", "Alias"] {
             assert_eq!(
                 types[name].err.epi.sources.as_slice(),

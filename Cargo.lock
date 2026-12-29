@@ -2551,7 +2551,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
- "weyl-hir",
+ "weyl-sir",
  "weyl-syntax",
  "weyl-types",
 ]
@@ -2658,7 +2658,6 @@ dependencies = [
  "weyl-core",
  "weyl-group",
  "weyl-num",
- "weyl-sir",
  "weyl-topo",
  "weyl-types",
 ]

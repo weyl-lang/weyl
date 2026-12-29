@@ -31,9 +31,9 @@ use smol_str::SmolStr;
 use weyl_canonical::{CRational, FermiWord};
 use weyl_num::Rational;
 use weyl_sir::{
-    BosePower, CellModes, ClusterGeometry, EffectiveHamiltonian, FermiSwModel, FermiTerm,
-    MixedWord, SpinPower, SpinRotations, SpinSite, SwLattice, SwTermSeries, fermi_poly,
-    fermi_terms, mixed_poly_with_bose_caps,
+    BosePower, CellModes, ClusterGeometry, CompletedLatticeExpansion, EffectiveHamiltonian,
+    FermiSwModel, FermiTerm, MixedWord, SpinPower, SpinRotations, SpinSite, SwLattice,
+    SwTermSeries, fermi_poly, fermi_terms, mixed_poly_with_bose_caps,
 };
 
 /// A site of the infinite lattice: row, column and sublattice, in the order of the
@@ -213,21 +213,10 @@ fn check_budget(opts: &SwOptions) -> Result<(), LatticeError> {
     }
 }
 
-/// The per-cell effective Hamiltonian and the cluster expansions it was assembled from.
+/// Results through the last completed order and any limit that stopped the run.
 #[derive(Clone)]
 pub struct LatticeExpansion {
-    pub effective: EffectiveHamiltonian,
-    /// Every cluster with a perturbation inside, as a finite model and its expansion.
-    pub clusters: Vec<(FermiSwModel, EffectiveHamiltonian)>,
-    /// The clusters in the order their weights were formed, with what each subtracts.
-    pub plan: serde_json::Value,
-    /// The model of one unit cell with the constant `H₀` has per cell, when a cell is one
-    /// site that `H₀` ties to no other.
-    pub cell: Option<FermiSwModel>,
-    /// The local part of each observable of the model, placed on the cell at the origin,
-    /// in the frame of the effective Hamiltonian.
-    pub probes: Vec<(SmolStr, EffectiveHamiltonian)>,
-    pub peak_terms: usize,
+    pub completed: CompletedLatticeExpansion,
     pub stopped: Option<SwError>,
 }
 
@@ -2013,12 +2002,14 @@ pub fn expand_lattice(
     });
     check_budget(opts)?;
     Ok(LatticeExpansion {
-        effective,
-        clusters: finite,
-        plan,
-        cell,
-        probes,
-        peak_terms,
+        completed: CompletedLatticeExpansion {
+            effective,
+            clusters: finite,
+            plan,
+            cell,
+            probes,
+            peak_terms,
+        },
         stopped,
     })
 }
@@ -2174,9 +2165,9 @@ mod tests {
         model.perturbations.push(("u".into(), Vec::new()));
         model.higher.push((vec![0, 2], hops));
         let out = expand_lattice(&model, lattice, &SwOptions::default()).unwrap();
-        assert_eq!(out.effective.terms.len(), 1);
-        assert_eq!(out.effective.terms[0].0, vec![0, 2]);
-        assert_eq!(out.effective.terms[0].1.len(), 2);
+        assert_eq!(out.completed.effective.terms.len(), 1);
+        assert_eq!(out.completed.effective.terms[0].0, vec![0, 2]);
+        assert_eq!(out.completed.effective.terms[0].1.len(), 2);
     }
 
     #[test]

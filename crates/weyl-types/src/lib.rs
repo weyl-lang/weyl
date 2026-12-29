@@ -1,6 +1,8 @@
 //! Type system core (`λ_Weyl`) and tripartite error lattice `Err = Trunc × EpiKind`.
 
 pub mod algebra;
+mod anomaly;
+pub use anomaly::AnomalyPullback;
 pub mod bdy;
 pub mod combinators;
 pub mod err;

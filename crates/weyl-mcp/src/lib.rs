@@ -10,7 +10,7 @@ pub mod server;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use weyl_hir::DeriveGraph;
+use weyl_sir::plan::DeriveGraph;
 use weyl_syntax::Diagnostic;
 use weyl_types::Err;
 

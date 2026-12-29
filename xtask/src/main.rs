@@ -131,6 +131,29 @@ fn cargo_metadata(tree: &std::path::Path) -> Result<Metadata> {
     serde_json::from_slice(&output.stdout).context("failed to parse cargo metadata JSON")
 }
 
+fn forbidden_hir_path(name: &str, source: &str) -> bool {
+    !matches!(name, "weyl-sir" | "weyl-hir" | "weyl-models")
+        && source.contains("weyl_sir")
+        && source
+            .split_whitespace()
+            .collect::<String>()
+            .contains("weyl_sir::hir")
+}
+
+#[test]
+fn hir_declarations_are_private_to_frontend_crates() {
+    for name in ["weyl-sir", "weyl-hir", "weyl-models"] {
+        assert!(!forbidden_hir_path(name, "use weyl_sir::hir::Item;"));
+    }
+    for name in ["weylc", "weyl-symtft", "weyl-mcp"] {
+        assert!(forbidden_hir_path(name, "use weyl_sir :: hir::Item;"));
+        assert!(!forbidden_hir_path(
+            name,
+            "use weyl_sir::plan::DeriveGraph;"
+        ));
+    }
+}
+
 fn check_layers() -> Result<()> {
     grammar_table(false)?;
     let meta = cargo_metadata(&std::env::current_dir()?)?;
@@ -272,12 +295,12 @@ fn check_layers() -> Result<()> {
     //    or via dev-dependencies) on derivation crates (`weyl-series`, `weyl-cas`,
     //    `weyl-egraph`, `weyl-symtft`, `weyl-topo`). (Invariant 3: verification isolated
     //    from derivation.)
-    for root in ["weyl-oracle", "weyl-series", "weyl-egraph"] {
+    for root in ["weyl-oracle", "weyl-series", "weyl-egraph", "weyl-mcp"] {
         let mut reachable = BTreeSet::new();
         let mut stack = vec![root];
         while let Some(curr) = stack.pop() {
             let direct = adj.get(curr).into_iter().flatten();
-            let dev = if curr == root && root == "weyl-oracle" {
+            let dev = if curr == root && matches!(root, "weyl-oracle" | "weyl-mcp") {
                 dev_adj.get(curr).into_iter().flatten().collect::<Vec<_>>()
             } else {
                 Vec::new()
@@ -289,7 +312,8 @@ fn check_layers() -> Result<()> {
             }
         }
         for dep in reachable {
-            if dep == "weyl-topo"
+            if (root == "weyl-mcp" && dep == "weyl-hir")
+                || (root != "weyl-mcp" && dep == "weyl-topo")
                 || (root == "weyl-oracle"
                     && matches!(
                         dep,
@@ -305,30 +329,44 @@ fn check_layers() -> Result<()> {
 
     // 5. Declarations are recognised in `weyl-hir` and flow to `weylc` as HIR:
     //    `weylc` executes and renders them and never reads a syntax tree itself.
-    let weylc_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/weylc/src");
-    let mut stack = vec![weylc_src.clone()];
-    while let Some(dir) = stack.pop() {
-        let entries = std::fs::read_dir(&dir)
-            .with_context(|| format!("reading source directory {}", dir.display()))?;
-        for entry in entries {
-            let path = entry?.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.extension().is_some_and(|e| e == "rs") {
-                let text = std::fs::read_to_string(&path)
-                    .with_context(|| format!("reading {}", path.display()))?;
-                for syntax in ["SyntaxNode", "SyntaxKind", "SyntaxToken"] {
-                    if text.contains(syntax) {
+    for pkg in &workspace_pkgs {
+        if !compiler_names.contains(pkg.name.as_str()) {
+            continue;
+        }
+        let src = pkg.manifest_path.parent().unwrap().join("src");
+        let mut stack = vec![src.clone()];
+        while let Some(dir) = stack.pop() {
+            let entries = std::fs::read_dir(&dir)
+                .with_context(|| format!("reading source directory {}", dir.display()))?;
+            for entry in entries {
+                let path = entry?.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let text = std::fs::read_to_string(&path)
+                        .with_context(|| format!("reading {}", path.display()))?;
+                    if forbidden_hir_path(&pkg.name, &text) {
                         violations.push(format!(
-                            "`weylc` reads syntax trees: {} names `{syntax}`; declarations are recognised in `weyl-hir`",
-                            path.strip_prefix(&weylc_src).unwrap_or(&path).display()
+                            "`{}` names `weyl_sir::hir` in {}",
+                            pkg.name,
+                            path.display()
                         ));
+                    }
+                    if pkg.name != "weylc" {
+                        continue;
+                    }
+                    for syntax in ["SyntaxNode", "SyntaxKind", "SyntaxToken"] {
+                        if text.contains(syntax) {
+                            violations.push(format!(
+                            "`weylc` reads syntax trees: {} names `{syntax}`; declarations are recognised in `weyl-hir`",
+                            path.strip_prefix(&src).unwrap_or(&path).display()
+                        ));
+                        }
                     }
                 }
             }
         }
     }
-
     // 6. The approximate-derivation path (Schrieffer–Wolff, pCUT, linked clusters, the
     //    oracle and the back ends) builds on `weyl-group`; the topological-order data
     //    generators of `weyl-topo` are named only by the crates that read those models.
@@ -351,7 +389,7 @@ fn check_layers() -> Result<()> {
     }
 
     println!(
-        "Layer check PASSED: {} compiler crates verified across 7 strict layers (weylc sole bin, weyl-oracle isolated from weyl-cas/weyl-series, weylc reads HIR only, weyl-topo isolated from weyl-series/weyl-oracle/weyl-egraph).",
+        "Layer check PASSED: {} compiler crates verified across 7 strict layers (weylc sole bin, weyl-oracle isolated from weyl-cas/weyl-series, weylc reads HIR only, weyl_sir::hir confined to weyl-sir/weyl-hir/weyl-models, weyl-mcp independent of weyl-hir, weyl-topo isolated from weyl-series/weyl-oracle/weyl-egraph).",
         compiler_names.len()
     );
     Ok(())

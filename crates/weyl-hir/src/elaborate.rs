@@ -51,12 +51,38 @@ use helpers::*;
 use crate::lattice::Lattice;
 use global::DeferredCondense;
 
+/// Operator reads need only the effective Hamiltonian. The pass also needs the clusters.
+#[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
+pub enum ElaboratedExpansion {
+    Finite(crate::sir::SwEffective),
+    Lattice(std::sync::Arc<crate::sir::CompletedLatticeExpansion>),
+}
+
+impl ElaboratedExpansion {
+    pub fn effective(&self) -> crate::sir::SwEffective {
+        match self {
+            Self::Finite(e) => e.clone(),
+            Self::Lattice(e) => crate::sir::SwEffective::Numeric(e.effective.clone()),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct ElaborationArtifacts {
+    /// Keep the producing model so downstream passes can validate reuse.
+    pub expansions: BTreeMap<SmolStr, (crate::sir::SwModel, ElaboratedExpansion)>,
+    pub open_lean_obligations: Vec<(SmolStr, String)>,
+    pub refuted_scaling: Vec<(SmolStr, String)>,
+}
+
 /// Result of elaborating a parsed CST into a typed [`HirModule`].
 #[derive(Debug, Clone)]
 pub struct ElaborateResult {
     /// A host check needs to be retried even if the source is unchanged.
     pub has_transient_host_result: bool,
     pub module: HirModule,
+    pub artifacts: ElaborationArtifacts,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -102,7 +128,7 @@ pub enum KernelOutcome {
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum ExpandOutcome {
-    Ready(crate::sir::SwEffective),
+    Ready(ElaboratedExpansion),
     Deferred(Diagnostic),
     Failed(Diagnostic),
 }
@@ -180,6 +206,7 @@ pub(crate) fn elaborate_incremental(
     let declared = ElaborateResult {
         has_transient_host_result: false,
         module: declared.module,
+        artifacts: declared.artifacts,
         diagnostics: declared.diagnostics,
     };
     let (mut result, expansion) =
@@ -336,12 +363,12 @@ fn elaborate_core(
 
 impl Elaborator {
     fn into_result(mut self) -> ElaborateResult {
-        let mut transient = !self.module.open_lean_obligations.is_empty();
+        let mut transient = !self.artifacts.open_lean_obligations.is_empty();
         for (name, (model, res)) in self.effective.into_inner() {
             transient |= matches!(res, ExpandOutcome::Deferred(_));
             match res {
                 ExpandOutcome::Ready(entry) => {
-                    self.module.expanded_sw.insert(name, (model, entry));
+                    self.artifacts.expansions.insert(name, (model, entry));
                 }
                 ExpandOutcome::Deferred(mut diag) | ExpandOutcome::Failed(mut diag) => {
                     if diag.labels.is_empty()
@@ -367,6 +394,7 @@ impl Elaborator {
         ElaborateResult {
             has_transient_host_result: transient,
             module: self.module,
+            artifacts: self.artifacts,
             diagnostics: self.diagnostics,
         }
     }
@@ -392,6 +420,7 @@ impl Elaborator {
             file,
             expanded_morphisms,
             module: HirModule::default(),
+            artifacts: ElaborationArtifacts::default(),
             diagnostics: Vec::new(),
             stmt_item_ids: Vec::new(),
             define_exprs: FxHashMap::default(),
@@ -493,6 +522,7 @@ pub fn declarations(root: &SyntaxNode, file: FileId) -> ElaborateResult {
     ElaborateResult {
         has_transient_host_result: false,
         module: elab.module,
+        artifacts: elab.artifacts,
         diagnostics: elab.diagnostics,
     }
 }
@@ -715,6 +745,7 @@ struct Elaborator {
     expanded_models: Vec<SmolStr>,
     file: FileId,
     module: HirModule,
+    artifacts: ElaborationArtifacts,
     diagnostics: Vec<Diagnostic>,
     stmt_item_ids: Vec<(SyntaxNode, Option<ItemId>)>,
     define_exprs: FxHashMap<SmolStr, ExprId>,

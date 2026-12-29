@@ -42,7 +42,7 @@ fn unavailable_kernel_retries_and_still_checks_the_subgroup() {
         assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
         assert!(result.has_transient_host_result);
         assert_eq!(
-            result.module.open_lean_obligations,
+            result.artifacts.open_lean_obligations,
             vec![
                 ("∂Λ".into(), "timeout".into()),
                 ("∂top".into(), "timeout".into())

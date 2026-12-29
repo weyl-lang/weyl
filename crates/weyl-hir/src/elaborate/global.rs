@@ -1144,7 +1144,7 @@ impl Elaborator {
                         Err(reject(DiagCode::E0360, e, "boundary condensate"))
                     }
                     crate::KernelOutcome::NotRun(reason) => {
-                        self.module
+                        self.artifacts
                             .open_lean_obligations
                             .push((boundary.into(), reason));
                         theory.verify_lagrangian(labels, span)

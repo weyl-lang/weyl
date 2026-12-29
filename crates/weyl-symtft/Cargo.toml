@@ -11,6 +11,5 @@ weyl-canonical = { path = "../weyl-canonical" }
 weyl-core = { path = "../weyl-core" }
 weyl-group = { path = "../weyl-group" }
 weyl-num = { path = "../weyl-num" }
-weyl-sir = { path = "../weyl-sir" }
 weyl-topo = { path = "../weyl-topo" }
 weyl-types = { path = "../weyl-types" }

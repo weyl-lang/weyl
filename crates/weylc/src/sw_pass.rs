@@ -6,16 +6,15 @@
 //!   reference in `weyl-oracle`.
 
 use std::borrow::Cow;
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use weyl_canonical::{CRational, FermiPoly, FermiWord, OperatorAlgebra};
 use weyl_hir::{
-    EffectiveHamiltonian, ExpandOutcome, FermiSwModel, MixedWord, NodeState, PassNode, ReducedForm,
-    SwLattice, fermi_poly as to_poly, fermi_terms, format_fermi_terms,
+    EffectiveHamiltonian, ElaboratedExpansion, ExpandOutcome, FermiSwModel, MixedWord, NodeState,
+    PassNode, ReducedForm, fermi_poly as to_poly, fermi_terms, format_fermi_terms,
     sir::{SwEffective, SwExpansionKind, SwModel, Symbolic},
 };
 use weyl_mcp::{OracleTelemetry, TelemetryRecord};
@@ -24,7 +23,7 @@ use weyl_oracle::Verdict;
 use weyl_series::sw::{
     Expand, OrbitFrame, SwError, SwOptions, SwProblem, SwResult, schrieffer_wolff_in,
 };
-use weyl_series::sw_lattice::{LatticeError, LatticeExpansion, expand_lattice};
+use weyl_series::sw_lattice::{LatticeError, expand_lattice};
 use weyl_series::sw_model::{self, ClusterWord};
 use weyl_syntax::{DiagCode, Diagnostic};
 use weyl_types::Err;
@@ -519,7 +518,8 @@ impl Pass for SwExpandPass {
         }
         if p.max_terms.is_none()
             && model.lattice().is_none()
-            && let Some((cached_model, cached)) = cx.hir.expanded_sw.get(model.name().as_str())
+            && let Some((cached_model, ElaboratedExpansion::Finite(cached))) =
+                cx.elaboration.expansions.get(model.name().as_str())
             && cached_model == &model
             && *cached.order() == order
         {
@@ -547,7 +547,7 @@ impl Pass for SwExpandPass {
         if let SwModel::Numeric(numeric) = &model
             && let Some(lattice) = numeric.lattice
         {
-            return run_lattice(node, cx, numeric, lattice, &opts, p.clusters.as_ref(), t0);
+            return run_lattice(node, cx, numeric, lattice, &opts, p, t0);
         }
         match expand_finite(&model, &opts) {
             Ok((effective, progress)) => record(node, cx, effective, progress, t0),
@@ -712,32 +712,6 @@ fn complete(
     }
 }
 
-// Keep the series-layer data here. HIR only owns the operator read by the source.
-#[derive(PartialEq)]
-struct LatticeKey {
-    model: FermiSwModel,
-    lattice: SwLattice,
-    order: u32,
-    max_terms: usize,
-    max_transfers: usize,
-}
-
-impl LatticeKey {
-    fn new(model: &FermiSwModel, lattice: SwLattice, opts: &SwOptions) -> Self {
-        Self {
-            model: model.clone(),
-            lattice,
-            order: opts.order,
-            max_terms: opts.max_terms,
-            max_transfers: opts.max_transfers,
-        }
-    }
-}
-
-const CACHE_CAPACITY: usize = 8;
-static LATTICE_CACHE: Mutex<VecDeque<(LatticeKey, Arc<LatticeExpansion>)>> =
-    Mutex::new(VecDeque::new());
-
 fn elaboration_options(order: u32) -> SwOptions {
     SwOptions {
         order,
@@ -749,7 +723,7 @@ fn elaboration_options(order: u32) -> SwOptions {
 
 fn elaboration_failure(diagnostic: Diagnostic) -> ExpandOutcome {
     if diagnostic.code == DiagCode::E0330 {
-        ExpandOutcome::Deferred(diagnostic.with_help("lower the expansion order or simplify the perturbation to stay within the elaboration work limits"))
+        ExpandOutcome::Failed(diagnostic.with_help("lower the expansion order or simplify the perturbation to stay within the elaboration work limits"))
     } else {
         ExpandOutcome::Failed(diagnostic)
     }
@@ -772,25 +746,16 @@ pub fn effective_hamiltonian(model: &SwModel) -> ExpandOutcome {
                     DiagCode::E0330,
                     format!(
                         "the lattice expansion of `{}` stops at order {} of {}: {limit}",
-                        model.name, expansion.effective.order, model.order
+                        model.name, expansion.completed.effective.order, model.order
                     ),
                 )
                 .with_reasoning(model.kind.rule(), None, limit.to_string()),
             );
         }
-        let effective = expansion.effective.clone();
-        let key = LatticeKey::new(model, lattice, &opts);
-        if let Ok(mut cache) = LATTICE_CACHE.lock() {
-            cache.retain(|(k, _)| k != &key);
-            if cache.len() == CACHE_CAPACITY {
-                cache.pop_front();
-            }
-            cache.push_back((key, Arc::new(expansion)));
-        }
-        return ExpandOutcome::Ready(SwEffective::Numeric(effective));
+        return ExpandOutcome::Ready(ElaboratedExpansion::Lattice(Arc::new(expansion.completed)));
     }
     match expand_finite(model, &opts).and_then(|result| complete(*model.kind(), result)) {
-        Ok(effective) => ExpandOutcome::Ready(effective),
+        Ok(effective) => ExpandOutcome::Ready(ElaboratedExpansion::Finite(effective)),
         Err(diagnostic) => elaboration_failure(diagnostic),
     }
 }
@@ -800,17 +765,24 @@ fn elaboration_has_only_deterministic_work_limits() {
     let opts = elaboration_options(3);
     assert_eq!(opts.order, 3);
     assert!(opts.deadline.is_none() && opts.gauge.is_none());
-    let error = SwError::Budget {
-        order: 1,
-        terms: opts.max_terms + 1,
-    };
-    let ExpandOutcome::Deferred(d) =
-        elaboration_failure(sw_diagnostic("H", SwExpansionKind::SchriefferWolff, &error))
-    else {
-        panic!("term cap must defer")
-    };
-    assert_eq!(d.code, DiagCode::E0330);
-    assert!(!d.help.unwrap().contains("--wall-minutes"));
+    for error in [
+        SwError::Budget {
+            order: 1,
+            terms: opts.max_terms + 1,
+        },
+        SwError::TooManyTransfers {
+            parameter: "t".into(),
+            limit: opts.max_transfers,
+        },
+    ] {
+        let ExpandOutcome::Failed(d) =
+            elaboration_failure(sw_diagnostic("H", SwExpansionKind::SchriefferWolff, &error))
+        else {
+            panic!("work cap must be a deterministic failure")
+        };
+        assert_eq!(d.code, DiagCode::E0330);
+        assert!(!d.help.unwrap().contains("--wall-minutes"));
+    }
 }
 
 fn lattice_diagnostic(model: &FermiSwModel, error: LatticeError) -> Diagnostic {
@@ -847,35 +819,32 @@ fn run_lattice(
     model: &FermiSwModel,
     lattice: weyl_hir::SwLattice,
     opts: &SwOptions,
-    recorded: Option<&serde_json::Value>,
+    p: &SwExpandParams,
     t0: Instant,
 ) -> PassOutcome {
     let method = model.kind.method();
-    let cached = cx.hir.expanded_sw.get(&model.name).and_then(|_| {
-        let key = LatticeKey::new(model, lattice, opts);
-        let cache = LATTICE_CACHE.lock().ok()?;
-        cache
-            .iter()
-            .find(|(k, _)| k == &key)
-            .map(|(_, expansion)| Arc::clone(expansion))
-    });
+    let recorded = p.clusters.as_ref();
+    let cached = match cx.elaboration.expansions.get(model.name.as_str()) {
+        Some((SwModel::Numeric(producer), ElaboratedExpansion::Lattice(completed)))
+            if p.max_terms.is_none()
+                && producer == model
+                && completed.effective.order == opts.order
+                && opts.max_transfers == SwOptions::default().max_transfers =>
+        {
+            Some(Arc::clone(completed))
+        }
+        _ => None,
+    };
     let reused = cached.is_some();
-    let expansion = match cached {
-        Some(expansion) => (*expansion).clone(),
+    let (expansion, stopped) = match cached.as_deref() {
+        Some(completed) => (Cow::Borrowed(completed), None),
         None => match expand_lattice(model, lattice, opts) {
-            Ok(expansion) => expansion,
+            Ok(result) => (Cow::Owned(result.completed), result.stopped),
             Err(error) => {
                 node.state = NodeState::Failed;
                 return PassOutcome::Failed(lattice_diagnostic(model, error));
             }
         },
-    };
-    let effective = SwEffective::Numeric(expansion.effective);
-    let progress = Progress {
-        trunc: remainder_after(&effective),
-        terms_peak: expansion.peak_terms,
-        requested: opts.order,
-        stopped: expansion.stopped,
     };
     if recorded.is_some_and(|r| *r != expansion.plan) {
         node.state = NodeState::Failed;
@@ -890,14 +859,37 @@ fn run_lattice(
             .with_help("drop `clusters` from the expansion plan to enumerate them"),
         );
     }
-    let clusters = expansion.clusters.len();
+    // The report owns its operator, plan and clusters. Only borrow the cell and
+    // probes from the session when reading a completed expansion.
+    let peak_terms = expansion.peak_terms;
+    let (effective, plan, clusters, cell, probes) = match expansion {
+        Cow::Borrowed(e) => (
+            e.effective.clone(),
+            e.plan.clone(),
+            e.clusters.clone(),
+            Cow::Borrowed(&e.cell),
+            Cow::Borrowed(&e.probes),
+        ),
+        Cow::Owned(e) => (
+            e.effective,
+            e.plan,
+            e.clusters,
+            Cow::Owned(e.cell),
+            Cow::Owned(e.probes),
+        ),
+    };
+    let effective = SwEffective::Numeric(effective);
+    let progress = Progress {
+        trunc: remainder_after(&effective),
+        terms_peak: peak_terms,
+        requested: opts.order,
+        stopped,
+    };
+    let count = clusters.len();
     if let Some(obj) = node.params.as_object_mut() {
-        obj.insert("clusters".into(), expansion.plan);
+        obj.insert("clusters".into(), plan);
     }
-    cx.sw_clusters
-        .insert(model.name.clone(), expansion.clusters);
-    let cell = expansion.cell;
-    let probes = expansion.probes;
+    cx.sw_clusters.insert(model.name.clone(), clusters);
     let mut outcome = record(node, cx, effective, progress, t0);
     if let PassOutcome::Done { telemetry } = &mut outcome {
         if reused {
@@ -905,8 +897,8 @@ fn run_lattice(
                 .hints
                 .push("reused lattice SW expansion from elaboration cache".into());
         }
-        telemetry.ir.clusters = clusters as u32;
-        if let Err(reason) = one_particle_series(node, cx, model, cell.as_ref(), &probes) {
+        telemetry.ir.clusters = count as u32;
+        if let Err(reason) = one_particle_series(node, cx, model, cell.as_ref().as_ref(), &probes) {
             node.state = NodeState::Failed;
             return PassOutcome::Failed(Diagnostic::error(DiagCode::E0412, reason).with_help(
                 "the vacuum and the one-particle dispersion of a Schrieffer–Wolff expansion are read on a lattice of spins 1/2 whose cell has a unique ground state",
@@ -1239,7 +1231,10 @@ fn sw_diagnostic(label: &str, kind: SwExpansionKind, err: &SwError) -> Diagnosti
     let code = match err {
         SwError::NotHermitian { .. } => DiagCode::E0301,
         SwError::Internal(_) => DiagCode::E0520,
-        SwError::Deadline | SwError::Exhausted(_) | SwError::Budget { .. } => DiagCode::E0330,
+        SwError::Deadline
+        | SwError::Exhausted(_)
+        | SwError::Budget { .. }
+        | SwError::TooManyTransfers { .. } => DiagCode::E0330,
         _ => DiagCode::E0412,
     };
     Diagnostic::error(
@@ -1258,6 +1253,9 @@ fn sw_diagnostic(label: &str, kind: SwExpansionKind, err: &SwError) -> Diagnosti
             "choose couplings of H₀ whose level differences are rational"
         }
         SwError::Budget { .. } => "lower the order or raise `max_terms`",
+        SwError::TooManyTransfers { .. } => {
+            "simplify the perturbation to reduce the number of energy transfers"
+        }
         SwError::Deadline => "increase --wall-minutes or lower the requested order",
         SwError::Exhausted(_) => "raise the session budget or lower the requested order",
         _ if kind == SwExpansionKind::Pcut => "see the premises of T-Pcut",

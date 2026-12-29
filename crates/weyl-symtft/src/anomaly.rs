@@ -1,8 +1,8 @@
 //! Pullback of 't Hooft anomaly classes.
 
 use weyl_group::FinGroup;
-use weyl_sir::hir::AnomalyPullback;
 use weyl_topo::{GroupCohomology, NCocycle};
+use weyl_types::AnomalyPullback;
 
 /// Retain the exact tables used to compute the class for a downstream checker.
 pub struct Pullback {

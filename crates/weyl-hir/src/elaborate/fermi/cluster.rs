@@ -1416,7 +1416,7 @@ impl Elaborator {
             .entry(model.name().clone())
             .or_insert_with(|| (model.clone(), (self.host.expand)(model)));
         match outcome {
-            ExpandOutcome::Ready(effective) => Ok(effective.clone()),
+            ExpandOutcome::Ready(expansion) => Ok(expansion.effective()),
             ExpandOutcome::Failed(d) | ExpandOutcome::Deferred(d) => Err(d.message.clone()),
         }
     }

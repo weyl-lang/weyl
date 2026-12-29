@@ -341,8 +341,6 @@ pub(crate) fn part_amplitude(coeff: &Rational, imaginary: bool) -> CRational {
 /// Complete typed HIR module.
 #[derive(Debug, Default, Clone)]
 pub struct HirModule {
-    /// Boundary or scaling theorem and why Lean could not check it.
-    pub open_lean_obligations: Vec<(SmolStr, String)>,
     pub double_boundary: Option<crate::elaborate::double::DoubleBoundary>,
     /// Unified Core Weyl module lowered from explicit `theory`/`rule`/`transform`/`derive`/`realize`
     /// items plus synthesized projections of declared surface models.
@@ -395,11 +393,6 @@ pub struct HirModule {
     /// Every unknown of a ribbon algebra named outside the equations of a `solve`, with
     /// the statement that names it.
     pub misplaced_unknowns: Vec<(SmolStr, Span)>,
-    /// Finite-cluster SW expansions computed during elaboration for statements that read
-    /// them as operators, stored alongside the exact producing model snapshot so the pass
-    /// pipeline only reuses a cached result when the model matches.
-    pub expanded_sw:
-        std::collections::BTreeMap<SmolStr, (crate::sir::SwModel, crate::sir::SwEffective)>,
     /// Lattice geometry produced by structure expansion.
     pub lattice: crate::lattice::Lattice,
     /// Per-region templates of every indexed operator family.
