@@ -214,6 +214,7 @@ fn check_budget(opts: &SwOptions) -> Result<(), LatticeError> {
 }
 
 /// The per-cell effective Hamiltonian and the cluster expansions it was assembled from.
+#[derive(Clone)]
 pub struct LatticeExpansion {
     pub effective: EffectiveHamiltonian,
     /// Every cluster with a perturbation inside, as a finite model and its expansion.

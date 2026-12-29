@@ -267,7 +267,7 @@ impl Elaborator {
 
     /// `scaling_limit of M [by theorem T]`: lattice critical point → continuum CFT data.
     pub(super) fn scaling_limit_morphism(
-        &self,
+        &mut self,
         model: &str,
         rest: &[Part<'_>],
     ) -> Result<(TheoryMorphism, Typed), String> {
@@ -305,7 +305,17 @@ impl Elaborator {
         let verified = theorem
             .as_deref()
             .zip(external)
-            .is_some_and(|(proof, data)| (self.host.verify_scaling)(data, proof));
+            .zip(self.host.verify_scaling)
+            .is_some_and(|((proof, data), check)| match check(data, proof) {
+                crate::KernelOutcome::Proved => true,
+                crate::KernelOutcome::Refuted(_) => false,
+                crate::KernelOutcome::NotRun(reason) => {
+                    self.module
+                        .open_lean_obligations
+                        .push((proof.into(), reason));
+                    false
+                }
+            });
         let input_err = input.map_or_else(Err::exact, |t| t.err.clone());
         let typed = Typed::new(
             Ty::Theory(TheoryTy::Conformal),
@@ -330,7 +340,13 @@ mod tests {
             &parsed.syntax(),
             FileId(0),
             Host {
-                verify_scaling: |data, theorem| data == "Critical.Ising" && theorem == "IsingLimit",
+                verify_scaling: Some(|data, theorem| {
+                    if data == "Critical.Ising" && theorem == "IsingLimit" {
+                        crate::KernelOutcome::Proved
+                    } else {
+                        crate::KernelOutcome::Refuted("wrong citation".into())
+                    }
+                }),
                 ..Host::default()
             },
         )

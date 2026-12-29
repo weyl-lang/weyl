@@ -466,7 +466,13 @@ mod tests {
             &parsed.syntax(),
             FileId(0),
             Host {
-                verify_scaling: |data, theorem| data == "Critical.Ising" && theorem == "IsingLimit",
+                verify_scaling: Some(|data, theorem| {
+                    if data == "Critical.Ising" && theorem == "IsingLimit" {
+                        crate::KernelOutcome::Proved
+                    } else {
+                        crate::KernelOutcome::Refuted("wrong citation".into())
+                    }
+                }),
                 ..Host::default()
             },
         )

@@ -578,13 +578,19 @@ theorem fixedLift : WeylLib.Topo.IdentityLift X fixedImage :=
 }
 
 fn verify_file(project: &LeanProject, file: &Certificate) -> Result<(), Failure> {
-    project.certify(&file.source, &file.names).map_err(|error| {
-        if error.contains("is false") {
-            Failure::Refuted(error)
-        } else {
-            Failure::NotRun(error)
-        }
-    })
+    project
+        .certify(&file.source, &file.names)
+        .map_err(decision_failure)
+}
+
+fn decision_failure(error: String) -> Failure {
+    if error.contains("Tactic `decide` proved that the proposition")
+        && error.lines().any(|line| line.trim() == "is false")
+    {
+        Failure::Refuted(error)
+    } else {
+        Failure::NotRun(error)
+    }
 }
 
 /// Record a categorical conclusion only after its own axiom audit. A valid
@@ -848,6 +854,26 @@ pub fn metric_group(
     theory: &impl weyl_group::AnyonTheory,
     subgroup: Option<&weyl_group::AnyonSubgroup>,
 ) -> Result<(), String> {
+    metric_group_status(theory, subgroup).map_err(|failure| match failure {
+        Failure::Refuted(error) | Failure::NotRun(error) => error,
+    })
+}
+
+pub fn lagrangian_status(
+    theory: &weyl_group::AbelianDouble,
+    subgroup: &weyl_group::AnyonSubgroup,
+) -> Result<(), Failure> {
+    metric_group_status(theory, Some(subgroup))
+}
+
+pub fn metric_group_status(
+    theory: &impl weyl_group::AnyonTheory,
+    subgroup: Option<&weyl_group::AnyonSubgroup>,
+) -> Result<(), Failure> {
+    let project = LeanProject::discover();
+    if let Some(reason) = project.unavailable() {
+        return Err(Failure::NotRun(reason));
+    }
     let ids = theory.anyons();
     let product = array(ids.iter().map(|&a| {
         array(ids.iter().map(|&b| {
@@ -906,7 +932,7 @@ theorem condensed : lagrangian = true := by decide +kernel
         .unwrap();
         names.push("condensed".to_owned());
     }
-    LeanProject::discover().certify(&source, &names)
+    project.certify(&source, &names).map_err(decision_failure)
 }
 
 #[cfg(test)]

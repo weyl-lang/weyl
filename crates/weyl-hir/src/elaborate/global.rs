@@ -1136,13 +1136,20 @@ impl Elaborator {
                 let Some(check) = self.host.verify_condensate else {
                     return theory.verify_lagrangian(labels, span);
                 };
-                if let Err(e) = check(theory.inner(), labels) {
-                    // Preserve the source-level list of valid choices on bad input.
-                    // A failed kernel check can never be overridden by enumeration.
-                    theory.verify_lagrangian(labels, span)?;
-                    return Err(reject(DiagCode::E0360, e, "boundary condensate"));
+                match check(theory.inner(), labels) {
+                    crate::KernelOutcome::Proved => Ok(()),
+                    crate::KernelOutcome::Refuted(e) => {
+                        // Preserve the choices on bad input, never override a refutation.
+                        theory.verify_lagrangian(labels, span)?;
+                        Err(reject(DiagCode::E0360, e, "boundary condensate"))
+                    }
+                    crate::KernelOutcome::NotRun(reason) => {
+                        self.module
+                            .open_lean_obligations
+                            .push((boundary.into(), reason));
+                        theory.verify_lagrangian(labels, span)
+                    }
                 }
-                Ok(())
             },
         ) {
             Ok(value) => value,

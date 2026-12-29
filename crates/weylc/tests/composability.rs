@@ -1326,3 +1326,52 @@ define J_ex ≔ spin exchange of H_eff on (1, 2)
         "spin exchange on symbolic-H0 SW must be rejected cleanly"
     );
 }
+
+#[test]
+fn referenced_lattice_sw_reuses_clusters_and_effective_operator() {
+    let source = "
+given Λ : periodic chain of L sites
+given σ : qubit on vertices(Λ)
+given J : small parameter
+define H₀ ≔ − Σ_i σᶻ_i
+define H  ≔ H₀ − J Σ_i σˣ_i σˣ_{i+1}
+expand H_eff ≔ SW of H around H₀ to O(J³)
+";
+    let baseline = CompileSession::from_source("lat-base.weyl", source)
+        .run_pipeline()
+        .unwrap();
+    assert!(!baseline.hir.expanded_sw.contains_key("H_eff"));
+    let referenced = CompileSession::from_source(
+        "lat-ref.weyl",
+        format!("{source}claim H_eff : Hermitian\nexpand Again ≔ SW of H_eff around H₀ to O(J³)\n"),
+    )
+    .run_pipeline()
+    .unwrap();
+    assert!(referenced.hir.expanded_sw.contains_key("H_eff"));
+    assert!(
+        referenced.telemetry.iter().any(|t| t.node == "sw.expand"
+            && t.hints
+                .iter()
+                .any(|h| h == "reused lattice SW expansion from elaboration cache")),
+        "{:?}",
+        referenced.telemetry
+    );
+    assert_eq!(referenced.effective[0], baseline.effective[0]);
+    assert!(!baseline.sw_clusters["H_eff"].is_empty());
+    assert_eq!(
+        referenced.sw_clusters["H_eff"],
+        baseline.sw_clusters["H_eff"]
+    );
+    let plan = |r: &weylc::PipelineReport| {
+        r.graph
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label == "H_eff" && n.pass == "sw.expand")
+            .unwrap()
+            .1
+            .params["clusters"]
+            .clone()
+    };
+    assert!(!plan(&baseline).is_null());
+    assert_eq!(plan(&referenced), plan(&baseline));
+}

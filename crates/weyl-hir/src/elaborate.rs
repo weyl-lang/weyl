@@ -54,6 +54,8 @@ use global::DeferredCondense;
 /// Result of elaborating a parsed CST into a typed [`HirModule`].
 #[derive(Debug, Clone)]
 pub struct ElaborateResult {
+    /// A host check needs to be retried even if the source is unchanged.
+    pub has_transient_host_result: bool,
     pub module: HirModule,
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -89,8 +91,25 @@ fn modular_module(
     module
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KernelOutcome {
+    Proved,
+    Refuted(String),
+    NotRun(String),
+}
+
+/// Only deferred work should be retried for unchanged source.
+#[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
+pub enum ExpandOutcome {
+    Ready(crate::sir::SwEffective),
+    Deferred(Diagnostic),
+    Failed(Diagnostic),
+}
+
+pub type ScalingVerifier = fn(&str, &str) -> KernelOutcome;
 pub type CondensateVerifier =
-    fn(&weyl_group::AbelianDouble, &weyl_group::AnyonSubgroup) -> Result<(), String>;
+    fn(&weyl_group::AbelianDouble, &weyl_group::AnyonSubgroup) -> KernelOutcome;
 
 pub type CoreEquivProver = fn(
     &weyl_core::CoreTheory,
@@ -105,10 +124,10 @@ pub struct Host {
     pub verify_condensate: Option<CondensateVerifier>,
     /// Checks the proof cited by `scaling_limit … by theorem` against the convergence
     /// proposition for the named external model: `(model, theorem)`.
-    pub verify_scaling: fn(&str, &str) -> bool,
+    pub verify_scaling: Option<ScalingVerifier>,
     /// Computes the effective Hamiltonian of an expansion, for the statements that read
     /// it as an operator.
-    pub expand: fn(&crate::sir::SwModel) -> Result<crate::sir::SwEffective, Diagnostic>,
+    pub expand: fn(&crate::sir::SwModel) -> ExpandOutcome,
     /// Optional exact equational prover for verifying strict Core realizations preserve
     /// source relations in the target theory.
     pub prove_core_equiv: CoreEquivProver,
@@ -121,10 +140,10 @@ pub struct Host {
 impl Default for Host {
     fn default() -> Self {
         Self {
-            verify_scaling: |_, _| false,
+            verify_scaling: None,
             verify_condensate: None,
             expand: |model| {
-                Err(Diagnostic::error(
+                ExpandOutcome::Failed(Diagnostic::error(
                     DiagCode::E0412,
                     format!(
                         "this host computes no expansions, so `{}` cannot be read as an operator",
@@ -159,6 +178,7 @@ pub(crate) fn elaborate_incremental(
         g.prepare(&declared);
     }
     let declared = ElaborateResult {
+        has_transient_host_result: false,
         module: declared.module,
         diagnostics: declared.diagnostics,
     };
@@ -316,12 +336,14 @@ fn elaborate_core(
 
 impl Elaborator {
     fn into_result(mut self) -> ElaborateResult {
-        for (name, res) in self.effective.into_inner() {
+        let mut transient = !self.module.open_lean_obligations.is_empty();
+        for (name, (model, res)) in self.effective.into_inner() {
+            transient |= matches!(res, ExpandOutcome::Deferred(_));
             match res {
-                Ok(entry) => {
-                    self.module.expanded_sw.insert(name, entry);
+                ExpandOutcome::Ready(entry) => {
+                    self.module.expanded_sw.insert(name, (model, entry));
                 }
-                Err(mut diag) => {
+                ExpandOutcome::Deferred(mut diag) | ExpandOutcome::Failed(mut diag) => {
                     if diag.labels.is_empty()
                         && let Some((id, _)) = self
                             .module
@@ -343,6 +365,7 @@ impl Elaborator {
             }
         }
         ElaborateResult {
+            has_transient_host_result: transient,
             module: self.module,
             diagnostics: self.diagnostics,
         }
@@ -468,6 +491,7 @@ impl Elaborator {
 pub fn declarations(root: &SyntaxNode, file: FileId) -> ElaborateResult {
     let elab = declared_elaborator(root, file);
     ElaborateResult {
+        has_transient_host_result: false,
         module: elab.module,
         diagnostics: elab.diagnostics,
     }
@@ -664,7 +688,7 @@ impl BracketValue {
     }
 }
 
-type CachedSw = Result<(crate::sir::SwModel, crate::sir::SwEffective), Diagnostic>;
+type CachedSw = (crate::sir::SwModel, ExpandOutcome);
 
 struct Elaborator {
     brackets: FxHashMap<ExprId, BracketJudgment>,

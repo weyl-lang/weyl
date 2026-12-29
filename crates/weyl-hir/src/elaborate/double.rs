@@ -54,10 +54,7 @@ pub(super) fn elaborate(root: &SyntaxNode, file: FileId) -> Option<ElaborateResu
                 .with_primary_label(stmt.span(file), "double cylinder"),
         ),
     }
-    Some(ElaborateResult {
-        module: elab.module,
-        diagnostics: elab.diagnostics,
-    })
+    Some(elab.into_result())
 }
 fn read(elab: &mut Elaborator) -> Result<DoubleBoundary, String> {
     let mut defs = Vec::new();

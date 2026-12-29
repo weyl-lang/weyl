@@ -12,7 +12,10 @@ pub mod lower;
 pub mod query;
 
 pub use arena::{Arena, Idx};
-pub use elaborate::{ElaborateResult, Host, elaborate, elaborate_with_host};
+pub use elaborate::{
+    CondensateVerifier, ElaborateResult, ExpandOutcome, Host, KernelOutcome, ScalingVerifier,
+    elaborate, elaborate_with_host,
+};
 pub use hir::{
     AnomalyPullback, Arithmetic, BoundaryTermination, CheckDecl, ClaimDecl, ClaimKind, CompIdx,
     CompareDecl, ComparedSector, ConservedSummary, DefineDecl, DiagnosticEvidence, Diagonalization,
@@ -1486,12 +1489,156 @@ define E ≔ J + J
         // The source is unchanged, but the library now proves the cited theorem.
         assert!(db.set_host(
             Host {
-                verify_scaling: |data, theorem| data == "Critical.Ising" && theorem == "IsingLimit",
+                verify_scaling: Some(|data, theorem| {
+                    if data == "Critical.Ising" && theorem == "IsingLimit" {
+                        crate::KernelOutcome::Proved
+                    } else {
+                        crate::KernelOutcome::Refuted("wrong citation".into())
+                    }
+                }),
                 ..Host::default()
             },
             "rev-2",
         ));
         assert!(exact(&db));
         assert_eq!(db.stats().elaborate_runs, 2);
+    }
+
+    #[test]
+    fn unavailable_scaling_proof_is_open_and_retried() {
+        let mut db = IncrementalDb::new();
+        let f = FileId(0);
+        db.set_source(
+            f,
+            "given M : lattice model from Critical.Ising
+define C ≔ scaling_limit of M by theorem IsingLimit
+",
+        );
+        db.set_host(
+            Host {
+                verify_scaling: Some(|_, _| KernelOutcome::NotRun("no lake".into())),
+                ..Host::default()
+            },
+            "test",
+        );
+        for _ in 0..2 {
+            let result = db.elaborate_file(f);
+            assert!(!result.module.types.named_types["C"].err.is_exact());
+            assert_eq!(
+                result.module.open_lean_obligations,
+                vec![("IsingLimit".into(), "no lake".into())]
+            );
+            assert!(result.has_transient_host_result);
+        }
+        assert_eq!(db.stats().elaborate_runs, 2);
+    }
+
+    #[test]
+    fn only_deferred_expansions_bypass_the_memo() {
+        use crate::sir::{SwEffective, SwModel};
+        use weyl_syntax::Diagnostic;
+        let mut db = IncrementalDb::new();
+        let f = FileId(0);
+        db.set_source(
+            f,
+            "given Λ : dimer
+given c : fermion on vertices(Λ)
+given t : small parameter
+define H₀ ≔ c†_1 c_1
+define H  ≔ H₀ + t (c†_1 c_2 + c†_2 c_1)
+expand E ≔ SW of H around H₀ to O(t³)
+expand Again ≔ SW of E around H₀ to O(t³)
+",
+        );
+        db.set_host(
+            Host {
+                expand: |_| {
+                    ExpandOutcome::Deferred(
+                        Diagnostic::error(DiagCode::E0330, "term cap")
+                            .with_reasoning("T-SW", None, "term cap"),
+                    )
+                },
+                ..Host::default()
+            },
+            "deferred",
+        );
+        for _ in 0..2 {
+            let result = db.elaborate_file(f);
+            assert!(result.has_transient_host_result, "{:?}", result.diagnostics);
+            let d = result
+                .diagnostics
+                .iter()
+                .find(|d| d.code == DiagCode::E0330)
+                .unwrap();
+            assert!(!d.labels.is_empty());
+            assert!(format!("{:?}", d.reasoning).contains("T-SW"));
+        }
+        assert_eq!(db.stats().elaborate_runs, 2);
+        // Recover within the same revision, including through the item diagnostic memo.
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static RETRIED: AtomicBool = AtomicBool::new(false);
+        let item = db.elaborate_file(f).module.symbols.get("E").unwrap().item;
+        db.set_host(
+            Host {
+                expand: |m| {
+                    if RETRIED.swap(true, Ordering::Relaxed) {
+                        (Host::default().expand)(m)
+                    } else {
+                        ExpandOutcome::Deferred(Diagnostic::error(DiagCode::E0330, "retry"))
+                    }
+                },
+                ..Host::default()
+            },
+            "recover",
+        );
+        assert!(
+            db.check_item(f, item)
+                .iter()
+                .any(|d| d.code == DiagCode::E0330)
+        );
+        assert!(
+            db.check_item(f, item)
+                .iter()
+                .any(|d| d.code == DiagCode::E0412)
+        );
+        let runs = db.stats().elaborate_runs;
+        db.set_host(Host::default(), "failed");
+        for _ in 0..2 {
+            let result = db.elaborate_file(f);
+            assert!(!result.has_transient_host_result);
+            assert!(result.diagnostics.iter().any(|d| d.code == DiagCode::E0412));
+        }
+        assert_eq!(db.stats().elaborate_runs, runs + 1);
+        db.set_host(
+            Host {
+                expand: |m| {
+                    let SwModel::Numeric(m) = m else {
+                        unreachable!()
+                    };
+                    ExpandOutcome::Ready(SwEffective::Numeric(EffectiveHamiltonian {
+                        name: m.name.clone(),
+                        vars: vec!["t".into()],
+                        order: m.order,
+                        modes: m.modes.clone(),
+                        bose_modes: vec![],
+                        spins: vec![],
+                        terms: vec![],
+                        dressed: Default::default(),
+                        generator_poles: vec![],
+                        transfers: vec![],
+                        reduced: None,
+                        cell: None,
+                    }))
+                },
+                ..Host::default()
+            },
+            "ready",
+        );
+        for _ in 0..2 {
+            let result = db.elaborate_file(f);
+            assert!(result.module.expanded_sw.contains_key("E"));
+            assert!(!result.has_transient_host_result);
+        }
+        assert_eq!(db.stats().elaborate_runs, runs + 2);
     }
 }

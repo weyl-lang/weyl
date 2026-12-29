@@ -6,14 +6,16 @@
 //!   reference in `weyl-oracle`.
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use weyl_canonical::{CRational, FermiPoly, FermiWord, OperatorAlgebra};
 use weyl_hir::{
-    EffectiveHamiltonian, FermiSwModel, MixedWord, NodeState, PassNode, ReducedForm,
-    fermi_poly as to_poly, fermi_terms, format_fermi_terms,
+    EffectiveHamiltonian, ExpandOutcome, FermiSwModel, MixedWord, NodeState, PassNode, ReducedForm,
+    SwLattice, fermi_poly as to_poly, fermi_terms, format_fermi_terms,
     sir::{SwEffective, SwExpansionKind, SwModel, Symbolic},
 };
 use weyl_mcp::{OracleTelemetry, TelemetryRecord};
@@ -22,6 +24,7 @@ use weyl_oracle::Verdict;
 use weyl_series::sw::{
     Expand, OrbitFrame, SwError, SwOptions, SwProblem, SwResult, schrieffer_wolff_in,
 };
+use weyl_series::sw_lattice::{LatticeError, LatticeExpansion, expand_lattice};
 use weyl_series::sw_model::{self, ClusterWord};
 use weyl_syntax::{DiagCode, Diagnostic};
 use weyl_types::Err;
@@ -709,78 +712,119 @@ fn complete(
     }
 }
 
-/// Wall-clock seconds an expansion may take while a program is checked.
-const CHECK_EXPANSION_SECONDS: u64 = 60;
+// Keep the series-layer data here. HIR only owns the operator read by the source.
+#[derive(PartialEq)]
+struct LatticeKey {
+    model: FermiSwModel,
+    lattice: SwLattice,
+    order: u32,
+    max_terms: usize,
+    max_transfers: usize,
+}
 
-/// The effective Hamiltonian of a finite or lattice model through its full order, for the
-/// statements that read it as an operator while the program is checked.
-pub fn effective_hamiltonian(model: &SwModel) -> Result<SwEffective, Diagnostic> {
-    let opts = SwOptions {
-        order: *model.order(),
-        deadline: Some(Instant::now() + std::time::Duration::from_secs(CHECK_EXPANSION_SECONDS)),
+impl LatticeKey {
+    fn new(model: &FermiSwModel, lattice: SwLattice, opts: &SwOptions) -> Self {
+        Self {
+            model: model.clone(),
+            lattice,
+            order: opts.order,
+            max_terms: opts.max_terms,
+            max_transfers: opts.max_transfers,
+        }
+    }
+}
+
+const CACHE_CAPACITY: usize = 8;
+static LATTICE_CACHE: Mutex<VecDeque<(LatticeKey, Arc<LatticeExpansion>)>> =
+    Mutex::new(VecDeque::new());
+
+fn elaboration_options(order: u32) -> SwOptions {
+    SwOptions {
+        order,
+        deadline: None,
+        gauge: None,
         ..SwOptions::default()
-    };
+    }
+}
+
+fn elaboration_failure(diagnostic: Diagnostic) -> ExpandOutcome {
+    if diagnostic.code == DiagCode::E0330 {
+        ExpandOutcome::Deferred(diagnostic.with_help("lower the expansion order or simplify the perturbation to stay within the elaboration work limits"))
+    } else {
+        ExpandOutcome::Failed(diagnostic)
+    }
+}
+
+/// Operator reads use only deterministic work limits. Session time and memory
+/// limits apply when the pass computes an expansion itself.
+pub fn effective_hamiltonian(model: &SwModel) -> ExpandOutcome {
+    let opts = elaboration_options(*model.order());
     if let SwModel::Numeric(model) = model
         && let Some(lattice) = model.lattice
     {
-        let expansion = weyl_series::sw_lattice::expand_lattice(model, lattice, &opts).map_err(
-            |err| match err {
-                weyl_series::sw_lattice::LatticeError::Sw(e) => {
-                    sw_diagnostic(model.name.as_str(), model.kind, &e)
-                }
-                weyl_series::sw_lattice::LatticeError::Model(msg) => Diagnostic::error(
-                    DiagCode::E0412,
-                    format!("lattice expansion of `{}`: {msg}", model.name),
-                ),
-                other => Diagnostic::error(
-                    DiagCode::E0520,
-                    format!(
-                        "lattice expansion verification failed for `{}`: {:?}",
-                        model.name,
-                        match other {
-                            weyl_series::sw_lattice::LatticeError::Disagreement(e) =>
-                                format!("embedding disagreement at {e:?}"),
-                            weyl_series::sw_lattice::LatticeError::MissingSupport(n, _) =>
-                                format!("missing support at order {n}"),
-                            _ => unreachable!(),
-                        }
-                    ),
-                ),
-            },
-        )?;
-        return match expansion.stopped {
-            Some(limit) => Err(Diagnostic::error(
-                DiagCode::E0330,
-                format!(
-                    "the lattice expansion of `{}` stops at order {} of {}: {limit}",
-                    model.name, expansion.effective.order, model.order
-                ),
-            )
-            .with_reasoning(model.kind.rule(), None, limit.to_string())
-            .with_help("lower the order or raise the session budget")),
-            None => Ok(SwEffective::Numeric(expansion.effective)),
+        let expansion = match expand_lattice(model, lattice, &opts) {
+            Ok(expansion) => expansion,
+            Err(error) => return elaboration_failure(lattice_diagnostic(model, error, None)),
         };
+        if let Some(limit) = &expansion.stopped {
+            return elaboration_failure(
+                Diagnostic::error(
+                    DiagCode::E0330,
+                    format!(
+                        "the lattice expansion of `{}` stops at order {} of {}: {limit}",
+                        model.name, expansion.effective.order, model.order
+                    ),
+                )
+                .with_reasoning(model.kind.rule(), None, limit.to_string()),
+            );
+        }
+        let effective = expansion.effective.clone();
+        let key = LatticeKey::new(model, lattice, &opts);
+        if let Ok(mut cache) = LATTICE_CACHE.lock() {
+            cache.retain(|(k, _)| k != &key);
+            if cache.len() == CACHE_CAPACITY {
+                cache.pop_front();
+            }
+            cache.push_back((key, Arc::new(expansion)));
+        }
+        return ExpandOutcome::Ready(SwEffective::Numeric(effective));
     }
-    complete(*model.kind(), expand_finite(model, &opts)?)
+    match expand_finite(model, &opts).and_then(|result| complete(*model.kind(), result)) {
+        Ok(effective) => ExpandOutcome::Ready(effective),
+        Err(diagnostic) => elaboration_failure(diagnostic),
+    }
 }
 
-/// The expansion of a model on a translation-invariant lattice: a sum over linked
-/// clusters, recorded as the part of `H_eff` attached to one unit cell.
-fn run_lattice(
-    node: &mut PassNode,
-    cx: &mut PassCx,
+#[test]
+fn elaboration_has_only_deterministic_work_limits() {
+    let opts = elaboration_options(3);
+    assert_eq!(opts.order, 3);
+    assert!(opts.deadline.is_none() && opts.gauge.is_none());
+    let error = SwError::Budget {
+        order: 1,
+        terms: opts.max_terms + 1,
+    };
+    let ExpandOutcome::Deferred(d) =
+        elaboration_failure(sw_diagnostic("H", SwExpansionKind::SchriefferWolff, &error))
+    else {
+        panic!("term cap must defer")
+    };
+    assert_eq!(d.code, DiagCode::E0330);
+    assert!(!d.help.unwrap().contains("--wall-minutes"));
+}
+
+fn lattice_diagnostic(
     model: &FermiSwModel,
-    lattice: weyl_hir::SwLattice,
-    opts: &SwOptions,
-    recorded: Option<&serde_json::Value>,
-    t0: Instant,
-) -> PassOutcome {
-    use weyl_series::sw_lattice::{LatticeError, expand_lattice};
-    let method = model.kind.method();
-    let expansion = match expand_lattice(model, lattice, opts) {
-        Ok(e) => e,
-        Err(LatticeError::Sw(err)) => return sw_failure(node, model.kind, &err),
-        Err(error @ (LatticeError::Disagreement(_) | LatticeError::MissingSupport(..))) => {
+    error: LatticeError,
+    cx: Option<&mut PassCx>,
+) -> Diagnostic {
+    match error {
+        LatticeError::Sw(err) => sw_diagnostic(&model.name, model.kind, &err),
+        LatticeError::Model(reason) => Diagnostic::error(
+            DiagCode::E0412,
+            format!("linked-cluster {} expansion of `{}`: {reason}", model.kind.method(), model.name),
+        ).with_help("the expansion on a lattice takes a translation-invariant Hamiltonian whose unperturbed part acts on bounded groups of sites"),
+        error @ (LatticeError::Disagreement(_) | LatticeError::MissingSupport(..)) => {
             let (order, message) = match error {
                 LatticeError::Disagreement(e) => (
                     e.iter().copied().map(u32::from).sum(),
@@ -805,27 +849,45 @@ fn run_lattice(
                 residual_slope: None,
                 expected_slope: None,
             };
-            node.state = NodeState::Failed;
             let error = diag.to_compiler_diagnostic();
-            cx.verdicts
-                .push(("sw_embeddings".into(), Verdict::Fail(diag)));
-            return PassOutcome::Failed(error);
+            if let Some(cx) = cx {
+                cx.verdicts.push(("sw_embeddings".into(), Verdict::Fail(diag)));
+            }
+            error
         }
-        Err(LatticeError::Model(reason)) => {
-            node.state = NodeState::Failed;
-            return PassOutcome::Failed(
-                Diagnostic::error(
-                    DiagCode::E0412,
-                    format!(
-                        "linked-cluster {method} expansion of `{}`: {reason}",
-                        node.label
-                    ),
-                )
-                .with_help(
-                    "the expansion on a lattice takes a translation-invariant Hamiltonian whose unperturbed part acts on bounded groups of sites",
-                ),
-            );
-        }
+    }
+}
+
+/// The expansion of a model on a translation-invariant lattice: a sum over linked
+/// clusters, recorded as the part of `H_eff` attached to one unit cell.
+fn run_lattice(
+    node: &mut PassNode,
+    cx: &mut PassCx,
+    model: &FermiSwModel,
+    lattice: weyl_hir::SwLattice,
+    opts: &SwOptions,
+    recorded: Option<&serde_json::Value>,
+    t0: Instant,
+) -> PassOutcome {
+    let method = model.kind.method();
+    let cached = cx.hir.expanded_sw.get(&model.name).and_then(|_| {
+        let key = LatticeKey::new(model, lattice, opts);
+        let cache = LATTICE_CACHE.lock().ok()?;
+        cache
+            .iter()
+            .find(|(k, _)| k == &key)
+            .map(|(_, expansion)| Arc::clone(expansion))
+    });
+    let reused = cached.is_some();
+    let expansion = match cached {
+        Some(expansion) => (*expansion).clone(),
+        None => match expand_lattice(model, lattice, opts) {
+            Ok(expansion) => expansion,
+            Err(error) => {
+                node.state = NodeState::Failed;
+                return PassOutcome::Failed(lattice_diagnostic(model, error, Some(cx)));
+            }
+        },
     };
     let effective = SwEffective::Numeric(expansion.effective);
     let progress = Progress {
@@ -857,6 +919,11 @@ fn run_lattice(
     let probes = expansion.probes;
     let mut outcome = record(node, cx, effective, progress, t0);
     if let PassOutcome::Done { telemetry } = &mut outcome {
+        if reused {
+            telemetry
+                .hints
+                .push("reused lattice SW expansion from elaboration cache".into());
+        }
         telemetry.ir.clusters = clusters as u32;
         if let Err(reason) = one_particle_series(node, cx, model, cell.as_ref(), &probes) {
             node.state = NodeState::Failed;

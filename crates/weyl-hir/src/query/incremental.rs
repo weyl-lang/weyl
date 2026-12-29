@@ -424,6 +424,11 @@ impl IncrementalDb {
                 }
             }
         }
+        if elab.has_transient_host_result {
+            graph.previous = None;
+            self.elab_memo.borrow_mut().remove(&file);
+            return elab;
+        }
         graph.previous = Some(elab.clone());
         let mut memo = self.elab_memo.borrow_mut();
         memo.insert(
@@ -441,13 +446,17 @@ impl IncrementalDb {
     }
 
     /// `(structure, layout)` revisions at which the elaboration of `file` last changed.
-    fn elab_changed_at(&self, file: weyl_syntax::FileId) -> (Revision, Revision) {
-        let _ = self.elaborate_file(file);
+    /// A transient elaboration must also bypass the dependent query memos.
+    fn elab_changed_at(
+        &self,
+        file: weyl_syntax::FileId,
+    ) -> Result<(Revision, Revision), Arc<crate::ElaborateResult>> {
+        let elab = self.elaborate_file(file);
         self.elab_memo
             .borrow()
             .get(&file)
             .map(|e| (e.changed_at, e.layout_changed_at))
-            .unwrap_or((self.revision, self.revision))
+            .ok_or(elab)
     }
 
     /// Incremental `type_of` query.
@@ -465,7 +474,10 @@ impl IncrementalDb {
     ) -> Result<AnyonCharge, SyndromeError> {
         let rev = self.revision;
         // Charges carry no spans: only a structural change invalidates them.
-        let (changed, _) = self.elab_changed_at(file);
+        let (changed, _) = match self.elab_changed_at(file) {
+            Ok(revisions) => revisions,
+            Err(elab) => return TypeDb::new(&elab.module, &elab.diagnostics).syndrome(op, region),
+        };
         let dep_changed = self
             .items
             .borrow()
@@ -502,7 +514,10 @@ impl IncrementalDb {
     pub fn conserved(&self, file: weyl_syntax::FileId, h: ItemId) -> Arc<ConservedSet> {
         let rev = self.revision;
         // `Cons(H)` carries no spans: only a structural change invalidates it.
-        let (changed, _) = self.elab_changed_at(file);
+        let (changed, _) = match self.elab_changed_at(file) {
+            Ok(revisions) => revisions,
+            Err(elab) => return TypeDb::new(&elab.module, &elab.diagnostics).conserved(h),
+        };
         let dep_changed = self
             .items
             .borrow()
@@ -539,7 +554,10 @@ impl IncrementalDb {
     pub fn check_item(&self, file: weyl_syntax::FileId, item: ItemId) -> Arc<[Diagnostic]> {
         let rev = self.revision;
         // Diagnostics carry spans: any layout change invalidates them.
-        let (_, changed) = self.elab_changed_at(file);
+        let (_, changed) = match self.elab_changed_at(file) {
+            Ok(revisions) => revisions,
+            Err(elab) => return TypeDb::new(&elab.module, &elab.diagnostics).check_item(item),
+        };
         let dep_changed = self
             .items
             .borrow()

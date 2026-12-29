@@ -341,6 +341,8 @@ pub(crate) fn part_amplitude(coeff: &Rational, imaginary: bool) -> CRational {
 /// Complete typed HIR module.
 #[derive(Debug, Default, Clone)]
 pub struct HirModule {
+    /// Boundary or scaling theorem and why Lean could not check it.
+    pub open_lean_obligations: Vec<(SmolStr, String)>,
     pub double_boundary: Option<crate::elaborate::double::DoubleBoundary>,
     /// Unified Core Weyl module lowered from explicit `theory`/`rule`/`transform`/`derive`/`realize`
     /// items plus synthesized projections of declared surface models.

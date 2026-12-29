@@ -1,4 +1,5 @@
 use super::*;
+use crate::ExpandOutcome;
 use crate::sir::{FermiSwModel, SwEffective, SwModel, SymRatFunc};
 
 // ---------------------------------------------------------------------------------------
@@ -1398,15 +1399,26 @@ impl Elaborator {
         }
     }
 
+    fn host_reported(&self, message: &str) -> bool {
+        self.effective
+            .borrow()
+            .values()
+            .any(|(_, outcome)| match outcome {
+                ExpandOutcome::Ready(_) => false,
+                ExpandOutcome::Deferred(d) | ExpandOutcome::Failed(d) => d.message == message,
+            })
+    }
+
     /// The effective Hamiltonian the host computes for `model`, computed once.
     fn expansion_of(&self, model: &SwModel) -> Result<SwEffective, String> {
-        self.effective
-            .borrow_mut()
+        let mut cache = self.effective.borrow_mut();
+        let (_, outcome) = cache
             .entry(model.name().clone())
-            .or_insert_with(|| (self.host.expand)(model).map(|eff| (model.clone(), eff)))
-            .clone()
-            .map(|(_, effective)| effective)
-            .map_err(|d| d.message)
+            .or_insert_with(|| (model.clone(), (self.host.expand)(model)));
+        match outcome {
+            ExpandOutcome::Ready(effective) => Ok(effective.clone()),
+            ExpandOutcome::Failed(d) | ExpandOutcome::Deferred(d) => Err(d.message.clone()),
+        }
     }
 
     /// `x^exponent · op`.
@@ -1745,11 +1757,7 @@ impl Elaborator {
         let h = match self.resolve_named_op_nf(operator, &cluster, &mut table, 0) {
             Ok(h) => h,
             Err(msg) => {
-                let reported_by_host = self
-                    .effective
-                    .borrow()
-                    .values()
-                    .any(|res| matches!(res, Err(diag) if diag.message == msg));
+                let reported_by_host = self.host_reported(&msg);
                 if !reported_by_host {
                     self.diagnostics.push(fail(
                         DiagCode::E0412,
@@ -2249,11 +2257,7 @@ impl Elaborator {
         let (h0, h) = match (eval(around, &mut table), eval(target, &mut table)) {
             (Ok(h0), Ok(h)) => (h0, h),
             (Err(msg), _) | (_, Err(msg)) => {
-                let reported_by_host = self
-                    .effective
-                    .borrow()
-                    .values()
-                    .any(|res| matches!(res, Err(diag) if diag.message == msg));
+                let reported_by_host = self.host_reported(&msg);
                 return Err(Rejection {
                     reported: reported_by_host,
                     ..fail(
@@ -2713,11 +2717,7 @@ impl Elaborator {
         let terms = match terms {
             Ok(terms) => terms,
             Err(reason) => {
-                let reported_by_host = self
-                    .effective
-                    .borrow()
-                    .values()
-                    .any(|res| matches!(res, Err(diag) if diag.message == reason));
+                let reported_by_host = self.host_reported(&reason);
                 if !reported_by_host {
                     self.diagnostics.push(fail(
                         format!("the observable `{observable}` cannot be written on the cluster of `{of}`: {reason}"),

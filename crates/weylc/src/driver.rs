@@ -113,14 +113,42 @@ fn scaling_check_source(model: &str, theorem: &str) -> Option<String> {
 const SCALING_CHECK: &str = "weyl_checked_scaling_limit";
 
 /// Kernel-check a `scaling_limit … by theorem` citation, admitting only standard axioms.
-fn verify_scaling(model: &str, theorem: &str) -> bool {
+fn verify_scaling(model: &str, theorem: &str) -> weyl_hir::KernelOutcome {
+    use weyl_hir::KernelOutcome;
     let Some(source) = scaling_check_source(model, theorem) else {
-        return false;
+        return KernelOutcome::Refuted("invalid scaling citation".into());
     };
+    let project = weyl_lean::lean::LeanProject::discover();
+    if let Some(reason) = project.unavailable() {
+        return KernelOutcome::NotRun(reason);
+    }
     let names = [SCALING_CHECK.to_string()];
-    weyl_lean::lean::LeanProject::discover()
-        .certify(&source, &names)
-        .is_ok()
+    let output = match project.verified(&source, &names, &[]) {
+        Ok(output) => output,
+        Err(reason) => return KernelOutcome::NotRun(reason),
+    };
+    let Some(reason) = weyl_lean::lean::audit_error(&output, &names, &[]) else {
+        return KernelOutcome::Proved;
+    };
+    // A failed import, missing report or resource limit says nothing about the citation.
+    let rejected = if let Some(error) = output.errors().next() {
+        source
+            .lines()
+            .nth(error.line.saturating_sub(1) as usize)
+            .is_some_and(|line| line.starts_with("theorem "))
+            && !error.text.contains("timeout")
+            && !error.text.contains("heartbeats")
+    } else {
+        output.success
+            && output
+                .axioms_of(SCALING_CHECK)
+                .is_some_and(|axioms| !weyl_lean::lean::foreign_axioms(&axioms, &[]).is_empty())
+    };
+    if rejected {
+        KernelOutcome::Refuted(reason)
+    } else {
+        KernelOutcome::NotRun(reason)
+    }
 }
 
 /// Decide a Core equation in the theory's fusion category if it has one, and by equality
@@ -142,8 +170,16 @@ fn prove_core_equiv(
 
 /// What the compiler answers for the elaborator.
 const HOST: weyl_hir::Host = weyl_hir::Host {
-    verify_condensate: Some(weyl_lean::modular::lagrangian),
-    verify_scaling,
+    verify_condensate: Some(|theory, labels| {
+        use weyl_hir::KernelOutcome;
+        use weyl_lean::modular::{Failure, lagrangian_status};
+        match lagrangian_status(theory, labels) {
+            Ok(()) => KernelOutcome::Proved,
+            Err(Failure::Refuted(reason)) => KernelOutcome::Refuted(reason),
+            Err(Failure::NotRun(reason)) => KernelOutcome::NotRun(reason),
+        }
+    }),
+    verify_scaling: Some(verify_scaling),
     expand: crate::sw_pass::effective_hamiltonian,
     prove_core_equiv,
     core_carriers: weyl_symtft::CARRIERS,
