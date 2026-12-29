@@ -154,7 +154,7 @@ fn read(elab: &mut Elaborator) -> Result<DoubleBoundary, String> {
     };
     let q = group.order as usize / subgroup.len();
     if j == 1 && !group.is_normal_subgroup(&subgroup) {
-        return Err("a non-normal boundary at J=1 can mix resonant flux and colour excitations. Use Boundary::bloch_matrix for the full Q=1 matrix".into());
+        return Err("a non-normal boundary at J=1 can mix resonant flux and colour excitations; increase J > 1 or restrict to a normal subgroup boundary".into());
     }
     let [(id, exp)] = expansions.as_slice() else {
         return Err("expected one pCUT expansion".into());

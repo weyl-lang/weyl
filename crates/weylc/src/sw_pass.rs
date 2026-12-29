@@ -755,7 +755,9 @@ pub fn effective_hamiltonian(model: &SwModel) -> Result<SwEffective, Diagnostic>
                     "the lattice expansion of `{}` stops at order {} of {}: {limit}",
                     model.name, expansion.effective.order, model.order
                 ),
-            )),
+            )
+            .with_reasoning(model.kind.rule(), None, limit.to_string())
+            .with_help("lower the order or raise the session budget")),
             None => Ok(SwEffective::Numeric(expansion.effective)),
         };
     }

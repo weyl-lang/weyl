@@ -60,8 +60,8 @@ fn intra_layer_allowed(from: &str, to: &str) -> bool {
         ("weyl-group", "weyl-canonical")
             | ("weyl-topo", "weyl-canonical")
             | ("weyl-hir", "weyl-models")
-            | ("weyl-hir" | "weyl-models", "weyl-core")
-            | ("weyl-hir" | "weyl-models" | "weyl-core", "weyl-sir")
+            | ("weyl-hir", "weyl-core")
+            | ("weyl-hir" | "weyl-models", "weyl-sir")
             | ("weyl-topo", "weyl-group")
             | ("weyl-series", "weyl-cas")
             | ("weyl-oracle", "weyl-tir")
@@ -155,7 +155,7 @@ fn check_layers() -> Result<()> {
         }
     }
 
-    // 1. Verify all 18 compiler crates are assigned a layer
+    // 1. Verify every compiler crate is assigned a layer
     for name in &compiler_names {
         if crate_layer(name).is_none() {
             violations.push(format!("unclassified workspace crate `{name}`"));
@@ -190,10 +190,13 @@ fn check_layers() -> Result<()> {
         }
     }
 
-    // Build internal dependency graph (normal + build deps; dev-deps excluded from runtime DAG)
+    // Build internal dependency graph (normal + build deps; dev-deps tracked separately
+    // so oracle isolation is checked on test dependencies too).
     let mut adj: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let mut dev_adj: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for name in &compiler_names {
         adj.insert(*name, BTreeSet::new());
+        dev_adj.insert(*name, BTreeSet::new());
     }
 
     for pkg in &workspace_pkgs {
@@ -207,9 +210,12 @@ fn check_layers() -> Result<()> {
             if !compiler_names.contains(dep.name.as_str()) {
                 continue;
             }
-            // Allow dev-dependencies only if they don't violate oracle isolation
             let is_dev = dep.kind.as_deref() == Some("dev");
             if is_dev {
+                dev_adj
+                    .entry(pkg.name.as_str())
+                    .or_default()
+                    .insert(dep.name.as_str());
                 continue;
             }
             adj.entry(pkg.name.as_str())
@@ -262,13 +268,21 @@ fn check_layers() -> Result<()> {
         violations.push("cycle detected in internal crate dependency graph".to_string());
     }
 
-    // 4. Verify oracle isolation: `weyl-oracle` must not depend (directly or transitively)
-    //    on `weyl-series` or `weyl-cas` (Invariant 3: verification isolated from derivation).
+    // 4. Verify oracle isolation: `weyl-oracle` must not depend (directly, transitively,
+    //    or via dev-dependencies) on derivation crates (`weyl-series`, `weyl-cas`,
+    //    `weyl-egraph`, `weyl-symtft`, `weyl-topo`). (Invariant 3: verification isolated
+    //    from derivation.)
     for root in ["weyl-oracle", "weyl-series", "weyl-egraph"] {
         let mut reachable = BTreeSet::new();
         let mut stack = vec![root];
         while let Some(curr) = stack.pop() {
-            for &dep in adj.get(curr).into_iter().flatten() {
+            let direct = adj.get(curr).into_iter().flatten();
+            let dev = if curr == root && root == "weyl-oracle" {
+                dev_adj.get(curr).into_iter().flatten().collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            for &dep in direct.chain(dev) {
                 if reachable.insert(dep) {
                     stack.push(dep);
                 }
@@ -276,7 +290,11 @@ fn check_layers() -> Result<()> {
         }
         for dep in reachable {
             if dep == "weyl-topo"
-                || (root == "weyl-oracle" && matches!(dep, "weyl-series" | "weyl-cas"))
+                || (root == "weyl-oracle"
+                    && matches!(
+                        dep,
+                        "weyl-series" | "weyl-cas" | "weyl-egraph" | "weyl-symtft"
+                    ))
             {
                 violations.push(format!(
                     "isolation violation: `{root}` transitively depends on `{dep}`"
