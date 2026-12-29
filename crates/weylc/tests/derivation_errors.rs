@@ -81,7 +81,7 @@ estimate (x_c, zν) from Δ by dlog-Padé in J
         assert_eq!(err, inherited);
     }
     assert_eq!(report.estimates.len(), 2);
-    for estimate in report.estimates {
+    for estimate in &report.estimates {
         assert!(inherited.epi.leq(&estimate.err.epi));
     }
 }

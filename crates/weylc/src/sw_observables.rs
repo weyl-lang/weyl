@@ -1618,12 +1618,12 @@ impl Pass for SpinExchangePass {
                         ..
                     }) = response
                     else {
-                        cx.mapping_errors.insert(name, err);
+                        cx.artifacts.insert_mapping_error(name, err);
                         continue;
                     };
                     let kernel = weyl_tir::TirKernel::SeriesTable { var, coeffs, err };
-                    cx.tir_kernels.push(kernel.clone());
-                    cx.series.push(crate::pass::NamedSeries {
+                    cx.artifacts.push_tir_kernel(kernel.clone());
+                    cx.artifacts.push_series(crate::pass::NamedSeries {
                         coefficient_coverage: vec![],
                         name,
                         source,
@@ -1633,11 +1633,11 @@ impl Pass for SpinExchangePass {
                         slice: None,
                     });
                 }
-                cx.spin_waves.extend(waves);
-                cx.observables.extend(values);
-                cx.symbolic_observables.extend(symbolic);
+                cx.artifacts.extend_spin_waves(waves);
+                cx.artifacts.extend_observables(values);
+                cx.artifacts.extend_symbolic_observables(symbolic);
                 if claims > 0 {
-                    cx.verdicts.push((
+                    cx.artifacts.push_verdict((
                         format!("{claims} exchange coefficient claims"),
                         weyl_oracle::Verdict::Pass,
                     ));

@@ -161,7 +161,9 @@ fn subgroup_cocycle_enters_the_microscopic_boundary_action() {
             .iter()
             .any(|d| d.code == DiagCode::E0372 && d.message.contains("phases"))
     );
-    let data = checked.hir.cohomology.unwrap();
+    let weyl_hir::ModelFamily::Cohomology(data) = checked.hir.family else {
+        panic!("expected cohomology")
+    };
     let boundary = &data.boundary_terms["R"];
     let lattice = weyl_topo::GaugeLattice::cylinder(3, 1);
     let g = weyl_group::FinGroup::named("ℤ₂ × ℤ₂").unwrap();

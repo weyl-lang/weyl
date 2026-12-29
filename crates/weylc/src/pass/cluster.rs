@@ -906,8 +906,8 @@ impl Pass for ClusterEvalPass {
                     coeffs,
                     err: err.clone(),
                 };
-                cx.tir_kernels.push(kernel.clone());
-                cx.series.push(NamedSeries {
+                cx.artifacts.push_tir_kernel(kernel.clone());
+                cx.artifacts.push_series(NamedSeries {
                     coefficient_coverage: Vec::new(),
                     slice: None,
                     name: name.clone(),
@@ -925,8 +925,8 @@ impl Pass for ClusterEvalPass {
                         coeffs: end_coeffs,
                         err: err.clone(),
                     };
-                    cx.tir_kernels.push(end_kernel.clone());
-                    cx.series.push(NamedSeries {
+                    cx.artifacts.push_tir_kernel(end_kernel.clone());
+                    cx.artifacts.push_series(NamedSeries {
                         coefficient_coverage: Vec::new(),
                         slice: None,
                         name: format!("{name}.end"),
@@ -979,8 +979,8 @@ impl Pass for ClusterEvalPass {
                         dispersion_series(&hops, &d.name, &points, "", &mut band_diagnostics)
                     {
                         let kernel = table(hops.by_order(&sampled.terms));
-                        cx.tir_kernels.push(kernel.clone());
-                        cx.series.push(NamedSeries {
+                        cx.artifacts.push_tir_kernel(kernel.clone());
+                        cx.artifacts.push_series(NamedSeries {
                             coefficient_coverage: Vec::new(),
                             slice: None,
                             name: sampled.name,
@@ -1024,7 +1024,7 @@ impl Pass for ClusterEvalPass {
             reached = series.reached;
             prefix.vacuum = Some(series);
             if shifted {
-                for s in &mut cx.series[start..] {
+                for s in &mut cx.artifacts.series[start..] {
                     s.name.push_str(" @ origin");
                 }
             }
@@ -1405,8 +1405,8 @@ impl Pass for ClusterEvalPass {
                             coeffs,
                             err,
                         };
-                        cx.tir_kernels.push(kernel.clone());
-                        cx.series.push(NamedSeries {
+                        cx.artifacts.push_tir_kernel(kernel.clone());
+                        cx.artifacts.push_series(NamedSeries {
                             coefficient_coverage: Vec::new(),
                             name: s.name.strip_suffix(&suffix).unwrap_or(&s.name).to_string(),
                             source: exp.name.to_string(),
@@ -1424,8 +1424,8 @@ impl Pass for ClusterEvalPass {
                     }
                     let kernel =
                         TirKernel::multi_series(var_names.clone(), s.terms, err_through(s.reached));
-                    cx.tir_kernels.push(kernel.clone());
-                    cx.series.push(NamedSeries {
+                    cx.artifacts.push_tir_kernel(kernel.clone());
+                    cx.artifacts.push_series(NamedSeries {
                         coefficient_coverage: Vec::new(),
                         slice: None,
                         name: s.name,

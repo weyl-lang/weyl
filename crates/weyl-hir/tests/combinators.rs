@@ -488,7 +488,7 @@ fn finite_double_constructions_and_mode_elimination() {
     );
     assert!(res.diagnostics.is_empty(), "{:?}", res.diagnostics);
     assert_eq!(res.module.modular_orders["pair"].rank(), 64);
-    let gauge = res.module.gauge.unwrap();
+    let gauge = res.module.gauge().unwrap();
     let group = weyl_types::ModelGroup::Named {
         symbol: "G".into(),
         instance: Some("S₃".into()),

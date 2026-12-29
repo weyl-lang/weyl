@@ -2,53 +2,6 @@ use super::cluster::*;
 use super::*;
 use weyl_hir::NodeId;
 
-/// The passes append results to shared output tables. Track their producers so a
-/// fallback can replace just the invalidated rows, even for tables whose rows
-/// have no source label (e.g. kernels or verdicts from two uses of one oracle).
-/// Telemetry is a history of attempts and caches are reusable across rounds.
-macro_rules! publications {
-    ($($field:ident),+ $(,)?) => {
-        #[derive(Default, Debug)]
-        pub(crate) struct Publications {
-            // Input parameters before executors append reports or overwrite
-            // requested orders with reached orders.
-            expansion_inputs: BTreeMap<NodeId, serde_json::Value>,
-            $($field: Vec<Option<NodeId>>,)+
-        }
-
-        impl PassCx {
-            fn mark_outputs(&mut self, owner: Option<NodeId>) {
-                $(self.publications.$field.resize(self.$field.len(), owner);)+
-            }
-
-            fn invalidate_outputs(&mut self, stale: &BTreeSet<NodeId>) {
-                // A fallback changed the plan. Do not reuse the original snapshot.
-                self.publications.expansion_inputs.clear();
-                $({
-                    let owners = &mut self.publications.$field;
-                    let keep = |owner: &Option<NodeId>| !owner.is_some_and(|id| stale.contains(&id));
-                    let mut rows = owners.iter();
-                    self.$field.retain(|_| rows.next().is_none_or(keep));
-                    owners.retain(keep);
-                })+
-            }
-        }
-    };
-}
-
-publications!(
-    series,
-    tir_kernels,
-    effective,
-    estimates,
-    critical,
-    verdicts,
-    spectral_errors,
-    data_comparisons,
-    inferences,
-    model_comparisons,
-);
-
 impl PassCx {
     fn prepare_expansions(
         &mut self,
@@ -72,7 +25,7 @@ impl PassCx {
 
         // The output tables form a single snapshot. A partial match could
         // leak an unrelated result or reuse a dependent of a stale producer.
-        let inputs = &mut self.publications.expansion_inputs;
+        let inputs = &mut self.artifacts.expansion_inputs;
         *inputs = selected
             .iter()
             .filter_map(|&id| {
@@ -90,7 +43,7 @@ impl PassCx {
             .collect();
         let Some(last) = previous else { return };
         if inputs.is_empty()
-            || *inputs != last.publications.expansion_inputs
+            || *inputs != last.artifacts.expansion_inputs
             || inputs
                 .keys()
                 .any(|&id| last.graph.nodes[id].state != NodeState::Done)
@@ -100,55 +53,7 @@ impl PassCx {
         for &id in inputs.keys() {
             graph.nodes[id] = last.graph.nodes[id].clone();
         }
-        self.series.clone_from(&last.series);
-        for series in &mut self.series {
-            series.coefficient_coverage.clear();
-        }
-        self.tir_kernels.clone_from(&last.tir_kernels);
-        self.effective.clone_from(&last.effective);
-        self.spin_manifolds.clone_from(&last.spin_manifolds);
-        self.spin_exchange.clone_from(&last.spin_exchange);
-        self.sw_clusters.clone_from(&last.sw_clusters);
-        self.publications
-            .series
-            .clone_from(&last.publications.series);
-        self.publications
-            .tir_kernels
-            .clone_from(&last.publications.tir_kernels);
-        self.publications
-            .effective
-            .clone_from(&last.publications.effective);
-    }
-
-    pub(crate) fn remove_operator(&mut self, name: &str) {
-        // Direct executor calls can replace an existing operator too. Keep
-        // the row ownership aligned for later scheduler invalidations.
-        fn retain_owned<T>(
-            rows: &mut Vec<T>,
-            owners: &mut Vec<Option<NodeId>>,
-            keep: impl Fn(&T) -> bool,
-        ) {
-            let mut i = 0;
-            let mut kept = 0;
-            rows.retain(|row| {
-                let retained = keep(row);
-                if retained && i < owners.len() {
-                    owners[kept] = owners[i];
-                    kept += 1;
-                }
-                i += 1;
-                retained
-            });
-            owners.truncate(kept);
-        }
-        retain_owned(&mut self.effective, &mut self.publications.effective, |e| {
-            e.name() != name
-        });
-        retain_owned(
-            &mut self.tir_kernels,
-            &mut self.publications.tir_kernels,
-            |k| !matches!(k, TirKernel::OperatorSeries { operator, .. } if operator.source == name),
-        );
+        self.artifacts.reuse_expansions_from(&last.artifacts);
     }
 }
 
@@ -547,7 +452,7 @@ fn run_unavailable_oracle(node: &mut PassNode, cx: &mut PassCx) -> PassOutcome {
     let reason = format!(
         "no oracle for the reference `{reference}`; available: free fermions (exact, at vanishing κ) and exact diagonalization (finite size)"
     );
-    cx.verdicts.push((
+    cx.artifacts.push_verdict((
         ORACLE_CHECK.to_string(),
         Verdict::Inconclusive {
             cause: weyl_oracle::InconclusiveCause::MissingInput,
@@ -666,6 +571,7 @@ impl HeuristicScheduler {
         }
         let node = &mut graph.nodes[id];
         node.state = NodeState::Running;
+        cx.artifacts.set_owner(Some(id));
         let outcome = match registered(node.pass.as_str()).and_then(|p| p.run) {
             Some(run) => run(node, cx),
             None => {
@@ -679,7 +585,7 @@ impl HeuristicScheduler {
                 }
             }
         };
-        cx.mark_outputs(Some(id));
+        cx.artifacts.set_owner(None);
         outcome
     }
 
@@ -689,8 +595,8 @@ impl HeuristicScheduler {
         record.graph_node = Some(id.into_raw());
         cx.telemetry.push(record);
         let r = &mut cx.telemetry[i];
-        let verdict = match cx.publications.verdicts.last() {
-            Some(Some(owner)) if *owner == id => cx.verdicts.last().map(|(_, v)| v),
+        let verdict = match cx.artifacts.verdicts.last_owner() {
+            Some(owner) if owner == id => cx.artifacts.verdicts.last().map(|(_, v)| v),
             _ => None,
         };
         let (kind, summary) = match verdict {
@@ -802,7 +708,6 @@ impl HeuristicScheduler {
         targets: &[String],
         previous: Option<&crate::driver::PipelineReport>,
     ) -> Result<(), Vec<Diagnostic>> {
-        cx.mark_outputs(None);
         let roots = graph
             .nodes
             .iter()
@@ -892,13 +797,9 @@ impl HeuristicScheduler {
             let mut stale = BTreeSet::new();
             // Resolve each action against its publishing node, including repeated comparisons.
             for &id in order {
-                let slice = |owners: &[Option<NodeId>]| owners.iter().position(|o| *o == Some(id));
-                let data = slice(&cx.publications.data_comparisons)
-                    .map_or(&[][..], |i| &cx.data_comparisons[i..=i]);
-                let fits =
-                    slice(&cx.publications.inferences).map_or(&[][..], |i| &cx.inferences[i..=i]);
-                let models = slice(&cx.publications.model_comparisons)
-                    .map_or(&[][..], |i| &cx.model_comparisons[i..=i]);
+                let data = cx.data_comparisons.first_owned(id);
+                let fits = cx.inferences.first_owned(id);
+                let models = cx.model_comparisons.first_owned(id);
                 for step in next_steps(&cx.series, &cx.estimates, data, fits, models, &ideals) {
                     let deps = dependencies(graph, [id]);
                     let changed = match &step.action {
@@ -976,7 +877,7 @@ impl HeuristicScheduler {
                     stale.insert(id);
                 }
             }
-            cx.invalidate_outputs(&stale);
+            cx.artifacts.invalidate(&stale);
             for &id in order {
                 if !stale.contains(&id) {
                     continue;
@@ -1248,7 +1149,7 @@ impl HeuristicScheduler {
                 stale.insert(id);
             }
         }
-        cx.invalidate_outputs(&stale);
+        cx.artifacts.invalidate(&stale);
         for &id in &before_gate {
             if !stale.contains(&id)
                 || matches!(

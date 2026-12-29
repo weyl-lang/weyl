@@ -114,30 +114,36 @@ pub fn lean(checked: &CheckOutput) -> Result<String, String> {
     }
     let mut data = Data::default();
     let hir = &checked.hir;
-    if let Some(model) = &hir.tensor {
-        crate::tensor_model::export(model, &mut data)?;
-    }
-    if let Some(model) = hir.string_net.as_ref().and_then(|s| s.hamiltonian.as_ref()) {
-        let net = crate::string_net_model::category(&model.category, &model.f_symbols)?;
-        data.fusion(&model.name, &net.category);
-        let dims = net
-            .dimensions
-            .iter()
-            .map(coeff)
-            .collect::<Vec<_>>()
-            .join(", ");
-        data.emit(&model.name,&format!("def torus : Nat × Nat := ({},{})\ndef dimensions : List (List (Int × Nat)) := [{dims}]",model.circumference,model.height));
-    }
-    if let Some(model) = &hir.cohomology {
-        for (name, g) in &model.groups {
-            data.group(name, g);
+    use weyl_hir::ModelFamily;
+    match &hir.family {
+        ModelFamily::Tensor(model) => {
+            crate::tensor_model::export(model, &mut data)?;
         }
-        for (name, (g, w)) in &model.cocycles {
-            data.emit(name,&format!("{}\ndef degree : Nat := {}\ndef denominator : Nat := {}\ndef exponents : List Nat := {:?}",group_source(g),w.degree,w.den,w.values));
+        ModelFamily::StringNet(net) => {
+            if let Some(model) = &net.hamiltonian {
+                let net = crate::string_net_model::category(&model.category, &model.f_symbols)?;
+                data.fusion(&model.name, &net.category);
+                let dims = net
+                    .dimensions
+                    .iter()
+                    .map(coeff)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                data.emit(&model.name,&format!("def torus : Nat × Nat := ({},{})\ndef dimensions : List (List (Int × Nat)) := [{dims}]",model.circumference,model.height));
+            }
         }
-        for (name, net) in &model.gauged_models {
-            data.fusion(name, &net.category);
+        ModelFamily::Cohomology(model) => {
+            for (name, g) in &model.groups {
+                data.group(name, g);
+            }
+            for (name, (g, w)) in &model.cocycles {
+                data.emit(name,&format!("{}\ndef degree : Nat := {}\ndef denominator : Nat := {}\ndef exponents : List Nat := {:?}",group_source(g),w.degree,w.den,w.values));
+            }
+            for (name, net) in &model.gauged_models {
+                data.fusion(name, &net.category);
+            }
         }
+        ModelFamily::Hamiltonian | ModelFamily::DoubleCylinder(_) | ModelFamily::Gauge(_) => {}
     }
     let gauge = &checked.exact.gauge;
     if gauge.active {
@@ -257,10 +263,7 @@ pub fn lean(checked: &CheckOutput) -> Result<String, String> {
         // Finite groups only need Fintype, Group and matrix notation. Inferring
         // imports from arbitrary labels or tensor leg names loads unrelated modules.
         if data.uses_groups
-            || hir
-                .cohomology
-                .as_ref()
-                .is_some_and(|m| !m.cocycles.is_empty())
+            || matches!(&hir.family, ModelFamily::Cohomology(m) if !m.cocycles.is_empty())
         {
             proof_imports.insert("import WeylLib.Ribbon".into());
         }

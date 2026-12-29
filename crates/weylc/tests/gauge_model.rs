@@ -33,11 +33,7 @@ fn the_design_example_checks_as_written() {
     let session = CompileSession::from_source("quantum_double_boundary.weyl", DOUBLE);
     let checked = session.check();
     assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
-    let gauge = checked
-        .hir
-        .gauge
-        .as_ref()
-        .expect("elaborated finite-group model");
+    let gauge = checked.hir.gauge().expect("elaborated finite-group model");
     assert!(std::sync::Arc::ptr_eq(gauge, &checked.exact.gauge.0));
     assert!(gauge.active);
     assert_eq!(gauge.defs.len(), 9);
@@ -88,7 +84,7 @@ fn a_check_over_a_set_of_groups_covers_each_group() {
     );
     let checked = CompileSession::from_source("test.weyl", &source).check();
     assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
-    let gauge = checked.hir.gauge.as_ref().expect("finite-group model");
+    let gauge = checked.hir.gauge().expect("finite-group model");
     assert_eq!(gauge.instances, ["ℤ₂", "S₃"]);
     for (_, report) in &gauge.claims {
         assert!(report.failure.is_none(), "{}", report.text);
@@ -710,4 +706,36 @@ fn a_false_statement_about_the_plaquette_term_is_refuted() {
     assert_eq!(project.run(&source).unwrap().first_error(), None);
     let flipped = source.replacen("¬ (", "(", 1);
     assert!(project.run(&flipped).unwrap().first_error().is_some());
+}
+
+#[test]
+fn inactive_gauge_diagnostics_preserve_hamiltonian() {
+    let source = "given G : finite group\ngiven ∂Λ : boundary of Λ at y = 0\ngiven h : energy\n";
+    let checked = CompileSession::from_source("test.weyl", source).check();
+    assert!(!checked.exact.gauge.active);
+    // Ordinary Hamiltonian elaboration still typed the energy parameter.
+    assert!(checked.hir.types.named_types.contains_key("h"));
+    assert!(
+        checked
+            .hir
+            .core
+            .theories
+            .contains_key(weyl_core::SURFACE_THEORY)
+    );
+    assert!(matches!(&checked.hir.family, weyl_hir::ModelFamily::Gauge(model) if !model.active));
+    let message = "`Λ` is not a declared lattice";
+    for diagnostics in [
+        &checked.diagnostics,
+        &checked.exact.diagnostics,
+        &checked.exact.gauge.diagnostics,
+    ] {
+        assert_eq!(
+            diagnostics
+                .iter()
+                .filter(|d| d.code == DiagCode::E0101 && d.message == message)
+                .count(),
+            1,
+            "{diagnostics:?}"
+        );
+    }
 }

@@ -48,7 +48,7 @@ pub(super) fn elaborate(root: &SyntaxNode, file: FileId) -> Option<ElaborateResu
         return None;
     }
     match read(&mut elab) {
-        Ok(spec) => elab.module.double_boundary = Some(spec),
+        Ok(spec) => elab.module.family = crate::ModelFamily::DoubleCylinder(spec),
         Err(message) => elab.diagnostics.push(
             Diagnostic::error(DiagCode::E0412, message)
                 .with_primary_label(stmt.span(file), "double cylinder"),

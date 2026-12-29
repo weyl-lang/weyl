@@ -30,8 +30,8 @@ fn publish(cx: &mut PassCx, m: &DoubleBoundary, data: &BoundarySeries, pure: boo
                 err: Err::perturbative(Trunc::total_trunc(&[&m.x, &m.kappa], m.total + 1)),
             }
         };
-        cx.tir_kernels.push(kernel.clone());
-        cx.series.push(NamedSeries {
+        cx.artifacts.push_tir_kernel(kernel.clone());
+        cx.artifacts.push_series(NamedSeries {
             name,
             kind,
             kernel,
@@ -85,7 +85,7 @@ impl Pass for Expand {
     type Params = scheduler::DeclaredParams;
     fn run(&self, node: &mut PassNode, cx: &mut PassCx, _: &Self::Params) -> PassOutcome {
         let t = Instant::now();
-        let Some(m) = cx.hir.double_boundary.clone() else {
+        let Some(m) = cx.hir.double_boundary().cloned() else {
             return cluster::pcut_failure(node, DiagCode::E0412, "missing cylinder".into());
         };
         let compute = || -> Result<_, String> {
@@ -274,7 +274,7 @@ impl Pass for Compare {
     type Params = scheduler::DeclaredParams;
     fn run(&self, node: &mut PassNode, cx: &mut PassCx, _: &Self::Params) -> PassOutcome {
         let t = Instant::now();
-        let Some(m) = cx.hir.double_boundary.clone() else {
+        let Some(m) = cx.hir.double_boundary().cloned() else {
             return cluster::pcut_failure(node, DiagCode::E0330, "missing cylinder".into());
         };
         let results = match controls(cx, &m) {
@@ -286,11 +286,11 @@ impl Pass for Compare {
             .find(|(_, v)| matches!(v, Verdict::Fail(_)))
             .or_else(|| results.iter().find(|(_, v)| !v.is_pass()))
             .map_or(Verdict::Pass, |(_, v)| v.clone());
-        cx.verdicts.extend(results.clone());
+        cx.artifacts.extend_verdicts(results.clone());
         let through = m.compare.unwrap_or(1) - 1;
         let q = m.group.order as usize / m.subgroup.len();
         let mut comparisons = vec![];
-        for s in &mut cx.series {
+        for s in &mut cx.artifacts.series {
             let pure = matches!(s.kernel, TirKernel::SeriesTable { .. });
             let verified = verdict.is_pass()
                 && (!matches!(s.kind, SeriesKind::Hopping { .. })

@@ -46,7 +46,6 @@ pub(crate) fn record(
             .map_err(|e| format!("{}: {e}", def.name))?;
         projected.push((def.name.clone(), value));
     }
-    cx.spin_exchange.remove(source);
     if model.numeric().is_ok_and(crate::sw_exchange::candidate) {
         // Do not implicitly select half filling when the user selected a
         // different charge. Legacy triplet_* calls explicitly ask for N=4.
@@ -68,14 +67,14 @@ pub(crate) fn record(
             None
         };
         if let Some(result) = view {
-            cx.spin_exchange.insert(
+            cx.artifacts.insert_spin_exchange(
                 source.clone(),
                 result
                     .unwrap_or_else(|reason| crate::sw_exchange::Exchange::Unavailable { reason }),
             );
         }
     }
-    cx.spin_manifolds.extend(projected);
+    cx.artifacts.extend_spin_manifolds(projected);
     Ok(())
 }
 

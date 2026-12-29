@@ -122,13 +122,13 @@ require e₀ known to total order 2 in (J, g)
     // Another slice of the same series stops one order earlier. The gate
     // must use the common prefix, regardless of the order of the rows.
     let mut cx = weylc::PassCx::new(report.hir, report.sir, Default::default());
-    cx.series = report.series;
+    cx.artifacts.series = report.artifacts.series;
     let mut weak = cx.series.iter().find(|s| s.name == "e₀").unwrap().clone();
     let weyl_tir::TirKernel::MultiSeriesTable { err, .. } = &mut weak.kernel else {
         panic!()
     };
     err.trunc = weyl_types::Trunc::total_trunc(&["J", "g"], 2);
-    cx.series.push(weak);
+    cx.artifacts.series.push_owned(None, weak);
     let mut graph = report.graph;
     weylc::HeuristicScheduler::new()
         .run_all(&mut graph, &mut cx)

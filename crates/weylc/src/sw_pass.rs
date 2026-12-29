@@ -889,8 +889,9 @@ fn run_lattice(
     if let Some(obj) = node.params.as_object_mut() {
         obj.insert("clusters".into(), plan);
     }
-    cx.sw_clusters.insert(model.name.clone(), clusters);
     let mut outcome = record(node, cx, effective, progress, t0);
+    cx.artifacts
+        .insert_sw_clusters(model.name.clone(), clusters);
     if let PassOutcome::Done { telemetry } = &mut outcome {
         if reused {
             telemetry
@@ -1203,8 +1204,8 @@ fn one_particle_series(
             coeffs,
             err: err.clone(),
         };
-        cx.tir_kernels.push(kernel.clone());
-        cx.series.push(NamedSeries {
+        cx.artifacts.push_tir_kernel(kernel.clone());
+        cx.artifacts.push_series(NamedSeries {
             coefficient_coverage: Vec::new(),
             slice: None,
             name,
@@ -1344,17 +1345,17 @@ fn record(
             serde_json::json!(effective.transfers()),
         );
     }
-    cx.remove_operator(effective.name());
+    cx.artifacts.remove_operator(effective.name());
     // A kernel holds numbers; a series over symbolic energy scales has none.
     if let Ok(numeric) = effective.numeric() {
-        cx.tir_kernels
-            .extend(coefficient_kernels(numeric, &node.out_err));
+        cx.artifacts
+            .extend_tir_kernels(coefficient_kernels(numeric, &node.out_err));
     }
     if let Err(why) = crate::sw_observables::manifold::record(cx, &effective, &node.out_err) {
         node.state = NodeState::Failed;
         return PassOutcome::Failed(Diagnostic::error(DiagCode::E0412, why));
     }
-    cx.effective.push(effective);
+    cx.artifacts.push_effective(effective);
     node.state = NodeState::Done;
     let mut rec = TelemetryRecord::done(
         &cx.run_id,
@@ -1421,7 +1422,7 @@ impl Pass for SwSpectrumOraclePass {
                 effective.order(),
                 p.target
             );
-            cx.verdicts.push((
+            cx.artifacts.push_verdict((
                 Self::NAME.into(),
                 Verdict::Inconclusive {
                     cause: weyl_oracle::InconclusiveCause::ResourceLimit,
@@ -1737,8 +1738,9 @@ impl Pass for SwSpectrumOraclePass {
             Verdict::Pass => {}
         }
         rec.hints.extend(footprint_note);
-        cx.spectral_errors.extend(spectral_error);
-        cx.verdicts.push((Self::NAME.to_string(), verdict.clone()));
+        cx.artifacts.extend_spectral_errors(spectral_error);
+        cx.artifacts
+            .push_verdict((Self::NAME.to_string(), verdict.clone()));
         if let Verdict::Fail(diag) = verdict {
             node.state = NodeState::Failed;
             return PassOutcome::Failed(diag.to_compiler_diagnostic());

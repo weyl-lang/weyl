@@ -267,25 +267,25 @@ fn elaborate_family(
         }
         Ok(Model::Tensor(model)) => {
             result.diagnostics = merged(&result.diagnostics, &model.diagnostics);
-            result.module.tensor = Some(model.into());
+            result.module.family = crate::ModelFamily::Tensor(model.into());
         }
         Ok(Model::StringNet(model)) => {
             result.diagnostics = merged(&result.diagnostics, &model.diagnostics);
-            result.module.string_net = Some(model.into());
+            result.module.family = crate::ModelFamily::StringNet(model.into());
         }
         Ok(Model::Cohomology(model)) => {
             result.diagnostics = merged(&result.diagnostics, &model.diagnostics);
             result.module = modular_module(result.module, &model.orders, |n| {
                 model.gauged_models.contains_key(n)
             });
-            result.module.cohomology = Some(*model);
+            result.module.family = crate::ModelFamily::Cohomology(model);
         }
         Ok(Model::Gauge(model)) if !model.active => {
             let (mut core, expansion) =
                 elaborate_hamiltonian(root, file, &result.module, host, graph);
             if !model.diagnostics.is_empty() {
                 core.diagnostics = merged(&core.diagnostics, &model.diagnostics);
-                core.module.gauge = Some(model.into());
+                core.module.family = crate::ModelFamily::Gauge(model.into());
             }
             return (core, expansion);
         }
@@ -300,7 +300,7 @@ fn elaborate_family(
                 .map(|(name, ty)| (name.as_str().into(), Typed::exact(Ty::model(ty.clone()))))
                 .collect();
             result.module.constructs = model.constructions.clone();
-            result.module.gauge = Some(model.into());
+            result.module.family = crate::ModelFamily::Gauge(model.into());
         }
     }
     (result, None)

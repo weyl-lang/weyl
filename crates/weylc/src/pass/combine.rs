@@ -89,12 +89,13 @@ impl Pass for CombinePass {
             coeffs: result,
             err: err.clone(),
         };
-        cx.tir_kernels.push(kernel.clone());
-        cx.series.push(NamedSeries {
+        let fixed = fixed.clone();
+        cx.artifacts.push_tir_kernel(kernel.clone());
+        cx.artifacts.push_series(NamedSeries {
             coefficient_coverage: Vec::new(),
             name: node.label.to_string(),
             source: node.label.to_string(),
-            fixed: fixed.clone(),
+            fixed,
             kind: SeriesKind::Combination {
                 inputs: p.inputs.clone(),
                 dimension,

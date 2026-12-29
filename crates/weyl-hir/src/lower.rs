@@ -147,7 +147,7 @@ fn lower_sir_model(hir: &HirModule, expand_name: Option<&str>) -> SirModel {
 
     // Cylinder projectors live on group edges. The graph carries the
     // subgroup and gap, without an identity-only Pauli placeholder.
-    if let Some(spec) = &hir.double_boundary {
+    if let Some(spec) = hir.double_boundary() {
         terms.clear();
         lattice_desc = format!(
             "D({}) cylinder, rough top, subgroup {:?}, J={}",
@@ -195,7 +195,7 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
         out_err: Err::exact(),
         state: NodeState::Done,
     });
-    if let Some(spec) = &hir.double_boundary {
+    if let Some(spec) = hir.double_boundary() {
         let colours = spec.group.order as usize / spec.subgroup.len();
         let eval = graph.add_node(PassNode {
             pass: "pcut.double".into(),

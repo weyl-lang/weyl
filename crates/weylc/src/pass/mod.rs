@@ -385,7 +385,7 @@ struct CachedControl {
 /// Shared execution context passed to compiler passes.
 #[derive(Debug)]
 pub struct PassCx {
-    pub(crate) publications: Publications,
+    pub artifacts: Artifacts,
     derived_expansions: BTreeSet<SmolStr>,
     pub remarks: Vec<weyl_egraph::RewriteRemark>,
     tables: PcutTableCache,
@@ -398,36 +398,21 @@ pub struct PassCx {
     pub sir: SirModel,
     expansion_models: BTreeMap<SmolStr, SirModel>,
     pub rewrites: BTreeMap<SmolStr, EquivalenceProof>,
-    pub tir_kernels: Vec<TirKernel>,
-    pub series: Vec<NamedSeries>,
-    pub estimates: Vec<Estimate>,
-    /// Stage B critical analyses at fixed parameters, failed ones included.
-    pub critical: Vec<CriticalSlice>,
-    pub verdicts: Vec<(String, Verdict)>,
     pub telemetry: Vec<TelemetryRecord>,
     pub budget: SessionBudget,
     pub(crate) deadline: Option<Instant>,
-    /// Effective Hamiltonians produced by `sw.expand`.
-    pub effective: Vec<weyl_hir::sir::SwEffective>,
-    pub spin_manifolds: BTreeMap<SmolStr, weyl_series::spin_manifold::Manifold>,
-    pub spin_exchange: BTreeMap<SmolStr, crate::sw_exchange::Exchange>,
-    /// The finite clusters behind each lattice expansion of `sw.expand`, as model and
-    /// expansion, keyed by the name of the effective Hamiltonian.
-    pub sw_clusters:
-        BTreeMap<SmolStr, Vec<(weyl_hir::FermiSwModel, weyl_hir::EffectiveHamiltonian)>>,
-    pub symbolic_observables: BTreeMap<String, weyl_hir::sir::Symbolic<weyl_canonical::SymRatFunc>>,
-    pub(crate) spin_waves: BTreeMap<String, crate::sw_observables::wave::Wave>,
-    pub mapping_errors: BTreeMap<String, weyl_types::Err>,
-    pub observables: BTreeMap<String, Rational>,
-    pub spectral_errors: Vec<weyl_oracle::sw::SpectralError>,
     /// The directory data sets are read from: that of the source, when it is a file.
     pub data_root: Option<std::path::PathBuf>,
     /// Workspace-bundled data files keyed by normalized relative path, used when data
     /// sets are supplied inline with a session without reading the filesystem.
     pub data_files: BTreeMap<String, Vec<u8>>,
-    pub data_comparisons: Vec<crate::data_compare::DataComparison>,
-    pub inferences: Vec<crate::data_compare::Inference>,
-    pub model_comparisons: Vec<crate::data_compare::ModelComparison>,
+}
+
+impl std::ops::Deref for PassCx {
+    type Target = Artifacts;
+    fn deref(&self) -> &Artifacts {
+        &self.artifacts
+    }
 }
 
 impl PassCx {
@@ -470,7 +455,7 @@ impl PassCx {
             })
             .collect();
         Self {
-            publications: Default::default(),
+            artifacts: Default::default(),
             derived_expansions: Default::default(),
             tables: Default::default(),
             remarks,
@@ -483,28 +468,11 @@ impl PassCx {
             sir,
             rewrites,
             expansion_models,
-            tir_kernels: Vec::new(),
-            series: Vec::new(),
-            estimates: Vec::new(),
-            critical: Vec::new(),
-            verdicts: Vec::new(),
             telemetry: Vec::new(),
             deadline,
             budget,
-            effective: Vec::new(),
-            spin_manifolds: BTreeMap::new(),
-            spin_exchange: BTreeMap::new(),
-            sw_clusters: BTreeMap::new(),
-            symbolic_observables: BTreeMap::new(),
-            spin_waves: BTreeMap::new(),
-            mapping_errors: BTreeMap::new(),
-            observables: BTreeMap::new(),
-            spectral_errors: Vec::new(),
             data_root: None,
             data_files: BTreeMap::new(),
-            data_comparisons: Vec::new(),
-            inferences: Vec::new(),
-            model_comparisons: Vec::new(),
         }
     }
 }
@@ -518,6 +486,7 @@ pub trait Pass {
     fn run(&self, node: &mut PassNode, cx: &mut PassCx, p: &Self::Params) -> PassOutcome;
 }
 
+mod artifacts;
 mod cluster;
 mod combine;
 mod double;
@@ -526,13 +495,13 @@ mod pade;
 mod pcut;
 mod scheduler;
 
+pub use artifacts::{Artifacts, OwnedMap, Table};
 pub use cluster::{ClusterEvalParams, ClusterEvalPass, ShardParam, coefficient_cache_dir};
 use cluster::{expansion_roles, pcut_failure, total_order};
 pub(crate) use oracle::comparison_verdict;
 pub use oracle::{EdOracleParams, EdOraclePass, FreeFermionOraclePass, OracleParams, named_loop};
 pub use pade::{DlogPadeParams, DlogPadePass};
 pub use pcut::{PcutCoeffsParams, PcutCoeffsPass, sir_delta_q};
-pub(crate) use scheduler::Publications;
 pub use scheduler::{
     DeclaredParams, FallbackParams, GATE_FALLBACK, GATE_UNCERTAINTY, HeuristicScheduler,
     ORACLE_CHECK, PassDescriptor, UncertaintyGateParams,

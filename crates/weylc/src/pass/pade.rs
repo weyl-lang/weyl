@@ -179,12 +179,12 @@ impl Pass for DlogPadePass {
                     }
                 };
                 let first = cx.estimates.len();
-                push_estimates(cx, &targets, point, &est, (var, coeffs.len()), &out_err);
+                push_estimate(cx, &targets, point, &est, (var, coeffs.len()), &out_err);
                 for e in &cx.estimates[first..] {
                     combined.epi = combined.epi.join(&e.err.epi);
                 }
                 if ising_chain_gap(cx, &input, var) {
-                    for e in &mut cx.estimates[first..] {
+                    for e in &mut cx.artifacts.estimates[first..] {
                         if e.value == 1.0 {
                             e.certified_bound = Some(CertifiedBound {
                                 bound: 0.,
@@ -389,7 +389,7 @@ impl Pass for DlogPadePass {
             }
             Err(e) => {
                 slice.outcome = Err(e.to_string());
-                cx.critical.push(slice);
+                cx.artifacts.push_critical(slice);
                 node.state = NodeState::Failed;
                 return PassOutcome::Failed(Diagnostic::error(
                     DiagCode::E0330,
@@ -401,7 +401,7 @@ impl Pass for DlogPadePass {
             }
         };
         let first = cx.estimates.len();
-        push_estimates(
+        push_estimate(
             cx,
             &targets,
             Some(&point),
@@ -432,7 +432,7 @@ impl Pass for DlogPadePass {
             );
         }
         slice.outcome = Ok(est);
-        cx.critical.push(slice);
+        cx.artifacts.push_critical(slice);
         node.out_err = estimate_err;
         finish(node, cx, hints)
     }
@@ -446,7 +446,7 @@ fn slice_failure(node: &mut PassNode, why: String) -> PassOutcome {
     ))
 }
 
-fn push_estimates(
+fn push_estimate(
     cx: &mut PassCx,
     targets: &[(&str, DlogQuantity)],
     point: Option<&str>,
@@ -473,7 +473,7 @@ fn push_estimates(
                 target_err.epi.sources.push(source);
             }
         }
-        cx.estimates.push(Estimate {
+        cx.artifacts.push_estimate(Estimate {
             name: point.map_or_else(|| target.to_owned(), |p| format!("{target} @ {p}")),
             value,
             spread,

@@ -820,7 +820,10 @@ fn incremental_model_family_edit_reaches_its_dependents_only() {
     let source = include_str!("../../../../examples/string_net_peps_mpo.weyl");
     db.set_source(file, source);
     let before = db.elaborate_file(file);
-    assert!(before.module.tensor.is_some());
+    assert!(matches!(
+        before.module.family,
+        crate::ModelFamily::Tensor(_)
+    ));
     let id = before.module.symbols.get("A_g").unwrap().item;
     let memo = db.conserved(file, id);
     let edit = source.replace("define K ≔ {0}", "define K ≔ {0,1}");
@@ -837,7 +840,10 @@ fn incremental_model_family_edit_reaches_its_dependents_only() {
     let source = include_str!("../../../../examples/double_semion_czx.weyl");
     db.set_source(file, source);
     let before = db.elaborate_file(file);
-    assert!(before.module.cohomology.is_some());
+    assert!(matches!(
+        before.module.family,
+        crate::ModelFamily::Cohomology(_)
+    ));
     let edit = source.replace("claim ω ~ ω", "claim ω ~ 0");
     db.set_source(file, edit.clone());
     let after = db.elaborate_file(file);
@@ -981,7 +987,7 @@ fn incremental_model_elaboration_agrees_with_batch_after_any_statement_edit() {
         &weyl_syntax::parse(&gauge, weyl_syntax::FileId(0)).syntax(),
         weyl_syntax::FileId(0),
     );
-    let claims = &checked.module.gauge.as_ref().unwrap().claims;
+    let claims = &checked.module.gauge().unwrap().claims;
     assert!(!claims.is_empty() && claims.iter().all(|(_, r)| !r.verified.is_empty()));
     for source in examples.into_iter().chain([gauge]) {
         let mut db = IncrementalDb::new();

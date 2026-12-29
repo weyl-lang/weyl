@@ -128,7 +128,7 @@ impl Pass for FreeFermionOraclePass {
                 "the free-fermion comparison of {} requires an explicit zero point for the auxiliary couplings",
                 p.target
             );
-            cx.verdicts.push((
+            cx.artifacts.push_verdict((
                 Self::NAME.into(),
                 Verdict::Inconclusive {
                     cause: weyl_oracle::InconclusiveCause::MissingInput,
@@ -169,7 +169,7 @@ impl Pass for FreeFermionOraclePass {
             let checked = oracle.check(claim, &Budget::default());
             let reached = coeffs.len().saturating_sub(1) as u32;
             if checked.is_pass() {
-                let row = &mut cx.series[position];
+                let row = &mut cx.artifacts.series[position];
                 let through = row
                     .coefficient_coverage
                     .first()
@@ -210,8 +210,8 @@ impl Pass for FreeFermionOraclePass {
                 }
             }
         }
-        cx.verdicts
-            .push((oracle.name().to_string(), verdict.clone()));
+        cx.artifacts
+            .push_verdict((oracle.name().to_string(), verdict.clone()));
         if let Some(obj) = node.params.as_object_mut() {
             obj.insert("compared".to_string(), serde_json::json!(compared));
             obj.insert("comparisons".into(), serde_json::json!(coverage));
@@ -535,7 +535,7 @@ impl Pass for EdOraclePass {
         // it is checked against Stage A by the slice instead.
         let mut groups: BTreeMap<(String, BTreeMap<String, i64>), Vec<&NamedSeries>> =
             BTreeMap::new();
-        for s in cx.series.iter().filter(|s| {
+        for s in cx.artifacts.series.iter().filter(|s| {
             (p.target.is_empty() || s.source == p.target)
                 && matches!(s.kernel, TirKernel::MultiSeriesTable { .. })
         }) {
@@ -933,8 +933,8 @@ impl Pass for EdOraclePass {
                 }
             }
         }
-        cx.verdicts
-            .push((oracle.name().to_string(), verdict.clone()));
+        cx.artifacts
+            .push_verdict((oracle.name().to_string(), verdict.clone()));
         if let Some(obj) = node.params.as_object_mut() {
             obj.insert("compared".to_string(), serde_json::json!(observables_done));
             obj.insert("comparisons".to_string(), serde_json::json!(comparisons));

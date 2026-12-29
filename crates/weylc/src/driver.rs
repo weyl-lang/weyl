@@ -12,9 +12,8 @@ use weyl_hir::{
 use weyl_mcp::{CompilerObligation, SessionBudget, TelemetryRecord};
 use weyl_oracle::{InconclusiveCause, Verdict};
 use weyl_syntax::{Diagnostic, FileId, FormatMode, Parse, SourceMap, format_cst_with_mode, parse};
-use weyl_tir::TirKernel;
 
-use crate::pass::{CriticalSlice, Estimate, HeuristicScheduler, NamedSeries, PassCx};
+use crate::pass::{HeuristicScheduler, PassCx};
 
 /// Both the pipeline and Lean export must use the host's exact same carriers and transforms.
 pub(crate) fn execute_core(
@@ -271,38 +270,9 @@ pub struct PipelineReport {
     pub rewrites: BTreeMap<smol_str::SmolStr, weyl_egraph::EquivalenceProof>,
     #[serde(skip)]
     pub graph: DeriveGraph,
-    #[serde(skip)]
-    pub(crate) publications: crate::pass::Publications,
-    #[serde(skip)]
-    pub tir_kernels: Vec<TirKernel>,
-    /// Every computed series under the name the program gave it.
-    pub series: Vec<NamedSeries>,
-    /// Extrapolated numbers with their measured spread.
-    pub estimates: Vec<Estimate>,
-    /// Stage B critical analyses at fixed `J` and small parameters, failed ones included.
-    pub critical: Vec<CriticalSlice>,
-    pub verdicts: Vec<(String, Verdict)>,
+    #[serde(flatten)]
+    pub artifacts: crate::pass::Artifacts,
     pub telemetry: Vec<TelemetryRecord>,
-    /// Effective Hamiltonians of the program's Schrieffer–Wolff expansions.
-    pub effective: Vec<weyl_hir::sir::SwEffective>,
-    /// Projected SW models including their embedding and parameter domain.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub spin_manifolds: BTreeMap<smol_str::SmolStr, weyl_series::spin_manifold::Manifold>,
-    /// Exact spin-1 exchange coefficients indexed by the source expansion.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub spin_exchange: BTreeMap<smol_str::SmolStr, crate::sw_exchange::Exchange>,
-    /// The finite clusters behind each lattice expansion, which the SW oracles check.
-    #[serde(skip)]
-    pub sw_clusters:
-        BTreeMap<smol_str::SmolStr, Vec<(weyl_hir::FermiSwModel, weyl_hir::EffectiveHamiltonian)>>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub symbolic_observables: BTreeMap<String, weyl_hir::sir::Symbolic<weyl_canonical::SymRatFunc>>,
-    pub observables: BTreeMap<String, weyl_num::Rational>,
-    pub spectral_errors: Vec<weyl_oracle::sw::SpectralError>,
-    /// Every comparison of a prediction with a data set that was carried out.
-    pub data_comparisons: Vec<crate::data_compare::DataComparison>,
-    pub inferences: Vec<crate::data_compare::Inference>,
-    pub model_comparisons: Vec<crate::data_compare::ModelComparison>,
     /// Executed Core Weyl programmable derivation traces.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub core_derivations: Vec<weyl_core::DerivationTrace>,
@@ -361,6 +331,13 @@ impl CoreEvidence {
                 .all(|(a, b)| {
                     std::sync::Arc::ptr_eq(&a.category, &b.category) && a.claims == b.claims
                 })
+    }
+}
+
+impl std::ops::Deref for PipelineReport {
+    type Target = crate::pass::Artifacts;
+    fn deref(&self) -> &Self::Target {
+        &self.artifacts
     }
 }
 
@@ -808,28 +785,34 @@ impl CompileSession {
         }
         let mut out = String::new();
         let exact = &checked.exact;
-        if exact.tensor.active
-            || exact.cohomology.active
-            || exact.string_net.active
-            || checked.hir.gauge.is_some()
-        {
-            out.push_str("Unverified model data from Rust. Run `weylc run` for Lean checks.\n");
-            out.push_str(&crate::tensor_model::render(&exact.tensor));
-            out.push_str(&weyl_models::cohomology_model::render(&exact.cohomology));
-            out.push_str(&crate::string_net_model::render(&exact.string_net));
-            if let Some(gauge) = &checked.hir.gauge {
-                out.push_str(&weyl_models::gauge_model::render(gauge));
+        use weyl_hir::ModelFamily;
+        let rendered = match &checked.hir.family {
+            ModelFamily::Tensor(_) => exact
+                .tensor
+                .active
+                .then(|| crate::tensor_model::render(&exact.tensor)),
+            ModelFamily::Cohomology(_) => exact
+                .cohomology
+                .active
+                .then(|| weyl_models::cohomology_model::render(&exact.cohomology)),
+            ModelFamily::StringNet(_) => exact
+                .string_net
+                .active
+                .then(|| crate::string_net_model::render(&exact.string_net)),
+            ModelFamily::Gauge(gauge) => {
+                let mut text = weyl_models::gauge_model::render(gauge);
                 if expand {
                     for c in &gauge.constructions {
-                        let _ = writeln!(
-                            out,
-                            "{}
-{}",
-                            c.source, c.expansion
-                        );
+                        let _ = writeln!(text, "{}\n{}", c.source, c.expansion);
                     }
                 }
+                Some(text)
             }
+            ModelFamily::Hamiltonian | ModelFamily::DoubleCylinder(_) => None,
+        };
+        if let Some(rendered) = rendered {
+            out.push_str("Unverified model data from Rust. Run `weylc run` for Lean checks.\n");
+            out.push_str(&rendered);
             if checked.hir.core.theories.is_empty()
                 && checked.hir.core.global_transforms.is_empty()
                 && checked.hir.core.global_derives.is_empty()
@@ -1109,7 +1092,7 @@ impl CompileSession {
             &cx.model_comparisons,
             &idealizations,
         );
-        for series in &mut cx.series {
+        for series in &mut cx.artifacts.series {
             if series.coefficient_coverage.is_empty() {
                 series.mark_coverage(None);
             }
@@ -1119,8 +1102,6 @@ impl CompileSession {
             .map_err(|message| vec![Diagnostic::error(weyl_syntax::DiagCode::E0201, message)])?;
         let mut report = PipelineReport {
             core_evidence: None,
-            spin_manifolds: cx.spin_manifolds,
-            spin_exchange: cx.spin_exchange,
             budget,
             next_steps,
             realization_lean: weyl_lean::realize::has_obligations(&cx.hir.core).then(|| {
@@ -1134,21 +1115,8 @@ impl CompileSession {
             sir: cx.sir,
             rewrites: cx.rewrites,
             graph,
-            publications: cx.publications,
-            tir_kernels: cx.tir_kernels,
-            series: cx.series,
-            estimates: cx.estimates,
-            critical: cx.critical,
-            verdicts: cx.verdicts,
+            artifacts: cx.artifacts,
             telemetry: cx.telemetry,
-            effective: cx.effective,
-            sw_clusters: cx.sw_clusters,
-            symbolic_observables: cx.symbolic_observables,
-            observables: cx.observables,
-            spectral_errors: cx.spectral_errors,
-            data_comparisons: cx.data_comparisons,
-            inferences: cx.inferences,
-            model_comparisons: cx.model_comparisons,
             core_derivations,
             symtft_analyses: symtft.reports,
             symtft_instances: symtft.instances,
@@ -1270,4 +1238,19 @@ mod tests {
             assert_eq!(scaling_check_source(model, theorem), None);
         }
     }
+}
+
+#[test]
+fn pipeline_report_json_contract() {
+    let report = CompileSession::from_source("empty.weyl", "")
+        .run_pipeline()
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(report).unwrap(),
+        serde_json::json!({
+            "series": [], "estimates": [], "critical": [], "verdicts": [], "telemetry": [],
+            "effective": [], "observables": {}, "spectral_errors": [], "data_comparisons": [],
+            "inferences": [], "model_comparisons": [], "next_steps": [], "budget": []
+        })
+    );
 }

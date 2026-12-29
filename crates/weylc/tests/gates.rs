@@ -188,8 +188,8 @@ fn fallback_orders_reuse_completed_clusters_and_publish_the_direct_series() {
         let params =
             serde_json::from_value(serde_json::json!({ "order": order, "alt_order": alt_order }))
                 .unwrap();
-        resumed.series.clear();
-        resumed.tir_kernels.clear();
+        resumed.artifacts.series.clear();
+        resumed.artifacts.tir_kernels.clear();
         for (i, cx) in [&mut resumed, &mut direct].into_iter().enumerate() {
             let t = Instant::now();
             let result = ClusterEvalPass.run(&mut node.clone(), cx, &params);
@@ -310,6 +310,19 @@ require uncertainty of x_c < 0 otherwise expand to higher order
             _ => {}
         }
     }
+    // Simulate outputs that the next attempt will no longer publish. Overwriting
+    // the usual cluster key alone would conceal a missing invalidation.
+    let owner = |pass: &str| graph.nodes.iter().find(|(_, n)| n.pass == pass).unwrap().0;
+    let sw = owner("sw.expand");
+    let independent = owner("cluster.eval");
+    for (id, key) in [(sw, "obsolete"), (independent, "independent")] {
+        cx.artifacts
+            .sw_clusters
+            .insert_owned(Some(id), key.into(), vec![]);
+        cx.artifacts
+            .observables
+            .insert_owned(Some(id), key.into(), weyl_num::Rational::zero());
+    }
     let diagnostics = HeuristicScheduler::new()
         .run_all(&mut graph, &mut cx)
         .unwrap_err();
@@ -322,6 +335,11 @@ require uncertainty of x_c < 0 otherwise expand to higher order
     assert_eq!(attempts("sw.expand"), 2);
     assert_eq!(attempts("cluster.eval"), 1);
     assert_eq!(attempts("series.dlog_pade"), 2);
+    assert!(!cx.sw_clusters.contains_key("obsolete"));
+    assert!(!cx.observables.contains_key("obsolete"));
+    assert!(cx.sw_clusters.contains_key("independent"));
+    assert!(cx.observables.contains_key("independent"));
+    assert!(cx.sw_clusters.contains_key("A"));
     assert_eq!(cx.effective.len(), 1);
     assert_eq!(*cx.effective[0].order(), 5);
     assert_eq!(cx.estimates.len(), 2);
@@ -333,6 +351,10 @@ require uncertainty of x_c < 0 otherwise expand to higher order
         };
         assert_eq!(coeffs.len(), order + 1, "{name}");
     }
+    // The retried pass must stamp the fresh cluster table too.
+    cx.artifacts
+        .invalidate(&std::collections::BTreeSet::from([sw]));
+    assert!(!cx.sw_clusters.contains_key("A"));
 }
 
 const CHAIN: &str = "
@@ -393,7 +415,7 @@ estimate (x_c, zν) from Δ by dlog-Padé in J
             .run_pipeline()
             .unwrap_or_else(|d| panic!("{}", session.render_diagnostics(&d)));
         assert_eq!(report.estimates.len(), 2, "{target}");
-        for estimate in report.estimates {
+        for estimate in &report.estimates {
             assert_eq!(
                 estimate.certified_bound.is_some(),
                 certified,

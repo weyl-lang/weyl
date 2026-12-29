@@ -85,37 +85,34 @@ pub(crate) fn theorem_parameter(module: &HirModule, name: &str) -> Kind {
 /// elaborated program, found in it.
 pub(crate) fn analyze_module(declared: &HirModule, module: &HirModule) -> ExactProgram {
     let has_core_work = module.core.has_declared_items();
-    let gauge = crate::gauge_model::GaugeProgram(module.gauge.clone().unwrap_or_default());
-    let cohomology = module.cohomology.clone().unwrap_or_default();
-    let tensor = crate::tensor_model::analyze(module);
-    if tensor.active {
-        return ExactProgram {
-            diagnostics: tensor.diagnostics.clone(),
-            tensor,
-            pure: !has_core_work,
-            ..Default::default()
-        };
-    }
-    if cohomology.active {
-        return ExactProgram {
-            cohomology,
-            pure: !has_core_work,
-            ..Default::default()
-        };
-    }
-    let string_net = crate::string_net_model::analyze(module);
-    if string_net.active {
-        return ExactProgram {
-            diagnostics: string_net.diagnostics.clone(),
-            string_net,
-            pure: !has_core_work,
-            ..Default::default()
-        };
-    }
+    use weyl_hir::ModelFamily;
     let mut out = ExactProgram {
         pure: !has_core_work,
-        ..ExactProgram::default()
+        ..Default::default()
     };
+    match &module.family {
+        ModelFamily::Tensor(model) if model.active => {
+            out.tensor = crate::tensor_model::analyze(module);
+            out.diagnostics = out.tensor.diagnostics.clone();
+            return out;
+        }
+        ModelFamily::Cohomology(model) if model.active => {
+            out.cohomology = (**model).clone();
+            return out;
+        }
+        ModelFamily::StringNet(model) if model.active => {
+            out.string_net = crate::string_net_model::analyze(module);
+            out.diagnostics = out.string_net.diagnostics.clone();
+            return out;
+        }
+        ModelFamily::Gauge(model) => out.gauge = crate::gauge_model::GaugeProgram(model.clone()),
+        // Inactive families still permit ordinary theorem and solve statements.
+        ModelFamily::Hamiltonian
+        | ModelFamily::DoubleCylinder(_)
+        | ModelFamily::Tensor(_)
+        | ModelFamily::Cohomology(_)
+        | ModelFamily::StringNet(_) => {}
+    }
     let error = |code: DiagCode, span: Span, message: String| {
         Diagnostic::error(code, message).with_primary_label(span, "here")
     };
@@ -188,7 +185,6 @@ pub(crate) fn analyze_module(declared: &HirModule, module: &HirModule) -> ExactP
         }
     }
 
-    out.gauge = gauge;
     if out.gauge.active {
         out.pure = true;
     }

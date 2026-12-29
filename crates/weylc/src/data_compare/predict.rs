@@ -1662,7 +1662,7 @@ mod bands {
         let mut cx = PassCx::new(hir, sir, Default::default());
         for &([a, b], [x, y], coeffs) in entries {
             let mut insert = |basis, delta| {
-                cx.series.push(NamedSeries {
+                cx.artifacts.push_series(NamedSeries {
                     coefficient_coverage: Vec::new(),
                     name: format!("ε.t{basis:?}{delta:?}"),
                     source: "H".into(),
@@ -1729,7 +1729,7 @@ mod bands {
     fn complex_directed_hoppings_have_the_signed_fourier_phase() {
         // |1 + i exp(-ik)|² = 2 + 2 sin(k).
         let mut cx = matrix(2, &[([0, 1], [0, 0], [0, 1]), ([0, 1], [1, 0], [0, 1])]);
-        for s in &mut cx.series {
+        for s in &mut cx.artifacts.series {
             if let SeriesKind::MatrixHopping {
                 delta, imaginary, ..
             } = &mut s.kind

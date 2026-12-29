@@ -750,7 +750,8 @@ fn record(
         Verdict::Fail(_) => "data_excluded",
         Verdict::Inconclusive { .. } => "inconclusive",
     };
-    cx.verdicts.push((name.to_string(), verdict.clone()));
+    cx.artifacts
+        .push_verdict((name.to_string(), verdict.clone()));
     node.state = NodeState::Done;
     let mut rec = TelemetryRecord::done(&cx.run_id, name, &node.out_err, 0);
     rec.status = status.to_string();
@@ -815,7 +816,7 @@ impl Pass for DataComparePass {
                     vec![comparison.summary()],
                     serde_json::to_value(&comparison).ok(),
                 );
-                cx.data_comparisons.push(comparison);
+                cx.artifacts.push_data_comparison(comparison);
                 found
             }
             std::result::Result::Err(why) => undecided(why),
@@ -856,7 +857,7 @@ impl Pass for ModelComparePass {
                     hints,
                     serde_json::to_value(&comparison).ok(),
                 );
-                cx.model_comparisons.push(comparison);
+                cx.artifacts.push_model_comparison(comparison);
                 found
             }
             std::result::Result::Err(why) => undecided(why),
@@ -890,7 +891,7 @@ impl Pass for LeastSquaresPass {
                     vec![inference.summary()],
                     serde_json::to_value(&inference).ok(),
                 );
-                cx.inferences.push(inference);
+                cx.artifacts.push_inference(inference);
                 found
             }
             std::result::Result::Err(why) => undecided(why),

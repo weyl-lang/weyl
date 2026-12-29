@@ -338,21 +338,51 @@ pub(crate) fn part_amplitude(coeff: &Rational, imaginary: bool) -> CRational {
     }
 }
 
+/// The surface model. Explicit Core declarations can accompany any family.
+#[derive(Debug, Default, Clone)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "One family per module, with the cylinder spec kept inline as in HirModule"
+)]
+pub enum ModelFamily {
+    #[default]
+    Hamiltonian,
+    DoubleCylinder(crate::elaborate::double::DoubleBoundary),
+    /// Includes inactive gauge probes with diagnostics after Hamiltonian elaboration.
+    Gauge(std::sync::Arc<weyl_models::gauge_model::GaugeProgram>),
+    Cohomology(Box<weyl_models::cohomology_model::CohomologyProgram>),
+    Tensor(std::sync::Arc<weyl_models::tensor_model::TensorModel>),
+    StringNet(std::sync::Arc<weyl_models::string_net_model::StringNetModel>),
+}
+
+impl HirModule {
+    pub fn double_boundary(&self) -> Option<&crate::elaborate::double::DoubleBoundary> {
+        match &self.family {
+            ModelFamily::DoubleCylinder(spec) => Some(spec),
+            ModelFamily::Hamiltonian
+            | ModelFamily::Gauge(_)
+            | ModelFamily::Tensor(_)
+            | ModelFamily::Cohomology(_)
+            | ModelFamily::StringNet(_) => None,
+        }
+    }
+    pub fn gauge(&self) -> Option<&std::sync::Arc<weyl_models::gauge_model::GaugeProgram>> {
+        if let ModelFamily::Gauge(gauge) = &self.family {
+            Some(gauge)
+        } else {
+            None
+        }
+    }
+}
+
 /// Complete typed HIR module.
 #[derive(Debug, Default, Clone)]
 pub struct HirModule {
-    pub double_boundary: Option<crate::elaborate::double::DoubleBoundary>,
+    pub family: ModelFamily,
     /// Unified Core Weyl module lowered from explicit `theory`/`rule`/`transform`/`derive`/`realize`
     /// items plus synthesized projections of declared surface models.
     pub core: weyl_core::CoreModule,
     pub spaces: std::collections::BTreeMap<SmolStr, weyl_types::space::FiniteSpace>,
-    /// Finite-group operators, claims and their normal-form checks.
-    pub gauge: Option<std::sync::Arc<weyl_models::gauge_model::GaugeProgram>>,
-    pub cohomology: Option<weyl_models::cohomology_model::CohomologyProgram>,
-    /// The tensor-network statements, when the program is one.
-    pub tensor: Option<std::sync::Arc<weyl_models::tensor_model::TensorModel>>,
-    /// The Levin–Wen model, when the program declares a string-net edge space.
-    pub string_net: Option<std::sync::Arc<weyl_models::string_net_model::StringNetModel>>,
     pub model_title: Option<String>,
     /// The Hamiltonian a `claim … : Hermitian` declared, if any.
     pub hamiltonian: Option<SmolStr>,

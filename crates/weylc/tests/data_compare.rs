@@ -2017,10 +2017,15 @@ fn shared_nonzero_radius_does_not_shrink_with_sample_count() {
         .unwrap();
     let mut cx = PassCx::new(r.hir, r.sir, Default::default());
     cx.data_files.insert("x.dat".into(), rows.into_bytes());
-    cx.estimates = r.estimates;
+    cx.artifacts.estimates = r.artifacts.estimates;
     // Recenter the exact singleton {1} at 9/8. The triangle inequality
     // independently certifies the enclosing radius 1/8.
-    let e = cx.estimates.iter_mut().find(|e| e.name == "x_c").unwrap();
+    let e = cx
+        .artifacts
+        .estimates
+        .iter_mut()
+        .find(|e| e.name == "x_c")
+        .unwrap();
     assert_eq!(e.value, 1.);
     e.value += 0.125;
     let cert = e.certified_bound.as_mut().unwrap();
