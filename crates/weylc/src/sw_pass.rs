@@ -764,7 +764,7 @@ pub fn effective_hamiltonian(model: &SwModel) -> ExpandOutcome {
     {
         let expansion = match expand_lattice(model, lattice, &opts) {
             Ok(expansion) => expansion,
-            Err(error) => return elaboration_failure(lattice_diagnostic(model, error, None)),
+            Err(error) => return elaboration_failure(lattice_diagnostic(model, error)),
         };
         if let Some(limit) = &expansion.stopped {
             return elaboration_failure(
@@ -813,11 +813,7 @@ fn elaboration_has_only_deterministic_work_limits() {
     assert!(!d.help.unwrap().contains("--wall-minutes"));
 }
 
-fn lattice_diagnostic(
-    model: &FermiSwModel,
-    error: LatticeError,
-    cx: Option<&mut PassCx>,
-) -> Diagnostic {
+fn lattice_diagnostic(model: &FermiSwModel, error: LatticeError) -> Diagnostic {
     match error {
         LatticeError::Sw(err) => sw_diagnostic(&model.name, model.kind, &err),
         LatticeError::Model(reason) => Diagnostic::error(
@@ -838,22 +834,7 @@ fn lattice_diagnostic(
                 ),
                 _ => unreachable!(),
             };
-            let diag = weyl_oracle::OracleDiag {
-                oracle: "sw_embeddings".into(),
-                observable: model.name.to_string(),
-                message,
-                first_bad_order: Some(order),
-                precision: Default::default(),
-                hints: vec![],
-                counterexample: None,
-                residual_slope: None,
-                expected_slope: None,
-            };
-            let error = diag.to_compiler_diagnostic();
-            if let Some(cx) = cx {
-                cx.verdicts.push(("sw_embeddings".into(), Verdict::Fail(diag)));
-            }
-            error
+            Diagnostic::error(DiagCode::E0520, format!("series.self_check for `{}` at order {order}: {message}", model.name))
         }
     }
 }
@@ -885,7 +866,7 @@ fn run_lattice(
             Ok(expansion) => expansion,
             Err(error) => {
                 node.state = NodeState::Failed;
-                return PassOutcome::Failed(lattice_diagnostic(model, error, Some(cx)));
+                return PassOutcome::Failed(lattice_diagnostic(model, error));
             }
         },
     };
@@ -1495,8 +1476,19 @@ impl Pass for SwSpectrumOraclePass {
         let (check_model, check_eff) = (check_model.as_ref(), check_eff.as_ref());
         let mut tested_h0_points: Vec<&[(String, Rational)]> = Vec::new();
         let mut failed_h0_point: Option<&[(String, Rational)]> = None;
-        let (verdict, report, footprint, footprint_report) = match clusters {
-            Some(clusters) if lattice_check => check_clusters(clusters, order),
+        let mut assembly = None;
+        let (verdict, report, footprint, footprint_report) = match (clusters, *model.lattice()) {
+            (Some(clusters), Some(lattice)) => {
+                let checked = check_clusters(clusters, order);
+                assembly = Some(weyl_oracle::sw::check_lattice_assembly(
+                    check_model,
+                    lattice,
+                    check_eff,
+                    clusters,
+                    order,
+                ));
+                checked
+            }
             _ => {
                 let mut worst = check_cluster(check_model, check_eff);
                 for (at, sample) in samples.iter().enumerate() {
@@ -1528,19 +1520,21 @@ impl Pass for SwSpectrumOraclePass {
                 worst
             }
         };
-        let footprint_status = match &footprint {
+        let label = |v: &Verdict| match v {
             Verdict::Pass => "pass",
             Verdict::Fail(_) => "fail",
             Verdict::Inconclusive { .. } => "inconclusive",
         };
+        let footprint_status = label(&footprint);
+        let embedding_status = assembly.as_ref().map(label);
         let footprint_note = match &footprint {
             Verdict::Inconclusive { reason, .. } => Some(format!("footprint criterion: {reason}")),
             _ => None,
         };
-        let spectrum_status = match &verdict {
-            Verdict::Pass => "pass",
-            Verdict::Fail(_) => "fail",
-            Verdict::Inconclusive { .. } => "inconclusive",
+        let spectrum_status = label(&verdict);
+        let verdict = match assembly {
+            Some(v) if severity(&v) > severity(&verdict) => v,
+            _ => verdict,
         };
         let verdict = match (verdict, footprint) {
             (Verdict::Fail(d), _) => Verdict::Fail(d),
@@ -1582,11 +1576,7 @@ impl Pass for SwSpectrumOraclePass {
         } else {
             None
         };
-        let status = match &verdict {
-            Verdict::Pass => "pass",
-            Verdict::Fail(_) => "fail",
-            Verdict::Inconclusive { .. } => "inconclusive",
-        };
+        let status = label(&verdict);
         let first_bad_order = match &verdict {
             Verdict::Fail(d) => d.first_bad_order,
             _ => None,
@@ -1648,7 +1638,7 @@ impl Pass for SwSpectrumOraclePass {
         for degree in 1..=order {
             let checked = if first_bad_order == Some(degree) {
                 "fail"
-            } else if spectrum_status == "pass" && footprint_status != "fail" {
+            } else if status == "pass" {
                 "pass"
             } else {
                 "inconclusive"
@@ -1657,7 +1647,7 @@ impl Pass for SwSpectrumOraclePass {
                 "order":degree, "powers":by_order.remove(&degree).unwrap_or_default(),
                 "variables":effective.vars(), "truncated_at":order,
                 "spectrum":spectrum_status, "footprint":footprint_status,
-                "embedding_counts":lattice_check.then_some("pass"), "verdict":checked,
+                "embedding_counts":embedding_status, "verdict":checked,
             }));
         }
         if let Some(last) = p.order.filter(|&n| n > order) {

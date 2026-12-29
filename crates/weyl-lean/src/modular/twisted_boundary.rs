@@ -198,22 +198,6 @@ abbrev X : I → TwistedDouble w := valid.X primitive relation pos
 "#
         )
         .unwrap();
-        if symmetry_only {
-            source.insert_str(0, "import WeylLib.TwistedMatrixLift\n");
-            source.push_str(
-                r#"theorem realized : data.Spectrum z X :=
-  valid.spectrum primitive relation pos (by
-    rw [← Fintype.card_congr labelEquiv]; decide +kernel)
-"#,
-            );
-        } else {
-            source.push_str(
-                r#"theorem realized : data.Realization z X fusion :=
-  valid.realized primitive relation pos (by
-    rw [← Fintype.card_congr labelEquiv]; decide +kernel) fusion rankRows
-"#,
-            );
-        }
     } else {
         writeln!(
             source,
@@ -226,34 +210,49 @@ abbrev w := valid.twist primitive
 abbrev X : I → TwistedDouble w := valid.X primitive"#
         )
         .unwrap();
-        if pointed {
-            source.push_str(
-                r#"theorem realized : data.Realization z X :=
-  valid.realized primitive relation pos (by
-    rw [← Fintype.card_congr labelEquiv]; decide +kernel)
-"#,
-            );
-        } else if symmetry_only {
-            source.insert_str(0, "import WeylLib.TwistedMonomialSpectrum\n");
-            writeln!(
-                source,
-                r#"theorem realized : data.Realization z X (fun i j k => data.rank {n} i j k) :=
-  valid.intrinsic primitive relation pos (by
-    rw [← Fintype.card_congr labelEquiv]; decide +kernel)"#
-            )
-            .unwrap();
-        } else {
-            source.push_str(
-                r#"theorem realized : data.Realization z X fusion :=
-  valid.realized primitive relation pos (by
-    rw [← Fintype.card_congr labelEquiv]; decide +kernel) fusion rankRows
-"#,
-            );
-        }
     }
-    source.push_str("#print axioms realized\n");
+    let (fact, statement, proof, channels) = if use_matrix && symmetry_only {
+        source.insert_str(0, "import WeylLib.TwistedMatrixLift\n");
+        (
+            Fact::Spectrum,
+            "data.Spectrum z X".to_owned(),
+            "spectrum",
+            "",
+        )
+    } else if pointed {
+        (
+            Fact::Traces,
+            "data.Realization z X".to_owned(),
+            "realized",
+            "",
+        )
+    } else if symmetry_only {
+        source.insert_str(0, "import WeylLib.TwistedMonomialSpectrum\n");
+        (
+            Fact::Traces,
+            format!("data.Realization z X (fun i j k => data.rank {n} i j k)"),
+            "intrinsic",
+            "",
+        )
+    } else {
+        (
+            Fact::Traces,
+            "data.Realization z X fusion".to_owned(),
+            "realized",
+            " fusion rankRows",
+        )
+    };
+    writeln!(
+        source,
+        r#"theorem realized : {statement} :=
+  valid.{proof} primitive relation pos (by
+    rw [← Fintype.card_congr labelEquiv]; decide +kernel){channels}
+#print axioms realized"#
+    )
+    .unwrap();
     let mut names = vec!["realized".into()];
-    let mut facts: Vec<_> = (0..claims.len()).map(|i| (i, Fact::Traces)).collect();
+    let mut facts = super::Obligations::default();
+    facts.typed(&mut source, 0..claims.len(), fact, "realized", &statement);
     for (i, claim) in claims.iter().enumerate() {
         let ModularClaim::Lagrangian(a) = claim else {
             continue;
@@ -276,7 +275,9 @@ abbrev X : I → TwistedDouble w := valid.X primitive"#
                 witness.write(&mut source, i, n, a)?;
                 names.push(format!("Subgroup{i}.multiplicity"));
                 names.push(format!("Subgroup{i}.modules"));
-                facts.extend([(i, Fact::Algebra), (i, Fact::Modules), (i, Fact::Branching)]);
+                facts.bind(i, Fact::Algebra, format!("Subgroup{i}.multiplicity"));
+                facts.bind(i, Fact::Modules, format!("Subgroup{i}.modules"));
+                facts.bind(i, Fact::Branching, format!("Subgroup{i}.modules"));
             }
             continue;
         }
@@ -295,7 +296,13 @@ theorem electric{i} : ∀ j, Module.finrank ℂ (X j ⟶ (Electric.algebra w).X)
         )
         .unwrap();
         names.push(format!("electric{i}"));
-        facts.push((i, Fact::Algebra));
+        facts.typed(
+            &mut source,
+            [i],
+            Fact::Algebra,
+            format!("electric{i}"),
+            &format!("∀ j, Module.finrank ℂ (X j ⟶ (Electric.algebra w).X) = mult{i} j"),
+        );
 
         let boundary = &a.boundary;
         let group = weyl_group::canonical_group_name(&d.group.name);
@@ -327,8 +334,14 @@ theorem modules{i} : Electric.Concrete X branch{i} fusion{i} :=
         )
         .unwrap();
         names.push(format!("modules{i}"));
-        facts.push((i, Fact::Modules));
-        facts.push((i, Fact::Branching));
+        facts.typed(
+            &mut source,
+            [i],
+            Fact::Modules,
+            format!("modules{i}"),
+            &format!("Electric.Concrete X branch{i} fusion{i}"),
+        );
+        facts.bind(i, Fact::Branching, format!("modules{i}"));
     }
     super::identities(category, claims, &mut source, &mut names, &mut facts);
     if pointed {
@@ -377,11 +390,7 @@ theorem modules{i} : Electric.Concrete X branch{i} fusion{i} :=
     }
     super::restriction::append(category, claims, &mut source, &mut names, &mut facts)?;
     source.push_str("end\n");
-    Ok(vec![Certificate {
-        source,
-        names,
-        facts,
-    }])
+    Ok(vec![Certificate::witness(source, names, facts)?])
 }
 
 fn boundary_tables(a: &VerifiedLagrangian, count: usize) -> Result<(Vec<u32>, Vec<u32>), String> {
@@ -453,7 +462,7 @@ mod tests {
         let id = ModularClaim::NotSymmetry(p.clone());
         let mut source = String::new();
         let mut names = vec![];
-        let mut facts = vec![];
+        let mut facts = crate::modular::Obligations::default();
         stabilizer::append(
             d,
             (&table).into(),
@@ -489,7 +498,10 @@ mod tests {
         );
         assert_eq!(source.matches("theorem spells").count(), 1);
         assert_eq!(names, ["Refused1.excluded"]);
-        assert_eq!(facts, [(1, Fact::Restriction)]);
+        assert_eq!(
+            facts.iter().copied().collect::<Vec<_>>(),
+            [(1, Fact::Restriction)]
+        );
         let cert = proofs(&cat, &[&negative]).unwrap().remove(0);
         assert!(cert.source.contains("namespace Refused0"));
         assert!(!cert.source.contains("theorem notInduced0"));
@@ -719,6 +731,8 @@ mod tests {
         assert!(cert.source.contains("def data : MatrixData"));
         let mut counts = [0; 3];
         for i in 0..claims.len() {
+            assert!(cert.facts.contains(&(i, Fact::Spectrum)));
+            assert!(!cert.facts.contains(&(i, Fact::Traces)));
             let dual = cert.names.contains(&format!("Duality{i}.onSimples"));
             let gauge = cert.names.contains(&format!("Exchange{i}.onSimples"));
             let refused = cert.names.contains(&format!("Refused{i}.excluded"));
@@ -939,6 +953,8 @@ mod tests {
             .collect();
         let a4_refs: Vec<_> = a4_claims.iter().collect();
         let all_a4 = proofs(&a4, &a4_refs).unwrap().remove(0);
+        assert!(all_a4.facts.contains(&(0, Fact::Traces)));
+        assert!(!all_a4.facts.contains(&(0, Fact::Spectrum)));
         let a4_lifted: Vec<_> = (0..a4_syms.len())
             .filter(|&i| all_a4.facts.contains(&(i, Fact::Lift)))
             .collect();

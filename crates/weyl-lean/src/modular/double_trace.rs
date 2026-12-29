@@ -149,7 +149,14 @@ theorem vacuum_object : ∀ R : traceTable.Realization,
     )
     .unwrap();
     let mut names = vec!["realized".to_string(), "vacuum_object".to_string()];
-    let mut facts = (0..claims.len()).map(|i| (i, Fact::Traces)).collect();
+    let mut facts = super::Obligations::default();
+    facts.typed(
+        &mut source,
+        0..claims.len(),
+        Fact::Traces,
+        "realized",
+        "Nonempty traceTable.Realization",
+    );
     super::double_algebra::append(category, claims, &mut source, &mut names, &mut facts)?;
     super::obstruction::untwisted(category, claims, &mut source, &mut names, &mut facts)?;
     super::double_lift::append(
@@ -162,11 +169,7 @@ theorem vacuum_object : ∀ R : traceTable.Realization,
     )?;
     super::restriction::append(category, claims, &mut source, &mut names, &mut facts)?;
     source.push_str("end\n");
-    Ok(vec![Certificate {
-        source,
-        names,
-        facts,
-    }])
+    Ok(vec![Certificate::witness(source, names, facts)?])
 }
 
 #[cfg(test)]

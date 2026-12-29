@@ -366,7 +366,7 @@ pub(super) fn append(
     claims: &[&ModularClaim],
     source: &mut String,
     names: &mut Vec<String>,
-    facts: &mut Vec<(usize, Fact)>,
+    facts: &mut crate::modular::Obligations,
 ) -> Result<(), String> {
     let rank = category.dims.len();
     let requests = claims
@@ -516,7 +516,7 @@ theorem onSimples (i : I) : Nonempty (auto.centerFunctor.obj (X i) ≅ X (image 
         .unwrap();
         names.push(format!("Exchange{claim_idx}.braidedLift"));
         names.push(format!("Exchange{claim_idx}.onSimples"));
-        facts.push((claim_idx, Fact::Lift));
+        facts.lift(claim_idx, &format!("Exchange{claim_idx}"));
         if electric_only {
             writeln!(
                 source,
@@ -528,7 +528,11 @@ theorem onSimples (i : I) : Nonempty (auto.centerFunctor.obj (X i) ≅ X (image 
             )
             .unwrap();
             names.push(format!("Exchange{claim_idx}.transport0"));
-            facts.push((claim_idx, Fact::Transport));
+            facts.bind(
+                claim_idx,
+                Fact::Transport,
+                format!("Exchange{claim_idx}.transport0"),
+            );
         }
         writeln!(source, "end Exchange{claim_idx}").unwrap();
     }

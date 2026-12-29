@@ -9,6 +9,8 @@ pub mod field;
 pub mod fp;
 pub mod fp_poly;
 pub mod interp;
+mod jacobi;
+pub use jacobi::{JacobiResult, jacobi};
 pub mod rational;
 pub mod roots;
 pub mod seed;

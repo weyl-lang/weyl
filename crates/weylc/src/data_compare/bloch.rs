@@ -2,7 +2,7 @@
 //! Realification [[Re H, -Im H], [Im H, Re H]] duplicates each eigenvalue,
 //! including its multiplicity, so energy rank b starts at real rank 2b.
 use super::predict::Harmonic;
-use weyl_oracle::ed::jacobi;
+use weyl_num::jacobi;
 
 pub(super) struct Bloch(Vec<Vec<f64>>);
 

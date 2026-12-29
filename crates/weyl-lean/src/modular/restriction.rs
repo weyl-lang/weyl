@@ -58,7 +58,7 @@ pub(super) fn append(
     claims: &[&ModularClaim],
     source: &mut String,
     names: &mut Vec<String>,
-    facts: &mut Vec<(usize, Fact)>,
+    facts: &mut crate::modular::Obligations,
 ) -> Result<(), String> {
     if !claims.iter().enumerate().any(|(i, c)| {
         matches!(c, ModularClaim::NotSymmetry(_) | ModularClaim::NoExchange)
@@ -142,7 +142,7 @@ def labelModel := Input.flatten (r := side) W z presentation.data"#,
     }
     let mut exchange = false;
     for (i, claim) in claims.iter().enumerate() {
-        let name = match claim {
+        let (name, statement) = match claim {
             ModularClaim::NotSymmetry(map)
                 if !facts.contains(&(i, Fact::Restriction))
                     && map.len() == rank
@@ -187,11 +187,14 @@ theorem notInduced{i} : {model}.Excluded proposed{i} :="#
                     )
                     .unwrap();
                 }
-                format!("notInduced{i}")
+                (
+                    format!("notInduced{i}"),
+                    format!("{model}.Excluded proposed{i}"),
+                )
             }
             ModularClaim::NoExchange => {
                 if exchange {
-                    facts.push((i, Fact::Restriction));
+                    facts.bind(i, Fact::Restriction, "fixesListed");
                     continue;
                 }
                 exchange = true;
@@ -203,11 +206,20 @@ theorem fixesListed : {model}.Fixed boundaryVectors :=
                     listed(category)
                 )
                 .unwrap();
-                "fixesListed".to_owned()
+                (
+                    "fixesListed".to_owned(),
+                    format!("{model}.Fixed boundaryVectors"),
+                )
             }
             _ => continue,
         };
-        facts.push((i, Fact::Restriction));
+        let proof = if double {
+            format!("{name} R")
+        } else {
+            name.clone()
+        };
+        writeln!(source, "example : {statement} := {proof}").unwrap();
+        facts.bind(i, Fact::Restriction, &name);
         writeln!(source, "#print axioms {name}").unwrap();
         names.push(name);
     }

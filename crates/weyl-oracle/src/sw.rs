@@ -39,6 +39,8 @@ use crate::{OracleCounterexample, OracleDiag, Verdict};
 mod bound;
 mod eigen;
 mod footprint;
+mod lattice;
+pub use lattice::check_lattice_assembly;
 mod manifold;
 
 pub use bound::{SwTruncationBound, certified_remainder_bound, verify_canonical_sw_on_ground};
@@ -1618,6 +1620,54 @@ mod tests {
             dressed: Default::default(),
             generator_poles: Vec::new(),
             cell: None,
+        }
+    }
+
+    #[test]
+    fn assembly_respects_fermion_orientation_across_the_periodic_seam() {
+        // Spinless pairing with H₀ = 0. Reversing the site numbering in
+        // the verified dimer reverses both exterior products.
+        let pair = |a, b, c| [term(c, &[a, b], &[]), term(-c, &[], &[a, b])];
+        let lattice = weyl_sir::SwLattice {
+            dims: (3, 1),
+            per_cell: 1,
+        };
+        let mut host = model(3, [pair(0, 1, 1), pair(1, 2, 1), pair(0, 2, -1)].concat());
+        host.lattice = Some(lattice);
+        let mut dimer = model(2, pair(0, 1, -1).to_vec());
+        dimer.geometry.sites = 2;
+        let verified = effective(&dimer, pair(0, 1, -1).to_vec());
+        let mut cell = effective(&dimer, pair(0, 1, 1).to_vec());
+        cell.cell = Some(weyl_sir::CellModes {
+            fermion_at: vec![(0, 0, 0, 0), (1, 0, 0, 0)],
+            ..Default::default()
+        });
+        let clusters = [(dimer, verified)];
+        let check =
+            |h: &EffectiveHamiltonian| check_lattice_assembly(&host, lattice, h, &clusters, 1);
+        assert_eq!(check(&cell), Verdict::Pass);
+        assert!(matches!(
+            check_lattice_assembly(&host, lattice, &cell, &[], 1),
+            Verdict::Inconclusive { .. }
+        ));
+        assert!(matches!(
+            check_lattice_assembly(&host, lattice, &cell, &clusters, 99),
+            Verdict::Inconclusive {
+                cause: crate::InconclusiveCause::ResourceLimit,
+                ..
+            }
+        ));
+        for mutation in 0..4 {
+            let mut bad = cell.clone();
+            match mutation {
+                0 => bad.terms[0].1[0].coeff = weyl_canonical::CRational::ratio(3, 2),
+                1 => bad.terms[0].1.truncate(1),
+                2 => bad.terms[0].1[0].create.reverse(),
+                _ => bad.cell.as_mut().unwrap().fermion_at[1].0 = 2,
+            }
+            assert!(
+                matches!(check(&bad),Verdict::Fail(d) if d.oracle=="sw_lattice_assembly" && d.first_bad_order==Some(1))
+            );
         }
     }
 

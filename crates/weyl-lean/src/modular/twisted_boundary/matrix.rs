@@ -237,7 +237,7 @@ end"#
     Ok(Certificate {
         source,
         names: vec!["simpleObj".into(), "spinObj".into()],
-        facts: vec![],
+        facts: Default::default(),
     })
 }
 

@@ -23,6 +23,9 @@ use weyl_topo::modular::{ModularData, verlinde_projection};
 /// identities alone do not supply any of these witnesses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Fact {
+    /// Simple objects, dimensions, twists and links without a channel witness.
+    Spectrum,
+    /// Full categorical realization, including fusion.
     Traces,
     Algebra,
     Modules,
@@ -33,17 +36,97 @@ pub enum Fact {
     Restriction,
 }
 
-/// An independent Lean file. Each fact refers to an index in the original
-/// claim list and is usable only after every named declaration passes audit.
+/// A claim can require several audited declarations (for example, one
+/// transport per listed boundary). Each declaration has its own obligation.
+#[derive(Debug)]
+struct Obligation {
+    claim: (usize, Fact),
+    theorem: String,
+}
+
+#[derive(Debug, Default)]
+pub struct Obligations(Vec<Obligation>);
+
+impl Obligations {
+    fn bind(&mut self, index: usize, fact: Fact, theorem: impl Into<String>) {
+        self.0.push(Obligation {
+            claim: (index, fact),
+            theorem: theorem.into(),
+        });
+    }
+
+    // Elaborate a separate type ascription in the same Lean scope, once
+    // even when the bulk theorem covers an entire batch of claims.
+    fn typed(
+        &mut self,
+        source: &mut String,
+        indices: impl IntoIterator<Item = usize>,
+        fact: Fact,
+        theorem: impl AsRef<str>,
+        expected_statement: &str,
+    ) {
+        let theorem = theorem.as_ref();
+        writeln!(source, "example : {expected_statement} := {theorem}").unwrap();
+        for i in indices {
+            self.bind(i, fact, theorem);
+        }
+    }
+
+    fn lift(&mut self, index: usize, scope: &str) {
+        for name in ["braidedLift", "onSimples"] {
+            self.bind(index, Fact::Lift, format!("{scope}.{name}"));
+        }
+    }
+
+    fn exchange(&mut self, i: usize, count: usize) {
+        for j in 0..count {
+            self.bind(
+                i,
+                Fact::Transport,
+                format!("Exchange{i}.Transport{j}.transport"),
+            );
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &(usize, Fact)> {
+        self.0.iter().map(|o| &o.claim)
+    }
+
+    pub fn contains(&self, claim: &(usize, Fact)) -> bool {
+        self.iter().any(|c| c == claim)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// The audit also includes auxiliary declarations without a reportable fact.
 pub struct Certificate {
     pub source: String,
     pub names: Vec<String>,
-    pub facts: Vec<(usize, Fact)>,
+    pub facts: Obligations,
 }
 
 impl Certificate {
+    fn witness(source: String, names: Vec<String>, facts: Obligations) -> Result<Self, String> {
+        for obligation in &facts.0 {
+            if !names.contains(&obligation.theorem) {
+                return Err(format!(
+                    "unaudited theorem {} for {:?}",
+                    obligation.theorem, obligation.claim
+                ));
+            }
+        }
+        Ok(Self {
+            source,
+            names,
+            facts,
+        })
+    }
+
     fn record(&self, facts: &mut [BTreeSet<Fact>]) -> Result<(), Failure> {
-        for &(index, fact) in &self.facts {
+        for &(index, fact) in self.facts.iter() {
             let row = facts.get_mut(index).ok_or_else(|| {
                 Failure::NotRun("categorical certificate has no matching claim".into())
             })?;
@@ -201,13 +284,15 @@ pub fn check_twisted(
         return Err("subgroup projectors require an untwisted bulk".into());
     }
     let (mut source, mut names) = Table::modular_source(double.modular())?;
+    let mut checks = Checks::default();
     provenance::group(
         double.n_anyons(),
         &characters::Characters::twisted(double, double.n)?.flat(&double.group),
         Some(twist_table(&double.group, &double.omega)),
         &mut source,
-        &mut names,
+        &mut checks,
     );
+    checks.emit(&mut source, &mut names);
     for (i, (v, &(sub, psi))) in vectors.iter().zip(actions).enumerate() {
         if !psi.is_cochain_on(sub.len(), 2) {
             return Err("expected a 2-cochain on the specified subgroup".into());
@@ -314,7 +399,10 @@ impl<'a> Table<'a> {
             s: data.s,
             t: data.t,
         };
-        table.source(&table.rows()?)
+        let (mut source, checks) = table.source(&table.rows()?)?;
+        let mut names = Vec::new();
+        checks.emit(&mut source, &mut names);
+        Ok((source, names))
     }
 
     fn of_category(category: &'a ModularCategory) -> Self {
@@ -400,7 +488,7 @@ impl<'a> Table<'a> {
     }
 
     /// The checker, and `table` with its fusion rules.
-    fn source(&self, witnesses: &[ModularRow]) -> Result<(String, Vec<String>), String> {
+    fn source(&self, witnesses: &[ModularRow]) -> Result<(String, Checks), String> {
         let order = entry(self.n, &self.order)?;
         let dims = entries(self.n, &self.dims)?;
         let p = cyclotomic_polynomial(self.n);
@@ -428,22 +516,12 @@ impl<'a> Table<'a> {
             array(fusion)
         )
         .unwrap();
-        let mut names = Vec::new();
-        decide(
-            &mut source,
-            &mut names,
-            "modularShape".into(),
-            "table.valid",
-        );
+        let mut checks = Checks::default();
+        checks.add("modularShape".into(), "table.valid");
         for i in 0..self.dims.len() {
-            decide(
-                &mut source,
-                &mut names,
-                format!("modularRow{i}"),
-                &format!("table.row {i}"),
-            );
+            checks.add(format!("modularRow{i}"), &format!("table.row {i}"));
         }
-        Ok((source, names))
+        Ok((source, checks))
     }
 }
 
@@ -488,7 +566,7 @@ pub fn certificates(
     category: &ModularCategory,
     claims: &[&ModularClaim],
 ) -> Result<Vec<Certificate>, Failure> {
-    let (base, witnesses) = prepare(category, claims)?;
+    let (base, witnesses, _) = prepare(category, claims)?;
     let mut files = vec![base];
     let checks = process_constructions(
         category,
@@ -547,7 +625,7 @@ fn identities(
     claims: &[&ModularClaim],
     source: &mut String,
     names: &mut Vec<String>,
-    facts: &mut Vec<(usize, Fact)>,
+    facts: &mut Obligations,
 ) {
     let mut emitted = false;
     for (i, claim) in claims.iter().enumerate() {
@@ -564,15 +642,16 @@ fn identities(
                 r#"def fixedImage (j : I) := (#{p:?} : Array I)[j.val]!
 theorem fixedLift : WeylLib.Topo.IdentityLift X fixedImage :=
   WeylLib.Topo.identityLift X fixedImage (by decide +kernel)
+example : WeylLib.Topo.IdentityLift X fixedImage := fixedLift
 #print axioms fixedLift"#
             )
             .unwrap();
             names.push("fixedLift".into());
             emitted = true;
         }
-        facts.push((i, Fact::Lift));
+        facts.bind(i, Fact::Lift, "fixedLift");
         if !category.lagrangians.is_empty() {
-            facts.push((i, Fact::Transport));
+            facts.bind(i, Fact::Transport, "fixedLift");
         }
     }
 }
@@ -580,17 +659,52 @@ theorem fixedLift : WeylLib.Topo.IdentityLift X fixedImage :=
 fn verify_file(project: &LeanProject, file: &Certificate) -> Result<(), Failure> {
     project
         .certify(&file.source, &file.names)
-        .map_err(decision_failure)
+        .map_err(Failure::NotRun)
 }
 
-fn decision_failure(error: String) -> Failure {
-    if error.contains("Tactic `decide` proved that the proposition")
-        && error.lines().any(|line| line.trim() == "is false")
-    {
-        Failure::Refuted(error)
-    } else {
-        Failure::NotRun(error)
+/// Boolean propositions about submitted data. Keep the inputs separate so a
+/// failed positive file can be discarded entirely before proving a negation.
+#[derive(Default)]
+struct Checks(Vec<(String, String)>);
+
+impl Checks {
+    fn add(&mut self, name: String, goal: &str) {
+        self.0.push((name, goal.into()));
     }
+
+    fn emit(&self, source: &mut String, names: &mut Vec<String>) {
+        for (name, goal) in &self.0 {
+            decide(source, names, name.clone(), goal);
+        }
+    }
+
+    fn refutation(&self, mut data: String) -> Certificate {
+        let goals = self
+            .0
+            .iter()
+            .map(|(_, goal)| format!("({goal})"))
+            .collect::<Vec<_>>();
+        writeln!(data, "theorem submittedDataRefuted : ({}) = false := by decide +kernel\n#print axioms submittedDataRefuted", goals.join(" && ")).unwrap();
+        Certificate {
+            source: data,
+            names: vec!["submittedDataRefuted".into()],
+            facts: Default::default(),
+        }
+    }
+}
+
+fn verify_data(
+    project: &LeanProject,
+    positive: &Certificate,
+    negative: &Certificate,
+) -> Result<(), Failure> {
+    verify_file(project, positive).map_err(|error| {
+        if verify_file(project, negative).is_ok() {
+            Failure::Refuted("Lean certified that the submitted checks do not all hold".into())
+        } else {
+            error
+        }
+    })
 }
 
 /// Record a categorical conclusion only after its own axiom audit. A valid
@@ -602,8 +716,8 @@ pub fn check_claims(
 ) -> Result<Vec<weyl_core::LeanCheck>, Failure> {
     // Evaluate the submitted table first. In particular, failure to construct
     // witnesses for corrupted data must not hide a kernel refutation.
-    let (base, witnesses) = prepare(category, claims)?;
-    verify_file(project, &base)?;
+    let (base, witnesses, negative) = prepare(category, claims)?;
+    verify_data(project, &base, &negative)?;
     process_constructions(
         category,
         claims,
@@ -619,7 +733,7 @@ enum Destination<'a> {
 }
 
 /// A failed construction cannot erase an independently checked table. Split
-/// a batch only when Lean reached no verdict. A refutation is always final.
+/// an unsuccessful batch to preserve independently certifiable witnesses.
 /// The export follows the same splits, reporting open claims in the original
 /// numbering. Only the kernel path may return proved statements to callers.
 fn process_constructions(
@@ -638,8 +752,8 @@ fn process_constructions(
             }
             file.record(&mut facts)?;
             if let Destination::Export(out) = destination {
-                for (i, _) in &mut file.facts {
-                    *i += offset;
+                for obligation in &mut file.facts.0 {
+                    obligation.claim.0 += offset;
                 }
                 out.push(file);
             }
@@ -680,14 +794,14 @@ pub fn category_source(
     category: &ModularCategory,
     claims: &[&ModularClaim],
 ) -> Result<(String, Vec<String>), Failure> {
-    let (file, _) = prepare(category, claims)?;
+    let (file, _, _) = prepare(category, claims)?;
     Ok((file.source, file.names))
 }
 
 fn prepare(
     category: &ModularCategory,
     claims: &[&ModularClaim],
-) -> Result<(Certificate, Witnesses), Failure> {
+) -> Result<(Certificate, Witnesses, Certificate), Failure> {
     let rank = category.dims.len();
     if category.n == 0 {
         return Err(Failure::NotRun("invalid cyclotomic order".into()));
@@ -706,8 +820,8 @@ fn prepare(
     }
     let table = Table::of_category(category);
     let witnesses = Witnesses::new(category, &table).map_err(Failure::NotRun)?;
-    let (mut source, mut names) = table.source(&witnesses.rows).map_err(Failure::NotRun)?;
-    provenance::append(category, &witnesses, &mut source, &mut names).map_err(Failure::NotRun)?;
+    let (mut source, mut checks) = table.source(&witnesses.rows).map_err(Failure::NotRun)?;
+    provenance::append(category, &witnesses, &mut source, &mut checks).map_err(Failure::NotRun)?;
     if claims.iter().any(|c| matches!(c, ModularClaim::NoExchange)) {
         source.push_str(
             include_str!("../../../lean/WeylLib/ExchangeSearch.lean")
@@ -716,20 +830,8 @@ fn prepare(
         source.push_str(include_str!("../../../lean/ExchangeCheck.lean"));
         let vectors = restriction::listed(category);
         writeln!(source, "def listed : List (Array Nat) := [{vectors}]").unwrap();
-        decide(
-            &mut source,
-            &mut names,
-            "listedValid".into(),
-            "listed.all table.boundary",
-        );
-        decide(
-            &mut source,
-            &mut names,
-            "noExchange".into(),
-            "table.noExchange listed",
-        );
-        writeln!(source, "theorem fixedBoundaries : table.Fixed listed := Data.fixed_of_noExchange noExchange\n#print axioms fixedBoundaries").unwrap();
-        names.push("fixedBoundaries".into());
+        checks.add("listedValid".into(), "listed.all table.boundary");
+        checks.add("noExchange".into(), "table.noExchange listed");
     }
     let mut branching_checks = false;
     for (i, claim) in claims.iter().enumerate() {
@@ -786,8 +888,15 @@ fn prepare(
             ModularClaim::NoExchange => {} // all such claims concern the same list
         }
         for (k, goal) in goals.iter().enumerate() {
-            decide(&mut source, &mut names, format!("claim{i}_{k}"), goal);
+            checks.add(format!("claim{i}_{k}"), goal);
         }
+    }
+    let negative = checks.refutation(source.clone());
+    let mut names = Vec::new();
+    checks.emit(&mut source, &mut names);
+    if claims.iter().any(|c| matches!(c, ModularClaim::NoExchange)) {
+        writeln!(source, "theorem fixedBoundaries : table.Fixed listed := Data.fixed_of_noExchange noExchange\n#print axioms fixedBoundaries").unwrap();
+        names.push("fixedBoundaries".into());
     }
     pointed::append(
         &mut source,
@@ -800,9 +909,10 @@ fn prepare(
         Certificate {
             source,
             names,
-            facts: Vec::new(),
+            facts: Default::default(),
         },
         witnesses,
+        negative,
     ))
 }
 
@@ -825,13 +935,15 @@ pub(crate) fn double_source(
     }
     let (mut source, mut names) = Table::modular_source(double.modular())?;
     let chars = characters::Characters::new(double, double.n)?;
+    let mut checks = Checks::default();
     provenance::group(
         double.n_anyons(),
         &chars.flat(&double.group),
         None,
         &mut source,
-        &mut names,
+        &mut checks,
     );
+    checks.emit(&mut source, &mut names);
     for (i, (k, v)) in subgroups.iter().zip(vectors).enumerate() {
         decide(
             &mut source,
@@ -870,7 +982,14 @@ pub fn metric_group_status(
     theory: &impl weyl_group::AnyonTheory,
     subgroup: Option<&weyl_group::AnyonSubgroup>,
 ) -> Result<(), Failure> {
-    let project = LeanProject::discover();
+    certify_metric(&LeanProject::discover(), theory, subgroup)
+}
+
+fn certify_metric(
+    project: &LeanProject,
+    theory: &impl weyl_group::AnyonTheory,
+    subgroup: Option<&weyl_group::AnyonSubgroup>,
+) -> Result<(), Failure> {
     if let Some(reason) = project.unavailable() {
         return Err(Failure::NotRun(reason));
     }
@@ -889,50 +1008,33 @@ pub fn metric_group_status(
         format!("({}, {})", t.num, t.den)
     }));
     let mut source = format!(
-        r#"import Std
-set_option maxHeartbeats 8000000
-def phases : Array (Nat × Nat) := {phases}
-def product : Array (Array Nat) := {product}
-def ids := List.range phases.size
-def den := phases.foldl (fun d t => Nat.lcm d t.2) 1
-def spin (a : Nat) := phases[a]!.1 * (den / phases[a]!.2)
-def op (a b : Nat) := (product[a]!)[b]!
-def braid (a b : Nat) := (spin (op a b) + 2 * den - spin a - spin b) % den
-def metric : Bool :=
-  phases.size > 0 && den > 0 && spin 0 == 0 &&
-  ids.all fun a =>
-    spin a < den && op 0 a == a &&
-    (ids.any fun b => op a b == 0 && spin a == spin b) &&
-    (a == 0 || ids.any fun b => braid a b != 0) &&
-    ids.all fun b =>
-      op a b < phases.size && op a b == op b a &&
-      ids.all fun c =>
-        op (op a b) c == op a (op b c) &&
-        braid a (op b c) == (braid a b + braid a c) % den
-theorem metricGroup : metric = true := by decide +kernel
-#print axioms metricGroup
-"#
+        "import WeylLib.MetricGroup\nset_option maxHeartbeats 8000000\ndef phases : Array (Nat × Nat) := {phases}\ndef product : Array (Array Nat) := {product}\n"
     );
-    let mut names = vec!["metricGroup".to_owned()];
+    let mut checks = Checks::default();
+    checks.add(
+        "metricGroup".into(),
+        "WeylLib.MetricGroup.metric phases product",
+    );
     if let Some(group) = subgroup {
         let labels = group.elements.iter().map(|a| a.0).collect::<Vec<_>>();
-        writeln!(
-            source,
-            r#"
-def labels : List Nat := {labels:?}
-def lagrangian : Bool :=
-  labels.contains 0 && labels.eraseDups.length == labels.length &&
-  labels.length ^ 2 == phases.size &&
-  (labels.all fun a => a < phases.size && spin a == 0 &&
-    labels.all fun b => labels.contains (op a b)) &&
-  ids.all fun i => labels.contains i == labels.all (fun a => braid a i == 0)
-theorem condensed : lagrangian = true := by decide +kernel
-#print axioms condensed"#
-        )
-        .unwrap();
-        names.push("condensed".to_owned());
+        writeln!(source, "def labels : List Nat := {labels:?}").unwrap();
+        checks.add(
+            "condensed".into(),
+            "WeylLib.MetricGroup.lagrangian phases product labels",
+        );
     }
-    project.certify(&source, &names).map_err(decision_failure)
+    let negative = checks.refutation(source.clone());
+    let mut names = Vec::new();
+    checks.emit(&mut source, &mut names);
+    verify_data(
+        project,
+        &Certificate {
+            source,
+            names,
+            facts: Default::default(),
+        },
+        &negative,
+    )
 }
 
 #[cfg(test)]
@@ -940,6 +1042,43 @@ mod tests {
     use super::{Failure, ModularCategory, Table, work_limit};
     use weyl_group::FinGroup;
     use weyl_topo::{FusionData, modular};
+
+    #[test]
+    fn unavailable_metric_verifier_is_not_a_refutation() {
+        let project = super::LeanProject::at("/missing/weyl/lean");
+        let theory = weyl_group::AbelianDouble::from_group(FinGroup::cyclic(2));
+        assert!(matches!(
+            super::certify_metric(&project, &theory, None),
+            Err(Failure::NotRun(_))
+        ));
+    }
+
+    #[test]
+    fn obligations_require_audited_names_and_witness_failure_stays_open() {
+        use super::{Certificate, Fact, LeanProject, Obligations, verify_file};
+        let mut source = String::from(
+            "import Std\ntheorem broken : false = true := by decide +kernel\n#print axioms broken\n",
+        );
+        let mut facts = Obligations::default();
+        facts.typed(&mut source, [0], Fact::Traces, "broken", "false = true");
+        assert!(Certificate::witness(source.clone(), vec!["other".into()], facts).is_err());
+        let project = LeanProject::discover();
+        if project.unavailable().is_some() {
+            return;
+        }
+        for text in [
+            source.clone(),
+            source.replace("false = true := by decide +kernel", "True := by trivial"),
+        ] {
+            let mut facts = Obligations::default();
+            facts.bind(0, Fact::Traces, "broken");
+            let file = Certificate::witness(text, vec!["broken".into()], facts).unwrap();
+            assert!(matches!(
+                verify_file(&project, &file),
+                Err(Failure::NotRun(_))
+            ));
+        }
+    }
 
     #[test]
     fn sparse_channels_match_individual_verlinde_coefficients() {

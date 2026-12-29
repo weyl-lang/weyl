@@ -10,13 +10,13 @@ pub(super) fn append(
     claims: &[&ModularClaim],
     source: &mut String,
     names: &mut Vec<String>,
-    facts: &mut Vec<(usize, Fact)>,
+    facts: &mut crate::modular::Obligations,
 ) -> Result<(), String> {
     let ModularOrigin::Double(double) = &category.origin else {
         return Ok(());
     };
     let registered = super::provenance::registered(category, claims)?;
-    let mut seen: Vec<(&VerifiedLagrangian, bool)> = Vec::new();
+    let mut seen: Vec<(&VerifiedLagrangian, usize, bool)> = Vec::new();
     let mut hecke = false;
     for (i, claim) in claims.iter().enumerate() {
         let ModularClaim::Lagrangian(a) = claim else {
@@ -36,9 +36,9 @@ pub(super) fn append(
                 ("Hecke data", "Hecke.tensorEquivalence data")
             }
         });
-        let branching =
-            if let Some((_, checked)) = seen.iter().find(|(prev, _)| prev.same_boundary(a)) {
-                *checked
+        let (id, branching) =
+            if let Some((_, id, checked)) = seen.iter().find(|(prev, ..)| prev.same_boundary(a)) {
+                (*id, *checked)
             } else {
                 witness(double.group.order, category.n, i, a, source, names)?;
                 if let Some((target, proof)) = module_proof {
@@ -56,15 +56,15 @@ end Induced{i}
                     names.push(format!("Induced{i}.modules"));
                 }
                 let checked = branch_witness(i, double, a, source, names).is_some();
-                seen.push((a.as_ref(), checked));
-                checked
+                seen.push((a.as_ref(), i, checked));
+                (i, checked)
             };
-        facts.push((i, Fact::Algebra));
+        facts.typed(source, [i], Fact::Algebra, format!("Induced{id}.multiplicities"), &format!("∃ R : traceTable.Realization, ∀ j, Induced{id}.data.A.multiplicity (R.labels j) = Induced{id}.v j"));
         if branching {
-            facts.push((i, Fact::Branching));
+            facts.bind(i, Fact::Branching, format!("Induced{id}.branching"));
         }
         if module_proof.is_some() {
-            facts.push((i, Fact::Modules));
+            facts.bind(i, Fact::Modules, format!("Induced{id}.modules"));
         }
     }
     if hecke {
@@ -517,7 +517,7 @@ mod tests {
             .cloned()
             .map(|a| ModularClaim::Lagrangian(Box::new(a)))
             .collect();
-        let mut facts = Vec::new();
+        let mut facts = crate::modular::Obligations::default();
         append(
             &c,
             &claims.iter().collect::<Vec<_>>(),

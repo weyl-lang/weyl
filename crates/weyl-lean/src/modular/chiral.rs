@@ -668,7 +668,7 @@ fn append_general_lift(
     index: usize,
     source: &mut String,
     names: &mut Vec<String>,
-    facts: &mut Vec<(usize, Fact)>,
+    facts: &mut crate::modular::Obligations,
 ) {
     let r = data.simples();
     if let Some(lift) = factor_lift(data, image) {
@@ -702,7 +702,7 @@ def lifted{index} := chart{index}.action raw W root primitive pairedBraid
         )
         .unwrap();
         names.push(format!("lifted{index}"));
-        facts.push((index, Fact::Lift));
+        facts.bind(index, Fact::Lift, format!("lifted{index}"));
         if lift.diagonal && listed_diagonals(category, r) {
             let listed = super::restriction::listed(category);
             writeln!(
@@ -720,7 +720,7 @@ def transported{index} :=
             .unwrap();
             names.push(format!("listed{index}"));
             names.push(format!("transported{index}"));
-            facts.push((index, Fact::Transport));
+            facts.bind(index, Fact::Transport, format!("transported{index}"));
         }
         return;
     }
@@ -757,7 +757,7 @@ theorem liftCheck{index} : chart{index}.Checks raw W := by decide +kernel"#
     let args = format!("raw W root primitive pairedBraid liftCheck{index} paths{index}");
     writeln!(source, "def lifted{index} := chart{index}.action {args}").unwrap();
     names.push(format!("lifted{index}"));
-    facts.push((index, Fact::Lift));
+    facts.bind(index, Fact::Lift, format!("lifted{index}"));
     if diagonal && listed_diagonals(category, r) {
         let listed = super::restriction::listed(category);
         writeln!(source, r#"theorem listed{index} :
@@ -769,7 +769,7 @@ def transported{index} :=
   (chart{index}.preserves {args} keeps{index}).transport over pairedBraid coherence positive bimodule"#).unwrap();
         names.push(format!("listed{index}"));
         names.push(format!("transported{index}"));
-        facts.push((index, Fact::Transport));
+        facts.bind(index, Fact::Transport, format!("transported{index}"));
     }
 }
 
@@ -780,7 +780,7 @@ fn append_lift(
     index: usize,
     source: &mut String,
     names: &mut Vec<String>,
-    facts: &mut Vec<(usize, Fact)>,
+    facts: &mut crate::modular::Obligations,
 ) {
     let Some((prod, preimage, table)) = pointed_lift(data, image) else {
         return;
@@ -818,7 +818,7 @@ theorem liftCheck{index} : chart{index}.Checks raw W := by decide +kernel"#
     let args = format!("raw W root primitive pairedBraid liftCheck{index} paths{index}");
     writeln!(source, "def lifted{index} := chart{index}.action {args}").unwrap();
     names.push(format!("lifted{index}"));
-    facts.push((index, Fact::Lift));
+    facts.bind(index, Fact::Lift, format!("lifted{index}"));
     if listed_diagonals(category, r) && (0..r).all(|i| image[i * (r + 1)].is_multiple_of(r + 1)) {
         let listed = super::restriction::listed(category);
         writeln!(source, r#"theorem listed{index} :
@@ -830,7 +830,7 @@ def transported{index} :=
   (chart{index}.preserves {args} keeps{index}).transport over pairedBraid coherence positive bimodule"#).unwrap();
         names.push(format!("listed{index}"));
         names.push(format!("transported{index}"));
-        facts.push((index, Fact::Transport));
+        facts.bind(index, Fact::Transport, format!("transported{index}"));
     }
 }
 
@@ -854,8 +854,14 @@ pub(super) fn proofs(
         return Err("chiral double has the wrong number of simple labels".into());
     }
     let mut source = coordinates(category, data)?;
-    let mut names = vec!["presentation".into(), "algebra".into(), "boundary".into()];
-    let mut facts = Vec::new();
+    let mut names = vec![
+        "traces".into(),
+        "presentation".into(),
+        "algebra".into(),
+        "boundary".into(),
+    ];
+    let mut facts = super::Obligations::default();
+    source.push_str("example : raw.Realizes W z := traces\n");
     // Select the form of the obstruction witness. Lean checks this
     // square condition and dimension one before applying the bound.
     let pointed = category.is_pointed();
@@ -871,7 +877,7 @@ pub(super) fn proofs(
         }
     }
     for (index, claim) in claims.iter().enumerate() {
-        facts.push((index, Fact::Traces));
+        facts.bind(index, Fact::Traces, "traces");
         match claim {
             ModularClaim::Lagrangian(algebra) if algebra.boundary.branching_complete => {
                 let k = &algebra.multiplicities;
@@ -895,11 +901,9 @@ theorem certified{index} : Symbols.Diag.Verified coherence over pairedBraid posi
                 )
                 .unwrap();
                 names.push(format!("certified{index}"));
-                facts.extend([
-                    (index, Fact::Algebra),
-                    (index, Fact::Modules),
-                    (index, Fact::Branching),
-                ]);
+                for fact in [Fact::Algebra, Fact::Modules, Fact::Branching] {
+                    facts.bind(index, fact, format!("certified{index}"));
+                }
             }
             ModularClaim::NotLagrangian(k) => {
                 writeln!(source, "def K{index} : Array Nat := #{k:?}").unwrap();
@@ -917,7 +921,7 @@ def obstruction{index} := raw.exclude W K{index} traces pairedBraid positive rig
                     ).unwrap();
                 }
                 names.push(format!("obstruction{index}"));
-                facts.push((index, Fact::Obstruction));
+                facts.bind(index, Fact::Obstruction, format!("obstruction{index}"));
             }
             ModularClaim::Symmetry(image) if pointed => {
                 append_lift(
@@ -963,7 +967,11 @@ abbrev X (i : I) := Symbols.point (finProdFinEquiv.symm i : Fin {r} × Fin {r})"
         )
         .unwrap();
         let prior = names.len();
+        let first = facts.0.len();
         super::identities(category, claims, &mut source, &mut names, &mut facts);
+        for o in &mut facts.0[first..] {
+            o.theorem.insert_str(0, "ChiralAction.");
+        }
         for name in &mut names[prior..] {
             name.insert_str(0, "ChiralAction.");
         }
@@ -971,11 +979,7 @@ abbrev X (i : I) := Symbols.point (finProdFinEquiv.symm i : Fin {r} × Fin {r})"
     }
     super::restriction::append(category, claims, &mut source, &mut names, &mut facts)?;
     source.push_str("end\n");
-    Ok(vec![Certificate {
-        source,
-        names,
-        facts,
-    }])
+    Ok(vec![Certificate::witness(source, names, facts)?])
 }
 
 #[cfg(test)]
@@ -995,7 +999,7 @@ mod tests {
         let neg = ModularClaim::NotLagrangian(k);
         let proof = proofs(&c, &[&pos, &neg]).unwrap().pop().unwrap();
         assert_eq!(
-            proof.facts,
+            proof.facts.iter().copied().collect::<Vec<_>>(),
             [
                 (0, Fact::Traces),
                 (0, Fact::Algebra),

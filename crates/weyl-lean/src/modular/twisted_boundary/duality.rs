@@ -707,7 +707,7 @@ pub(super) fn append(
     claims: &[&ModularClaim],
     source: &mut String,
     names: &mut Vec<String>,
-    facts: &mut Vec<(usize, Fact)>,
+    facts: &mut crate::modular::Obligations,
 ) -> Result<(), String> {
     let rank = d.n_anyons();
     let electric: Vec<u32> = d
@@ -791,7 +791,7 @@ pub(super) fn append(
         source.push_str(&text);
         names.push(format!("Duality{i}.braidedLift"));
         names.push(format!("Duality{i}.onSimples"));
-        facts.push((i, Fact::Lift));
+        facts.lift(i, &format!("Duality{i}"));
         if let Some(vectors) = orbit(category, &electric, p) {
             // Position 0 is the electric boundary. The image of a listed boundary that is not
             // listed itself is part of the orbit and gets its algebra from the same theorem.
@@ -828,7 +828,7 @@ theorem transport : ∃ A : Fin {count} → WeylLib.Topo.LagrangianAlgebra (Twis
             .unwrap();
             names.push(format!("Duality{i}.listed"));
             names.push(format!("Duality{i}.transport"));
-            facts.push((i, Fact::Transport));
+            facts.bind(i, Fact::Transport, format!("Duality{i}.transport"));
         }
         writeln!(source, "end Duality{i}").unwrap();
     }

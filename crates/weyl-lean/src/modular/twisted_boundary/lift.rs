@@ -4,7 +4,7 @@ use super::super::{
     double_lift::boundary_index,
     phase::{Coordinates, Phases, Product, integrate},
 };
-use super::{Fact, ModularCategory, ModularClaim, subgroup::Witness};
+use super::{ModularCategory, ModularClaim, subgroup::Witness};
 use std::fmt::Write;
 use weyl_topo::twisted_double::TwistedCharacters;
 
@@ -50,7 +50,7 @@ impl Chart<'_> {
         claims: &[&ModularClaim],
         source: &mut String,
         names: &mut Vec<String>,
-        facts: &mut Vec<(usize, Fact)>,
+        facts: &mut crate::modular::Obligations,
     ) -> Result<(), String> {
         let rank = self.category.dims.len();
         let requests = claims
@@ -191,7 +191,7 @@ theorem onSimples (i : I) : Nonempty (lift.central.obj (X i) ≅ X (image i)) :=
 end Exchange{i}"#).unwrap();
             names.push(format!("Exchange{i}.braidedLift"));
             names.push(format!("Exchange{i}.onSimples"));
-            facts.push((i, Fact::Lift));
+            facts.lift(i, &format!("Exchange{i}"));
             if complete {
                 let mut proved = 0;
                 for (k, j) in self.category.boundary_action(p).into_iter().enumerate() {
@@ -208,7 +208,7 @@ end Exchange{i}"#).unwrap();
                     proved += 1;
                 }
                 if proved == boundaries.len() {
-                    facts.push((i, Fact::Transport));
+                    facts.exchange(i, boundaries.len());
                 }
             }
         }

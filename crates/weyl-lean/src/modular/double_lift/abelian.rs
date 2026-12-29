@@ -1,7 +1,7 @@
 //! Finite abelian doubles. Choose cyclic coordinates to propose a tensorator
 //! and scalar changes of basis. The kernel verifies the pentagon, braided
 //! square and algebra maps independently of these choices.
-use super::super::{Fact, ModularCategory, ModularClaim, ModularRow, array, double_algebra};
+use super::super::{ModularCategory, ModularClaim, ModularRow, array, double_algebra};
 use std::fmt::Write;
 use weyl_num::Cyclotomic;
 use weyl_topo::{condensation::VerifiedLagrangian, double::DoubleCharacters};
@@ -215,7 +215,7 @@ pub(super) fn append(
     claims: &[&ModularClaim],
     source: &mut String,
     names: &mut Vec<String>,
-    facts: &mut Vec<(usize, Fact)>,
+    facts: &mut crate::modular::Obligations,
 ) -> Result<(), String> {
     let Some(chart) = Chart::new(d, rows) else {
         return Err("invalid joint character coordinates".into());
@@ -253,7 +253,7 @@ theorem onSimples (R : traceTable.Realization) (i : I) :
 end Exchange{i}"#).unwrap();
         names.push(format!("Exchange{i}.braidedLift"));
         names.push(format!("Exchange{i}.onSimples"));
-        facts.push((i, Fact::Lift));
+        facts.lift(i, &format!("Exchange{i}"));
         let mut extra = String::new();
         let mut audited = Vec::new();
         for (k, target) in category.boundary_action(p).into_iter().enumerate() {
@@ -287,7 +287,7 @@ end Exchange{i}"#).unwrap();
             }
             names.extend(audited);
             source.push_str(&extra);
-            facts.push((i, Fact::Transport));
+            facts.exchange(i, category.lagrangians.len());
         }
     }
     Ok(())

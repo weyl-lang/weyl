@@ -2,7 +2,7 @@
 //! of modularity. In particular, relabelling just S and T preserves modularity
 //! but must fail the character/trace equations at the original indices.
 
-use super::{ModularCategory, Witnesses, decide, twist_table};
+use super::{Checks, ModularCategory, Witnesses, twist_table};
 use std::fmt::Write;
 use weyl_topo::condensation::{GroupBoundaryName, ModularOrigin, VerifiedLagrangian};
 
@@ -101,7 +101,7 @@ pub(super) fn append(
     category: &ModularCategory,
     witnesses: &Witnesses,
     source: &mut String,
-    names: &mut Vec<String>,
+    checks: &mut Checks,
 ) -> Result<(), String> {
     let n = category.n;
     let rank = category.dims.len();
@@ -112,11 +112,9 @@ pub(super) fn append(
                 return Err("chiral data in a different cyclotomic field".into());
             }
             source.push_str(&super::chiral::table(category, data)?);
-            decide(source, names, "chiralValid".into(), "chiral.valid table");
+            checks.add("chiralValid".into(), "chiral.valid table");
             for i in 0..rank {
-                decide(
-                    source,
-                    names,
+                checks.add(
                     format!("productRow{i}"),
                     &format!("chiral.productRow table {i}"),
                 );
@@ -128,7 +126,7 @@ pub(super) fn append(
                 &witnesses.double_characters()?.flat(&d.group),
                 None,
                 source,
-                names,
+                checks,
             );
         }
         ModularOrigin::Twisted(d) => {
@@ -137,7 +135,7 @@ pub(super) fn append(
                 &witnesses.double_characters()?.flat(&d.group),
                 Some(twist_table(&d.group, &d.omega)),
                 source,
-                names,
+                checks,
             );
         }
     }
@@ -151,7 +149,7 @@ pub(super) fn group(
     characters: &str,
     twist: Option<String>,
     source: &mut String,
-    names: &mut Vec<String>,
+    checks: &mut Checks,
 ) {
     source.push_str(include_str!("../../../../lean/TwistCheck.lean"));
     source.push_str(include_str!("../../../../lean/ProvenanceCheck.lean"));
@@ -165,24 +163,18 @@ pub(super) fn group(
     )
     .unwrap();
     if twist.is_some() {
-        decide(
-            source,
-            names,
+        checks.add(
             "twistValid".into(),
             "(twist.valid && twist.prod == groupData.prod && twist.n == groupData.inv.size && table.n % twist.den == 0)",
         );
     }
-    decide(source, names, "doubleValid".into(), "groupData.valid table");
+    checks.add("doubleValid".into(), "groupData.valid table");
     for i in 0..rank {
-        decide(
-            source,
-            names,
+        checks.add(
             format!("character{i}"),
             &format!("groupData.character table twist {i}"),
         );
-        decide(
-            source,
-            names,
+        checks.add(
             format!("doubleTrace{i}"),
             &format!("groupData.doubleTrace table {i}"),
         );

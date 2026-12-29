@@ -3,7 +3,7 @@
 mod abelian;
 mod partial;
 mod transport;
-use super::{Fact, ModularCategory, ModularClaim, Witnesses};
+use super::{ModularCategory, ModularClaim, Witnesses};
 use partial::Splitting;
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt::Write;
@@ -415,7 +415,7 @@ pub(super) fn append(
     claims: &[&ModularClaim],
     trace: &mut String,
     trace_names: &mut Vec<String>,
-    trace_facts: &mut Vec<(usize, Fact)>,
+    trace_facts: &mut crate::modular::Obligations,
 ) -> Result<(), String> {
     let ModularOrigin::Double(d) = &category.origin else {
         return Ok(());
@@ -490,10 +490,10 @@ pub(super) fn append(
                 lift.append(&i.to_string(), category, d, claims, trace, trace_names)?;
             (i, p, transported)
         };
-        trace_facts.push((i, Fact::Lift));
+        trace_facts.lift(i, &format!("Exchange{i}"));
         if transported {
             known.insert(p, i);
-            trace_facts.push((i, Fact::Transport));
+            trace_facts.exchange(i, category.lagrangians.len());
         }
     }
     Ok(())
@@ -581,6 +581,7 @@ impl Lift {
 mod tests {
     use super::*;
     use crate::lean::LeanProject;
+    use crate::modular::Fact;
 
     fn witnesses(c: &ModularCategory) -> Witnesses {
         Witnesses::new(c, &super::super::Table::of_category(c)).unwrap()
@@ -592,7 +593,7 @@ mod tests {
             let c = ModularCategory::from_quantum_double(group).unwrap();
             let duality = c.verify_duality("exchange", None).unwrap();
             let claim = ModularClaim::Symmetry(duality.perm);
-            let mut facts = vec![];
+            let mut facts = crate::modular::Obligations::default();
             let mut names = vec![];
             append(
                 &c,
@@ -766,7 +767,7 @@ mod tests {
     fn boundary_action_alone_does_not_select_a_twist() {
         let c = ModularCategory::from_quantum_double(FinGroup::alternating(4)).unwrap();
         let claim = ModularClaim::Symmetry(condensing_only(&c));
-        let mut facts = vec![];
+        let mut facts = crate::modular::Obligations::default();
         append(
             &c,
             &witnesses(&c),
@@ -1001,7 +1002,7 @@ theorem rejectWrongInverse : ¬ (∀ i j, Scalar.dot phi (backward j) (fun a => 
         let chars = &w.double_characters().unwrap().ribbons;
         let step = relabellings(d, chars).into_iter().next().unwrap();
         let claim = ModularClaim::Symmetry(step.image);
-        let mut facts = vec![];
+        let mut facts = crate::modular::Obligations::default();
         let mut names = vec![];
         append(
             &q8,

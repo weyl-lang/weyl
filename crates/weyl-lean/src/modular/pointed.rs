@@ -171,16 +171,19 @@ def dimensionRealized := WeylLib.Pointed.dimensions chart phi dims total
     let mut names = ["realized", "fusionRealized", "dimensionRealized"]
         .map(String::from)
         .to_vec();
-    let mut facts = (0..claims.len())
-        .map(|i| (i, Fact::Traces))
-        .collect::<Vec<_>>();
+    let mut facts = super::Obligations::default();
+    for i in 0..claims.len() {
+        for name in &names {
+            facts.bind(i, Fact::Traces, name);
+        }
+    }
     let mut supports = BTreeMap::new();
     let registered = super::provenance::registered(category, claims)?;
     for (i, claim) in claims.iter().enumerate() {
         match claim {
             ModularClaim::Lagrangian(a) => {
                 let h = support(&mut source, &mut names, &mut supports, &a.multiplicities);
-                facts.push((i, Fact::Algebra));
+                facts.typed(&mut source, [i], Fact::Algebra, format!("condensation{h}"), &format!("∀ j, Module.finrank ℂ ((charge (chart.c j)).obj ⟶ support{h}.algebra.X) = mult{h} j"));
                 if a.boundary.branching_complete {
                     modules(&mut source, &mut names, i, h, rank, &a.boundary)?;
                     // A cyclic group has one subgroup of each possible order. Bind
@@ -200,9 +203,9 @@ def dimensionRealized := WeylLib.Pointed.dimensions chart phi dims total
                         )
                         .unwrap();
                         names.push(format!("identified{i}"));
-                        facts.push((i, Fact::Modules));
+                        facts.bind(i, Fact::Modules, format!("modules{i}"));
                     }
-                    facts.push((i, Fact::Branching));
+                    facts.bind(i, Fact::Branching, format!("branching{i}"));
                 }
             }
             ModularClaim::Symmetry(perm) => {
@@ -226,7 +229,7 @@ def lift{i} := WeylLib.Pointed.braidedPresentation sym{i}
                 )
                 .unwrap();
                 names.push(format!("lift{i}"));
-                facts.push((i, Fact::Lift));
+                facts.typed(&mut source, [i], Fact::Lift, format!("lift{i}"), &format!("Nonempty sym{i}.central.Braided ∧ sym{i}.central.IsEquivalence ∧ sym{i}.central.Linear ℂ ∧ ∀ j, Nonempty (sym{i}.central.obj (charge (chart.c j)).obj ≅ (charge (chart.c (perm{i} j))).obj)"));
                 let action = category.boundary_action(perm);
                 let mut all = true;
                 for (j, &target) in action.iter().enumerate() {
@@ -246,7 +249,9 @@ def lift{i} := WeylLib.Pointed.braidedPresentation sym{i}
                     names.push(format!("transport{i}_{j}"));
                 }
                 if all {
-                    facts.push((i, Fact::Transport));
+                    for j in 0..action.len() {
+                        facts.bind(i, Fact::Transport, format!("transport{i}_{j}"));
+                    }
                 }
             }
             _ => {}
@@ -258,11 +263,7 @@ def lift{i} := WeylLib.Pointed.braidedPresentation sym{i}
     super::obstruction::pointed(category, claims, &mut source, &mut names, &mut facts)?;
     super::restriction::append(category, claims, &mut source, &mut names, &mut facts)?;
     source.push_str("end\n");
-    Ok(vec![Certificate {
-        source,
-        names,
-        facts,
-    }])
+    Ok(vec![Certificate::witness(source, names, facts)?])
 }
 
 fn support(

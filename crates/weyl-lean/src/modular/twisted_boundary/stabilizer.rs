@@ -176,7 +176,7 @@ pub(super) fn append(
     claims: &[&ModularClaim],
     source: &mut String,
     names: &mut Vec<String>,
-    facts: &mut Vec<(usize, Fact)>,
+    facts: &mut crate::modular::Obligations,
 ) {
     let rank = d.n_anyons();
     let size = d.group.order;
@@ -266,6 +266,10 @@ end Refused{claim_idx}"#,
         )
         .unwrap();
         names.push(format!("Refused{claim_idx}.excluded"));
-        facts.push((claim_idx, Fact::Restriction));
+        facts.bind(
+            claim_idx,
+            Fact::Restriction,
+            format!("Refused{claim_idx}.excluded"),
+        );
     }
 }

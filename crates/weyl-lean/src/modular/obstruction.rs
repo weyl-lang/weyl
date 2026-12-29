@@ -16,7 +16,7 @@ fn append(
     claims: &[&ModularClaim],
     source: &mut String,
     names: &mut Vec<String>,
-    facts: &mut Vec<(usize, Fact)>,
+    facts: &mut crate::modular::Obligations,
 ) -> Result<(), String> {
     let mut first = true;
     for (i, claim) in claims.iter().enumerate() {
@@ -76,7 +76,13 @@ theorem exclude{i} : ¬ ∃ A, WeylLib.Topo.BoundaryObstruction.Occurs {family} 
         }
         writeln!(source, "#print axioms exclude{i}").unwrap();
         names.push(format!("exclude{i}"));
-        facts.push((i, Fact::Obstruction));
+        facts.typed(
+            source,
+            [i],
+            Fact::Obstruction,
+            format!("exclude{i}"),
+            &format!("¬ ∃ A, WeylLib.Topo.BoundaryObstruction.Occurs {family} candidate{i} A"),
+        );
     }
     Ok(())
 }
@@ -86,7 +92,7 @@ pub(super) fn twisted(
     claims: &[&ModularClaim],
     source: &mut String,
     names: &mut Vec<String>,
-    facts: &mut Vec<(usize, Fact)>,
+    facts: &mut crate::modular::Obligations,
 ) -> Result<(), String> {
     append(Realization::Twisted, category, claims, source, names, facts)
 }
@@ -143,7 +149,7 @@ pub(super) fn monomial(
     matrices: bool,
     source: &mut String,
     names: &mut Vec<String>,
-    facts: &mut Vec<(usize, Fact)>,
+    facts: &mut crate::modular::Obligations,
 ) -> Result<(), String> {
     let mut first = true;
     for (i, claim) in claims.iter().enumerate() {
@@ -201,7 +207,13 @@ theorem exclude{i} : ¬ ∃ A, WeylLib.Topo.BoundaryObstruction.Occurs X candida
         )
         .unwrap();
         names.push(format!("exclude{i}"));
-        facts.push((i, Fact::Obstruction));
+        facts.typed(
+            source,
+            [i],
+            Fact::Obstruction,
+            format!("exclude{i}"),
+            &format!("¬ ∃ A, WeylLib.Topo.BoundaryObstruction.Occurs X candidate{i} A"),
+        );
     }
     Ok(())
 }
@@ -211,7 +223,7 @@ pub(super) fn pointed(
     claims: &[&ModularClaim],
     source: &mut String,
     names: &mut Vec<String>,
-    facts: &mut Vec<(usize, Fact)>,
+    facts: &mut crate::modular::Obligations,
 ) -> Result<(), String> {
     append(Realization::Pointed, category, claims, source, names, facts)
 }
@@ -223,7 +235,7 @@ pub(super) fn untwisted(
     claims: &[&ModularClaim],
     source: &mut String,
     names: &mut Vec<String>,
-    facts: &mut Vec<(usize, Fact)>,
+    facts: &mut crate::modular::Obligations,
 ) -> Result<(), String> {
     let mut first = true;
     for (i, claim) in claims.iter().enumerate() {
@@ -292,7 +304,7 @@ theorem exclude{i} (R : traceTable.Realization) : ¬ ∃ A,
         }
         writeln!(source, "#print axioms exclude{i}").unwrap();
         names.push(format!("exclude{i}"));
-        facts.push((i, Fact::Obstruction));
+        facts.typed(source, [i], Fact::Obstruction, format!("exclude{i}"), &format!("∀ R : traceTable.Realization, ¬ ∃ A, WeylLib.Topo.BoundaryObstruction.Occurs (fun j => TraceTable.simpleObject (R.labels j)) candidate{i} A"));
     }
     Ok(())
 }

@@ -23,13 +23,28 @@ pub(super) fn checked(
         }
         .into(),
     ];
-    let mut required = vec![(
-        Fact::Traces,
-        format!(
-            "the simple objects and categorical traces realize the supplied tables of {}",
-            category.name
-        ),
-    )];
+    let mut required = if verified.contains(&Fact::Spectrum)
+        && !verified.contains(&Fact::Traces)
+        && matches!(
+            claim,
+            ModularClaim::Symmetry(_) | ModularClaim::NotSymmetry(_)
+        ) {
+        vec![(
+            Fact::Spectrum,
+            format!(
+                "a complete family of pairwise distinct simple objects realizes the dimensions, twists and double-braiding traces (S and T) of {}",
+                category.name
+            ),
+        )]
+    } else {
+        vec![(
+            Fact::Traces,
+            format!(
+                "the simple objects and categorical traces realize the supplied tables of {}",
+                category.name
+            ),
+        )]
+    };
     let mut open = Vec::new();
     let plane = category.cyclic_order().is_some();
     if plane {
@@ -147,6 +162,39 @@ fn with_required(
 mod tests {
     use super::*;
     use weyl_group::FinGroup;
+
+    #[test]
+    fn spectrum_does_not_claim_fusion_channels() {
+        let category = ModularCategory::from_twisted_double(FinGroup::cyclic(2), &[1]).unwrap();
+        let claim = ModularClaim::Symmetry(vec![0, 1, 2, 3]);
+        let report = |fact| {
+            checked(
+                &category,
+                &claim,
+                &BTreeSet::from([fact, Fact::Lift, Fact::Transport]),
+            )
+        };
+        let partial = report(Fact::Spectrum);
+        let full = report(Fact::Traces);
+        assert!(partial.is_complete() && full.is_complete());
+        assert!(
+            partial
+                .proved
+                .iter()
+                .any(|s| s.contains("double-braiding traces"))
+        );
+        assert!(
+            !partial
+                .proved
+                .iter()
+                .any(|s| s.contains("realize the supplied tables"))
+        );
+        assert!(
+            full.proved
+                .iter()
+                .any(|s| s.contains("realize the supplied tables"))
+        );
+    }
 
     #[test]
     fn a_refuted_permutation_is_not_a_complete_claim() {

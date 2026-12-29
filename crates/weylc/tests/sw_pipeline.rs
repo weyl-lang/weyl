@@ -1384,6 +1384,77 @@ fn sorted_monomial(create: Vec<u32>, annihilate: Vec<u32>) -> (Vec<u32>, Vec<u32
 }
 
 #[test]
+fn assembly_budget_is_visible_in_the_lattice_verdict_and_coverage() {
+    let source = "given Λ : periodic chain of L sites
+given σ : qubit on vertices(Λ)
+given g : small parameter
+define H₀ ≔ Σ_i σᶻ_i
+define H ≔ H₀ + g Σ_i σˣ_i
+expand K ≔ SW of H around H₀ to total order 9 in (g)
+compare K with exact spectrum
+";
+    let report = CompileSession::from_source("budget.weyl", source)
+        .run_pipeline()
+        .unwrap();
+    assert!(report.verdicts.iter().any(|(name,v)| name=="oracle.sw_spectrum" &&
+        matches!(v,Verdict::Inconclusive {cause:weyl_oracle::InconclusiveCause::ResourceLimit,reason} if reason.contains("lattice assembly"))),"{:?}",report.verdicts);
+    let oracle = report
+        .telemetry
+        .iter()
+        .filter_map(|r| r.oracle.as_ref())
+        .find(|o| o.kind == "sw_spectrum")
+        .unwrap();
+    let rows = oracle.sectors.as_ref().unwrap()["coefficient_coverage"]
+        .as_array()
+        .unwrap();
+    assert_eq!(rows.len(), 9);
+    assert!(
+        rows.iter().all(
+            |row| row["embedding_counts"] == "inconclusive" && row["verdict"] == "inconclusive"
+        )
+    );
+}
+
+#[test]
+fn lattice_assembly_checks_the_published_operator_independently() {
+    let report = CompileSession::from_source("assembly.weyl", LATTICE_CHAIN.replace("t⁵", "t³"))
+        .run_pipeline()
+        .unwrap();
+    let model = report.sir.fermi[0].numeric().unwrap();
+    let cell = report.effective[0].numeric().unwrap();
+    let check = |h: &weyl_hir::EffectiveHamiltonian| {
+        weyl_oracle::sw::check_lattice_assembly(
+            model,
+            model.lattice.unwrap(),
+            h,
+            &report.sw_clusters[&cell.name],
+            cell.order,
+        )
+    };
+    assert_eq!(check(cell), Verdict::Pass);
+    for mutation in 0..4 {
+        let mut bad = cell.clone();
+        let terms = &mut bad.terms.iter_mut().find(|(e, _)| e == &[2]).unwrap().1;
+        match mutation {
+            0 => terms[0].coeff = terms[0].coeff.scale(&Rational::from_i64(2)),
+            1 => {
+                terms.pop();
+            }
+            2 => {
+                let t = terms.iter_mut().find(|t| t.create.len() >= 2).unwrap();
+                t.coeff = -t.coeff.clone();
+            }
+            _ => bad.cell.as_mut().unwrap().fermion_at[0].0 += 3,
+        }
+        let Verdict::Fail(d) = check(&bad) else {
+            panic!("missed mutation {mutation}")
+        };
+        assert_eq!(d.oracle, "sw_lattice_assembly");
+        assert_eq!(d.first_bad_order, Some(if mutation == 3 { 1 } else { 2 }));
+    }
+}
+
+#[test]
 fn the_per_cell_expansion_of_a_chain_sums_to_the_expansion_of_a_ring() {
     use std::collections::BTreeMap;
     const N: i32 = 6;

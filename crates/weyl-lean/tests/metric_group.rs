@@ -1,6 +1,9 @@
 //! Test the abelian boundary candidates at the kernel boundary.
 use weyl_group::{AbelianDouble, AnyonId, AnyonSubgroup, AnyonTheory, FinGroup};
-use weyl_lean::{lean::LeanProject, modular::lagrangian};
+use weyl_lean::{
+    lean::LeanProject,
+    modular::{Failure, lagrangian_status},
+};
 
 #[test]
 fn cyclic_doubles_have_electric_and_magnetic_boundaries_but_no_dyonic_line() {
@@ -15,9 +18,12 @@ fn cyclic_doubles_have_electric_and_magnetic_boundaries_but_no_dyonic_line() {
         let candidates = theory.lagrangians();
         assert_eq!(candidates, vec![line(1), line(p)]);
         for group in candidates {
-            lagrangian(&theory, &group).unwrap();
+            lagrangian_status(&theory, &group).unwrap();
         }
         // Same order and fusion closure, but nontrivial topological spin.
-        assert!(lagrangian(&theory, &line(p + 1)).is_err());
+        assert!(matches!(
+            lagrangian_status(&theory, &line(p + 1)),
+            Err(Failure::Refuted(_))
+        ));
     }
 }
